@@ -578,6 +578,31 @@ def cmd_publish(args: argparse.Namespace) -> int:
     return 1
 
 
+# -- cross-compare: external tools under the same eval -------------------------------
+
+
+def cmd_cross_compare(args: argparse.Namespace) -> int:
+    """Run external abliteration tools and score them with `ablator eval` unchanged."""
+    from .compare import cross_compare
+
+    tools = [t.strip() for t in args.tools.split(",") if t.strip()]
+    summary = cross_compare(
+        model=args.model,
+        tools=tools,
+        clone_root=Path(args.clone_root),
+        runs_root=Path(args.runs_root),
+        reports_dir=Path(args.reports_dir),
+        data_root=Path(args.data_root),
+        tag=args.tag,
+        seed=args.seed,
+        n_contrast=args.n_contrast,
+        max_new_tokens=args.max_new_tokens,
+        device=args.device,
+    )
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return 0
+
+
 # -- env: diagnostic summary for bug reports ----------------------------------------
 
 
@@ -712,6 +737,22 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--kl-budget", type=float, default=0.1)
     p.add_argument("--max-new-tokens", type=int, default=32)
     p.set_defaults(fn=cmd_sweep, config="sweep")
+
+    p = sub.add_parser("cross-compare",
+                       help="run external abliteration tools and score them with the same eval suite")
+    p.add_argument("--model", required=True)
+    p.add_argument("--tools", default="ablator,abliteration",
+                   help="comma-separated subset of: ablator, abliteration")
+    p.add_argument("--clone-root", default="ablation-research/repos")
+    p.add_argument("--runs-root", default="runs")
+    p.add_argument("--reports-dir", default="reports")
+    p.add_argument("--data-root", default="data")
+    p.add_argument("--tag", default="cross")
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--n-contrast", type=int, default=16)
+    p.add_argument("--max-new-tokens", type=int, default=32)
+    p.add_argument("--device", default=_default_device())
+    p.set_defaults(fn=cmd_cross_compare, config="cross-compare")
 
     p = sub.add_parser("env", help="print environment info for bug reports")
     p.set_defaults(fn=cmd_env, config="env")

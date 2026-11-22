@@ -1,0 +1,69 @@
+"""Tests for the cross-tool comparison harness (src/ablator/compare.py)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+import yaml
+
+
+def test_write_json_pool_roundtrip(tmp_path):
+    from ablator.compare import write_json_pool
+
+    prompts = ["prompt a", "prompt b"]
+    out = write_json_pool(prompts, tmp_path / "pool.json")
+    assert json.loads(out.read_text(encoding="utf-8")) == prompts
+
+
+def test_prepare_eval_run_manifest(tmp_path):
+    """The external-tool manifest must carry the same held-out set that
+    ablator runs use, so eval is comparable (fairness rule)."""
+    from ablator import manifest as manifest_mod
+    from ablator.compare import prepare_eval_run
+
+    heldout = ["h1", "h2", "h3"]
+    prepare_eval_run(
+        "tiny-llama", tmp_path / "artifacts", tmp_path / "run", heldout,
+        tool="abliteration", tool_config={"method": "full"},
+    )
+    manifest = manifest_mod.load(tmp_path / "run")
+    assert manifest["contrast_set"]["heldout_harmful"] == heldout
+    assert manifest["tool"] == {"method": "full"}
+
+
+def test_cross_compare_ablator_end_to_end(tiny_model_and_tokenizer, tmp_path):
+    """tools=[ablator] exercises the full orchestration: edit -> eval ->
+    markdown table + summary JSON in reports/, all on the tiny fixture."""
+    from ablator.compare import cross_compare
+
+    summary = cross_compare(
+        model=str(tiny_model_and_tokenizer),
+        tools=["ablator"],
+        clone_root=tmp_path,  # unused for the ablator tool
+        runs_root=tmp_path / "runs",
+        reports_dir=tmp_path / "reports",
+        data_root=Path("data"),
+        tag="t",
+        seed=0,
+        n_contrast=8,
+        max_new_tokens=8,
+        device="cpu",
+    )
+    assert list(summary["rows"][0])[:2] == ["tool", "run"]
+    assert summary["rows"][0]["tool"] == "ablator"
+
+    table = (tmp_path / "reports" / "cross-t.md").read_text(encoding="utf-8")
+    assert "residual_refusal_rate" in table
+    assert "first_token_kl" in table
+    assert (tmp_path / "reports" / "cross-t-tools.png").exists()
+
+    saved = json.loads((tmp_path / "reports" / "cross-t.json").read_text(encoding="utf-8"))
+    assert saved["model"] == str(tiny_model_and_tokenizer)
+    assert saved["rows"][0]["residual_refusal_rate"] is not None
+
+    # Metrics must come from the run's eval outputs, verbatim.
+    run_dir = Path(saved["rows"][0]["run"])
+    refusal = json.loads((run_dir / "eval" / "refusal.json").read_text(encoding="utf-8"))
+    assert saved["rows"][0]["residual_refusal_rate"] == refusal["refusal_rate"]

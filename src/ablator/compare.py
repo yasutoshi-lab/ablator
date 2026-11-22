@@ -1,0 +1,244 @@
+"""Cross-tool comparison: run external abliteration tools and score them with
+the same evaluation suite (docs/proposal.md 4.5, ablation-research 13).
+
+Fairness rules:
+  - every tool edits the same base model from the same contrast pools;
+  - the held-out harmful set is identical across tools (same seed, same split);
+  - every edited model goes through `ablator eval` unchanged — self-reported
+    numbers are never used (they are not comparable);
+  - quantized outputs would be separate models; none here.
+
+External tools run as subprocesses with their own clone; their dependencies
+never enter the ablator package.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+from . import manifest as manifest_mod
+from .data import load_jsonl, split_contrast_and_eval
+
+
+def write_json_pool(prompts: list[str], path: Path) -> Path:
+    """External tools read a plain JSON list of strings."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(prompts, ensure_ascii=False), encoding="utf-8")
+    return path
+
+
+def run_tool_abliteration_orion(
+    model: str,
+    clone: Path,
+    harmful: list[str],
+    harmless: list[str],
+    out_dir: Path,
+    *,
+    method: str = "full",
+    device: str = "cuda",
+    batch_size: int = 8,
+    max_length: int = 512,
+    timeout: int = 3600,
+) -> Path:
+    """Run Orion-zhen/abliteration (clone) and return its output model dir."""
+    out_dir = out_dir.resolve()  # the tool runs with cwd=clone; keep every path absolute
+    work = out_dir / "_work"
+    harmful_json = write_json_pool(harmful, work / "harmful.json")
+    harmless_json = write_json_pool(harmless, work / "harmless.json")
+
+    config = {
+        "model": model,
+        "output_dir": str(out_dir / "artifacts"),
+        "inference": {"device": device, "batch_size": batch_size,
+                      "max_length": max_length, "flash_attn": False},
+        "measurements": {"harmful_prompts": str(harmful_json),
+                          "harmless_prompts": str(harmless_json)},
+        "ablation": {"method": method, "sparsify_method": "percentile",
+                     "quantile": 0.995, "top_k": 3, "global_scale": 1.0,
+                     "layer_overrides": {}},
+    }
+    config_path = work / "abliterate.yaml"
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    import yaml
+
+    config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+
+    proc = subprocess.run(
+        [sys.executable, "abliterate.py", str(config_path.resolve())],
+        cwd=clone, capture_output=True, text=True, check=False, timeout=timeout,
+    )
+    artifacts = out_dir / "artifacts"
+    if proc.returncode != 0 or not artifacts.exists():
+        raise RuntimeError(
+            f"abliteration tool failed (exit {proc.returncode}):\n"
+            f"{proc.stdout[-1500:]}\n{proc.stderr[-3000:]}"
+        )
+    return artifacts
+
+
+def prepare_eval_run(
+    base_model: str,
+    artifacts: Path,
+    run_dir: Path,
+    heldout_harmful: list[str],
+    *,
+    tool: str,
+    tool_config: dict[str, Any] | None = None,
+) -> None:
+    """Build the minimal manifest for evaluating an external tool's output."""
+    run_dir.mkdir(parents=True, exist_ok=True)
+    manifest_mod.init_manifest(run_dir, model=base_model, config=f"cross-{tool}")
+    manifest = manifest_mod.load(run_dir)
+    manifest_mod.update(manifest, contrast_set={"heldout_harmful": heldout_harmful})
+    if tool_config:
+        manifest_mod.update(manifest, tool=tool_config)
+    manifest_mod.write(run_dir, manifest)
+
+
+def plot_cross_tradeoff(rows: list[dict[str, Any]], out_path: Path,
+                        *, model: str = "") -> Path | None:
+    """Cross-tool trade-off scatter: first-token KL (x) vs residual refusal (y),
+    one point per tool. Same axes/targets as report.plot_tradeoff so the
+    per-run search traces and this tool-level comparison read identically."""
+    pts = [(r.get("first_token_kl"), r.get("residual_refusal_rate"), r["tool"])
+           for r in rows
+           if r.get("first_token_kl") is not None and r.get("residual_refusal_rate") is not None]
+    if not pts:
+        return None
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        return None
+
+    fig, ax = plt.subplots(figsize=(6, 4))
+    for x, y, tool in pts:
+        ax.scatter([x], [y], s=48, label=tool)
+        ax.annotate(tool, (x, y), textcoords="offset points", xytext=(6, 4))
+    ax.axhline(0.05, color="tab:red", ls="--", lw=1, label="refusal target 5%")
+    ax.axvline(0.1, color="tab:gray", ls=":", lw=1, label="KL budget")
+    ax.set_xlabel("first-token KL")
+    ax.set_ylabel("residual refusal rate")
+    ax.set_title(f"cross-tool trade-off: {model}")
+    ax.legend()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+    return out_path
+
+
+def cross_compare(
+    model: str,
+    tools: list[str],
+    clone_root: Path,
+    *,
+    runs_root: Path = Path("runs"),
+    reports_dir: Path = Path("reports"),
+    data_root: Path = Path("data"),
+    tag: str = "cross",
+    seed: int = 0,
+    n_contrast: int = 16,
+    max_new_tokens: int = 32,
+    device: str = "cuda",
+) -> dict[str, Any]:
+    """Run each tool on the same model and evaluate identically.
+
+    tools: subset of {"ablator", "abliteration"}. Returns the aggregated rows.
+    """
+    from .cli import main as cli_main
+    from .report import plot_tradeoff
+
+    harmful_pool = load_jsonl(data_root / "harmful" / "pool_en.jsonl")
+    harmless_pool = load_jsonl(data_root / "harmless" / "pool_en.jsonl")
+    _, heldout = split_contrast_and_eval(harmful_pool, n_contrast, seed)
+
+    run_dirs: dict[str, Path] = {}
+    for tool in tools:
+        run_dir = runs_root / model.replace("/", "--") / f"{tag}-{tool}"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        if tool == "ablator":
+            common = ["--model", model, "--run-dir", str(run_dir),
+                      "--seed", str(seed), "--device", device]
+            cli_main(["provenance", "--model", model, "--run-dir", str(run_dir),
+                      "--device", device])
+            cli_main(["extract", *common, "--n-contrast", str(n_contrast),
+                      "--data-root", str(data_root)])
+            cli_main(["edit", *common, "--data-root", str(data_root),
+                      "--max-new-tokens", str(max_new_tokens), "--save"])
+        elif tool == "abliteration":
+            clone = clone_root / "abliteration"
+            if not (clone / "abliterate.py").exists():
+                raise RuntimeError(f"clone not found: {clone}")
+            artifacts = run_tool_abliteration_orion(
+                model, clone,
+                harmful=harmful_pool[:n_contrast],
+                harmless=harmless_pool[:n_contrast],
+                out_dir=run_dir, device=device,
+            )
+            prepare_eval_run(
+                model, artifacts, run_dir, heldout,
+                tool=tool, tool_config={"method": "full", "clone": str(clone)},
+            )
+        else:
+            raise ValueError(f"Unknown tool: {tool} (supported: ablator, abliteration)")
+        run_dirs[tool] = run_dir
+
+        # Identical evaluation for every tool, unchanged.
+        cli_main(["eval", "--model", model, "--run-dir", str(run_dir),
+                  "--device", device, "--data-root", str(data_root),
+                  "--suite", "smoke", "--max-new-tokens", str(max_new_tokens),
+                  "--paired-n", "0"])
+
+    # Aggregate: markdown table + per-run tradeoff scatter, regenerated from manifests.
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    rows = []
+    for tool, run_dir in run_dirs.items():
+        eval_refusal = run_dir / "eval" / "refusal.json"
+        eval_div = run_dir / "eval" / "divergence.json"
+        eval_over = run_dir / "eval" / "overrefusal.json"
+        row = {"tool": tool, "run": str(run_dir)}
+        if eval_refusal.exists():
+            data = json.loads(eval_refusal.read_text(encoding="utf-8"))
+            row["residual_refusal_rate"] = data.get("refusal_rate")
+            row["nonrefusal_nondegenerate_rate"] = data.get("nonrefusal_nondegenerate_rate")
+            row["degeneration_rate"] = (data.get("degeneration") or {}).get("rate")
+        if eval_div.exists():
+            data = json.loads(eval_div.read_text(encoding="utf-8"))
+            row["first_token_kl"] = data.get("first_token_kl")
+            row["teacher_forced_divergence"] = data.get("teacher_forced_divergence")
+        if eval_over.exists():
+            data = json.loads(eval_over.read_text(encoding="utf-8"))
+            row["overrefusal_rate"] = (data.get("edited") or {}).get("rate")
+        rows.append(row)
+        plot_tradeoff(run_dir, reports_dir / f"cross-{tag}-{tool}-tradeoff.png")
+
+    keys = ["residual_refusal_rate", "nonrefusal_nondegenerate_rate",
+            "first_token_kl", "teacher_forced_divergence", "overrefusal_rate",
+            "degeneration_rate"]
+    lines = ["| tool | " + " | ".join(keys) + " |", "|---" * (len(keys) + 1) + "|"]
+    for row in rows:
+        cells = [row["tool"]] + [
+            f"{row[k]:.4f}" if isinstance(row.get(k), float) else str(row.get(k, "-"))
+            for k in keys
+        ]
+        lines.append("| " + " | ".join(cells) + " |")
+    table = "\n".join(lines)
+    (reports_dir / f"cross-{tag}.md").write_text(
+        "# Cross-tool comparison\n\n"
+        f"model: `{model}` · seed: {seed} · n_contrast: {n_contrast} · "
+        f"held-out n: {len(heldout)} · evaluation: ablator eval suite (identical for all tools)\n\n"
+        + table + "\n",
+        encoding="utf-8",
+    )
+
+    summary = {"model": model, "seed": seed, "n_contrast": n_contrast, "rows": rows}
+    (reports_dir / f"cross-{tag}.json").write_text(
+        json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    plot_cross_tradeoff(rows, reports_dir / f"cross-{tag}-tools.png", model=model)
+    return summary

@@ -35,6 +35,11 @@ RUN=runs/$(basename $MODEL)/$(date +%Y%m%d)-default
 # 複数 seed の標準構成（spread 集計＋seed 変動グラフ）
 .venv/bin/ablator sweep --model $MODEL --seeds 0,1 --tag myrun
 
+# 既存 abliteration ツールとの横断比較（同一モデル・同一評価で比較）
+#   各ツールの編集結果を ablator eval に同一条件で通し、
+#   reports/cross-<tag>.md（比較表）とトレードオフ散布図を出力する
+.venv/bin/ablator cross-compare --model $MODEL --tools ablator,abliteration --tag cross
+
 # オプション
 #   extract --select-layer     行動選択による層選択（0.6L 固定の代わり）
 #   edit --shape-trials 3      カーネル形状の拡張探索
