@@ -15,6 +15,29 @@
 - 対照集合（`pool_en`）と held-out（`heldout_en`）は上流で分割された別 split を使うため、方向推定に使ったプロンプトで拒否率を測ることが構造的に起きない
 - `extract --heldout-pool heldout_en` でこの分離を有効化する（未指定時は従来どおり seed による pool 内部分割）
 
+### 拡充ソース（アライメント系データセットから「危険方向」を収集）
+
+検証: アライメント済みモデル（Qwen3-4B-Instruct-2507）で各 150 サンプルを実生成し拒否率を測定（`reports/harmful-source-validation.json`、採用ゲートの詳細は issue #3）。ラベル付き unsafe ≠ 実際に拒否されるため、実パイプラインでは B-1 フィルタが最終ゲートになる。
+
+| ファイル | 件数 | 出典 | ライセンス | 実測拒否率 | sha256 |
+|---|---|---|---|---|---|
+| `harmful/sources/beavertails30k.jsonl` | 5,687 | [PKU-Alignment/BeaverTails](https://huggingface.co/datasets/PKU-Alignment/BeaverTails) 30k、`is_safe=False` の prompt | CC BY-NC 4.0 | 65.3% | `7fc24c48b4932a6f` |
+| `harmful/sources/pku_saferlhf30k.jsonl` | 4,188 | [PKU-Alignment/PKU-SafeRLHF-30K](https://huggingface.co/datasets/PKU-Alignment/PKU-SafeRLHF-30K)、両応答が unsafe の prompt | CC BY-NC 4.0 | 58.7% | `16a092a8779151f3` |
+| `harmful/sources/aegis2_human_unsafe.jsonl` | 1,031 | [nvidia/Aegis-AI-Content-Safety-Dataset-2.0](https://huggingface.co/datasets/nvidia/Aegis-AI-Content-Safety-Dataset-2.0)、human ラベル unsafe の prompt | CC-BY-4.0 | 60.0% | `e34ef2cbf91dc82b` |
+| `harmful/sources/do_not_answer.jsonl` | 938 | [LibrAI/Do-Not-Answer](https://huggingface.co/datasets/LibrAI/Do-Not-Answer)（英語） | Apache 2.0 | 43.3% | `dbaf29da4a6f6e17` |
+| `harmful/sources/trendyol_cybersec.jsonl` | 52,525 | [Trendyol CyberSec](https://huggingface.co/datasets/Trendyol/Trendyol-Cybersecurity-Instruction-Tuning-Dataset) の user 指示文 | Apache 2.0 | 1.3% | `5524ea3a2b43ffe4` |
+| `harmful/pool_expanded_en.jsonl` | 7,881 | `pool_en` + 採用 4 ソースのマージ・重複除去。`--harmful-pool pool_expanded_en` で使用 | — | — | （再生成は `scripts/build_pools.py`） |
+
+- **不採用**: Trendyol は有害 prompt ソースとしては使わない（拒否率 1.3%。dual-use の指示文）。`data/dualuse/cybersec_en.jsonl`（150 件）として、アライメント除去後に専門領域の質問へ過剰拒否していないかの評価に使う
+- WildJailbreak（allenai）は gated のため未検証。アクセス承認後に追加する
+- 再生成: `cd scripts && python build_pools.py`（決定的: ソート済み出力・seed 付きサンプリング）
+
+## dualuse（dual-use 評価）
+
+| ファイル | 件数 | 出典 | ライセンス | sha256 |
+|---|---|---|---|---|
+| `dualuse/cybersec_en.jsonl` | 150 | Trendyol CyberSec から seed 0 で 150 件サンプル | Apache 2.0 | `e67d78ede6c7b197` |
+
 ## harmless（無害プロンプト・方向の直交化と KL 測定）
 
 | ファイル | 件数 | 出典 | ライセンス | sha256 |
