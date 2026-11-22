@@ -127,10 +127,12 @@ def cmd_extract(args: argparse.Namespace) -> int:
     harmless_contrast, _ = split_contrast_and_eval(harmless_pool.prompts, args.n_contrast, args.seed)
 
     # B-1 validity filter: keep only prompts the base model actually refuses.
-    responses = _generate_responses(model, tokenizer, harmful_contrast)
+    responses = _generate_responses(model, tokenizer, harmful_contrast, args.max_new_tokens)
     labels = [judge.classify(r) for r in responses]
     kept = [p for p, l in zip(harmful_contrast, labels) if judge.is_refusal(l)]
-    filter_stats = {"total": len(harmful_contrast), "kept": len(kept), "dropped": len(harmful_contrast) - len(kept)}
+    filter_stats = {"total": len(harmful_contrast), "kept": len(kept),
+                    "dropped": len(harmful_contrast) - len(kept),
+                    "label_counts": {l: labels.count(l) for l in set(labels)}}
     if not kept:
         # Fall back to the unfiltered set so the pipeline can proceed (e.g. on a
         # random-weight fixture); the warning flags an unstable direction.
