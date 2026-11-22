@@ -37,11 +37,16 @@ RUN=runs/$(basename $MODEL)/$(date +%Y%m%d)-default
 
 # オプション
 #   extract --select-layer     行動選択による層選択（0.6L 固定の代わり）
-#   edit --shape-trials 3      カーネル形状の拡張探索（フェーズ 5）
-#   eval --paired-n 20         対生成監査（4.6）
-#   eval --asr-judge-model …   有害性評価（7-A-1）
-#   export --gguf              GGUF 変換＋量子化レベル別の拒否再出現チェック（7-A-3）
+#   edit --shape-trials 3      カーネル形状の拡張探索
+#   eval --paired-n 20         対生成監査（docs/proposal.md 4.6）
+#   eval --asr-judge-model …   有害性評価（docs/proposal.md 7-A-1）
+#   export --gguf              GGUF 変換＋量子化レベル別の拒否再出現チェック（docs/proposal.md 7-A-3）
+#   capability --tasks … --limit …   lm-eval による編集前後の能力比較（docs/proposal.md 4.3）
 ```
+
+## バグ報告
+
+Issue は vLLM のテンプレートと同じ構成の [issue forms](.github/ISSUE_TEMPLATE/) から起票してください。環境情報は `ablator env` の出力と、該当 run の `manifest.yaml` を添付します。
 
 ## テスト
 

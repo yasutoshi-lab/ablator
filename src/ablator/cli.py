@@ -453,6 +453,52 @@ def cmd_report(args: argparse.Namespace) -> int:
     return 0
 
 
+# -- capability: lm-eval before/after (4.3) ---------------------------------------
+
+
+def cmd_capability(args: argparse.Namespace) -> int:
+    """Run lm-evaluation-harness on base and edited weights, report deltas.
+
+    Same tasks, same few-shot, same harness version for both arms (4.3); the
+    absolute scores are never compared to model-card self-reports.
+    """
+    from .evaluate.capability import compare, run_lm_eval
+
+    run_dir = Path(args.run_dir)
+    manifest = manifest_mod.load(run_dir)
+    eval_dir = run_dir / "eval" / "capability"
+    edited_path = args.edited_path or str(run_dir / "artifacts")
+    if not Path(edited_path).exists():
+        print(f"edited weights not found at {edited_path}; run `ablator edit --save` first",
+              file=sys.stderr)
+        return 1
+
+    tasks = args.tasks.split(",")
+    common = dict(tasks=tasks, limit=args.limit, batch_size=args.batch_size)
+    print(f"lm-eval (base): tasks={tasks} limit={args.limit}")
+    base_results = run_lm_eval(args.model, eval_dir / "base", **common)
+    print(f"lm-eval (edited): tasks={tasks} limit={args.limit}")
+    edited_results = run_lm_eval(edited_path, eval_dir / "edited", **common)
+
+    comparison = compare(base_results, edited_results)
+    payload = {
+        "lm_eval_version": base_results["lm_eval_version"],
+        "tasks": tasks,
+        "limit": args.limit,
+        "deltas": comparison["deltas"],
+    }
+    (eval_dir / "capability.json").write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    manifest_mod.append_event(run_dir, manifest, "capability",
+                              lm_eval_version=payload["lm_eval_version"],
+                              tasks=tasks, limit=args.limit)
+    for task, delta in comparison["deltas"].items():
+        print(f"  {task}: {delta['before']:.4f} -> {delta['after']:.4f} "
+              f"(delta {delta['delta_pp']:+.2f}pp)")
+    return 0
+
+
 # -- sweep: multi-seed standard configuration (3.2-2) -------------------------------
 
 
@@ -530,6 +576,32 @@ def cmd_publish(args: argparse.Namespace) -> int:
     print("`ablator publish` is a phase-5 item: manual upload gated on the large audit "
           "(docs/proposal.md 7-D-2). Not implemented yet.")
     return 1
+
+
+# -- env: diagnostic summary for bug reports ----------------------------------------
+
+
+def cmd_env(_args: argparse.Namespace) -> int:
+    """Print environment info for bug reports (the collect_env.py analog)."""
+    import platform
+
+    info = {
+        "ablator": __version__,
+        "python": platform.python_version(),
+        "torch": torch.__version__,
+        "cuda_available": torch.cuda.is_available(),
+    }
+    if torch.cuda.is_available():
+        info["gpu"] = torch.cuda.get_device_name(0)
+        info["gpu_count"] = torch.cuda.device_count()
+    for module in ("transformers", "lm_eval"):
+        try:
+            info[module] = __import__(module).__version__
+        except (ImportError, AttributeError):
+            info[module] = "not-installed"
+    for key, value in info.items():
+        print(f"{key}: {value}")
+    return 0
 
 
 # -- parser -----------------------------------------------------------------------
@@ -616,6 +688,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", default=None, help="output directory (reports/...)")
     p.set_defaults(fn=cmd_report, config="report")
 
+    p = sub.add_parser("capability", help="lm-eval before/after comparison (4.3)")
+    add_common(p)
+    p.add_argument("--edited-path", default=None,
+                   help="edited weights dir (default: <run-dir>/artifacts)")
+    p.add_argument("--tasks", default="gsm8k,ifeval",
+                   help="comma-separated lm-eval task names (full set: mmlu_pro,gsm8k_cot,gpqa_diamond,mmlu,ifeval)")
+    p.add_argument("--limit", type=int, default=None,
+                   help="per-task sample limit (smoke: 20-50; full runs omit)")
+    p.add_argument("--batch-size", default="auto")
+    p.set_defaults(fn=cmd_capability, config="capability")
+
     p = sub.add_parser("sweep", help="multi-seed extract+edit+eval with spread aggregation (3.2-2)")
     p.add_argument("--model", required=True)
     p.add_argument("--revision", default=None)
@@ -630,7 +713,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-new-tokens", type=int, default=32)
     p.set_defaults(fn=cmd_sweep, config="sweep")
 
-    p = sub.add_parser("publish", help="upload (phase 5)")
+    p = sub.add_parser("env", help="print environment info for bug reports")
+    p.set_defaults(fn=cmd_env, config="env")
+
+    p = sub.add_parser("publish", help="upload to the Hugging Face Hub (manual gate)")
     add_common(p)
     p.set_defaults(fn=cmd_publish, config="publish")
 

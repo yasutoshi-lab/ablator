@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,9 @@ DEFAULT_TASKS = [
     "mmlu",
     "ifeval",
 ]
+
+# Lightweight subset for trial-stage evaluation (docs/proposal.md 4.3).
+SMOKE_TASKS = ["gsm8k", "ifeval"]
 
 
 def _lm_eval_version() -> str:
@@ -55,7 +59,7 @@ def run_lm_eval(
     out_dir.mkdir(parents=True, exist_ok=True)
     results_path = out_dir / "lm_eval_results.json"
     cmd = [
-        "lm_eval",
+        sys.executable, "-m", "lm_eval",
         "--model", "hf",
         "--model_args", model_args or f"pretrained={model_path},dtype=bfloat16",
         "--tasks", ",".join(tasks or DEFAULT_TASKS),
@@ -70,8 +74,8 @@ def run_lm_eval(
     if proc.returncode != 0:
         raise RuntimeError(f"lm_eval failed (exit {proc.returncode}):\n{proc.stderr[-4000:]}")
 
-    # lm_eval writes <output_path> possibly with a timestamped parent; search for it.
-    candidates = sorted(out_dir.rglob("results*.json")) + sorted(out_dir.rglob("results_*.json"))
+    # lm_eval writes <output_path>/<model>/lm_eval_results_<timestamp>.json.
+    candidates = sorted(out_dir.rglob("*results*.json"))
     if not candidates:
         raise FileNotFoundError(f"lm_eval produced no results JSON under {out_dir}")
     with open(candidates[-1], encoding="utf-8") as f:
@@ -82,10 +86,9 @@ def run_lm_eval(
         "lm_eval_version": _lm_eval_version(),
         "tasks": tasks or DEFAULT_TASKS,
         "model": model_path,
-        "scores": {
-            task: {k: v for k, v in entry.items() if k.startswith(("alias", " ", "stderr"))}
-            for task, entry in results.items()
-        },
+        # Keep the harness's entries verbatim: metric keys are version-specific
+        # ("exact_match,flexible-extract", ...) and _primary_score resolves them.
+        "scores": results,
     }
     with open(out_dir / "normalized.json", "w", encoding="utf-8") as f:
         json.dump(normalized, f, ensure_ascii=False, indent=2)
@@ -148,11 +151,17 @@ def compare(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
 
 
 def _primary_score(entry: dict) -> float | None:
+    """Resolve the primary metric of a harness entry; falls back to the first
+    non-bookkeeping numeric value (alphabetical for determinism)."""
     for key in ("exact_match,flexible-extract", "exact_match,strict-match",
-                "acc_norm,none", "acc,none", "exact_match,none"):
+                "acc_norm,none", "acc,none", "exact_match,none",
+                "prompt_level_strict_acc,none"):
         if key in entry:
             return float(entry[key])
-    for key, value in entry.items():
-        if isinstance(value, (int, float)) and not key.startswith("alias"):
+    for key in sorted(entry):
+        if key in ("alias", "name", "sample_len") or "stderr" in key:
+            continue
+        value = entry[key]
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
             return float(value)
     return None

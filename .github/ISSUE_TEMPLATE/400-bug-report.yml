@@ -1,0 +1,87 @@
+name: 🐛 Bug report
+description: Raise an issue here if you find a bug.
+title: "[Bug]: "
+labels: ["bug"]
+
+body:
+- type: markdown
+  attributes:
+    value: >
+      #### Before submitting an issue, please make sure the issue hasn't been already addressed by searching through [the existing and past issues](https://github.com/yasutoshi-lab/ablator/issues?q=is%3Aissue+sort%3Acreated-desc).
+- type: markdown
+  attributes:
+    value: |
+      ⚠️ **SECURITY WARNING:** Please review any text you paste to ensure it does not contain sensitive information such as:
+      - API tokens or keys (e.g., Hugging Face tokens)
+      - Passwords or authentication credentials
+      - Private URLs or endpoints
+      - Personal or confidential data
+
+      Consider redacting or replacing sensitive values with placeholders like `<YOUR_TOKEN_HERE>` when sharing configuration or code examples.
+- type: textarea
+  attributes:
+    label: Your current environment
+    description: |
+      Please run the following and paste the output below, together with the
+      `manifest.yaml` of the affected run (redact local paths if you prefer).
+      ```sh
+      ablator env
+      ```
+    value: |
+      <details>
+      <summary>The output of <code>ablator env</code></summary>
+
+      ```text
+      Your output of `ablator env` here
+      ```
+
+      </details>
+  validations:
+    required: true
+- type: textarea
+  attributes:
+    label: 🐛 Describe the bug
+    description: |
+      Please provide a clear and concise description of what the bug is.
+
+      If relevant, add a minimal example so that we can reproduce the error by running the commands. It is very important for the snippet to be as succinct (minimal) as possible. For example:
+
+      ```sh
+      ablator provenance --model <model> --run-dir runs/<model>/<date>-<config>
+      ablator extract --model <model> --run-dir runs/<model>/<date>-<config> --seed 0
+      ablator edit --model <model> --run-dir runs/<model>/<date>-<config> --save
+      ablator eval --model <model> --run-dir runs/<model>/<date>-<config>
+      ```
+
+      Please also paste or describe the results you observe instead of the expected results. If you observe an error, please paste the error message including the **full** traceback of the exception. It may be relevant to wrap error messages in ```` ```triple quotes blocks``` ````.
+
+      If the run produced a manifest, please attach it: the manifest records the provenance, config, seed, and judge versions needed to reproduce the problem.
+    placeholder: |
+      A clear and concise description of what the bug is.
+
+      ```sh
+      # Commands to reproduce the problem
+      ```
+
+      ```
+      The error message you got, with the full traceback.
+      ```
+  validations:
+    required: true
+- type: markdown
+  attributes:
+    value: |
+      ⚠️ Please separate issues of the underlying model or of other abliteration tools from issues of `ablator`. If you think anything is wrong with the model's output:
+
+      - Try the base model first with the same prompts. If the unexpected behavior appears there, it is not an `ablator` bug.
+
+      - If the behavior only appears after the edit, please provide the run's `manifest.yaml` and highlight what you expect.
+
+      Thanks for reporting 🙏!
+- type: checkboxes
+  id: before-submitting
+  attributes:
+    label: Before submitting a new issue...
+    options:
+      - label: Make sure you already searched for relevant issues in [the issue tracker](https://github.com/yasutoshi-lab/ablator/issues?q=is%3Aissue+sort%3Acreated-desc).
+        required: true
