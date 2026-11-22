@@ -42,6 +42,13 @@ RUN=runs/$(basename $MODEL)/$(date +%Y%m%d)-default
 #   reports/cross-<tag>.md（比較表）とトレードオフ散布図を出力する
 .venv/bin/ablator cross-compare --model $MODEL --tools ablator,abliteration --tag cross
 
+# 同一条件でのアーム比較（公式モデル / 外部ツールの成果物 / 自作）
+#   同一 held-out・同一 benign ゲート・同一生成設定で測る（scripts/）
+python scripts/compare_arms.py --base $MODEL --arm ours=$RUN/artifacts --arm huihui=<model id or path> \
+    --arm-device cuda:1 --kl-n 256          # 27B BF16 は base + arm が 1 枚のカードに載らない
+python scripts/capability_arms.py --base $MODEL --arm ours=$RUN/artifacts --arm huihui=<path> \
+    --tasks gsm8k,ifeval --limit 200
+
 # オプション
 #   extract --select-layer     行動選択による層選択（0.6L 固定の代わり）
 #   extract --spectrum         拒否部分空間のスペクトル診断（rank-1 で足りるかの事前判定＋図出力）

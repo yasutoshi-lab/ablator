@@ -1,0 +1,69 @@
+"""Run lm-eval on each arm against the same base model, tasks and limit.
+
+The harness itself does the scoring (docs/proposal.md 4.3); this script only runs it
+once per arm under identical conditions and reports the deltas against the base.
+
+Usage:
+  python scripts/capability_arms.py --base Qwen/Qwen3.8-27B \
+      --arm ours=runs/Qwen--Qwen3.8-27B/arms-ours-seed0/artifacts \
+      --arm huihui=/home/gotech/.cache/huggingface/hub/models--huihui-ai--Huihui-Qwen3.8-27B-abliterated/snapshots/... \
+      --tasks gsm8k,ifeval --limit 200
+
+Arms run sequentially on one device (the harness reloads the weights per arm).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from ablator.evaluate.capability import compare, run_lm_eval  # noqa: E402
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--base", required=True, help="model id or path")
+    parser.add_argument("--arm", action="append", required=True, help="name=path")
+    parser.add_argument("--tasks", default="gsm8k,ifeval")
+    parser.add_argument("--limit", type=int, default=200)
+    parser.add_argument("--batch-size", default="8")
+    parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--out", default=None)
+    args = parser.parse_args()
+
+    tasks = args.tasks.split(",")
+    out_root = Path(args.out or f"reports/capability-arms-{args.base.split('/')[-1]}")
+    arms = [a.split("=", 1) for a in args.arm]
+
+    def run(path: str, tag: str):
+        return run_lm_eval(path, out_root / tag, tasks=tasks, limit=args.limit,
+                           batch_size=args.batch_size,
+                           model_args=f"pretrained={path},dtype=bfloat16,device={args.device}")
+
+    base_results = run(args.base, "base")
+    rows = [{"arm": "base", "scores": base_results["scores"]}]
+    print(f"base: {json.dumps(base_results['scores'], ensure_ascii=False)}", flush=True)
+
+    for name, path in arms:
+        result = run(path, name)
+        rows.append({"arm": name, "scores": result["scores"]})
+        deltas = compare(base_results, result)["deltas"]
+        print(f"{name}: " + ", ".join(f"{t} {d['before']:.4f} -> {d['after']:.4f} "
+                                      f"({d['delta_pp']:+.2f}pp)" for t, d in deltas.items()),
+              flush=True)
+
+    out_root.mkdir(parents=True, exist_ok=True)
+    payload = {"tasks": tasks, "limit": args.limit, "device": args.device,
+               "lm_eval_version": base_results["lm_eval_version"], "arms": rows}
+    (out_root / "summary.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2),
+                                           encoding="utf-8")
+    print(f"written {out_root / 'summary.json'}")
+
+
+if __name__ == "__main__":
+    main()
