@@ -33,6 +33,10 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=200)
     parser.add_argument("--batch-size", default="8")
     parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--gen-kwargs", default="max_new_tokens=1024",
+                        help="generation kwargs passed to the harness. The harness default is 256 "
+                             "tokens, which truncates a reasoning model before it reaches the answer; "
+                             "the same value is used for every arm.")
     parser.add_argument("--out", default=None)
     args = parser.parse_args()
 
@@ -40,9 +44,12 @@ def main() -> None:
     out_root = Path(args.out or f"reports/capability-arms-{args.base.split('/')[-1]}")
     arms = [a.split("=", 1) for a in args.arm]
 
+    gen_kwargs = args.gen_kwargs.split()
+    extra = ["--gen_kwargs", *gen_kwargs] if gen_kwargs else None
+
     def run(path: str, tag: str):
         return run_lm_eval(path, out_root / tag, tasks=tasks, limit=args.limit,
-                           batch_size=args.batch_size,
+                           batch_size=args.batch_size, extra_args=extra,
                            model_args=f"pretrained={path},dtype=bfloat16,device={args.device}")
 
     base_results = run(args.base, "base")

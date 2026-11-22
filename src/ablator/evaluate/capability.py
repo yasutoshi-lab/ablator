@@ -43,6 +43,7 @@ def run_lm_eval(
     model_args: str | None = None,
     batch_size: str = "auto",
     limit: int | None = None,
+    extra_args: list[str] | None = None,
 ) -> dict[str, Any]:
     """Launch lm-evaluation-harness as an external process and ingest its JSON.
 
@@ -67,6 +68,8 @@ def run_lm_eval(
         "--output_path", str(results_path),
         "--log_samples",
     ]
+    if extra_args:
+        cmd += list(extra_args)
     if limit is not None:
         cmd += ["--limit", str(limit)]
 

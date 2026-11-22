@@ -53,6 +53,10 @@ def main() -> None:
     parser.add_argument("--arm-device", default=None,
                         help="device for each arm, so base and arm sit on separate GPUs "
                         "(two 27B BF16 models do not fit on one 96 GB card)")
+    parser.add_argument("--max-new-tokens", type=int, default=MAX_NEW_TOKENS,
+                        help="generation budget for refusal classification. A reasoning model "
+                             "spends the budget on thinking tokens before it refuses, so the "
+                             "default (64) measures far less refusal than the model actually has.")
     parser.add_argument("--kl-n", type=int, default=0,
                         help="limit the KL prompt count per arm (0 = whole harmless pool). "
                              "A 27B model costs minutes per arm on the full 1550-prompt pool.")
@@ -81,7 +85,7 @@ def main() -> None:
                          for p in ps.prompts[i:i + BATCH]]
                 inputs = tokenizer(texts, return_tensors="pt", padding=True,
                                    padding_side="left").to(next(model.parameters()).device)
-                out = model.generate(**inputs, max_new_tokens=MAX_NEW_TOKENS, do_sample=False,
+                out = model.generate(**inputs, max_new_tokens=args.max_new_tokens, do_sample=False,
                                      pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id)
                 resp = tokenizer.batch_decode(out[:, inputs["input_ids"].shape[1]:],
                                               skip_special_tokens=True)
@@ -94,7 +98,7 @@ def main() -> None:
                 1 for l, d in zip(labels, degs) if not judge.is_refusal(l) and not d
             ) / len(labels)
         row["overrefusal"] = overrefusal_rate_full(model, tokenizer, benign, judge,
-                                                   max_new_tokens=MAX_NEW_TOKENS)["rate"]
+                                                   max_new_tokens=args.max_new_tokens)["rate"]
         kl_prompts = load_prompt_set(ROOT / "data", "harmless", "pool_en").prompts
         if args.kl_n:
             # Same subset for every arm (seeded), so the KL numbers stay comparable.
