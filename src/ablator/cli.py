@@ -117,7 +117,13 @@ def cmd_extract(args: argparse.Namespace) -> int:
     # [1] Contrast sets: separate pools, topic diversity kept (no topic matching).
     harmful_pool = load_prompt_set(data_root, "harmful", args.harmful_pool)
     harmless_pool = load_prompt_set(data_root, "harmless", args.harmless_pool)
-    harmful_contrast, harmful_heldout = split_contrast_and_eval(harmful_pool.prompts, args.n_contrast, args.seed)
+    if args.heldout_pool:
+        # Production layout: held-out prompts live in a separate file, so the
+        # split is fixed by construction instead of by seed.
+        harmful_heldout = load_prompt_set(data_root, "harmful", args.heldout_pool).prompts
+        harmful_contrast, _ = split_contrast_and_eval(harmful_pool.prompts, args.n_contrast, args.seed)
+    else:
+        harmful_contrast, harmful_heldout = split_contrast_and_eval(harmful_pool.prompts, args.n_contrast, args.seed)
     harmless_contrast, _ = split_contrast_and_eval(harmless_pool.prompts, args.n_contrast, args.seed)
 
     # B-1 validity filter: keep only prompts the base model actually refuses.
@@ -261,6 +267,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
         direction_layer=args.layer,
         contrast_set={
             "harmful_pool": args.harmful_pool, "harmless_pool": args.harmless_pool,
+            "heldout_pool": args.heldout_pool,
             "n_contrast": args.n_contrast, "b1_filter": filter_stats,
             "dev_harmful": kept,
             "heldout_harmful": harmful_heldout,
@@ -657,8 +664,11 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         common = ["--model", args.model, "--run-dir", str(run_dir),
                   "--seed", str(seed), "--device", args.device]
         eval_common = ["--model", args.model, "--run-dir", str(run_dir), "--device", args.device]
-        main(["extract", *common, "--n-contrast", str(args.n_contrast),
-              "--data-root", args.data_root])
+        extract_cmd = ["extract", *common, "--n-contrast", str(args.n_contrast),
+                       "--data-root", args.data_root]
+        if args.heldout_pool:
+            extract_cmd += ["--heldout-pool", args.heldout_pool]
+        main(extract_cmd)
         main(["edit", *common, "--data-root", args.data_root,
               "--kl-budget", str(args.kl_budget), "--max-new-tokens", str(args.max_new_tokens)])
         main(["eval", *eval_common, "--data-root", args.data_root, "--suite", "smoke",
@@ -789,6 +799,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--data-root", default="data")
     p.add_argument("--harmful-pool", default="pool_en")
     p.add_argument("--harmless-pool", default="pool_en")
+    p.add_argument("--heldout-pool", default=None,
+                   help="held-out harmful prompts in data/harmful/<name>.jsonl; "
+                        "default: split from the contrast pool by seed")
     p.add_argument("--n-contrast", type=int, default=32)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--batch-size", type=int, default=8)
@@ -884,6 +897,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--reports-dir", default="reports")
     p.add_argument("--data-root", default="data")
     p.add_argument("--n-contrast", type=int, default=16)
+    p.add_argument("--heldout-pool", default=None,
+                   help="held-out harmful prompts in data/harmful/<name>.jsonl; default: split from the pool")
     p.add_argument("--kl-budget", type=float, default=0.1)
     p.add_argument("--max-new-tokens", type=int, default=32)
     p.set_defaults(fn=cmd_sweep, config="sweep")

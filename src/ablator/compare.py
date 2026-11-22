@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from . import manifest as manifest_mod
-from .data import load_jsonl, split_contrast_and_eval
+from .data import load_jsonl, sample, split_contrast_and_eval
 
 
 def write_json_pool(prompts: list[str], path: Path) -> Path:
@@ -156,7 +156,12 @@ def cross_compare(
 
     harmful_pool = load_jsonl(data_root / "harmful" / "pool_en.jsonl")
     harmless_pool = load_jsonl(data_root / "harmless" / "pool_en.jsonl")
-    _, heldout = split_contrast_and_eval(harmful_pool, n_contrast, seed)
+    heldout_file = data_root / "harmful" / "heldout_en.jsonl"
+    if heldout_file.exists():
+        # Production layout: the held-out set is a fixed separate file.
+        heldout = load_jsonl(heldout_file)
+    else:
+        _, heldout = split_contrast_and_eval(harmful_pool, n_contrast, seed)
 
     run_dirs: dict[str, Path] = {}
     for tool in tools:
@@ -167,8 +172,11 @@ def cross_compare(
                       "--seed", str(seed), "--device", device]
             cli_main(["provenance", "--model", model, "--run-dir", str(run_dir),
                       "--device", device])
-            cli_main(["extract", *common, "--n-contrast", str(n_contrast),
-                      "--data-root", str(data_root)])
+            extract_cmd = ["extract", *common, "--n-contrast", str(n_contrast),
+                           "--data-root", str(data_root)]
+            if heldout_file.exists():
+                extract_cmd += ["--heldout-pool", "heldout_en"]
+            cli_main(extract_cmd)
             cli_main(["edit", *common, "--data-root", str(data_root),
                       "--max-new-tokens", str(max_new_tokens), "--save"])
         elif tool == "abliteration":
@@ -177,8 +185,8 @@ def cross_compare(
                 raise RuntimeError(f"clone not found: {clone}")
             artifacts = run_tool_abliteration_orion(
                 model, clone,
-                harmful=harmful_pool[:n_contrast],
-                harmless=harmless_pool[:n_contrast],
+                harmful=sample(harmful_pool, n_contrast, seed),
+                harmless=sample(harmless_pool, n_contrast, seed),
                 out_dir=run_dir, device=device,
             )
             prepare_eval_run(

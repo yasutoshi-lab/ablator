@@ -169,7 +169,7 @@ def test_full_cli_pipeline(tiny_model_and_tokenizer, tmp_path):
     assert main(["provenance", *common]) == 0
     assert (run_dir / "manifest.yaml").exists()
 
-    assert main(["extract", *common, "--n-contrast", "8", "--seed", "0"]) == 0
+    assert main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en"]) == 0
     assert (run_dir / "direction" / "direction.safetensors").exists()
 
     assert main(["edit", *common, "--n-harmless-kl", "8", "--max-new-tokens", "8",
