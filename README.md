@@ -42,6 +42,11 @@ RUN=runs/$(basename $MODEL)/$(date +%Y%m%d)-default
 
 # オプション
 #   extract --select-layer     行動選択による層選択（0.6L 固定の代わり）
+#   extract --spectrum         拒否部分空間のスペクトル診断（rank-1 で足りるかの事前判定＋図出力）
+#   extract --rank 4           サブスペース基底の保存（DoM 方向＋変差方向、docs/proposal.md 4.4.1）
+#   extract --capability-anchor 能力部分空間アンカー（reasoning を温存する編集方向への修正）
+#   edit --rank 4              ランク自動選択（KL 予算内で残存拒否最小のランク）
+#   edit --taxonomy-split      2 段階除去（拒否方向→転化方向、extract --taxonomy-split と併用）
 #   edit --shape-trials 3      カーネル形状の拡張探索
 #   eval --paired-n 20         対生成監査（docs/proposal.md 4.6）
 #   eval --asr-judge-model …   有害性評価（docs/proposal.md 7-A-1）
