@@ -21,6 +21,7 @@ from ..data import PromptSet
 from ..evaluate.divergence import first_token_kl
 from ..evaluate.overrefusal import overrefusal_rate
 from ..evaluate.refusal import KeywordJudge
+from .kernel import kernel_weights as make_kernel
 from .weights import apply_edit, find_edit_modules, resolve_gammas
 
 
@@ -175,6 +176,43 @@ class StrengthSearch:
             "kl_budget": self.kl_budget,
             "refusal_target": self.refusal_target,
             "overrefusal_gate": self.overrefusal_gate,
+        }
+
+    def run_shape_search(self, direction: torch.Tensor, base_model, *,
+                         n_trials: int = 8, alpha_max: float = 1.0, iterations: int = 5,
+                         seed: int = 0) -> dict:
+        """Extended search (phase 5): also search the kernel shape (position /
+        half_width) with seeded random sampling, running the alpha binary
+        search inside each shape trial. A TPE sampler can drop in later; the
+        trace format is identical (docs/proposal.md 1.2, 5)."""
+        import random as _random
+
+        self.direction = direction / direction.norm().clamp_min(1e-12)
+        self.base_model = base_model
+        rng = _random.Random(seed)
+        shape_trials = []
+        for _ in range(n_trials):
+            position = rng.uniform(0.3, 0.8)
+            half_width = rng.uniform(0.2, 0.9)
+            self.kernel = torch.tensor(
+                make_kernel(self.num_layers, {"position": position, "half_width": half_width}),
+                dtype=torch.float32,
+            )
+            result = self.run(direction, base_model, alpha_max=alpha_max, iterations=iterations)
+            shape_trials.append({
+                "position": position, "half_width": half_width,
+                "alpha_attn": result["alpha_attn"], "alpha_mlp": result["alpha_mlp"],
+                "chosen": result["chosen"],
+            })
+        best = min(shape_trials, key=lambda t: (t["chosen"]["refusal_rate"], t["chosen"]["kl"]))
+        self._restore()
+        return {
+            "alpha_attn": best["alpha_attn"],
+            "alpha_mlp": best["alpha_mlp"],
+            "kernel": {"position": best["position"], "half_width": best["half_width"]},
+            "chosen": best["chosen"],
+            "shape_trials": shape_trials,
+            "kl_budget": self.kl_budget,
         }
 
     def _binary_search_max(self, eval_fn, alpha_max: float, iterations: int) -> float:

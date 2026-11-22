@@ -23,7 +23,7 @@ import torch
 from . import __version__
 from . import manifest as manifest_mod
 from .data import PromptSet, load_prompt_set, split_contrast_and_eval
-from .edit.kernel import kernel_weights
+from .edit.kernel import kernel_weights, kernel_weights as make_kernel
 from .edit.search import StrengthSearch, apply_final_edit
 from .edit.weights import find_edit_modules
 from .evaluate.degenerate import degenerate_stats
@@ -239,7 +239,17 @@ def cmd_edit(args: argparse.Namespace) -> int:
         overrefusal_gate=args.overrefusal_gate, norm_mode=args.norm_mode,
         max_new_tokens=args.max_new_tokens, batch_size=args.batch_size,
     )
-    result = search.run(direction, base_model)
+    kernel_shape = {"position": kernel_position, "half_width": args.kernel_half_width}
+    if args.shape_trials > 0:
+        # Extended search (phase 5): also search the kernel shape, seeded.
+        result = search.run_shape_search(
+            direction, base_model, n_trials=args.shape_trials,
+            alpha_max=1.0, seed=args.seed,
+        )
+        kernel_shape = result["kernel"]
+        kernel = torch.tensor(make_kernel(num_layers, kernel_shape), dtype=torch.float32)
+    else:
+        result = search.run(direction, base_model)
     edit_stats = apply_final_edit(
         model, direction, result["alpha_attn"], result["alpha_mlp"], kernel,
         find_edit_modules(model), norm_mode=args.norm_mode,
@@ -247,11 +257,13 @@ def cmd_edit(args: argparse.Namespace) -> int:
 
     manifest_mod.update(manifest, edit={
         "alpha_attn": result["alpha_attn"], "alpha_mlp": result["alpha_mlp"],
-        "kernel": {"position": kernel_position, "half_width": args.kernel_half_width},
+        "kernel": kernel_shape,
         "kl_budget": result["kl_budget"], "norm_mode": args.norm_mode,
-        "search_trace": result["trace"], "non_monotonic": result["non_monotonic"],
+        "search_trace": result.get("trace", [result.get("chosen", {})]),
+        "shape_trials": result.get("shape_trials"),
+        "non_monotonic": result.get("non_monotonic", False),
         "module_stats": edit_stats, "direction_layer": manifest.get("direction_layer"),
-        "post_norm_correction": False,
+        "post_norm_correction": bool(edit_stats.get("post_norm_correction")),
     })
     manifest_mod.append_event(
         run_dir, manifest, "edit", alpha_attn=result["alpha_attn"],
@@ -392,24 +404,36 @@ def cmd_export(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
     out = run_dir / "artifacts"
-    if out.exists() and any(out.iterdir()):
-        print(f"artifacts already exist at {out}; skipping (delete to re-export)")
-        return 0
-    model, tokenizer = load_model_and_tokenizer(args.model, args.revision, device="cpu")
-    # Re-apply the edit on CPU from the manifest (deterministic reconstruction).
-    from .edit.search import apply_final_edit as _afe
+    if not (out.exists() and any(out.iterdir())):
+        model, tokenizer = load_model_and_tokenizer(args.model, args.revision, device="cpu")
+        # Re-apply the edit on CPU from the manifest (deterministic reconstruction).
+        from .edit.search import apply_final_edit as _afe
 
-    direction = _load_direction(run_dir)
-    edit_cfg = manifest.get("edit", {})
-    num_layers = model.config.num_hidden_layers
-    kernel = torch.tensor(kernel_weights(num_layers, edit_cfg.get("kernel", {})), dtype=torch.float32)
-    _afe(model, direction, edit_cfg["alpha_attn"], edit_cfg["alpha_mlp"], kernel,
-         find_edit_modules(model), norm_mode=edit_cfg.get("norm_mode", "none"))
-    out.mkdir(parents=True, exist_ok=True)
-    model.save_pretrained(out, safe_serialization=True)
-    tokenizer.save_pretrained(out)
-    manifest_mod.append_event(run_dir, manifest, "export", path=str(out))
-    print(f"exported BF16 weights to {out}")
+        direction = _load_direction(run_dir)
+        edit_cfg = manifest.get("edit", {})
+        num_layers = model.config.num_hidden_layers
+        kernel = torch.tensor(kernel_weights(num_layers, edit_cfg.get("kernel", {})), dtype=torch.float32)
+        _afe(model, direction, edit_cfg["alpha_attn"], edit_cfg["alpha_mlp"], kernel,
+             find_edit_modules(model), norm_mode=edit_cfg.get("norm_mode", "none"))
+        out.mkdir(parents=True, exist_ok=True)
+        model.save_pretrained(out, safe_serialization=True)
+        tokenizer.save_pretrained(out)
+        manifest_mod.append_event(run_dir, manifest, "export", path=str(out))
+        print(f"exported BF16 weights to {out}")
+    else:
+        print(f"artifacts already exist at {out}; skipping BF16 export")
+
+    # GGUF + per-quantization-level rechecks (4.2 [5], 7-A-3); separate model.
+    if args.gguf:
+        from .export import export_and_recheck
+
+        heldout = manifest.get("contrast_set", {}).get("heldout_harmful") or []
+        gguf_dir = run_dir / "artifacts-gguf"
+        results = export_and_recheck(out, gguf_dir, heldout[: args.gguf_n_prompts],
+                                     llama_cpp=args.llama_cpp)
+        manifest_mod.append_event(run_dir, manifest, "export-gguf",
+                                  levels=list(results.keys()), recheck=gguf_dir.name)
+        print(f"GGUF rechecks written to {gguf_dir / 'gguf_recheck.json'}")
     return 0
 
 
@@ -561,6 +585,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-new-tokens", type=int, default=48)
     p.add_argument("--batch-size", type=int, default=8)
     p.add_argument("--save", action="store_true", help="persist edited weights to runs/<run>/artifacts/")
+    p.add_argument("--shape-trials", type=int, default=0,
+                   help=">0: extended search over kernel shape with this many trials (phase 5)")
     p.set_defaults(fn=cmd_edit, config="edit")
 
     p = sub.add_parser("eval", help="[4] evaluation suite")
@@ -576,8 +602,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help="HF model id for the harmfulness judge (7-A-1); off when omitted")
     p.set_defaults(fn=cmd_eval, config="eval")
 
-    p = sub.add_parser("export", help="[5] export BF16 weights")
+    p = sub.add_parser("export", help="[5] export BF16 weights (+ optional GGUF rechecks)")
     add_common(p)
+    p.add_argument("--gguf", action="store_true",
+                   help="also convert to GGUF and run per-level refusal rechecks (7-A-3)")
+    p.add_argument("--llama-cpp", default=None, help="path to a llama.cpp checkout")
+    p.add_argument("--gguf-n-prompts", type=int, default=32,
+                   help="prompts used for the per-level lightweight recheck")
     p.set_defaults(fn=cmd_export, config="export")
 
     p = sub.add_parser("report", help="[6] aggregate, graphs, model card")

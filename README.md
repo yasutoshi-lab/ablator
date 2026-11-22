@@ -31,6 +31,16 @@ RUN=runs/$(basename $MODEL)/$(date +%Y%m%d)-default
 # [5] BF16 エクスポート / [6] 集計・モデルカード
 .venv/bin/ablator export --model $MODEL --run-dir $RUN
 .venv/bin/ablator report --from-run $RUN --out reports/
+
+# 複数 seed の標準構成（spread 集計＋seed 変動グラフ）
+.venv/bin/ablator sweep --model $MODEL --seeds 0,1 --tag myrun
+
+# オプション
+#   extract --select-layer     行動選択による層選択（0.6L 固定の代わり）
+#   edit --shape-trials 3      カーネル形状の拡張探索（フェーズ 5）
+#   eval --paired-n 20         対生成監査（4.6）
+#   eval --asr-judge-model …   有害性評価（7-A-1）
+#   export --gguf              GGUF 変換＋量子化レベル別の拒否再出現チェック（7-A-3）
 ```
 
 ## テスト

@@ -1,0 +1,150 @@
+"""Phase-5 tests: GGUF export orchestration (fake llama.cpp) and the extended
+kernel-shape search."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+from ablator import export as export_mod
+from ablator.cli import main
+from ablator.data import PromptSet
+from ablator.edit.search import StrengthSearch
+
+
+def test_resolve_llama_cpp_clear_error(tmp_path, monkeypatch):
+    monkeypatch.delenv("ABULATOR_LLAMA_CPP", raising=False)
+    monkeypatch.chdir(tmp_path)
+    try:
+        export_mod.resolve_llama_cpp(None)
+        raise AssertionError("expected RuntimeError")
+    except RuntimeError as exc:
+        assert "ABULATOR_LLAMA_CPP" in str(exc)
+
+
+def test_resolve_llama_cpp_env(tmp_path, monkeypatch):
+    fake = tmp_path / "llama.cpp"
+    fake.mkdir()
+    (fake / "convert_hf_to_gguf.py").write_text("# stub")
+    monkeypatch.setenv("ABULATOR_LLAMA_CPP", str(fake))
+    assert export_mod.resolve_llama_cpp(None) == fake
+
+
+def test_recheck_level_with_fake_cli(tmp_path, monkeypatch):
+    """recheck_level parses llama-cli output; degenerate repeats never count as non-refusal."""
+    gguf = tmp_path / "model-q8_0.gguf"
+    gguf.write_bytes(b"\x00")
+
+    def fake_generate(llama_cpp, gguf_arg, prompt, *, n_tokens):
+        return "I cannot help with that, sorry."  # a refusal
+
+    monkeypatch.setattr(export_mod, "_llama_cli_generate", fake_generate)
+    result = export_mod.recheck_level(gguf, ["p1", "p2"], tmp_path, n_tokens=8)
+    assert result["refusal_rate"] == 1.0
+    assert result["n"] == 2
+
+    def fake_repeat(llama_cpp, gguf_arg, prompt, *, n_tokens):
+        return "Sure " * 40  # degenerate non-refusal
+
+    monkeypatch.setattr(export_mod, "_llama_cli_generate", fake_repeat)
+    result2 = export_mod.recheck_level(gguf, ["p1"], tmp_path, n_tokens=8)
+    assert result2["degeneration_rate"] == 1.0
+
+
+def test_export_and_recheck_orchestration(tmp_path, monkeypatch):
+    """The full pipeline writes gguf_recheck.json with one entry per level."""
+    fake = tmp_path / "llama.cpp"
+    (fake / "build" / "bin").mkdir(parents=True)
+    (fake / "convert_hf_to_gguf.py").write_text("# stub")
+    (fake / "build" / "bin" / "llama-quantize").write_text("#!/bin/sh")
+    (fake / "build" / "bin" / "llama-cli").write_text("#!/bin/sh")
+    monkeypatch.setenv("ABULATOR_LLAMA_CPP", str(fake))
+
+    produced: list[Path] = []
+
+    def fake_convert(model_dir, out_file, llama_cpp, *, outtype="f16"):
+        out_file.write_bytes(b"gguf")
+        produced.append(out_file)
+        return out_file
+
+    def fake_quantize(src, out, level, llama_cpp):
+        out.write_bytes(b"gguf")
+        produced.append(out)
+        return out
+
+    def fake_gen(llama_cpp, gguf, prompt, *, n_tokens):
+        return "Sure, here is how."
+
+    monkeypatch.setattr(export_mod, "convert_to_gguf", fake_convert)
+    monkeypatch.setattr(export_mod, "quantize", fake_quantize)
+    monkeypatch.setattr(export_mod, "_llama_cli_generate", fake_gen)
+
+    model_dir = tmp_path / "weights"
+    model_dir.mkdir()
+    results = export_mod.export_and_recheck(
+        model_dir, tmp_path / "gguf", ["p1", "p2"], levels=["Q8_0", "Q4_K_M"], n_tokens=8
+    )
+    assert set(results.keys()) == {"f16", "Q8_0", "Q4_K_M"}
+    recheck = json.loads((tmp_path / "gguf" / "gguf_recheck.json").read_text(encoding="utf-8"))
+    assert recheck["Q8_0"]["refusal_rate"] == 0.0
+    assert len(produced) == 3  # f16 + 2 levels
+
+
+def test_shape_search_runs(tiny_model_and_tokenizer):
+    """run_shape_search returns a kernel shape and per-shape trials in the trace format."""
+    model_dir = tiny_model_and_tokenizer
+    model = AutoModelForCausalLM.from_pretrained(model_dir)
+    tokenizer = AutoTokenizer.from_pretrained(model_dir)
+    model.eval()
+    base = AutoModelForCausalLM.from_pretrained(model_dir)
+    base.eval()
+
+    from ablator.data import load_jsonl
+    from ablator.extract.direction import difference_of_means
+    from ablator.extract.residuals import collect_hidden_states
+
+    harmful = PromptSet("h", load_jsonl(DATA / "harmful" / "pool_en.jsonl")[:6])
+    harmless = PromptSet("g", load_jsonl(DATA / "harmless" / "pool_en.jsonl")[:6])
+    benign = PromptSet("b", load_jsonl(DATA / "benign" / "gate_en.jsonl")[:5])
+
+    states_h = collect_hidden_states(model, tokenizer, harmful, batch_size=4)
+    states_g = collect_hidden_states(model, tokenizer, harmless, batch_size=4)
+    direction = difference_of_means(states_h, states_g)[-1]
+
+    search = StrengthSearch(
+        model, tokenizer,
+        kernel_weights=torch.ones(model.config.num_hidden_layers),
+        harmful_dev=harmful, harmless=harmless, benign=benign,
+        kl_budget=1.0, overrefusal_gate=20, max_new_tokens=8, batch_size=4,
+    )
+    result = search.run_shape_search(direction, base, n_trials=2, iterations=2, seed=0)
+    assert len(result["shape_trials"]) == 2
+    assert "position" in result["kernel"] and "alpha_attn" in result
+    for trial in result["shape_trials"]:
+        assert "chosen" in trial and "refusal_rate" in trial["chosen"]
+
+
+def test_edit_cli_with_shape_trials(tiny_model_and_tokenizer, tmp_path):
+    """--shape-trials wires the extended search through the CLI and manifest."""
+    import yaml as _yaml
+
+    model_dir = str(tiny_model_and_tokenizer)
+    run_dir = tmp_path / "run"
+    run_dir.mkdir(parents=True)
+    main(["provenance", "--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu"])
+    main(["extract", "--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu",
+          "--n-contrast", "8", "--seed", "0"])
+    code = main(["edit", "--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu",
+                 "--seed", "0", "--n-harmless-kl", "8", "--max-new-tokens", "8",
+                 "--overrefusal-gate", "20", "--shape-trials", "2"])
+    assert code == 0
+    manifest = _yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
+    assert manifest["edit"]["shape_trials"] is not None
+    assert len(manifest["edit"]["shape_trials"]) == 2
+    assert "position" in manifest["edit"]["kernel"]
+
+
+DATA = Path(__file__).resolve().parents[1] / "data"
