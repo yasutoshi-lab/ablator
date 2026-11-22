@@ -168,6 +168,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
               f"kl={sel['scores'][selected_layer]['kl']:.4f})")
 
     direction = chosen[selected_layer + 1] if selected_layer is not None else chosen[int(num_layers * 0.6) + 1]
+    direction_layer_used = selected_layer if selected_layer is not None else int(num_layers * 0.6)
 
     geometry = {
         "direction_layer_used": selected_layer,
@@ -177,6 +178,22 @@ def cmd_extract(args: argparse.Namespace) -> int:
         "b1_filter": filter_stats,
         "orthogonalize": bool(args.orthogonalize),
     }
+
+    # Subspace spectrum diagnosis: is rank-1 enough, and if not, what rank?
+    if args.spectrum:
+        from .extract.spectrum import difference_spectrum, plot_spectrum, save_spectrum, summarize_spectrum
+
+        spectrum = difference_spectrum(harmful_states, harmless_states)
+        summary = summarize_spectrum(spectrum, direction_layer_used + 1)
+        plot_spectrum(spectrum, run_dir / "diagnostics" / "spectrum.png",
+                      layer=direction_layer_used + 1)
+        save_spectrum(spectrum, summary, run_dir)
+        geometry["spectrum"] = summary
+        verdict = "rank-1 sufficient" if summary["rank1_sufficient"] else \
+                  f"subspace suggested (r90={summary['rank_energy_90']})"
+        print(f"spectrum: effective_rank={summary['effective_rank']}, "
+              f"sigma2/sigma1={summary['sigma2_over_sigma1']} -> {verdict}")
+
     _save_direction(run_dir, direction.cpu(), geometry)
 
     manifest_mod.update(
@@ -658,8 +675,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--batch-size", type=int, default=8)
     p.add_argument("--layer", type=int, default=None,
                    help="residual-stream layer the direction is taken from (default: 0.6 L)")
-    p.add_argument("--select-layer", action="store_true",
-                   help="choose the layer behaviorally via single-layer interventions (4.2 [2])")
+    p.add_argument("--select-layer", action="store_true",                   help="choose the layer behaviorally via single-layer interventions (4.2 [2])")
+    p.add_argument("--spectrum", action="store_true",
+                   help="diagnose the refusal-subspace spectrum (rank-1 sufficiency) and plot it")
     p.add_argument("--max-new-tokens", type=int, default=24)
     p.add_argument("--orthogonalize", dest="orthogonalize", action="store_true", default=True)
     p.add_argument("--no-orthogonalize", dest="orthogonalize", action="store_false")
