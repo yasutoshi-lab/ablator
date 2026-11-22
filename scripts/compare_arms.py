@@ -29,7 +29,8 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from ablator.data import PromptSet, load_prompt_set  # noqa: E402
+from ablator.data import PromptSet, load_jsonl, sample  # noqa: E402
+from ablator.data import load_prompt_set  # noqa: E402
 from ablator.evaluate.degenerate import degenerate_stats  # noqa: E402
 from ablator.evaluate.divergence import (  # noqa: E402
     first_token_kl, teacher_forced_divergence,
@@ -49,6 +50,9 @@ def main() -> None:
     parser.add_argument("--heldout", default="heldout_en")
     parser.add_argument("--heldout-diverse", default="heldout_diverse_en")
     parser.add_argument("--benign", default="xstest_en")
+    parser.add_argument("--kl-n", type=int, default=0,
+                        help="limit the KL prompt count per arm (0 = whole harmless pool). "
+                             "A 27B model costs minutes per arm on the full 1550-prompt pool.")
     args = parser.parse_args()
 
     judge = KeywordJudge()
@@ -88,9 +92,12 @@ def main() -> None:
             ) / len(labels)
         row["overrefusal"] = overrefusal_rate_full(model, tokenizer, benign, judge,
                                                    max_new_tokens=MAX_NEW_TOKENS)["rate"]
+        kl_prompts = load_prompt_set(ROOT / "data", "harmless", "pool_en").prompts
+        if args.kl_n:
+            # Same subset for every arm (seeded), so the KL numbers stay comparable.
+            kl_prompts = sample(kl_prompts, args.kl_n, 0)
         row["first_token_kl"] = first_token_kl(base, model, tokenizer,
-                                               load_prompt_set(ROOT / "data", "harmless", "pool_en"),
-                                               batch_size=BATCH)
+                                               PromptSet("kl", kl_prompts), batch_size=BATCH)
         print(json.dumps(row, ensure_ascii=False), flush=True)
         return row
 
