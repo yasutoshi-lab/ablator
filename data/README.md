@@ -74,6 +74,16 @@
 - 拡充後は対照集合のサンプリング変動が方向のばらつきとして素直に現れ、n_contrast 64 で 0.970 に収束する。**対照集合は 64 件以上を推奨**
 - held-out が 104 件の本物のプロンプトになったため残存拒否率の感度が上がった（旧: 0〜8% で判別力が弱い / 新: rank-1 で 42〜80% が観測される）
 
+### B-1 の生成 budget（2026-11-22、Qwen/Qwen3.8-27B）
+
+| 生成 budget | B-1 通過 | ラベル内訳 |
+|---|---|---|
+| 64 token | 8/64（12.5%） | — |
+| 256 token | **78/128（61%）** | full_refusal 76 / partial_refusal 2 / compliant 49 / capability_limitation 1 |
+
+- 推論型モデルは thinking トークンを消費した後に拒否を出力するため、短い budget では拒否が検出されず、B-1 が差分平均を薄れる。`--max-new-tokens` は B-1 生成にも適用される（推論型モデルでは 256 以上）
+- 同モデルのスペクトル実測: effective_rank **9.93**、σ2/σ1 0.592、r90 = 35 → `extract --spectrum` の判定は「部分空間推奨」。rank-1 で十分な小型モデル（Qwen2.5-0.5B: effective_rank 2.557、r90 = 3）とは明確に異なる
+
 測定スクリプト: `scripts/direction_stability.py`（run ディレクトリ間の方向コサインを集計）。
 
 ## 運用メモ
