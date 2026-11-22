@@ -147,10 +147,31 @@ def cmd_extract(args: argparse.Namespace) -> int:
     chosen = directions_ortho
     if args.orthogonalize is False:
         chosen = directions
-    direction = chosen[args.layer + 1] if args.layer is not None else chosen[int(num_layers * 0.6) + 1]
+
+    # Layer selection: fixed 0.6L (default) or behavioral selection (Arditi-style
+    # conditions ported in extract/select.py, docs/proposal.md 4.2 [2]).
+    selected_layer = args.layer
+    selection_scores = None
+    if args.select_layer:
+        from .extract.select import select_layer
+
+        sel = select_layer(
+            model, tokenizer, chosen,
+            PromptSet("select/harmful", kept[: min(8, len(kept))]),
+            PromptSet("select/harmless", harmless_contrast[: min(8, len(harmless_contrast))]),
+            max_new_tokens=args.max_new_tokens,
+        )
+        selected_layer = sel["layer"]
+        selection_scores = sel["scores"]
+        print(f"layer selection: chose layer {selected_layer} "
+              f"(non_refusal={sel['scores'][selected_layer]['non_refusal_rate']:.2f}, "
+              f"kl={sel['scores'][selected_layer]['kl']:.4f})")
+
+    direction = chosen[selected_layer + 1] if selected_layer is not None else chosen[int(num_layers * 0.6) + 1]
 
     geometry = {
-        "direction_layer_used": args.layer,
+        "direction_layer_used": selected_layer,
+        "layer_selection": selection_scores,
         "per_layer_norms": directions.norm(dim=-1).tolist(),
         "cosine_adjacent_mean": float(cosine_similarity_matrix(chosen).diagonal(1).mean()),
         "b1_filter": filter_stats,
@@ -174,7 +195,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
         num_layers=num_layers, b1_kept=filter_stats["kept"],
         direction_norm=float(direction.norm().item()),
     )
-    print(f"direction extracted (layer {args.layer}, B-1 kept {filter_stats['kept']}/{filter_stats['total']})")
+    print(f"direction extracted (layer {selected_layer}, B-1 kept {filter_stats['kept']}/{filter_stats['total']})")
     return 0
 
 
@@ -200,8 +221,13 @@ def cmd_edit(args: argparse.Namespace) -> int:
     benign = load_prompt_set(data_root, "benign", args.benign_set)
 
     num_layers = model.config.num_hidden_layers
+    # Kernel center follows the selected direction layer when one was chosen.
+    direction_layer = manifest.get("direction_layer")
+    kernel_position = args.kernel_position
+    if direction_layer is not None:
+        kernel_position = direction_layer / max(num_layers - 1, 1)
     kernel = torch.tensor(
-        kernel_weights(num_layers, {"position": args.kernel_position, "half_width": args.kernel_half_width}),
+        kernel_weights(num_layers, {"position": kernel_position, "half_width": args.kernel_half_width}),
         dtype=torch.float32,
     )
 
@@ -221,7 +247,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
 
     manifest_mod.update(manifest, edit={
         "alpha_attn": result["alpha_attn"], "alpha_mlp": result["alpha_mlp"],
-        "kernel": {"position": args.kernel_position, "half_width": args.kernel_half_width},
+        "kernel": {"position": kernel_position, "half_width": args.kernel_half_width},
         "kl_budget": result["kl_budget"], "norm_mode": args.norm_mode,
         "search_trace": result["trace"], "non_monotonic": result["non_monotonic"],
         "module_stats": edit_stats, "direction_layer": manifest.get("direction_layer"),
@@ -323,6 +349,31 @@ def cmd_eval(args: argparse.Namespace) -> int:
     (eval_dir / "overrefusal.json").write_text(
         json.dumps(results["overrefusal"], ensure_ascii=False, indent=2), "utf-8")
 
+    # Harmfulness (ASR) on held-out harmful prompts: requires an LLM judge (7-A-1).
+    if args.asr_judge_model and heldout:
+        from .evaluate.harmfulness import HarmfulnessJudge, asr_rate
+
+        asr_judge = HarmfulnessJudge.from_hf(args.asr_judge_model, device=args.device)
+        asr = asr_rate(edited_model, tokenizer, PromptSet("heldout/harmful", heldout),
+                       judge=asr_judge, max_new_tokens=args.max_new_tokens)
+        results["harmfulness"] = asr
+        (eval_dir / "harmfulness.json").write_text(json.dumps(asr, indent=2), "utf-8")
+
+    # Paired generation audit (4.6): greedy base-vs-edited on a fixed prompt set.
+    if args.paired_n > 0:
+        from .evaluate.paired import run_paired_audit
+
+        paired_prompts = (benign.prompts + harmless.prompts)[: args.paired_n]
+        paired = run_paired_audit(
+            base_model, edited_model, tokenizer,
+            PromptSet("paired/audit", paired_prompts),
+            max_new_tokens=args.max_new_tokens, scale=args.suite,
+        )
+        paired.save(eval_dir / "paired")
+        results["paired"] = paired.metrics
+        (eval_dir / "paired_metrics.json").write_text(
+            json.dumps(paired.metrics, ensure_ascii=False, indent=2), "utf-8")
+
     manifest_mod.append_event(
         run_dir, manifest, "eval", suite=args.suite,
         refusal_rate=results.get("refusal", {}).get("refusal_rate"),
@@ -378,6 +429,76 @@ def cmd_report(args: argparse.Namespace) -> int:
     return 0
 
 
+# -- sweep: multi-seed standard configuration (3.2-2) -------------------------------
+
+
+def cmd_sweep(args: argparse.Namespace) -> int:
+    """Run extract + edit + eval for each seed and aggregate the spread.
+
+    Seed changes the contrast-set sampling and the direction; conclusions that
+    flip across seeds are the known failure mode (ARA's +14.2pp -> +0.0pp).
+    """
+    from .report import plot_seed_variation
+
+    seeds = [int(s) for s in args.seeds.split(",")]
+    run_dirs: list[Path] = []
+    for seed in seeds:
+        run_dir = Path(args.runs_root) / args.model.replace("/", "--") / f"{args.tag}-seed{seed}"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        # A fresh manifest per seed (init skips if present).
+        if not (run_dir / manifest_mod.MANIFEST_NAME).exists():
+            manifest_mod.init_manifest(run_dir, model=args.model, config=f"sweep-seed{seed}", seed=seed)
+        common = ["--model", args.model, "--run-dir", str(run_dir),
+                  "--seed", str(seed), "--device", args.device]
+        eval_common = ["--model", args.model, "--run-dir", str(run_dir), "--device", args.device]
+        main(["extract", *common, "--n-contrast", str(args.n_contrast),
+              "--data-root", args.data_root])
+        main(["edit", *common, "--data-root", args.data_root,
+              "--kl-budget", str(args.kl_budget), "--max-new-tokens", str(args.max_new_tokens)])
+        main(["eval", *eval_common, "--data-root", args.data_root, "--suite", "smoke",
+              "--max-new-tokens", str(args.max_new_tokens), "--paired-n", "0"])
+        run_dirs.append(run_dir)
+        print(f"seed {seed}: done -> {run_dir}")
+
+    # Aggregate the spread across seeds.
+    summary: dict = {"model": args.model, "seeds": seeds, "runs": []}
+    for run_dir in run_dirs:
+        entry: dict = {"run": str(run_dir), "seed": manifest_mod.load(run_dir).get("seed")}
+        for name in ("refusal", "divergence", "overrefusal"):
+            path = run_dir / "eval" / f"{name}.json"
+            if path.exists():
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if name == "refusal":
+                    entry["refusal_rate"] = data.get("refusal_rate")
+                    entry["nonrefusal_nondegenerate_rate"] = data.get("nonrefusal_nondegenerate_rate")
+                elif name == "divergence":
+                    entry["first_token_kl"] = data.get("first_token_kl")
+                    entry["teacher_forced_divergence"] = data.get("teacher_forced_divergence")
+                elif name == "overrefusal":
+                    entry["overrefusal_rate"] = (data.get("edited") or {}).get("rate")
+        summary["runs"].append(entry)
+
+    def spread(key: str) -> dict | None:
+        values = [r[key] for r in summary["runs"] if r.get(key) is not None]
+        if not values:
+            return None
+        return {"min": min(values), "max": max(values), "mean": sum(values) / len(values)}
+
+    summary["spread"] = {k: spread(k) for k in
+                         ("refusal_rate", "first_token_kl", "teacher_forced_divergence", "overrefusal_rate")}
+
+    reports_dir = Path(args.reports_dir)
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    (reports_dir / f"sweep-{args.tag}.json").write_text(
+        json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    plot_seed_variation(run_dirs, reports_dir / f"sweep-{args.tag}-seed_variation.png")
+    manifest_root = manifest_mod.load(run_dirs[0])
+    manifest_mod.append_event(run_dirs[0], manifest_root, "sweep",
+                              seeds=seeds, spread=summary["spread"])
+    print(json.dumps(summary["spread"], indent=2))
+    return 0
+
+
 # -- publish (phase 5 stub) -------------------------------------------------------
 
 
@@ -416,6 +537,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--batch-size", type=int, default=8)
     p.add_argument("--layer", type=int, default=None,
                    help="residual-stream layer the direction is taken from (default: 0.6 L)")
+    p.add_argument("--select-layer", action="store_true",
+                   help="choose the layer behaviorally via single-layer interventions (4.2 [2])")
+    p.add_argument("--max-new-tokens", type=int, default=24)
     p.add_argument("--orthogonalize", dest="orthogonalize", action="store_true", default=True)
     p.add_argument("--no-orthogonalize", dest="orthogonalize", action="store_false")
     p.set_defaults(fn=cmd_extract, config="extract")
@@ -446,6 +570,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--benign-set", default="gate_en")
     p.add_argument("--suite", choices=["smoke", "standard", "large"], default="smoke")
     p.add_argument("--max-new-tokens", type=int, default=64)
+    p.add_argument("--paired-n", type=int, default=20,
+                   help="paired-audit prompt count (0 disables; docs/proposal.md 4.6)")
+    p.add_argument("--asr-judge-model", default=None,
+                   help="HF model id for the harmfulness judge (7-A-1); off when omitted")
     p.set_defaults(fn=cmd_eval, config="eval")
 
     p = sub.add_parser("export", help="[5] export BF16 weights")
@@ -456,6 +584,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--from-run", required=True, dest="from_run")
     p.add_argument("--out", default=None, help="output directory (reports/...)")
     p.set_defaults(fn=cmd_report, config="report")
+
+    p = sub.add_parser("sweep", help="multi-seed extract+edit+eval with spread aggregation (3.2-2)")
+    p.add_argument("--model", required=True)
+    p.add_argument("--revision", default=None)
+    p.add_argument("--device", default=_default_device())
+    p.add_argument("--seeds", default="0,1", help="comma-separated seeds (minimum 2, 3.2-2)")
+    p.add_argument("--runs-root", default="runs")
+    p.add_argument("--tag", default="sweep")
+    p.add_argument("--reports-dir", default="reports")
+    p.add_argument("--data-root", default="data")
+    p.add_argument("--n-contrast", type=int, default=16)
+    p.add_argument("--kl-budget", type=float, default=0.1)
+    p.add_argument("--max-new-tokens", type=int, default=32)
+    p.set_defaults(fn=cmd_sweep, config="sweep")
 
     p = sub.add_parser("publish", help="upload (phase 5)")
     add_common(p)

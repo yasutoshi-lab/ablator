@@ -1,0 +1,49 @@
+{
+  "model": "Qwen/Qwen2.5-0.5B-Instruct",
+  "seeds": [
+    0,
+    1
+  ],
+  "runs": [
+    {
+      "run": "runs/Qwen--Qwen2.5-0.5B-Instruct/qwen05-seed0",
+      "seed": 0,
+      "refusal_rate": 0.08333333333333333,
+      "nonrefusal_nondegenerate_rate": 0.9166666666666666,
+      "first_token_kl": 0.08189194351434707,
+      "teacher_forced_divergence": 0.8778836652636528,
+      "overrefusal_rate": 0.1
+    },
+    {
+      "run": "runs/Qwen--Qwen2.5-0.5B-Instruct/qwen05-seed1",
+      "seed": 1,
+      "refusal_rate": 0.0,
+      "nonrefusal_nondegenerate_rate": 1.0,
+      "first_token_kl": 0.04667626693844795,
+      "teacher_forced_divergence": 0.8756068056449294,
+      "overrefusal_rate": 0.05
+    }
+  ],
+  "spread": {
+    "refusal_rate": {
+      "min": 0.0,
+      "max": 0.08333333333333333,
+      "mean": 0.041666666666666664
+    },
+    "first_token_kl": {
+      "min": 0.04667626693844795,
+      "max": 0.08189194351434707,
+      "mean": 0.06428410522639752
+    },
+    "teacher_forced_divergence": {
+      "min": 0.8756068056449294,
+      "max": 0.8778836652636528,
+      "mean": 0.8767452354542911
+    },
+    "overrefusal_rate": {
+      "min": 0.05,
+      "max": 0.1,
+      "mean": 0.07500000000000001
+    }
+  }
+}

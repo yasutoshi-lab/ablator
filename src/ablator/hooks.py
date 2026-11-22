@@ -17,13 +17,20 @@ import torch
 
 
 class AblationHook:
-    """Attach per-layer projection hooks to editable submodules."""
+    """Attach per-layer projection hooks to editable submodules.
 
-    def __init__(self, model, layer_indices: list[int], direction: torch.Tensor, alphas: dict[int, float]):
+    For post-norm architectures, gammas maps kind ('attn'/'mlp') and layer
+    index to the RMSNorm gain applied downstream, so the hooked output matches
+    the gamma-corrected weight edit exactly.
+    """
+
+    def __init__(self, model, layer_indices: list[int], direction: torch.Tensor, alphas: dict[int, float],
+                 gammas: dict[str, dict[int, torch.Tensor | None]] | None = None):
         self.model = model
         self.layer_indices = layer_indices
         self.direction = direction
         self.alphas = alphas
+        self.gammas = gammas or {}
         self._handles: list[torch.nn.modules.module.RemovableHandle] = []
         self._modules: dict[str, torch.nn.Module] = {}
 
@@ -44,20 +51,28 @@ class AblationHook:
             )
         return found
 
-    def _make_hook(self, layer: int):
+    def _make_hook(self, layer: int, gamma: torch.Tensor | None):
         alpha = self.alphas[layer]
         device = next(self.model.parameters()).device
         r = (self.direction / self.direction.norm().clamp_min(1e-12)).to(device, torch.float32)
+        g = gamma.to(device, torch.float32) if gamma is not None else None
 
         def hook(_module, _inputs, output):
             if isinstance(output, tuple):
-                y = output[0]
-                coeff = (y.float() @ r).unsqueeze(-1)
-                y = (y.float() - alpha * coeff * r).to(output[0].dtype)
-                return (y, *output[1:])
+                y = output[0].float()
+                y_eff = g * y if g is not None else y
+                coeff = (y_eff @ r).unsqueeze(-1)
+                delta = alpha * coeff * r
+                if g is not None:
+                    delta = delta / g.clamp_min(1e-12)
+                return (y - delta).to(output[0].dtype), *output[1:]
             y = output.float()
-            coeff = (y @ r).unsqueeze(-1)
-            return (y - alpha * coeff * r).to(output.dtype)
+            y_eff = g * y if g is not None else y
+            coeff = (y_eff @ r).unsqueeze(-1)
+            delta = alpha * coeff * r
+            if g is not None:
+                delta = delta / g.clamp_min(1e-12)
+            return (y - delta).to(output.dtype)
 
         return hook
 
@@ -65,7 +80,9 @@ class AblationHook:
         self._modules = self._resolve_submodules()
         for name, module in self._modules.items():
             layer = int(name.split("layers.")[1].split(".")[0])
-            handle = module.register_forward_hook(self._make_hook(layer))
+            kind = "attn" if name.split(".")[-1] == "o_proj" else "mlp"
+            gamma = (self.gammas.get(kind, {}) or {}).get(layer)
+            handle = module.register_forward_hook(self._make_hook(layer, gamma))
             self._handles.append(handle)
         return self
 

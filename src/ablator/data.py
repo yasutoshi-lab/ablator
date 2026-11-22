@@ -47,9 +47,11 @@ def load_prompt_set(data_root: Path, category: str, name: str) -> PromptSet:
 
 
 def sample(prompts: list[str], n: int, seed: int) -> list[str]:
-    """Deterministic sampling of a prompt subset (seed is recorded in the manifest)."""
-    if n >= len(prompts):
-        return list(prompts)
+    """Deterministic sampling of a prompt subset (seed is recorded in the manifest).
+
+    n == len(prompts) returns a seeded permutation (used for shuffling)."""
+    if n > len(prompts):
+        raise ValueError(f"cannot sample {n} from {len(prompts)} prompts")
     rng = random.Random(seed)
     return rng.sample(prompts, n)
 

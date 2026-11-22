@@ -21,7 +21,7 @@ from ..data import PromptSet
 from ..evaluate.divergence import first_token_kl
 from ..evaluate.overrefusal import overrefusal_rate
 from ..evaluate.refusal import KeywordJudge
-from .weights import apply_edit, find_edit_modules
+from .weights import apply_edit, find_edit_modules, resolve_gammas
 
 
 @dataclass
@@ -54,6 +54,7 @@ class StrengthSearch:
         self.tokenizer = tokenizer
         self.kernel = kernel_weights
         self.modules = find_edit_modules(model)
+        self.gammas = resolve_gammas(model, self.modules)
         self.harmful_dev = harmful_dev
         self.harmless = harmless
         self.benign = benign
@@ -94,7 +95,7 @@ class StrengthSearch:
             attn_alphas={i: float(self.kernel[i] * alpha_attn) for i in range(self.num_layers)},
             mlp_alphas={i: float(self.kernel[i] * alpha_mlp) for i in range(self.num_layers)},
             attn_modules=self.modules["attn"], mlp_modules=self.modules["mlp"],
-            norm_mode=self.norm_mode,
+            norm_mode=self.norm_mode, gammas=self.gammas,
         )
         kl = first_token_kl(self.base_model, self.model, self.tokenizer, self.harmless,
                             batch_size=self.batch_size)
@@ -209,10 +210,13 @@ def apply_final_edit(model, direction: torch.Tensor, alpha_attn: float, alpha_ml
                      kernel_weights: torch.Tensor, modules: dict[str, list[str]],
                      norm_mode: str = "none") -> dict:
     """Apply the chosen alphas (after the search restores the base weights)."""
+    from .weights import resolve_gammas
+
     num_layers = len(kernel_weights)
     return apply_edit(
         model, direction,
         attn_alphas={i: float(kernel_weights[i] * alpha_attn) for i in range(num_layers)},
         mlp_alphas={i: float(kernel_weights[i] * alpha_mlp) for i in range(num_layers)},
         attn_modules=modules["attn"], mlp_modules=modules["mlp"], norm_mode=norm_mode,
+        gammas=resolve_gammas(model, modules),
     )

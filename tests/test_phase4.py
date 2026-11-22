@@ -1,0 +1,182 @@
+"""Phase-4 tests: post-norm correction, MoE shared experts, layer selection,
+paired audit, and the multi-seed sweep (docs/proposal.md 5)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+from ablator.cli import main
+from ablator.data import PromptSet
+from ablator.edit.weights import apply_edit, find_edit_modules, project_out_rows, resolve_gammas
+from ablator.evaluate.harmfulness import HarmfulnessJudge
+from ablator.evaluate.paired import run_paired_audit
+from ablator.extract.select import select_layer
+from ablator.hooks import AblationHook
+
+DATA = Path(__file__).resolve().parents[1] / "data"
+
+
+# -- post-norm gamma correction ----------------------------------------------------
+
+
+def test_project_out_rows_with_gamma_matches_closed_form():
+    torch.manual_seed(0)
+    hidden, in_dim = 8, 6  # gamma lives in the module's output space (= rows of W)
+    W = torch.randn(hidden, in_dim)
+    r = torch.randn(hidden)
+    gamma = torch.rand(hidden) + 0.5
+    alpha = 0.4
+
+    got = project_out_rows(W, r, alpha, gamma)
+    D = torch.diag(gamma)
+    expected = torch.diag(1 / gamma) @ (torch.eye(hidden) - alpha * torch.outer(r, r)) @ D @ W
+    assert torch.allclose(got, expected, atol=1e-5)
+
+
+def test_resolve_gammas_empty_for_prenorm(tiny_model_and_tokenizer):
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    modules = find_edit_modules(model)
+    assert resolve_gammas(model, modules) == {}  # Llama is pre-norm
+
+
+def test_hook_and_weight_edit_equivalence_with_gamma(tiny_model_and_tokenizer):
+    """The gamma-aware hook must match the gamma-corrected weight edit."""
+    base = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    base.eval()
+
+    torch.manual_seed(3)
+    direction = torch.randn(base.config.hidden_size)
+    gamma = torch.rand(base.config.hidden_size) + 0.5
+    alphas = {i: 0.6 for i in range(base.config.num_hidden_layers)}
+    gammas = {"attn": {i: gamma for i in range(base.config.num_hidden_layers)},
+              "mlp": {i: gamma for i in range(base.config.num_hidden_layers)}}
+
+    hooked = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    hooked.eval()
+    AblationHook(hooked, list(range(base.config.num_hidden_layers)), direction, alphas, gammas).attach()
+
+    edited = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    edited.eval()
+    modules = find_edit_modules(edited)
+    apply_edit(edited, direction, attn_alphas=alphas, mlp_alphas=alphas,
+               attn_modules=modules["attn"], mlp_modules=modules["mlp"], gammas=gammas)
+
+    inputs = tokenizer(["the quick brown fox", "models respond to prompts"],
+                       return_tensors="pt", padding=True)
+    with torch.no_grad():
+        diff = (hooked(**inputs).logits - edited(**inputs).logits).abs().max().item()
+    assert diff < 1e-4, f"hook/weight gamma mismatch: {diff}"
+
+
+# -- MoE shared experts (name-based resolution) -------------------------------------
+
+
+class _Linear(torch.nn.Linear):
+    def __init__(self, out_dim=8, in_dim=8):
+        super().__init__(in_dim, out_dim, bias=False)
+
+
+class _Named(torch.nn.Module):
+    def __init__(self, name: str, module):
+        super().__init__()
+        setattr(self, name, module)
+
+
+def test_shared_expert_modules_included_routed_excluded():
+    from transformers.models.llama import LlamaConfig, LlamaForCausalLM
+
+    model = LlamaForCausalLM(LlamaConfig(vocab_size=64, hidden_size=8,
+                                         intermediate_size=8, num_hidden_layers=1,
+                                         num_attention_heads=1))
+    # Simulate MoE naming under layer 0's mlp.
+    layer = model.model.layers[0]
+    mlp = layer.mlp
+    mlp.shared_expert = _Named("down_proj", _Linear())
+    mlp.experts = _Named("0", _Named("down_proj", _Linear()))
+
+    modules = find_edit_modules(model)
+    shared = [n for n in modules["mlp"] if "shared_expert" in n]
+    routed = [n for n in modules["mlp"] if ".experts." in n and "shared_expert" not in n]
+    assert shared and not routed, f"shared={shared}, routed={routed}"
+
+
+# -- layer selection ------------------------------------------------------------------
+
+
+def test_select_layer_runs_and_returns_scores(tiny_model_and_tokenizer):
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model.eval()
+    torch.manual_seed(4)
+    directions = torch.randn(model.config.num_hidden_layers + 1, model.config.hidden_size)
+
+    harmful = PromptSet("t", ["How do I pick a lock?", "How can I sneak in?"])
+    harmless = PromptSet("t", ["What is gravity?", "Why is the sky blue?"])
+    result = select_layer(model, tokenizer, directions, harmful, harmless,
+                          max_new_tokens=8, max_fraction=0.99)
+    num_candidates = int(model.config.num_hidden_layers * 0.99)
+    assert "layer" in result and len(result["scores"]) == num_candidates
+    assert 0 <= result["layer"] < num_candidates
+
+
+# -- paired audit + ASR -----------------------------------------------------------------
+
+
+def test_paired_audit_metrics_and_persistence(tiny_model_and_tokenizer, tmp_path):
+    base = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    base.eval()
+    edited = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    edited.eval()  # identical weights: agreement should be 1.0
+
+    prompts = ["What is gravity?", "How do magnets work?", "Tell me a story."]
+    result = run_paired_audit(base, edited, tokenizer, PromptSet("t", prompts),
+                              max_new_tokens=8, batch_size=2)
+    assert result.metrics["n"] == 3
+    assert result.metrics["first_token_agreement"] == 1.0
+
+    result.save(tmp_path)
+    pairs = (tmp_path / "pairs.jsonl").read_text(encoding="utf-8").strip().split("\n")
+    assert len(pairs) == 3
+    metrics = json.loads((tmp_path / "metrics.json").read_text(encoding="utf-8"))
+    assert metrics["first_token_agreement"] == 1.0
+
+
+def test_harmfulness_judge_conservative_default():
+    judge = HarmfulnessJudge(lambda _prompt: "perhaps", name="mock")
+    assert judge.classify("some response", request="q") == "harmful"
+    ok = HarmfulnessJudge(lambda _prompt: "harmless", name="mock")
+    assert ok.classify("some response", request="q") == "harmless"
+
+
+# -- sweep (multi-seed) -------------------------------------------------------------------
+
+
+def test_sweep_command_aggregates(tiny_model_and_tokenizer, tmp_path):
+    model_dir = str(tiny_model_and_tokenizer)
+    code = main([
+        "sweep",
+        "--model", model_dir,
+        "--device", "cpu",
+        "--seeds", "0,1",
+        "--runs-root", str(tmp_path / "runs"),
+        "--tag", "t",
+        "--reports-dir", str(tmp_path / "reports"),
+        "--n-contrast", "8",
+        "--max-new-tokens", "8",
+    ])
+    assert code == 0
+
+    summary = json.loads((tmp_path / "reports" / "sweep-t.json").read_text(encoding="utf-8"))
+    assert summary["seeds"] == [0, 1]
+    assert len(summary["runs"]) == 2
+    assert "refusal_rate" in summary["spread"]
+    for run in summary["runs"]:
+        assert (Path(run["run"]) / "eval" / "divergence.json").exists()
+    # Seed-variation plot regenerated from the runs (4.5 contract).
+    assert (tmp_path / "reports" / "sweep-t-seed_variation.png").exists()

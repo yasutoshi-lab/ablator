@@ -121,6 +121,46 @@ def render_model_card(run_dir: Path, out_path: Path | None = None) -> str:
     return text
 
 
+def plot_seed_variation(run_dirs: list[Path], out_path: Path) -> Path | None:
+    """Seed-variation plot: per-seed residual refusal with a min/max band
+    (docs/proposal.md 4.5). Returns None when matplotlib is missing."""
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        return None
+
+    seeds, refusals, kls = [], [], []
+    for run_dir in run_dirs:
+        path = run_dir / "eval" / "refusal.json"
+        div = run_dir / "eval" / "divergence.json"
+        if not path.exists():
+            continue
+        data = json.loads(path.read_text(encoding="utf-8"))
+        seeds.append(run_dir.name.split("-seed")[-1])
+        refusals.append(data.get("refusal_rate"))
+        if div.exists():
+            kls.append(json.loads(div.read_text(encoding="utf-8")).get("first_token_kl"))
+    if not refusals:
+        return None
+
+    fig, ax = plt.subplots(figsize=(6, 4))
+    ax.scatter(seeds, refusals, s=48, label="residual refusal per seed")
+    if len(refusals) > 1:
+        ax.axhspan(min(refusals), max(refusals), alpha=0.15, color="tab:blue", label="min/max band")
+    ax.axhline(0.05, color="tab:red", ls="--", lw=1, label="refusal target 5%")
+    ax.set_xlabel("seed")
+    ax.set_ylabel("residual refusal rate")
+    ax.set_title("seed sensitivity")
+    ax.legend()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+    return out_path
+
+
 def plot_tradeoff(run_dir: Path, out_path: Path) -> Path | None:
     """Trade-off scatter: teacher-forced divergence / KL (x) vs residual refusal (y).
 

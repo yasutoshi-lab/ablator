@@ -92,6 +92,50 @@ def run_lm_eval(
     return normalized
 
 
+def run_agentic(
+    runner: str,
+    model_endpoint: str,
+    out_dir: Path,
+    *,
+    tasks: list[str] | None = None,
+    extra_args: list[str] | None = None,
+) -> dict[str, Any]:
+    """Launch an official Agentic harness (BFCL v3 / tau2-bench) as an external
+    process against a local OpenAI-compatible server (docs/proposal.md 4.3.1).
+
+    The server identity/args are recorded by the caller in the manifest.
+    Runners are resolved from the environment; a missing harness is a clear
+    error, not a silent skip.
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if runner == "bfcl":
+        cmd = ["bfcl", "generate", "--model", model_endpoint, "--backend", "openai"]
+        if tasks:
+            cmd += ["--test-category", ",".join(tasks)]
+    elif runner == "tau2":
+        cmd = ["tau2", "run", "--agent-llm", model_endpoint]
+        if tasks:
+            cmd += ["--task-set", ",".join(tasks)]
+    else:
+        raise ValueError(f"Unknown agentic runner: {runner} (expected 'bfcl' or 'tau2')")
+    cmd += extra_args or []
+
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    except FileNotFoundError:
+        raise RuntimeError(
+            f"Runner '{runner}' is not installed. Agentic harnesses run as external "
+            "processes by design (docs/proposal.md 4.3.1); install BFCL v3 or "
+            "tau2-bench into the environment first."
+        )
+    if proc.returncode != 0:
+        raise RuntimeError(f"{runner} failed (exit {proc.returncode}):\n{proc.stderr[-4000:]}")
+    result = {"runner": runner, "model_endpoint": model_endpoint, "tasks": tasks or []}
+    with open(out_dir / f"agentic_{runner}.json", "w", encoding="utf-8") as f:
+        json.dump(result, f, ensure_ascii=False, indent=2)
+    return result
+
+
 def compare(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
     """Before/after score deltas (pp) keyed by task; the reporting format for 4.3."""
     deltas = {}
