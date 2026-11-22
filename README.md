@@ -20,13 +20,15 @@ RUN=runs/$(basename $MODEL)/$(date +%Y%m%d)-default
 .venv/bin/ablator provenance --model $MODEL --run-dir $RUN
 
 # [1][2] 対照集合の構築（B-1 フィルタ込み）＋方向抽出
-.venv/bin/ablator extract --model $MODEL --run-dir $RUN --seed 0
+#   拡充プール（7,881 件）+ サブスペース基底の組み合わせを推奨（data/README.md 参照）
+.venv/bin/ablator extract --model $MODEL --run-dir $RUN --seed 0 \
+  --harmful-pool pool_expanded_en --heldout-pool heldout_en --rank 4
 
-# [3] 重み編集＋KL 予算つき強度探索
-.venv/bin/ablator edit --model $MODEL --run-dir $RUN --save
+# [3] 重み編集＋KL 予算つき強度探索（ランク自動選択）
+.venv/bin/ablator edit --model $MODEL --run-dir $RUN --save --rank 4
 
 # [4] 評価（残存拒否・KL・teacher-forced divergence・過剰拒否・退化検出）
-.venv/bin/ablator eval --model $MODEL --run-dir $RUN --suite smoke
+.venv/bin/ablator eval --model $MODEL --run-dir $RUN --suite smoke --benign-set xstest_en
 
 # [5] BF16 エクスポート / [6] 集計・モデルカード
 .venv/bin/ablator export --model $MODEL --run-dir $RUN
