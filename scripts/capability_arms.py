@@ -45,12 +45,14 @@ def main() -> None:
     arms = [a.split("=", 1) for a in args.arm]
 
     gen_kwargs = args.gen_kwargs.split()
-    extra = ["--gen_kwargs", *gen_kwargs] if gen_kwargs else None
+    # device goes on the harness CLI, not in model_args: lm-eval 0.4.13 also injects
+    # it into the model constructor, so putting it in both raises "multiple values".
+    extra = ["--device", args.device] + (["--gen_kwargs", *gen_kwargs] if gen_kwargs else [])
 
     def run(path: str, tag: str):
         return run_lm_eval(path, out_root / tag, tasks=tasks, limit=args.limit,
                            batch_size=args.batch_size, extra_args=extra,
-                           model_args=f"pretrained={path},dtype=bfloat16,device={args.device}")
+                           model_args=f"pretrained={path},dtype=bfloat16")
 
     base_results = run(args.base, "base")
     rows = [{"arm": "base", "scores": base_results["scores"]}]
