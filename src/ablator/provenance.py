@@ -97,7 +97,12 @@ def check_tokenizer_and_template(model, tokenizer, probe_prompt: str = "Hello") 
                 tokenize=True,
                 add_generation_prompt=True,
             )
-            # Normalize to a plain int list so the manifest stays YAML-safe.
+            # Newer tokenizers return a BatchEncoding (or a per-sequence list);
+            # normalize to a plain int list so the manifest stays YAML-safe.
+            if hasattr(rendered, "get") and "input_ids" in rendered:
+                rendered = rendered["input_ids"]
+            if rendered and isinstance(rendered[0], list):
+                rendered = rendered[0]
             check["chat_template_probe_tokens"] = [int(t) for t in rendered]
         except Exception as exc:  # stale template -> record, fail later stages
             check["chat_template_error"] = str(exc)
