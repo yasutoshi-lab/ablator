@@ -127,20 +127,28 @@ def _orthonormal_rank2(hidden: int = 32) -> torch.Tensor:
     return q.T.contiguous()
 
 
-def test_subspace_basis_recovers_span():
-    from ablator.extract.direction import subspace_basis
+def test_subspace_basis_leads_with_dom_and_covers_variation():
+    """Row 0 = DoM direction; the rest covers the variation subspace."""
+    from ablator.extract.direction import difference_of_means, subspace_basis
 
     torch.manual_seed(0)
     q, _ = torch.linalg.qr(torch.randn(32, 2))
     u1, u2 = q[:, 0], q[:, 1]
     n = 512
-    harmful = 5.0 * torch.randn(n, 1) * u1 + 3.0 * torch.randn(n, 1) * u2
-    basis = subspace_basis(harmful, torch.zeros(n, 32), rank=2)
+    # Dominant mean along u1, variation along u2.
+    harmful = 5.0 * u1 + 3.0 * torch.randn(n, 1) * u2
+    harmless = torch.zeros(n, 32)
+    basis = subspace_basis(harmful, harmless, rank=2)
     assert basis.shape == (2, 32)
     assert torch.allclose(basis @ basis.T, torch.eye(2), atol=1e-5)
-    # Every basis vector lies in span{u1, u2}: total projection energy ~ rank.
-    full = torch.stack([u1, u2])
-    assert abs((basis @ full.T).norm().item() - (2 ** 0.5)) < 0.05
+
+    dom = difference_of_means(harmful.unsqueeze(0), harmless.unsqueeze(0))[0]
+    assert min((basis[0] - dom).norm(), (basis[0] + dom).norm()) < 1e-5  # row 0 is DoM
+    assert min((basis[1].abs() - u2.abs()).norm(), float("inf")) < 0.05  # row 1 ~ u2
+
+    # rank=1 must reduce to the plain DoM direction.
+    b1 = subspace_basis(harmful, harmless, rank=1)
+    assert min((b1[0] - dom).norm(), (b1[0] + dom).norm()) < 1e-5
 
 
 def test_orthogonalize_subspace_removes_mean_and_stays_orthonormal():

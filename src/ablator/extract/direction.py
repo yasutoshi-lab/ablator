@@ -27,18 +27,28 @@ def orthogonalize(direction: torch.Tensor, harmless_mean: torch.Tensor) -> torch
 
 
 def subspace_basis(harmful: torch.Tensor, harmless: torch.Tensor, rank: int) -> torch.Tensor:
-    """Top-rank orthonormal basis of the refusal subspace at one layer.
+    """Orthonormal refusal-subspace basis at one layer.
 
-    Inputs: (N_h, hidden) and (N_g, hidden) hidden-state samples. Per-sample
-    differences d_i = harmful_i - mean(harmless) are centered and SVD'd; the
-    top `rank` right singular vectors span the subspace (rank-1 recovers the
-    PCA view of the difference-of-means direction).
+    Row 0 is the difference-of-means direction (the rank-1 baseline, so
+    rank=1 reproduces the plain edit exactly); rows 1..rank-1 are the top
+    singular vectors of the *centered* difference samples d_i = harmful_i -
+    mean(harmless), i.e. the directions of variation around the DoM direction
+    where diffusely-aligned refusal hides. Re-orthonormalized (QR) with the
+    DoM direction first.
     """
     d = harmful - harmless.mean(dim=0, keepdim=True)
-    d = d - d.mean(dim=0, keepdim=True)
-    rank = min(rank, d.shape[0], d.shape[1])
-    _, _, vh = torch.linalg.svd(d.to(torch.float32), full_matrices=False)
-    return vh[:rank]
+    dom = d.mean(dim=0)
+    dom = dom / dom.norm().clamp_min(1e-12)
+    centered = d - d.mean(dim=0, keepdim=True)
+    rank = min(max(rank, 1), d.shape[0], d.shape[1])
+    extra = rank - 1
+    rows = [dom]
+    if extra > 0:
+        _, _, vh = torch.linalg.svd(centered.to(torch.float32), full_matrices=False)
+        rows.extend(vh[:extra])
+    stack = torch.stack(rows)
+    q, _ = torch.linalg.qr(stack.T.to(torch.float32))  # (hidden, rank)
+    return q.T
 
 
 def orthogonalize_subspace(basis: torch.Tensor, harmless_mean: torch.Tensor) -> torch.Tensor:
