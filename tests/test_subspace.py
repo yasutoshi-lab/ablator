@@ -12,6 +12,66 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 
+# -- capability anchor (案C) ---------------------------------------------------------
+
+
+def test_capability_subspace_and_anchor():
+    from ablator.extract.direction import anchor_direction, capability_subspace
+
+    torch.manual_seed(0)
+    # Capability states live in span{c1}; the edit direction mixes it with an
+    # orthogonal refusal component.
+    c1 = torch.nn.functional.normalize(torch.randn(32), dim=0)
+    n = 128
+    cap_states = 4.0 * torch.randn(n, 1) * c1
+    C = capability_subspace(cap_states, components=2)
+    assert C.shape == (2, 32)
+    assert torch.allclose(C @ C.T, torch.eye(2), atol=1e-5)
+
+    # Edit direction: mostly inside span{c1} plus a small orthogonal part.
+    v = torch.randn(32)
+    u_orth = torch.nn.functional.normalize(v - (v @ c1) * c1, dim=0)
+
+    r = torch.nn.functional.normalize(c1 + 0.3 * u_orth, dim=0)
+    anchored, stats = anchor_direction(r, C)
+    assert torch.allclose(anchored @ C.T, torch.zeros(2), atol=1e-5)
+    assert stats["energy_before"] > 0.9  # r is almost entirely inside span{c1}
+    assert stats["energy_after"] < 1e-3
+    assert abs(anchored.norm().item() - 1.0) < 1e-5
+
+
+def test_anchor_direction_rank2():
+    from ablator.extract.direction import anchor_direction, capability_subspace
+
+    torch.manual_seed(0)
+    c1 = torch.nn.functional.normalize(torch.randn(32), dim=0)
+    cap_states = 4.0 * torch.randn(128, 1) * c1
+    C = capability_subspace(cap_states, components=1)
+    basis = _orthonormal_rank2()
+    anchored, stats = anchor_direction(basis, C)
+    assert anchored.shape == (2, 32)
+    assert torch.allclose(anchored @ anchored.T, torch.eye(2), atol=1e-5)
+    assert stats["energy_after"] < 1e-4
+
+
+def test_extract_capability_anchor_end_to_end(tiny_model_and_tokenizer, tmp_path):
+    """extract --capability-anchor records the anchor stats in geometry.json."""
+    from ablator.cli import main
+
+    model_dir = str(tiny_model_and_tokenizer)
+    run_dir = tmp_path / "run"
+    common = ["--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu"]
+
+    assert main(["provenance", *common]) == 0
+    assert main(["extract", *common, "--n-contrast", "8", "--seed", "0",
+                 "--capability-anchor"]) == 0
+
+    geometry = json.loads((run_dir / "direction" / "geometry.json").read_text())
+    anchor = geometry["capability_anchor"]
+    assert anchor["components"] >= 1
+    assert 0 <= anchor["energy_after"] <= anchor["energy_before"]
+
+
 # -- rank-r subspace projection (案A) -----------------------------------------------
 
 

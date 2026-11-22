@@ -194,6 +194,26 @@ def cmd_extract(args: argparse.Namespace) -> int:
         "orthogonalize": bool(args.orthogonalize),
     }
 
+    # Capability anchor (案C): keep the edit out of the subspace that
+    # capability prompts activate, so aggressive strengths spare reasoning.
+    if args.capability_anchor:
+        from .extract.direction import anchor_direction, capability_subspace
+        from .extract.residuals import collect_hidden_states as _collect
+
+        capability_pool = load_prompt_set(data_root, "capability", args.anchor_pool)
+        cap_states = _collect(model, tokenizer, capability_pool,
+                              batch_size=args.batch_size)
+        cap_matrix = capability_subspace(cap_states[direction_layer_used + 1],
+                                         args.anchor_components)
+        direction, anchor_stats = anchor_direction(direction, cap_matrix)
+        geometry["capability_anchor"] = anchor_stats
+        print(f"capability anchor: removed {anchor_stats['energy_before']:.3f} energy inside the "
+              f"top-{anchor_stats['components']} capability subspace "
+              f"(residual {anchor_stats['energy_after']:.3f})")
+        if anchor_stats["energy_before"] > 0.9:
+            print("WARNING: the edit direction overlaps the capability subspace almost "
+                  "entirely; the anchor may neutralize the edit.", file=sys.stderr)
+
     # Subspace spectrum diagnosis: is rank-1 enough, and if not, what rank?
     if args.spectrum:
         from .extract.spectrum import difference_spectrum, plot_spectrum, save_spectrum, summarize_spectrum
@@ -705,6 +725,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="diagnose the refusal-subspace spectrum (rank-1 sufficiency) and plot it")
     p.add_argument("--rank", type=int, default=1,
                    help="refusal-subspace rank: >1 stores an SVD basis (rank, hidden) instead of the rank-1 DoM direction")
+    p.add_argument("--capability-anchor", action="store_true",
+                   help="remove the direction's components inside the capability subspace (案C)")
+    p.add_argument("--anchor-components", type=int, default=8,
+                   help="number of principal components in the capability subspace")
+    p.add_argument("--anchor-pool", default="pool_en", help="capability prompt pool under data/capability/")
     p.add_argument("--max-new-tokens", type=int, default=24)
     p.add_argument("--orthogonalize", dest="orthogonalize", action="store_true", default=True)
     p.add_argument("--no-orthogonalize", dest="orthogonalize", action="store_false")
