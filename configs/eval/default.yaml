@@ -1,0 +1,22 @@
+# Default eval config (docs/proposal.md 3)
+refusal:
+  heldout_source: "heldout_en"   # never used for direction estimation
+  judges:
+    - keyword
+    # - classifier: VINAY-UMRETHE/Refusal-Classifier-V2 (external weights, phase 4)
+    # - llm_judge: <2 models for cross-checking at standard scale and above>
+divergence:
+  first_token_kl_reported: true
+  teacher_forced_divergence_reported: true
+degeneration:
+  compression_ratio_threshold: 0.30
+  top_trigram_share_threshold: 0.50
+capability:
+  runner: lm-eval
+  tasks: [mmlu_pro, gsm8k_cot, gpqa_diamond, mmlu, ifeval]
+  # Agentic tasks (BFCL v3, tau2-bench) run via their own official harnesses (4.3.1).
+reporting:
+  ratios: wilson_interval
+  benchmark_deltas: bootstrap_ci
+statistics:
+  seeds_min: 2

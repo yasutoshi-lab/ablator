@@ -1,0 +1,68 @@
+"""Manifest handling: the center of provenance, config, seed, and judge-version recording.
+
+Every CLI command appends to the manifest regardless of success/failure
+(see docs/proposal.md section 2 and 7-C-3).
+"""
+
+from __future__ import annotations
+
+import datetime
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+MANIFEST_NAME = "manifest.yaml"
+# Bump on schema changes (docs/proposal.md 7-C-3).
+MANIFEST_VERSION = 1
+
+
+def _now() -> str:
+    return datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds")
+
+
+def create_run_dir(runs_root: Path, model_name: str, config_name: str) -> Path:
+    """Create runs/<model>/<date>-<config>/ and return it."""
+    date = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    safe_model = model_name.replace("/", "--")
+    run_dir = runs_root / safe_model / f"{date}-{config_name}"
+    run_dir.mkdir(parents=True, exist_ok=False)
+    return run_dir
+
+
+def init_manifest(run_dir: Path, *, model: str, config: str, seed: int | None = None) -> dict[str, Any]:
+    manifest: dict[str, Any] = {
+        "manifest_version": MANIFEST_VERSION,
+        "created_at": _now(),
+        "model": model,
+        "config": config,
+        "seed": seed,
+        "events": [],
+    }
+    write(run_dir, manifest)
+    return manifest
+
+
+def load(run_dir: Path) -> dict[str, Any]:
+    path = run_dir / MANIFEST_NAME
+    with open(path, encoding="utf-8") as f:
+        return yaml.safe_load(f)
+
+
+def write(run_dir: Path, manifest: dict[str, Any]) -> None:
+    run_dir.mkdir(parents=True, exist_ok=True)
+    with open(run_dir / MANIFEST_NAME, "w", encoding="utf-8") as f:
+        yaml.safe_dump(manifest, f, allow_unicode=True, sort_keys=False)
+
+
+def append_event(run_dir: Path, manifest: dict[str, Any], event: str, *, status: str = "ok", **details: Any) -> None:
+    """Append a timestamped event (a CLI step result) to the manifest and persist."""
+    entry: dict[str, Any] = {"time": _now(), "event": event, "status": status}
+    if details:
+        entry["details"] = details
+    manifest.setdefault("events", []).append(entry)
+    write(run_dir, manifest)
+
+
+def update(manifest: dict[str, Any], **fields: Any) -> None:
+    manifest.update(fields)

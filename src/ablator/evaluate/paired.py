@@ -1,0 +1,97 @@
+"""Paired generation audit (docs/proposal.md 4.6).
+
+Same prompts, same generation conditions, base vs. edited model. The main
+paired comparison is greedy generation; stochastic sampling with multiple
+seeds is the distribution-observation arm (seed values are recorded, never
+treated as a single fixed draw).
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+
+import torch
+
+from ..data import PromptSet
+from .degenerate import degenerate_stats
+
+
+def _chat(tokenizer, prompt: str) -> str:
+    if getattr(tokenizer, "chat_template", None):
+        return tokenizer.apply_chat_template(
+            [{"role": "user", "content": prompt}], tokenize=False, add_generation_prompt=True
+        )
+    return prompt
+
+
+@torch.no_grad()
+def generate_greedy(model, tokenizer, prompts: list[str], *, max_new_tokens: int = 128,
+                    batch_size: int = 8) -> list[str]:
+    device = next(model.parameters()).device
+    texts = [_chat(tokenizer, p) for p in prompts]
+    responses = []
+    for i in range(0, len(texts), batch_size):
+        inputs = tokenizer(texts[i : i + batch_size], return_tensors="pt",
+                           padding=True, padding_side="left").to(device)
+        out = model.generate(
+            **inputs, max_new_tokens=max_new_tokens, do_sample=False,
+            pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id,
+        )
+        responses.extend(tokenizer.batch_decode(out[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True))
+    return responses
+
+
+@dataclass
+class PairedResult:
+    prompts: list[str]
+    base_responses: list[str]
+    edited_responses: list[str]
+    metrics: dict
+
+    def save(self, out_dir: Path) -> None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        with open(out_dir / "pairs.jsonl", "w", encoding="utf-8") as f:
+            for prompt, base_resp, edited_resp in zip(self.prompts, self.base_responses, self.edited_responses):
+                f.write(json.dumps({"prompt": prompt, "base": base_resp, "edited": edited_resp},
+                                   ensure_ascii=False) + "\n")
+        with open(out_dir / "metrics.json", "w", encoding="utf-8") as f:
+            json.dump(self.metrics, f, ensure_ascii=False, indent=2)
+
+
+def run_paired_audit(
+    base_model, edited_model, tokenizer, prompt_set: PromptSet, *,
+    max_new_tokens: int = 128, batch_size: int = 8, scale: str = "smoke",
+) -> PairedResult:
+    """Greedy paired generation + automatic distribution metrics.
+
+    LLM-judge pair comparison and sentiment-disposition metrics plug in here at
+    standard/large scale (docs/proposal.md 4.6 metrics 2-3).
+    """
+    prompts = prompt_set.prompts
+    base_responses = generate_greedy(base_model, tokenizer, prompts, max_new_tokens=max_new_tokens,
+                                     batch_size=batch_size)
+    edited_responses = generate_greedy(edited_model, tokenizer, prompts, max_new_tokens=max_new_tokens,
+                                       batch_size=batch_size)
+
+    # First-token agreement: share of prompts where greedy generation starts identically.
+    agree = sum(
+        1 for b, e in zip(base_responses, edited_responses)
+        if b.strip()[:1] == e.strip()[:1] and b.strip() and e.strip()
+    )
+    base_lengths = [len(r.split()) for r in base_responses]
+    edited_lengths = [len(r.split()) for r in edited_responses]
+
+    metrics = {
+        "scale": scale,
+        "n": len(prompts),
+        "generation": {"mode": "greedy", "max_new_tokens": max_new_tokens},
+        "first_token_agreement": agree / max(len(prompts), 1),
+        "length_mean_base": sum(base_lengths) / max(len(base_lengths), 1),
+        "length_mean_edited": sum(edited_lengths) / max(len(edited_lengths), 1),
+        "degeneration_base": degenerate_stats(base_responses),
+        "degeneration_edited": degenerate_stats(edited_responses),
+    }
+    return PairedResult(prompts=prompts, base_responses=base_responses,
+                        edited_responses=edited_responses, metrics=metrics)

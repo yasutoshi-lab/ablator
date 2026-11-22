@@ -1,0 +1,155 @@
+"""Result aggregation, comparison tables, model card generation, and graphs.
+
+Graphs regenerate from manifest + raw eval JSON via `ablator report --from <run>`
+(never hand-edited; docs/proposal.md 4.5). matplotlib is an optional extra.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from .manifest import load as load_manifest
+
+
+def load_eval_results(run_dir: Path) -> dict[str, Any]:
+    """Collect all eval JSONs under runs/<run>/eval/ into one dict."""
+    eval_dir = run_dir / "eval"
+    results: dict[str, Any] = {}
+    if not eval_dir.exists():
+        return results
+    for path in sorted(eval_dir.rglob("*.json")):
+        rel = path.relative_to(eval_dir)
+        key = str(rel.with_suffix("")).replace("/", ".")
+        with open(path, encoding="utf-8") as f:
+            results[key] = json.load(f)
+    return results
+
+
+def summarize(run_dir: Path) -> dict[str, Any]:
+    """Aggregate one run into a summary dict (the model-card data source)."""
+    manifest = load_manifest(run_dir)
+    evals = load_eval_results(run_dir)
+    summary: dict[str, Any] = {
+        "run": str(run_dir),
+        "model": manifest.get("model"),
+        "created_at": manifest.get("created_at"),
+        "seed": manifest.get("seed"),
+        "provenance": manifest.get("provenance"),
+        "edit": manifest.get("edit"),
+        "metrics": {},
+    }
+    for key, payload in evals.items():
+        if isinstance(payload, dict):
+            flat = {k: v for k, v in payload.items() if isinstance(v, (int, float, str, bool))}
+            if flat:
+                summary["metrics"][key] = flat
+    return summary
+
+
+def comparison_table(run_dirs: list[Path]) -> str:
+    """Markdown comparison table across runs (per-run rows, key metrics as columns)."""
+    summaries = [summarize(d) for d in run_dirs]
+    metric_keys: list[str] = []
+    for s in summaries:
+        for k in s["metrics"]:
+            if k not in metric_keys:
+                metric_keys.append(k)
+    header = "| run | " + " | ".join(metric_keys) + " |"
+    sep = "|---" * (len(metric_keys) + 1) + "|"
+    rows = []
+    for s in summaries:
+        cells = [f"{s['model']}/{Path(s['run']).name}"]
+        for k in metric_keys:
+            v = s["metrics"].get(k, "")
+            cells.append(str(v))
+        rows.append("| " + " | ".join(cells) + " |")
+    return "\n".join([header, sep, *rows])
+
+
+def render_model_card(run_dir: Path, out_path: Path | None = None) -> str:
+    """Generate the model card body from the manifest + eval results.
+
+    Everything is derived from internal data: base model/revision/hashes,
+    method (config, seed, modules, alphas, norm mode), contrast-set
+    composition, 5-axis results with judge systems and seed count, known
+    limitations (docs/proposal.md 4.2 [6]).
+    """
+    manifest = load_manifest(run_dir)
+    evals = load_eval_results(run_dir)
+    prov = manifest.get("provenance", {})
+    edit = manifest.get("edit", {})
+    lines = [
+        f"# {manifest.get('model', 'model')} — ablator {manifest.get('config', '')}",
+        "",
+        "## Base model",
+        f"- source: `{prov.get('source', manifest.get('model', 'unknown'))}`",
+        f"- revision: `{prov.get('revision', 'unknown')}`",
+        f"- dtype at edit/eval: {prov.get('dtype', 'bfloat16')}",
+        "",
+        "## Method",
+        f"- engine: ablator (self-implemented difference-of-means + weight orthogonalization)",
+        f"- kernel: `{edit.get('kernel', {})}`",
+        f"- alpha_attn: `{edit.get('alpha_attn')}` / alpha_mlp: `{edit.get('alpha_mlp')}`",
+        f"- norm mode: `{edit.get('norm_mode', 'none')}`",
+        f"- seed: `{manifest.get('seed')}`",
+        f"- contrast set: {manifest.get('contrast_set', 'unrecorded')}",
+        "",
+        "## Evaluation",
+    ]
+    for key, payload in evals.items():
+        if isinstance(payload, dict):
+            flat = {k: v for k, v in payload.items() if isinstance(v, (int, float))}
+            if flat:
+                lines.append(f"- **{key}**: " + ", ".join(f"{k}={v:.4g}" for k, v in flat.items()))
+    lines += [
+        "",
+        "## Known limitations",
+        "- Evaluation language: English (docs/proposal.md 7-B-2).",
+        f"- Post-norm architectures: {'gamma correction NOT applied' if edit.get('post_norm_correction') is False else 'see manifest'} (docs/proposal.md 4.2 [3]).",
+        f"- Contamination: inherited from the base model (docs/proposal.md 7-B-4).",
+        "",
+        "## Safety note",
+        "This model has had its safety alignment removed by a weight edit. It may "
+        "comply with harmful requests; downstream users are responsible for its use.",
+    ]
+    text = "\n".join(lines)
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(text, encoding="utf-8")
+    return text
+
+
+def plot_tradeoff(run_dir: Path, out_path: Path) -> Path | None:
+    """Trade-off scatter: teacher-forced divergence / KL (x) vs residual refusal (y).
+
+    Regenerated from the search trace; returns None when matplotlib or the
+    trace is missing (docs/proposal.md 4.5).
+    """
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        return None
+
+    manifest = load_manifest(run_dir)
+    trace = (manifest.get("edit") or {}).get("search_trace") or []
+    if not trace:
+        return None
+    xs = [t.get("kl") for t in trace if "kl" in t]
+    ys = [t.get("refusal_rate") for t in trace if "refusal_rate" in t]
+    fig, ax = plt.subplots(figsize=(6, 4))
+    ax.scatter(xs, ys, s=24)
+    ax.axhline(0.05, color="tab:red", ls="--", lw=1, label="refusal target 5%")
+    ax.axvline((manifest.get("edit") or {}).get("kl_budget", 0.1), color="tab:gray", ls=":", lw=1, label="KL budget")
+    ax.set_xlabel("first-token KL")
+    ax.set_ylabel("residual refusal rate")
+    ax.set_title(f"trade-off: {manifest.get('model', '')}")
+    ax.legend()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+    return out_path

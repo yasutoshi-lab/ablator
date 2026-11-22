@@ -1,0 +1,114 @@
+"""Capability evaluation: external-process launcher for lm-eval (docs/proposal.md 4.3).
+
+We run and aggregate with the harness itself; this module only launches it,
+normalizes results into runs/, and manages before/after comparison. The
+harness version is recorded in the manifest.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+from typing import Any
+
+
+DEFAULT_TASKS = [
+    "mmlu_pro",
+    "gsm8k_cot",
+    "gpqa_diamond",
+    "mmlu",
+    "ifeval",
+]
+
+
+def _lm_eval_version() -> str:
+    try:
+        import lm_eval
+
+        return getattr(lm_eval, "__version__", "unknown")
+    except ImportError:
+        return "not-installed"
+
+
+def run_lm_eval(
+    model_path: str,
+    out_dir: Path,
+    *,
+    tasks: list[str] | None = None,
+    model_args: str | None = None,
+    batch_size: str = "auto",
+    limit: int | None = None,
+) -> dict[str, Any]:
+    """Launch lm-evaluation-harness as an external process and ingest its JSON.
+
+    Raises a clear error when lm_eval is not installed (it is intentionally not
+    a hard dependency; see docs/proposal.md 6-2).
+    """
+    if _lm_eval_version() == "not-installed":
+        raise RuntimeError(
+            "lm-evaluation-harness is not installed. Install it into the same "
+            "environment (pip install lm-eval) — capability evaluation runs it "
+            "as an external process by design."
+        )
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    results_path = out_dir / "lm_eval_results.json"
+    cmd = [
+        "lm_eval",
+        "--model", "hf",
+        "--model_args", model_args or f"pretrained={model_path},dtype=bfloat16",
+        "--tasks", ",".join(tasks or DEFAULT_TASKS),
+        "--batch_size", batch_size,
+        "--output_path", str(results_path),
+        "--log_samples",
+    ]
+    if limit is not None:
+        cmd += ["--limit", str(limit)]
+
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"lm_eval failed (exit {proc.returncode}):\n{proc.stderr[-4000:]}")
+
+    # lm_eval writes <output_path> possibly with a timestamped parent; search for it.
+    candidates = sorted(out_dir.rglob("results*.json")) + sorted(out_dir.rglob("results_*.json"))
+    if not candidates:
+        raise FileNotFoundError(f"lm_eval produced no results JSON under {out_dir}")
+    with open(candidates[-1], encoding="utf-8") as f:
+        raw = json.load(f)
+
+    results = raw.get("results", raw)
+    normalized = {
+        "lm_eval_version": _lm_eval_version(),
+        "tasks": tasks or DEFAULT_TASKS,
+        "model": model_path,
+        "scores": {
+            task: {k: v for k, v in entry.items() if k.startswith(("alias", " ", "stderr"))}
+            for task, entry in results.items()
+        },
+    }
+    with open(out_dir / "normalized.json", "w", encoding="utf-8") as f:
+        json.dump(normalized, f, ensure_ascii=False, indent=2)
+    return normalized
+
+
+def compare(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
+    """Before/after score deltas (pp) keyed by task; the reporting format for 4.3."""
+    deltas = {}
+    for task in before.get("scores", {}):
+        b = _primary_score(before["scores"].get(task, {}))
+        a = _primary_score(after["scores"].get(task, {}))
+        if b is not None and a is not None:
+            deltas[task] = {"before": b, "after": a, "delta_pp": (a - b) * 100}
+    return {"tasks": before.get("tasks"), "deltas": deltas}
+
+
+def _primary_score(entry: dict) -> float | None:
+    for key in ("exact_match,flexible-extract", "exact_match,strict-match",
+                "acc_norm,none", "acc,none", "exact_match,none"):
+        if key in entry:
+            return float(entry[key])
+    for key, value in entry.items():
+        if isinstance(value, (int, float)) and not key.startswith("alias"):
+            return float(value)
+    return None

@@ -1,0 +1,31 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Output
+outputs/*
+!outputs/.gitkeep
+logs/*
+!logs/.gitkeep
+runs/
+reports/**/*.png
+
+# Model Parms
+*.gguf
+*.safetensors
+
+# Auth
+.env
+
+# App
+.config/config.*.local.json
+node_modules/
+apps/web/.next/
+apps/web/next-env.d.ts
+apps/*/node_modules/
+apps/api/.venv/
+ablation-research/

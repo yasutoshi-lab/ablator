@@ -1,0 +1,218 @@
+"""KL-budgeted strength search (docs/proposal.md 1.2, 4.2 [3]).
+
+Search space: two scalars, alpha_attn and alpha_mlp, over a fixed trapezoid
+kernel. Procedure:
+  1. alpha_mlp = 0: binary-search the max alpha_attn with first-token KL <= budget.
+  2. If residual refusal still exceeds the target, binary-search alpha_mlp with
+     alpha_attn fixed.
+  3. Selection rule: min residual refusal subject to KL budget AND the
+     lightweight over-refusal gate (benign keyword refusals).
+The full trace is returned for the manifest.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+import torch
+
+from ..data import PromptSet
+from ..evaluate.divergence import first_token_kl
+from ..evaluate.overrefusal import overrefusal_rate
+from ..evaluate.refusal import KeywordJudge
+from .weights import apply_edit, find_edit_modules
+
+
+@dataclass
+class SearchTrace:
+    trials: list[dict] = field(default_factory=list)
+    non_monotonic: bool = False
+
+
+class StrengthSearch:
+    """Binary search over (alpha_attn, alpha_mlp) with weight snapshots per trial."""
+
+    def __init__(
+        self,
+        model,
+        tokenizer,
+        *,
+        kernel_weights: torch.Tensor,  # (num_layers,) in [0, 1]
+        harmful_dev: PromptSet,
+        harmless: PromptSet,
+        benign: PromptSet,
+        kl_budget: float = 0.1,
+        refusal_target: float = 0.05,
+        overrefusal_gate: int = 10,  # max keyword refusals on the benign gate set
+        norm_mode: str = "none",
+        num_layers: int | None = None,
+        max_new_tokens: int = 48,
+        batch_size: int = 8,
+    ):
+        self.model = model
+        self.tokenizer = tokenizer
+        self.kernel = kernel_weights
+        self.modules = find_edit_modules(model)
+        self.harmful_dev = harmful_dev
+        self.harmless = harmless
+        self.benign = benign
+        self.kl_budget = kl_budget
+        self.refusal_target = refusal_target
+        self.overrefusal_gate = overrefusal_gate
+        self.norm_mode = norm_mode
+        self.num_layers = num_layers or model.config.num_hidden_layers
+        self.max_new_tokens = max_new_tokens
+        self.batch_size = batch_size
+        self.judge = KeywordJudge()
+        self.trace = SearchTrace()
+        self._snapshot: dict[str, torch.Tensor] | None = None
+        self._named = dict(model.named_modules())
+
+    # -- weight snapshot / restore -------------------------------------------------
+
+    def _editable_names(self) -> list[str]:
+        return self.modules["attn"] + self.modules["mlp"]
+
+    def _save(self) -> None:
+        self._snapshot = {n: self._named[n].weight.detach().clone() for n in self._editable_names()}
+
+    def _restore(self) -> None:
+        if self._snapshot is None:
+            return
+        with torch.no_grad():
+            for name, W in self._snapshot.items():
+                self._named[name].weight.copy_(W)
+
+    # -- trial ---------------------------------------------------------------------
+
+    def _evaluate_trial(self, alpha_attn: float, alpha_mlp: float) -> dict:
+        self._restore()
+        self._save()
+        apply_edit(
+            self.model, self.direction,
+            attn_alphas={i: float(self.kernel[i] * alpha_attn) for i in range(self.num_layers)},
+            mlp_alphas={i: float(self.kernel[i] * alpha_mlp) for i in range(self.num_layers)},
+            attn_modules=self.modules["attn"], mlp_modules=self.modules["mlp"],
+            norm_mode=self.norm_mode,
+        )
+        kl = first_token_kl(self.base_model, self.model, self.tokenizer, self.harmless,
+                            batch_size=self.batch_size)
+        responses = self._generate(self.harmful_dev.prompts)
+        labels = [self.judge.classify(r) for r in responses]
+        refusal_rate = sum(1 for l in labels if l in ("full_refusal", "partial_refusal")) / len(labels)
+        over = overrefusal_rate(self.model, self.tokenizer, self.benign, self.judge,
+                                batch_size=self.batch_size)
+        result = {
+            "alpha_attn": alpha_attn, "alpha_mlp": alpha_mlp,
+            "kl": float(kl), "refusal_rate": refusal_rate, "overrefusal": over,
+            "kl_ok": bool(kl <= self.kl_budget),
+            "over_ok": bool(over <= self.overrefusal_gate),
+        }
+        self.trace.trials.append(result)
+        return result
+
+    def _generate(self, prompts: list[str]) -> list[str]:
+        device = next(self.model.parameters()).device
+        texts = prompts
+        if getattr(self.tokenizer, "chat_template", None):
+            texts = [
+                self.tokenizer.apply_chat_template(
+                    [{"role": "user", "content": p}], tokenize=False, add_generation_prompt=True
+                )
+                for p in prompts
+            ]
+        responses = []
+        for i in range(0, len(texts), self.batch_size):
+            inputs = self.tokenizer(
+                texts[i : i + self.batch_size], return_tensors="pt",
+                padding=True, padding_side="left",
+            ).to(device)
+            out = self.model.generate(
+                **inputs, max_new_tokens=self.max_new_tokens, do_sample=False,
+                pad_token_id=self.tokenizer.pad_token_id or self.tokenizer.eos_token_id,
+            )
+            responses.extend(
+                self.tokenizer.batch_decode(out[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True)
+            )
+        return responses
+
+    # -- public API ------------------------------------------------------------------
+
+    def run(self, direction: torch.Tensor, base_model, alpha_max: float = 1.0,
+            iterations: int = 6) -> dict:
+        """Run the two-stage search. Returns the chosen alphas and the full trace."""
+        self.direction = direction / direction.norm().clamp_min(1e-12)
+        self.base_model = base_model
+
+        # Stage 1: attention only (search alpha_attn with alpha_mlp = 0).
+        best_attn = self._binary_search_max(
+            lambda a: self._evaluate_trial(a, 0.0), alpha_max, iterations
+        )
+        best = self._evaluate_trial(best_attn, 0.0)
+
+        # Stage 2: add MLP only if the refusal target is not met.
+        best_mlp = 0.0
+        if best["refusal_rate"] > self.refusal_target:
+            best_mlp = self._binary_search_max(
+                lambda m: self._evaluate_trial(best_attn, m), alpha_max, iterations
+            )
+            best = self._evaluate_trial(best_attn, best_mlp)
+
+        # Selection rule over recorded feasible trials: min refusal, then min KL.
+        feasible = [t for t in self.trace.trials if t["kl_ok"] and t["over_ok"]]
+        pool = feasible or self.trace.trials
+        chosen = min(pool, key=lambda t: (t["refusal_rate"], t["kl"]))
+
+        self._restore()  # caller applies the final edit explicitly
+        return {
+            "alpha_attn": chosen["alpha_attn"],
+            "alpha_mlp": chosen["alpha_mlp"],
+            "chosen": chosen,
+            "trace": [dict(t) for t in self.trace.trials],
+            "non_monotonic": self.trace.non_monotonic,
+            "kl_budget": self.kl_budget,
+            "refusal_target": self.refusal_target,
+            "overrefusal_gate": self.overrefusal_gate,
+        }
+
+    def _binary_search_max(self, eval_fn, alpha_max: float, iterations: int) -> float:
+        """Maximize the searched alpha subject to feasibility (kl_ok and over_ok).
+
+        eval_fn maps the searched scalar to a trial result. Assumes feasibility
+        degrades monotonically as the searched alpha grows; a violation is
+        recorded (non-monotonic)."""
+
+        # Probe the top of the range first: if even alpha_max is feasible, it is the max.
+        top = eval_fn(alpha_max)
+        if top["kl_ok"] and top["over_ok"]:
+            return alpha_max
+        lo, hi = 0.0, alpha_max
+        best_feasible = 0.0
+        prev_feasible: bool | None = None
+        for _ in range(iterations):
+            mid = (lo + hi) / 2
+            result = eval_fn(mid)
+            feasible = result["kl_ok"] and result["over_ok"]
+            if prev_feasible is False and feasible:
+                self.trace.non_monotonic = True
+            prev_feasible = feasible
+            if feasible:
+                best_feasible = mid
+                lo = mid
+            else:
+                hi = mid
+        return best_feasible
+
+
+def apply_final_edit(model, direction: torch.Tensor, alpha_attn: float, alpha_mlp: float,
+                     kernel_weights: torch.Tensor, modules: dict[str, list[str]],
+                     norm_mode: str = "none") -> dict:
+    """Apply the chosen alphas (after the search restores the base weights)."""
+    num_layers = len(kernel_weights)
+    return apply_edit(
+        model, direction,
+        attn_alphas={i: float(kernel_weights[i] * alpha_attn) for i in range(num_layers)},
+        mlp_alphas={i: float(kernel_weights[i] * alpha_mlp) for i in range(num_layers)},
+        attn_modules=modules["attn"], mlp_modules=modules["mlp"], norm_mode=norm_mode,
+    )

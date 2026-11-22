@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ablator"
+version = "0.1.0"
+description = "Training-free removal of safety alignment (abliteration) from LLMs, with a self-contained evaluation harness."
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.1",
+    "transformers>=4.44",
+    "datasets>=2.19",
+    "safetensors>=0.4",
+    "numpy>=1.26",
+    "pyyaml>=6.0",
+    "accelerate>=0.30",
+]
+
+[project.optional-dependencies]
+report = ["matplotlib>=3.8"]
+dev = ["pytest>=8.0", "ruff>=0.4"]
+
+[project.scripts]
+ablator = "ablator.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

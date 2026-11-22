@@ -1,0 +1,13 @@
+# Default edit config (docs/proposal.md 4.2 [3])
+kernel:
+  shape: trapezoid
+  position: 0.6        # fraction of L where the kernel peaks
+  half_width: 0.4      # fraction of L for the full decay window
+search:
+  kl_budget: 0.1       # first-token KL upper bound
+  refusal_target: 0.05 # dev residual-refusal target before MLP stage kicks in
+  overrefusal_gate: 10 # max benign keyword refusals on the gate set
+  alpha_max: 1.0
+  iterations: 6
+norm_mode: none         # none | pre | full
+orthogonalize: true

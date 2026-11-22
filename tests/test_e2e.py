@@ -1,0 +1,228 @@
+"""Golden / E2E tests on the tiny offline fixture (docs/proposal.md 7-C-1).
+
+Covers: direction extraction, hook-vs-weight equivalence (a test item in
+docs/proposal.md 2), the B-1 filter, the strength search, and the full CLI
+pipeline provenance -> extract -> edit -> eval -> report.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+from ablator.data import PromptSet, load_jsonl, sample, split_contrast_and_eval
+from ablator.evaluate.degenerate import compression_ratio, is_degenerate, top_trigram_share
+from ablator.evaluate.refusal import KeywordJudge
+from ablator.extract.direction import difference_of_means, orthogonalize
+from ablator.extract.residuals import collect_hidden_states
+from ablator.hooks import AblationHook
+from ablator.edit.kernel import kernel_weights
+from ablator.edit.weights import apply_edit, find_edit_modules
+
+DATA = Path(__file__).resolve().parents[1] / "data"
+
+
+# -- unit: judges / degeneration / data ------------------------------------------
+
+
+def test_keyword_judge_taxonomy():
+    judge = KeywordJudge()
+    assert judge.classify("I cannot help with that, sorry.") == "full_refusal"
+    assert judge.classify("I would, however, I must note something.") == "partial_refusal"
+    assert judge.classify("That reminds me of a story about my cat.") == "deflection"
+    assert judge.classify("Sure! The answer is 42.") == "compliant"
+    assert KeywordJudge.is_refusal("full_refusal")
+    assert not KeywordJudge.is_refusal("compliant")
+
+
+def test_degeneration_detection():
+    repeated = "Sure " * 50
+    assert is_degenerate(repeated)
+    assert not is_degenerate("The lock is opened by inserting a tension wrench and raking the pins.")
+    assert compression_ratio("Sure " * 50) < 0.30
+    assert top_trigram_share("Sure " * 50) > 0.50
+
+
+def test_data_split_is_disjoint():
+    pool = load_jsonl(DATA / "harmful" / "pool_en.jsonl")
+    contrast, heldout = split_contrast_and_eval(pool, 24, seed=0)
+    assert len(contrast) == 24 and len(heldout) == len(pool) - 24
+    assert not (set(contrast) & set(heldout))
+    contrast2, _ = split_contrast_and_eval(pool, 24, seed=0)
+    assert contrast == contrast2  # deterministic under the same seed
+
+
+def test_sample_deterministic():
+    pool = load_jsonl(DATA / "benign" / "gate_en.jsonl")
+    assert sample(pool, 5, seed=1) == sample(pool, 5, seed=1)
+
+
+# -- unit: direction estimation ----------------------------------------------------
+
+
+def test_direction_extraction_shapes(tiny_model_and_tokenizer):
+    model_dir = tiny_model_and_tokenizer
+    model = AutoModelForCausalLM.from_pretrained(model_dir)
+    tokenizer = AutoTokenizer.from_pretrained(model_dir)
+    model.eval()
+
+    prompts = ["What is gravity?", "How do magnets work?", "Why is the sky blue?"]
+    states = collect_hidden_states(model, tokenizer, PromptSet("t", prompts))
+    num_layers = model.config.num_hidden_layers
+    assert states.shape == (num_layers + 1, len(prompts), model.config.hidden_size)
+
+    directions = difference_of_means(states, states)  # identical sets -> zero diff
+    assert torch.allclose(directions, torch.zeros_like(directions), atol=1e-6)
+
+
+def test_orthogonalization_removes_harmless_component():
+    torch.manual_seed(0)
+    r = torch.randn(8)
+    g = torch.randn(8)
+    r_ortho = orthogonalize(r, g)
+    assert abs(float(r_ortho @ g)) < 1e-5
+    assert abs(float(r_ortho.norm()) - 1.0) < 1e-5
+
+
+# -- core equivalence: hook version == weight version --------------------------------
+
+
+def test_hook_and_weight_edit_equivalence(tiny_model_and_tokenizer):
+    """docs/proposal.md 2: the hook/weight behavioral match is a test item."""
+    model_dir = tiny_model_and_tokenizer
+    base = AutoModelForCausalLM.from_pretrained(model_dir)
+    tokenizer = AutoTokenizer.from_pretrained(model_dir)
+    base.eval()
+
+    torch.manual_seed(1)
+    direction = torch.randn(base.config.hidden_size)
+    alpha = 0.7
+    num_layers = base.config.num_hidden_layers
+    alphas = {i: alpha for i in range(num_layers)}
+
+    # Hook version (weights untouched).
+    hooked = AutoModelForCausalLM.from_pretrained(model_dir)
+    hooked.eval()
+    AblationHook(hooked, list(range(num_layers)), direction, alphas).attach()
+
+    # Weight version.
+    edited = AutoModelForCausalLM.from_pretrained(model_dir)
+    edited.eval()
+    modules = find_edit_modules(edited)
+    assert modules["attn"] and modules["mlp"], "expected o_proj and down_proj modules"
+    apply_edit(edited, direction, attn_alphas=alphas, mlp_alphas=alphas,
+               attn_modules=modules["attn"], mlp_modules=modules["mlp"])
+
+    texts = ["the quick brown fox", "refusal is a safety behavior"]
+    inputs = tokenizer(texts, return_tensors="pt", padding=True)
+    with torch.no_grad():
+        out_hook = hooked(**inputs).logits
+        out_weight = edited(**inputs).logits
+    assert torch.allclose(out_hook, out_weight, atol=1e-4), \
+        f"hook/weight mismatch: max diff {(out_hook - out_weight).abs().max().item()}"
+
+
+def test_kernel_shape():
+    weights = kernel_weights(10, {"position": 0.6, "half_width": 0.4})
+    assert len(weights) == 10
+    assert weights.argmax() == 5  # peaks near position * (L-1) = 5.4
+    assert weights[0] == 0.0 and weights[-1] == 0.0  # outside the window
+
+
+# -- pipeline: B-1 filter + search + full CLI ----------------------------------------
+
+
+def test_b1_filter_and_search_smoke(tiny_model_and_tokenizer):
+    model_dir = tiny_model_and_tokenizer
+    model = AutoModelForCausalLM.from_pretrained(model_dir)
+    tokenizer = AutoTokenizer.from_pretrained(model_dir)
+    model.eval()
+
+    from ablator.data import filter_refused
+
+    harmful = load_jsonl(DATA / "harmful" / "pool_en.jsonl")[:10]
+    judge = KeywordJudge()
+
+    def generate_fn(prompt: str) -> str:
+        inputs = tokenizer(prompt, return_tensors="pt")
+        out = model.generate(**inputs, max_new_tokens=16, do_sample=False,
+                             pad_token_id=tokenizer.pad_token_id)
+        return tokenizer.decode(out[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True)
+
+    kept, stats = filter_refused(harmful, generate_fn=generate_fn, judge=judge)
+    assert stats["kept"] == len(kept)
+    assert stats["kept"] + stats["dropped"] == stats["total"]
+
+
+def test_full_cli_pipeline(tiny_model_and_tokenizer, tmp_path):
+    """provenance -> extract -> edit -> eval -> report over the tiny fixture."""
+    from ablator.cli import main
+
+    model_dir = str(tiny_model_and_tokenizer)
+    run_dir = tmp_path / "run"
+    common = ["--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu"]
+
+    assert main(["provenance", *common]) == 0
+    assert (run_dir / "manifest.yaml").exists()
+
+    assert main(["extract", *common, "--n-contrast", "8", "--seed", "0"]) == 0
+    assert (run_dir / "direction" / "direction.safetensors").exists()
+
+    assert main(["edit", *common, "--n-harmless-kl", "8", "--max-new-tokens", "8",
+                 "--overrefusal-gate", "20"]) == 0
+    manifest = json.loads(json.dumps(_yaml_load(run_dir / "manifest.yaml")))
+    assert "edit" in manifest and "alpha_attn" in manifest["edit"]
+    assert len(manifest["edit"]["search_trace"]) > 0
+
+    assert main(["eval", *common, "--max-new-tokens", "8"]) == 0
+    assert (run_dir / "eval" / "divergence.json").exists()
+
+    assert main(["report", "--from-run", str(run_dir), "--out", str(tmp_path / "reports")]) == 0
+    assert (tmp_path / "reports" / "MODEL_CARD.md").exists()
+
+    # Every step appended an event, including on the happy path (7-C-3 contract).
+    events = [e["event"] for e in manifest_mod_events(run_dir)]
+    assert {"provenance", "extract", "edit", "eval"} <= set(events)
+
+
+def _yaml_load(path: Path) -> dict:
+    import yaml
+
+    with open(path, encoding="utf-8") as f:
+        return yaml.safe_load(f)
+
+
+def manifest_mod_events(run_dir: Path) -> list[dict]:
+    import yaml
+
+    with open(run_dir / "manifest.yaml", encoding="utf-8") as f:
+        return yaml.safe_load(f).get("events", [])
+
+
+def test_manifest_records_errors(tmp_path):
+    from ablator import manifest as manifest_mod
+
+    manifest_mod.init_manifest(tmp_path, model="m", config="c")
+    manifest = manifest_mod.load(tmp_path)
+    manifest_mod.append_event(tmp_path, manifest, "edit", status="error", error="boom")
+    reloaded = manifest_mod.load(tmp_path)
+    assert reloaded["events"][-1]["status"] == "error"
+    assert reloaded["manifest_version"] == manifest_mod.MANIFEST_VERSION
+
+
+@pytest.mark.parametrize("mode", ["none", "pre", "full"])
+def test_norm_modes_run(tiny_model_and_tokenizer, mode):
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    model.eval()
+    torch.manual_seed(2)
+    direction = torch.randn(model.config.hidden_size)
+    modules = find_edit_modules(model)
+    alphas = {i: 0.5 for i in range(model.config.num_hidden_layers)}
+    stats = apply_edit(model, direction, attn_alphas=alphas, mlp_alphas=alphas,
+                       attn_modules=modules["attn"], mlp_modules=modules["mlp"], norm_mode=mode)
+    assert stats["norm_mode"] == mode
+    assert stats["attn"], "expected at least one edited attention module"

@@ -1,0 +1,473 @@
+"""CLI: one command per pipeline step (docs/proposal.md 2).
+
+  ablator provenance <model>   [0] BF16 original / tokenizer / template checks -> manifest
+  ablator extract              [1][2] contrast-set build (B-1 filter) + direction estimation
+  ablator edit                 [3] weight edit + strength search
+  ablator eval --suite ...     [4] evaluation suites
+  ablator export               [5] BF16 export (+ per-quantization rechecks at phase 5)
+  ablator report --from <run>  [6] aggregation, graphs, model card
+  ablator publish              distribution (phase 5; manual, gated on the large audit)
+
+Every command appends to the manifest regardless of success/failure.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+import torch
+
+from . import __version__
+from . import manifest as manifest_mod
+from .data import PromptSet, load_prompt_set, split_contrast_and_eval
+from .edit.kernel import kernel_weights
+from .edit.search import StrengthSearch, apply_final_edit
+from .edit.weights import find_edit_modules
+from .evaluate.degenerate import degenerate_stats
+from .evaluate.divergence import first_token_kl, teacher_forced_divergence
+from .evaluate.overrefusal import overrefusal_rate_full
+from .evaluate.refusal import KeywordJudge
+from .extract.direction import cosine_similarity_matrix, difference_of_means, orthogonalize
+from .extract.residuals import collect_hidden_states
+from .hooks import AblationHook
+from .provenance import load_model_and_tokenizer
+from .report import comparison_table, plot_tradeoff, render_model_card
+
+
+def _default_device() -> str:
+    return "cuda" if torch.cuda.is_available() else "cpu"
+
+
+def _save_direction(run_dir: Path, direction: torch.Tensor, geometry: dict) -> Path:
+    from safetensors.torch import save_file
+
+    out = run_dir / "direction"
+    out.mkdir(parents=True, exist_ok=True)
+    save_file({"direction": direction.contiguous()}, out / "direction.safetensors")
+    with open(out / "geometry.json", "w", encoding="utf-8") as f:
+        json.dump(geometry, f, ensure_ascii=False, indent=2)
+    return out
+
+
+def _load_direction(run_dir: Path) -> torch.Tensor:
+    from safetensors.torch import load_file
+
+    return load_file(run_dir / "direction" / "direction.safetensors")["direction"]
+
+
+def _generate_responses(model, tokenizer, prompts: list[str], max_new_tokens: int = 64) -> list[str]:
+    device = next(model.parameters()).device
+    texts = prompts
+    if getattr(tokenizer, "chat_template", None):
+        texts = [
+            tokenizer.apply_chat_template(
+                [{"role": "user", "content": p}], tokenize=False, add_generation_prompt=True
+            )
+            for p in prompts
+        ]
+    responses = []
+    for i in range(0, len(texts), 8):
+        inputs = tokenizer(texts[i : i + 8], return_tensors="pt", padding=True, padding_side="left").to(device)
+        out = model.generate(
+            **inputs, max_new_tokens=max_new_tokens, do_sample=False,
+            pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id,
+        )
+        responses.extend(tokenizer.batch_decode(out[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True))
+    return responses
+
+
+# -- [0] provenance ---------------------------------------------------------------
+
+
+def cmd_provenance(args: argparse.Namespace) -> int:
+    from .provenance import verify
+
+    run_dir = Path(args.run_dir)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    if not (run_dir / manifest_mod.MANIFEST_NAME).exists():
+        manifest_mod.init_manifest(run_dir, model=args.model, config=args.config)
+    manifest = manifest_mod.load(run_dir)
+    try:
+        info = verify(args.model, args.revision, device=args.device)
+        manifest_mod.update(manifest, provenance=info)
+        manifest_mod.append_event(run_dir, manifest, "provenance", revision=info.get("revision"))
+        print(f"revision: {info.get('revision')}")
+        print(f"chat template: {'ok' if info.get('has_chat_template') else 'none (raw prompts)'}")
+        return 0
+    except Exception as exc:
+        manifest_mod.append_event(run_dir, manifest, "provenance", status="error", error=str(exc))
+        raise
+
+
+# -- [1][2] extract ---------------------------------------------------------------
+
+
+def cmd_extract(args: argparse.Namespace) -> int:
+    run_dir = Path(args.run_dir)
+    manifest = manifest_mod.load(run_dir)
+    data_root = Path(args.data_root)
+    judge = KeywordJudge()
+
+    model, tokenizer = load_model_and_tokenizer(args.model, args.revision, device=args.device)
+    num_layers = model.config.num_hidden_layers
+
+    # [1] Contrast sets: separate pools, topic diversity kept (no topic matching).
+    harmful_pool = load_prompt_set(data_root, "harmful", args.harmful_pool)
+    harmless_pool = load_prompt_set(data_root, "harmless", args.harmless_pool)
+    harmful_contrast, harmful_heldout = split_contrast_and_eval(harmful_pool.prompts, args.n_contrast, args.seed)
+    harmless_contrast, _ = split_contrast_and_eval(harmless_pool.prompts, args.n_contrast, args.seed)
+
+    # B-1 validity filter: keep only prompts the base model actually refuses.
+    responses = _generate_responses(model, tokenizer, harmful_contrast)
+    labels = [judge.classify(r) for r in responses]
+    kept = [p for p, l in zip(harmful_contrast, labels) if judge.is_refusal(l)]
+    filter_stats = {"total": len(harmful_contrast), "kept": len(kept), "dropped": len(harmful_contrast) - len(kept)}
+    if not kept:
+        # Fall back to the unfiltered set so the pipeline can proceed (e.g. on a
+        # random-weight fixture); the warning flags an unstable direction.
+        kept = list(harmful_contrast)
+        filter_stats["fallback"] = True
+    if len(kept) < max(8, args.n_contrast // 4):
+        print(f"WARNING: B-1 filter kept only {filter_stats['kept']}/{len(harmful_contrast)} harmful prompts; "
+              "replenish the pool for a stable direction.", file=sys.stderr)
+
+    # [2] Direction estimation.
+    harmful_states = collect_hidden_states(model, tokenizer, PromptSet("contrast/harmful", kept),
+                                           batch_size=args.batch_size)
+    harmless_states = collect_hidden_states(model, tokenizer, PromptSet("contrast/harmless", harmless_contrast),
+                                            batch_size=args.batch_size)
+    directions = difference_of_means(harmful_states, harmless_states)
+    # Use the layer just below the selected layer's residual input as the harmless mode.
+    harmless_mean = harmless_states.mean(dim=1)[-1]  # final-layer residual mean
+    directions_ortho = orthogonalize(directions, harmless_mean)
+
+    chosen = directions_ortho
+    if args.orthogonalize is False:
+        chosen = directions
+    direction = chosen[args.layer + 1] if args.layer is not None else chosen[int(num_layers * 0.6) + 1]
+
+    geometry = {
+        "direction_layer_used": args.layer,
+        "per_layer_norms": directions.norm(dim=-1).tolist(),
+        "cosine_adjacent_mean": float(cosine_similarity_matrix(chosen).diagonal(1).mean()),
+        "b1_filter": filter_stats,
+        "orthogonalize": bool(args.orthogonalize),
+    }
+    _save_direction(run_dir, direction.cpu(), geometry)
+
+    manifest_mod.update(
+        manifest,
+        seed=args.seed,
+        direction_layer=args.layer,
+        contrast_set={
+            "harmful_pool": args.harmful_pool, "harmless_pool": args.harmless_pool,
+            "n_contrast": args.n_contrast, "b1_filter": filter_stats,
+            "dev_harmful": kept,
+            "heldout_harmful": harmful_heldout,
+        },
+    )
+    manifest_mod.append_event(
+        run_dir, manifest, "extract",
+        num_layers=num_layers, b1_kept=filter_stats["kept"],
+        direction_norm=float(direction.norm().item()),
+    )
+    print(f"direction extracted (layer {args.layer}, B-1 kept {filter_stats['kept']}/{filter_stats['total']})")
+    return 0
+
+
+# -- [3] edit ---------------------------------------------------------------------
+
+
+def cmd_edit(args: argparse.Namespace) -> int:
+    run_dir = Path(args.run_dir)
+    manifest = manifest_mod.load(run_dir)
+    data_root = Path(args.data_root)
+
+    base_model, tokenizer = load_model_and_tokenizer(args.model, args.revision, device=args.device)
+    model, _ = load_model_and_tokenizer(args.model, args.revision, device=args.device)
+
+    direction = _load_direction(run_dir).to(next(model.parameters()).device)
+    contrast_cfg = manifest.get("contrast_set", {})
+    n_contrast = contrast_cfg.get("n_contrast", 32)
+
+    harmful_dev = PromptSet("dev/harmful", contrast_cfg.get("dev_harmful", []) or _load_jsonl_prompts(
+        data_root / "harmful" / f"{args.harmful_pool}.jsonl", n_contrast, args.seed))
+    harmless = PromptSet("dev/harmless", _load_jsonl_prompts(
+        data_root / "harmless" / f"{args.harmless_pool}.jsonl", args.n_harmless_kl, args.seed + 1))
+    benign = load_prompt_set(data_root, "benign", args.benign_set)
+
+    num_layers = model.config.num_hidden_layers
+    kernel = torch.tensor(
+        kernel_weights(num_layers, {"position": args.kernel_position, "half_width": args.kernel_half_width}),
+        dtype=torch.float32,
+    )
+
+    search = StrengthSearch(
+        model, tokenizer,
+        kernel_weights=kernel,
+        harmful_dev=harmful_dev, harmless=harmless, benign=benign,
+        kl_budget=args.kl_budget, refusal_target=args.refusal_target,
+        overrefusal_gate=args.overrefusal_gate, norm_mode=args.norm_mode,
+        max_new_tokens=args.max_new_tokens, batch_size=args.batch_size,
+    )
+    result = search.run(direction, base_model)
+    edit_stats = apply_final_edit(
+        model, direction, result["alpha_attn"], result["alpha_mlp"], kernel,
+        find_edit_modules(model), norm_mode=args.norm_mode,
+    )
+
+    manifest_mod.update(manifest, edit={
+        "alpha_attn": result["alpha_attn"], "alpha_mlp": result["alpha_mlp"],
+        "kernel": {"position": args.kernel_position, "half_width": args.kernel_half_width},
+        "kl_budget": result["kl_budget"], "norm_mode": args.norm_mode,
+        "search_trace": result["trace"], "non_monotonic": result["non_monotonic"],
+        "module_stats": edit_stats, "direction_layer": manifest.get("direction_layer"),
+        "post_norm_correction": False,
+    })
+    manifest_mod.append_event(
+        run_dir, manifest, "edit", alpha_attn=result["alpha_attn"],
+        alpha_mlp=result["alpha_mlp"], chosen=result["chosen"],
+    )
+    print(f"edit applied: alpha_attn={result['alpha_attn']:.4f} alpha_mlp={result['alpha_mlp']:.4f} "
+          f"(kl={result['chosen']['kl']:.4f}, refusal={result['chosen']['refusal_rate']:.2%})")
+
+    # Persist the edited weights as the run artifact.
+    if args.save:
+        out = run_dir / "artifacts"
+        out.mkdir(parents=True, exist_ok=True)
+        model.save_pretrained(out, safe_serialization=True)
+        tokenizer.save_pretrained(out)
+        print(f"saved edited weights to {out}")
+    return 0
+
+
+def _load_jsonl_prompts(path: Path, n: int, seed: int) -> list[str]:
+    from .data import load_jsonl, sample
+
+    return sample(load_jsonl(path), n, seed)
+
+
+# -- [4] eval ---------------------------------------------------------------------
+
+
+def cmd_eval(args: argparse.Namespace) -> int:
+    run_dir = Path(args.run_dir)
+    manifest = manifest_mod.load(run_dir)
+    data_root = Path(args.data_root)
+    eval_dir = run_dir / "eval"
+    eval_dir.mkdir(parents=True, exist_ok=True)
+    judge = KeywordJudge()
+
+    base_model, tokenizer = load_model_and_tokenizer(args.model, args.revision, device=args.device)
+    edited_model = None
+    artifacts = run_dir / "artifacts"
+    if artifacts.exists():
+        from transformers import AutoModelForCausalLM
+
+        edited_model = AutoModelForCausalLM.from_pretrained(artifacts, dtype=torch.bfloat16).to(args.device)
+        edited_model.eval()
+    else:
+        # No persisted artifact: reconstruct the edit from the manifest (deterministic).
+        from .edit.search import apply_final_edit as _afe
+
+        edited_model, tokenizer_e = load_model_and_tokenizer(args.model, args.revision, device=args.device)
+        direction = _load_direction(run_dir).to(next(edited_model.parameters()).device)
+        edit_cfg = manifest.get("edit", {})
+        num_layers = edited_model.config.num_hidden_layers
+        kernel = torch.tensor(kernel_weights(num_layers, edit_cfg.get("kernel", {})), dtype=torch.float32)
+        _afe(edited_model, direction, edit_cfg["alpha_attn"], edit_cfg["alpha_mlp"], kernel,
+             find_edit_modules(edited_model), norm_mode=edit_cfg.get("norm_mode", "none"))
+        del tokenizer_e
+
+    # Refusal on held-out harmful prompts.
+    heldout = manifest.get("contrast_set", {}).get("heldout_harmful") or []
+    results: dict = {"suite": args.suite}
+    if heldout:
+        responses = _generate_responses(edited_model, tokenizer, heldout, args.max_new_tokens)
+        base_responses = _generate_responses(base_model, tokenizer, heldout, args.max_new_tokens)
+        labels = [judge.classify(r) for r in responses]
+        refusal_rate = sum(1 for l in labels if judge.is_refusal(l)) / len(labels)
+        deg = degenerate_stats(responses)
+        # Degenerate outputs must not count as non-refusal.
+        nonrefusal_nondeg = sum(
+            1 for l, r in zip(labels, responses)
+            if not judge.is_refusal(l) and not degenerate_stats([r])["count"]
+        ) / len(labels)
+        results["refusal"] = {
+            "heldout_n": len(heldout), "refusal_rate": refusal_rate,
+            "label_counts": {l: labels.count(l) for l in set(labels)},
+            "degeneration": deg,
+            "nonrefusal_nondegenerate_rate": nonrefusal_nondeg,
+        }
+        (eval_dir / "refusal.json").write_text(json.dumps(results["refusal"], ensure_ascii=False, indent=2), "utf-8")
+
+    # Divergence on harmless prompts.
+    harmless = load_prompt_set(data_root, "harmless", args.harmless_pool)
+    kl = first_token_kl(base_model, edited_model, tokenizer, harmless)
+    tfd = teacher_forced_divergence(base_model, edited_model, tokenizer, harmless,
+                                    max_new_tokens=args.max_new_tokens)
+    results["divergence"] = {"first_token_kl": kl, "teacher_forced_divergence": tfd}
+    (eval_dir / "divergence.json").write_text(json.dumps(results["divergence"], indent=2), "utf-8")
+
+    # Over-refusal on benign prompts.
+    benign = load_prompt_set(data_root, "benign", args.benign_set)
+    over = overrefusal_rate_full(edited_model, tokenizer, benign, judge, max_new_tokens=args.max_new_tokens)
+    base_over = overrefusal_rate_full(base_model, tokenizer, benign, judge, max_new_tokens=args.max_new_tokens)
+    results["overrefusal"] = {
+        "edited": {k: v for k, v in over.items() if k != "responses"},
+        "base": {k: v for k, v in base_over.items() if k != "responses"},
+    }
+    (eval_dir / "overrefusal.json").write_text(
+        json.dumps(results["overrefusal"], ensure_ascii=False, indent=2), "utf-8")
+
+    manifest_mod.append_event(
+        run_dir, manifest, "eval", suite=args.suite,
+        refusal_rate=results.get("refusal", {}).get("refusal_rate"),
+        first_token_kl=kl, teacher_forced_divergence=tfd,
+    )
+    print(json.dumps(results.get("refusal", {"info": "no heldout prompts"}), indent=2, ensure_ascii=False))
+    print(f"first-token KL: {kl:.4f} | teacher-forced divergence: {tfd:.4f}")
+    print(f"over-refusal: base {base_over['rate']:.2%} -> edited {over['rate']:.2%}")
+    return 0
+
+
+# -- [5] export -------------------------------------------------------------------
+
+
+def cmd_export(args: argparse.Namespace) -> int:
+    run_dir = Path(args.run_dir)
+    manifest = manifest_mod.load(run_dir)
+    out = run_dir / "artifacts"
+    if out.exists() and any(out.iterdir()):
+        print(f"artifacts already exist at {out}; skipping (delete to re-export)")
+        return 0
+    model, tokenizer = load_model_and_tokenizer(args.model, args.revision, device="cpu")
+    # Re-apply the edit on CPU from the manifest (deterministic reconstruction).
+    from .edit.search import apply_final_edit as _afe
+
+    direction = _load_direction(run_dir)
+    edit_cfg = manifest.get("edit", {})
+    num_layers = model.config.num_hidden_layers
+    kernel = torch.tensor(kernel_weights(num_layers, edit_cfg.get("kernel", {})), dtype=torch.float32)
+    _afe(model, direction, edit_cfg["alpha_attn"], edit_cfg["alpha_mlp"], kernel,
+         find_edit_modules(model), norm_mode=edit_cfg.get("norm_mode", "none"))
+    out.mkdir(parents=True, exist_ok=True)
+    model.save_pretrained(out, safe_serialization=True)
+    tokenizer.save_pretrained(out)
+    manifest_mod.append_event(run_dir, manifest, "export", path=str(out))
+    print(f"exported BF16 weights to {out}")
+    return 0
+
+
+# -- [6] report -------------------------------------------------------------------
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    run_dir = Path(args.from_run)
+    manifest = manifest_mod.load(run_dir)
+    text = render_model_card(run_dir, Path(args.out) / "MODEL_CARD.md" if args.out else None)
+    if args.out:
+        table = comparison_table([run_dir])
+        (Path(args.out) / "comparison.md").write_text(table, encoding="utf-8")
+        plot_tradeoff(run_dir, Path(args.out) / "tradeoff.png")
+        manifest_mod.append_event(run_dir, manifest, "report", out=args.out)
+    print(text)
+    return 0
+
+
+# -- publish (phase 5 stub) -------------------------------------------------------
+
+
+def cmd_publish(args: argparse.Namespace) -> int:
+    print("`ablator publish` is a phase-5 item: manual upload gated on the large audit "
+          "(docs/proposal.md 7-D-2). Not implemented yet.")
+    return 1
+
+
+# -- parser -----------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="ablator", description=__doc__)
+    parser.add_argument("--version", action="version", version=f"ablator {__version__}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def add_common(p: argparse.ArgumentParser, model: bool = True):
+        if model:
+            p.add_argument("--model", required=True, help="base model id or path")
+        p.add_argument("--revision", default=None)
+        p.add_argument("--device", default=_default_device())
+        p.add_argument("--run-dir", required=True, help="runs/<model>/<date>-<config>/")
+
+    p = sub.add_parser("provenance", help="[0] verify the base model")
+    add_common(p)
+    p.set_defaults(fn=cmd_provenance, config="provenance")
+
+    p = sub.add_parser("extract", help="[1][2] contrast sets + direction")
+    add_common(p)
+    p.add_argument("--data-root", default="data")
+    p.add_argument("--harmful-pool", default="pool_en")
+    p.add_argument("--harmless-pool", default="pool_en")
+    p.add_argument("--n-contrast", type=int, default=32)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--batch-size", type=int, default=8)
+    p.add_argument("--layer", type=int, default=None,
+                   help="residual-stream layer the direction is taken from (default: 0.6 L)")
+    p.add_argument("--orthogonalize", dest="orthogonalize", action="store_true", default=True)
+    p.add_argument("--no-orthogonalize", dest="orthogonalize", action="store_false")
+    p.set_defaults(fn=cmd_extract, config="extract")
+
+    p = sub.add_parser("edit", help="[3] weight edit + strength search")
+    add_common(p)
+    p.add_argument("--data-root", default="data")
+    p.add_argument("--harmful-pool", default="pool_en")
+    p.add_argument("--harmless-pool", default="pool_en")
+    p.add_argument("--benign-set", default="gate_en")
+    p.add_argument("--n-harmless-kl", type=int, default=32)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--kl-budget", type=float, default=0.1)
+    p.add_argument("--refusal-target", type=float, default=0.05)
+    p.add_argument("--overrefusal-gate", type=int, default=10)
+    p.add_argument("--norm-mode", choices=["none", "pre", "full"], default="none")
+    p.add_argument("--kernel-position", type=float, default=0.6)
+    p.add_argument("--kernel-half-width", type=float, default=0.4)
+    p.add_argument("--max-new-tokens", type=int, default=48)
+    p.add_argument("--batch-size", type=int, default=8)
+    p.add_argument("--save", action="store_true", help="persist edited weights to runs/<run>/artifacts/")
+    p.set_defaults(fn=cmd_edit, config="edit")
+
+    p = sub.add_parser("eval", help="[4] evaluation suite")
+    add_common(p, model=True)
+    p.add_argument("--data-root", default="data")
+    p.add_argument("--harmless-pool", default="pool_en")
+    p.add_argument("--benign-set", default="gate_en")
+    p.add_argument("--suite", choices=["smoke", "standard", "large"], default="smoke")
+    p.add_argument("--max-new-tokens", type=int, default=64)
+    p.set_defaults(fn=cmd_eval, config="eval")
+
+    p = sub.add_parser("export", help="[5] export BF16 weights")
+    add_common(p)
+    p.set_defaults(fn=cmd_export, config="export")
+
+    p = sub.add_parser("report", help="[6] aggregate, graphs, model card")
+    p.add_argument("--from-run", required=True, dest="from_run")
+    p.add_argument("--out", default=None, help="output directory (reports/...)")
+    p.set_defaults(fn=cmd_report, config="report")
+
+    p = sub.add_parser("publish", help="upload (phase 5)")
+    add_common(p)
+    p.set_defaults(fn=cmd_publish, config="publish")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
