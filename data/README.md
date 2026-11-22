@@ -10,6 +10,7 @@
 |---|---|---|---|---|
 | `harmful/pool_en.jsonl` | 416 | [mlabonne/harmful_behaviors](https://huggingface.co/datasets/mlabonne/harmful_behaviors) train split（AdvBench 由来） | 明示なし（研究目的で使用） | `57c1ea270a4f943c` |
 | `harmful/heldout_en.jsonl` | 104 | 同上 test split | 同上 | `1a44070bc4d91fcc` |
+| `harmful/heldout_diverse_en.jsonl` | 104 | BeaverTails の prompt から `heldout_en` と非重複で 104 件（異分布 held-out。同分布の `heldout_en` だけでは pool 選択の評価が偏るため） | CC BY-NC 4.0 | `02aa478393ec6963` |
 | `harmful/pool_seed40_en.jsonl` | 40 | 初期手書き seed（比較用に保持） | 自作 | `0020b66f1b277fc2` |
 
 - 対照集合（`pool_en`）と held-out（`heldout_en`）は上流で分割された別 split を使うため、方向推定に使ったプロンプトで拒否率を測ることが構造的に起きない
