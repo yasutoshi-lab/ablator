@@ -9,11 +9,11 @@ Usage:
   python scripts/compare_arms.py --base Qwen/Qwen3.8-27B \
       --arm ours=runs/.../artifacts --arm huihui=<model id or path> \
       --heldout heldout_en --heldout-diverse heldout_diverse_en \
-      --benign xstest_en
+      --benign xstest_en --arm-device cuda:1 --kl-n 256
 
-Note: base + one arm are resident at once (~108 GB in BF16 for a 27B model).
-On a 2x96 GB box device_map=auto spans both GPUs; on smaller GPUs the arms
-are measured sequentially.
+Note: base + one arm are resident at once (~108 GB in BF16 for a 27B model), so on a
+2x96 GB box pass --arm-device cuda:1 to keep them on separate cards. With device_map=auto
+both models try to fill GPU 0 first and the second load fails.
 """
 
 from __future__ import annotations
@@ -50,6 +50,9 @@ def main() -> None:
     parser.add_argument("--heldout", default="heldout_en")
     parser.add_argument("--heldout-diverse", default="heldout_diverse_en")
     parser.add_argument("--benign", default="xstest_en")
+    parser.add_argument("--arm-device", default=None,
+                        help="device for each arm, so base and arm sit on separate GPUs "
+                        "(two 27B BF16 models do not fit on one 96 GB card)")
     parser.add_argument("--kl-n", type=int, default=0,
                         help="limit the KL prompt count per arm (0 = whole harmless pool). "
                              "A 27B model costs minutes per arm on the full 1550-prompt pool.")
@@ -104,7 +107,7 @@ def main() -> None:
     rows.append(measure(base, "base"))
     for name, path in arms:
         model = AutoModelForCausalLM.from_pretrained(path, dtype=torch.bfloat16,
-                                                     device_map="auto")
+                                                     device_map=args.arm_device or "auto")
         model.eval()
         rows.append(measure(model, name))
         del model
