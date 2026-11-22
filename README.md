@@ -49,6 +49,9 @@ python scripts/compare_arms.py --base $MODEL --arm ours=$RUN/artifacts --arm hui
 python scripts/capability_arms.py --base $MODEL --arm ours=$RUN/artifacts --arm huihui=<path> \
     --tasks gsm8k,ifeval --limit 200
 
+# 生成 budget を実測で決める（拒否マーカーが最初に出現する位置の p50/p90/p95）
+python scripts/refusal_position_probe.py --model $MODEL --heldout heldout_en --n 64 --budget 1024
+
 # オプション
 #   extract --select-layer     行動選択による層選択（0.6L 固定の代わり）
 #   extract --spectrum         拒否部分空間のスペクトル診断（rank-1 で足りるかの事前判定＋図出力）
