@@ -291,7 +291,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
     data_root = Path(args.data_root)
 
     base_model, tokenizer = load_model_and_tokenizer(args.model, args.revision, device=args.device)
-    model, _ = load_model_and_tokenizer(args.model, args.revision, device=args.device)
+    model, _ = load_model_and_tokenizer(args.model, args.revision,
+                                        device=args.edited_device or args.device)
 
     direction = _load_direction(run_dir).to(next(model.parameters()).device)
     contrast_cfg = manifest.get("contrast_set", {})
@@ -438,13 +439,15 @@ def cmd_eval(args: argparse.Namespace) -> int:
     if artifacts.exists():
         from transformers import AutoModelForCausalLM
 
-        edited_model = AutoModelForCausalLM.from_pretrained(artifacts, dtype=torch.bfloat16).to(args.device)
+        edited_model = AutoModelForCausalLM.from_pretrained(
+            artifacts, dtype=torch.bfloat16, device_map=args.edited_device or args.device)
         edited_model.eval()
     else:
         # No persisted artifact: reconstruct the edit from the manifest (deterministic).
         from .edit.search import apply_final_edit as _afe
 
-        edited_model, tokenizer_e = load_model_and_tokenizer(args.model, args.revision, device=args.device)
+        edited_model, tokenizer_e = load_model_and_tokenizer(
+            args.model, args.revision, device=args.edited_device or args.device)
         direction = _load_direction(run_dir).to(next(edited_model.parameters()).device)
         edit_cfg = manifest.get("edit", {})
         num_layers = edited_model.config.num_hidden_layers
@@ -788,6 +791,9 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--model", required=True, help="base model id or path")
         p.add_argument("--revision", default=None)
         p.add_argument("--device", default=_default_device())
+        p.add_argument("--edited-device", default=None,
+                      help="device for the edited copy when base + edited do not fit on one GPU "
+                           "(a 27B BF16 pair needs two cards): e.g. --device cuda:0 --edited-device cuda:1")
         p.add_argument("--run-dir", required=True, help="runs/<model>/<date>-<config>/")
 
     p = sub.add_parser("provenance", help="[0] verify the base model")

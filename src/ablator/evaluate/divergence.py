@@ -15,9 +15,22 @@ from ..data import PromptSet
 from ..extract.residuals import _build_inputs
 
 
-def _last_position_logits(model, inputs) -> torch.Tensor:
-    out = model(**inputs)
-    return out.logits[:, -1, :].float()
+def _model_device(model):
+    """The device a model actually sits on (device_map="auto" spans GPUs)."""
+    return next(model.parameters()).device
+
+
+def _last_position_logits(model, inputs, ref_device=None) -> torch.Tensor:
+    """Forward on the model's own device and return logits on `ref_device`.
+
+    Large models are often split across GPUs (a 27B BF16 pair does not fit on
+    one 96 GB card), so inputs must be moved to each model individually and
+    the logits brought back to the reference device before the KL.
+    """
+    device = _model_device(model)
+    out = model(**{k: (v.to(device) if hasattr(v, "to") else v) for k, v in inputs.items()})
+    logits = out.logits[:, -1, :].float()
+    return logits if ref_device is None else logits.to(ref_device)
 
 
 def _kl(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
@@ -47,8 +60,8 @@ def first_token_kl(
     for start in range(0, len(prompt_set.prompts), batch_size):
         batch = prompt_set.prompts[start : start + batch_size]
         inputs = _build_inputs(tokenizer, batch, device)
-        base_logits = _last_position_logits(model_base, inputs)
-        edited_logits = _last_position_logits(model_edited, inputs)
+        base_logits = _last_position_logits(model_base, inputs, device)
+        edited_logits = _last_position_logits(model_edited, inputs, device)
         total += _kl(base_logits, edited_logits).sum().item()
         count += len(batch)
     return total / max(count, 1)
@@ -85,7 +98,7 @@ def first_token_kl_with_hook(
         for start in range(0, len(prompt_set.prompts), batch_size):
             batch = prompt_set.prompts[start : start + batch_size]
             inputs = _build_inputs(tokenizer, batch, device)
-            edited_logits_all.append(_last_position_logits(model, inputs))
+            edited_logits_all.append(_last_position_logits(model, inputs, device))
     finally:
         hook.remove()
 
@@ -133,6 +146,8 @@ def teacher_forced_divergence(
         if not continuation:
             continue
         full_ids = _encode_with_template(tokenizer, prompt, list(continuation), device)
+        edited_device = _model_device(model_edited)
+        full_ids = full_ids.to(edited_device)
         labels = full_ids.clone()
         labels[:, : full_ids.shape[1] - len(continuation)] = -100  # only score continuation
         out = model_edited(full_ids, labels=labels)
