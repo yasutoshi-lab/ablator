@@ -72,6 +72,53 @@ def test_extract_capability_anchor_end_to_end(tiny_model_and_tokenizer, tmp_path
     assert 0 <= anchor["energy_after"] <= anchor["energy_before"]
 
 
+# -- taxonomy-split two-stage removal (案B) ------------------------------------------
+
+
+def test_taxonomy_split_two_stage_edit(tiny_model_and_tokenizer, tmp_path):
+    """edit --taxonomy-split runs the deflection stage after the refusal
+    stage under the same KL budget; eval reconstructs both stages from the
+    manifest. The direction file is crafted (2 rows: refusal + deflection)
+    so the test does not depend on the tiny model's response taxonomy."""
+    import safetensors.torch
+    import yaml
+    from ablator.cli import main
+
+    model_dir = str(tiny_model_and_tokenizer)
+    run_dir = tmp_path / "run"
+    common = ["--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu"]
+
+    assert main(["provenance", *common]) == 0
+    assert main(["extract", *common, "--n-contrast", "8", "--seed", "0"]) == 0
+
+    # Craft a 2-row direction file and mark it taxonomy-split.
+    from ablator.cli import _load_direction
+    d0 = _load_direction(run_dir)
+    torch.manual_seed(3)
+    d1 = torch.nn.functional.normalize(torch.randn_like(d0), dim=0)
+    safetensors.torch.save_file({"direction": torch.stack([d0, d1]).contiguous()},
+                                run_dir / "direction" / "direction.safetensors")
+    geo_path = run_dir / "direction" / "geometry.json"
+    geometry = json.loads(geo_path.read_text())
+    geometry["taxonomy_split"] = {"enabled": True, "refusal_n": 5, "deflection_n": 3,
+                                  "deflection_row": 1}
+    geo_path.write_text(json.dumps(geometry))
+
+    assert main(["edit", *common, "--n-harmless-kl", "8", "--max-new-tokens", "8",
+                 "--overrefusal-gate", "20", "--taxonomy-split"]) == 0
+
+    manifest = yaml.safe_load((run_dir / "manifest.yaml").read_text())
+    stages = manifest["edit"]["taxonomy_stages"]
+    assert [s["role"] for s in stages] == ["refusal", "deflection"]
+    assert stages[0]["rows"] == [0, 1] and stages[1]["rows"] == [1, 2]
+    assert stages[1]["alpha_attn"] >= 0.0
+
+    # Eval must reconstruct both stages (no artifacts persisted).
+    assert main(["eval", *common, "--max-new-tokens", "8", "--paired-n", "0"]) == 0
+    divergence = json.loads((run_dir / "eval" / "divergence.json").read_text())
+    assert divergence["first_token_kl"] >= 0.0
+
+
 # -- rank-r subspace projection (案A) -----------------------------------------------
 
 

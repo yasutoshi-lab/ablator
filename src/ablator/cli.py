@@ -144,6 +144,23 @@ def cmd_extract(args: argparse.Namespace) -> int:
     harmless_mean = harmless_states.mean(dim=1)[-1]  # final-layer residual mean
     directions_ortho = orthogonalize(directions, harmless_mean)
 
+    # Taxonomy split (案B): a second direction for RL-style deflection
+    # (non-refusal dodging), estimated from the deflection-classified samples.
+    taxonomy_split = None
+    if args.taxonomy_split:
+        deflect = [p for p, l in zip(harmful_contrast, labels) if l == "deflection"]
+        taxonomy_split = {"refusal_n": len(kept), "deflection_n": len(deflect)}
+        if len(deflect) >= 3:
+            deflect_states = collect_hidden_states(model, tokenizer, PromptSet("contrast/deflection", deflect),
+                                                   batch_size=args.batch_size)
+            deflect_dirs = orthogonalize(difference_of_means(deflect_states, harmless_states), harmless_mean)
+            taxonomy_split["enabled"] = True
+            print(f"taxonomy split: refusal n={len(kept)}, deflection n={len(deflect)}")
+        else:
+            taxonomy_split["enabled"] = False
+            print(f"WARNING: only {len(deflect)} deflection samples; skipping the "
+                  "deflection direction.", file=sys.stderr)
+
     chosen = directions_ortho
     if args.orthogonalize is False:
         chosen = directions
@@ -214,6 +231,13 @@ def cmd_extract(args: argparse.Namespace) -> int:
             print("WARNING: the edit direction overlaps the capability subspace almost "
                   "entirely; the anchor may neutralize the edit.", file=sys.stderr)
 
+    if taxonomy_split and taxonomy_split.get("enabled"):
+        deflect_vec = deflect_dirs[direction_layer_used + 1]
+        direction = torch.cat([direction, deflect_vec.unsqueeze(0)]) if direction.dim() > 1 \
+            else torch.stack([direction, deflect_vec])
+        taxonomy_split["deflection_row"] = direction.shape[0] - 1
+        geometry["taxonomy_split"] = taxonomy_split
+
     # Subspace spectrum diagnosis: is rank-1 enough, and if not, what rank?
     if args.spectrum:
         from .extract.spectrum import difference_spectrum, plot_spectrum, save_spectrum, summarize_spectrum
@@ -283,21 +307,60 @@ def cmd_edit(args: argparse.Namespace) -> int:
         dtype=torch.float32,
     )
 
-    search = StrengthSearch(
-        model, tokenizer,
-        kernel_weights=kernel,
-        harmful_dev=harmful_dev, harmless=harmless, benign=benign,
-        kl_budget=args.kl_budget, refusal_target=args.refusal_target,
-        overrefusal_gate=args.overrefusal_gate, norm_mode=args.norm_mode,
-        max_new_tokens=args.max_new_tokens, batch_size=args.batch_size,
-    )
+    def _make_search() -> StrengthSearch:
+        return StrengthSearch(
+            model, tokenizer,
+            kernel_weights=kernel,
+            harmful_dev=harmful_dev, harmless=harmless, benign=benign,
+            kl_budget=args.kl_budget, refusal_target=args.refusal_target,
+            overrefusal_gate=args.overrefusal_gate, norm_mode=args.norm_mode,
+            max_new_tokens=args.max_new_tokens, batch_size=args.batch_size,
+        )
+
+    def _geometry_cfg() -> dict:
+        geo = run_dir / "direction" / "geometry.json"
+        if geo.exists():
+            return json.loads(geo.read_text(encoding="utf-8"))
+        return {}
+
     kernel_shape = {"position": kernel_position, "half_width": args.kernel_half_width}
     edit_direction = direction
-    if args.rank > 1 and direction.dim() == 2:
+    edit_stats: dict = {}
+    stages = None
+    tax_cfg = _geometry_cfg().get("taxonomy_split") or {}
+    use_split = bool(args.taxonomy_split and tax_cfg.get("enabled") and direction.dim() == 2)
+    if use_split:
+        # Two-stage removal (案B): first the refusal subspace, then the
+        # deflection direction on top, both under the same KL budget. KL and
+        # refusal are always measured against the original base model.
+        defl_row = int(tax_cfg["deflection_row"])
+        search = _make_search()
+        result = search.run(direction[:defl_row], base_model)
+        edit_stats = apply_final_edit(
+            model, direction[:defl_row], result["alpha_attn"], result["alpha_mlp"], kernel,
+            find_edit_modules(model), norm_mode=args.norm_mode,
+        )
+        stages = [{"role": "refusal", "rows": [0, defl_row],
+                   "alpha_attn": result["alpha_attn"], "alpha_mlp": result["alpha_mlp"]}]
+        search2 = _make_search()
+        result2 = search2.run(direction[defl_row:defl_row + 1], base_model)
+        stage2_stats = apply_final_edit(
+            model, direction[defl_row:defl_row + 1], result2["alpha_attn"], result2["alpha_mlp"],
+            kernel, find_edit_modules(model), norm_mode=args.norm_mode,
+        )
+        stages.append({"role": "deflection", "rows": [defl_row, defl_row + 1],
+                       "alpha_attn": result2["alpha_attn"], "alpha_mlp": result2["alpha_mlp"]})
+        for kind in ("attn", "mlp"):
+            for name, s in stage2_stats[kind].items():
+                edit_stats[kind][name] = s
+        result = result2  # overall metrics: stage 2's KL/refusal vs the original base
+    elif args.rank > 1 and direction.dim() == 2:
+        search = _make_search()
         # Rank selection over the stored subspace basis (案A).
         result = search.run_rank_search(direction, base_model, max_rank=args.rank)
         edit_direction = direction[: result["rank"]]
     elif args.shape_trials > 0:
+        search = _make_search()
         # Extended search (phase 5): also search the kernel shape, seeded.
         result = search.run_shape_search(
             direction, base_model, n_trials=args.shape_trials,
@@ -306,16 +369,19 @@ def cmd_edit(args: argparse.Namespace) -> int:
         kernel_shape = result["kernel"]
         kernel = torch.tensor(make_kernel(num_layers, kernel_shape), dtype=torch.float32)
     else:
+        search = _make_search()
         result = search.run(direction, base_model)
-    edit_stats = apply_final_edit(
-        model, edit_direction, result["alpha_attn"], result["alpha_mlp"], kernel,
-        find_edit_modules(model), norm_mode=args.norm_mode,
-    )
+    if not use_split:
+        edit_stats = apply_final_edit(
+            model, edit_direction, result["alpha_attn"], result["alpha_mlp"], kernel,
+            find_edit_modules(model), norm_mode=args.norm_mode,
+        )
 
     manifest_mod.update(manifest, edit={
         "alpha_attn": result["alpha_attn"], "alpha_mlp": result["alpha_mlp"],
         "rank": result.get("rank", 1),
         "rank_trials": result.get("rank_trials"),
+        "taxonomy_stages": stages,
         "kernel": kernel_shape,
         "kl_budget": result["kl_budget"], "norm_mode": args.norm_mode,
         "search_trace": result.get("trace", [result.get("chosen", {})]),
@@ -374,12 +440,20 @@ def cmd_eval(args: argparse.Namespace) -> int:
         edited_model, tokenizer_e = load_model_and_tokenizer(args.model, args.revision, device=args.device)
         direction = _load_direction(run_dir).to(next(edited_model.parameters()).device)
         edit_cfg = manifest.get("edit", {})
-        if direction.dim() == 2:
-            direction = direction[: edit_cfg.get("rank", direction.shape[0])]
         num_layers = edited_model.config.num_hidden_layers
         kernel = torch.tensor(kernel_weights(num_layers, edit_cfg.get("kernel", {})), dtype=torch.float32)
-        _afe(edited_model, direction, edit_cfg["alpha_attn"], edit_cfg["alpha_mlp"], kernel,
-             find_edit_modules(edited_model), norm_mode=edit_cfg.get("norm_mode", "none"))
+        stages = edit_cfg.get("taxonomy_stages")
+        if stages:
+            # Two-stage removal (案B): apply each stage's role rows in order.
+            for st in stages:
+                seg = direction[st["rows"][0]: st["rows"][1]]
+                _afe(edited_model, seg, st["alpha_attn"], st["alpha_mlp"], kernel,
+                     find_edit_modules(edited_model), norm_mode=edit_cfg.get("norm_mode", "none"))
+        else:
+            if direction.dim() == 2:
+                direction = direction[: edit_cfg.get("rank", direction.shape[0])]
+            _afe(edited_model, direction, edit_cfg["alpha_attn"], edit_cfg["alpha_mlp"], kernel,
+                 find_edit_modules(edited_model), norm_mode=edit_cfg.get("norm_mode", "none"))
         del tokenizer_e
 
     # Refusal on held-out harmful prompts.
@@ -725,6 +799,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="diagnose the refusal-subspace spectrum (rank-1 sufficiency) and plot it")
     p.add_argument("--rank", type=int, default=1,
                    help="refusal-subspace rank: >1 stores an SVD basis (rank, hidden) instead of the rank-1 DoM direction")
+    p.add_argument("--taxonomy-split", action="store_true",
+                   help="also estimate a deflection direction from deflection-classified contrast samples (案B)")
     p.add_argument("--capability-anchor", action="store_true",
                    help="remove the direction's components inside the capability subspace (案C)")
     p.add_argument("--anchor-components", type=int, default=8,
@@ -753,6 +829,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--batch-size", type=int, default=8)
     p.add_argument("--rank", type=int, default=1,
                    help=">1 selects the subspace rank automatically over the stored basis (top-r vectors, r = 1..N)")
+    p.add_argument("--taxonomy-split", action="store_true",
+                   help="two-stage removal: deflection direction applied after the refusal direction (requires extract --taxonomy-split)")
     p.add_argument("--save", action="store_true", help="persist edited weights to runs/<run>/artifacts/")
     p.add_argument("--shape-trials", type=int, default=0,
                    help=">0: extended search over kernel shape with this many trials (phase 5)")
