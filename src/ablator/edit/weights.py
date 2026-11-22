@@ -88,12 +88,29 @@ def _decoder_layer_list(model) -> list:
 def project_out_rows(W: torch.Tensor, r: torch.Tensor, alpha: float,
                      gamma: torch.Tensor | None = None) -> torch.Tensor:
     """(I - alpha r r^T) W, optionally sandwiched by the post-norm gain:
-    W' = D^-1 (I - alpha r r^T) D W with D = diag(gamma)."""
+    W' = D^-1 (I - alpha r r^T) D W with D = diag(gamma).
+
+    r is a (hidden,) unit vector (rank-1) or an (rank, hidden) stack of
+    orthonormal unit vectors (subspace projection, sum of outer products).
+    """
+    if r.dim() == 1:
+        if gamma is None:
+            return W - alpha * torch.outer(r, r @ W)
+        DgW = gamma.unsqueeze(-1) * W          # D W  (gamma is over output dims = rows of W)
+        projected = DgW - alpha * torch.outer(r, r @ DgW)
+        return projected / gamma.unsqueeze(-1).clamp_min(1e-12)
     if gamma is None:
-        return W - alpha * torch.outer(r, r @ W)
-    DgW = gamma.unsqueeze(-1) * W          # D W  (gamma is over output dims = rows of W)
-    projected = DgW - alpha * torch.outer(r, r @ DgW)
+        return W - alpha * (r.T @ (r @ W))
+    DgW = gamma.unsqueeze(-1) * W
+    projected = DgW - alpha * (r.T @ (r @ DgW))
     return projected / gamma.unsqueeze(-1).clamp_min(1e-12)
+
+
+def normalize_direction(direction: torch.Tensor) -> torch.Tensor:
+    """Row-wise L2 normalization; accepts (hidden,) and (rank, hidden)."""
+    if direction.dim() == 1:
+        return direction / direction.norm().clamp_min(1e-12)
+    return direction / direction.norm(dim=-1, keepdim=True).clamp_min(1e-12)
 
 
 def apply_edit(
@@ -123,7 +140,7 @@ def apply_edit(
     modules = dict(model.named_modules())
     stats: dict = {"attn": {}, "mlp": {}, "norm_mode": norm_mode,
                    "post_norm_correction": bool(gammas)}
-    r = direction / direction.norm().clamp_min(1e-12)
+    r = normalize_direction(direction)
     gammas = gammas or {}
 
     for kind, names, alphas in (

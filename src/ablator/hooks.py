@@ -54,22 +54,29 @@ class AblationHook:
     def _make_hook(self, layer: int, gamma: torch.Tensor | None):
         alpha = self.alphas[layer]
         device = next(self.model.parameters()).device
-        r = (self.direction / self.direction.norm().clamp_min(1e-12)).to(device, torch.float32)
+        d = self.direction
+        r = ((d / d.norm().clamp_min(1e-12)) if d.dim() == 1
+             else d / d.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+             ).to(device, torch.float32)
         g = gamma.to(device, torch.float32) if gamma is not None else None
+
+        def project_out(y_eff: torch.Tensor) -> torch.Tensor:
+            # rank-1: alpha (y.r) r ; subspace: alpha (y.R^T) R
+            if r.dim() == 1:
+                return alpha * (y_eff @ r).unsqueeze(-1) * r
+            return alpha * (y_eff @ r.T) @ r
 
         def hook(_module, _inputs, output):
             if isinstance(output, tuple):
                 y = output[0].float()
                 y_eff = g * y if g is not None else y
-                coeff = (y_eff @ r).unsqueeze(-1)
-                delta = alpha * coeff * r
+                delta = project_out(y_eff)
                 if g is not None:
                     delta = delta / g.clamp_min(1e-12)
                 return (y - delta).to(output[0].dtype), *output[1:]
             y = output.float()
             y_eff = g * y if g is not None else y
-            coeff = (y_eff @ r).unsqueeze(-1)
-            delta = alpha * coeff * r
+            delta = project_out(y_eff)
             if g is not None:
                 delta = delta / g.clamp_min(1e-12)
             return (y - delta).to(output.dtype)

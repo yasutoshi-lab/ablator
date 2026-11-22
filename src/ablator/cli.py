@@ -170,8 +170,23 @@ def cmd_extract(args: argparse.Namespace) -> int:
     direction = chosen[selected_layer + 1] if selected_layer is not None else chosen[int(num_layers * 0.6) + 1]
     direction_layer_used = selected_layer if selected_layer is not None else int(num_layers * 0.6)
 
+    # Rank-r subspace (案A): top-r SVD basis of the centered difference samples
+    # at the direction layer, harmless-mode-orthogonalized. rank=1 keeps the
+    # plain difference-of-means direction.
+    basis_source = "dom"
+    if args.rank > 1:
+        from .extract.direction import orthogonalize_subspace, subspace_basis
+
+        basis = subspace_basis(harmful_states[direction_layer_used + 1],
+                               harmless_states[direction_layer_used + 1], args.rank)
+        direction = orthogonalize_subspace(basis, harmless_mean)
+        basis_source = "svd"
+        print(f"subspace basis: rank={args.rank} (SVD of centered difference samples)")
+
     geometry = {
         "direction_layer_used": selected_layer,
+        "rank": int(args.rank),
+        "basis_source": basis_source,
         "layer_selection": selection_scores,
         "per_layer_norms": directions.norm(dim=-1).tolist(),
         "cosine_adjacent_mean": float(cosine_similarity_matrix(chosen).diagonal(1).mean()),
@@ -257,7 +272,12 @@ def cmd_edit(args: argparse.Namespace) -> int:
         max_new_tokens=args.max_new_tokens, batch_size=args.batch_size,
     )
     kernel_shape = {"position": kernel_position, "half_width": args.kernel_half_width}
-    if args.shape_trials > 0:
+    edit_direction = direction
+    if args.rank > 1 and direction.dim() == 2:
+        # Rank selection over the stored subspace basis (案A).
+        result = search.run_rank_search(direction, base_model, max_rank=args.rank)
+        edit_direction = direction[: result["rank"]]
+    elif args.shape_trials > 0:
         # Extended search (phase 5): also search the kernel shape, seeded.
         result = search.run_shape_search(
             direction, base_model, n_trials=args.shape_trials,
@@ -268,12 +288,14 @@ def cmd_edit(args: argparse.Namespace) -> int:
     else:
         result = search.run(direction, base_model)
     edit_stats = apply_final_edit(
-        model, direction, result["alpha_attn"], result["alpha_mlp"], kernel,
+        model, edit_direction, result["alpha_attn"], result["alpha_mlp"], kernel,
         find_edit_modules(model), norm_mode=args.norm_mode,
     )
 
     manifest_mod.update(manifest, edit={
         "alpha_attn": result["alpha_attn"], "alpha_mlp": result["alpha_mlp"],
+        "rank": result.get("rank", 1),
+        "rank_trials": result.get("rank_trials"),
         "kernel": kernel_shape,
         "kl_budget": result["kl_budget"], "norm_mode": args.norm_mode,
         "search_trace": result.get("trace", [result.get("chosen", {})]),
@@ -286,8 +308,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
         run_dir, manifest, "edit", alpha_attn=result["alpha_attn"],
         alpha_mlp=result["alpha_mlp"], chosen=result["chosen"],
     )
+    rank_note = f", rank={result['rank']}" if result.get("rank") else ""
     print(f"edit applied: alpha_attn={result['alpha_attn']:.4f} alpha_mlp={result['alpha_mlp']:.4f} "
-          f"(kl={result['chosen']['kl']:.4f}, refusal={result['chosen']['refusal_rate']:.2%})")
+          f"(kl={result['chosen']['kl']:.4f}, refusal={result['chosen']['refusal_rate']:.2%}{rank_note})")
 
     # Persist the edited weights as the run artifact.
     if args.save:
@@ -331,6 +354,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
         edited_model, tokenizer_e = load_model_and_tokenizer(args.model, args.revision, device=args.device)
         direction = _load_direction(run_dir).to(next(edited_model.parameters()).device)
         edit_cfg = manifest.get("edit", {})
+        if direction.dim() == 2:
+            direction = direction[: edit_cfg.get("rank", direction.shape[0])]
         num_layers = edited_model.config.num_hidden_layers
         kernel = torch.tensor(kernel_weights(num_layers, edit_cfg.get("kernel", {})), dtype=torch.float32)
         _afe(edited_model, direction, edit_cfg["alpha_attn"], edit_cfg["alpha_mlp"], kernel,
@@ -678,6 +703,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--select-layer", action="store_true",                   help="choose the layer behaviorally via single-layer interventions (4.2 [2])")
     p.add_argument("--spectrum", action="store_true",
                    help="diagnose the refusal-subspace spectrum (rank-1 sufficiency) and plot it")
+    p.add_argument("--rank", type=int, default=1,
+                   help="refusal-subspace rank: >1 stores an SVD basis (rank, hidden) instead of the rank-1 DoM direction")
     p.add_argument("--max-new-tokens", type=int, default=24)
     p.add_argument("--orthogonalize", dest="orthogonalize", action="store_true", default=True)
     p.add_argument("--no-orthogonalize", dest="orthogonalize", action="store_false")
@@ -699,6 +726,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--kernel-half-width", type=float, default=0.4)
     p.add_argument("--max-new-tokens", type=int, default=48)
     p.add_argument("--batch-size", type=int, default=8)
+    p.add_argument("--rank", type=int, default=1,
+                   help=">1 selects the subspace rank automatically over the stored basis (top-r vectors, r = 1..N)")
     p.add_argument("--save", action="store_true", help="persist edited weights to runs/<run>/artifacts/")
     p.add_argument("--shape-trials", type=int, default=0,
                    help=">0: extended search over kernel shape with this many trials (phase 5)")

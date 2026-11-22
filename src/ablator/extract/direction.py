@@ -26,6 +26,31 @@ def orthogonalize(direction: torch.Tensor, harmless_mean: torch.Tensor) -> torch
     return out / out.norm(dim=-1, keepdim=True).clamp_min(1e-12)
 
 
+def subspace_basis(harmful: torch.Tensor, harmless: torch.Tensor, rank: int) -> torch.Tensor:
+    """Top-rank orthonormal basis of the refusal subspace at one layer.
+
+    Inputs: (N_h, hidden) and (N_g, hidden) hidden-state samples. Per-sample
+    differences d_i = harmful_i - mean(harmless) are centered and SVD'd; the
+    top `rank` right singular vectors span the subspace (rank-1 recovers the
+    PCA view of the difference-of-means direction).
+    """
+    d = harmful - harmless.mean(dim=0, keepdim=True)
+    d = d - d.mean(dim=0, keepdim=True)
+    rank = min(rank, d.shape[0], d.shape[1])
+    _, _, vh = torch.linalg.svd(d.to(torch.float32), full_matrices=False)
+    return vh[:rank]
+
+
+def orthogonalize_subspace(basis: torch.Tensor, harmless_mean: torch.Tensor) -> torch.Tensor:
+    """Remove the harmless-mean component from every basis vector, then
+    re-orthonormalize (QR) so the subspace edit stays well-defined."""
+    g = harmless_mean / harmless_mean.norm().clamp_min(1e-12)
+    proj = basis @ g
+    out = basis - proj.unsqueeze(-1) * g
+    q, _ = torch.linalg.qr(out.to(torch.float32).T)  # (hidden, rank)
+    return q.T
+
+
 def cosine_similarity_matrix(directions: torch.Tensor) -> torch.Tensor:
     """Pairwise cosine similarity between per-layer directions (geometry logging)."""
     d = directions / directions.norm(dim=-1, keepdim=True).clamp_min(1e-12)

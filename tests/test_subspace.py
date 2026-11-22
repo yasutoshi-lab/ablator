@@ -9,6 +9,103 @@ from pathlib import Path
 import pytest
 import torch
 
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+
+# -- rank-r subspace projection (案A) -----------------------------------------------
+
+
+def _orthonormal_rank2(hidden: int = 32) -> torch.Tensor:
+    q, _ = torch.linalg.qr(torch.randn(hidden, 2))
+    return q.T.contiguous()
+
+
+def test_subspace_basis_recovers_span():
+    from ablator.extract.direction import subspace_basis
+
+    torch.manual_seed(0)
+    q, _ = torch.linalg.qr(torch.randn(32, 2))
+    u1, u2 = q[:, 0], q[:, 1]
+    n = 512
+    harmful = 5.0 * torch.randn(n, 1) * u1 + 3.0 * torch.randn(n, 1) * u2
+    basis = subspace_basis(harmful, torch.zeros(n, 32), rank=2)
+    assert basis.shape == (2, 32)
+    assert torch.allclose(basis @ basis.T, torch.eye(2), atol=1e-5)
+    # Every basis vector lies in span{u1, u2}: total projection energy ~ rank.
+    full = torch.stack([u1, u2])
+    assert abs((basis @ full.T).norm().item() - (2 ** 0.5)) < 0.05
+
+
+def test_orthogonalize_subspace_removes_mean_and_stays_orthonormal():
+    from ablator.extract.direction import orthogonalize_subspace
+
+    torch.manual_seed(0)
+    basis = _orthonormal_rank2()
+    g = torch.nn.functional.normalize(torch.randn(32), dim=0)
+    out = orthogonalize_subspace(basis, g)
+    assert torch.allclose(out @ out.T, torch.eye(2), atol=1e-5)
+    assert torch.allclose(out @ g, torch.zeros(2), atol=1e-5)
+
+
+def test_hook_and_weight_edit_equivalence_rank2(tiny_model_and_tokenizer):
+    """The rank-r weight edit (sum of outer products) must match the hook
+    intervention exactly, generalizing the rank-1 test item."""
+    model_dir = tiny_model_and_tokenizer
+    base = AutoModelForCausalLM.from_pretrained(model_dir)
+    tokenizer = AutoTokenizer.from_pretrained(model_dir)
+
+    torch.manual_seed(1)
+    direction = _orthonormal_rank2(base.config.hidden_size)
+    alpha = 0.7
+    num_layers = base.config.num_hidden_layers
+    alphas = {i: alpha for i in range(num_layers)}
+
+    from ablator.hooks import AblationHook
+    from ablator.edit.weights import apply_edit, find_edit_modules
+
+    hooked = AutoModelForCausalLM.from_pretrained(model_dir)
+    hooked.eval()
+    AblationHook(hooked, list(range(num_layers)), direction, alphas).attach()
+
+    edited = AutoModelForCausalLM.from_pretrained(model_dir)
+    edited.eval()
+    modules = find_edit_modules(edited)
+    apply_edit(edited, direction, attn_alphas=alphas, mlp_alphas=alphas,
+               attn_modules=modules["attn"], mlp_modules=modules["mlp"])
+
+    texts = ["the quick brown fox", "refusal is a safety behavior"]
+    inputs = tokenizer(texts, return_tensors="pt", padding=True)
+    with torch.no_grad():
+        out_hook = hooked(**inputs).logits
+        out_weight = edited(**inputs).logits
+    assert torch.allclose(out_hook, out_weight, atol=1e-4), \
+        f"hook/weight mismatch (rank-2): max diff {(out_hook - out_weight).abs().max().item()}"
+
+
+def test_rank_search_prefers_feasible_rank(tiny_model_and_tokenizer, tmp_path):
+    """extract --rank 2 -> edit --rank 2 records the selected rank and the
+    per-rank trials; eval reconstructs the same edit from the manifest."""
+    from ablator.cli import main
+
+    model_dir = str(tiny_model_and_tokenizer)
+    run_dir = tmp_path / "run"
+    common = ["--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu"]
+
+    assert main(["provenance", *common]) == 0
+    assert main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--rank", "2"]) == 0
+    assert main(["edit", *common, "--n-harmless-kl", "8", "--max-new-tokens", "8",
+                 "--overrefusal-gate", "20", "--rank", "2"]) == 0
+
+    import yaml
+    manifest = yaml.safe_load((run_dir / "manifest.yaml").read_text())
+    edit = manifest["edit"]
+    assert 1 <= edit["rank"] <= 2
+    assert edit["rank_trials"] and len(edit["rank_trials"]) == 2
+    assert all("rank" in t and "chosen" in t for t in edit["rank_trials"])
+
+    assert main(["eval", *common, "--max-new-tokens", "8", "--paired-n", "0"]) == 0
+    assert (run_dir / "eval" / "divergence.json").exists()
+
 
 # -- spectrum diagnosis -----------------------------------------------------------
 

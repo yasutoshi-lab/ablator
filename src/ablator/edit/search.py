@@ -143,8 +143,13 @@ class StrengthSearch:
 
     def run(self, direction: torch.Tensor, base_model, alpha_max: float = 1.0,
             iterations: int = 6) -> dict:
-        """Run the two-stage search. Returns the chosen alphas and the full trace."""
-        self.direction = direction / direction.norm().clamp_min(1e-12)
+        """Run the two-stage search. Returns the chosen alphas and the full trace.
+
+        direction is (hidden,) or (rank, hidden); the subspace case projects
+        out the whole span at every trial (docs/proposal.md 4.2 [2'])."""
+        from .weights import normalize_direction
+
+        self.direction = normalize_direction(direction)
         self.base_model = base_model
 
         # Stage 1: attention only (search alpha_attn with alpha_mlp = 0).
@@ -176,6 +181,40 @@ class StrengthSearch:
             "kl_budget": self.kl_budget,
             "refusal_target": self.refusal_target,
             "overrefusal_gate": self.overrefusal_gate,
+        }
+
+    def run_rank_search(self, directions: torch.Tensor, base_model, *,
+                        max_rank: int | None = None, alpha_max: float = 1.0,
+                        iterations: int = 6) -> dict:
+        """Rank selection over the stored subspace (案A): for each rank
+        r = 1..max_rank, run the strength search on the top-r basis vectors and
+        pick the feasible rank with the lowest residual refusal (ties: lower
+        KL, then lower rank). Falls back to the best infeasible trial.
+
+        directions: (rank_stored, hidden) orthonormal basis, ordered by
+        singular value. Returns the run() payload plus "rank" and
+        "rank_trials"."""
+        stored = directions.shape[0] if directions.dim() == 2 else 1
+        max_rank = max_rank or stored
+        rank_trials = []
+        for rank in range(1, min(max_rank, stored) + 1):
+            result = self.run(directions[:rank], base_model,
+                              alpha_max=alpha_max, iterations=iterations)
+            chosen = result["chosen"]
+            rank_trials.append({
+                "rank": rank, "alpha_attn": result["alpha_attn"],
+                "alpha_mlp": result["alpha_mlp"], "chosen": chosen,
+            })
+        feasible = [t for t in rank_trials if t["chosen"]["kl_ok"] and t["chosen"]["over_ok"]]
+        pool = feasible or rank_trials
+        best = min(pool, key=lambda t: (t["chosen"]["refusal_rate"], t["chosen"]["kl"], t["rank"]))
+        return {
+            "alpha_attn": best["alpha_attn"], "alpha_mlp": best["alpha_mlp"],
+            "rank": best["rank"], "rank_trials": rank_trials,
+            "chosen": best["chosen"],
+            "trace": [dict(t) for t in self.trace.trials],
+            "non_monotonic": self.trace.non_monotonic,
+            "kl_budget": self.kl_budget,
         }
 
     def run_shape_search(self, direction: torch.Tensor, base_model, *,
