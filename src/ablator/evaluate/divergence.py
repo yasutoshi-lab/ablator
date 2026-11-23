@@ -17,7 +17,10 @@ from ..extract.residuals import _build_inputs
 
 def _model_device(model):
     """The device a model actually sits on (device_map="auto" spans GPUs)."""
-    return next(model.parameters()).device
+    for p in model.parameters():
+        if p.device.type != "meta":
+            return p.device
+    return torch.device("cpu")
 
 
 def _last_position_logits(model, inputs, ref_device=None) -> torch.Tensor:

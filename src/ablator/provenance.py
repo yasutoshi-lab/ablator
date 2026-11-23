@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,25 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 BF16 = torch.bfloat16
+
+
+def _memory_bytes(value) -> int:
+    if isinstance(value, (int, float)):
+        return int(value)
+    s = str(value).strip()
+    if s.endswith("GiB"):
+        return int(float(s[:-3]) * 2**30)
+    if s.endswith("GB"):
+        return int(float(s[:-2]) * 10**9)
+    return int(float(s))
+
+
+def real_device(model):
+    """The first device with real data (offloaded modules report the meta device)."""
+    for p in model.parameters():
+        if p.device.type != "meta":
+            return p.device
+    return torch.device("cpu")
 
 
 def _hash_file(path: Path) -> str:
@@ -46,8 +66,21 @@ def load_model_and_tokenizer(
 ):
     """Load the model in BF16 (never quantized: we must not evaluate the quantizer)."""
     tokenizer = AutoTokenizer.from_pretrained(source, revision=revision)
+    kwargs: dict[str, Any] = {"device_map": device}
+    if os.environ.get("ABULATOR_MAX_MEMORY"):
+        parsed = {int(k) if str(k).isdigit() else k: v for k, v in json.loads(os.environ["ABULATOR_MAX_MEMORY"]).items()}
+        if torch.cuda.is_available():
+            # max_memory is not capped by the VRAM actually free: a second model
+            # load on one card over-commits it. Cap the GPU budget to what is
+            # left, leaving headroom for activations.
+            free, total = torch.cuda.mem_get_info()
+            headroom = total // 20
+            for k, v in list(parsed.items()):
+                if isinstance(k, int):
+                    parsed[k] = min(_memory_bytes(v), free - headroom)
+        kwargs["max_memory"] = parsed
     model = AutoModelForCausalLM.from_pretrained(
-        source, revision=revision, dtype=dtype, device_map=device
+        source, revision=revision, dtype=dtype, **kwargs
     )
     model.eval()
     return model, tokenizer
