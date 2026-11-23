@@ -1,4 +1,5 @@
-"""Weight-space ablation (4a): W' <- W - alpha * r_hat r_hat^T W on o_proj / down_proj.
+"""Weight-space ablation (4a): W' <- W - alpha * r_hat r_hat^T W on the attention-out
+(o_proj, and out_proj for linear-attention blocks) and MLP-down projections.
 
 Each decoder layer's residual update is W x, so the projection
 y - alpha (y.r_hat) r_hat of the update equals the weight edit (I - alpha r r^T) W
@@ -19,7 +20,9 @@ from __future__ import annotations
 
 import torch
 
-ATTENTION_SUFFIXES = ("o_proj",)
+# `out_proj` is the output projection of linear-attention (gated delta rule / SSM)
+# blocks in hybrid models; it is a plain nn.Linear, so the same projection applies.
+ATTENTION_SUFFIXES = ("o_proj", "out_proj")
 MLP_SUFFIXES = ("down_proj",)
 # Post-norm model families: arch -> layernorm attribute holding the update's gamma.
 POSTNORM_ARCHS = {"gemma2", "gemma3", "gemma3_text", "olmo2", "olmo"}
@@ -28,8 +31,11 @@ POSTNORM_ARCHS = {"gemma2", "gemma3", "gemma3_text", "olmo2", "olmo"}
 def find_edit_modules(model) -> dict[str, list[str]]:
     """Locate attention-out and MLP-down linear modules by name suffix.
 
-    Returns {"attn": [module names], "mlp": [module names]}. MoE shared
-    experts' down_projs are included in "mlp"; routed experts are excluded.
+    Returns {"attn": [module names], "mlp": [module names]}. Covers both
+    `self_attn.o_proj` (full attention) and `linear_attn.out_proj` (gated delta rule
+    blocks in hybrid models) — a hybrid model is mostly linear-attention layers, so
+    missing `out_proj` leaves most layers unedited. MoE shared experts' down_projs are
+    included in "mlp"; routed experts are excluded.
     """
     attn, mlp = [], []
     for name, module in model.named_modules():
@@ -40,9 +46,19 @@ def find_edit_modules(model) -> dict[str, list[str]]:
             attn.append(name)
         elif leaf in MLP_SUFFIXES:
             if "routed_expert" in name or (".experts." in name and "shared_expert" not in name):
-                continue  # routed experts: phase 5 (EGA-style control)
+                continue  # routed experts are left untouched (EGA-style control)
             mlp.append(name)
     return {"attn": attn, "mlp": mlp}
+
+
+def module_breakdown(model) -> dict:
+    """Which sublayers the edit can reach, by leaf name (hybrid models mix them)."""
+    counts = {}
+    for name in find_edit_modules(model).values():
+        for n in name:
+            leaf = n.split(".")[-1]
+            counts[leaf] = counts.get(leaf, 0) + 1
+    return counts
 
 
 def _layer_index(module_name: str) -> int:
@@ -52,6 +68,46 @@ def _layer_index(module_name: str) -> int:
         if part == "layers" and i + 1 < len(parts):
             return int(parts[i + 1])
     raise ValueError(f"Cannot parse layer index from module name: {module_name}")
+
+
+def _hook_owner(model, param_name: str):
+    """The hooked module that loads `param_name`, and the key its weights_map uses."""
+    parts = param_name.split(".")
+    for i in range(len(parts) - 1, -1, -1):
+        owner_path = ".".join(parts[:i])
+        cand = model.get_submodule(owner_path) if owner_path else model
+        if hasattr(cand, "_hf_hook"):
+            key = param_name[len(owner_path) + 1:] if owner_path else param_name
+            return cand, key
+    return None, None
+
+
+def _plain_weights_map(hook, module):
+    """Rekey a lazy PrefixedDataset to the plain dict of relative names the hook looks up."""
+    if isinstance(hook.weights_map, dict):
+        return hook.weights_map
+    from accelerate.utils import named_module_tensors
+
+    return {name: hook.weights_map[name]
+            for name, _ in named_module_tensors(module, include_buffers=hook.offload_buffers,
+                                                 recurse=hook.place_submodules,
+                                                 remove_non_persistent=True)}
+
+
+def edit_tensor(model, module_name: str):
+    """The tensor edits must land on: the module's param, or the hook's weights_map
+    entry when the module was offloaded (its param is meta without data)."""
+    mod = model.get_submodule(module_name)
+    W = getattr(mod, "weight", None)
+    if W is None or W.device.type != "meta":
+        return W
+    owner, key = _hook_owner(model, f"{module_name}.weight")
+    if owner is None:
+        return W
+    try:
+        return owner._hf_hook.weights_map[key]
+    except (KeyError, TypeError):
+        return W
 
 
 def resolve_gammas(model, modules: dict[str, list[str]]) -> dict[str, dict[int, torch.Tensor | None]]:
@@ -151,7 +207,9 @@ def apply_edit(
             alpha = alphas.get(_layer_index(name), 0.0)
             if alpha == 0.0:
                 continue
-            W = modules[name].weight  # (out_features, in_features)
+            W = edit_tensor(model, name)
+            if W is None or W.device.type == "meta":
+                continue
             r_device = r.to(device=W.device, dtype=W.dtype)
             gamma = (gammas.get(kind, {}) or {}).get(_layer_index(name))
             gamma = gamma.to(device=W.device, dtype=W.dtype) if gamma is not None else None
@@ -163,7 +221,7 @@ def apply_edit(
                 new_norms = W_new.norm(dim=1, keepdim=True).clamp_min(1e-12)
                 W_new = W_new * (orig_norms / new_norms)
             with torch.no_grad():
-                modules[name].weight.copy_(W_new.to(W.dtype))
+                W.copy_(W_new.to(W.dtype))
             stats[kind][name] = {
                 "alpha": float(alpha),
                 "gamma_corrected": gamma is not None,

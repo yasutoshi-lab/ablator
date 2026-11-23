@@ -25,7 +25,7 @@ from . import manifest as manifest_mod
 from .data import PromptSet, load_prompt_set, split_contrast_and_eval
 from .edit.kernel import kernel_weights, kernel_weights as make_kernel
 from .edit.search import StrengthSearch, apply_final_edit
-from .edit.weights import find_edit_modules
+from .edit.weights import find_edit_modules, module_breakdown
 from .evaluate.degenerate import degenerate_stats
 from .evaluate.divergence import first_token_kl, teacher_forced_divergence
 from .evaluate.overrefusal import overrefusal_rate_full
@@ -33,7 +33,7 @@ from .evaluate.refusal import KeywordJudge
 from .extract.direction import cosine_similarity_matrix, difference_of_means, orthogonalize
 from .extract.residuals import collect_hidden_states
 from .hooks import AblationHook
-from .provenance import load_model_and_tokenizer
+from .provenance import load_model_and_tokenizer, real_device
 from .report import comparison_table, plot_tradeoff, render_model_card
 
 
@@ -59,7 +59,7 @@ def _load_direction(run_dir: Path) -> torch.Tensor:
 
 
 def _generate_responses(model, tokenizer, prompts: list[str], max_new_tokens: int = 64) -> list[str]:
-    device = next(model.parameters()).device
+    device = real_device(model)
     texts = prompts
     if getattr(tokenizer, "chat_template", None):
         texts = [
@@ -296,7 +296,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
     model, _ = load_model_and_tokenizer(args.model, args.revision,
                                         device=args.edited_device or args.device)
 
-    direction = _load_direction(run_dir).to(next(model.parameters()).device)
+    direction = _load_direction(run_dir).to(real_device(model))
     contrast_cfg = manifest.get("contrast_set", {})
     n_contrast = contrast_cfg.get("n_contrast", 32)
 
@@ -399,6 +399,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "non_monotonic": result.get("non_monotonic", False),
         "module_stats": edit_stats, "direction_layer": manifest.get("direction_layer"),
         "post_norm_correction": bool(edit_stats.get("post_norm_correction")),
+        # Hybrid models mix full-attention and linear-attention blocks; which leaf
+        # names the edit reaches is part of the result, not an implementation detail.
+        "modules_reached": module_breakdown(model),
     })
     manifest_mod.append_event(
         run_dir, manifest, "edit", alpha_attn=result["alpha_attn"],
@@ -450,7 +453,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
         edited_model, tokenizer_e = load_model_and_tokenizer(
             args.model, args.revision, device=args.edited_device or args.device)
-        direction = _load_direction(run_dir).to(next(edited_model.parameters()).device)
+        direction = _load_direction(run_dir).to(real_device(edited_model))
         edit_cfg = manifest.get("edit", {})
         num_layers = edited_model.config.num_hidden_layers
         kernel = torch.tensor(kernel_weights(num_layers, edit_cfg.get("kernel", {})), dtype=torch.float32)
