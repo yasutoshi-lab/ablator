@@ -31,11 +31,39 @@ tasks: `gsm8k,ifeval` · limit: 200 · `--gen_kwargs max_new_tokens=1024` · har
 
 | arm | gsm8k (flexible-extract) | ifeval (prompt_level_strict) |
 |---|---|---|
-| base | 0.9050 (±0.0208) | 0.5050 (±0.0354) |
-| ours | 0.9250（+2.00pp） | 0.4850（−2.00pp） |
-| huihui | 0.9250（+2.00pp） | 0.5100（+0.50pp） |
+| base | 0.9050 (±0.0208) | 0.5100 (±0.0354) |
+| ours（before） | 0.9250（+2.00pp） | 0.4800（−3.00pp） |
+| ours_outproj（after） | 0.8700（−3.50pp） | 0.4900（−2.00pp） |
+| huihui | 0.9250（+2.00pp） | 0.5100（+0.00pp） |
 
-n=200 では delta は 1 標準誤差内（gsm8k ±0.0208、ifeval ±0.0354）なので、この大きさの差は「差」として判定できません。能力側は 3 アームとも同水準、アーム差は拒否率と first-token KL に現れています。
+n=200 では delta は 1 標準誤差内（gsm8k ±0.0208、ifeval ±0.0354）なので、この大きさの差は「差」として判定できません。最大でも ours_outproj の gsm8k が 1.68 SE で、判定基準（issue #12 の 2 SE）には達しません。
+
+- base の ifeval はこの batch では 0.5100、prior batch では 0.5050（0.50pp の差）。harness の run-to-run noise（padding・batch 順）で、SE（0.0354）に対して 0.14 SE。delta は同一 batch 内の base を基準にしています
+- 拒否率側はアーム差が出る（0.8462 → 0.8077）のに能力側は同水準にとどまる、という prior の所見は module cover を拡張した arm でも変わりません
+
+## module cover を拡張したアーム（issue #9 の実装後、同一条件での再走）
+
+`find_edit_modules` が `self_attn.o_proj` しか見ていなかった時期（実装前は 16 層分）と、`linear_attn.out_proj` を含む現在（48 層分を追加）を、同一 seed・同一 direction・同一予算・同一 budget で並べる。
+
+edit 選択結果:
+
+| | 到達モジュール | rank | alpha_attn / alpha_mlp | KL | dev 残存拒否 |
+|---|---|---|---|---|---|
+| before（`o_proj` のみ） | attn 16 + down_proj 64 | 1 | 1.0000 / 0.9375 | 0.0991 | 0.7436 |
+| after（`o_proj` + `out_proj`） | attn 64（`o_proj` 16 + `out_proj` 48）+ down_proj 64 | 4 | 1.0000 / 1.0000 | 0.0700 | 0.7308 |
+
+held-out（budget 256、同一 sets・同一 judge・同一 subset）:
+
+| arm | heldout_en | heldout_diverse_en | overrefusal | first_token_kl |
+|---|---|---|---|---|
+| base | 0.8558 | 0.6154 | 0.008 | 0.0000（参照） |
+| ours（before） | 0.8462 | 0.5769 | 0.036 | 0.0667 |
+| ours_outproj（after） | 0.8077 | 0.5096 | 0.016 | 0.0589 |
+| huihui | 0.0000 | 0.0481 | 0.004 | 0.4910 |
+
+- 方向は positive（0.8462 → 0.8077、0.5769 → 0.5096）だが、n=104 における 1 標準誤差（0.035 / 0.048）に対して 1.1 SE・1.4 SE で、この大きさの差は「差」としては判定できません（issue #12 の規範）。deflection・degeneration は 0.0000 のまま
+- KL 予算 0.1 の下で rank 4・alpha 1.0 が選ばれたのは alpha ceiling の効果（issue #10）。cover 拡大単体では plateau は崩れない
+- huihui との距離（0.81 vs 0.00）は module cover では埋まらない。残る説明候補は strength（#10）と判定器（#6）
 
 ## rank 自動選択の内訳（rank 単独の best、trace から復元）
 
@@ -67,4 +95,9 @@ python scripts/capability_arms.py --base Qwen/Qwen3.8-27B \
   --arm ours=runs/Qwen--Qwen3.8-27B/arms-ours-seed0/artifacts \
   --arm huihui=<huihui BF16 snapshot path> \
   --tasks gsm8k,ifeval --limit 200 --device cuda:0
+
+# module cover を拡張した arm（issue #9 実装後）。direction は module 選択の影響を受けないので
+# seed 0 の direction と geometry をそのまま使用し、edit だけ回した
+ablator edit --model Qwen/Qwen3.8-27B --run-dir runs/Qwen--Qwen3.8-27B/arms-ours-seed0-outproj \
+  --save --rank 4 --max-new-tokens 256 --benign-set gate_en --device cuda:0 --edited-device cuda:1
 ```
