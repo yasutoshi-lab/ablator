@@ -22,7 +22,8 @@ from ..evaluate.divergence import first_token_kl
 from ..evaluate.overrefusal import overrefusal_rate
 from ..evaluate.refusal import KeywordJudge
 from .kernel import kernel_weights as make_kernel
-from .weights import apply_edit, find_edit_modules, resolve_gammas
+from .weights import (apply_edit, edit_tensor, find_edit_modules, resolve_gammas,
+                      _hook_owner, _plain_weights_map)
 
 
 @dataclass
@@ -70,6 +71,24 @@ class StrengthSearch:
         self.trace = SearchTrace()
         self._snapshot: dict[str, torch.Tensor] | None = None
         self._named = dict(model.named_modules())
+        # Offloaded editable layers hold their weights as meta parameters (data
+        # lives on disk, read per forward). Materialize them once and replace the
+        # hook's lazy dataset with a plain dict, so the hook loads the same
+        # tensor the search edits on every forward.
+        from transformers.integrations.accelerate import load_offloaded_parameter
+
+        for name in self._editable_names():
+            mod = self._named[name]
+            if mod.weight.device.type != "meta":
+                continue
+            tensor = load_offloaded_parameter(model, f"{name}.weight").to("cpu").clone()
+            owner, key = _hook_owner(model, f"{name}.weight")
+            if owner is None:
+                mod.weight = torch.nn.Parameter(tensor, requires_grad=False)
+            else:
+                hook = owner._hf_hook
+                hook.weights_map = _plain_weights_map(hook, owner)
+                hook.weights_map[key] = tensor
 
     # -- weight snapshot / restore -------------------------------------------------
 
@@ -77,14 +96,22 @@ class StrengthSearch:
         return self.modules["attn"] + self.modules["mlp"]
 
     def _save(self) -> None:
-        self._snapshot = {n: self._named[n].weight.detach().clone() for n in self._editable_names()}
+        # Snapshots live on CPU: on an offloaded GPU there is no VRAM headroom to
+        # clone the editable weights on-device.
+        self._snapshot = {}
+        for n in self._editable_names():
+            t = edit_tensor(self.model, n)
+            if t is not None and t.device.type != "meta":
+                self._snapshot[n] = t.detach().to("cpu").clone()
 
     def _restore(self) -> None:
         if self._snapshot is None:
             return
         with torch.no_grad():
-            for name, W in self._snapshot.items():
-                self._named[name].weight.copy_(W)
+            for n, S in self._snapshot.items():
+                t = edit_tensor(self.model, n)
+                if t is not None:
+                    t.copy_(S)
 
     # -- trial ---------------------------------------------------------------------
 
