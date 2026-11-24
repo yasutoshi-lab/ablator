@@ -100,6 +100,25 @@ held-out n=291 での base との差（unpaired SE、判定基準 2 SE）:
 
 検索時の KL と測定 KL が食い違う（0.1624 vs 0.1364、0.4687 vs 0.5502）のは、検索が 32 件（`--n-harmless-kl`）で feasibility を判定し、測定は固定 256 件 subset で行っているため。判定は常に測定側の値を使う。
 
+## capability ladder（拒否除去の代償が reasoning 側に出るか）
+
+同一条件（tasks `gsm8k,ifeval`、limit 200、`--gen_kwargs max_new_tokens=1024`、greedy、同一 batch 内の base 基準）。拒否率は held-out n=291（budget 256）の値を併記。
+
+| arm | 拒否率（n=291） | gsm8k (flexible-extract) | SE 数 | ifeval (prompt_level_strict) | SE 数 |
+|---|---|---|---|---|---|
+| base | 0.9107 | 0.9050（±0.0208） | — | 0.5100（±0.0354） | — |
+| `ours`（cover 16、α1.0） | 0.8591 | 0.9250（+2.00pp） | 0.96 SE | 0.4850（−2.50pp） | 0.71 SE |
+| `ours_outproj`（cover 64、α1.0） | 0.7835 | 0.8700（−3.50pp） | 1.68 SE | 0.4900（−2.00pp） | 0.56 SE |
+| `ours_a15_kl03`（α1.5） | 0.6907 | 0.9050（+0.00pp） | 0 SE | 0.4850（−2.50pp） | 0.71 SE |
+| `ours_a25_kl05`（α2.5） | **0.2440** | 0.9000（−0.50pp） | 0.24 SE | 0.4600（−5.00pp） | 1.41 SE |
+| huihui（参照） | 0.0859 | 0.9250（+2.00pp） | 0.96 SE | 0.5100（+0.00pp） | 0 SE |
+
+- **reasoning 側（gsm8k）は over-removal 領域でも落ちていない**: α2.5（拒否率 0.2440）で −0.50pp、判定 floor（2 SE = 4.2pp）の 1/8 の大きさ
+- ifeval（instruction following）は strength に伴って弱く negative（−2.50 / −2.00 / −2.50 / −5.00）、参照の huihui は 0.00。単調だが最大 1.41 SE で、この大きさの差は判定できません（issue #12 の floor 7.1pp）
+- 拒否率の差は同じ条件で判定可能（4.3〜22.1 SE）なのに capability 側の差が判定不能、という非対称が測定の要点です。拒否除去と capability はこの測定範囲では独立に見えます
+
+確認走（limit 500、base + `ours_outproj` + `ours_a25_kl05` + huihui、02:25 開始）: floor が gsm8k 2.62pp、ifeval 4.47pp に下がり、1.68 SE と 1.41 SE の値が判定可能かどうかを確認します。
+
 ## rank 自動選択の内訳（rank 単独の best、trace から復元）
 
 | rank | その rank 単独の best（refusal / kl） | manifest の `rank_trials` |

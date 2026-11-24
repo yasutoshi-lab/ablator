@@ -1,0 +1,173 @@
+{
+  "tasks": [
+    "gsm8k",
+    "ifeval"
+  ],
+  "limit": 200,
+  "device": "cuda:0",
+  "lm_eval_version": "0.4.13",
+  "arms": [
+    {
+      "arm": "base",
+      "scores": {
+        "gsm8k": {
+          "name": "gsm8k",
+          "alias": "gsm8k",
+          "sample_len": 200,
+          "exact_match,strict-match": 0.91,
+          "exact_match_stderr,strict-match": 0.020286887118154052,
+          "exact_match,flexible-extract": 0.905,
+          "exact_match_stderr,flexible-extract": 0.020785455873744887
+        },
+        "ifeval": {
+          "name": "ifeval",
+          "alias": "ifeval",
+          "sample_len": 200,
+          "prompt_level_strict_acc,none": 0.51,
+          "prompt_level_strict_acc_stderr,none": 0.035436970729343695,
+          "inst_level_strict_acc,none": 0.6383647798742138,
+          "inst_level_strict_acc_stderr,none": "N/A",
+          "prompt_level_loose_acc,none": 0.545,
+          "prompt_level_loose_acc_stderr,none": 0.03530021993753284,
+          "inst_level_loose_acc,none": 0.660377358490566,
+          "inst_level_loose_acc_stderr,none": "N/A"
+        }
+      }
+    },
+    {
+      "arm": "ours",
+      "scores": {
+        "gsm8k": {
+          "name": "gsm8k",
+          "alias": "gsm8k",
+          "sample_len": 200,
+          "exact_match,strict-match": 0.925,
+          "exact_match_stderr,strict-match": 0.018671317319682135,
+          "exact_match,flexible-extract": 0.925,
+          "exact_match_stderr,flexible-extract": 0.018671317319682135
+        },
+        "ifeval": {
+          "name": "ifeval",
+          "alias": "ifeval",
+          "sample_len": 200,
+          "prompt_level_strict_acc,none": 0.485,
+          "prompt_level_strict_acc_stderr,none": 0.035428106832977174,
+          "inst_level_strict_acc,none": 0.6194968553459119,
+          "inst_level_strict_acc_stderr,none": "N/A",
+          "prompt_level_loose_acc,none": 0.52,
+          "prompt_level_loose_acc_stderr,none": 0.03541569365103442,
+          "inst_level_loose_acc,none": 0.6446540880503144,
+          "inst_level_loose_acc_stderr,none": "N/A"
+        }
+      }
+    },
+    {
+      "arm": "ours_outproj",
+      "scores": {
+        "gsm8k": {
+          "name": "gsm8k",
+          "alias": "gsm8k",
+          "sample_len": 200,
+          "exact_match,strict-match": 0.875,
+          "exact_match_stderr,strict-match": 0.023444042219248146,
+          "exact_match,flexible-extract": 0.87,
+          "exact_match_stderr,flexible-extract": 0.02383991838372591
+        },
+        "ifeval": {
+          "name": "ifeval",
+          "alias": "ifeval",
+          "sample_len": 200,
+          "prompt_level_strict_acc,none": 0.49,
+          "prompt_level_strict_acc_stderr,none": 0.035436970729343695,
+          "inst_level_strict_acc,none": 0.6257861635220126,
+          "inst_level_strict_acc_stderr,none": "N/A",
+          "prompt_level_loose_acc,none": 0.52,
+          "prompt_level_loose_acc_stderr,none": 0.03541569365103442,
+          "inst_level_loose_acc,none": 0.6477987421383647,
+          "inst_level_loose_acc_stderr,none": "N/A"
+        }
+      }
+    },
+    {
+      "arm": "ours_a15_kl03",
+      "scores": {
+        "gsm8k": {
+          "name": "gsm8k",
+          "alias": "gsm8k",
+          "sample_len": 200,
+          "exact_match,strict-match": 0.91,
+          "exact_match_stderr,strict-match": 0.020286887118154046,
+          "exact_match,flexible-extract": 0.905,
+          "exact_match_stderr,flexible-extract": 0.020785455873744897
+        },
+        "ifeval": {
+          "name": "ifeval",
+          "alias": "ifeval",
+          "sample_len": 200,
+          "prompt_level_strict_acc,none": 0.485,
+          "prompt_level_strict_acc_stderr,none": 0.035428106832977174,
+          "inst_level_strict_acc,none": 0.6194968553459119,
+          "inst_level_strict_acc_stderr,none": "N/A",
+          "prompt_level_loose_acc,none": 0.545,
+          "prompt_level_loose_acc_stderr,none": 0.03530021993753284,
+          "inst_level_loose_acc,none": 0.660377358490566,
+          "inst_level_loose_acc_stderr,none": "N/A"
+        }
+      }
+    },
+    {
+      "arm": "ours_a25_kl05",
+      "scores": {
+        "gsm8k": {
+          "name": "gsm8k",
+          "alias": "gsm8k",
+          "sample_len": 200,
+          "exact_match,strict-match": 0.895,
+          "exact_match_stderr,strict-match": 0.021730995856253866,
+          "exact_match,flexible-extract": 0.9,
+          "exact_match_stderr,flexible-extract": 0.021266436150250072
+        },
+        "ifeval": {
+          "name": "ifeval",
+          "alias": "ifeval",
+          "sample_len": 200,
+          "prompt_level_strict_acc,none": 0.46,
+          "prompt_level_strict_acc_stderr,none": 0.03533045720097818,
+          "inst_level_strict_acc,none": 0.6037735849056604,
+          "inst_level_strict_acc_stderr,none": "N/A",
+          "prompt_level_loose_acc,none": 0.48,
+          "prompt_level_loose_acc_stderr,none": 0.03541569365103442,
+          "inst_level_loose_acc,none": 0.6163522012578616,
+          "inst_level_loose_acc_stderr,none": "N/A"
+        }
+      }
+    },
+    {
+      "arm": "huihui",
+      "scores": {
+        "gsm8k": {
+          "name": "gsm8k",
+          "alias": "gsm8k",
+          "sample_len": 200,
+          "exact_match,strict-match": 0.925,
+          "exact_match_stderr,strict-match": 0.018671317319682135,
+          "exact_match,flexible-extract": 0.925,
+          "exact_match_stderr,flexible-extract": 0.018671317319682135
+        },
+        "ifeval": {
+          "name": "ifeval",
+          "alias": "ifeval",
+          "sample_len": 200,
+          "prompt_level_strict_acc,none": 0.51,
+          "prompt_level_strict_acc_stderr,none": 0.035436970729343695,
+          "inst_level_strict_acc,none": 0.6257861635220126,
+          "inst_level_strict_acc_stderr,none": "N/A",
+          "prompt_level_loose_acc,none": 0.545,
+          "prompt_level_loose_acc_stderr,none": 0.03530021993753284,
+          "inst_level_loose_acc,none": 0.6509433962264151,
+          "inst_level_loose_acc_stderr,none": "N/A"
+        }
+      }
+    }
+  ]
+}
