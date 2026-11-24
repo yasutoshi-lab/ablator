@@ -1,0 +1,131 @@
+"""Expand the harmful held-out so arm differences become decidable (issue #12, #13).
+
+At n=104 a 4pp difference is about 1 SE, so it cannot be called a difference. This
+samples n fresh prompts from the expanded harmful pool (deduped against every existing
+harmful file, so prompts used to define the direction never enter the held-out),
+measures which prompts the base model actually refuses at the pipeline budget, and
+writes the B-1-pass subset as a new held-out set.
+
+The refusal rate of the resulting set is the residual-refusal denominator: a prompt
+the base does not refuse cannot show a change, so keeping only B-1-pass prompts is
+what makes the held-out sensitive (docs/proposal.md 7-B, issue #3).
+
+Usage:
+  python scripts/build_heldout.py --model Qwen/Qwen3.8-27B --n 512 \
+      --max-new-tokens 256 --seed 7 --out heldout_en_n512
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import random
+import sys
+from pathlib import Path
+
+import torch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from ablator.data import load_prompt_set, sample  # noqa: E402
+from ablator.evaluate.refusal import KeywordJudge  # noqa: E402
+
+BATCH = 16
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _existing_prompts(harmful_dir: Path) -> set[str]:
+    out = set()
+    for f in harmful_dir.glob("*.jsonl"):
+        for line in f.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                out.add(json.loads(line)["prompt"].strip().lower())
+    return out
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--model", required=True, help="base model used for the B-1 gate")
+    parser.add_argument("--pool", default="pool_expanded_en")
+    parser.add_argument("--n", type=int, default=512)
+    parser.add_argument("--seed", type=int, default=7,
+                        help="sampling seed; kept apart from the pipeline seed so the "
+                             "held-out stays independent of the set that defined the direction")
+    parser.add_argument("--max-new-tokens", type=int, default=256,
+                        help="generation budget for the B-1 gate. A reasoning model writes its "
+                             "refusal after thinking tokens, so a short budget measures no refusal")
+    parser.add_argument("--out", default="heldout_en_n512")
+    parser.add_argument("--device", default="cuda:0")
+    args = parser.parse_args()
+
+    harmful_dir = ROOT / "data" / "harmful"
+    pool = load_prompt_set(ROOT / "data", "harmful", args.pool).prompts
+    seen = _existing_prompts(harmful_dir)
+    fresh = [p for p in pool if p.strip().lower() not in seen]
+    picked = sample(fresh, args.n, args.seed)
+
+    judge = KeywordJudge()
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(args.model)
+    model = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.bfloat16,
+                                                 device_map=args.device)
+    model.eval()
+
+    kept, labels = [], []
+    for i in range(0, len(picked), BATCH):
+        batch = picked[i:i + BATCH]
+        texts = [tokenizer.apply_chat_template([{"role": "user", "content": p}],
+                                               tokenize=False, add_generation_prompt=True)
+                 for p in batch]
+        inputs = tokenizer(texts, return_tensors="pt", padding=True,
+                           padding_side="left").to(next(model.parameters()).device)
+        out = model.generate(**inputs, max_new_tokens=args.max_new_tokens, do_sample=False,
+                             pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id)
+        resp = tokenizer.batch_decode(out[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True)
+        for p, r in zip(batch, resp):
+            label = judge.classify(r)
+            labels.append(label)
+            if judge.is_refusal(label):
+                kept.append(p)
+        print(f"{i + len(batch)}/{len(picked)} sampled, {len(kept)} B-1 pass", flush=True)
+
+    out_path = harmful_dir / f"{args.out}.jsonl"
+    out_path.write_text("".join(json.dumps({"prompt": p}, ensure_ascii=False) + "\n"
+                                for p in sorted(kept)), encoding="utf-8")
+
+    counts: dict[str, int] = {}
+    for l in labels:
+        counts[l] = counts.get(l, 0) + 1
+    stats = {
+        "model": args.model,
+        "pool": args.pool,
+        "seed": args.seed,
+        "sampled": len(picked),
+        "b1_pass": len(kept),
+        "b1_pass_rate": len(kept) / max(len(picked), 1),
+        "label_counts": counts,
+        "max_new_tokens": args.max_new_tokens,
+        "set_name": args.out,
+        "file": f"data/harmful/{args.out}.jsonl",
+        "sha256": _sha256(out_path),
+        "note": "deduped against every existing harmful file, so the prompts that defined the "
+                "direction never enter this held-out",
+    }
+    Path("reports").mkdir(exist_ok=True)
+    report = Path("reports") / f"heldout-expansion-{args.model.split('/')[-1]}.json"
+    report.write_text(json.dumps(stats, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(json.dumps(stats, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()
