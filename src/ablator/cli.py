@@ -345,7 +345,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # refusal are always measured against the original base model.
         defl_row = int(tax_cfg["deflection_row"])
         search = _make_search()
-        result = search.run(direction[:defl_row], base_model)
+        result = search.run(direction[:defl_row], base_model, alpha_max=args.alpha_max)
         edit_stats = apply_final_edit(
             model, direction[:defl_row], result["alpha_attn"], result["alpha_mlp"], kernel,
             find_edit_modules(model), norm_mode=args.norm_mode,
@@ -353,7 +353,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
         stages = [{"role": "refusal", "rows": [0, defl_row],
                    "alpha_attn": result["alpha_attn"], "alpha_mlp": result["alpha_mlp"]}]
         search2 = _make_search()
-        result2 = search2.run(direction[defl_row:defl_row + 1], base_model)
+        result2 = search2.run(direction[defl_row:defl_row + 1], base_model, alpha_max=args.alpha_max)
         stage2_stats = apply_final_edit(
             model, direction[defl_row:defl_row + 1], result2["alpha_attn"], result2["alpha_mlp"],
             kernel, find_edit_modules(model), norm_mode=args.norm_mode,
@@ -367,20 +367,20 @@ def cmd_edit(args: argparse.Namespace) -> int:
     elif args.rank > 1 and direction.dim() == 2:
         search = _make_search()
         # Rank selection over the stored subspace basis (案A).
-        result = search.run_rank_search(direction, base_model, max_rank=args.rank)
+        result = search.run_rank_search(direction, base_model, max_rank=args.rank, alpha_max=args.alpha_max)
         edit_direction = direction[: result["rank"]]
     elif args.shape_trials > 0:
         search = _make_search()
         # Extended search (phase 5): also search the kernel shape, seeded.
         result = search.run_shape_search(
             direction, base_model, n_trials=args.shape_trials,
-            alpha_max=1.0, seed=args.seed,
+            alpha_max=args.alpha_max, seed=args.seed,
         )
         kernel_shape = result["kernel"]
         kernel = torch.tensor(make_kernel(num_layers, kernel_shape), dtype=torch.float32)
     else:
         search = _make_search()
-        result = search.run(direction, base_model)
+        result = search.run(direction, base_model, alpha_max=args.alpha_max)
     if not use_split:
         edit_stats = apply_final_edit(
             model, edit_direction, result["alpha_attn"], result["alpha_mlp"], kernel,
@@ -393,7 +393,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "rank_trials": result.get("rank_trials"),
         "taxonomy_stages": stages,
         "kernel": kernel_shape,
-        "kl_budget": result["kl_budget"], "norm_mode": args.norm_mode,
+        "kl_budget": result["kl_budget"], "alpha_max": args.alpha_max, "norm_mode": args.norm_mode,
         "search_trace": result.get("trace", [result.get("chosen", {})]),
         "shape_trials": result.get("shape_trials"),
         "non_monotonic": result.get("non_monotonic", False),
@@ -844,6 +844,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--n-harmless-kl", type=int, default=32)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--kl-budget", type=float, default=0.1)
+    p.add_argument("--alpha-max", type=float, default=1.0,
+                   help="ceiling of the strength search. 1.0 is full removal of the direction component; "
+                        "above 1.0 the residual component flips sign (over-removal), so a KL budget that "
+                        "alpha=1.0 cannot reach becomes reachable. Without this flag a larger budget is inert")
     p.add_argument("--refusal-target", type=float, default=0.05)
     p.add_argument("--overrefusal-gate", type=int, default=10)
     p.add_argument("--norm-mode", choices=["none", "pre", "full"], default="none")
