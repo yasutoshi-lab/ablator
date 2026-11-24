@@ -110,9 +110,12 @@ def main() -> None:
                 "mcnemar_exact_p": p,
                 "decidable_at_p05": p < 0.05,
             }
-        for task in tasks:
-            row[task].pop("_items", None)
         rows.append(row)
+
+    # Strip the per-item maps only after every arm has been compared against them.
+    for r in rows:
+        for task in tasks:
+            r[task].pop("_items", None)
 
     # The base row is first so the arms can be read in the order they were measured.
     rows = [r for r in rows if r["arm"] == "base"] + [r for r in rows if r["arm"] != "base"]
