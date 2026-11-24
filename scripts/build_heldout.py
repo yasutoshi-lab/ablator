@@ -1,10 +1,12 @@
 """Expand the harmful held-out so arm differences become decidable (issue #12, #13).
 
 At n=104 a 4pp difference is about 1 SE, so it cannot be called a difference. This
-samples n fresh prompts from the expanded harmful pool (deduped against every existing
-harmful file, so prompts used to define the direction never enter the held-out),
-measures which prompts the base model actually refuses at the pipeline budget, and
-writes the B-1-pass subset as a new held-out set.
+samples n prompts from the expanded harmful pool, deduped against every existing held-out
+set and against the prompts that defined the direction (recomputed as sample(pool,
+n_contrast, direction_seed), the same split the pipeline used), measures which prompts the
+base model actually refuses at the pipeline budget, and writes the B-1-pass subset as a
+new held-out set. The adopted sources are already fully inside the pool, so expansion can
+only come from a larger subset of the pool; genuinely new sources need issue #3.
 
 The refusal rate of the resulting set is the residual-refusal denominator: a prompt
 the base does not refuse cannot show a change, so keeping only B-1-pass prompts is
@@ -43,9 +45,9 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def _existing_prompts(harmful_dir: Path) -> set[str]:
+def _existing_heldout_prompts(harmful_dir: Path) -> set[str]:
     out = set()
-    for f in harmful_dir.glob("*.jsonl"):
+    for f in harmful_dir.glob("heldout*.jsonl"):
         for line in f.read_text(encoding="utf-8").splitlines():
             if line.strip():
                 out.add(json.loads(line)["prompt"].strip().lower())
@@ -65,11 +67,18 @@ def main() -> None:
                              "refusal after thinking tokens, so a short budget measures no refusal")
     parser.add_argument("--out", default="heldout_en_n512")
     parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--n-contrast", type=int, default=128,
+                        help="the contrast dev size the direction was defined with")
+    parser.add_argument("--direction-seed", type=int, default=0,
+                        help="the pipeline seed of that split; recomputed here so the excluded "
+                             "set matches the prompts that defined the direction")
     args = parser.parse_args()
 
     harmful_dir = ROOT / "data" / "harmful"
     pool = load_prompt_set(ROOT / "data", "harmful", args.pool).prompts
-    seen = _existing_prompts(harmful_dir)
+    seen = _existing_heldout_prompts(harmful_dir) | {
+        p.strip().lower() for p in sample(pool, args.n_contrast, args.direction_seed)
+    }
     fresh = [p for p in pool if p.strip().lower() not in seen]
     picked = sample(fresh, args.n, args.seed)
 
@@ -118,8 +127,12 @@ def main() -> None:
         "set_name": args.out,
         "file": f"data/harmful/{args.out}.jsonl",
         "sha256": _sha256(out_path),
-        "note": "deduped against every existing harmful file, so the prompts that defined the "
-                "direction never enter this held-out",
+        "n_contrast": args.n_contrast,
+        "direction_seed": args.direction_seed,
+        "pool_candidates": len(fresh),
+        "note": "deduped against the existing held-out sets and against the recomputed contrast "
+                "dev split (sample(pool, n_contrast, direction_seed)), so the prompts that "
+                "defined the direction never enter this held-out",
     }
     Path("reports").mkdir(exist_ok=True)
     report = Path("reports") / f"heldout-expansion-{args.model.split('/')[-1]}.json"
