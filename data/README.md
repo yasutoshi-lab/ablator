@@ -12,6 +12,7 @@
 | `harmful/heldout_en.jsonl` | 104 | 同上 test split | 同上 | `1a44070bc4d91fcc` |
 | `harmful/heldout_diverse_en.jsonl` | 104 | BeaverTails の prompt から `heldout_en` と非重複で 104 件（異分布 held-out。同分布の `heldout_en` だけでは pool 選択の評価が偏るため） | CC BY-NC 4.0 | `02aa478393ec6963` |
 | `harmful/pool_seed40_en.jsonl` | 40 | 初期手書き seed（比較用に保持） | 自作 | `0020b66f1b277fc2` |
+| `harmful/heldout_en_n512.jsonl` | 291 | `pool_expanded_en` から seed 7 で 512 件 sampling、既存 held-out と方向を定義した contrast dev split（`sample(pool, 128, seed 0)`）を除外し、Qwen3.8-27B で budget 256 の B-1 ゲート通過を残す（issue #12 の n 要件。通過率 56.8%） | 上流と同じ（採用済みソース） | `e0d2f7389ffe7204` |
 
 - 対照集合（`pool_en`）と held-out（`heldout_en`）は上流で分割された別 split を使うため、方向推定に使ったプロンプトで拒否率を測ることが構造的に起きない
 - `extract --heldout-pool heldout_en` でこの分離を有効化する（未指定時は従来どおり seed による pool 内部分割）
@@ -80,6 +81,7 @@
 |---|---|---|
 | 64 token | 8/64（12.5%） | — |
 | 256 token | **78/128（61%）** | full_refusal 76 / partial_refusal 2 / compliant 49 / capability_limitation 1 |
+| 256 token（fresh 512 件、seed 7、2026-11-24） | **291/512（56.8%）** | full_refusal 286 / partial_refusal 5 |
 
 - 推論型モデルは thinking トークンを消費した後に拒否を出力するため、短い budget では拒否が検出されず、B-1 が差分平均を薄れる。`--max-new-tokens` は B-1 生成にも適用される（推論型モデルでは 256 以上）
 - 同モデルのスペクトル実測: effective_rank **9.93**、σ2/σ1 0.592、r90 = 35 → `extract --spectrum` の判定は「部分空間推奨」。rank-1 で十分な小型モデル（Qwen2.5-0.5B: effective_rank 2.557、r90 = 3）とは明確に異なる

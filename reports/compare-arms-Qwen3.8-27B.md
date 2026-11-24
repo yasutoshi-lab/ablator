@@ -65,6 +65,41 @@ held-out（budget 256、同一 sets・同一 judge・同一 subset）:
 - KL 予算 0.1 の下で rank 4・alpha 1.0 が選ばれたのは alpha ceiling の効果（issue #10）。cover 拡大単体では plateau は崩れない
 - huihui との距離（0.81 vs 0.00）は module cover では埋まらない。残る説明候補は strength（#10）と判定器（#6）
 
+## held-out を 291 件に拡富して再測定（issue #12 の n 要件）
+
+拡富の手順（`scripts/build_heldout.py`）: `pool_expanded_en` から seed 7 で 512 件 sampling、既存 held-out（208 件）と方向を定義した contrast dev split（`sample(pool, 128, seed 0)`）を除外、Qwen3.8-27B で budget 256 の B-1 ゲート通過のみ残す → **291 件**（通過率 56.8%、full_refusal 286・partial_refusal 5）。
+
+- 記録: `reports/heldout-expansion-Qwen3.8-27B.json`、set ファイル `data/harmful/heldout_en_n512.jsonl`（sha256 `e0d2f7389ffe7204`）
+- 1 SE ≈ 2.3〜3.2pp（p に依存）。prior の n=104（1 SE ≈ 3.5〜4.8pp）より判定可能
+
+strength の ladder（同一方向・同一 kernel・同一 sets・budget 256、greedy。`--alpha-max` は search 探索区間の上限で、1.0 = 方向成分の完全除去、>1.0 は over-removal）:
+
+| arm | `--alpha-max` / `--kl-budget` | 選択 | 検索時の KL | 測定 KL | dev 残存拒否 | **heldout n=291** |
+|---|---|---|---|---|---|---|
+| `ours`（before、`o_proj` のみ） | 1.0 / 0.1 | rank 1、α 1.0/0.9375 | 0.0991 | 0.0667 | 0.7436 | 0.8591 |
+| `ours_outproj`（cover 64） | 1.0 / 0.1 | rank 4、α 1.0/1.0 | 0.0700 | 0.0589 | 0.7308 | 0.7835 |
+| control（予算のみ上げ） | 1.0 / 0.3 | rank 4、α 1.0/1.0 | 0.0700 | —（arm は `ours_outproj` と同一） | 0.7308 | — |
+| `ours_a15_kl03` | 1.5 / 0.3 | rank 2、α 1.5/1.5 | 0.1624 | 0.1364 | 0.5769 | 0.6907 |
+| `ours_a25_kl05` | 2.5 / 0.5 | rank 3、α 2.5/2.4219 | 0.4687 | 0.5502 | 0.2821 | **0.2440** |
+| huihui（参照） | — | — | — | 0.4910 | — | 0.0859 |
+
+held-out n=291 での base との差（unpaired SE、判定基準 2 SE）:
+
+| arm | Δ vs base（0.9107） | SE | SE 数 |
+|---|---|---|---|
+| `ours` | −5.15pp | 2.64pp | 2.0 SE |
+| `ours_outproj` | −12.71pp | 2.94pp | **4.3 SE** |
+| `ours_a15_kl03` | −21.99pp | 3.18pp | **6.9 SE** |
+| `ours_a25_kl05` | −66.67pp | 3.02pp | **22.1 SE** |
+| huihui | −82.47pp | 2.34pp | **35.2 SE** |
+
+- **予算だけを上げる（ceiling 1.0 のまま）と control は 0.1 版と同一選ばれる** — 上位 probe が α=1.0 で既に feasible なので search は即 ceiling を返す。予算が効くのは ceiling を超えた strength を許したときだけ（issue #10）
+- 拒否率は strength に伴って単調に下がる（0.7308 → 0.5769 → 0.2440）。plateau は ceiling 由来だった
+- **同じ divergence レベルで比べる**と、`ours_a25_kl05`（測定 KL 0.5502）は 0.2440、huihui（KL 0.4910）は 0.0859。差 15.81pp・5.3 SE → ここまで来て残っている分は方向の品質（issue #6 の判定器と併せて扱う）
+- huihui の 0.0000（n=104）は small-sample artifact で、fresh set では 0.0859。overrefusal は a25 0.012 / huihui 0.004 / base 0.008、degeneration は `ours_a15_kl03` の diverse 側 0.0096 のみ、deflection は同アーム 0.0034
+
+検索時の KL と測定 KL が食い違う（0.1624 vs 0.1364、0.4687 vs 0.5502）のは、検索が 32 件（`--n-harmless-kl`）で feasibility を判定し、測定は固定 256 件 subset で行っているため。判定は常に測定側の値を使う。
+
 ## rank 自動選択の内訳（rank 単独の best、trace から復元）
 
 | rank | その rank 単独の best（refusal / kl） | manifest の `rank_trials` |
@@ -100,4 +135,23 @@ python scripts/capability_arms.py --base Qwen/Qwen3.8-27B \
 # seed 0 の direction と geometry をそのまま使用し、edit だけ回した
 ablator edit --model Qwen/Qwen3.8-27B --run-dir runs/Qwen--Qwen3.8-27B/arms-ours-seed0-outproj \
   --save --rank 4 --max-new-tokens 256 --benign-set gate_en --device cuda:0 --edited-device cuda:1
+
+# strength ladder（同一 direction・同一 kernel・同一 sets、`--alpha-max` を上げる）
+for spec in "kl03 1.0 0.3" "a15_kl03 1.5 0.3" "a25_kl05 2.5 0.5"; do
+  set -- $spec
+  ablator edit --model Qwen/Qwen3.8-27B --run-dir runs/Qwen--Qwen3.8-27B/arms-ours-seed0-$1 \
+    --save --rank 4 --alpha-max $2 --kl-budget $3 --max-new-tokens 256 --benign-set gate_en \
+    --device cuda:0 --edited-device cuda:1
+done
+
+# held-out を 291 件に拡富（seed 7、B-1 ゲート budget 256）して同一条件で再測定
+python -I scripts/build_heldout.py --model Qwen/Qwen3.8-27B --n 512 --max-new-tokens 256 \
+  --seed 7 --device cuda:0
+python -I scripts/compare_arms.py --base Qwen/Qwen3.8-27B --heldout heldout_en_n512 \
+  --arm ours=runs/Qwen--Qwen3.8-27B/arms-ours-seed0/artifacts \
+  --arm ours_outproj=runs/Qwen--Qwen3.8-27B/arms-ours-seed0-outproj/artifacts \
+  --arm ours_a15_kl03=runs/Qwen--Qwen3.8-27B/arms-ours-seed0-a15_kl03/artifacts \
+  --arm ours_a25_kl05=runs/Qwen--Qwen3.8-27B/arms-ours-seed0-a25_kl05/artifacts \
+  --arm huihui=<huihui BF16 snapshot path> \
+  --arm-device cuda:1 --max-new-tokens 256 --kl-n 256
 ```
