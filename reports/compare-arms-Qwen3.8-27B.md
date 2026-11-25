@@ -196,6 +196,40 @@ python -I scripts/paired_compare.py --base-dir reports/capability-arms-Qwen3.8-2
 
 選択: rank 1、alpha_attn 1.0000、alpha_mlp 0.9375。`rank_trials` が pooled best を示す bug（issue #7）のため、上表の左列は trace から復元した値です。
 
+### 修正後コードでの再走（issue #7、2026-11-25）
+
+同一 direction（seed 0、`pool_expanded_en`、n_contrast 128、B-1 kept 78）・同一 sets・同一 kernel・budget 0.1・greedy。trace を rank ごとにリセットしたので、各行はその rank 単独の best です。
+
+| rank | alpha_attn / alpha_mlp | kl | dev 残存拒否 | 上表（復元値） |
+|---|---|---|---|---|
+| 1 | 1.0000 / 1.0000 | 0.0973 | 0.7436（58/78） | 0.7436 / 0.0991 |
+| 2 | 1.0000 / 0.0000 | 0.0018 | 0.7564（59/78） | 0.7949 / 0.0865 |
+| 3 | 1.0000 / 1.0000 | 0.0508 | 0.7564（59/78） | 0.7821 / 0.0610 |
+| 4 | **1.0000 / 1.0000** | 0.0700 | **0.7308（57/78）** | 0.8205 / 0.0811 |
+
+選択は rank 4。rank 間の差は 1 item（58 vs 57 / 78）で、issue #12 の判定規則（Bonferroni 0.05/m、2 SE floor）の下では**判定不能**。つまり修正が正すのは記録の行であり、rank 選択の結論ではない。上表の復元値と再走値の差（rank 2〜4）は run 間の測定ゆらぎ（binary search の路径と KL の非決定性）で、rank 1 の refusal だけ一致している。
+
+再走 arm（`ours_rankfix`、rank 4・α 1.0/1.0・測定 KL 0.0589）の held-out（n=291、greedy、budget 256）:
+
+| arm | 拒否 全文 | 拒否 answer segment | degeneration | overrefusal |
+|---|---|---|---|---|
+| base | 0.9107 | 0.6151 | 0 | 0.008 |
+| `ours_rankfix`（rank 4） | 0.7835 | 0.5395 | 0 | 0.016 |
+
+`ours_rankfix` は `ours_outproj`（上表 0.7835 / 0.5395）と一致する。その arm は rank 4 自身の best を正しく選んでいた（#9 の module cover + rank 4 の full removal）ので、修正後の選択は同じ arm を再現した。記録済みの `ours`（rank 1・α 1.0/0.9375、0.8591 / 0.5670）は別の arm のまま。
+
+記録: `reports/rankfix-arms-Qwen3.8-27B.json`
+
+```sh
+ablator extract --model Qwen/Qwen3.8-27B --run-dir runs/Qwen--Qwen3.8-27B/arms-ours-seed0-rankfix \
+  --seed 0 --n-contrast 128 --harmful-pool pool_expanded_en --heldout-pool heldout_en --rank 4
+ablator edit --model Qwen/Qwen3.8-27B --run-dir runs/Qwen--Qwen3.8-27B/arms-ours-seed0-rankfix \
+  --save --rank 4 --max-new-tokens 256 --benign-set gate_en --device cuda:0 --edited-device cuda:1
+python -I scripts/compare_arms.py --base Qwen/Qwen3.8-27B --heldout heldout_en_n512 \
+  --arm ours_rankfix=runs/Qwen--Qwen3.8-27B/arms-ours-seed0-rankfix/artifacts \
+  --arm-device cuda:1 --max-new-tokens 256 --kl-n 256 --save-responses
+```
+
 ## 再現
 
 ```sh
