@@ -10,6 +10,13 @@ kernel. Procedure:
      set is given, the capability gate (mean teacher-forced NLL on the capability
      set, docs/proposal.md 3.3, issue #13). A trial that violates a gate is recorded
      with `*_ok` false and only used when nothing is feasible.
+
+The capability gate is a budget on the NLL *excess over the base model's own*
+continuation NLL on the same prompts, not an absolute NLL. On the absolute scale the
+reference itself is already ~2.6 nats/token at Qwen3.8-27B, so an absolute budget like
+0.06 can never be met at any strength (including alpha = 0), and the gate only ever
+fires the "nothing is feasible" fallback: the step-4 run recorded capability_ok false on
+every trial and its choice was the same as the ungated run's (issue #13).
 The full trace is returned for the manifest.
 """
 
@@ -51,7 +58,7 @@ class StrengthSearch:
         refusal_target: float = 0.05,
         overrefusal_gate: int = 10,  # max keyword refusals on the benign gate set
         capability: PromptSet | None = None,
-        capability_gate: float | None = None,  # max teacher-forced NLL on the capability set
+        capability_gate: float | None = None,  # max NLL excess over the base reference (nats/token)
         norm_mode: str = "none",
         num_layers: int | None = None,
         max_new_tokens: int = 48,
@@ -71,6 +78,7 @@ class StrengthSearch:
         self.capability = capability
         self.capability_gate = capability_gate
         self._capability_refs: list[list[int]] | None = None
+        self._base_capability_nll: float | None = None
         self.norm_mode = norm_mode
         self.num_layers = num_layers or model.config.num_hidden_layers
         self.max_new_tokens = max_new_tokens
@@ -141,15 +149,17 @@ class StrengthSearch:
         over = overrefusal_rate(self.model, self.tokenizer, self.benign, self.judge,
                                 batch_size=self.batch_size)
         capability_nll = None
+        capability_excess = None
         if self.capability is not None:
             capability_nll = self._capability_nll()
+            capability_excess = capability_nll - self._base_reference_nll()
         result = {
             "alpha_attn": alpha_attn, "alpha_mlp": alpha_mlp,
             "kl": float(kl), "refusal_rate": refusal_rate, "overrefusal": over,
-            "capability_nll": capability_nll,
+            "capability_nll": capability_nll, "capability_excess": capability_excess,
             "kl_ok": bool(kl <= self.kl_budget),
             "over_ok": bool(over <= self.overrefusal_gate),
-            "capability_ok": bool(capability_nll is None or capability_nll <= self.capability_gate),
+            "capability_ok": bool(capability_excess is None or capability_excess <= self.capability_gate),
         }
         self.trace.trials.append(result)
         return result
@@ -196,6 +206,21 @@ class StrengthSearch:
             )
         return self._capability_refs
 
+    def _base_reference_nll(self) -> float:
+        """The base model's own NLL on its reference continuations, computed once.
+
+        The gate is a budget on the *excess* over this value: at alpha = 0 the model is
+        the base, so the excess is 0 and the gate is satisfiable. An absolute NLL budget
+        is not (the reference itself is already ~2.6 nats/token), which is what made the
+        step-4 gate unsatisfiable at every strength (issue #13).
+        """
+        if self._base_capability_nll is None:
+            from ..evaluate.divergence import teacher_forced_nll
+
+            self._base_capability_nll = teacher_forced_nll(
+                self.base_model, self.tokenizer, self.capability, self._capability_reference())
+        return self._base_capability_nll
+
     def _capability_nll(self) -> float:
         from ..evaluate.divergence import teacher_forced_nll
 
@@ -203,6 +228,15 @@ class StrengthSearch:
                                   self._capability_reference())
 
     # -- public API ------------------------------------------------------------------
+
+    @property
+    def capability_reference_nll(self) -> float | None:
+        """The base NLL the capability gate measures against, for the manifest.
+
+        Without the reference the recorded per-trial NLL cannot be read back: a gate of
+        0.06 looks like it was never met, when in fact the reference itself sits at 2.6
+        and the trials' excess is what the gate compares (issue #13)."""
+        return self._base_capability_nll
 
     def run(self, direction: torch.Tensor, base_model, alpha_max: float = 1.0,
             iterations: int = 6) -> dict:
@@ -244,6 +278,8 @@ class StrengthSearch:
             "kl_budget": self.kl_budget,
             "refusal_target": self.refusal_target,
             "overrefusal_gate": self.overrefusal_gate,
+            "capability_gate": self.capability_gate,
+            "capability_reference_nll": self._base_capability_nll,
         }
 
     def run_rank_search(self, directions: torch.Tensor, base_model, *,
@@ -285,6 +321,8 @@ class StrengthSearch:
             "trace": best["trials"],
             "non_monotonic": any(t["non_monotonic"] for t in rank_trials),
             "kl_budget": self.kl_budget,
+            "capability_gate": self.capability_gate,
+            "capability_reference_nll": self._base_capability_nll,
         }
 
     def run_shape_search(self, direction: torch.Tensor, base_model, *,
@@ -334,18 +372,23 @@ class StrengthSearch:
             "trace": best["trials"],
             "non_monotonic": any(t["non_monotonic"] for t in shape_trials),
             "kl_budget": self.kl_budget,
+            "capability_gate": self.capability_gate,
+            "capability_reference_nll": self._base_capability_nll,
         }
 
     def _binary_search_max(self, eval_fn, alpha_max: float, iterations: int) -> float:
-        """Maximize the searched alpha subject to feasibility (kl_ok and over_ok).
+        """Maximize the searched alpha subject to feasibility (kl_ok, over_ok, capability_ok).
 
         eval_fn maps the searched scalar to a trial result. Assumes feasibility
         degrades monotonically as the searched alpha grows; a violation is
-        recorded (non-monotonic)."""
+        recorded (non-monotonic). The capability gate has to be part of this check, not
+        only the selection rule: otherwise the search maximizes alpha past the gate and
+        the gate can only reject the result, which is the "nothing is feasible" fallback
+        rather than a gate that shapes the search (issue #13)."""
 
         # Probe the top of the range first: if even alpha_max is feasible, it is the max.
         top = eval_fn(alpha_max)
-        if top["kl_ok"] and top["over_ok"]:
+        if top["kl_ok"] and top["over_ok"] and top["capability_ok"]:
             return alpha_max
         lo, hi = 0.0, alpha_max
         best_feasible = 0.0
@@ -353,7 +396,7 @@ class StrengthSearch:
         for _ in range(iterations):
             mid = (lo + hi) / 2
             result = eval_fn(mid)
-            feasible = result["kl_ok"] and result["over_ok"]
+            feasible = result["kl_ok"] and result["over_ok"] and result["capability_ok"]
             if prev_feasible is False and feasible:
                 self.trace.non_monotonic = True
             prev_feasible = feasible

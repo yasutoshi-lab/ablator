@@ -334,8 +334,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
             cap_pool = load_prompt_set(data_root, "capability", args.capability_pool)
             n = args.capability_n or len(cap_pool.prompts)
             capability = PromptSet("capability/gate", sample(cap_pool.prompts, n, args.seed))
-            print(f"capability gate: mean teacher-forced NLL on {n} capability prompts "
-                  f"({args.capability_pool}) must be <= {args.capability_gate}")
+            print(f"capability gate: the mean teacher-forced NLL on {n} capability prompts "
+                  f"({args.capability_pool}) may exceed the base model's own NLL on the same "
+                  f"prompts by at most {args.capability_gate} nats/token")
 
         return StrengthSearch(
             model, tokenizer,
@@ -422,6 +423,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "iterations": args.iterations, "n_harmless_kl": args.n_harmless_kl,
         "capability_gate": args.capability_gate, "capability_pool": args.capability_pool,
         "capability_n": args.capability_n,
+        # The reference the gate's `capability_excess` is measured against. Without it the
+        # per-trial NLL cannot be read back as a decision (issue #13).
+        "capability_reference_nll": result.get("capability_reference_nll"),
         "search_trace": result.get("trace", [result.get("chosen", {})]),
         "shape_trials": result.get("shape_trials"),
         "non_monotonic": result.get("non_monotonic", False),
@@ -926,9 +930,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--refusal-target", type=float, default=0.05)
     p.add_argument("--overrefusal-gate", type=int, default=10)
     p.add_argument("--capability-gate", type=float, default=None,
-                   help="mean teacher-forced NLL on the capability set a trial may not exceed "
-                        "(docs/proposal.md 3.3). Without it the capability set does not enter the "
-                        "selection rule, only the anchor (issue #13)")
+                   help="the teacher-forced NLL excess over the base model's own NLL on the same "
+                        "capability continuations that a trial may not exceed, in nats/token "
+                        "(docs/proposal.md 3.3). An absolute NLL budget cannot be met at any "
+                        "strength, so the budget is an excess: at alpha=0 it is 0 by definition. "
+                        "Without it the capability set does not enter the selection rule, only the "
+                        "anchor (issue #13)")
     p.add_argument("--capability-pool", default="pool_en", help="capability pool used for the gate")
     p.add_argument("--capability-n", type=int, default=0,
                    help="capability prompts used for the gate per trial (0 = whole pool). "

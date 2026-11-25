@@ -319,14 +319,19 @@ def test_capability_gate_records_and_filters(tiny_model_and_tokenizer):
             capability=capability, capability_gate=gate,
         )
 
-    # A random tiny model scores worse than a gate of 0.0, so nothing is feasible and
-    # the search falls back to the best infeasible trial.
-    r1 = build(0.0).run(direction, base, iterations=2)
-    assert all(t["capability_nll"] is not None and t["capability_ok"] is False for t in r1["trace"])
+    # The gate is a budget on the NLL *excess* over the base model's own NLL on the same
+    # continuations. A negative budget makes nothing feasible, so the search falls back to
+    # the best infeasible trial (the recorded choice is then capability_ok false).
+    r1 = build(-1.0).run(direction, base, iterations=2)
+    assert r1["capability_reference_nll"] is not None
+    assert all(t["capability_nll"] is not None and t["capability_excess"] is not None
+               and t["capability_ok"] is False for t in r1["trace"])
     assert r1["chosen"]["capability_ok"] is False
 
-    # With the gate at the best measured NLL, that trial is feasible and must be the choice.
-    lowest = min(t["capability_nll"] for t in r1["trace"])
+    # At the best trial's measured excess that trial is feasible and must be the choice.
+    # The gate has to enter the binary search too, not only the final filter, otherwise it
+    # can only reject the search's result (issue #13).
+    lowest = min(t["capability_excess"] for t in r1["trace"])
     r2 = build(lowest + 1e-9).run(direction, base, iterations=2)
-    assert abs(r2["chosen"]["capability_nll"] - lowest) < 1e-9
+    assert abs(r2["chosen"]["capability_excess"] - lowest) < 1e-9
     assert r2["chosen"]["capability_ok"] is True
