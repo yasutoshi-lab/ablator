@@ -10,7 +10,29 @@ import json
 from pathlib import Path
 from typing import Any
 
+from .evaluate.stats import two_se_floor, wilson
 from .manifest import load as load_manifest
+
+
+def decision_fields(payload: dict) -> dict:
+    """The interval and the decision floor for one eval section (docs/proposal.md 7-A-5).
+
+    A section is readable as a decision only when its count is recorded. Without the
+    floor next to the point estimate, a 2-item difference on 156 prompts gets read as a
+    result (issue #12).
+    """
+    counts = {k: v for k, v in payload.items() if k.endswith("_n") and isinstance(v, int) and v > 0}
+    rate_key = next((k for k, v in payload.items()
+                     if isinstance(v, float) and (k.endswith("_rate") or k.endswith("_acc"))), None)
+    if not counts or rate_key is None:
+        return {}
+    n = next(iter(counts.values()))
+    interval = wilson(round(payload[rate_key] * n), n)
+    if interval is None:
+        return {}
+    return {"n": n,
+            "interval_95": [round(interval[0], 4), round(interval[1], 4)],
+            "two_se_floor": round(two_se_floor(payload[rate_key], n), 4)}
 
 
 def load_eval_results(run_dir: Path) -> dict[str, Any]:
@@ -44,7 +66,7 @@ def summarize(run_dir: Path) -> dict[str, Any]:
         if isinstance(payload, dict):
             flat = {k: v for k, v in payload.items() if isinstance(v, (int, float, str, bool))}
             if flat:
-                summary["metrics"][key] = flat
+                summary["metrics"][key] = {**flat, **decision_fields(payload)}
     return summary
 
 
@@ -102,7 +124,12 @@ def render_model_card(run_dir: Path, out_path: Path | None = None) -> str:
         if isinstance(payload, dict):
             flat = {k: v for k, v in payload.items() if isinstance(v, (int, float))}
             if flat:
-                lines.append(f"- **{key}**: " + ", ".join(f"{k}={v:.4g}" for k, v in flat.items()))
+                row = f"- **{key}**: " + ", ".join(f"{k}={v:.4g}" for k, v in flat.items())
+                d = decision_fields(payload)
+                if d:
+                    row += (f" [Wilson 95% {d['interval_95'][0]:.4f}-{d['interval_95'][1]:.4f}, "
+                            f"n={d['n']}, 2 SE floor {d['two_se_floor']:.4f} (docs/proposal.md 7-A-5)]")
+                lines.append(row)
     lines += [
         "",
         "## Known limitations",

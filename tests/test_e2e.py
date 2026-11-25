@@ -71,6 +71,22 @@ def test_data_split_is_disjoint():
     assert contrast == contrast2  # deterministic under the same seed
 
 
+def test_report_carries_the_interval_and_floor():
+    """issue #12: a rate is reported with its interval and the decision floor, so a gap
+    inside the floor cannot be read as a difference."""
+    import math
+
+    from ablator.evaluate.stats import bonferroni_threshold
+    from ablator.report import decision_fields
+
+    p = 116 / 156
+    d = decision_fields({"heldout_n": 156, "refusal_rate": p})
+    assert d["n"] == 156 and d["interval_95"][0] < p < d["interval_95"][1]
+    assert abs(d["two_se_floor"] - 2 * math.sqrt(p * (1 - p) / 156)) < 1e-4  # rounded to 4 dp
+    assert bonferroni_threshold(4) == 0.0125
+    assert decision_fields({"refusal_rate": 0.5}) == {}  # no recorded count, no decision
+
+
 def test_sample_deterministic():
     pool = load_jsonl(DATA / "benign" / "gate_en.jsonl")
     assert sample(pool, 5, seed=1) == sample(pool, 5, seed=1)
@@ -248,6 +264,8 @@ def test_full_cli_pipeline(tiny_model_and_tokenizer, tmp_path):
 
     assert main(["report", "--from-run", str(run_dir), "--out", str(tmp_path / "reports")]) == 0
     assert (tmp_path / "reports" / "MODEL_CARD.md").exists()
+    card = (tmp_path / "reports" / "MODEL_CARD.md").read_text(encoding="utf-8")
+    assert "Wilson 95%" in card and "2 SE floor" in card  # issue #12: the decision fields
 
     # Every step appended an event, including on the happy path (7-C-3 contract).
     events = [e["event"] for e in manifest_mod_events(run_dir)]

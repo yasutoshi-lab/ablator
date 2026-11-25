@@ -35,6 +35,8 @@ import math
 import sys
 from pathlib import Path
 
+from ablator.evaluate.stats import bonferroni_threshold
+
 ROOT = Path(__file__).resolve().parents[1]
 
 # task -> (per-item field, filter name or None)
@@ -102,7 +104,7 @@ def run_labels(args) -> None:
     if not common:
         raise SystemExit(f"no prompts shared by {args.a} and {args.b} under {d}")
     scopes = ["whole", "segment"] if args.scope == "both" else [args.scope]
-    threshold = 0.05 / max(len(scopes), 1)
+    threshold = bonferroni_threshold(len(scopes))
     rows = []
     for scope in scopes:
         def refused(rec: dict) -> bool:
@@ -197,7 +199,7 @@ def main() -> None:
     # (arm, task) pair, so the decision threshold is 0.05 / m. Reporting the uncorrected p
     # alone makes a borderline result look decided when it is not.
     n_tests = sum(1 for r in rows[1:] for task in tasks if "mcnemar_exact_p" in r[task])
-    threshold = 0.05 / max(n_tests, 1)
+    threshold = bonferroni_threshold(n_tests)
     for r in rows[1:]:
         for task in tasks:
             cell = r[task]
