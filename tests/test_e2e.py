@@ -204,6 +204,49 @@ def test_full_cli_pipeline(tiny_model_and_tokenizer, tmp_path):
     assert {"provenance", "extract", "edit", "eval"} <= set(events)
 
 
+def test_eval_resume_reuses_existing_outputs(tiny_model_and_tokenizer, tmp_path, monkeypatch):
+    """--resume continues an interrupted eval from the section outputs already on
+    disk (issue #16)."""
+    from ablator.cli import main
+
+    model_dir = str(tiny_model_and_tokenizer)
+    run_dir = tmp_path / "run"
+    common = ["--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu"]
+
+    assert main(["provenance", *common]) == 0
+    assert main(["extract", *common, "--n-contrast", "8", "--seed", "0",
+                 "--heldout-pool", "pool_seed40_en"]) == 0
+    assert main(["edit", *common, "--n-harmless-kl", "8", "--max-new-tokens", "8",
+                 "--overrefusal-gate", "20", "--iterations", "2"]) == 0
+    eval_args = ["eval", *common, "--max-new-tokens", "8", "--n-harmless", "8"]
+    assert main(eval_args) == 0
+
+    eval_dir = run_dir / "eval"
+    sentinel = {"first_token_kl": 111.0, "teacher_forced_divergence": 222.0}
+    (eval_dir / "divergence.json").write_text(json.dumps(sentinel), encoding="utf-8")
+
+    # A fully-resumed eval reuses every section and must not load the model at all.
+    def no_load(*_args, **_kwargs):
+        raise AssertionError("model loaded on a fully-resumed eval")
+    monkeypatch.setattr("ablator.cli.load_model_and_tokenizer", no_load)
+
+    assert main([*eval_args, "--resume"]) == 0
+    assert json.loads((eval_dir / "divergence.json").read_text(encoding="utf-8")) == sentinel
+    event = manifest_mod_events(run_dir)[-1]
+    assert event["event"] == "eval"
+    assert event["details"]["resumed_sections"] == ["divergence", "overrefusal", "paired", "refusal"]
+
+    # Partial resume: only the missing sections are recomputed.
+    (eval_dir / "refusal.json").unlink()
+    (eval_dir / "paired_metrics.json").unlink()
+    monkeypatch.undo()
+    assert main([*eval_args, "--resume"]) == 0
+    assert json.loads((eval_dir / "divergence.json").read_text(encoding="utf-8")) == sentinel
+    event = manifest_mod_events(run_dir)[-1]
+    assert event["details"]["resumed_sections"] == ["divergence", "overrefusal"]
+    assert (eval_dir / "refusal.json").exists() and (eval_dir / "paired_metrics.json").exists()
+
+
 def _yaml_load(path: Path) -> dict:
     import yaml
 
