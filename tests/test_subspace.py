@@ -218,6 +218,10 @@ def test_rank_search_prefers_feasible_rank(tiny_model_and_tokenizer, tmp_path):
     assert 1 <= edit["rank"] <= 2
     assert edit["rank_trials"] and len(edit["rank_trials"]) == 2
     assert all("rank" in t and "chosen" in t for t in edit["rank_trials"])
+    # Issue #7: each rank's chosen must be a trial measured under that rank, not a
+    # trial that survived in a trace pooled across ranks.
+    for t in edit["rank_trials"]:
+        assert t["trials"] and t["chosen"] in t["trials"]
 
     assert main(["eval", *common, "--max-new-tokens", "8", "--paired-n", "0",
                  "--n-harmless", "8"]) == 0

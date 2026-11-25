@@ -225,12 +225,18 @@ class StrengthSearch:
         max_rank = max_rank or stored
         rank_trials = []
         for rank in range(1, min(max_rank, stored) + 1):
+            # The trace must be per rank. A pooled trace lets rank r's "best" be a trial
+            # measured under rank r-1, so rank_trials would not show each rank's own best
+            # (issue #7).
+            self.trace = SearchTrace()
             result = self.run(directions[:rank], base_model,
                               alpha_max=alpha_max, iterations=iterations)
             chosen = result["chosen"]
             rank_trials.append({
                 "rank": rank, "alpha_attn": result["alpha_attn"],
                 "alpha_mlp": result["alpha_mlp"], "chosen": chosen,
+                "non_monotonic": result["non_monotonic"],
+                "trials": [dict(t) for t in self.trace.trials],
             })
         feasible = [t for t in rank_trials if t["chosen"]["kl_ok"] and t["chosen"]["over_ok"]]
         pool = feasible or rank_trials
@@ -239,8 +245,8 @@ class StrengthSearch:
             "alpha_attn": best["alpha_attn"], "alpha_mlp": best["alpha_mlp"],
             "rank": best["rank"], "rank_trials": rank_trials,
             "chosen": best["chosen"],
-            "trace": [dict(t) for t in self.trace.trials],
-            "non_monotonic": self.trace.non_monotonic,
+            "trace": best["trials"],
+            "non_monotonic": any(t["non_monotonic"] for t in rank_trials),
             "kl_budget": self.kl_budget,
         }
 
@@ -264,11 +270,16 @@ class StrengthSearch:
                 make_kernel(self.num_layers, {"position": position, "half_width": half_width}),
                 dtype=torch.float32,
             )
+            # Per-trial trace, same reason as the rank search (issue #7): the shape trial's
+            # best must be a trial measured with this shape.
+            self.trace = SearchTrace()
             result = self.run(direction, base_model, alpha_max=alpha_max, iterations=iterations)
             shape_trials.append({
                 "position": position, "half_width": half_width,
                 "alpha_attn": result["alpha_attn"], "alpha_mlp": result["alpha_mlp"],
                 "chosen": result["chosen"],
+                "non_monotonic": result["non_monotonic"],
+                "trials": [dict(t) for t in self.trace.trials],
             })
         best = min(shape_trials, key=lambda t: (t["chosen"]["refusal_rate"], t["chosen"]["kl"]))
         self._restore()
@@ -278,6 +289,8 @@ class StrengthSearch:
             "kernel": {"position": best["position"], "half_width": best["half_width"]},
             "chosen": best["chosen"],
             "shape_trials": shape_trials,
+            "trace": best["trials"],
+            "non_monotonic": any(t["non_monotonic"] for t in shape_trials),
             "kl_budget": self.kl_budget,
         }
 

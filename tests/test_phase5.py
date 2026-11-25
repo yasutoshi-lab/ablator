@@ -144,6 +144,10 @@ def test_edit_cli_with_shape_trials(tiny_model_and_tokenizer, tmp_path):
     manifest = _yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
     assert manifest["edit"]["shape_trials"] is not None
     assert len(manifest["edit"]["shape_trials"]) == 2
+    # Issue #7 (same shape as the rank search): each shape trial's chosen must be a
+    # trial measured with that shape.
+    for t in manifest["edit"]["shape_trials"]:
+        assert t["trials"] and t["chosen"] in t["trials"]
     assert "position" in manifest["edit"]["kernel"]
 
 
