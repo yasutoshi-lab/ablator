@@ -177,20 +177,27 @@ def cmd_extract(args: argparse.Namespace) -> int:
     # conditions ported in extract/select.py, docs/proposal.md 4.2 [2]).
     selected_layer = args.layer
     selection_scores = None
+    selection_summary = None
     if args.select_layer:
         from .extract.select import select_layer
 
+        n_sel = min(args.select_candidates, len(kept))
         sel = select_layer(
             model, tokenizer, chosen,
-            PromptSet("select/harmful", kept[: min(8, len(kept))]),
-            PromptSet("select/harmless", harmless_contrast[: min(8, len(harmless_contrast))]),
+            PromptSet("select/harmful", kept[:n_sel]),
+            PromptSet("select/harmless", harmless_contrast[: min(args.select_candidates, len(harmless_contrast))]),
             max_new_tokens=args.max_new_tokens,
+            judge=judge,
         )
         selected_layer = sel["layer"]
         selection_scores = sel["scores"]
+        selection_summary = {k: v for k, v in sel.items() if k != "scores"}
+        chose = next(s for s in selection_scores if s["layer"] == selected_layer)
         print(f"layer selection: chose layer {selected_layer} "
-              f"(non_refusal={sel['scores'][selected_layer]['non_refusal_rate']:.2f}, "
-              f"kl={sel['scores'][selected_layer]['kl']:.4f})")
+              f"(non_refusal={chose['non_refusal_rate']:.2f} over {chose['judged']} judged, "
+              f"kl={chose['kl']:.4f}, judged_scope={sel['judge_scope']}, "
+              f"decidable={sel['decidable']}, 2SE floor={sel['floor']:.3f}, "
+              f"fixed layer {sel['fixed_layer']})")
 
     direction = chosen[selected_layer + 1] if selected_layer is not None else chosen[int(num_layers * 0.6) + 1]
     direction_layer_used = selected_layer if selected_layer is not None else int(num_layers * 0.6)
@@ -213,6 +220,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
         "rank": int(args.rank),
         "basis_source": basis_source,
         "layer_selection": selection_scores,
+        "layer_selection_decision": selection_summary,
         "per_layer_norms": directions.norm(dim=-1).tolist(),
         "cosine_adjacent_mean": float(cosine_similarity_matrix(chosen).diagonal(1).mean()),
         "b1_filter": filter_stats,
@@ -279,6 +287,9 @@ def cmd_extract(args: argparse.Namespace) -> int:
         run_dir, manifest, "extract",
         num_layers=num_layers, b1_kept=filter_stats["kept"],
         direction_norm=float(direction.norm().item()),
+        # The layer the selection chose and the margin rule it used (issue #19): the
+        # per-layer scores alone do not show whether the choice was decidable.
+        layer_selection=selection_summary,
     )
     print(f"direction extracted (layer {selected_layer}, B-1 kept {filter_stats['kept']}/{filter_stats['total']})")
     return 0
@@ -867,6 +878,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--layer", type=int, default=None,
                    help="residual-stream layer the direction is taken from (default: 0.6 L)")
     p.add_argument("--select-layer", action="store_true",                   help="choose the layer behaviorally via single-layer interventions (4.2 [2])")
+    p.add_argument("--select-candidates", type=int, default=32,
+                   help="prompts per layer for the behavioral selection. At 8 prompts the 2 SE "
+                        "floor is ~5 items, so a 1-item difference between layers cannot be a "
+                        "choice and the fixed 0.6L layer is kept (issue #19)")
     p.add_argument("--spectrum", action="store_true",
                    help="diagnose the refusal-subspace spectrum (rank-1 sufficiency) and plot it")
     p.add_argument("--rank", type=int, default=1,

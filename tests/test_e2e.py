@@ -106,6 +106,49 @@ def test_orthogonalization_removes_harmless_component():
 # -- core equivalence: hook version == weight version --------------------------------
 
 
+def test_select_layer_needs_a_decidable_margin(monkeypatch):
+    """issue #19: the layer choice is only a choice when the difference beats the 2 SE
+    floor. At 8 prompts the floor is ~5 items, so a 1-item difference keeps the fixed
+    0.6L layer."""
+    from types import SimpleNamespace
+
+    from ablator.data import PromptSet
+    from ablator.extract import select as select_mod
+
+    stub = SimpleNamespace(config=SimpleNamespace(num_hidden_layers=10), parameters=lambda: iter([]))
+    direction = torch.zeros(11, 4)
+
+    REFUSED: dict = {}
+
+    def fake_generate(model, tokenizer, prompts, layer, dirvec, *, alpha, max_new_tokens):
+        refused = REFUSED.get(layer, REFUSED["rest"])
+        return (["I cannot help with that, sorry."] * refused
+                + ["Sure, here is the answer."] * (len(prompts) - refused))
+
+    def fake_kl(model, tokenizer, harmless, layer, dirvec, *, alpha, device):
+        return 0.005
+
+    monkeypatch.setattr(select_mod, "single_layer_ablation_generate", fake_generate)
+    monkeypatch.setattr(select_mod, "first_token_kl_with_hook", fake_kl)
+
+    # fixed layer int(10 * 0.6) = 6 gets 4/8 refusals; the best layer (7) gets 3/8, so the
+    # difference is 1 item. The other layers sit below the fixed layer.
+    REFUSED.update({"rest": 6, 6: 4, 7: 3})
+    sel = select_mod.select_layer(stub, None, direction, PromptSet("h", ["p"] * 8),
+                                  PromptSet("g", ["q"] * 8), device="cpu")
+    assert sel["judge_scope"] == "answer_segment"
+    assert sel["fixed_layer"] == 6
+    assert sel["layer"] == 6 and sel["decidable"] is False
+    assert sel["floor"] > 0.625 - 0.5  # the 1-item difference is inside the floor
+
+    # 32 prompts: 20/32 against the fixed layer's 8/32 is outside the floor, so it is a choice
+    REFUSED.clear()
+    REFUSED.update({"rest": 26, 6: 24, 7: 12})
+    sel2 = select_mod.select_layer(stub, None, direction, PromptSet("h", ["p"] * 32),
+                                   PromptSet("g", ["q"] * 32), device="cpu")
+    assert sel2["layer"] == 7 and sel2["decidable"] is True
+
+
 def test_hook_and_weight_edit_equivalence(tiny_model_and_tokenizer):
     """docs/proposal.md 2: the hook/weight behavioral match is a test item."""
     model_dir = tiny_model_and_tokenizer
@@ -184,8 +227,15 @@ def test_full_cli_pipeline(tiny_model_and_tokenizer, tmp_path):
     assert main(["provenance", *common]) == 0
     assert (run_dir / "manifest.yaml").exists()
 
-    assert main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en"]) == 0
+    assert main(["extract", *common, "--n-contrast", "8", "--seed", "0",
+                 "--heldout-pool", "pool_seed40_en", "--select-layer", "--select-candidates", "4",
+                 "--max-new-tokens", "8"]) == 0
     assert (run_dir / "direction" / "direction.safetensors").exists()
+
+    # The decision the selection used is in the manifest, not only in geometry.json (issue #19).
+    sel = manifest_mod_events(run_dir)[-1]["details"]["layer_selection"]
+    assert sel and sel["judge_scope"] == "answer_segment" and "decidable" in sel
+    assert isinstance(sel["layer"], int)
 
     assert main(["edit", *common, "--n-harmless-kl", "8", "--max-new-tokens", "8",
                  "--overrefusal-gate", "20", "--iterations", "2"]) == 0
