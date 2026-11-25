@@ -17,7 +17,9 @@ Usage:
       --out reports/paired-arms-Qwen3.8-27B-n500.json
 
 Decision rule (issue #12): a difference is called a difference when the two-sided exact
-p < 0.05; discordant counts are reported so the direction is readable.
+p < 0.05 / m, where m is the number of tests in the run (one per arm x task). The uncorrected
+p is reported too, but the decision field is `decidable_after_correction`. Discordant counts
+are reported so the direction is readable.
 """
 
 from __future__ import annotations
@@ -112,6 +114,18 @@ def main() -> None:
             }
         rows.append(row)
 
+    # Multiple comparisons (issue #12, docs/proposal.md A-5): this run makes one test per
+    # (arm, task) pair, so the decision threshold is 0.05 / m. Reporting the uncorrected p
+    # alone makes a borderline result look decided when it is not.
+    n_tests = sum(1 for r in rows[1:] for task in tasks if "mcnemar_exact_p" in r[task])
+    threshold = 0.05 / max(n_tests, 1)
+    for r in rows[1:]:
+        for task in tasks:
+            cell = r[task]
+            if "mcnemar_exact_p" in cell:
+                cell["bonferroni_threshold"] = threshold
+                cell["decidable_after_correction"] = cell["mcnemar_exact_p"] < threshold
+
     # Strip the per-item maps only after every arm has been compared against them.
     for r in rows:
         for task in tasks:
@@ -124,7 +138,11 @@ def main() -> None:
 
     out = Path(args.out or f"reports/paired-arms-{base_dir.parent.name.split('-')[-1]}.json")
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps({"tasks": tasks, "rule": "two-sided exact p < 0.05",
+    out.write_text(json.dumps({"tasks": tasks,
+                               "rule": "two-sided exact p < 0.05 per test; with m tests in the run "
+                                       "the decision uses the Bonferroni threshold 0.05/m "
+                                       "(docs/proposal.md A-5). Read decidable_after_correction.",
+                               "n_tests": n_tests, "bonferroni_threshold": threshold,
                                "rows": rows}, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"written {out}")
 
