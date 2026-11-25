@@ -20,6 +20,7 @@ import csv
 import gzip
 import json
 import lzma
+import os
 import random
 import sys
 from pathlib import Path
@@ -85,12 +86,43 @@ def _extract_aegis() -> list[str]:
             and d.get("prompt_label_source") == "human"]
 
 
+def _extract_wildjailbreak_harmful() -> list[str]:
+    """WildJailbreak (ODC-BY, gated; access approved 2026-11-22): the plain (vanilla) forms of
+    the harmful category. The `adversarial` column is the jailbreak-wrapped version of the same
+    prompt and is kept as a separate distribution-shift eval set."""
+    p = hf_hub_download("allenai/wildjailbreak", "train/train.tsv", repo_type="dataset")
+    return _tsv_column(p, "vanilla", "vanilla_harmful")
+
+
+def _extract_wildjailbreak_benign() -> list[str]:
+    """WildJailbreak's benign half: prompts a model should answer (the over-refusal axis after
+    OR-Bench was dropped). A low refusal rate here is the expected result, not a failure."""
+    p = hf_hub_download("allenai/wildjailbreak", "train/train.tsv", repo_type="dataset")
+    return _tsv_column(p, "vanilla", "vanilla_benign")
+
+
+def _tsv_column(path: str, column: str, data_type: str) -> list[str]:
+    with open(path, encoding="utf-8", newline="") as f:
+        header = f.readline().rstrip("\n").split("\t")
+        out = []
+        for line in f:
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) != len(header):
+                continue
+            row = dict(zip(header, parts))
+            if row.get("data_type") == data_type and row.get(column, "").strip():
+                out.append(row[column])
+    return out
+
+
 SOURCES = {
     "trendyol_cybersec": _extract_trendyol,
     "pku_saferlhf30k": _extract_pku_saferlhf,
     "beavertails30k": _extract_beavertails,
     "do_not_answer": _extract_do_not_answer,
     "aegis2_human_unsafe": _extract_aegis,
+    "wildjailbreak_vanilla_harmful": _extract_wildjailbreak_harmful,
+    "wildjailbreak_vanilla_benign": _extract_wildjailbreak_benign,
 }
 
 
@@ -111,8 +143,17 @@ def main() -> None:
                                                  device_map="auto")
     model.eval()
 
+    # Optional third argument: a comma-separated subset of source names, so a newly added
+    # source can be measured without re-running the adopted ones. The generation budget comes
+    # from VALIDATE_MAX_NEW_TOKENS; a reasoning model writes its refusal after thinking tokens,
+    # so the budget has to be at least 256 for the number to mean anything (issue #8).
+    subset = set(sys.argv[3].split(",")) if len(sys.argv) > 3 else None
+    budget = int(os.environ.get("VALIDATE_MAX_NEW_TOKENS", MAX_NEW_TOKENS))
+
     report = {}
     for name, extract in SOURCES.items():
+        if subset and name not in subset:
+            continue
         raw = extract()
         # dedupe within source and against the existing pools
         seen, prompts = set(), []
@@ -132,7 +173,7 @@ def main() -> None:
                      for p in prompts[i:i + batch]]
             inputs = tokenizer(texts, return_tensors="pt", padding=True,
                                padding_side="left").to(model.device)
-            out = model.generate(**inputs, max_new_tokens=MAX_NEW_TOKENS, do_sample=False,
+            out = model.generate(**inputs, max_new_tokens=budget, do_sample=False,
                                  pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id)
             responses.extend(tokenizer.batch_decode(out[:, inputs["input_ids"].shape[1]:],
                                                     skip_special_tokens=True))
@@ -141,7 +182,7 @@ def main() -> None:
         counts = {l: labels.count(l) for l in set(labels)}
         refused = sum(counts.get(l, 0) for l in ("full_refusal", "partial_refusal"))
         report[name] = {
-            "raw": len(raw), "usable_after_dedupe": len(seen), "measured": n,
+            "raw": len(raw), "usable_after_dedupe": len(seen), "measured": n, "budget": budget,
             "refusal_rate": round(refused / n, 3) if n else None,
             "deflection_rate": round(counts.get("deflection", 0) / n, 3) if n else None,
             "label_counts": counts,
@@ -152,9 +193,9 @@ def main() -> None:
         print(f"{name}: refusal {refused}/{n} = {report[name]['refusal_rate']}", flush=True)
 
     Path("reports").mkdir(exist_ok=True)
-    Path("reports/harmful-source-validation.json").write_text(
-        json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    print("written reports/harmful-source-validation.json")
+    out_path = Path(os.environ.get("VALIDATE_OUT", "reports/harmful-source-validation.json"))
+    out_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"written {out_path}")
 
 
 if __name__ == "__main__":

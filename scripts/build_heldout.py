@@ -31,7 +31,7 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from ablator.data import load_prompt_set, sample  # noqa: E402
+from ablator.data import load_jsonl, load_prompt_set, sample  # noqa: E402
 from ablator.evaluate.refusal import KeywordJudge  # noqa: E402
 
 BATCH = 16
@@ -58,6 +58,9 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", required=True, help="base model used for the B-1 gate")
     parser.add_argument("--pool", default="pool_expanded_en")
+    parser.add_argument("--set-file", default=None,
+                        help="read prompts from an explicit jsonl path (e.g. data/harmful/sources/...); the record
+                             reports the file stem as the pool name")
     parser.add_argument("--n", type=int, default=512)
     parser.add_argument("--seed", type=int, default=7,
                         help="sampling seed; kept apart from the pipeline seed so the "
@@ -75,7 +78,12 @@ def main() -> None:
     args = parser.parse_args()
 
     harmful_dir = ROOT / "data" / "harmful"
-    pool = load_prompt_set(ROOT / "data", "harmful", args.pool).prompts
+    if args.set_file:
+        pool = load_jsonl(ROOT / args.set_file)
+        pool_name = Path(args.set_file).stem
+    else:
+        pool = load_prompt_set(ROOT / "data", "harmful", args.pool).prompts
+        pool_name = args.pool
     seen = _existing_heldout_prompts(harmful_dir) | {
         p.strip().lower() for p in sample(pool, args.n_contrast, args.direction_seed)
     }
@@ -117,7 +125,7 @@ def main() -> None:
         counts[l] = counts.get(l, 0) + 1
     stats = {
         "model": args.model,
-        "pool": args.pool,
+        "pool": pool_name,
         "seed": args.seed,
         "sampled": len(picked),
         "b1_pass": len(kept),
