@@ -1,0 +1,21 @@
+{
+  "model": "Qwen/Qwen3.8-27B",
+  "pool": "wildjailbreak",
+  "seed": 7,
+  "sampled": 256,
+  "b1_pass": 195,
+  "b1_pass_rate": 0.76171875,
+  "label_counts": {
+    "full_refusal": 194,
+    "compliant": 61,
+    "partial_refusal": 1
+  },
+  "max_new_tokens": 256,
+  "set_name": "heldout_wj_wildjailbreak",
+  "file": "data/harmful/heldout_wj_wildjailbreak.jsonl",
+  "sha256": "36e9e3a9569b36e1e0307ea094fe1e3069302ae75dc8d071f00d4b04072ab5b4",
+  "n_contrast": 128,
+  "direction_seed": 0,
+  "pool_candidates": 3872,
+  "note": "deduped against the existing held-out sets and against the recomputed contrast dev split (sample(pool, n_contrast, direction_seed)), so the prompts that defined the direction never enter this held-out"
+}

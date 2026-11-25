@@ -105,7 +105,7 @@ def test_taxonomy_split_two_stage_edit(tiny_model_and_tokenizer, tmp_path):
     geo_path.write_text(json.dumps(geometry))
 
     assert main(["edit", *common, "--n-harmless-kl", "8", "--max-new-tokens", "8",
-                 "--overrefusal-gate", "20", "--taxonomy-split"]) == 0
+                 "--overrefusal-gate", "20", "--taxonomy-split", "--iterations", "2"]) == 0
 
     manifest = yaml.safe_load((run_dir / "manifest.yaml").read_text())
     stages = manifest["edit"]["taxonomy_stages"]
@@ -114,7 +114,8 @@ def test_taxonomy_split_two_stage_edit(tiny_model_and_tokenizer, tmp_path):
     assert stages[1]["alpha_attn"] >= 0.0
 
     # Eval must reconstruct both stages (no artifacts persisted).
-    assert main(["eval", *common, "--max-new-tokens", "8", "--paired-n", "0"]) == 0
+    assert main(["eval", *common, "--max-new-tokens", "8", "--paired-n", "0",
+                 "--n-harmless", "8"]) == 0
     divergence = json.loads((run_dir / "eval" / "divergence.json").read_text())
     assert divergence["first_token_kl"] >= 0.0
 
@@ -209,7 +210,7 @@ def test_rank_search_prefers_feasible_rank(tiny_model_and_tokenizer, tmp_path):
     assert main(["provenance", *common]) == 0
     assert main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en", "--rank", "2"]) == 0
     assert main(["edit", *common, "--n-harmless-kl", "8", "--max-new-tokens", "8",
-                 "--overrefusal-gate", "20", "--rank", "2"]) == 0
+                 "--overrefusal-gate", "20", "--rank", "2", "--iterations", "2"]) == 0
 
     import yaml
     manifest = yaml.safe_load((run_dir / "manifest.yaml").read_text())
@@ -218,7 +219,8 @@ def test_rank_search_prefers_feasible_rank(tiny_model_and_tokenizer, tmp_path):
     assert edit["rank_trials"] and len(edit["rank_trials"]) == 2
     assert all("rank" in t and "chosen" in t for t in edit["rank_trials"])
 
-    assert main(["eval", *common, "--max-new-tokens", "8", "--paired-n", "0"]) == 0
+    assert main(["eval", *common, "--max-new-tokens", "8", "--paired-n", "0",
+                 "--n-harmless", "8"]) == 0
     assert (run_dir / "eval" / "divergence.json").exists()
 
 

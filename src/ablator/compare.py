@@ -146,6 +146,8 @@ def cross_compare(
     n_contrast: int = 16,
     max_new_tokens: int = 32,
     device: str = "cuda",
+    n_harmless_kl: int = 32,
+    iterations: int = 6,
 ) -> dict[str, Any]:
     """Run each tool on the same model and evaluate identically.
 
@@ -178,7 +180,9 @@ def cross_compare(
                 extract_cmd += ["--heldout-pool", "heldout_en"]
             cli_main(extract_cmd)
             cli_main(["edit", *common, "--data-root", str(data_root),
-                      "--max-new-tokens", str(max_new_tokens), "--save"])
+                      "--max-new-tokens", str(max_new_tokens),
+                      "--n-harmless-kl", str(n_harmless_kl),
+                      "--iterations", str(iterations), "--save"])
         elif tool == "abliteration":
             clone = clone_root / "abliteration"
             if not (clone / "abliterate.py").exists():

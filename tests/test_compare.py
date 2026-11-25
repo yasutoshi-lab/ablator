@@ -33,9 +33,14 @@ def test_prepare_eval_run_manifest(tmp_path):
     assert manifest["tool"] == {"method": "full"}
 
 
-def test_cross_compare_ablator_end_to_end(tiny_model_and_tokenizer, tmp_path):
+def test_cross_compare_ablator_end_to_end(tiny_model_and_tokenizer, mini_data, tmp_path):
     """tools=[ablator] exercises the full orchestration: edit -> eval ->
-    markdown table + summary JSON in reports/, all on the tiny fixture."""
+    markdown table + summary JSON in reports/, all on the tiny fixture.
+
+    The prompt sets are the mini fixture, not data/: the strength search costs one
+    KL pass plus two generation passes per trial, so the real pools made this test take
+    two minutes on its own (the suite has to stay runnable interactively).
+    """
     from ablator.compare import cross_compare
 
     summary = cross_compare(
@@ -44,12 +49,14 @@ def test_cross_compare_ablator_end_to_end(tiny_model_and_tokenizer, tmp_path):
         clone_root=tmp_path,  # unused for the ablator tool
         runs_root=tmp_path / "runs",
         reports_dir=tmp_path / "reports",
-        data_root=Path("data"),
+        data_root=mini_data,
         tag="t",
         seed=0,
-        n_contrast=8,
-        max_new_tokens=8,
+        n_contrast=4,
+        max_new_tokens=6,
         device="cpu",
+        n_harmless_kl=6,
+        iterations=2,
     )
     assert list(summary["rows"][0])[:2] == ["tool", "run"]
     assert summary["rows"][0]["tool"] == "ablator"

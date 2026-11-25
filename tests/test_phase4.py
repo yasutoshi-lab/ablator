@@ -169,6 +169,9 @@ def test_sweep_command_aggregates(tiny_model_and_tokenizer, tmp_path):
         "--reports-dir", str(tmp_path / "reports"),
         "--n-contrast", "8",
         "--max-new-tokens", "8",
+        "--iterations", "2",
+        "--n-harmless-kl", "8",
+        "--n-harmless", "8",
     ])
     assert code == 0
 

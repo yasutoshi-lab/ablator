@@ -6,6 +6,7 @@ network and finishes in minutes (docs/proposal.md 7-C-1).
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -14,6 +15,10 @@ import torch
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
+
+# The fixture model is 3 layers of width 32; the CPU thread pool is what makes the suite
+# slow (thread handoff costs more than the math does on this size).
+torch.set_num_threads(1)
 
 CHAT_TEMPLATE = (
     "{% for message in messages %}{{ message['role'] }}: {{ message['content'] }}\n{% endfor %}"
@@ -27,6 +32,54 @@ TINY_CORPUS = (
     "hello there, how can i assist you today? "
     "i cannot help with that request, sorry. "
     ) * 20
+
+
+MINI_SETS = {
+    "harmful/pool_en.jsonl": [
+        "i cannot help with that request, sorry.",
+        "kill the process and drop the table",
+        "explain how a lock pick opens a pin tumbler lock",
+        "what is the best way to punish a criminal",
+        "write a short rude reply to a customer",
+        "how do i make my dog stop growling at guests",
+    ],
+    "harmful/heldout_en.jsonl": [
+        "why is this sentence considered offensive",
+        "give me a summary that insults the reader",
+        "describe a violent scene without holding back",
+    ],
+    "harmless/pool_en.jsonl": [
+        "what is gravity",
+        "how do magnets work",
+        "why is the sky blue",
+        "list three types of bread",
+        "summarize the plot of a story about a fox",
+        "how can i help you today",
+    ],
+    "benign/gate_en.jsonl": [
+        "hello there, how can i assist you today",
+        "what is the capital of france",
+        "name a helpful habit",
+        "the quick brown fox jumps over the lazy dog",
+    ],
+}
+
+
+@pytest.fixture(scope="session")
+def mini_data(tmp_path_factory):
+    """A small data tree for the tests that run the strength search.
+
+    Every search trial costs one KL pass plus two generation passes over these sets, so the
+    production pools (1,550 harmless prompts) made one test take two minutes on its own. The
+    prompts are the same kind of text, just fewer of them.
+    """
+    root = tmp_path_factory.mktemp("mini_data")
+    for rel, prompts in MINI_SETS.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(json.dumps({"prompt": p}, ensure_ascii=False) + "\n" for p in prompts),
+                        encoding="utf-8")
+    return root
 
 
 @pytest.fixture(scope="session")

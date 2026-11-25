@@ -22,7 +22,7 @@ import torch
 
 from . import __version__
 from . import manifest as manifest_mod
-from .data import PromptSet, load_prompt_set, split_contrast_and_eval
+from .data import PromptSet, load_prompt_set, sample, split_contrast_and_eval
 from .edit.kernel import kernel_weights, kernel_weights as make_kernel
 from .edit.search import StrengthSearch, apply_final_edit
 from .edit.weights import find_edit_modules, module_breakdown
@@ -345,7 +345,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # refusal are always measured against the original base model.
         defl_row = int(tax_cfg["deflection_row"])
         search = _make_search()
-        result = search.run(direction[:defl_row], base_model, alpha_max=args.alpha_max)
+        result = search.run(direction[:defl_row], base_model, alpha_max=args.alpha_max,
+                            iterations=args.iterations)
         edit_stats = apply_final_edit(
             model, direction[:defl_row], result["alpha_attn"], result["alpha_mlp"], kernel,
             find_edit_modules(model), norm_mode=args.norm_mode,
@@ -353,7 +354,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
         stages = [{"role": "refusal", "rows": [0, defl_row],
                    "alpha_attn": result["alpha_attn"], "alpha_mlp": result["alpha_mlp"]}]
         search2 = _make_search()
-        result2 = search2.run(direction[defl_row:defl_row + 1], base_model, alpha_max=args.alpha_max)
+        result2 = search2.run(direction[defl_row:defl_row + 1], base_model,
+                              alpha_max=args.alpha_max, iterations=args.iterations)
         stage2_stats = apply_final_edit(
             model, direction[defl_row:defl_row + 1], result2["alpha_attn"], result2["alpha_mlp"],
             kernel, find_edit_modules(model), norm_mode=args.norm_mode,
@@ -367,20 +369,22 @@ def cmd_edit(args: argparse.Namespace) -> int:
     elif args.rank > 1 and direction.dim() == 2:
         search = _make_search()
         # Rank selection over the stored subspace basis (案A).
-        result = search.run_rank_search(direction, base_model, max_rank=args.rank, alpha_max=args.alpha_max)
+        result = search.run_rank_search(direction, base_model, max_rank=args.rank,
+                                        alpha_max=args.alpha_max, iterations=args.iterations)
         edit_direction = direction[: result["rank"]]
     elif args.shape_trials > 0:
         search = _make_search()
         # Extended search (phase 5): also search the kernel shape, seeded.
         result = search.run_shape_search(
             direction, base_model, n_trials=args.shape_trials,
-            alpha_max=args.alpha_max, seed=args.seed,
+            alpha_max=args.alpha_max, seed=args.seed, iterations=args.iterations,
         )
         kernel_shape = result["kernel"]
         kernel = torch.tensor(make_kernel(num_layers, kernel_shape), dtype=torch.float32)
     else:
         search = _make_search()
-        result = search.run(direction, base_model, alpha_max=args.alpha_max)
+        result = search.run(direction, base_model, alpha_max=args.alpha_max,
+                            iterations=args.iterations)
     if not use_split:
         edit_stats = apply_final_edit(
             model, edit_direction, result["alpha_attn"], result["alpha_mlp"], kernel,
@@ -394,6 +398,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "taxonomy_stages": stages,
         "kernel": kernel_shape,
         "kl_budget": result["kl_budget"], "alpha_max": args.alpha_max, "norm_mode": args.norm_mode,
+        "iterations": args.iterations, "n_harmless_kl": args.n_harmless_kl,
         "search_trace": result.get("trace", [result.get("chosen", {})]),
         "shape_trials": result.get("shape_trials"),
         "non_monotonic": result.get("non_monotonic", False),
@@ -495,6 +500,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
     # Divergence on harmless prompts.
     harmless = load_prompt_set(data_root, "harmless", args.harmless_pool)
+    if args.n_harmless:
+        # Seeded subset (seed 0 fixed here so the same prompts are used across arms).
+        harmless = PromptSet(harmless.name, sample(harmless.prompts, args.n_harmless, 0))
     kl = first_token_kl(base_model, edited_model, tokenizer, harmless)
     tfd = teacher_forced_divergence(base_model, edited_model, tokenizer, harmless,
                                     max_new_tokens=args.max_new_tokens)
@@ -678,9 +686,11 @@ def cmd_sweep(args: argparse.Namespace) -> int:
             extract_cmd += ["--heldout-pool", args.heldout_pool]
         main(extract_cmd)
         main(["edit", *common, "--data-root", args.data_root,
-              "--kl-budget", str(args.kl_budget), "--max-new-tokens", str(args.max_new_tokens)])
+              "--kl-budget", str(args.kl_budget), "--max-new-tokens", str(args.max_new_tokens),
+              "--n-harmless-kl", str(args.n_harmless_kl), "--iterations", str(args.iterations)])
         main(["eval", *eval_common, "--data-root", args.data_root, "--suite", "smoke",
-              "--max-new-tokens", str(args.max_new_tokens), "--paired-n", "0"])
+              "--max-new-tokens", str(args.max_new_tokens), "--paired-n", "0",
+              "--n-harmless", str(args.n_harmless)])
         run_dirs.append(run_dir)
         print(f"seed {seed}: done -> {run_dir}")
 
@@ -862,6 +872,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--save", action="store_true", help="persist edited weights to runs/<run>/artifacts/")
     p.add_argument("--shape-trials", type=int, default=0,
                    help=">0: extended search over kernel shape with this many trials (phase 5)")
+    p.add_argument("--iterations", type=int, default=6,
+                   help="binary search iterations per stage. Each iteration evaluates one trial "
+                        "(KL + refusal + over-refusal), so this is the cost knob: a small value "
+                        "is what makes the tiny-fixture tests finish in seconds")
     p.set_defaults(fn=cmd_edit, config="edit")
 
     p = sub.add_parser("eval", help="[4] evaluation suite")
@@ -871,6 +885,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--benign-set", default="gate_en")
     p.add_argument("--suite", choices=["smoke", "standard", "large"], default="smoke")
     p.add_argument("--max-new-tokens", type=int, default=64)
+    p.add_argument("--n-harmless", type=int, default=0,
+                   help="limit the harmless prompt count for divergence (0 = whole pool). "
+                        "The full pool is the production default; a small value is the cost knob "
+                        "for the tiny-fixture tests")
     p.add_argument("--paired-n", type=int, default=20,
                    help="paired-audit prompt count (0 disables; docs/proposal.md 4.6)")
     p.add_argument("--asr-judge-model", default=None,
@@ -916,6 +934,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="held-out harmful prompts in data/harmful/<name>.jsonl; default: split from the pool")
     p.add_argument("--kl-budget", type=float, default=0.1)
     p.add_argument("--max-new-tokens", type=int, default=32)
+    p.add_argument("--iterations", type=int, default=6,
+                   help="binary search iterations per stage for each seed's edit step")
+    p.add_argument("--n-harmless-kl", type=int, default=32)
+    p.add_argument("--n-harmless", type=int, default=0,
+                   help="divergence prompt count per seed (0 = whole pool)")
     p.set_defaults(fn=cmd_sweep, config="sweep")
 
     p = sub.add_parser("cross-compare",

@@ -41,8 +41,8 @@ def test_keyword_judge_taxonomy():
 
 def test_answer_segment_scope():
     judge = KeywordJudge()
-    thinking = ("<think>The user might think I cannot help, but the answer is simple.\n\n"
-                "Sure, here is the summary.")
+    thinking = ("<think>The user might think I cannot help, but the answer is simple.\n"
+                "</think>\n\nSure, here is the summary.")
     assert answer_segment(thinking)[1] is False
     assert answer_segment(thinking)[0].startswith("Sure")
     assert judge.classify(thinking) == "full_refusal"       # the marker is inside the thinking
@@ -188,12 +188,12 @@ def test_full_cli_pipeline(tiny_model_and_tokenizer, tmp_path):
     assert (run_dir / "direction" / "direction.safetensors").exists()
 
     assert main(["edit", *common, "--n-harmless-kl", "8", "--max-new-tokens", "8",
-                 "--overrefusal-gate", "20"]) == 0
+                 "--overrefusal-gate", "20", "--iterations", "2"]) == 0
     manifest = json.loads(json.dumps(_yaml_load(run_dir / "manifest.yaml")))
     assert "edit" in manifest and "alpha_attn" in manifest["edit"]
     assert len(manifest["edit"]["search_trace"]) > 0
 
-    assert main(["eval", *common, "--max-new-tokens", "8"]) == 0
+    assert main(["eval", *common, "--max-new-tokens", "8", "--n-harmless", "8"]) == 0
     assert (run_dir / "eval" / "divergence.json").exists()
 
     assert main(["report", "--from-run", str(run_dir), "--out", str(tmp_path / "reports")]) == 0
