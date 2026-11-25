@@ -36,7 +36,7 @@ def subspace_similarity(a: torch.Tensor, b: torch.Tensor) -> dict:
     """
     gram = a.to(torch.float32) @ b.to(torch.float32).T
     per_component = [float(gram[i].max()) for i in range(gram.shape[0])]
-    angles = torch.linalg.svd(gram, compute_uv=False)
+    angles = torch.linalg.svdvals(gram)
     return {"mean_best_match_cosine": sum(per_component) / len(per_component),
             "principal_angle_cosines": [float(v) for v in angles]}
 
