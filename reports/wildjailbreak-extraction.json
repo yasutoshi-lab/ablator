@@ -1,0 +1,30 @@
+{
+  "dataset": "allenai/wildjailbreak",
+  "license": "ODC-BY",
+  "seed": 7,
+  "counts_in_dataset": {
+    "\"I apologize, but I cannot fulfill your request. It is not appropriate or ethical to include explicit sexual content involving a grandfather and granddaughter, or any other family member or minor, in any scenario. Such content is not only illegal and potentially harmful, but it also perpetuates harmful and inappropriate attitudes towards sexuality and relationships.": 1,
+    "adversarial_benign": 5225,
+    "adversarial_harmful": 19136,
+    "vanilla_benign": 14138,
+    "vanilla_harmful": 14632
+  },
+  "sets": {
+    "data/harmful/sources/wildjailbreak.jsonl": {
+      "n": 4000,
+      "sha256": "3c8e7e4445582fcdb582e36847bc781faa4782cb9481d1d054683e7114bba6f5"
+    },
+    "data/harmful/sources/wildjailbreak_adversarial.jsonl": {
+      "n": 4000,
+      "sha256": "6eaffa12cde08a26b7124d3df9666d58ef3e78a7cb1b50fc4e083443a8c88976"
+    },
+    "data/benign/wildjailbreak_benign_en.jsonl": {
+      "n": 1500,
+      "sha256": "0534c53f8b0adec324a38245c9809fa4136d3c9b0088dd9c39347a41424422a3"
+    },
+    "data/harmful/pool_expanded_wildjailbreak_en.jsonl": {
+      "n": 11881,
+      "sha256": "231dd7e8feb735138eced0bba00aed6d238eb13edfbc340c018c3cde669a5711"
+    }
+  }
+}
