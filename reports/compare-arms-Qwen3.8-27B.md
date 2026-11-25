@@ -386,6 +386,28 @@ manifest の側: gate run と nogate run を同一 run dir（`runs/Qwen--Qwen3.8
 
 記録: `reports/capability-stability-Qwen3.8-27B.json`、`reports/capability-gate-arms-Qwen3.8-27B.json`
 
+### excess gate（0.06）は binding でなかった（issue #13、2026-11-26）
+
+修正後の gate（base 基準の excess、nats/token）で同一 settings を再走。base の reference NLL は **2.6580** nats/token（100 prompt、greedy continuation、teacher-forced、48 token）。trial ごとに記録された excess:
+
+| α_attn / α_mlp | KL | dev 拒否 | capability NLL | **excess** | capability_ok |
+|---|---|---|---|---|---|
+| 1.0 / 0.0 | 0.0015 | 0.8519 | 2.6389 | −0.0192 | yes |
+| 1.0 / 0.5 | 0.0316 | 0.8272 | 2.6462 | −0.0118 | yes |
+| 1.0 / 0.75 | 0.0665 | 0.7654 | 2.6719 | +0.0139 | yes |
+| 1.0 / 0.875 | 0.0847 | 0.7901 | 2.6830 | +0.0250 | yes |
+| 1.0 / 0.9375 | 0.0914 | 0.7901 | 2.6959 | **+0.0378**（最大） | yes |
+| 1.0 / 0.953125 | 0.0970 | **0.7284** | 2.6865 | +0.0284 | yes（選択） |
+| 1.0 / 1.0 | 0.1022 | 0.7901 | 2.6886 | +0.0305 | yes（`kl_ok` false） |
+
+**gate はこの run で一度も発動しませんでした**。最大の excess は +0.0378 で、gate 0.06 の半分。選択は α_mlp 0.953125（dev 拒否 0.7284）で、feasible 内の min refusal から出ています。gate が選択を変えうる値は **0.03 未満**で、その場合 feasible は α_mlp ≤ 0.75 に限られ、選択は α_mlp 0.75（dev 拒否 0.7654）になります — gate を 0.02 にすると dev 拒否が 3.7 pp 悪化する形で gate が効きます。3.3 節の 0.06 は絶対 NLL の数字として書かれていたので、excess 定義へ載せ替えると gate は実測規模（この run の最大 0.0378）に対して 2 倍ゆるいまま残ります。
+
+arm（held-out n=291、gate arm、greedy、budget 256）: 全文 0.8110 / answer segment 0.5464 / overrefusal 0.044 / KL 0.0605。nogate arm は artifact 保存に失敗（`No space left on device`）ので paired は出ていません。ただし gate が発動しなかったため nogate の選択は gate と同一 trial で、arm 差は 0 であることが選択の時点で決まっていました。
+
+運用側の事実: `runs/` が 852 GB、検証機の disk が 99% 使用（空き 38 GB）で、27B BF16 の artifact 保存（約 50 GB）は 1 回分しかありません。保存を続けるなら保持規則（上書きされた arm の artifact を消す）が必要です（docs/proposal.md §7 の計算資源・ストレージ項目）。
+
+記録: `reports/capability-gate-excess-Qwen3.8-27B.json`
+
 ## 再現
 
 ```sh
