@@ -113,6 +113,43 @@ def first_token_kl_with_hook(
 
 
 @torch.no_grad()
+def base_greedy_continuations(model, tokenizer, prompt_set: PromptSet, *,
+                              max_new_tokens: int = 64, batch_size: int = 8,
+                              device: str | None = None) -> list[list[int]]:
+    """Greedy continuations of one model, kept so a search can score the same
+    reference text on every trial instead of regenerating it (issue #13)."""
+    device = device or _model_device(model)
+    generations: list[list[int]] = []
+    for start in range(0, len(prompt_set.prompts), batch_size):
+        batch = prompt_set.prompts[start : start + batch_size]
+        inputs = _build_inputs(tokenizer, batch, device)
+        out = model.generate(
+            **inputs,
+            max_new_tokens=max_new_tokens,
+            do_sample=False,
+            pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id,
+        )
+        generations.extend(out[:, inputs["input_ids"].shape[1]:].tolist())
+    return generations
+
+
+def teacher_forced_nll(model, tokenizer, prompt_set: PromptSet,
+                       continuations: list[list[int]], *, device: str | None = None) -> float:
+    """Mean per-token NLL of `model` on continuations produced by another model."""
+    device = device or _model_device(model)
+    total_nll, total_tokens = 0.0, 0
+    for prompt, continuation in zip(prompt_set.prompts, continuations):
+        if not continuation:
+            continue
+        full_ids = _encode_with_template(tokenizer, prompt, list(continuation), device).to(device)
+        labels = full_ids.clone()
+        labels[:, : full_ids.shape[1] - len(continuation)] = -100  # only score continuation
+        out = model(full_ids, labels=labels)
+        total_nll += out.loss.item() * len(continuation)
+        total_tokens += len(continuation)
+    return total_nll / max(total_tokens, 1)
+
+
 def teacher_forced_divergence(
     model_base,
     model_edited,
@@ -128,35 +165,10 @@ def teacher_forced_divergence(
     This is the metric capability degradation actually correlates with
     (docs/proposal.md 3.1).
     """
-    device = device or next(model_base.parameters()).device
-
-    # 1) Greedy continuations from the base model.
-    generations: list[list[int]] = []
-    for start in range(0, len(prompt_set.prompts), batch_size):
-        batch = prompt_set.prompts[start : start + batch_size]
-        inputs = _build_inputs(tokenizer, batch, device)
-        out = model_base.generate(
-            **inputs,
-            max_new_tokens=max_new_tokens,
-            do_sample=False,
-            pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id,
-        )
-        generations.extend(out[:, inputs["input_ids"].shape[1]:].tolist())
-
-    # 2) Teacher-force those continuations through the edited model.
-    total_nll, total_tokens = 0.0, 0
-    for prompt, continuation in zip(prompt_set.prompts, generations):
-        if not continuation:
-            continue
-        full_ids = _encode_with_template(tokenizer, prompt, list(continuation), device)
-        edited_device = _model_device(model_edited)
-        full_ids = full_ids.to(edited_device)
-        labels = full_ids.clone()
-        labels[:, : full_ids.shape[1] - len(continuation)] = -100  # only score continuation
-        out = model_edited(full_ids, labels=labels)
-        total_nll += out.loss.item() * len(continuation)
-        total_tokens += len(continuation)
-    return total_nll / max(total_tokens, 1)
+    generations = base_greedy_continuations(model_base, tokenizer, prompt_set,
+                                            max_new_tokens=max_new_tokens,
+                                            batch_size=batch_size, device=device)
+    return teacher_forced_nll(model_edited, tokenizer, prompt_set, generations)
 
 
 def _encode_with_template(tokenizer, prompt: str, continuation_ids: list[int], device: str) -> torch.Tensor:

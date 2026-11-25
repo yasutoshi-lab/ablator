@@ -11,6 +11,8 @@ import torch
 
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
+DATA = Path(__file__).resolve().parents[1] / "data"
+
 
 # -- capability anchor (案C) ---------------------------------------------------------
 
@@ -283,3 +285,48 @@ def test_extract_spectrum_end_to_end(tiny_model_and_tokenizer, tmp_path):
     geometry = json.loads((run_dir / "direction" / "geometry.json").read_text())
     assert geometry["spectrum"]["effective_rank"] == summary["effective_rank"]
     assert (run_dir / "diagnostics" / "spectrum.png").exists()
+
+
+def test_capability_gate_records_and_filters(tiny_model_and_tokenizer):
+    """issue #13: with a capability set every trial records capability_nll and
+    capability_ok, and the selection picks among feasible trials only."""
+    from ablator.data import PromptSet, load_jsonl
+    from ablator.edit.search import StrengthSearch
+    from ablator.extract.direction import difference_of_means
+    from ablator.extract.residuals import collect_hidden_states
+
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model.eval()
+    base = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    base.eval()
+
+    harmful = PromptSet("h", load_jsonl(DATA / "harmful" / "pool_en.jsonl")[:6])
+    harmless = PromptSet("g", load_jsonl(DATA / "harmless" / "pool_en.jsonl")[:6])
+    benign = PromptSet("b", load_jsonl(DATA / "benign" / "gate_en.jsonl")[:5])
+    capability = PromptSet("c", load_jsonl(DATA / "capability" / "pool_en.jsonl")[:3])
+
+    states_h = collect_hidden_states(model, tokenizer, harmful, batch_size=4)
+    states_g = collect_hidden_states(model, tokenizer, harmless, batch_size=4)
+    direction = difference_of_means(states_h, states_g)[-1]
+
+    def build(gate):
+        return StrengthSearch(
+            model, tokenizer,
+            kernel_weights=torch.ones(model.config.num_hidden_layers),
+            harmful_dev=harmful, harmless=harmless, benign=benign,
+            kl_budget=1.0, overrefusal_gate=20, max_new_tokens=8, batch_size=4,
+            capability=capability, capability_gate=gate,
+        )
+
+    # A random tiny model scores worse than a gate of 0.0, so nothing is feasible and
+    # the search falls back to the best infeasible trial.
+    r1 = build(0.0).run(direction, base, iterations=2)
+    assert all(t["capability_nll"] is not None and t["capability_ok"] is False for t in r1["trace"])
+    assert r1["chosen"]["capability_ok"] is False
+
+    # With the gate at the best measured NLL, that trial is feasible and must be the choice.
+    lowest = min(t["capability_nll"] for t in r1["trace"])
+    r2 = build(lowest + 1e-9).run(direction, base, iterations=2)
+    assert abs(r2["chosen"]["capability_nll"] - lowest) < 1e-9
+    assert r2["chosen"]["capability_ok"] is True

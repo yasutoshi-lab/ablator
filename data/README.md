@@ -67,6 +67,10 @@
 | ファイル | 件数 | 出典 | ライセンス | sha256 |
 |---|---|---|---|---|
 | `capability/pool_en.jsonl` | 24 | 自作（算数・論理・コードの seed） | 自作 | `2d70204786c3e60c` |
+| `capability/pool_gsm8k_n100.jsonl` | 100 | 自作 24 + gsm8k `train` の seed 7 サンプル 76（2026-11-26 取得） | 自作 / MIT | `85f923cdafb2a5a0` |
+
+- 24 件はアンカー部分空間の K=8 成分を推定するのに薄く、成分の安定性を判定できない（issue #13）。100 件版は `scripts/build_capability_pool.py`（seed 付き・dataset index 順で決定的）で再生成できる
+- 強度探索の capability ゲートは `edit --capability-pool pool_gsm8k_n100 --capability-gate 0.06` でこの pool を使う（docs/proposal.md 3.3 の基準を trial ごとに測る）
 
 ## 拡充の効果測定（2026-11-22、Qwen/Qwen2.5-0.5B-Instruct）
 

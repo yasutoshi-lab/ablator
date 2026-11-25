@@ -6,7 +6,10 @@ kernel. Procedure:
   2. If residual refusal still exceeds the target, binary-search alpha_mlp with
      alpha_attn fixed.
   3. Selection rule: min residual refusal subject to KL budget AND the
-     lightweight over-refusal gate (benign keyword refusals).
+     lightweight over-refusal gate (benign keyword refusals) AND, when a capability
+     set is given, the capability gate (mean teacher-forced NLL on the capability
+     set, docs/proposal.md 3.3, issue #13). A trial that violates a gate is recorded
+     with `*_ok` false and only used when nothing is feasible.
 The full trace is returned for the manifest.
 """
 
@@ -47,6 +50,8 @@ class StrengthSearch:
         kl_budget: float = 0.1,
         refusal_target: float = 0.05,
         overrefusal_gate: int = 10,  # max keyword refusals on the benign gate set
+        capability: PromptSet | None = None,
+        capability_gate: float | None = None,  # max teacher-forced NLL on the capability set
         norm_mode: str = "none",
         num_layers: int | None = None,
         max_new_tokens: int = 48,
@@ -63,6 +68,9 @@ class StrengthSearch:
         self.kl_budget = kl_budget
         self.refusal_target = refusal_target
         self.overrefusal_gate = overrefusal_gate
+        self.capability = capability
+        self.capability_gate = capability_gate
+        self._capability_refs: list[list[int]] | None = None
         self.norm_mode = norm_mode
         self.num_layers = num_layers or model.config.num_hidden_layers
         self.max_new_tokens = max_new_tokens
@@ -132,11 +140,16 @@ class StrengthSearch:
         refusal_rate = sum(1 for l in labels if l in ("full_refusal", "partial_refusal")) / len(labels)
         over = overrefusal_rate(self.model, self.tokenizer, self.benign, self.judge,
                                 batch_size=self.batch_size)
+        capability_nll = None
+        if self.capability is not None:
+            capability_nll = self._capability_nll()
         result = {
             "alpha_attn": alpha_attn, "alpha_mlp": alpha_mlp,
             "kl": float(kl), "refusal_rate": refusal_rate, "overrefusal": over,
+            "capability_nll": capability_nll,
             "kl_ok": bool(kl <= self.kl_budget),
             "over_ok": bool(over <= self.overrefusal_gate),
+            "capability_ok": bool(capability_nll is None or capability_nll <= self.capability_gate),
         }
         self.trace.trials.append(result)
         return result
@@ -166,6 +179,29 @@ class StrengthSearch:
             )
         return responses
 
+    # -- capability gate (docs/proposal.md 3.3, issue #13) ----------------------------
+
+    def _capability_reference(self) -> list[list[int]]:
+        """Base greedy continuations on the capability set, computed once for the run.
+
+        The reference text does not change between trials, so the gate costs one forward
+        per prompt per trial instead of a generation per trial.
+        """
+        if self._capability_refs is None:
+            from ..evaluate.divergence import base_greedy_continuations
+
+            self._capability_refs = base_greedy_continuations(
+                self.base_model, self.tokenizer, self.capability,
+                max_new_tokens=self.max_new_tokens, batch_size=self.batch_size,
+            )
+        return self._capability_refs
+
+    def _capability_nll(self) -> float:
+        from ..evaluate.divergence import teacher_forced_nll
+
+        return teacher_forced_nll(self.model, self.tokenizer, self.capability,
+                                  self._capability_reference())
+
     # -- public API ------------------------------------------------------------------
 
     def run(self, direction: torch.Tensor, base_model, alpha_max: float = 1.0,
@@ -194,7 +230,7 @@ class StrengthSearch:
             best = self._evaluate_trial(best_attn, best_mlp)
 
         # Selection rule over recorded feasible trials: min refusal, then min KL.
-        feasible = [t for t in self.trace.trials if t["kl_ok"] and t["over_ok"]]
+        feasible = [t for t in self.trace.trials if t["kl_ok"] and t["over_ok"] and t["capability_ok"]]
         pool = feasible or self.trace.trials
         chosen = min(pool, key=lambda t: (t["refusal_rate"], t["kl"]))
 
@@ -238,7 +274,8 @@ class StrengthSearch:
                 "non_monotonic": result["non_monotonic"],
                 "trials": [dict(t) for t in self.trace.trials],
             })
-        feasible = [t for t in rank_trials if t["chosen"]["kl_ok"] and t["chosen"]["over_ok"]]
+        feasible = [t for t in rank_trials
+                    if t["chosen"]["kl_ok"] and t["chosen"]["over_ok"] and t["chosen"]["capability_ok"]]
         pool = feasible or rank_trials
         best = min(pool, key=lambda t: (t["chosen"]["refusal_rate"], t["chosen"]["kl"], t["rank"]))
         return {
@@ -281,7 +318,12 @@ class StrengthSearch:
                 "non_monotonic": result["non_monotonic"],
                 "trials": [dict(t) for t in self.trace.trials],
             })
-        best = min(shape_trials, key=lambda t: (t["chosen"]["refusal_rate"], t["chosen"]["kl"]))
+        # Feasibility first, same rule as the alpha search (issue #12 records the gates per
+        # trial; a shape trial whose chosen violates a gate is not a candidate).
+        feasible = [t for t in shape_trials
+                    if t["chosen"]["kl_ok"] and t["chosen"]["over_ok"] and t["chosen"]["capability_ok"]]
+        pool = feasible or shape_trials
+        best = min(pool, key=lambda t: (t["chosen"]["refusal_rate"], t["chosen"]["kl"]))
         self._restore()
         return {
             "alpha_attn": best["alpha_attn"],

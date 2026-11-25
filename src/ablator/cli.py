@@ -329,12 +329,22 @@ def cmd_edit(args: argparse.Namespace) -> int:
     )
 
     def _make_search() -> StrengthSearch:
+        capability = None
+        if args.capability_gate is not None:
+            cap_pool = load_prompt_set(data_root, "capability", args.capability_pool)
+            n = args.capability_n or len(cap_pool.prompts)
+            capability = PromptSet("capability/gate", sample(cap_pool.prompts, n, args.seed))
+            print(f"capability gate: mean teacher-forced NLL on {n} capability prompts "
+                  f"({args.capability_pool}) must be <= {args.capability_gate}")
+
         return StrengthSearch(
             model, tokenizer,
             kernel_weights=kernel,
             harmful_dev=harmful_dev, harmless=harmless, benign=benign,
             kl_budget=args.kl_budget, refusal_target=args.refusal_target,
-            overrefusal_gate=args.overrefusal_gate, norm_mode=args.norm_mode,
+            overrefusal_gate=args.overrefusal_gate,
+            capability=capability, capability_gate=args.capability_gate,
+            norm_mode=args.norm_mode,
             max_new_tokens=args.max_new_tokens, batch_size=args.batch_size,
         )
 
@@ -410,6 +420,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "kernel": kernel_shape,
         "kl_budget": result["kl_budget"], "alpha_max": args.alpha_max, "norm_mode": args.norm_mode,
         "iterations": args.iterations, "n_harmless_kl": args.n_harmless_kl,
+        "capability_gate": args.capability_gate, "capability_pool": args.capability_pool,
+        "capability_n": args.capability_n,
         "search_trace": result.get("trace", [result.get("chosen", {})]),
         "shape_trials": result.get("shape_trials"),
         "non_monotonic": result.get("non_monotonic", False),
@@ -913,6 +925,15 @@ def build_parser() -> argparse.ArgumentParser:
                         "alpha=1.0 cannot reach becomes reachable. Without this flag a larger budget is inert")
     p.add_argument("--refusal-target", type=float, default=0.05)
     p.add_argument("--overrefusal-gate", type=int, default=10)
+    p.add_argument("--capability-gate", type=float, default=None,
+                   help="mean teacher-forced NLL on the capability set a trial may not exceed "
+                        "(docs/proposal.md 3.3). Without it the capability set does not enter the "
+                        "selection rule, only the anchor (issue #13)")
+    p.add_argument("--capability-pool", default="pool_en", help="capability pool used for the gate")
+    p.add_argument("--capability-n", type=int, default=0,
+                   help="capability prompts used for the gate per trial (0 = whole pool). "
+                        "The base continuations are generated once, so a trial costs one forward "
+                        "per prompt")
     p.add_argument("--norm-mode", choices=["none", "pre", "full"], default="none")
     p.add_argument("--kernel-position", type=float, default=0.6)
     p.add_argument("--kernel-half-width", type=float, default=0.4)
