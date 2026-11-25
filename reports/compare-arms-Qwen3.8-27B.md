@@ -353,7 +353,7 @@ paired（同一 291 prompt、McNemar exact、m=2 → 閾値 0.025）:
 | 全文 | 232 | 221 | 35 / 24 | 0.193（判定不能） |
 | answer segment | 158 | 156 | 39 / 37 | 0.909（判定不能） |
 
-- **同一強度の意図だったが、KL budget が layer ごとに違う働き方をした**。`--iterations 1` は top probe が feasible なら即 alpha_max を返すので layer38 は α_mlp 1.0、layer36 は top probe が budget 0.1 を超えて 0.5 にとどまった。この表の差は layer 単独の効果ではなく layer と α_mlp（1.0 vs 0.5）の混合物。両 arm が α 1.0/1.0 になるよう budget を 0.3 に上げた再走を queue 済み
+- **同一強度で揃えたつもりだったが、揃っていなかった**。KL budget が layer ごとに違う働き方をしたためです。`--iterations 1` は top probe が feasible なら即 alpha_max を返すので layer38 は α_mlp 1.0、layer36 は top probe が budget 0.1 を超えて 0.5 にとどまった。この表の差は layer 単独の効果ではなく layer と α_mlp（1.0 vs 0.5）の混合物。両 arm が α 1.0/1.0 になるよう budget を 0.3 に上げた再走を queue 済み
 - n=32 の layer 選択で出た decidable margin（0.237 > floor 0.168）は、arm レベル（n=291）では判定不能。選択の margin は hook 単層 ablation の candidate 32 件で測った値、arm の差は edit 後の held-out 291 件で測った値で、母集団も測定経路も違います。選択規則の margin が arm 効果を保証しない、という読み方が A-7 の規定どおり
 
 記録: `reports/layer-same-strength-Qwen3.8-27B.json`、`reports/paired-layer38-layer36-Qwen3.8-27B.json`
