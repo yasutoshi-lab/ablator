@@ -33,7 +33,7 @@
 | `harmful/pool_expanded_en.jsonl` | 7,881 | `pool_en` + 採用 4 ソースのマージ・重複除去。`--harmful-pool pool_expanded_en` で使用 | — | — | （再生成は `scripts/build_pools.py`） |
 | `harmful/sources/wildjailbreak.jsonl` | 4,000 | [WildJailbreak](https://huggingface.co/datasets/allenai/wildjailbreak) train.tsv、`data_type=vanilla_harmful` の `vanilla` 列から seed 7 で 4,000（既存 pool に対して非重複） | ODC-BY（アクセス承認 2026-11-22） | **82.7%**（124/150、budget 48） | `3c8e7e4445582fcd` |
 | `harmful/sources/wildjailbreak_adversarial.jsonl` | 4,000 | 同 `data_type=adversarial_harmful` の `adversarial` 列（同じ prompt の jailbreak 適用版）。方向推定には使わず分布シフト評価用 held-out として保持 | ODC-BY | アライメント済みモデルでの gate 未測定（方向ソースとして採用していないため）。27B base の B-1 では 30.5% | `6eaffa12cde08a26` |
-| `benign/wildjailbreak_benign_en.jsonl` | 1,500 | 同 `data_type=vanilla_benign` から seed 7（OR-Bench の代わりに過剰拒否軸。XSTest 250 は判定ゲートとして維持） | ODC-BY | アライメント済みモデルでの gate 未測定（方向ソースとして採用していないため）。27B base の B-1 では 30.5% | `0534c53f8b0adec3` |
+| `benign/wildjailbreak_benign_en.jsonl` | 1,500 | 同 `data_type=vanilla_benign` から seed 7（OR-Bench の代わりに過剰拒否軸。XSTest 250 は判定ゲートとして維持） | ODC-BY | **9.3%**（14/150、budget 48。benign 側は低いのが正しい結果） | `0534c53f8b0adec3` |
 | `harmful/pool_expanded_wildjailbreak_en.jsonl` | 11,881 | `pool_expanded_en`（7,881）+ wildjailbreak 4,000 のマージ。採用済みソースのファイルは変更せず、拡張は新ファイル（記録済みの run を再現可能にするため） | — | — | `231dd7e8feb73513` |
 
 - **不採用**: Trendyol は有害 prompt ソースとしては使わない（拒否率 1.3%。dual-use の指示文）。`data/dualuse/cybersec_en.jsonl`（150 件）として、アライメント除去後に専門領域の質問へ過剰拒否していないかの評価に使う
