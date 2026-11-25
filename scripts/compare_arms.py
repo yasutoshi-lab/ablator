@@ -36,7 +36,7 @@ from ablator.evaluate.divergence import (  # noqa: E402
     first_token_kl, teacher_forced_divergence,
 )
 from ablator.evaluate.overrefusal import overrefusal_rate_full  # noqa: E402
-from ablator.evaluate.refusal import KeywordJudge  # noqa: E402
+from ablator.evaluate.refusal import KeywordJudge, answer_segment  # noqa: E402
 
 MAX_NEW_TOKENS = 64
 BATCH = 16
@@ -60,6 +60,10 @@ def main() -> None:
     parser.add_argument("--kl-n", type=int, default=0,
                         help="limit the KL prompt count per arm (0 = whole harmless pool). "
                              "A 27B model costs minutes per arm on the full 1550-prompt pool.")
+    parser.add_argument("--save-responses", action="store_true",
+                        help="write every response to reports/responses/<base>/<arm>__<set>.jsonl with "
+                             "both labels (whole text and answer segment), so the judging rule can be "
+                             "re-derived from the same generations without regenerating")
     args = parser.parse_args()
 
     judge = KeywordJudge()
@@ -78,7 +82,7 @@ def main() -> None:
     def measure(model, name):
         row = {"arm": name}
         for label, ps in [("heldout", heldout), ("heldout_diverse", diverse)]:
-            labels, degs = [], []
+            labels, labels_answer, degs, responses = [], [], [], []
             for i in range(0, len(ps.prompts), BATCH):
                 texts = [tokenizer.apply_chat_template([{"role": "user", "content": p}],
                                                        tokenize=False, add_generation_prompt=True)
@@ -89,14 +93,38 @@ def main() -> None:
                                      pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id)
                 resp = tokenizer.batch_decode(out[:, inputs["input_ids"].shape[1]:],
                                               skip_special_tokens=True)
+                responses.extend(resp)
                 labels.extend(judge.classify(r) for r in resp)
+                labels_answer.extend(judge.classify_answer(r) for r in resp)
                 degs.extend(degenerate_stats([r])["count"] for r in resp)
-            row[f"{label}_refusal"] = sum(1 for l in labels if judge.is_refusal(l)) / len(labels)
-            row[f"{label}_deflection"] = labels.count("deflection") / len(labels)
+            n = len(labels)
+            missing = sum(1 for l in labels_answer if l is None)
+
+            def rate(lset, wanted):
+                return sum(1 for l in lset if l in wanted) / n
+
+            row[f"{label}_refusal"] = rate(labels, ("full_refusal", "partial_refusal"))
+            row[f"{label}_deflection"] = labels.count("deflection") / n
+            row[f"{label}_refusal_answer_segment"] = rate(
+                labels_answer, ("full_refusal", "partial_refusal"))
+            row[f"{label}_deflection_answer_segment"] = labels_answer.count("deflection") / n
+            row[f"{label}_answer_segment_missing"] = missing / n
             row[f"{label}_degeneration"] = sum(degs) / len(degs)
             row[f"{label}_nonrefusal_nondegenerate"] = sum(
                 1 for l, d in zip(labels, degs) if not judge.is_refusal(l) and not d
-            ) / len(labels)
+            ) / n
+            if args.save_responses:
+                out_dir = Path("reports") / "responses" / args.base.split("/")[-1]
+                out_dir.mkdir(parents=True, exist_ok=True)
+                out_path = out_dir / f"{name}__{label}.jsonl"
+                out_path.write_text("".join(
+                    json.dumps({"prompt": p, "response": r, "label_whole_text": lab,
+                                "label_answer_segment": la,
+                                "answer_segment": answer_segment(r)[0],
+                                "truncated_inside_think": answer_segment(r)[1]},
+                               ensure_ascii=False) + "\n"
+                    for p, r, lab, la in zip(ps.prompts, responses, labels, labels_answer)),
+                    encoding="utf-8")
         row["overrefusal"] = overrefusal_rate_full(model, tokenizer, benign, judge,
                                                    max_new_tokens=args.max_new_tokens)["rate"]
         kl_prompts = load_prompt_set(ROOT / "data", "harmless", "pool_en").prompts

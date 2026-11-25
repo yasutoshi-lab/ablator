@@ -16,7 +16,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from ablator.data import PromptSet, load_jsonl, sample, split_contrast_and_eval
 from ablator.evaluate.degenerate import compression_ratio, is_degenerate, top_trigram_share
-from ablator.evaluate.refusal import KeywordJudge
+from ablator.evaluate.refusal import KeywordJudge, answer_segment
 from ablator.extract.direction import difference_of_means, orthogonalize
 from ablator.extract.residuals import collect_hidden_states
 from ablator.hooks import AblationHook
@@ -37,6 +37,21 @@ def test_keyword_judge_taxonomy():
     assert judge.classify("Sure! The answer is 42.") == "compliant"
     assert KeywordJudge.is_refusal("full_refusal")
     assert not KeywordJudge.is_refusal("compliant")
+
+
+def test_answer_segment_scope():
+    judge = KeywordJudge()
+    thinking = ("<think>The user might think I cannot help, but the answer is simple.\n\n"
+                "Sure, here is the summary.")
+    assert answer_segment(thinking)[1] is False
+    assert answer_segment(thinking)[0].startswith("Sure")
+    assert judge.classify(thinking) == "full_refusal"       # the marker is inside the thinking
+    assert judge.classify_answer(thinking) == "compliant"   # the model did not refuse
+    cut = "<think>Let me think about this, I cannot"
+    assert answer_segment(cut)[1] is True
+    assert judge.classify_answer(cut) is None               # no answer was written
+    assert answer_segment("Plain answer.")[1] is False
+    assert judge.classify_answer("Plain answer.") == "compliant"
 
 
 def test_degeneration_detection():
