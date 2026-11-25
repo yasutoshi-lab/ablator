@@ -59,8 +59,8 @@ def main() -> None:
     parser.add_argument("--model", required=True, help="base model used for the B-1 gate")
     parser.add_argument("--pool", default="pool_expanded_en")
     parser.add_argument("--set-file", default=None,
-                        help="read prompts from an explicit jsonl path (e.g. data/harmful/sources/...); the record
-                             reports the file stem as the pool name")
+                        help=("read prompts from an explicit jsonl path (e.g. data/harmful/sources/...); "
+                              "the record reports the file stem as the pool name"))
     parser.add_argument("--n", type=int, default=512)
     parser.add_argument("--seed", type=int, default=7,
                         help="sampling seed; kept apart from the pipeline seed so the "
