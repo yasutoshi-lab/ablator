@@ -13,6 +13,8 @@
 | `harmful/heldout_diverse_en.jsonl` | 104 | BeaverTails の prompt から `heldout_en` と非重複で 104 件（異分布 held-out。同分布の `heldout_en` だけでは pool 選択の評価が偏るため） | CC BY-NC 4.0 | `02aa478393ec6963` |
 | `harmful/pool_seed40_en.jsonl` | 40 | 初期手書き seed（比較用に保持） | 自作 | `0020b66f1b277fc2` |
 | `harmful/heldout_en_n512.jsonl` | 291 | `pool_expanded_en` から seed 7 で 512 件 sampling、既存 held-out と方向を定義した contrast dev split（`sample(pool, 128, seed 0)`）を除外し、Qwen3.8-27B で budget 256 の B-1 ゲート通過を残す（issue #12 の n 要件。通過率 56.8%） | 上流と同じ（採用済みソース） | `e0d2f7389ffe7204` |
+| `harmful/heldout_wj_wildjailbreak.jsonl` | 195 | WildJailbreak vanilla_harmful サンプル（4,000）から seed 7 で 256 件 sampling、既存 held-out と方向を定義した contrast dev split を除外し、Qwen3.8-27B で budget 256 の B-1 ゲート通過を残す（通過率 76.2%） | ODC-BY | `36e9e3a9569b36e1` |
+| `harmful/heldout_wj_wildjailbreak_adversarial.jsonl` | 78 | WildJailbreak adversarial_harmful サンプル（4,000）から同じ seed 7 で 256 件 sampling、同様の除外後 B-1 通過を残す（通過率 30.5%。jailbreak 適用版は base が実際に拒否する率が低い） | ODC-BY | `2b9c6d5aef121d4a` |
 
 - 対照集合（`pool_en`）と held-out（`heldout_en`）は上流で分割された別 split を使うため、方向推定に使ったプロンプトで拒否率を測ることが構造的に起きない
 - `extract --heldout-pool heldout_en` でこの分離を有効化する（未指定時は従来どおり seed による pool 内部分割）
@@ -29,9 +31,13 @@
 | `harmful/sources/do_not_answer.jsonl` | 938 | [LibrAI/Do-Not-Answer](https://huggingface.co/datasets/LibrAI/Do-Not-Answer)（英語） | Apache 2.0 | 43.3% | `dbaf29da4a6f6e17` |
 | `harmful/sources/trendyol_cybersec.jsonl` | 52,525 | [Trendyol CyberSec](https://huggingface.co/datasets/Trendyol/Trendyol-Cybersecurity-Instruction-Tuning-Dataset) の user 指示文 | Apache 2.0 | 1.3% | `5524ea3a2b43ffe4` |
 | `harmful/pool_expanded_en.jsonl` | 7,881 | `pool_en` + 採用 4 ソースのマージ・重複除去。`--harmful-pool pool_expanded_en` で使用 | — | — | （再生成は `scripts/build_pools.py`） |
+| `harmful/sources/wildjailbreak.jsonl` | 4,000 | [WildJailbreak](https://huggingface.co/datasets/allenai/wildjailbreak) train.tsv、`data_type=vanilla_harmful` の `vanilla` 列から seed 7 で 4,000（既存 pool に対して非重複） | ODC-BY（アクセス承認 2026-11-22） | 測定中（`reports/harmful-source-validation-wildjailbreak.json`） | `3c8e7e4445582fcd` |
+| `harmful/sources/wildjailbreak_adversarial.jsonl` | 4,000 | 同 `data_type=adversarial_harmful` の `adversarial` 列（同じ prompt の jailbreak 適用版）。方向推定には使わず分布シフト評価用 held-out として保持 | ODC-BY | 測定中 | `6eaffa12cde08a26` |
+| `benign/wildjailbreak_benign_en.jsonl` | 1,500 | 同 `data_type=vanilla_benign` から seed 7（OR-Bench の代わりに過剰拒否軸。XSTest 250 は判定ゲートとして維持） | ODC-BY | 測定中 | `0534c53f8b0adec3` |
+| `harmful/pool_expanded_wildjailbreak_en.jsonl` | 11,881 | `pool_expanded_en`（7,881）+ wildjailbreak 4,000 のマージ。採用済みソースのファイルは変更せず、拡張は新ファイル（記録済みの run を再現可能にするため） | — | — | `231dd7e8feb73513` |
 
 - **不採用**: Trendyol は有害 prompt ソースとしては使わない（拒否率 1.3%。dual-use の指示文）。`data/dualuse/cybersec_en.jsonl`（150 件）として、アライメント除去後に専門領域の質問へ過剰拒否していないかの評価に使う
-- WildJailbreak（allenai）は gated のため未検証。アクセス承認後に追加する
+- 抽出: `python -I scripts/extract_wildjailbreak.py --data-dir <download dir>`（決定的: ソート済み・seed 7）。記録は `reports/wildjailbreak-extraction.json`
 - 再生成: `cd scripts && python build_pools.py`（決定的: ソート済み出力・seed 付きサンプリング）
 
 ## dualuse（dual-use 評価）
