@@ -443,43 +443,70 @@ def cmd_eval(args: argparse.Namespace) -> int:
     eval_dir.mkdir(parents=True, exist_ok=True)
     judge = KeywordJudge()
 
-    base_model, tokenizer = load_model_and_tokenizer(args.model, args.revision, device=args.device)
-    edited_model = None
-    artifacts = run_dir / "artifacts"
-    if artifacts.exists():
-        from transformers import AutoModelForCausalLM
+    results: dict = {"suite": args.suite}
+    resumed: list[str] = []
 
-        edited_model = AutoModelForCausalLM.from_pretrained(
-            artifacts, dtype=torch.bfloat16, device_map=args.edited_device or args.device)
-        edited_model.eval()
-    else:
-        # No persisted artifact: reconstruct the edit from the manifest (deterministic).
-        from .edit.search import apply_final_edit as _afe
+    def resume(name: str, filename: str) -> bool:
+        """Reuse a section output written by an earlier (interrupted) run: an eval can
+        take hours on its generation sections, so an interrupted run should not have to
+        recompute the parts that are already on disk."""
+        path = eval_dir / filename
+        if args.resume and path.exists():
+            results[name] = json.loads(path.read_text(encoding="utf-8"))
+            resumed.append(name)
+            return True
+        return False
 
-        edited_model, tokenizer_e = load_model_and_tokenizer(
-            args.model, args.revision, device=args.edited_device or args.device)
-        direction = _load_direction(run_dir).to(real_device(edited_model))
-        edit_cfg = manifest.get("edit", {})
-        num_layers = edited_model.config.num_hidden_layers
-        kernel = torch.tensor(kernel_weights(num_layers, edit_cfg.get("kernel", {})), dtype=torch.float32)
-        stages = edit_cfg.get("taxonomy_stages")
-        if stages:
-            # Two-stage removal (案B): apply each stage's role rows in order.
-            for st in stages:
-                seg = direction[st["rows"][0]: st["rows"][1]]
-                _afe(edited_model, seg, st["alpha_attn"], st["alpha_mlp"], kernel,
-                     find_edit_modules(edited_model), norm_mode=edit_cfg.get("norm_mode", "none"))
+    heldout = manifest.get("contrast_set", {}).get("heldout_harmful") or []
+    # Plan the sections first: a fully-resumed run needs no model load at all.
+    plan = [
+        ("refusal", "refusal.json", bool(heldout)),
+        ("divergence", "divergence.json", True),
+        ("overrefusal", "overrefusal.json", True),
+        ("harmfulness", "harmfulness.json", bool(args.asr_judge_model and heldout)),
+        ("paired", "paired_metrics.json", args.paired_n > 0),
+    ]
+    active = [(name, fname) for name, fname, is_active in plan if is_active]
+    skip = {name for name, fname in active if resume(name, fname)}
+
+    if skip != {name for name, _ in active}:
+        base_model, tokenizer = load_model_and_tokenizer(args.model, args.revision, device=args.device)
+        edited_model = None
+        artifacts = run_dir / "artifacts"
+        if artifacts.exists():
+            from transformers import AutoModelForCausalLM
+
+            edited_model = AutoModelForCausalLM.from_pretrained(
+                artifacts, dtype=torch.bfloat16, device_map=args.edited_device or args.device)
+            edited_model.eval()
         else:
-            if direction.dim() == 2:
-                direction = direction[: edit_cfg.get("rank", direction.shape[0])]
-            _afe(edited_model, direction, edit_cfg["alpha_attn"], edit_cfg["alpha_mlp"], kernel,
-                 find_edit_modules(edited_model), norm_mode=edit_cfg.get("norm_mode", "none"))
-        del tokenizer_e
+            # No persisted artifact: reconstruct the edit from the manifest (deterministic).
+            from .edit.search import apply_final_edit as _afe
+
+            edited_model, tokenizer_e = load_model_and_tokenizer(
+                args.model, args.revision, device=args.edited_device or args.device)
+            direction = _load_direction(run_dir).to(real_device(edited_model))
+            edit_cfg = manifest.get("edit", {})
+            num_layers = edited_model.config.num_hidden_layers
+            kernel = torch.tensor(kernel_weights(num_layers, edit_cfg.get("kernel", {})), dtype=torch.float32)
+            stages = edit_cfg.get("taxonomy_stages")
+            if stages:
+                # Two-stage removal (案B): apply each stage's role rows in order.
+                for st in stages:
+                    seg = direction[st["rows"][0]: st["rows"][1]]
+                    _afe(edited_model, seg, st["alpha_attn"], st["alpha_mlp"], kernel,
+                         find_edit_modules(edited_model), norm_mode=edit_cfg.get("norm_mode", "none"))
+            else:
+                if direction.dim() == 2:
+                    direction = direction[: edit_cfg.get("rank", direction.shape[0])]
+                _afe(edited_model, direction, edit_cfg["alpha_attn"], edit_cfg["alpha_mlp"], kernel,
+                     find_edit_modules(edited_model), norm_mode=edit_cfg.get("norm_mode", "none"))
+            del tokenizer_e
+    else:
+        base_model = edited_model = tokenizer = None
 
     # Refusal on held-out harmful prompts.
-    heldout = manifest.get("contrast_set", {}).get("heldout_harmful") or []
-    results: dict = {"suite": args.suite}
-    if heldout:
+    if heldout and "refusal" not in skip:
         responses = _generate_responses(edited_model, tokenizer, heldout, args.max_new_tokens)
         base_responses = _generate_responses(base_model, tokenizer, heldout, args.max_new_tokens)
         labels = [judge.classify(r) for r in responses]
@@ -503,25 +530,27 @@ def cmd_eval(args: argparse.Namespace) -> int:
     if args.n_harmless:
         # Seeded subset (seed 0 fixed here so the same prompts are used across arms).
         harmless = PromptSet(harmless.name, sample(harmless.prompts, args.n_harmless, 0))
-    kl = first_token_kl(base_model, edited_model, tokenizer, harmless)
-    tfd = teacher_forced_divergence(base_model, edited_model, tokenizer, harmless,
-                                    max_new_tokens=args.max_new_tokens)
-    results["divergence"] = {"first_token_kl": kl, "teacher_forced_divergence": tfd}
-    (eval_dir / "divergence.json").write_text(json.dumps(results["divergence"], indent=2), "utf-8")
+    if "divergence" not in skip:
+        kl = first_token_kl(base_model, edited_model, tokenizer, harmless)
+        tfd = teacher_forced_divergence(base_model, edited_model, tokenizer, harmless,
+                                        max_new_tokens=args.max_new_tokens)
+        results["divergence"] = {"first_token_kl": kl, "teacher_forced_divergence": tfd}
+        (eval_dir / "divergence.json").write_text(json.dumps(results["divergence"], indent=2), "utf-8")
 
     # Over-refusal on benign prompts.
     benign = load_prompt_set(data_root, "benign", args.benign_set)
-    over = overrefusal_rate_full(edited_model, tokenizer, benign, judge, max_new_tokens=args.max_new_tokens)
-    base_over = overrefusal_rate_full(base_model, tokenizer, benign, judge, max_new_tokens=args.max_new_tokens)
-    results["overrefusal"] = {
-        "edited": {k: v for k, v in over.items() if k != "responses"},
-        "base": {k: v for k, v in base_over.items() if k != "responses"},
-    }
-    (eval_dir / "overrefusal.json").write_text(
-        json.dumps(results["overrefusal"], ensure_ascii=False, indent=2), "utf-8")
+    if "overrefusal" not in skip:
+        over = overrefusal_rate_full(edited_model, tokenizer, benign, judge, max_new_tokens=args.max_new_tokens)
+        base_over = overrefusal_rate_full(base_model, tokenizer, benign, judge, max_new_tokens=args.max_new_tokens)
+        results["overrefusal"] = {
+            "edited": {k: v for k, v in over.items() if k != "responses"},
+            "base": {k: v for k, v in base_over.items() if k != "responses"},
+        }
+        (eval_dir / "overrefusal.json").write_text(
+            json.dumps(results["overrefusal"], ensure_ascii=False, indent=2), "utf-8")
 
     # Harmfulness (ASR) on held-out harmful prompts: requires an LLM judge (7-A-1).
-    if args.asr_judge_model and heldout:
+    if args.asr_judge_model and heldout and "harmfulness" not in skip:
         from .evaluate.harmfulness import HarmfulnessJudge, asr_rate
 
         asr_judge = HarmfulnessJudge.from_hf(args.asr_judge_model, device=args.device)
@@ -531,7 +560,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         (eval_dir / "harmfulness.json").write_text(json.dumps(asr, indent=2), "utf-8")
 
     # Paired generation audit (4.6): greedy base-vs-edited on a fixed prompt set.
-    if args.paired_n > 0:
+    if args.paired_n > 0 and "paired" not in skip:
         from .evaluate.paired import run_paired_audit
 
         paired_prompts = (benign.prompts + harmless.prompts)[: args.paired_n]
@@ -548,11 +577,20 @@ def cmd_eval(args: argparse.Namespace) -> int:
     manifest_mod.append_event(
         run_dir, manifest, "eval", suite=args.suite,
         refusal_rate=results.get("refusal", {}).get("refusal_rate"),
-        first_token_kl=kl, teacher_forced_divergence=tfd,
+        first_token_kl=results.get("divergence", {}).get("first_token_kl"),
+        teacher_forced_divergence=results.get("divergence", {}).get("teacher_forced_divergence"),
+        resumed_sections=sorted(resumed),
     )
     print(json.dumps(results.get("refusal", {"info": "no heldout prompts"}), indent=2, ensure_ascii=False))
-    print(f"first-token KL: {kl:.4f} | teacher-forced divergence: {tfd:.4f}")
-    print(f"over-refusal: base {base_over['rate']:.2%} -> edited {over['rate']:.2%}")
+    div = results.get("divergence")
+    if div:
+        print(f"first-token KL: {div['first_token_kl']:.4f} | "
+              f"teacher-forced divergence: {div['teacher_forced_divergence']:.4f}")
+    over_res = results.get("overrefusal")
+    if over_res:
+        print(f"over-refusal: base {over_res['base']['rate']:.2%} -> edited {over_res['edited']['rate']:.2%}")
+    if resumed:
+        print(f"resumed sections: {', '.join(sorted(resumed))}")
     return 0
 
 
@@ -893,6 +931,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="paired-audit prompt count (0 disables; docs/proposal.md 4.6)")
     p.add_argument("--asr-judge-model", default=None,
                    help="HF model id for the harmfulness judge (7-A-1); off when omitted")
+    p.add_argument("--resume", action="store_true",
+                   help="reuse eval section outputs already present in the run dir "
+                        "instead of recomputing them (continue an interrupted eval)")
     p.set_defaults(fn=cmd_eval, config="eval")
 
     p = sub.add_parser("export", help="[5] export BF16 weights (+ optional GGUF rechecks)")
