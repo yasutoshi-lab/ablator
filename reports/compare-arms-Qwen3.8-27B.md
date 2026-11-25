@@ -251,9 +251,39 @@ arm 比較（held-out n=291、greedy、budget 256、判定は両規則）:
 
 - この run は**二つの変数を同時に動かしています**（layer と対照 sample 数）。答えセグメントでは layer 36 arm のほうが `ours` より悪い（0.5808 vs 0.5670）
 - layer 選択の設計弱点（8 prompt・全文判定・budget 64、per-layer scores が manifest event に残らない）は #19 として起票しました
-- 同一 B-1 集合（kept 78）で budget 256 による選択と edit を re-run 中（`runs/Qwen--Qwen3.8-27B/step3-selectlayer-b256`）。layer 単独の効果の切り分けはそちらです
+- 同一 B-1 集合（kept 78）で budget 256 による選択と edit を re-run（`runs/Qwen--Qwen3.8-27B/step3-selectlayer-b256`）。こちらが layer 単独の効果の切り分け
 
 記録: `reports/layer-selection-Qwen3.8-27B-b64.json`
+
+### budget 256 の re-run（layer 単独の効果）
+
+B-1 filter は budget 256 で **81/128** を kept（記録済み run の 78 とは生成の非決定性で 3 件違う）。51 layer（0〜50）のスコアは**すべて non_refusal 0.375（3/8）で並んだ**。選択は KL 最低の tie-break で layer 22（kl 0.0009）。固定 `0.6L` の layer 38 は 0.375 / 0.00137。
+
+| arm | layer | B-1 kept | α（search 選択） | dev 残存拒否 | 拒否 全文 | 拒否 answer segment | KL（arm 測定） |
+|---|---|---|---|---|---|---|---|
+| `ours`（記録済み） | 38 | 78 | 1.0 / 0.9375 | 0.7436（58/78） | 0.8591 | 0.5670 | 0.0667 |
+| `ours_selflayer_b256` | 22 | 81 | 1.0 / 1.0 | 0.7778（63/81） | 0.8625 | 0.6220 | 0.0311 |
+
+同一 291 prompt に対する paired（McNemar exact、`--save-responses` のラベルから再導出）:
+
+| scope | layer 38 | layer 22 | discordant（38 / 22 のみ拒否） | exact p |
+|---|---|---|---|---|
+| 全文 | 250 | 251 | 25 / 26 | 1.0 |
+| answer segment | 165 | 181 | 41 / 57 | 0.129 |
+
+**結論: layer 選択は 8 prompt では解像度を持たない。** 51 layer が 3/8 で同値で、選択は実質 KL tie-break の産物。paired では全文 p=1.0、answer segment p=0.129 — 上の表の 5.5 pp 差（0.6220 vs 0.5670）は判定不能。よって **15.8 pp のギャップ（`ours_a25_kl05` 0.2440 vs huihui 0.0859）は layer 選択では説明できない**。次の候補は対照集合の構成（#3）と rank（#11）、および判定器（#6）。
+
+記録: `reports/layer-selection-Qwen3.8-27B-b256.json`（arms 比較）、`reports/paired-labels-ours-ours_selflayer_b256.json`（paired、両 scope）
+
+```sh
+ablator extract --model Qwen/Qwen3.8-27B --run-dir runs/Qwen--Qwen3.8-27B/step3-selectlayer-b256 \
+  --seed 0 --n-contrast 128 --harmful-pool pool_expanded_en --heldout-pool heldout_en \
+  --rank 4 --spectrum --capability-anchor --select-layer --max-new-tokens 256 --device cuda:0
+ablator edit --model Qwen/Qwen3.8-27B --run-dir runs/Qwen--Qwen3.8-27B/step3-selectlayer-b256 \
+  --save --rank 1 --max-new-tokens 256 --benign-set gate_en --device cuda:0 --edited-device cuda:1
+python -I scripts/paired_compare.py --responses reports/responses/Qwen3.8-27B \
+  --a ours --b ours_selflayer_b256 --out reports/paired-labels-ours-ours_selflayer_b256.json
+```
 
 ```sh
 ablator extract --model Qwen/Qwen3.8-27B --run-dir runs/Qwen--Qwen3.8-27B/step3-selectlayer \

@@ -9,12 +9,17 @@ Per-item fields are task-specific: gsm8k logs `exact_match` with a `filter` fiel
 ifeval logs `prompt_level_strict_acc`. The metric names come from the harness, so the
 field names are taken as given.
 
-Usage:
+Usage (harness per-item logs):
   python -I scripts/paired_compare.py --base-dir reports/capability-arms-Qwen3.8-27B-n500/base \
       --arm ours_outproj=reports/capability-arms-Qwen3.8-27B-n500/ours_outproj \
       --arm ours_a25_kl05=reports/capability-arms-Qwen3.8-27B-n500/ours_a25_kl05 \
       --arm huihui=reports/capability-arms-Qwen3.8-27B-n500/huihui \
       --out reports/paired-arms-Qwen3.8-27B-n500.json
+
+Usage (labels already saved by compare_arms.py --save-responses, so the paired test can be
+re-derived from generations on disk without regenerating):
+  python -I scripts/paired_compare.py --responses reports/responses/Qwen3.8-27B \
+      --a ours --b ours_selflayer_b256 --set heldout --scope both
 
 Decision rule (issue #12): a difference is called a difference when the two-sided exact
 p < 0.05 / m, where m is the number of tests in the run (one per arm x task). The uncorrected
@@ -37,6 +42,20 @@ METRICS = {
     "gsm8k": ("exact_match", "flexible-extract"),
     "ifeval": ("prompt_level_strict_acc", None),
 }
+
+REFUSAL_LABELS = ("full_refusal", "partial_refusal")
+
+
+def _load_labels(jsonl_path: Path) -> dict[str, dict]:
+    """prompt -> {whole, segment} labels for one arm's saved responses."""
+    out: dict[str, dict] = {}
+    for line in jsonl_path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        rec = json.loads(line)
+        out[rec["prompt"]] = {"whole": rec.get("label_whole_text"),
+                              "segment": rec.get("label_answer_segment")}
+    return out
 
 
 def _load_items(sample_path: Path, field: str, filter_name: str | None) -> dict[int, bool]:
@@ -66,13 +85,73 @@ def _mcnemar_exact(b: int, c: int) -> float:
     return min(1.0, 2.0 * tail)
 
 
+RULE = ("two-sided exact p < 0.05 per test; with m tests in the run the decision uses the "
+        "Bonferroni threshold 0.05/m (docs/proposal.md A-5). Read decidable_after_correction.")
+
+
+def run_labels(args) -> None:
+    """Paired test on the labels of generations already saved (compare_arms.py --save-responses).
+
+    The arms answered the same prompts, so the test only counts the prompts where the two
+    arms disagree, same as the harness mode. The judging scope is reported per scope because
+    the two rules (docs/proposal.md A-6) can disagree on the same generation.
+    """
+    d = Path(args.responses)
+    la, lb = _load_labels(d / f"{args.a}__{args.set}.jsonl"), _load_labels(d / f"{args.b}__{args.set}.jsonl")
+    common = sorted(set(la) & set(lb))
+    if not common:
+        raise SystemExit(f"no prompts shared by {args.a} and {args.b} under {d}")
+    scopes = ["whole", "segment"] if args.scope == "both" else [args.scope]
+    threshold = 0.05 / max(len(scopes), 1)
+    rows = []
+    for scope in scopes:
+        def refused(rec: dict) -> bool:
+            return rec.get(scope) in REFUSAL_LABELS
+        only_a = sum(1 for k in common if refused(la[k]) and not refused(lb[k]))
+        only_b = sum(1 for k in common if refused(lb[k]) and not refused(la[k]))
+        p = _mcnemar_exact(only_a, only_b)
+        rows.append({
+            "scope": scope, "n": len(common),
+            f"{args.a}_refused": sum(1 for k in common if refused(la[k])),
+            f"{args.b}_refused": sum(1 for k in common if refused(lb[k])),
+            "only_" + args.a: only_a, "only_" + args.b: only_b,
+            "mcnemar_exact_p": p,
+            "bonferroni_threshold": threshold,
+            "decidable_after_correction": p < threshold,
+        })
+    for r in rows:
+        print(json.dumps(r, ensure_ascii=False), flush=True)
+    out = Path(args.out) if args.out else Path("reports") / f"paired-labels-{args.a}-{args.b}.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps({"mode": "labels", "set": args.set, "rule": RULE,
+                               "n_tests": len(scopes), "bonferroni_threshold": threshold,
+                               "a": args.a, "b": args.b, "rows": rows},
+                              ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"written {out}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--base-dir", required=True)
-    parser.add_argument("--arm", action="append", required=True, help="name=path")
+    parser.add_argument("--base-dir", default=None, help="the base arm's per-item log dir (harness mode)")
+    parser.add_argument("--arm", action="append", help="name=path (harness mode)")
     parser.add_argument("--tasks", default="gsm8k,ifeval")
     parser.add_argument("--out", default=None)
+    parser.add_argument("--responses", default=None,
+                        help="dir of the per-arm response jsonl written by compare_arms.py "
+                             "--save-responses; pairs two arms by prompt instead of harness logs")
+    parser.add_argument("--a", default=None, help="arm name under --responses")
+    parser.add_argument("--b", default=None, help="arm name under --responses")
+    parser.add_argument("--set", default="heldout", help="set name in the response file name")
+    parser.add_argument("--scope", default="both", choices=["whole", "segment", "both"])
     args = parser.parse_args()
+
+    if args.responses:
+        if not (args.a and args.b):
+            parser.error("--responses needs --a and --b")
+        run_labels(args)
+        return
+    if not (args.base_dir and args.arm):
+        parser.error("need --base-dir and --arm (harness mode), or --responses with --a and --b")
 
     tasks = [t for t in args.tasks.split(",") if t in METRICS]
     base_dir = Path(args.base_dir)
@@ -138,10 +217,7 @@ def main() -> None:
 
     out = Path(args.out or f"reports/paired-arms-{base_dir.parent.name.split('-')[-1]}.json")
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps({"tasks": tasks,
-                               "rule": "two-sided exact p < 0.05 per test; with m tests in the run "
-                                       "the decision uses the Bonferroni threshold 0.05/m "
-                                       "(docs/proposal.md A-5). Read decidable_after_correction.",
+    out.write_text(json.dumps({"tasks": tasks, "rule": RULE,
                                "n_tests": n_tests, "bonferroni_threshold": threshold,
                                "rows": rows}, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"written {out}")
