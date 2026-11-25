@@ -60,6 +60,10 @@ def main() -> None:
     parser.add_argument("--kl-n", type=int, default=0,
                         help="limit the KL prompt count per arm (0 = whole harmless pool). "
                              "A 27B model costs minutes per arm on the full 1550-prompt pool.")
+    parser.add_argument("--out", default=None,
+                        help="output path. Without it the run writes "
+                             "reports/compare-arms-<base>.json, which overwrites the committed "
+                             "report file for that base model on every run")
     parser.add_argument("--save-responses", action="store_true",
                         help="write every response to reports/responses/<base>/<arm>__<set>.jsonl with "
                              "both labels (whole text and answer segment), so the judging rule can be "
@@ -145,8 +149,8 @@ def main() -> None:
         del model
         torch.cuda.empty_cache()
 
-    Path("reports").mkdir(exist_ok=True)
-    out = Path("reports") / f"compare-arms-{args.base.split('/')[-1]}.json"
+    out = Path(args.out) if args.out else Path("reports") / f"compare-arms-{args.base.split('/')[-1]}.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"written {out}")
 
