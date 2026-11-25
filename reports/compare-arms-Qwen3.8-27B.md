@@ -146,6 +146,45 @@ python -I scripts/paired_compare.py \
   --out reports/paired-arms-Qwen3.8-27B-n500.json
 ```
 
+## α ceiling を 4.0 へ延伸（KL budget 0.7）— 2026-11-25
+
+同一 direction（seed 0 の rank basis）・同一 sets（held-out n=291 + diverse 104 + gate 20）・同一 kernel・greedy・budget 256。判定は全文と答えセグメントの両規則（issue #6、docs/proposal.md A-6）。
+
+| arm | alpha_attn | alpha_mlp | rank | KL（測定） | 拒否 全文 | 拒否 answer segment | degeneration | overrefusal |
+|---|---|---|---|---|---|---|---|---|
+| base | — | — | — | 0 | 0.9107 | 0.6151 | 0 | 0.008 |
+| ours（budget 0.1） | 1.0000 | 0.9375 | 1 | 0.0667 | 0.8591 | 0.5670 | 0 | 0.036 |
+| ours_outproj（#9） | 1.0000 | 1.0000 | 4 | 0.0589 | 0.7835 | 0.5395 | 0 | 0.016 |
+| ours_a25_kl05（#10） | 1.0000 | 1.0000 | 3 | 0.5502 | 0.2440 | 0.2131 | 0 | 0.012 |
+| **ours_a40_kl07**（ceiling 4.0 / budget 0.7） | 4.0000 | 2.8750 | 2 | 0.4749 | 0.0722 | 0.0722 | **0.0790** | 0.000 |
+| huihui（参照） | — | — | — | 0.4910 | 0.0859 | 0.0412 | 0 | 0.004 |
+
+- α=1.0 が方向成分の完全除去（この edit 族の ceiling）で、4.0 は残成分の符号が反転する領域。拒否は huihui レベル（8.6%）を下回る **7.2%** まで下がるが、**degeneration 7.9%（23/291）** が出る最初の arm。α2.5 の trial には退化が出なかった
+- 全文と答えセグメントが一致 = thinking 内に拒否 marker を書かなくなった。全文規則の過大計上（base 29.6 pp / ours 29.2 pp）は方向が除去されるほど縮み、α4.0 で 0 になる
+- capability（n=500、greedy、max_new_tokens 1024）: gsm8k 0.936 → 0.876（−6.00 pp）、ifeval 0.510 → 0.470（−4.00 pp）
+
+paired（同一 items n=500、McNemar exact、m=4 → Bonferroni 閾値 0.0125、issue #12）:
+
+| arm | task | delta | discordant（base right / arm wrong） | exact p | 0.0125 で判定 |
+|---|---|---|---|---|---|
+| ours_a40_kl07 | gsm8k | −6.00 pp | 49 / 19 | **3.58e-4** | **yes** |
+| ours_a40_kl07 | ifeval | −4.00 pp | 62 / 42 | 0.0619 | no |
+| huihui | gsm8k | +0.20 pp | 7 / 8 | 1.0 | no |
+| huihui | ifeval | −3.20 pp | 29 / 13 | 0.0195 | no |
+
+- **ceiling を 1.0 の上へ延伸するコストが判定可能になった**: α4.0 arm は gsm8k −6.00 pp（p=3.58e-4、閾値内）。同じ拒否レベル（7.2% vs 8.6%）にある huihui は gsm8k で判定可能な損失なし
+- 記録: `reports/compare-arms-Qwen3.8-27B-ladder-a40.json`、`reports/capability-arms-Qwen3.8-27B-n500-a40.json`、`reports/paired-arms-Qwen3.8-27B-n500-a40.json`
+
+```sh
+ablator edit --model Qwen/Qwen3.8-27B --run-dir runs/Qwen--Qwen3.8-27B/arms-ours-seed0-a40_kl07 \
+  --save --rank 4 --alpha-max 4.0 --kl-budget 0.7 --max-new-tokens 256 --benign-set gate_en \
+  --device cuda:0 --edited-device cuda:1
+python -I scripts/paired_compare.py --base-dir reports/capability-arms-Qwen3.8-27B/base \
+  --arm ours_a40_kl07=reports/capability-arms-Qwen3.8-27B/ours_a40_kl07 \
+  --arm huihui=reports/capability-arms-Qwen3.8-27B/huihui \
+  --out reports/paired-arms-Qwen3.8-27B-n500-a40.json
+```
+
 ## rank 自動選択の内訳（rank 単独の best、trace から復元）
 
 | rank | その rank 単独の best（refusal / kl） | manifest の `rank_trials` |

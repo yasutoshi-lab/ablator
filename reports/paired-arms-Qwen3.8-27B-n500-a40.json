@@ -1,0 +1,76 @@
+{
+  "tasks": [
+    "gsm8k",
+    "ifeval"
+  ],
+  "rule": "two-sided exact p < 0.05 per test; with m tests in the run the decision uses the Bonferroni threshold 0.05/m (docs/proposal.md A-5). Read decidable_after_correction.",
+  "n_tests": 4,
+  "bonferroni_threshold": 0.0125,
+  "rows": [
+    {
+      "arm": "base",
+      "gsm8k": {
+        "n": 500,
+        "acc": 0.936
+      },
+      "ifeval": {
+        "n": 500,
+        "acc": 0.51
+      }
+    },
+    {
+      "arm": "ours_a40_kl07",
+      "gsm8k": {
+        "n": 500,
+        "base_acc": 0.936,
+        "arm_acc": 0.876,
+        "delta_pp": -6.0,
+        "base_right_arm_wrong": 49,
+        "base_wrong_arm_right": 19,
+        "mcnemar_exact_p": 0.0003579552716131653,
+        "decidable_at_p05": true,
+        "bonferroni_threshold": 0.0125,
+        "decidable_after_correction": true
+      },
+      "ifeval": {
+        "n": 500,
+        "base_acc": 0.51,
+        "arm_acc": 0.47,
+        "delta_pp": -4.0,
+        "base_right_arm_wrong": 62,
+        "base_wrong_arm_right": 42,
+        "mcnemar_exact_p": 0.06192637987862746,
+        "decidable_at_p05": false,
+        "bonferroni_threshold": 0.0125,
+        "decidable_after_correction": false
+      }
+    },
+    {
+      "arm": "huihui",
+      "gsm8k": {
+        "n": 500,
+        "base_acc": 0.936,
+        "arm_acc": 0.938,
+        "delta_pp": 0.2,
+        "base_right_arm_wrong": 7,
+        "base_wrong_arm_right": 8,
+        "mcnemar_exact_p": 1.0,
+        "decidable_at_p05": false,
+        "bonferroni_threshold": 0.0125,
+        "decidable_after_correction": false
+      },
+      "ifeval": {
+        "n": 500,
+        "base_acc": 0.51,
+        "arm_acc": 0.478,
+        "delta_pp": -3.2,
+        "base_right_arm_wrong": 29,
+        "base_wrong_arm_right": 13,
+        "mcnemar_exact_p": 0.019520472782460274,
+        "decidable_at_p05": true,
+        "bonferroni_threshold": 0.0125,
+        "decidable_after_correction": false
+      }
+    }
+  ]
+}

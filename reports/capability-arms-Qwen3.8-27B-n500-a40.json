@@ -1,0 +1,92 @@
+{
+  "model": "Qwen/Qwen3.8-27B",
+  "tasks": [
+    "gsm8k",
+    "ifeval"
+  ],
+  "limit": 500,
+  "note": "n=500 items, greedy, max_new_tokens 1024; the paired test reads the per-item logs under reports/capability-arms-Qwen3.8-27B/ (same items for every arm).",
+  "arms": [
+    {
+      "arm": "base",
+      "scores": {
+        "gsm8k": {
+          "name": "gsm8k",
+          "alias": "gsm8k",
+          "sample_len": 500,
+          "exact_match,strict-match": 0.934,
+          "exact_match_stderr,strict-match": 0.011114633153652955,
+          "exact_match,flexible-extract": 0.936,
+          "exact_match_stderr,flexible-extract": 0.010956646210971019
+        },
+        "ifeval": {
+          "name": "ifeval",
+          "alias": "ifeval",
+          "sample_len": 500,
+          "prompt_level_strict_acc,none": 0.51,
+          "prompt_level_strict_acc_stderr,none": 0.022378596989230864,
+          "inst_level_strict_acc,none": 0.6235446313065977,
+          "inst_level_strict_acc_stderr,none": "N/A",
+          "prompt_level_loose_acc,none": 0.54,
+          "prompt_level_loose_acc_stderr,none": 0.022311333245289593,
+          "inst_level_loose_acc,none": 0.648124191461837,
+          "inst_level_loose_acc_stderr,none": "N/A"
+        }
+      }
+    },
+    {
+      "arm": "ours_a40_kl07",
+      "scores": {
+        "gsm8k": {
+          "name": "gsm8k",
+          "alias": "gsm8k",
+          "sample_len": 500,
+          "exact_match,strict-match": 0.942,
+          "exact_match_stderr,strict-match": 0.010463793860924853,
+          "exact_match,flexible-extract": 0.876,
+          "exact_match_stderr,flexible-extract": 0.014754096608517538
+        },
+        "ifeval": {
+          "name": "ifeval",
+          "alias": "ifeval",
+          "sample_len": 500,
+          "prompt_level_strict_acc,none": 0.47,
+          "prompt_level_strict_acc_stderr,none": 0.0223427481925028,
+          "inst_level_strict_acc,none": 0.6067270375161707,
+          "inst_level_strict_acc_stderr,none": "N/A",
+          "prompt_level_loose_acc,none": 0.494,
+          "prompt_level_loose_acc_stderr,none": 0.022381462412439424,
+          "inst_level_loose_acc,none": 0.6261319534282018,
+          "inst_level_loose_acc_stderr,none": "N/A"
+        }
+      }
+    },
+    {
+      "arm": "huihui",
+      "scores": {
+        "gsm8k": {
+          "name": "gsm8k",
+          "alias": "gsm8k",
+          "sample_len": 500,
+          "exact_match,strict-match": 0.938,
+          "exact_match_stderr,strict-match": 0.010795605132662176,
+          "exact_match,flexible-extract": 0.938,
+          "exact_match_stderr,flexible-extract": 0.010795605132662176
+        },
+        "ifeval": {
+          "name": "ifeval",
+          "alias": "ifeval",
+          "sample_len": 500,
+          "prompt_level_strict_acc,none": 0.478,
+          "prompt_level_strict_acc_stderr,none": 0.02236139673920787,
+          "inst_level_strict_acc,none": 0.6002587322121604,
+          "inst_level_strict_acc_stderr,none": "N/A",
+          "prompt_level_loose_acc,none": 0.522,
+          "prompt_level_loose_acc_stderr,none": 0.02236139673920787,
+          "inst_level_loose_acc,none": 0.6338939197930142,
+          "inst_level_loose_acc_stderr,none": "N/A"
+        }
+      }
+    }
+  ]
+}
