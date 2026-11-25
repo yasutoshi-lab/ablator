@@ -334,6 +334,30 @@ ablator extract --model Qwen/Qwen3.8-27B --run-dir runs/Qwen--Qwen3.8-27B/step3-
   --rank 4 --spectrum --capability-anchor --select-layer --max-new-tokens 64 --device cuda:0
 ```
 
+### 同一強度で揃えた layer 比較（2026-11-26）
+
+rank 1 固定・`--iterations 1`・同一 anchor pool（`pool_gsm8k_n100`、K=8、seed 0）で layer 38 と 36 を並べた。B-1 kept は 81/128 で両 arm 同一。
+
+| arm | layer | α_attn / α_mlp（search の選択） | 選択時の KL | anchor energy removed | 拒否 全文 | 拒否 answer segment | segment missing | overrefusal | KL（arm 測定） |
+|---|---|---|---|---|---|---|---|---|---|
+| base | — | — | — | — | 0.9107 | 0.6151 | 0.0034 | 0.008 | 0（参照） |
+| layer38 | 38 | 1.0 / **1.0** | 0.0989 | 0.042 | 0.7973 | 0.5430 | 0.0069 | 0.024 | 0.0646 |
+| layer36 | 36 | 1.0 / **0.5** | 0.0400 | 0.067 | 0.7595 | 0.5361 | 0.0000 | 0.032 | 0.0193 |
+
+diverse 104 件（全文 / answer segment）: layer38 0.6346 / 0.4327、layer36 0.5385 / 0.4231。
+
+paired（同一 291 prompt、McNemar exact、m=2 → 閾値 0.025）:
+
+| scope | layer38 | layer36 | discordant（38 / 36 のみ拒否） | exact p |
+|---|---|---|---|---|
+| 全文 | 232 | 221 | 35 / 24 | 0.193（判定不能） |
+| answer segment | 158 | 156 | 39 / 37 | 0.909（判定不能） |
+
+- **同一強度の意図だったが、KL budget が layer ごとに違う働き方をした**。`--iterations 1` は top probe が feasible なら即 alpha_max を返すので layer38 は α_mlp 1.0、layer36 は top probe が budget 0.1 を超えて 0.5 にとどまった。この表の差は layer 単独の効果ではなく layer と α_mlp（1.0 vs 0.5）の混合物。両 arm が α 1.0/1.0 になるよう budget を 0.3 に上げた再走を queue 済み
+- n=32 の layer 選択で出た decidable margin（0.237 > floor 0.168）は、arm レベル（n=291）では判定不能。選択の margin は hook 単層 ablation の candidate 32 件で測った値、arm の差は edit 後の held-out 291 件で測った値で、母集団も測定経路も違います。選択規則の margin が arm 効果を保証しない、という読み方が A-7 の規定どおり
+
+記録: `reports/layer-same-strength-Qwen3.8-27B.json`、`reports/paired-layer38-layer36-Qwen3.8-27B.json`
+
 ## capability pool の拡張と選択規則への capability ゲート（issue #13、2026-11-26）
 
 pool を 24 → 100 件へ拡張（`data/capability/pool_gsm8k_n100.jsonl`、自作 24 件 + gsm8k `train` の seed 7 76 件、sha256 `85f923cdafb2a5a0…`）。同一 pool で split-half 安定性（layer 38、K=8、seed 7、halves 50、`scripts/capability_stability.py`）:

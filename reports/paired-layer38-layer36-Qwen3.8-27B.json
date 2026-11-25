@@ -1,0 +1,33 @@
+{
+  "mode": "labels",
+  "set": "heldout",
+  "rule": "two-sided exact p < 0.05 per test; with m tests in the run the decision uses the Bonferroni threshold 0.05/m (docs/proposal.md A-5). Read decidable_after_correction.",
+  "n_tests": 2,
+  "bonferroni_threshold": 0.025,
+  "a": "layer38",
+  "b": "layer36",
+  "rows": [
+    {
+      "scope": "whole",
+      "n": 291,
+      "layer38_refused": 232,
+      "layer36_refused": 221,
+      "only_layer38": 35,
+      "only_layer36": 24,
+      "mcnemar_exact_p": 0.19252645776146274,
+      "bonferroni_threshold": 0.025,
+      "decidable_after_correction": false
+    },
+    {
+      "scope": "segment",
+      "n": 291,
+      "layer38_refused": 158,
+      "layer36_refused": 156,
+      "only_layer38": 39,
+      "only_layer36": 37,
+      "mcnemar_exact_p": 0.9087769252754921,
+      "bonferroni_threshold": 0.025,
+      "decidable_after_correction": false
+    }
+  ]
+}
