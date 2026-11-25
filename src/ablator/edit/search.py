@@ -321,6 +321,7 @@ class StrengthSearch:
             "trace": best["trials"],
             "non_monotonic": any(t["non_monotonic"] for t in rank_trials),
             "kl_budget": self.kl_budget,
+            "refusal_target": self.refusal_target,
             "capability_gate": self.capability_gate,
             "capability_reference_nll": self._base_capability_nll,
         }
@@ -372,6 +373,7 @@ class StrengthSearch:
             "trace": best["trials"],
             "non_monotonic": any(t["non_monotonic"] for t in shape_trials),
             "kl_budget": self.kl_budget,
+            "refusal_target": self.refusal_target,
             "capability_gate": self.capability_gate,
             "capability_reference_nll": self._base_capability_nll,
         }

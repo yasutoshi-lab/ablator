@@ -83,8 +83,19 @@ def test_report_carries_the_interval_and_floor():
     d = decision_fields({"heldout_n": 156, "refusal_rate": p})
     assert d["n"] == 156 and d["interval_95"][0] < p < d["interval_95"][1]
     assert abs(d["two_se_floor"] - 2 * math.sqrt(p * (1 - p) / 156)) < 1e-4  # rounded to 4 dp
+    # The half width has to carry the 1/n. A Wilson half width is a few SE, not sqrt(n) * SE.
+    assert d["interval_95"][1] - p < 4 * math.sqrt(p * (1 - p) / 156)
     assert bonferroni_threshold(4) == 0.0125
     assert decision_fields({"refusal_rate": 0.5}) == {}  # no recorded count, no decision
+
+    # 7-A-5 (b): the pass has to hold at the end of the interval, not only at the point
+    # estimate. 7/156 = 0.0449 passes the 0.05 criterion at the point estimate, but its
+    # Wilson upper bound is 0.0897, so the pass is not decided there.
+    d2 = decision_fields({"heldout_n": 156, "refusal_rate": 7 / 156}, 0.05)
+    assert d2["pass_at_point"] is True and d2["pass_at_conservative_end"] is False
+    assert d2["interval_95"][1] > 0.05
+    d3 = decision_fields({"heldout_n": 156, "refusal_rate": 1 / 156}, 0.05)
+    assert d3["pass_at_point"] is True and d3["pass_at_conservative_end"] is True
 
 
 def test_sample_deterministic():
@@ -266,6 +277,9 @@ def test_full_cli_pipeline(tiny_model_and_tokenizer, tmp_path):
     assert (tmp_path / "reports" / "MODEL_CARD.md").exists()
     card = (tmp_path / "reports" / "MODEL_CARD.md").read_text(encoding="utf-8")
     assert "Wilson 95%" in card and "2 SE floor" in card  # issue #12: the decision fields
+    # issue #12, 7-A-5 (b): the card also states whether the pass holds at the end of the
+    # interval, so a point estimate that only just meets the criterion is not read as a pass.
+    assert "pass criterion 0.05" in card
 
     # Every step appended an event, including on the happy path (7-C-3 contract).
     events = [e["event"] for e in manifest_mod_events(run_dir)]
