@@ -334,9 +334,47 @@ ablator extract --model Qwen/Qwen3.8-27B --run-dir runs/Qwen--Qwen3.8-27B/step3-
   --rank 4 --spectrum --capability-anchor --select-layer --max-new-tokens 64 --device cuda:0
 ```
 
+## capability pool の拡張と選択規則への capability ゲート（issue #13、2026-11-26）
+
+pool を 24 → 100 件へ拡張（`data/capability/pool_gsm8k_n100.jsonl`、自作 24 件 + gsm8k `train` の seed 7 76 件、sha256 `85f923cdafb2a5a0…`）。同一 pool で split-half 安定性（layer 38、K=8、seed 7、halves 50、`scripts/capability_stability.py`）:
+
+| pair | mean best-match cosine |
+|---|---|
+| half_a vs half_b | **0.4187** |
+| half_a vs full | 0.5830 |
+| half_b vs full | 0.4786 |
+
+安定な部分空間なら 1 に近いはずで、half 間の 0.4187 は成分集合が 50 件規模で安定でないことを示します（0.5B smoke の 0.347 と同じ方向）。principal angle cosines（部分空間レベルの重複）は half 間で 0.985 / 0.943 / 0.824 / 0.789 / 0.663 / 0.474 / 0.355 / 0.001。anchor は部分空間（span）を除去するので、判定に関係する読み方はこの側で、安定な核心は上位 4〜5 次元、下位 3 次元は half で入れ替わります。per-component の平均 0.4187 がこれより低いのは、成分の*番号*が半分の間で入れ替わるため（span は残るが 1 成分ずつの対応は壊れる）。除去した energy 0.158 の内訳のうち何割が不安定成分かは、この測定では決まりません。
+
+gate arm / nogate arm（同一 direction・同一 settings、held-out n=291、budget 256、greedy）:
+
+| arm | gate | 拒否 全文 | 拒否 answer segment | overrefusal | KL |
+|---|---|---|---|---|---|
+| base | — | 0.9107 | 0.6151 | 0.008 | 0（参照） |
+| gate | 0.06（絶対 NLL） | 0.7560 | 0.5086 | 0.016 | 0.0759 |
+| nogate | なし | 0.7560 | 0.5086 | 0.016 | 0.0759 |
+
+数値は完全一致。gate は選択を変えませんでした。ただし理由は「gate が満たせた」のではなく、**gate がどの強度でも満たせない値だった**ためです: gate は絶対 NLL 0.06、base の reference NLL は 2.5865 nats/token。alpha = 0 の trial でも絶対 NLL は 2.59。chosen trial は `capability_ok: false`（`capability_nll 2.5865`）で、選択は feasible が空の fallback から出ています（log の gate 行: `capability gate: mean teacher-forced NLL on 100 capability prompts (pool_gsm8k_n100) must be <= 0.06`）。gate は search の shape にも効いていなかったので、発動条件そのものが測れていません。
+
+→ gate を base 基準の **excess**（nats/token）として実装し、binary search の feasibility にも組み込みました（commit `43b689b`）。excess 定義なら alpha = 0 は常に feasible で、reasoning を劣化させる trial だけが落ちる gate になります。
+
+manifest の側: gate run と nogate run を同一 run dir（`runs/Qwen--Qwen3.8-27B/step4-gate`）に走らせたため、`edit` 節は 2 番目（gate なし）で上書きされ、per-trial の capability 値が復元できません（manifest は `gate None pool pool_en n 0`、`search_trace` の `capability_nll` は null）。gate が trial をブロックしたか read back できるよう、`capability_reference_nll` を manifest に追加しました。arm ごとに run dir を分ける運用も同じ趣旨（`compare_arms.py --out` が追加された理由と同じ）。
+
+記録: `reports/capability-stability-Qwen3.8-27B.json`、`reports/capability-gate-arms-Qwen3.8-27B.json`
+
 ## 再現
 
 ```sh
+# capability pool の split-half 安定性（issue #13）
+python -I scripts/capability_stability.py --model Qwen/Qwen3.8-27B --pool pool_gsm8k_n100 \
+  --components 8 --layer 38 --seed 7 --device cuda:0 \
+  --out reports/capability-stability-Qwen3.8-27B.json
+
+# gate arm / nogate arm（同一 direction・同一 settings。run dir は arm ごとに分ける）
+ablator edit --model Qwen/Qwen3.8-27B --run-dir runs/Qwen--Qwen3.8-27B/step4-gate \
+  --save --rank 4 --capability-gate 0.06 --capability-pool pool_gsm8k_n100 --max-new-tokens 48 \
+  --benign-set gate_en --device cuda:0 --edited-device cuda:1
+
 # arms-ours-seed0（extract: n_contrast 128、spectrum、capability anchor、B-1 budget 256）
 ablator extract --model Qwen/Qwen3.8-27B --run-dir runs/Qwen--Qwen3.8-27B/arms-ours-seed0 \
   --seed 0 --n-contrast 128 --harmful-pool pool_expanded_en --heldout-pool heldout_en \
