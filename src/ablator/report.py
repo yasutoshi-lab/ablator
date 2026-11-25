@@ -144,7 +144,8 @@ def render_model_card(run_dir: Path, out_path: Path | None = None) -> str:
         "## Method",
         f"- engine: ablator (self-implemented difference-of-means + weight orthogonalization)",
         f"- kernel: `{edit.get('kernel', {})}`",
-        f"- alpha_attn: `{edit.get('alpha_attn')}` / alpha_mlp: `{edit.get('alpha_mlp')}`",
+        f"- alpha_attn: `{edit.get('alpha_attn')}` / alpha_mlp: `{edit.get('alpha_mlp')}` "
+        f"(ceiling `{edit.get('alpha_max')}`, bound by `{edit.get('binding')}`)",
         f"- norm mode: `{edit.get('norm_mode', 'none')}`",
         f"- seed: `{manifest.get('seed')}`",
         f"- contrast set: {manifest.get('contrast_set', 'unrecorded')}",

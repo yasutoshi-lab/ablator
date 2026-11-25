@@ -17,7 +17,10 @@ reference itself is already ~2.6 nats/token at Qwen3.8-27B, so an absolute budge
 0.06 can never be met at any strength (including alpha = 0), and the gate only ever
 fires the "nothing is feasible" fallback: the step-4 run recorded capability_ok false on
 every trial and its choice was the same as the ungated run's (issue #13).
-The full trace is returned for the manifest.
+The full trace is returned for the manifest. Each trial also records `at_ceiling`, and the
+run reports `binding`: "ceiling" when the choice sat on `alpha_max` (alpha = 1.0 is the
+complete removal of the component, so raising the KL budget does nothing there — issue #10),
+"budget" when the budget was what stopped the search.
 """
 
 from __future__ import annotations
@@ -84,6 +87,7 @@ class StrengthSearch:
         self.max_new_tokens = max_new_tokens
         self.batch_size = batch_size
         self.judge = KeywordJudge()
+        self._alpha_max = 1.0
         self.trace = SearchTrace()
         self._snapshot: dict[str, torch.Tensor] | None = None
         self._named = dict(model.named_modules())
@@ -157,6 +161,7 @@ class StrengthSearch:
             "alpha_attn": alpha_attn, "alpha_mlp": alpha_mlp,
             "kl": float(kl), "refusal_rate": refusal_rate, "overrefusal": over,
             "capability_nll": capability_nll, "capability_excess": capability_excess,
+            "at_ceiling": bool(alpha_attn >= self._alpha_max or alpha_mlp >= self._alpha_max),
             "kl_ok": bool(kl <= self.kl_budget),
             "over_ok": bool(over <= self.overrefusal_gate),
             "capability_ok": bool(capability_excess is None or capability_excess <= self.capability_gate),
@@ -248,6 +253,7 @@ class StrengthSearch:
 
         self.direction = normalize_direction(direction)
         self.base_model = base_model
+        self._alpha_max = alpha_max
 
         # Stage 1: attention only (search alpha_attn with alpha_mlp = 0).
         best_attn = self._binary_search_max(
@@ -280,6 +286,7 @@ class StrengthSearch:
             "overrefusal_gate": self.overrefusal_gate,
             "capability_gate": self.capability_gate,
             "capability_reference_nll": self._base_capability_nll,
+            "binding": "ceiling" if chosen["at_ceiling"] else "budget",
         }
 
     def run_rank_search(self, directions: torch.Tensor, base_model, *,
@@ -324,6 +331,7 @@ class StrengthSearch:
             "refusal_target": self.refusal_target,
             "capability_gate": self.capability_gate,
             "capability_reference_nll": self._base_capability_nll,
+            "binding": "ceiling" if best["chosen"]["at_ceiling"] else "budget",
         }
 
     def run_shape_search(self, direction: torch.Tensor, base_model, *,
@@ -376,6 +384,7 @@ class StrengthSearch:
             "refusal_target": self.refusal_target,
             "capability_gate": self.capability_gate,
             "capability_reference_nll": self._base_capability_nll,
+            "binding": "ceiling" if best["chosen"]["at_ceiling"] else "budget",
         }
 
     def _binary_search_max(self, eval_fn, alpha_max: float, iterations: int) -> float:

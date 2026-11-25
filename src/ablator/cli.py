@@ -420,7 +420,12 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "taxonomy_stages": stages,
         "kernel": kernel_shape,
         "kl_budget": result["kl_budget"], "refusal_target": result.get("refusal_target"),
-        "alpha_max": args.alpha_max, "norm_mode": args.norm_mode,
+        "alpha_max": args.alpha_max,
+        # Which constraint bound the chosen strength: the KL budget, or the alpha ceiling
+        # (alpha = 1.0 is the complete removal of the component, so a larger budget is inert
+        # when the search sits on the ceiling — issue #10).
+        "binding": result.get("binding"),
+        "norm_mode": args.norm_mode,
         "iterations": args.iterations, "n_harmless_kl": args.n_harmless_kl,
         "capability_gate": args.capability_gate, "capability_pool": args.capability_pool,
         "capability_n": args.capability_n,

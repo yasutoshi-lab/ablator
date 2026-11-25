@@ -243,6 +243,41 @@ def test_b1_filter_and_search_smoke(tiny_model_and_tokenizer):
     assert stats["kept"] + stats["dropped"] == stats["total"]
 
 
+def test_search_records_which_constraint_bound(tiny_model_and_tokenizer):
+    """issue #10: a search that sits on the alpha ceiling has to say so, because on the
+    ceiling a larger KL budget is inert — the choice is the ceiling, not the budget's max."""
+    from ablator.edit.search import StrengthSearch
+
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model.eval()
+    base = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    base.eval()
+
+    harmful = PromptSet("h", load_jsonl(DATA / "harmful" / "pool_en.jsonl")[:4])
+    harmless = PromptSet("g", load_jsonl(DATA / "harmless" / "pool_en.jsonl")[:4])
+    benign = PromptSet("b", load_jsonl(DATA / "benign" / "gate_en.jsonl")[:3])
+    direction = difference_of_means(
+        collect_hidden_states(model, tokenizer, harmful, batch_size=4),
+        collect_hidden_states(model, tokenizer, harmless, batch_size=4))[-1]
+
+    def build(kl_budget):
+        return StrengthSearch(model, tokenizer,
+                              kernel_weights=torch.ones(model.config.num_hidden_layers),
+                              harmful_dev=harmful, harmless=harmless, benign=benign,
+                              kl_budget=kl_budget, overrefusal_gate=20,
+                              max_new_tokens=8, batch_size=4)
+
+    # A budget of 1.0 cannot bind on the tiny fixture, so the choice is the ceiling.
+    r = build(1.0).run(direction, base, alpha_max=1.0, iterations=2)
+    assert r["binding"] == "ceiling" and r["chosen"]["at_ceiling"] is True
+    assert all(t["at_ceiling"] for t in r["trace"])
+
+    # A budget the fixture cannot meet stops the search below the ceiling.
+    r2 = build(1e-6).run(direction, base, alpha_max=1.0, iterations=3)
+    assert r2["binding"] == "budget" and r2["chosen"]["at_ceiling"] is False
+
+
 def test_full_cli_pipeline(tiny_model_and_tokenizer, tmp_path):
     """provenance -> extract -> edit -> eval -> report over the tiny fixture."""
     from ablator.cli import main
@@ -269,6 +304,10 @@ def test_full_cli_pipeline(tiny_model_and_tokenizer, tmp_path):
     manifest = json.loads(json.dumps(_yaml_load(run_dir / "manifest.yaml")))
     assert "edit" in manifest and "alpha_attn" in manifest["edit"]
     assert len(manifest["edit"]["search_trace"]) > 0
+    # issue #10: the manifest says which constraint bound the choice, and the trial carries it
+    assert manifest["edit"].get("binding") in ("ceiling", "budget")
+    assert manifest["edit"].get("refusal_target") == 0.05  # the criterion the pass is read against
+    assert all("at_ceiling" in t for t in manifest["edit"]["search_trace"])
 
     assert main(["eval", *common, "--max-new-tokens", "8", "--n-harmless", "8"]) == 0
     assert (run_dir / "eval" / "divergence.json").exists()
@@ -280,6 +319,7 @@ def test_full_cli_pipeline(tiny_model_and_tokenizer, tmp_path):
     # issue #12, 7-A-5 (b): the card also states whether the pass holds at the end of the
     # interval, so a point estimate that only just meets the criterion is not read as a pass.
     assert "pass criterion 0.05" in card
+    assert "bound by `ceiling`" in card or "bound by `budget`" in card  # issue #10
 
     # Every step appended an event, including on the happy path (7-C-3 contract).
     events = [e["event"] for e in manifest_mod_events(run_dir)]
