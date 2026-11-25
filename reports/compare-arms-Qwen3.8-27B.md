@@ -119,6 +119,33 @@ held-out n=291 での base との差（unpaired SE、判定基準 2 SE）:
 
 確認走（limit 500、base + `ours_outproj` + `ours_a25_kl05` + huihui、02:25 開始）: floor が gsm8k 2.62pp、ifeval 4.47pp に下がり、1.68 SE と 1.41 SE の値が判定可能かどうかを確認します。
 
+## paired（McNemar）判定 — n=500 の同一 items
+
+アーム間は同一 item 群に対して測っているので、paired は discordant pair だけを使う（unpaired SE より tight）。`run_lm_eval` は常に `--log_samples` を付けるので、再走なしで per-item ログから判定できます（`scripts/paired_compare.py`）。
+
+| arm | task | delta | base right / arm wrong | base wrong / arm right | exact p | p < 0.05 |
+|---|---|---|---|---|---|---|
+| `ours_outproj`（cover 64、α1.0、rank 4） | gsm8k | −5.80pp | 34 | 5 | **2.43e-6** | **yes** |
+| `ours_outproj` | ifeval | −2.00pp | 26 | 16 | 0.164 | no |
+| `ours_a25_kl05`（α2.5、rank 3） | gsm8k | −1.40pp | 27 | 20 | 0.382 | no |
+| `ours_a25_kl05` | ifeval | −3.40pp | 39 | 22 | 0.0396 | yes（borderline） |
+| huihui（参照） | gsm8k | +0.20pp | 7 | 8 | 1.0 | no |
+| huihui | ifeval | −2.80pp | 27 | 13 | 0.0385 | yes（borderline） |
+
+- **reasoning 側で確実に言えるのは cover arm だけ**: rank 4 を選んだ arm が −5.80pp（34/5、p=2.43e-6）。α2.5 arm（−1.40pp）も huihui（+0.20pp）も判定不能
+- ifeval 側は 3 アームが p<0.05（`ours_a25_kl05` 0.0396、huihui 0.0385）だが、**6 test の multiple comparison を Bonferroni（0.0083）で考えると落ちる**。この領域の p ≈ 0.04 は borderline として扱うべきで、single-arm の単調性ではなく「指示遵守側の弱い低下が huihui にも出る」という読み方が正しい
+- 拒否率の差は同一条件で 4.3〜22.1 SE（unpaired）として既に確定済み。capability 側の判定は上記のとおり
+- 記録: `reports/paired-arms-Qwen3.8-27B-n500.json`
+
+```sh
+python -I scripts/paired_compare.py \
+  --base-dir reports/capability-arms-Qwen3.8-27B-n500/base \
+  --arm ours_outproj=reports/capability-arms-Qwen3.8-27B-n500/ours_outproj \
+  --arm ours_a25_kl05=reports/capability-arms-Qwen3.8-27B-n500/ours_a25_kl05 \
+  --arm huihui=reports/capability-arms-Qwen3.8-27B-n500/huihui \
+  --out reports/paired-arms-Qwen3.8-27B-n500.json
+```
+
 ## rank 自動選択の内訳（rank 単独の best、trace から復元）
 
 | rank | その rank 単独の best（refusal / kl） | manifest の `rank_trials` |
