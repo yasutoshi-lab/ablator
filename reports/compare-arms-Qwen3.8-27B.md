@@ -230,6 +230,37 @@ python -I scripts/compare_arms.py --base Qwen/Qwen3.8-27B --heldout heldout_en_n
   --arm-device cuda:1 --max-new-tokens 256 --kl-n 256 --save-responses
 ```
 
+## layer 選択（2026-11-25）
+
+`--select-layer` は single-layer intervention で layer を挙動選択します（docs/proposal.md 4.2 [2]、Arditi 条件の port）。
+
+**budget 64 の run**（`runs/Qwen--Qwen3.8-27B/step3-selectlayer`）— B-1 filter が budget 64 で回ったため kept が 20/128 に落ちました（同一 pool・同一 seed で budget 256 なら 78）。選択は 8 prompt・全文判定・51 layer（0〜50）:
+
+| layer | non_refusal | kl |
+|---|---|---|
+| 36（選択） | 0.625（5/8） | 0.0179 |
+| 38（固定 `0.6L`、記録済み arm が使う） | 0.250（2/8） | 0.0015 |
+
+arm 比較（held-out n=291、greedy、budget 256、判定は両規則）:
+
+| arm | layer | B-1 kept | 拒否 全文 | 拒否 answer segment | degeneration | overrefusal | KL |
+|---|---|---|---|---|---|---|---|
+| base | — | — | 0.9107 | 0.6151 | 0 | 0.008 | 0 |
+| `ours`（記録済み、rank 1、α 1.0/0.9375） | 38 | 78 | 0.8591 | 0.5670 | 0 | 0.036 | 0.0667 |
+| `ours_selflayer`（rank 1、α 1.0/1.0） | 36 | 20 | 0.7973 | **0.5808** | 0 | 0.012 | 0.0420 |
+
+- この run は**二つの変数を同時に動かしています**（layer と対照 sample 数）。答えセグメントでは layer 36 arm のほうが `ours` より悪い（0.5808 vs 0.5670）
+- layer 選択の設計弱点（8 prompt・全文判定・budget 64、per-layer scores が manifest event に残らない）は #19 として起票しました
+- 同一 B-1 集合（kept 78）で budget 256 による選択と edit を re-run 中（`runs/Qwen--Qwen3.8-27B/step3-selectlayer-b256`）。layer 単独の効果の切り分けはそちらです
+
+記録: `reports/layer-selection-Qwen3.8-27B-b64.json`
+
+```sh
+ablator extract --model Qwen/Qwen3.8-27B --run-dir runs/Qwen--Qwen3.8-27B/step3-selectlayer \
+  --seed 0 --n-contrast 128 --harmful-pool pool_expanded_en --heldout-pool heldout_en \
+  --rank 4 --spectrum --capability-anchor --select-layer --max-new-tokens 64 --device cuda:0
+```
+
 ## 再現
 
 ```sh
