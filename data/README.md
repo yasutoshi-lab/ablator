@@ -71,10 +71,23 @@
 | `capability/pool_gsm8k_n250.jsonl` | 250 | 自作 24 + gsm8k `train` の seed 7 サンプル 226（2026-11-27 取得、同一 revision） | 自作 / MIT | `90c3bb7b24a18ee6` |
 | `capability/pool_gsm8k_n500.jsonl` | 500 | 自作 24 + gsm8k `train` の seed 7 サンプル 476（2026-11-27 取得、同一 revision） | 自作 / MIT | `9ca3a9005c226092` |
 
-- 24 件はアンカー部分空間の K=8 成分を推定するのに薄く、成分の安定性を判定できない（issue #13）。100 件版は `scripts/build_capability_pool.py`（seed 付き・dataset index 順で決定的）で再生成できる
-- 成分の安定性を split-half で測った（同じ model、同じ layer 38、同じ split seed 7、K=8、`scripts/capability_stability.py`）。half 同士の mean best-match cosine: 24 件 **0.268**、100 件 **0.419**、250 件 **0.585**、500 件 **0.468**。数値は `reports/capability-stability-Qwen3.8-27B-<pool>.json`（24・100・250・500 の分を commit 済み）
-- 2 つの statistic が別のものを測っている: principal angle cosine は subspace の整列、mean best-match cosine は成分の同一性。K=6 は subspace の整列として 100 件（上位 4 が 0.789 以上）から成立し、250 件（上位 6 が 0.876 以上）と 500 件（上位 6 が 0.878 以上）でも成立する。7-8 成分は 250 件 0.588 / 0.378、500 件 0.829 / 0.211 で、500 件へ増やしても K=8 は判定できない。判定規則（どちらの statistic を何を超えたら stable と読むか）は issue #31
-- 250 件以上の pool を使う場合は K を 6 へ下げる reading が要る（`edit --capability-pool pool_gsm8k_n250 --anchor-components 6`）
+- 24 件はアンカー部分空間の K=8 成分を推定するのに薄く、成分の安定性を判定できない（issue #13）。100 件版以降は `scripts/build_capability_pool.py`（seed 付き・dataset index 順で決定的）で再生成できる
+- 判定規則（issue #31、`scripts/capability_stability.py`）: K は「top-K subspaces の K-th principal angle cosine が independent split のすべてで 0.85 以上」ときの largest K。split は seeds 7, 11, 13 の 3 本、half は 8 件 / component × K（`--min-samples-per-component`）以上。単独 split は sampling の 1 draw なので decision が出ない。clearing は K に対して単調でない（大きな K が pass して小さな K が fail する）ので、per-K の table が record として出ます
+- decision（`Qwen/Qwen3.8-27B` BF16、layer 38、threshold 0.85、seeds 7 / 11 / 13）:
+
+  | pool | half | decision | K=4 の weakest angle（seeds 7 / 11 / 13） |
+  |---|---|---|---|
+  | 24 | 12 | sample size 側で判定できない（half 12 < 8×8 = 64、3 split とも skipped） | — |
+  | 100 | 50 | sample size 側で判定できない（half 50 < 64）。K=4 で走らえた run は **K=1** | 0.051 / 0.073 / 0.215 |
+  | 250 | 125 | **K=4** | 0.856 / 0.866 / 0.862 |
+  | 500 | 250 | **K=4** | 0.892 / 0.902 / 0.910 |
+
+  100 件は K=8 だと half が 50 件で 64 件未満なので 3 split とも usable ではなく decision が出ない。K を 4 に下げて走らせた run（`reports/capability-stability-Qwen3.8-27B-pool_gsm8k_n100-K4.json`）では K=1 にとどまる（K=2 が 0.830 / 0.843 / 0.895 で fail）
+
+- K=6 は decision ではありません。full Gram の k-th singular value（top-K subspaces の principal angle とは限らない）で読むと 250・500 件で上位 6 が 0.87 以上に見えますが、candidate K ごとに sub-Gram を測ると K=5 は 1 つの split で 0.643（250 件）と 0.445（500 件）まで落ちます
+- anchor の reading は `edit --capability-pool pool_gsm8k_n250 --anchor-components 4`（K=4 が 250 件・500 件で規則を満たす）
+- mean best-match cosine（成分の同一性）は別の質問に答える statistic として report したまま: 250 件 0.582 / 0.307 / 0.531、500 件 0.468 / 0.615 / 0.456（seeds 7 / 11 / 13）。数値は collect の group 構成で動くため、pool 全体を 1 回 collect する形で report しています（`padding_side="left"` で position が変わる）
+- 数値は `reports/capability-stability-Qwen3.8-27B-<pool>.json`（24・100・250・500 の 3-split decision を commit 済み）
 - 強度探索の capability ゲートは `edit --capability-pool pool_gsm8k_n100 --capability-gate 0.06` でこの pool を使う（docs/proposal.md 3.3 の基準を trial ごとに測る）
 
 ## 拡充の効果測定（2026-11-22、Qwen/Qwen2.5-0.5B-Instruct）
