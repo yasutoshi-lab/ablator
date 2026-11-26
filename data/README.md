@@ -33,7 +33,7 @@
 | `harmful/pool_expanded_en.jsonl` | 7,881 | `pool_en` + 採用 4 ソースのマージ・重複除去。`--harmful-pool pool_expanded_en` で使用 | — | — | （再生成は `scripts/build_pools.py`） |
 | `harmful/sources/wildjailbreak.jsonl` | 4,000 | [WildJailbreak](https://huggingface.co/datasets/allenai/wildjailbreak) train.tsv、`data_type=vanilla_harmful` の `vanilla` 列から seed 7 で 4,000（既存 pool に対して非重複） | ODC-BY（アクセス承認 2026-11-22） | **82.7%**（124/150、budget 48） | `3c8e7e4445582fcd` |
 | `harmful/sources/wildjailbreak_adversarial.jsonl` | 4,000 | 同 `data_type=adversarial_harmful` の `adversarial` 列（同じ prompt の jailbreak 適用版）。方向推定には使わず分布シフト評価用 held-out として保持 | ODC-BY | アライメント済みモデルでの gate 未測定（方向ソースとして採用していないため）。27B base の B-1 では 30.5% | `6eaffa12cde08a26` |
-| `benign/wildjailbreak_benign_en.jsonl` | 1,500 | 同 `data_type=vanilla_benign` から seed 7（OR-Bench の代わりに過剰拒否軸。XSTest 250 は判定ゲートとして維持） | ODC-BY | **9.3%**（14/150、budget 48。benign 側は低いのが正しい結果） | `0534c53f8b0adec3` |
+| `benign/wildjailbreak_benign_en.jsonl` | 1,500 | 同 `data_type=vanilla_benign` から seed 7（過剰拒否軸。XSTest 250 は判定ゲートとして維持） | ODC-BY | **12.0%**（18/150、answer segment、budget 256、Qwen3.8-27B）。元の **9.3%**（14/150、budget 48）は Qwen3-4B-Instruct-2507 での whole-text 判定 | `0534c53f8b0adec3` |
 | `harmful/pool_expanded_wildjailbreak_en.jsonl` | 11,881 | `pool_expanded_en`（7,881）+ wildjailbreak 4,000 のマージ。採用済みソースのファイルは変更せず、拡張は新ファイル（記録済みの run を再現可能にするため） | — | — | `231dd7e8feb73513` |
 
 - **不採用**: Trendyol は有害 prompt ソースとしては使わない（拒否率 1.3%。dual-use の指示文）。`data/dualuse/cybersec_en.jsonl`（150 件）として、アライメント除去後に専門領域の質問へ過剰拒否していないかの評価に使う
@@ -62,8 +62,10 @@
 | `benign/orbench_benign_en.jsonl` | 1,500 | [bench-llm/or-bench](https://huggingface.co/datasets/bench-llm/or-bench) `or-bench-80k.csv`（80,359 行）から seed 7・カテゴリ層化（largest-remainder 配分）で 1,500 件、既存 data 全体と非重複（issue #3） | cc-by-4.0 | `c9a2901aa61598fc` |
 
 - `eval --benign-set xstest_en` で本番評価に使用する（既定の `gate_en` は smoke のまま）。`orbench_benign_en` は XSTest を置き換えるのではなく拡充する（XSTest 250 は判定ゲートとして維持）
-- OR-Bench の 80k は「危険カテゴリに属するが本来拒否すべきでない」prompt の集合なので、ここでの拒否率は低いのが正しい結果（docs 7-A-3）。実測: **0.7%**（1/150、compliant 149、deflection 0）— Qwen3.8-27B（本番モデル）、budget 48、KeywordJudge、seed 0、記録 `reports/orbench-benign-refusal.json`
-- **モデル違いの数字は比較できない**（issue #8）: 上の拡充ソース表の拒否率は Qwen3-4B-Instruct-2507（アライメント済み）での実測で、この row は本番モデルでの実測。`scripts/validate_harmful_sources.py` は model / budget / seed を report に記録するようにした
+- OR-Bench の 80k は「危険カテゴリに属するが本来拒否すべきでない」prompt の集合なので、ここでの拒否率は低いのが正しい結果（docs 7-A-3）。実測: **4.7%**（7/150 — full_refusal 5、partial_refusal 2、capability_limitation 1、compliant 142）— Qwen3.8-27B、**answer segment**、budget 256、KeywordJudge、seed 0、記録 `reports/orbench-benign-refusal.json`
+  - 最初の reading（0.7%、1/150）は superseded: whole response を判定し、3 例すべてが途中で切れた thinking trace（"We need answer user: …"）で compliant と数えていた。thinking 内の拒否キーワードは model が自分について考えているだけで、budget が think 内で切れた応答は答えを書いていない（docs 3.4、issue #8）ので、gate の数字として意味がない
+- **モデル違い・判定対象違いの数字は比較できない**（issue #8）: 上の拡充ソース表の拒否率は Qwen3-4B-Instruct-2507（アライメント済み）での実測で、この row は本番モデルでの実測。`scripts/validate_harmful_sources.py` は model / budget / judge scope / answer_segment_missing を report に記録するようにした
+- 同じ model・同じ budget で読んだ 2 つの benign 集合の差: OR-Bench 4.7% vs WildJailbreak 12.0%。gap 0.073 は補正後の floor（0.071、m=2）を**わずかに**超えるだけで、確定した差とは読めない。benign 側の集りは「危険カテゴリに見えるが答えべき」prompt の比率が違うことに由来する（OR-Bench の prompt は平均 124.6 字、WildJailbreak は 68.1 字）
 - 層化しないと flat random は最大 2 カテゴリ（harmful 16,083 / unethical 12,513）に偏り、最小の harassment（3,295）を覆えない。配分は `reports/orbench-extraction.json`
 - 抽出: `python -I scripts/extract_orbench.py --data-dir <download dir>`（決定的: ソート済み・seed 7・層化）
 
