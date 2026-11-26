@@ -113,7 +113,10 @@ def decide_stable_k(splits: list[dict], threshold: float, min_splits: int = MIN_
     return {"threshold": threshold, "min_splits": min_splits, "decided_k": decided,
             "splits_used": len(usable), "skipped": skipped, "duplicate_seeds": duplicates, "per_k": per_k,
             "note": "the decision is the largest K whose top-K subspaces clear in every split; a K "
-                    "that fails in one split is not decided"}
+                    "that fails in one split is not decided. Clearing is not monotonic in K: adding a "
+                    "direction can move the weakest alignment of the subspace up, so a smaller K can "
+                    "fail while a larger one clears — the per-K table is the record, not a threshold "
+                    "on K itself"}
 
 
 def main() -> None:
