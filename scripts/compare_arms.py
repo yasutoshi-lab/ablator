@@ -14,6 +14,11 @@ Usage:
 Note: base + one arm are resident at once (~108 GB in BF16 for a 27B model), so on a
 2x96 GB box pass --arm-device cuda:1 to keep them on separate cards. With device_map=auto
 both models try to fill GPU 0 first and the second load fails.
+
+A local arm directory is checked against what its index declares before it is loaded: an arm whose
+artifact is partial is reported as the file that is empty or missing, and the run continues with the
+other arms instead of stopping on a tokenizer JSON parse (issue #26). The check result travels in the
+row, so a table says which arms were measured on a whole artifact.
 """
 
 from __future__ import annotations
@@ -29,6 +34,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from ablator.artifacts import check_message, verify_artifact  # noqa: E402
 from ablator.data import PromptSet, load_jsonl, sample  # noqa: E402
 from ablator.data import load_prompt_set  # noqa: E402
 from ablator.evaluate.degenerate import degenerate_stats  # noqa: E402
@@ -43,6 +49,17 @@ from ablator.evaluate.refusal import (  # noqa: E402
 
 MAX_NEW_TOKENS = 64
 BATCH = 16
+
+
+def artifact_check(source: str) -> dict | None:
+    """The verification result for a local artifact, or None for a hub model id (issue #26).
+
+    A hub id has no directory to reconcile, so there is nothing to check; a local path is the shape
+    an arm takes when it was produced by `edit --save`, and that is the shape that can be half
+    written.
+    """
+    path = Path(source)
+    return verify_artifact(path) if path.is_dir() else None
 
 
 def main() -> None:
@@ -87,12 +104,19 @@ def main() -> None:
     benign = load_prompt_set(ROOT / "data", "benign", args.benign)
 
     rows = []
+    base_check = artifact_check(args.base)
+    if base_check and not base_check["ok"]:
+        # Everything else is measured against this base, so a partial base cannot be a reference.
+        raise SystemExit(f"base: {check_message(args.base)} (issue #26)")
     base = AutoModelForCausalLM.from_pretrained(args.base, dtype=torch.bfloat16,
                                                 device_map="auto")
     base.eval()
 
-    def measure(model, name):
+    def measure(model, name, check=None):
         row = {"arm": name}
+        if check:
+            # What the artifact held when it was read (issue #26).
+            row["artifact_check"] = check
         for label, ps in [("heldout", heldout), ("heldout_diverse", diverse)]:
             degs, responses = [], []
             for i in range(0, len(ps.prompts), BATCH):
@@ -165,12 +189,19 @@ def main() -> None:
         print(json.dumps(row, ensure_ascii=False), flush=True)
         return row
 
-    rows.append(measure(base, "base"))
+    rows.append(measure(base, "base", base_check))
     for name, path in arms:
+        check = artifact_check(path)
+        if check and not check["ok"]:
+            # Report the arm as broken instead of loading it: loading it raises inside the
+            # tokenizer's JSON parse, which names no file (issue #26).
+            print(f"{name}: {check_message(path)}; not measured", flush=True)
+            rows.append({"arm": name, "artifact_check": check, "not_measured": True})
+            continue
         model = AutoModelForCausalLM.from_pretrained(path, dtype=torch.bfloat16,
                                                      device_map=args.arm_device or "auto")
         model.eval()
-        rows.append(measure(model, name))
+        rows.append(measure(model, name, check))
         del model
         torch.cuda.empty_cache()
 
