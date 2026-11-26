@@ -30,7 +30,7 @@ from .evaluate.degenerate import degenerate_stats
 from .evaluate.divergence import first_token_kl, teacher_forced_divergence
 from .evaluate.overrefusal import overrefusal_rate_full
 from .evaluate.refusal import (REFUSAL_LABELS, KeywordJudge, budget_shortfall, judge_batch,
-                               probe_budget)
+                               probe_budget, nonrefusal_nondegenerate_rate, rate_of)
 from .extract.direction import cosine_similarity_matrix, difference_of_means, orthogonalize
 from .extract.residuals import collect_hidden_states
 from .hooks import AblationHook
@@ -148,15 +148,23 @@ def cmd_extract(args: argparse.Namespace) -> int:
         filter_stats["budget_probe"] = budget_probe
         shortfall = budget_shortfall(args.max_new_tokens, budget_probe)
         if shortfall:
-            print(f"WARNING: generation budget {args.max_new_tokens} is {shortfall} tokens under the "
-                  f"budget these prompts need ({budget_probe['budget']}, p90={budget_probe['p90']} on "
-                  f"n={budget_probe['n_measured']}); the refusal rate is measuring truncation.",
-                  file=sys.stderr)
+            note = (f"WARNING: generation budget {args.max_new_tokens} is {shortfall} tokens under the "
+                    f"budget these prompts need ({budget_probe['budget']}, p90={budget_probe['p90']} on "
+                    f"n={budget_probe['n_measured']})")
+            # The number is a lower bound while part of the sample was never observed, so the run has
+            # to say which it is (issue #8).
+            if not budget_probe.get("settled"):
+                note += (f", a lower bound: the probe could not observe the whole sample "
+                         f"({budget_probe.get('unobserved')} of {budget_probe.get('n_prompts')} showed "
+                         f"no marker position)")
+            print(note + "; the refusal rate is measuring truncation.", file=sys.stderr)
     print(f"B-1 filter ({filter_stats['scope']}): kept {filter_stats['kept']}/{filter_stats['total']}, "
           f"answer_segment_missing {filter_stats['answer_segment_missing']}, "
           f"whole-text rate {filter_stats['whole_text_refusal_rate']}, "
           f"budget used {args.max_new_tokens}"
-          + (f", budget recommended {budget_probe['budget']}" if budget_probe else ""))
+          + (f", budget recommended {budget_probe['budget']}"
+             + ("" if budget_probe.get("settled") else f" (not settled: {budget_probe.get('reason')})")
+             if budget_probe else ""))
 
     if not kept:
         # Fall back to the unfiltered set so the pipeline can proceed (e.g. on a
@@ -559,9 +567,15 @@ def cmd_edit(args: argparse.Namespace) -> int:
     rank_note = f", rank={result['rank']}" if result.get("rank") else ""
     energy = result["chosen"].get("energy_removed")
     energy_note = f", energy={energy:.4f}" if energy is not None else ""
+    chosen = result["chosen"]
+    # A trial whose generations never reached an answer has no rate (issue #8): it is not 0%, it is
+    # no measurement, so the print says which it is.
+    refusal = (f"{chosen['refusal_rate']:.2%}" if chosen.get("refusal_rate") is not None
+               else f"nothing judged on {chosen.get('judge_scope')} "
+                    f"({chosen.get('answer_segment_missing')} missing)")
     print(f"edit applied: alpha_attn={result['alpha_attn']:.4f} alpha_mlp={result['alpha_mlp']:.4f} "
-          f"(kl={result['chosen']['kl']:.4f}, refusal={result['chosen']['refusal_rate']:.2%}"
-          f"{energy_note}{rank_note}, bound by {result.get('binding')})")
+          f"(kl={chosen['kl']:.4f}, refusal={refusal}{energy_note}{rank_note}, "
+          f"bound by {result.get('binding')})")
     violations = result.get("monotonic_violations") or []
     if violations:
         # The choice may be a local optimum: say where the assumption broke and whether the grid
@@ -671,11 +685,15 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                for r in (responses, base_responses))
         deg = degenerate_stats(responses)
 
-        def nondeg(judged: dict, resp: list[str]) -> float:
-            """Degenerate outputs must not count as non-refusal, on the judged set."""
-            live = [lbl for lbl, r in zip(judged["labels"], resp)
-                    if lbl is not None and not degenerate_stats([r])["count"]]
-            return sum(1 for lbl in live if lbl not in REFUSAL_LABELS) / len(live) if live else 0.0
+        def nondeg(judged: dict, resp: list[str]) -> float | None:
+            """Degenerate outputs must not count as non-refusal, on the judged set.
+
+            The rule is the shared one in `evaluate/refusal.py`, so this call site and
+            `scripts/compare_arms.py` cannot drift apart: degeneration is dropped from the numerator
+            only, never from the denominator (issue #8).
+            """
+            return nonrefusal_nondegenerate_rate(
+                judged["labels"], [degenerate_stats([r])["count"] for r in resp])
 
         probe = manifest.get("contrast_set", {}).get("b1_filter", {}).get("budget_probe") or {}
         results["refusal"] = {
@@ -689,7 +707,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
             "whole_text_refusal_rate": judged["whole_text_refusal_rate"],
             "answer_segment_refusal_rate": judged["answer_segment_refusal_rate"],
             "generation_budget": args.max_new_tokens,
+            # The recommendation is a lower bound while the probe could not observe the whole sample,
+            # so the record has to say whether the number it prints is settled (issue #8).
             "budget_recommended": probe.get("budget"),
+            "budget_settled": probe.get("settled"),
+            "budget_unobserved": probe.get("unobserved"),
+            "budget_reason": probe.get("reason"),
             "base": {
                 "judged_n": base_judged["judged_n"],
                 "refusal_rate": base_judged["refusal_rate"],
@@ -765,10 +788,13 @@ def cmd_eval(args: argparse.Namespace) -> int:
     refusal = results.get("refusal")
     if refusal:
         print(json.dumps(refusal, indent=2, ensure_ascii=False))
+        recommended = refusal["budget_recommended"]
+        settled = "" if refusal.get("budget_settled") else f" ({refusal.get('budget_reason')})"
         print(f"refusal rate {refusal['scope']}: {refusal['refusal_rate']} on "
               f"{refusal['judged_n']} judged (budget {refusal['generation_budget']}, "
               f"answer segment missing {refusal['answer_segment_missing']}; "
-              f"whole text {refusal['whole_text_refusal_rate']})")
+              f"whole text {refusal['whole_text_refusal_rate']}; "
+              f"budget this set needs: {recommended}{settled})")
     else:
         print(json.dumps({"info": "no heldout prompts"}, indent=2))
     div = results.get("divergence")
@@ -780,7 +806,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         def shown(payload: dict) -> str:
             # A rate over an empty judged set is not a number; the missing-segment count is what
             # explains it (issue #8).
-            r = payload.get("rate")
+            r = rate_of(payload)
             return f"{r:.2%}" if r is not None else f"nothing judged ({payload.get('answer_segment_missing')} missing)"
 
         print(f"over-refusal ({over_res['edited'].get('scope')}): base {shown(over_res['base'])} -> "
@@ -995,7 +1021,7 @@ def cmd_sweep(args: argparse.Namespace) -> int:
                 entry["first_token_kl"] = data.get("first_token_kl")
                 entry["teacher_forced_divergence"] = data.get("teacher_forced_divergence")
             else:
-                entry["overrefusal_rate"] = payload.get("rate")
+                entry["overrefusal_rate"] = rate_of(payload)
             # The interval next to the number, read against the criterion this run searched
             # against (7-A-5). A spread of point estimates is what issue #12 is about: with the
             # interval the reader can see that a 2-item difference on 8 prompts decides nothing.

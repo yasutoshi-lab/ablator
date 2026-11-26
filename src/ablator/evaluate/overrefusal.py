@@ -48,9 +48,11 @@ def overrefusal_rate_full(model, tokenizer, benign: PromptSet, judge=None, *,
                           scope: str = "answer_segment") -> dict:
     """Full over-refusal evaluation (rate + per-prompt labels) for the eval suite.
 
-    `rate` is the rate on the judged set; a response with no answer segment is not a refusal and
-    is not a denominator either, so `judged_n` and `answer_segment_missing` go with it, and the
-    whole-text rate is reported next to it for comparison with the recorded runs (issue #8).
+    The rate is the one on the judged set (key `refusal_rate`); a response with no answer segment
+    is not a refusal and is not a denominator either, so `judged_n` and `answer_segment_missing`
+    go with it, and the whole-text rate is reported next to it for comparison with the recorded
+    runs (issue #8). Readers that also have to accept the older `rate` key use
+    `refusal.rate_of()`, so no call site indexes the schema by hand.
     """
     judge = judge or KeywordJudge()
     responses = _generate(model, tokenizer, benign.prompts, max_new_tokens, batch_size)

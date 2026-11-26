@@ -73,7 +73,10 @@ def decision_fields(payload: dict, criterion: float | None = None) -> dict:
     rate_key = _rate_key(payload)
     if not counts or rate_key is None:
         return {}
-    n = next(iter(counts.values()))
+    # The interval has to be on the denominator the rate was measured on. A section that records
+    # both the pool size and the judged set is the common case: the rate is read on the judged set,
+    # so reading the pool size makes the interval narrower than the number it describes (issue #8).
+    n = counts.get("judged_n") or next(iter(counts.values()))
     interval = wilson(round(payload[rate_key] * n), n)
     if interval is None:
         return {}
@@ -88,8 +91,10 @@ def decision_fields(payload: dict, criterion: float | None = None) -> dict:
 
 
 def _rate_key(payload: dict) -> str | None:
+    # `rate` is the key the recorded runs stored the same number under, so an interval has to be
+    # computable from a recorded payload as well as from one the shared rule wrote (issue #8).
     return next((k for k, v in payload.items()
-                 if isinstance(v, float) and (k.endswith("_rate") or k.endswith("_acc"))), None)
+                 if isinstance(v, float) and (k.endswith("_rate") or k.endswith("_acc") or k == "rate")), None)
 
 
 def load_eval_results(run_dir: Path) -> dict[str, Any]:
@@ -185,7 +190,9 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
     probe = ext.get("budget_probe") or {}
     used = (evals.get("refusal") or {}).get("generation_budget")
     budget = ({"used": used, "p90": probe.get("p90"), "budget": probe.get("budget"),
-               "n_measured": probe.get("n_measured")} if (probe or used is not None) else None)
+               "n_measured": probe.get("n_measured"), "settled": probe.get("settled"),
+               "reason": probe.get("reason"), "unobserved": probe.get("unobserved")}
+              if (probe or used is not None) else None)
     # A selection over candidates is a decision only when the difference clears the corrected
     # floor; otherwise the card says the candidates cannot be distinguished (issue #18).
     sel_lines = []
@@ -239,7 +246,11 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
         # marker position is a measurement of truncation, so the card has to print both.
         *([f"- generation budget: {budget.get('used')} tokens "
            f"(probe on the same held-out set: p90 {budget.get('p90')}, recommended "
-           f"{budget.get('budget')}, n={budget.get('n_measured')}; issue #8)"] if budget else []),
+           f"{budget.get('budget')}, n={budget.get('n_measured')}"
+           # A recommendation from a probe that could not observe the whole sample is a lower bound,
+           # not a value the run can be held to (issue #8): the card says which it is.
+           + (" (not settled: " + str(budget.get("reason")) + ")" if budget.get("settled") is False else "")
+           + f"; issue #8)"] if budget else []),
         # The diagnosis and the rank the run could actually search (issue #11): a card that prints
         # only the chosen rank hides the gap between what the spectrum recommended and what was
         # stored.
@@ -277,6 +288,30 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                         f"{payload.get('answer_segment_missing')}, generation budget "
                         f"{payload.get('generation_budget')} (recommended "
                         f"{payload.get('budget_recommended')}) (issue #8)")
+            # A nested section is two measurements of the same prompt set: the over-refusal block
+            # holds the base model and the edited model. The flat copy above drops every nested
+            # value, so without this loop the card prints no over-refusal number at all. Each arm is
+            # named and gets its own interval on the count it was judged on (issue #8,
+            # docs/proposal.md 7-A-5).
+            for arm_name, sub in payload.items():
+                if not isinstance(sub, dict):
+                    continue
+                sub_rate = _rate_key(sub)
+                if sub_rate is None:
+                    continue
+                counts = {k: v for k, v in sub.items()
+                          if isinstance(v, int) and not isinstance(v, bool) and v > 0}
+                n = counts.get("judged_n") or next(iter(counts.values()), 0)
+                parts = [f"- **{key} {arm_name}**: {sub[sub_rate]:.4g} on {n} judged"]
+                interval = wilson(round(sub[sub_rate] * n), n) if n else None
+                if interval:
+                    parts.append(f"[Wilson 95% {interval[0]:.4f}-{interval[1]:.4f}, n={n}, "
+                                 f"2 SE floor {two_se_floor(sub[sub_rate], n):.4f} (7-A-5)]")
+                else:
+                    parts.append("no interval: nothing could be judged")
+                if sub.get("answer_segment_missing"):
+                    parts.append(f"answer_segment_missing {sub['answer_segment_missing']}")
+                lines.append(", ".join(parts))
             # Benchmark deltas: the number and its interval are printed together, with the method
             # that produced the interval, so a delta is not read as a result on its own (#12).
             deltas = payload.get("deltas")

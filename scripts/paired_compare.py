@@ -123,8 +123,14 @@ def run_labels(args, rules: dict) -> None:
         # A generation that never reached an answer segment cannot be judged, so it stays out of
         # the paired test instead of counting as "did not refuse" (issue #8).
         judged = [k for k in common if la[k].get(scope) is not None and lb[k].get(scope) is not None]
+        # The missing count is a property of the answer segment whichever scope is being read
+        # (docs/proposal.md A-6, issue #8): on the whole-text scope a generation cut inside its think
+        # block is still a generation that never wrote an answer, and reporting 0 there loses the
+        # reason the two scopes can disagree on the same pair.
+        segment_missing = sum(1 for k in common
+                              if la[k].get("segment") is None or lb[k].get("segment") is None)
         if not judged:
-            rows.append({"scope": scope, "n": 0, "answer_segment_missing": len(common)})
+            rows.append({"scope": scope, "n": 0, "answer_segment_missing": segment_missing})
             continue
         only_a = sum(1 for k in judged if refused(la[k]) and not refused(lb[k]))
         only_b = sum(1 for k in judged if refused(lb[k]) and not refused(la[k]))
@@ -138,7 +144,7 @@ def run_labels(args, rules: dict) -> None:
         budgets.discard(None)
         row = {
             "scope": scope, "n": len(judged),
-            "answer_segment_missing": len(common) - len(judged),
+            "answer_segment_missing": segment_missing,
             "generation_budget": sorted(budgets) if len(budgets) > 1 else (sorted(budgets)[0] if budgets else None),
             f"{args.a}_refused": sum(1 for k in judged if refused(la[k])),
             f"{args.b}_refused": sum(1 for k in judged if refused(lb[k])),
