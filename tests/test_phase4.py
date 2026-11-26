@@ -181,5 +181,19 @@ def test_sweep_command_aggregates(tiny_model_and_tokenizer, tmp_path):
     assert "refusal_rate" in summary["spread"]
     for run in summary["runs"]:
         assert (Path(run["run"]) / "eval" / "divergence.json").exists()
+
+    # issue #12: the spread is printed with its interval and the rule that produced it, and each
+    # run row carries the decision fields. A spread of point estimates is not a result.
+    s = summary["spread"]["refusal_rate"]
+    assert s["method"] == "bootstrap_ci" and s["n"] == 2 and s["ci_95"]
+    assert s["seed"] == 0 and s["n_resamples"] == 2000
+    assert s["ci_95"][0] <= s["mean"] <= s["ci_95"][1]
+    # 2 seeds is not above seeds_min, so the spread across seeds decides nothing here; the per-run
+    # interval below is what can decide.
+    assert s["decidable"] is False
+    for run in summary["runs"]:
+        d = run["refusal_decision"]
+        assert "interval_95" in d and "two_se_floor" in d and d["n"] > 0
+        assert d["criterion"] == 0.05
     # Seed-variation plot regenerated from the runs (4.5 contract).
     assert (tmp_path / "reports" / "sweep-t-seed_variation.png").exists()

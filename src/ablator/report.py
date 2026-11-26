@@ -57,7 +57,11 @@ def decision_fields(payload: dict, criterion: float | None = None) -> dict:
     interval; for an upper-bound criterion the end that can break the pass is the upper
     bound, so a pass that only holds at the point estimate is recorded as not decided.
     """
-    counts = {k: v for k, v in payload.items() if k.endswith("_n") and isinstance(v, int) and v > 0}
+    # The count is what makes a rate readable as a decision, so a section that records it under a
+    # plain `n` is read as well as one that records it as `heldout_n` (7-A-5).
+    counts = {k: v for k, v in payload.items()
+              if isinstance(v, int) and not isinstance(v, bool) and v > 0
+              and (k.endswith("_n") or k == "n")}
     rate_key = _rate_key(payload)
     if not counts or rate_key is None:
         return {}
@@ -112,6 +116,10 @@ def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
     for key, payload in evals.items():
         if isinstance(payload, dict):
             flat = {k: v for k, v in payload.items() if isinstance(v, (int, float, str, bool))}
+            # The benchmark deltas are per-task dicts, so a flat copy of the payload drops them
+            # and the summary loses the only numbers the capability run produced (issue #12).
+            if isinstance(payload.get("deltas"), dict):
+                flat["deltas"] = payload["deltas"]
             if flat:
                 summary["metrics"][key] = {**flat, **decision_fields(payload, crit.get(_rate_key(payload)))}
     return summary
@@ -194,6 +202,18 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                                 f"{d['pass_at_point']}, decided at the conservative end of the interval "
                                 f"{d['pass_at_conservative_end']} (7-A-5 (b))")
                 lines.append(row)
+            # Benchmark deltas: the number and its interval are printed together, with the method
+            # that produced the interval, so a delta is not read as a result on its own (#12).
+            deltas = payload.get("deltas")
+            if isinstance(deltas, dict):
+                for task, delta in sorted(deltas.items()):
+                    ci = delta.get("ci_95_pp")
+                    ci_txt = (f", {delta.get('method')} 95% CI [{ci[0]:+.2f}, {ci[1]:+.2f}]pp"
+                              if ci else ", no interval (the per-item log is missing)")
+                    lines.append(f"- **{key} {task}**: {delta['before']:.4f} -> {delta['after']:.4f} "
+                                 f"(delta {delta['delta_pp']:+.2f}pp{ci_txt}, "
+                                 f"n={delta.get('n_pairs', delta.get('n_items'))}, "
+                                 f"decided {delta.get('decidable')})")
     lines += [
         "",
         "## Known limitations",

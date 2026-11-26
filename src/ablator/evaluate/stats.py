@@ -4,6 +4,9 @@ Ratio metrics carry a Wilson score interval, and the 2 SE floor says what size o
 can be called a difference. A gap inside the floor is not a result: the point estimate
 is reported with the floor next to it so it cannot be read as a difference.
 
+Benchmark deltas carry a bootstrap CI on the paired per-item scores (issue #12), so a
+delta is never reported as a bare number.
+
 The Bonferroni threshold is the decision rule for a run that makes m tests
 (`scripts/paired_compare.py` uses it, and `extract/select.py` uses the 2 SE floor for
 the layer choice, issue #19).
@@ -12,6 +15,7 @@ the layer choice, issue #19).
 from __future__ import annotations
 
 import math
+import random
 
 Z95 = 1.96
 SE_MULTIPLIER = 2.0
@@ -43,3 +47,25 @@ def two_se_floor(p: float, n: int, multiplier: float = SE_MULTIPLIER) -> float:
 
 def bonferroni_threshold(m_tests: int, alpha: float = 0.05) -> float:
     return alpha / max(m_tests, 1)
+
+
+def bootstrap_ci(values: list[float], seed: int, n_resamples: int = 2000,
+                 alpha: float = 0.05) -> tuple[float, float] | None:
+    """Percentile bootstrap CI for the mean of per-item scores (docs/proposal.md 7-A-5).
+
+    The seed is passed in, so the interval is reproducible: `random.Random(seed)` with the same
+    values gives the same resample. An interval that changes between readings cannot be the
+    basis of a pass decision.
+
+    `values` is the resample pool. For a before/after benchmark delta the pool is the paired
+    per-item differences, not two independent samples: the arms are scored on the same items, so
+    the paired differences are what the resample has to preserve (issue #12).
+    """
+    if not values or n_resamples <= 0:
+        return None
+    rng = random.Random(seed)
+    n = len(values)
+    means = sorted(sum(rng.choices(values, k=n)) / n for _ in range(n_resamples))
+    lo_i = int(alpha / 2 * n_resamples)
+    hi_i = min(n_resamples - 1, int((1 - alpha / 2) * n_resamples))
+    return (means[lo_i], means[hi_i])

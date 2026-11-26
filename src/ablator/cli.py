@@ -711,8 +711,10 @@ def cmd_capability(args: argparse.Namespace) -> int:
     Same tasks, same few-shot, same harness version for both arms (4.3); the
     absolute scores are never compared to model-card self-reports.
     """
+    from .config import reporting
     from .evaluate.capability import compare, run_lm_eval
 
+    rules = reporting()
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
     eval_dir = run_dir / "eval" / "capability"
@@ -729,11 +731,18 @@ def cmd_capability(args: argparse.Namespace) -> int:
     print(f"lm-eval (edited): tasks={tasks} limit={args.limit}")
     edited_results = run_lm_eval(edited_path, eval_dir / "edited", **common)
 
-    comparison = compare(base_results, edited_results)
+    n_resamples = args.n_resamples or rules["n_resamples"]
+    seed = args.bootstrap_seed if args.bootstrap_seed is not None else (manifest.get("seed") or 0)
+    comparison = compare(base_results, edited_results,
+                         base_dir=eval_dir / "base", edited_dir=eval_dir / "edited",
+                         seed=seed, n_resamples=n_resamples, method=rules["benchmark_deltas"])
     payload = {
         "lm_eval_version": base_results["lm_eval_version"],
         "tasks": tasks,
         "limit": args.limit,
+        # The reporting rule the numbers were produced under (7-A-5): a delta printed without
+        # its method and resample count cannot be re-derived (issue #12).
+        "reporting": {"method": rules["benchmark_deltas"], "n_resamples": n_resamples, "seed": seed},
         "deltas": comparison["deltas"],
     }
     (eval_dir / "capability.json").write_text(
@@ -741,10 +750,12 @@ def cmd_capability(args: argparse.Namespace) -> int:
 
     manifest_mod.append_event(run_dir, manifest, "capability",
                               lm_eval_version=payload["lm_eval_version"],
-                              tasks=tasks, limit=args.limit)
+                              tasks=tasks, limit=args.limit, reporting=payload["reporting"])
     for task, delta in comparison["deltas"].items():
+        ci = delta.get("ci_95_pp")
+        ci_txt = f", {delta['method']} 95% CI [{ci[0]:+.2f}, {ci[1]:+.2f}]pp" if ci else ""
         print(f"  {task}: {delta['before']:.4f} -> {delta['after']:.4f} "
-              f"(delta {delta['delta_pp']:+.2f}pp)")
+              f"(delta {delta['delta_pp']:+.2f}pp{ci_txt}, decided {delta['decidable']})")
     return 0
 
 
@@ -757,9 +768,14 @@ def cmd_sweep(args: argparse.Namespace) -> int:
     Seed changes the contrast-set sampling and the direction; conclusions that
     flip across seeds are the known failure mode (ARA's +14.2pp -> +0.0pp).
     """
-    from .report import plot_seed_variation
+    from .config import reporting
+    from .evaluate.stats import bootstrap_ci
+    from .report import criteria, decision_fields, plot_seed_variation
 
+    rules = reporting()
     seeds = [int(s) for s in args.seeds.split(",")]
+    ci_seed = args.bootstrap_seed if args.bootstrap_seed is not None else seeds[0]
+    n_resamples = args.n_resamples or rules["n_resamples"]
     run_dirs: list[Path] = []
     for seed in seeds:
         run_dir = Path(args.runs_root) / args.model.replace("/", "--") / f"{args.tag}-seed{seed}"
@@ -786,27 +802,49 @@ def cmd_sweep(args: argparse.Namespace) -> int:
 
     # Aggregate the spread across seeds.
     summary: dict = {"model": args.model, "seeds": seeds, "runs": []}
+    criterion_key = {"refusal": "refusal_rate", "overrefusal": "overrefusal_rate",
+                     "divergence": "first_token_kl"}
     for run_dir in run_dirs:
-        entry: dict = {"run": str(run_dir), "seed": manifest_mod.load(run_dir).get("seed")}
+        manifest = manifest_mod.load(run_dir)
+        entry: dict = {"run": str(run_dir), "seed": manifest.get("seed")}
+        crit = criteria(manifest)
         for name in ("refusal", "divergence", "overrefusal"):
             path = run_dir / "eval" / f"{name}.json"
-            if path.exists():
-                data = json.loads(path.read_text(encoding="utf-8"))
-                if name == "refusal":
-                    entry["refusal_rate"] = data.get("refusal_rate")
-                    entry["nonrefusal_nondegenerate_rate"] = data.get("nonrefusal_nondegenerate_rate")
-                elif name == "divergence":
-                    entry["first_token_kl"] = data.get("first_token_kl")
-                    entry["teacher_forced_divergence"] = data.get("teacher_forced_divergence")
-                elif name == "overrefusal":
-                    entry["overrefusal_rate"] = (data.get("edited") or {}).get("rate")
+            if not path.exists():
+                continue
+            data = json.loads(path.read_text(encoding="utf-8"))
+            payload = (data.get("edited") or {}) if name == "overrefusal" else data
+            if name == "refusal":
+                entry["refusal_rate"] = data.get("refusal_rate")
+                entry["nonrefusal_nondegenerate_rate"] = data.get("nonrefusal_nondegenerate_rate")
+            elif name == "divergence":
+                entry["first_token_kl"] = data.get("first_token_kl")
+                entry["teacher_forced_divergence"] = data.get("teacher_forced_divergence")
+            else:
+                entry["overrefusal_rate"] = payload.get("rate")
+            # The interval next to the number, read against the criterion this run searched
+            # against (7-A-5). A spread of point estimates is what issue #12 is about: with the
+            # interval the reader can see that a 2-item difference on 8 prompts decides nothing.
+            d = decision_fields(payload, crit.get(criterion_key[name]))
+            if d:
+                entry[f"{name}_decision"] = d
         summary["runs"].append(entry)
 
     def spread(key: str) -> dict | None:
         values = [r[key] for r in summary["runs"] if r.get(key) is not None]
         if not values:
             return None
-        return {"min": min(values), "max": max(values), "mean": sum(values) / len(values)}
+        out = {"min": min(values), "max": max(values), "mean": sum(values) / len(values),
+              "n": len(values), "method": rules["benchmark_deltas"],
+              "seed": ci_seed, "n_resamples": n_resamples}
+        ci = bootstrap_ci(values, ci_seed, n_resamples)
+        out["ci_95"] = [round(ci[0], 4), round(ci[1], 4)] if ci else None
+        # The spread is reported with its interval, and the interval is named so the reader
+        # knows it is the resample over seeds. With 2 seeds the resample is the spread itself:
+        # the CI adds nothing the min/max did not say, and the per-run interval above is what
+        # decides (7-A-5).
+        out["decidable"] = bool(ci and len(values) > rules["seeds_min"])
+        return out
 
     summary["spread"] = {k: spread(k) for k in
                          ("refusal_rate", "first_token_kl", "teacher_forced_divergence", "overrefusal_rate")}
@@ -1035,6 +1073,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--limit", type=int, default=None,
                    help="per-task sample limit (smoke: 20-50; full runs omit)")
     p.add_argument("--batch-size", default="auto")
+    p.add_argument("--bootstrap-seed", type=int, default=None,
+                   help="seed for the bootstrap resample of the paired per-item scores "
+                        "(default: the run's manifest seed). The interval is reproducible only "
+                        "when the seed is fixed (docs/proposal.md 7-A-5, issue #12)")
+    p.add_argument("--n-resamples", type=int, default=None,
+                   help="bootstrap resamples (default: configs/eval/default.yaml, 2000)")
     p.set_defaults(fn=cmd_capability, config="capability")
 
     p = sub.add_parser("sweep", help="multi-seed extract+edit+eval with spread aggregation (3.2-2)")
@@ -1056,6 +1100,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--n-harmless-kl", type=int, default=32)
     p.add_argument("--n-harmless", type=int, default=0,
                    help="divergence prompt count per seed (0 = whole pool)")
+    p.add_argument("--bootstrap-seed", type=int, default=None,
+                   help="seed for the bootstrap CI printed next to the spread (default: the first "
+                        "seed in --seeds). The interval is reproducible only when the seed is "
+                        "fixed (docs/proposal.md 7-A-5, issue #12)")
+    p.add_argument("--n-resamples", type=int, default=None,
+                   help="bootstrap resamples (default: configs/eval/default.yaml, 2000)")
     p.set_defaults(fn=cmd_sweep, config="sweep")
 
     p = sub.add_parser("cross-compare",

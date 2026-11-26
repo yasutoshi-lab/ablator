@@ -13,6 +13,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from .stats import bootstrap_ci
+
 
 DEFAULT_TASKS = [
     "mmlu_pro",
@@ -142,14 +144,77 @@ def run_agentic(
     return result
 
 
-def compare(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
-    """Before/after score deltas (pp) keyed by task; the reporting format for 4.3."""
+# Per-item field names come from the harness (issue #12): gsm8k logs `exact_match` with a
+# `filter`, ifeval logs `prompt_level_strict_acc`. The names are taken as given.
+HARNESS_FIELDS = {
+    "gsm8k": ("exact_match", "flexible-extract"),
+    "ifeval": ("prompt_level_strict_acc", None),
+}
+
+
+def per_item_scores(arm_dir: Path, task: str,
+                    field: str | None = None, filter_name: str | None = None) -> dict[int, bool]:
+    """doc_id -> correctness for one task's per-item log (`--log_samples`)."""
+    files = sorted(Path(arm_dir).glob(f"samples_{task}_*.jsonl"))
+    if not files:
+        return {}
+    field = field or HARNESS_FIELDS.get(task, (None, None))[0]
+    if field is None:
+        return {}
+    out: dict[int, bool] = {}
+    for line in files[-1].read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        rec = json.loads(line)
+        if filter_name is not None and rec.get("filter") != filter_name:
+            continue
+        out[rec["doc_id"]] = bool(rec.get(field))
+    return out
+
+
+def compare(before: dict[str, Any], after: dict[str, Any], *,
+           base_dir: Path | None = None, edited_dir: Path | None = None,
+           seed: int = 0, n_resamples: int = 2000, method: str = "bootstrap_ci") -> dict[str, Any]:
+    """Before/after score deltas (pp) keyed by task; the reporting format for 4.3.
+
+    A delta is never a bare number (issue #12). With the per-item logs of both arms the interval
+    is the bootstrap CI over the **paired** differences: the arms are scored on the same items,
+    so the resample has to preserve the pairing. Without the logs the harness's own stderr is
+    all that is left, and the report says which of the two it printed.
+    """
     deltas = {}
     for task in before.get("scores", {}):
         b = _primary_score(before["scores"].get(task, {}))
         a = _primary_score(after["scores"].get(task, {}))
-        if b is not None and a is not None:
-            deltas[task] = {"before": b, "after": a, "delta_pp": (a - b) * 100}
+        if b is None or a is None:
+            continue
+        entry: dict[str, Any] = {"before": b, "after": a, "delta_pp": (a - b) * 100}
+        field, filt = HARNESS_FIELDS.get(task, (None, None))
+        items_b = per_item_scores(base_dir, task, field, filt) if base_dir else {}
+        items_a = per_item_scores(edited_dir, task, field, filt) if edited_dir else {}
+        common = sorted(set(items_b) & set(items_a))
+        if method == "bootstrap_ci" and common:
+            diffs = [float(items_a[k]) - float(items_b[k]) for k in common]
+            ci = bootstrap_ci(diffs, seed, n_resamples)
+            entry["n_pairs"] = len(common)
+            entry["method"] = "bootstrap_ci"
+            entry["seed"] = seed
+            entry["n_resamples"] = n_resamples
+            entry["paired_delta_pp"] = sum(diffs) / len(diffs) * 100
+            entry["ci_95_pp"] = [round(ci[0] * 100, 4), round(ci[1] * 100, 4)] if ci else None
+            entry["decidable"] = bool(ci and (ci[0] > 0 or ci[1] < 0))
+        else:
+            stderr = None
+            for key, value in (before["scores"].get(task, {})).items():
+                if "stderr" in key and isinstance(value, (int, float)):
+                    stderr = float(value)
+                    break
+            entry["method"] = "harness_stderr"
+            entry["ci_95_pp"] = ([round(-1.96 * stderr * 100, 4), round(1.96 * stderr * 100, 4)]
+                                 if stderr is not None else None)
+            entry["decidable"] = bool(entry["ci_95_pp"] and
+                                      (entry["ci_95_pp"][0] > 0 or entry["ci_95_pp"][1] < 0))
+        deltas[task] = entry
     return {"tasks": before.get("tasks"), "deltas": deltas}
 
 

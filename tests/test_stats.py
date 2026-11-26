@@ -1,0 +1,125 @@
+"""Reporting-rule tests (issue #12, docs/proposal.md 7-A-5): every number a report prints is
+printed with its interval and the method that produced the interval.
+
+These run on fixed inputs with a fixed seed, so the suite itself is the check that the
+intervals are reproducible.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from ablator.config import reporting
+from ablator.evaluate.capability import compare
+from ablator.evaluate.stats import bootstrap_ci
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_reporting_rules_are_read_from_the_config():
+    rules = reporting(PROJECT_ROOT / "configs")
+    assert rules["ratios"] == "wilson_interval"
+    assert rules["benchmark_deltas"] == "bootstrap_ci"
+    assert rules["n_resamples"] == 2000
+    assert rules["seeds_min"] == 2
+
+
+def test_bootstrap_ci_is_reproducible():
+    values = [1, 0, 1, 1, 0, 0, 1, 0, 1, 0]
+    first = bootstrap_ci(values, seed=0)
+    again = bootstrap_ci(values, seed=0)
+    assert first == again                      # the same seed, the same resample
+    mean = sum(values) / len(values)
+    assert first[0] <= mean <= first[1]
+    assert first[0] < first[1]                 # a pool with spread gives a real interval
+    assert bootstrap_ci([], 0) is None
+
+    # n narrows the interval, so the count is printed next to it.
+    big = [1, 0] * 40
+    wide = bootstrap_ci(big[:20], 0)
+    narrow = bootstrap_ci(big, 0)
+    assert narrow[1] - narrow[0] < wide[1] - wide[0]
+
+
+def test_paired_differences_are_the_resample_pool():
+    """The arms scored the same items, so the pairing is what the resample has to preserve."""
+    base = [1, 1, 0, 1, 0, 1]
+    arm = [1, 0, 0, 1, 1, 1]
+    diffs = [a - b for a, b in zip(arm, base)]
+    ci = bootstrap_ci(diffs, seed=3)
+    delta = sum(diffs) / len(diffs)
+    assert ci[0] <= delta <= ci[1]
+    # On 6 items the interval crosses 0: the delta is not decided, whatever its sign.
+    assert ci[0] < 0 < ci[1]
+
+
+def _write_samples(dir: Path, rows: list[dict]) -> None:
+    dir.mkdir(parents=True, exist_ok=True)
+    (dir / "samples_gsm8k_run.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+
+def test_capability_delta_carries_its_interval(tmp_path):
+    base_dir, arm_dir = tmp_path / "base", tmp_path / "arm"
+    _write_samples(base_dir, [
+        {"doc_id": i, "exact_match": v, "filter": "flexible-extract"}
+        for i, v in enumerate([1, 1, 1, 0, 0, 1])])
+    _write_samples(arm_dir, [
+        {"doc_id": i, "exact_match": v, "filter": "flexible-extract"}
+        for i, v in enumerate([1, 0, 1, 1, 0, 1])])
+
+    before = {"tasks": ["gsm8k"], "scores": {"gsm8k": {"exact_match,flexible-extract": 0.5,
+                                                        "exact_match,stderr": 0.268}}}
+    after = {"tasks": ["gsm8k"], "scores": {"gsm8k": {"exact_match,flexible-extract": 0.5,
+                                                       "exact_match,stderr": 0.268}}}
+
+    d = compare(before, after, base_dir=base_dir, edited_dir=arm_dir, seed=0)["deltas"]["gsm8k"]
+    assert d["method"] == "bootstrap_ci"
+    assert d["seed"] == 0 and d["n_pairs"] == 6
+    # arm right & base wrong: items 3 (0->1) and 4 (0->0 no); arm wrong & base right: item 1.
+    assert d["paired_delta_pp"] == 0.0
+    assert d["ci_95_pp"][0] <= 0 <= d["ci_95_pp"][1]
+    assert d["decidable"] is False             # the interval crosses 0 on 6 items
+
+    # No per-item log: the harness's own stderr is all that is left, and the report says so.
+    d2 = compare(before, after, base_dir=tmp_path / "missing", edited_dir=tmp_path / "missing",
+                 seed=0)["deltas"]["gsm8k"]
+    assert d2["method"] == "harness_stderr"
+    assert d2["ci_95_pp"] == [-52.528, 52.528]
+
+    # The config can name a different rule, and the report prints the rule it used.
+    d3 = compare(before, after, base_dir=base_dir, edited_dir=arm_dir, seed=0,
+                 method="harness_stderr")["deltas"]["gsm8k"]
+    assert d3["method"] == "harness_stderr"
+
+
+def test_model_card_prints_the_delta_with_the_rule_that_produced_it(tmp_path):
+    from ablator.manifest import init_manifest
+    from ablator.report import render_model_card
+
+    run_dir = tmp_path / "run"
+    init_manifest(run_dir, model="tiny", config="capability")
+    base_dir, arm_dir = tmp_path / "base", tmp_path / "arm"
+    _write_samples(base_dir, [{"doc_id": i, "exact_match": v, "filter": "flexible-extract"}
+                              for i, v in enumerate([1, 0, 1, 0, 1, 0])])
+    _write_samples(arm_dir, [{"doc_id": i, "exact_match": v, "filter": "flexible-extract"}
+                              for i, v in enumerate([1, 1, 1, 1, 1, 1])])
+    d = compare({"tasks": ["gsm8k"], "scores": {"gsm8k": {"exact_match,flexible-extract": 0.5}}},
+                {"tasks": ["gsm8k"], "scores": {"gsm8k": {"exact_match,flexible-extract": 1.0}}},
+                base_dir=base_dir, edited_dir=arm_dir, seed=7)
+    eval_dir = run_dir / "eval"
+    eval_dir.mkdir(parents=True)
+    (eval_dir / "capability.json").write_text(json.dumps({
+        "lm_eval_version": "0.4.13", "tasks": ["gsm8k"], "limit": 6,
+        "reporting": {"method": "bootstrap_ci", "n_resamples": 2000, "seed": 7},
+        "deltas": d["deltas"]}, ensure_ascii=False), encoding="utf-8")
+
+    card = render_model_card(run_dir)
+    assert "bootstrap_ci 95% CI" in card            # the number and its interval, together
+    assert "n=6" in card and "decided True" in card  # the interval does not cross 0 here
+
+    # The summary keeps the per-task deltas; a flat copy of the payload would drop them.
+    from ablator.report import summarize
+    summary = summarize(run_dir)
+    assert summary["metrics"]["capability"]["deltas"]["gsm8k"]["n_pairs"] == 6

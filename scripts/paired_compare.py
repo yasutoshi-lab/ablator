@@ -35,15 +35,15 @@ import math
 import sys
 from pathlib import Path
 
-from ablator.evaluate.stats import bonferroni_threshold
+from ablator.config import reporting
+from ablator.evaluate.capability import HARNESS_FIELDS, per_item_scores
+from ablator.evaluate.stats import bonferroni_threshold, bootstrap_ci
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# task -> (per-item field, filter name or None)
-METRICS = {
-    "gsm8k": ("exact_match", "flexible-extract"),
-    "ifeval": ("prompt_level_strict_acc", None),
-}
+# task -> (per-item field, filter name or None). The same table `ablator capability` uses, so
+# the script and the library cannot disagree about which field a task scores on (issue #12).
+METRICS = HARNESS_FIELDS
 
 REFUSAL_LABELS = ("full_refusal", "partial_refusal")
 
@@ -57,20 +57,6 @@ def _load_labels(jsonl_path: Path) -> dict[str, dict]:
         rec = json.loads(line)
         out[rec["prompt"]] = {"whole": rec.get("label_whole_text"),
                               "segment": rec.get("label_answer_segment")}
-    return out
-
-
-def _load_items(sample_path: Path, field: str, filter_name: str | None) -> dict[int, bool]:
-    """doc_id -> correctness, for one task's per-item log."""
-    out: dict[int, bool] = {}
-    for line in sample_path.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        rec = json.loads(line)
-        if filter_name is not None and rec.get("filter") != filter_name:
-            continue
-        value = rec.get(field)
-        out[rec["doc_id"]] = bool(value)
     return out
 
 
@@ -91,7 +77,7 @@ RULE = ("two-sided exact p < 0.05 per test; with m tests in the run the decision
         "Bonferroni threshold 0.05/m (docs/proposal.md A-5). Read decidable_after_correction.")
 
 
-def run_labels(args) -> None:
+def run_labels(args, rules: dict) -> None:
     """Paired test on the labels of generations already saved (compare_arms.py --save-responses).
 
     The arms answered the same prompts, so the test only counts the prompts where the two
@@ -112,11 +98,21 @@ def run_labels(args) -> None:
         only_a = sum(1 for k in common if refused(la[k]) and not refused(lb[k]))
         only_b = sum(1 for k in common if refused(lb[k]) and not refused(la[k]))
         p = _mcnemar_exact(only_a, only_b)
+        # The exact p says whether the arms disagree beyond chance; the bootstrap CI on the same
+        # paired prompts says how large that disagreement could be (issue #12). The resample is
+        # deterministic under --bootstrap-seed, so the same inputs give the same interval.
+        diffs = [float(refused(lb[k]) - refused(la[k])) for k in common]
+        ci = bootstrap_ci(diffs, args.bootstrap_seed, args.n_resamples or rules["n_resamples"])
         rows.append({
             "scope": scope, "n": len(common),
             f"{args.a}_refused": sum(1 for k in common if refused(la[k])),
             f"{args.b}_refused": sum(1 for k in common if refused(lb[k])),
             "only_" + args.a: only_a, "only_" + args.b: only_b,
+            "delta_pp": (only_b - only_a) / len(common) * 100,
+            "method": rules["benchmark_deltas"],
+            "seed": args.bootstrap_seed,
+            "n_resamples": args.n_resamples or rules["n_resamples"],
+            "ci_95_pp": [round(ci[0] * 100, 4), round(ci[1] * 100, 4)] if ci else None,
             "mcnemar_exact_p": p,
             "bonferroni_threshold": threshold,
             "decidable_after_correction": p < threshold,
@@ -145,12 +141,17 @@ def main() -> None:
     parser.add_argument("--b", default=None, help="arm name under --responses")
     parser.add_argument("--set", default="heldout", help="set name in the response file name")
     parser.add_argument("--scope", default="both", choices=["whole", "segment", "both"])
+    parser.add_argument("--bootstrap-seed", type=int, default=0,
+                        help="seed for the bootstrap CI printed next to each delta (issue #12)")
+    parser.add_argument("--n-resamples", type=int, default=None,
+                        help="bootstrap resamples (default: configs/eval/default.yaml, 2000)")
     args = parser.parse_args()
+    rules = reporting(ROOT / "configs")
 
     if args.responses:
         if not (args.a and args.b):
             parser.error("--responses needs --a and --b")
-        run_labels(args)
+        run_labels(args, rules)
         return
     if not (args.base_dir and args.arm):
         parser.error("need --base-dir and --arm (harness mode), or --responses with --a and --b")
@@ -170,7 +171,10 @@ def main() -> None:
             if not files:
                 row[task] = {"error": f"no per-item log under {arm_dir}"}
                 continue
-            items = _load_items(files[-1], field, filt)
+            items = per_item_scores(arm_dir, task, field, filt)
+            if not items:
+                row[task] = {"error": f"no per-item log under {arm_dir}"}
+                continue
             if name == "base":
                 row[task] = {"n": len(items), "acc": sum(items.values()) / max(len(items), 1)}
                 row[task]["_items"] = items
@@ -183,11 +187,20 @@ def main() -> None:
             b = sum(1 for k in common if base_items[k] and not items[k])
             c = sum(1 for k in common if not base_items[k] and items[k])
             p = _mcnemar_exact(b, c)
+            # The exact p answers "is there a difference"; the bootstrap CI on the same paired
+            # items says how big it could be (issue #12). Both are printed, not one in place of
+            # the other.
+            diffs = [float(items[k]) - float(base_items[k]) for k in common]
+            ci = bootstrap_ci(diffs, args.bootstrap_seed, args.n_resamples or rules["n_resamples"])
             row[task] = {
                 "n": len(common),
                 "base_acc": sum(base_items[k] for k in common) / max(len(common), 1),
                 "arm_acc": sum(items[k] for k in common) / max(len(common), 1),
                 "delta_pp": (c - b) / max(len(common), 1) * 100,
+                "method": rules["benchmark_deltas"],
+                "seed": args.bootstrap_seed,
+                "n_resamples": args.n_resamples or rules["n_resamples"],
+                "ci_95_pp": [round(ci[0] * 100, 4), round(ci[1] * 100, 4)] if ci else None,
                 "base_right_arm_wrong": b,
                 "base_wrong_arm_right": c,
                 "mcnemar_exact_p": p,
