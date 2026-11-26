@@ -72,7 +72,8 @@ def test_pairs_read_from_disk_are_rechecked_against_the_stored_response(tmp_path
 def test_the_pass_condition_needs_the_same_prompts_and_the_same_conditions():
     before = {"n": 100, "refusal_rate": 0.42, "teacher_forced_divergence": 2.5,
               "degeneration_rate": 0.20, "judge_scope": "answer_segment",
-              "max_new_tokens": 256, "heldout_pool": "heldout_en", "suite": "standard"}
+              "max_new_tokens": 256, "heldout_pool": "heldout_en", "suite": "standard",
+              "prompt_set_id": "a1b2c3d4e5f6"}
     after = dict(before, refusal_rate=0.43, teacher_forced_divergence=1.2, degeneration_rate=0.05)
 
     decision = heal.heal_pass(before, after)
@@ -103,6 +104,83 @@ def test_the_pass_condition_needs_the_same_prompts_and_the_same_conditions():
     decision = heal.heal_pass(before, dict(after, n=80))
     assert not decision["passed"]
     assert any("prompt counts" in r for r in decision["reasons"])
+
+
+def test_a_condition_that_is_missing_cannot_be_read_as_a_match():
+    """Equal prompt counts do not establish that the same prompts were used. Without the prompt-set
+    identity the pairing is not evidence, so the pass cannot be decided (issue #14)."""
+    before = {"n": 100, "refusal_rate": 0.42, "teacher_forced_divergence": 2.5,
+              "degeneration_rate": 0.20, "judge_scope": "answer_segment", "max_new_tokens": 256,
+              "heldout_pool": "heldout_en", "suite": "standard", "prompt_set_id": "a1b2c3d4e5f6"}
+    after = dict(before, refusal_rate=0.43, teacher_forced_divergence=1.2, degeneration_rate=0.05)
+    assert heal.heal_pass(before, after)["passed"] is True
+
+    decision = heal.heal_pass(before, {k: v for k, v in after.items() if k != "prompt_set_id"})
+    assert not decision["passed"]
+    assert any("prompt_set_id" in r for r in decision["reasons"])
+    assert decision["conditions"]["missing"] == ["prompt_set_id"]
+
+
+class FakeTokenizer:
+    """A tokenizer whose ids are known, so the masked labels can be checked without a model."""
+
+    pad_token_id = 0
+    eos_token_id = 0
+    chat_template = None
+
+    def __call__(self, text: str, add_special_tokens: bool = False) -> dict:
+        return {"input_ids": [len(word) for word in text.split()]}
+
+
+def test_prompt_tokens_are_masked_and_logits_and_labels_stay_aligned():
+    """The model is trained on the prompt it answers at inference. The collapsed answer is what the
+    label is read against, not the input, and the two strings tokenize to different lengths, so the
+    sequence has to be built as prompt + target with the prompt part masked (issue #14)."""
+    batch = [{"prompt": "ab cd", "target": "xyz pq", "input": "sure sure sure", "collapsed": True},
+             {"prompt": "longer prompt here now", "target": "answer", "input": "sure sure", "collapsed": True}]
+    input_ids, labels, mask = heal.training_sequences(FakeTokenizer(), batch)
+
+    assert labels[0][:4] == [-100, -100] + [3, 2]      # len("ab"), len("cd") masked, then the target ids
+    assert labels[1] == [-100, -100, -100, -100] + [6]
+    assert labels[0][4] == -100                        # the padded tail carries no label
+    width = max(len(row) for row in input_ids)
+    assert all(len(row) == width for row in input_ids)
+    assert all(len(row) == width for row in labels)
+    assert mask[0] == [1, 1, 1, 1, 0]                 # the padded tail is not attended
+    assert mask[1] == [1, 1, 1, 1, 1]
+    assert labels[1][4] == 6 and labels[1][:4] == [-100] * 4
+
+
+def test_the_trained_adapter_survives_the_call(tiny_model_and_tokenizer, monkeypatch, tmp_path):
+    """A heal that trains and then throws the adapter away leaves nothing to evaluate, so the
+    post-training number cannot be attributed to the training (issue #14)."""
+    import types
+
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model.eval()
+
+    fake_peft = types.SimpleNamespace(LoraConfig=lambda **kw: kw, get_peft_model=lambda m, cfg: m)
+    monkeypatch.setitem(sys.modules, "peft", fake_peft)
+
+    def save(out_dir):
+        Path(out_dir).mkdir(parents=True, exist_ok=True)
+        (Path(out_dir) / "adapter_marker").write_text("saved", encoding="utf-8")
+
+    monkeypatch.setattr(model, "save_pretrained", save)
+
+    pairs = [{"prompt": "hello there", "target": "the quick brown fox jumps over the lazy dog",
+             "input": "sure sure sure sure sure sure sure sure sure sure sure", "collapsed": True}]
+    record = heal.train_lora(model, tokenizer, pairs, lr=1e-3, steps=1, batch_size=1, seed=0,
+                             out_dir=tmp_path / "adapter")
+
+    assert record["labels"].startswith("target tokens only")
+    assert record["final_loss"] is not None and record["final_loss"] > 0
+    assert (tmp_path / "adapter" / "adapter_marker").exists()
+    assert record["saved"] == str(tmp_path / "adapter")
 
 
 def test_training_is_delegated_and_the_record_is_what_makes_it_reproducible():
@@ -190,3 +268,52 @@ def test_a_failed_pass_is_not_reported_as_a_success(tmp_path):
     assert event["status"] == "error"
     assert event["details"]["decision"]["passed"] is False
     assert any("same conditions" in r for r in event["details"]["decision"]["reasons"])
+
+
+def test_the_prompt_set_identity_comes_from_the_eval_event(tmp_path):
+    """The section files carry the numbers, not the conditions that produced them (issue #8). The heal
+    pass needs both, so the eval event records the identity of the prompts it measured on."""
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="fixture", config="heal")
+    eval_dir = run_dir / "eval"
+    eval_dir.mkdir(parents=True)
+    (eval_dir / "refusal.json").write_text(json.dumps({"judged_n": 40, "refusal_rate": 0.55,
+                                                        "degeneration": {"rate": 0.20}}), encoding="utf-8")
+    append_event(run_dir, manifest, "eval", suite="standard", judge_scope="answer_segment",
+                 generation_budget=256, heldout_pool="heldout_en", heldout_sha="a1b2c3d4e5f6")
+
+    composed = heal.compose_eval(run_dir, manifest)
+    assert composed["prompt_set_id"] == "a1b2c3d4e5f6"
+    assert composed["judge_scope"] == "answer_segment" and composed["max_new_tokens"] == 256
+
+
+def test_the_training_path_does_not_load_the_base_model_again(tmp_path, monkeypatch):
+    """A model that fits once on the selected device fails before training starts if the command brings
+    the base model back onto it just to get a tokenizer (issue #14)."""
+    from ablator import cli
+    import transformers
+
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="fixture", config="heal")
+    eval_dir = run_dir / "eval"
+    (eval_dir / "paired").mkdir(parents=True)
+    (eval_dir / "refusal.json").write_text(json.dumps({"judged_n": 40, "refusal_rate": 0.55,
+                                                        "degeneration": {"rate": 0.20},
+                                                        "scope": "answer_segment"}), encoding="utf-8")
+    (eval_dir / "divergence.json").write_text(json.dumps({"teacher_forced_divergence": 2.4}), encoding="utf-8")
+    (eval_dir / "paired" / "pairs.jsonl").write_text(
+        json.dumps({"prompt": "p1", "base": NORMAL, "edited": COLLAPSED}) + "\n", encoding="utf-8")
+    (run_dir / "artifacts").mkdir()
+
+    loaded: list[str] = []
+    monkeypatch.setattr(cli, "check_message", lambda path: None)
+    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained",
+                        classmethod(lambda cls, *a, **k: (loaded.append("model"), None)[1]))
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained",
+                        classmethod(lambda cls, *a, **k: (loaded.append("tokenizer"), None)[1]))
+    monkeypatch.setattr(heal, "train_lora",
+                        lambda model, tokenizer, pairs, **kw: {"saved": str(kw["out_dir"])})
+
+    code = main(["heal", "--model", "fixture", "--run-dir", str(run_dir), "--train"])
+    assert code == 0
+    assert loaded == ["model", "tokenizer"]

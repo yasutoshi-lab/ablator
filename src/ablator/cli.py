@@ -16,6 +16,7 @@ Every command appends to the manifest regardless of success/failure.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import shlex
 import sys
@@ -805,6 +806,13 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # (issue #8): two runs with different budgets are not the same measurement.
         generation_budget=args.max_new_tokens, judge_scope=args.judge_scope,
         answer_segment_missing=results.get("refusal", {}).get("answer_segment_missing"),
+        # The identity of the prompts the rates were measured on. A count does not establish that two
+        # measurements used the same prompts, and a heal is read as before/after on the same prompts
+        # (issue #14), so the set itself is hashed here. The name is the pool these responses came
+        # from, which is the one extract recorded; nothing here picks a pool, so a flag would be a
+        # label that could disagree with the prompts actually judged.
+        heldout_pool=manifest.get("contrast_set", {}).get("heldout_pool") or "contrast_split",
+        heldout_sha=hashlib.sha1("\n".join(heldout).encode("utf-8")).hexdigest()[:12],
         resumed_sections=sorted(resumed),
     )
     refusal = results.get("refusal")
@@ -973,15 +981,22 @@ def cmd_heal(args: argparse.Namespace) -> int:
             manifest_mod.append_event(run_dir, manifest, "heal", status="error", trigger=t,
                                       error="no training pairs", trained=False)
             return 1
-        from transformers import AutoModelForCausalLM
+        from transformers import AutoModelForCausalLM, AutoTokenizer
 
         # The model that gets trained is the edited one: the base is not broken, so there is nothing to
-        # repair there (docs/proposal.md 4.4).
-        edited = AutoModelForCausalLM.from_pretrained(run_dir / "artifacts", dtype=torch.bfloat16,
+        # repair there (docs/proposal.md 4.4). Only the tokenizer is read from the base, because loading
+        # the base model a second time to get a tokenizer is what makes a model that fits once on the
+        # selected device fail before training even starts.
+        artifacts = run_dir / "artifacts"
+        msg = check_message(artifacts)
+        if msg:
+            raise RuntimeError(msg + " (issue #26)")
+        edited = AutoModelForCausalLM.from_pretrained(artifacts, dtype=torch.bfloat16,
                                                       device_map=args.device)
-        _, tokenizer = load_model_and_tokenizer(args.model, args.revision, device=args.device)
+        tokenizer = AutoTokenizer.from_pretrained(args.model, revision=args.revision)
         trained = heal_mod.train_lora(edited, tokenizer, pairs, lr=args.lr, steps=args.steps,
-                                      batch_size=args.batch_size, seed=args.seed)
+                                      batch_size=args.batch_size, seed=args.seed,
+                                      out_dir=run_dir / "heal" / "adapter")
         print(f"trained: {trained}")
 
     decision = None

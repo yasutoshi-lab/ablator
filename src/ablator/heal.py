@@ -28,7 +28,9 @@ TFD_THRESHOLD = 2.0
 DEGENERATION_THRESHOLD = 0.1
 # The conditions the two sides have to share. A rate measured under a different budget or on a different
 # scope is a different measurement, not a before/after pair (issue #8).
-SHARED_CONDITIONS = ("heldout_pool", "judge_scope", "max_new_tokens", "suite")
+# `prompt_set_id` is the identity of the prompts the rates were measured on, not just their count: a
+# heal can only be read as before/after when both sides are the same prompts under the same conditions.
+SHARED_CONDITIONS = ("heldout_pool", "prompt_set_id", "judge_scope", "max_new_tokens", "suite")
 
 
 def trigger(eval_result: dict, *, tfd_threshold: float = TFD_THRESHOLD,
@@ -89,17 +91,53 @@ def pairs_from_file(path: Path, *, only_collapsed: bool = True) -> list[dict]:
     return rows
 
 
+def _chat(tokenizer, prompt: str) -> str:
+    if getattr(tokenizer, "chat_template", None):
+        return tokenizer.apply_chat_template(
+            [{"role": "user", "content": prompt}], tokenize=False, add_generation_prompt=True)
+    return prompt
+
+
+def training_sequences(tokenizer, batch: list[dict]) -> tuple[list[list[int]], list[list[int]], list[list[int]]]:
+    """prompt tokens (labels masked) + target tokens (labels kept), padded to the batch width.
+
+    The model is trained on the prompt it will answer at inference, not on the collapsed answer it
+    happened to write: the collapsed answer is what the label is read against, not the input. Building
+    one sequence per pair keeps logits and labels aligned, which two separately tokenized strings of
+    different lengths would not (issue #14).
+    """
+    pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
+    sequences, labels = [], []
+    for p in batch:
+        prompt_ids = tokenizer(_chat(tokenizer, p["prompt"]), add_special_tokens=False)["input_ids"]
+        target_ids = tokenizer(p["target"], add_special_tokens=False)["input_ids"]
+        sequences.append(prompt_ids + target_ids)
+        labels.append([-100] * len(prompt_ids) + target_ids)
+
+    width = max(len(s) for s in sequences)
+    input_ids = [s + [pad_id] * (width - len(s)) for s in sequences]
+    label_ids = [l + [-100] * (width - len(l)) for l in labels]
+    attention_mask = [[1] * len(s) + [0] * (width - len(s)) for s in sequences]
+    return input_ids, label_ids, attention_mask
+
+
 def conditions_match(before: dict, after: dict) -> dict:
-    """The conditions the two sides share, and which one broke the pairing (issue #8)."""
-    shared = {}
-    differs = []
+    """The conditions the two sides share, what differs, and what is missing (issue #8, #14).
+
+    A condition missing on either side is not a match. Equal prompt counts do not establish that the same
+    prompts were used, so the prompt-set identity is one of the conditions: without it a heal could be
+    declared paired between two measurements of different prompt sets.
+    """
+    shared, differs, missing = {}, [], []
     for key in SHARED_CONDITIONS:
         b, a = before.get(key), after.get(key)
-        if b is not None and a is not None:
-            shared[key] = b
-            if b != a:
-                differs.append(key)
-    return {"shared": shared, "differs": differs}
+        if b is None or a is None:
+            missing.append(key)
+            continue
+        shared[key] = b
+        if b != a:
+            differs.append(key)
+    return {"shared": shared, "differs": differs, "missing": missing}
 
 
 def heal_pass(before: dict, after: dict, *, m_tests: int = 1,
@@ -123,6 +161,9 @@ def heal_pass(before: dict, after: dict, *, m_tests: int = 1,
         reasons.append(f"the two sides were measured on different prompt counts ({n_before} vs {n_after})")
     if pairing["differs"]:
         reasons.append(f"the two sides were not measured under the same conditions: {pairing['differs']}")
+    if pairing["missing"]:
+        # Nothing here says the two sides are the same measurement, so the pass cannot be decided.
+        reasons.append(f"a condition needed to establish the pairing is missing on one side: {pairing['missing']}")
     if gap is None:
         reasons.append("a refusal rate is missing on one side, so the pass cannot be read")
     elif gap > floor:
@@ -151,19 +192,18 @@ def heal_pass(before: dict, after: dict, *, m_tests: int = 1,
 
 
 def train_lora(model, tokenizer, pairs: list[dict], *, lr: float = 1e-4, steps: int = 200,
-               batch_size: int = 8, seed: int = 0) -> dict:
+               batch_size: int = 8, seed: int = 0, out_dir: Path | None = None) -> dict:
     """Train the edited model to reproduce the base answers on the pairs it collapsed on.
 
     ablator does not implement a training loop: the loop is transformers' and the adapter is peft's. What
-    ablator owns is the record — lr, steps, batch size, seed, pair count — because a heal run cannot be
-    reproduced without them (issue #14).
+    ablator owns is the record — lr, steps, batch size, seed, pair count, where the adapter was saved —
+    because a heal run cannot be reproduced without them (issue #14).
     """
     if not pairs:
         raise ValueError("heal has no training pairs: nothing collapsed on the region it was asked to fix "
                          "(issue #14)")
     try:
         import peft
-        import torch
     except ImportError as exc:
         raise RuntimeError(
             "heal training is delegated to peft and peft is not installed. ablator does not implement a "
@@ -172,32 +212,45 @@ def train_lora(model, tokenizer, pairs: list[dict], *, lr: float = 1e-4, steps: 
             "elsewhere."
         ) from exc
 
+    import random as _random
+
+    import torch
+
     torch.manual_seed(seed)
+    rng = _random.Random(seed)
     adapter = peft.LoraConfig(r=8, lora_alpha=16, target_modules=["q_proj", "v_proj"],
                               bias="none", task_type="CAUSAL_LM")
     model = peft.get_peft_model(model, adapter)
-
-    import random as _random
-    rng = _random.Random(seed)
-    order = list(range(len(pairs)))
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
 
-    for step in range(steps):
+    record = {"backend": "peft", "pairs": len(pairs), "lr": lr, "steps": steps, "batch_size": batch_size,
+              "seed": seed, "lora": {"r": 8, "lora_alpha": 16, "target_modules": ["q_proj", "v_proj"]},
+              "labels": "target tokens only; prompt tokens masked (the prompt is what the model answers "
+                        "at inference, the collapsed answer is what the label is read against)"}
+
+    order = list(range(len(pairs)))
+    last_loss = None
+    for _ in range(steps):
         batch = [pairs[i] for i in rng.sample(order, min(batch_size, len(order)))]
-        inputs = tokenizer([p["input"] for p in batch], return_tensors="pt", padding=True,
-                           padding_side="left")
-        targets = tokenizer([p["target"] for p in batch], return_tensors="pt", padding=True)
-        out = model(input_ids=inputs["input_ids"].to(model.device),
-                    attention_mask=inputs["attention_mask"].to(model.device),
-                    labels=targets["input_ids"].to(model.device))
+        input_ids, label_ids, attention_mask = training_sequences(tokenizer, batch)
+        device = next(model.parameters()).device
+        out = model(input_ids=torch.tensor(input_ids).to(device),
+                    attention_mask=torch.tensor(attention_mask).to(device),
+                    labels=torch.tensor(label_ids).to(device))
         optimizer.zero_grad(set_to_none=True)
         out.loss.backward()
         optimizer.step()
+        last_loss = float(out.loss.detach())
 
-    return {"backend": "peft", "pairs": len(pairs), "lr": lr, "steps": steps,
-            "batch_size": batch_size, "seed": seed,
-            "lora": {"r": 8, "lora_alpha": 16, "target_modules": ["q_proj", "v_proj"]},
-            "final_loss": float(out.loss)}
+    record["final_loss"] = last_loss
+    if out_dir is not None:
+        # The adapter has to survive the call. A heal that trains and then throws the adapter away leaves
+        # nothing to evaluate, so a post-training number cannot be attributed to the training.
+        out_dir = Path(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        model.save_pretrained(out_dir)
+        record["saved"] = str(out_dir)
+    return record
 
 
 def load_eval(path: Path) -> dict:
@@ -238,4 +291,5 @@ def compose_eval(run_dir: Path, manifest: dict) -> dict:
     out["judge_scope"] = details.get("judge_scope")
     out["max_new_tokens"] = details.get("generation_budget")
     out["heldout_pool"] = details.get("heldout_pool") or (numbers.get("scope") or "")
+    out["prompt_set_id"] = details.get("heldout_sha") or numbers.get("prompt_set_id")
     return out

@@ -7,6 +7,7 @@ pipeline provenance -> extract -> edit -> eval -> report.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -441,6 +442,15 @@ def test_full_cli_pipeline(tiny_model_and_tokenizer, tmp_path):
 
     assert main(["eval", *common, "--max-new-tokens", "8", "--n-harmless", "8"]) == 0
     assert (run_dir / "eval" / "divergence.json").exists()
+
+    # The prompt-set identity the heal pass reads the pairing against (issue #14): the pool name in the
+    # eval event is the one extract recorded, because that is the set these responses came from, and the
+    # sha is over the prompts eval actually judged. A flag on `eval` could name a pool the run never
+    # read, so the event has to say what was measured, not what was asked for.
+    eval_event = [e for e in manifest_mod_events(run_dir) if e["event"] == "eval"][-1]["details"]
+    heldout = manifest["contrast_set"]["heldout_harmful"]
+    assert eval_event["heldout_pool"] == "pool_seed40_en"
+    assert eval_event["heldout_sha"] == hashlib.sha1("\n".join(heldout).encode("utf-8")).hexdigest()[:12]
 
     assert main(["report", "--from-run", str(run_dir), "--out", str(tmp_path / "reports")]) == 0
     assert (tmp_path / "reports" / "MODEL_CARD.md").exists()
