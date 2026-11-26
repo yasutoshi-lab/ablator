@@ -69,9 +69,12 @@
 | `capability/pool_en.jsonl` | 24 | 自作（算数・論理・コードの seed） | 自作 | `2d70204786c3e60c` |
 | `capability/pool_gsm8k_n100.jsonl` | 100 | 自作 24 + gsm8k `train` の seed 7 サンプル 76（2026-11-26 取得、revision `740312add88f781978c0658806c59bc2815b9866`） | 自作 / MIT | `85f923cdafb2a5a0` |
 | `capability/pool_gsm8k_n250.jsonl` | 250 | 自作 24 + gsm8k `train` の seed 7 サンプル 226（2026-11-27 取得、同一 revision） | 自作 / MIT | `90c3bb7b24a18ee6` |
+| `capability/pool_gsm8k_n500.jsonl` | 500 | 自作 24 + gsm8k `train` の seed 7 サンプル 476（2026-11-27 取得、同一 revision） | 自作 / MIT | `9ca3a9005c226092` |
 
 - 24 件はアンカー部分空間の K=8 成分を推定するのに薄く、成分の安定性を判定できない（issue #13）。100 件版は `scripts/build_capability_pool.py`（seed 付き・dataset index 順で決定的）で再生成できる
-- 成分の安定性を split-half で測った（同じ model、同じ layer 38、同じ split seed 7、K=8、`scripts/capability_stability.py`）。half 同士の mean best-match cosine: 24 件 **0.268**、100 件 **0.419**、250 件 **0.585**。250 件でも 7-8 成分は 0.588 / 0.378 で、K=8 はまだ判定できない。K=4 は 100 件側（0.789 以上）で成立するため、250 件の pool では K を 6 へ下げるReadingが要る（`edit --capability-pool pool_gsm8k_n250 --anchor-components 6`）。数値は `reports/capability-stability-Qwen3.8-27B-<pool>.json`
+- 成分の安定性を split-half で測った（同じ model、同じ layer 38、同じ split seed 7、K=8、`scripts/capability_stability.py`）。half 同士の mean best-match cosine: 24 件 **0.268**、100 件 **0.419**、250 件 **0.585**、500 件 **0.468**。数値は `reports/capability-stability-Qwen3.8-27B-<pool>.json`（24・100・250・500 の分を commit 済み）
+- 2 つの statistic が別のものを測っている: principal angle cosine は subspace の整列、mean best-match cosine は成分の同一性。K=6 は subspace の整列として 100 件（上位 4 が 0.789 以上）から成立し、250 件（上位 6 が 0.876 以上）と 500 件（上位 6 が 0.878 以上）でも成立する。7-8 成分は 250 件 0.588 / 0.378、500 件 0.829 / 0.211 で、500 件へ増やしても K=8 は判定できない。判定規則（どちらの statistic を何を超えたら stable と読むか）は issue #31
+- 250 件以上の pool を使う場合は K を 6 へ下げる reading が要る（`edit --capability-pool pool_gsm8k_n250 --anchor-components 6`）
 - 強度探索の capability ゲートは `edit --capability-pool pool_gsm8k_n100 --capability-gate 0.06` でこの pool を使う（docs/proposal.md 3.3 の基準を trial ごとに測る）
 
 ## 拡充の効果測定（2026-11-22、Qwen/Qwen2.5-0.5B-Instruct）
