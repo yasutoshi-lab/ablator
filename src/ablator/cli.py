@@ -196,7 +196,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
         print(f"layer selection: chose layer {selected_layer} "
               f"(non_refusal={chose['non_refusal_rate']:.2f} over {chose['judged']} judged, "
               f"kl={chose['kl']:.4f}, judged_scope={sel['judge_scope']}, "
-              f"decidable={sel['decidable']}, corrected floor={sel['floor']:.3f} "
+              f"decidable={sel['decidable']} ({sel['reason']}), corrected floor={sel['floor']:.3f} "
               f"({sel['m_tests']} tests, threshold {sel['threshold']:.4f}), "
               f"fixed layer {sel['fixed_layer']})")
 
@@ -1040,9 +1040,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="residual-stream layer the direction is taken from (default: 0.6 L)")
     p.add_argument("--select-layer", action="store_true",                   help="choose the layer behaviorally via single-layer interventions (4.2 [2])")
     p.add_argument("--select-candidates", type=int, default=32,
-                   help="prompts per layer for the behavioral selection. At 8 prompts the 2 SE "
-                        "floor is ~5 items, so a 1-item difference between layers cannot be a "
-                        "choice and the fixed 0.6L layer is kept (issue #19)")
+                   help="prompts per layer for the behavioral selection. The floor is the corrected "
+                        "one for the number of candidate layers tested, so at 8 prompts it is ~5 "
+                        "items and a 1-item difference between layers cannot be a choice; the fixed "
+                        "0.6L layer is kept (issue #19)")
     p.add_argument("--spectrum", action="store_true",
                    help="diagnose the refusal-subspace spectrum (rank-1 sufficiency) and plot it")
     def rank_value(value: str):

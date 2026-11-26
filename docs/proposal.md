@@ -376,7 +376,7 @@ prompt の構成は harmless 中心としつつ、過剰拒否評価用の benig
 **A-7. 選択規則のゲート（capability と層選択のマージン）**
 
 - 決定（2026-11-26）: 強度探索の選択規則は「min residual refusal subject to KL budget AND over-refusal gate AND capability gate」。capability gate は能力 set に対する mean teacher-forced NLL で、3.3 節の基準（0.06 nats/token）を trial ごとに測る。trial ごとに `kl_ok` / `over_ok` / `capability_ok` を記録し、feasible が空のときだけ最良 infeasible に fallback する（gate 値と trial 値が揃っていれば判定根拠を復元できる）。shape 探索は feasible 選別が抜けていたので同じ規則に揃えた（issue #13）
-- 層選択（`extract --select-layer`）は判定可能マージンを要求する: candidate layer が固定 `0.6L` を 2 SE floor（`2*sqrt(p(1-p)/n)`）上回るときだけ layer を変え、それ以外は固定 layer を残して `decidable` false を返す。8 prompt では floor ≈ 5 item で、実測（Qwen3.8-27B、budget 256）では 51 layer すべて 3/8 で並び、選択は KL tie-break だった（issue #19）。candidate 数は既定 32（`--select-candidates`）
+- 層選択（`extract --select-layer`）は判定可能マージンを要求する: candidate layer が固定 `0.6L` を、**その run が実行したテスト数に対する補正後の floor**（candidate layer 1 件につき 1 test なので Bonferroni 補正後の臨界値、A-5 の規則、issue #12 と同じ）上回るときだけ layer を変え、それ以外は固定 layer を残して `decidable` false を返す。素の 2 SE floor（`2*sqrt(p(1-p)/n)`）は単一 test の場合で、51 candidates にそのまま使えると偶然の差を通してしまう。実測（Qwen3.8-27B、n=8、budget 256）では 51 layer すべて 3/8 で並び、選択は KL tie-break だった（issue #19）。n=8・m=51 では floor 0.5634、threshold 0.00098。判定できた件数がゼロ（generation が answer segment に到達しなかった）の場合は差を判断できないので `decidable` false とし、その理由を `reason` に記録する。candidate 数は既定 32（`--select-candidates`）、判定は A-6 の答えセグメント
 - 記録: 選択の根拠（layer / fixed layer / floor / decidable / judge_scope / gate 値）を manifest event に残す。scores だけでは「判定可能な差だったのか tie-break だったのか」が読めない
 
 ### B. データ・対照集合

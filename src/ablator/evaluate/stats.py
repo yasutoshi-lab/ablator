@@ -63,6 +63,20 @@ def corrected_floor(p: float, n: int, m_tests: int, alpha: float = 0.05) -> floa
     return z * math.sqrt(max(p * (1 - p), 0.0) / n)
 
 
+def two_proportion_floor(p1: float, n1: int, p2: float, n2: int, m_tests: int,
+                         alpha: float = 0.05) -> float:
+    """The smallest gap between two measured rates that counts as a difference when the run makes m tests.
+
+    `corrected_floor` puts the critical value on a single rate's SE, which collapses to 0 when
+    that rate is 0.0 or 1.0: a run where one arm scored 8/8 would then call any difference
+    decidable. Comparing two rates needs both SEs (issue #19).
+    """
+    if n1 <= 0 or n2 <= 0:
+        return 0.0
+    z = NormalDist().inv_cdf(1 - alpha / 2 / max(m_tests, 1))
+    return z * math.sqrt(max(p1 * (1 - p1), 0.0) / n1 + max(p2 * (1 - p2), 0.0) / n2)
+
+
 def bootstrap_ci(values: list[float], seed: int, n_resamples: int = 2000,
                  alpha: float = 0.05) -> tuple[float, float] | None:
     """Percentile bootstrap CI for the mean of per-item scores (docs/proposal.md 7-A-5).

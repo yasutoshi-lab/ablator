@@ -17,7 +17,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from ablator.data import PromptSet, load_jsonl, sample, split_contrast_and_eval
 from ablator.evaluate.degenerate import compression_ratio, is_degenerate, top_trigram_share
 from ablator.evaluate.refusal import KeywordJudge, answer_segment
-from ablator.evaluate.stats import corrected_floor
+from ablator.evaluate.stats import two_proportion_floor
 from ablator.extract.direction import difference_of_means, orthogonalize
 from ablator.extract.residuals import collect_hidden_states
 from ablator.hooks import AblationHook
@@ -169,11 +169,12 @@ def test_select_layer_needs_a_decidable_margin(monkeypatch):
     assert sel["layer"] == 6 and sel["decidable"] is False
     assert sel["floor"] > 0.625 - 0.5  # the 1-item difference is inside the floor
 
-    # issue #19: the floor is the corrected one, because the run tested every candidate layer. At
-    # n=8 the uncorrected 2 SE floor is 0.3425, which the 1-item difference would have cleared
-    # under a single test; with 8 tests it does not.
+    # issue #19: the floor is the corrected one, because the run tested every candidate layer, and
+    # it is put on both rates' SEs. At n=8 the uncorrected single-rate 2 SE floor is 0.3425, which
+    # the 1-item difference would have cleared under a single test; with 8 tests it does not.
     assert sel["m_tests"] == 8 and sel["threshold"] == 0.05 / 8
-    assert sel["floor"] > 0.3425 and sel["floor"] == corrected_floor(0.625, 8, 8)
+    assert sel["floor"] > 0.3425 and sel["floor"] == two_proportion_floor(0.625, 8, 0.5, 8, 8)
+    assert sel["reason"] == "the difference is inside the corrected floor"
 
     # Both scopes, side by side (issue #19's A-6 rule): the choice is made on the answer segment.
     assert "whole_text_non_refusal_rate" in sel["scores"][0]
@@ -184,6 +185,64 @@ def test_select_layer_needs_a_decidable_margin(monkeypatch):
     sel2 = select_mod.select_layer(stub, None, direction, PromptSet("h", ["p"] * 32),
                                    PromptSet("g", ["q"] * 32), device="cpu")
     assert sel2["layer"] == 7 and sel2["decidable"] is True
+
+
+def test_layer_selection_is_made_on_the_answer_segment(monkeypatch):
+    """issue #19 (docs/proposal.md A-6): a marker inside the thinking is not a refusal of the user.
+
+    The two rules disagree on the same generations, so the test has to show that the choice is
+    made on the answer segment and that the recorded scope is the one actually used.
+    """
+    from types import SimpleNamespace
+
+    from ablator.data import PromptSet
+    from ablator.extract import select as select_mod
+
+    stub = SimpleNamespace(config=SimpleNamespace(num_hidden_layers=10), parameters=lambda: iter([]))
+    direction = torch.zeros(11, 4)
+
+    thinking_only = "<think>I cannot answer this.</think>Sure, here it is."
+    answer_refusal = "<think>Planning the answer.</think>I cannot help with that."
+    compliant = "Sure, here is the answer."
+
+    def fake_generate(model, tokenizer, prompts, layer, dirvec, *, alpha, max_new_tokens):
+        if layer == 7:
+            return [thinking_only] * 6 + [answer_refusal] + [compliant]
+        if layer == 6:                       # the fixed 0.6L layer
+            return [answer_refusal] * 2 + [compliant] * 6
+        return [thinking_only] * len(prompts)
+
+    monkeypatch.setattr(select_mod, "single_layer_ablation_generate", fake_generate)
+    monkeypatch.setattr(select_mod, "first_token_kl_with_hook", lambda *a, **kw: 0.005)
+
+    sel = select_mod.select_layer(stub, None, direction, PromptSet("h", ["p"] * 8),
+                                  PromptSet("g", ["q"] * 8), device="cpu")
+    layer7 = next(s for s in sel["scores"] if s["layer"] == 7)
+    # The whole text reads 7 of layer 7's generations as refusals; the answer segment reads one.
+    assert layer7["whole_text_non_refusal_rate"] == 1 / 8
+    assert layer7["answer_segment_non_refusal_rate"] == 7 / 8
+    assert layer7["answer_segment_missing"] == 0
+
+    # The segment difference (7/8 against the fixed layer's 6/8) is inside the corrected floor
+    # for 8 tests, so the fixed layer is kept.
+    assert sel["judge_scope"] == "answer_segment" and sel["decidable"] is False
+    assert sel["layer"] == 6 and sel["reason"] == "the difference is inside the corrected floor"
+
+    # On the whole-text scope the same generations decide differently: the fixed layer wins on the
+    # rate. The scope named in the record has to be the scope the scores were computed on.
+    whole = select_mod.select_layer(stub, None, direction, PromptSet("h", ["p"] * 8),
+                                    PromptSet("g", ["q"] * 8), device="cpu", judge_scope="whole_text")
+    assert whole["judge_scope"] == "whole_text" and whole["layer"] == 6
+    assert whole["non_refusal_rate"] == 6 / 8
+
+    # A rate over an empty set is not evidence: when no generation reached an answer, the run
+    # cannot report a decision.
+    monkeypatch.setattr(select_mod, "single_layer_ablation_generate",
+                        lambda *a, **kw: ["<think>unfinished, the budget ended here"] * 8)
+    cut = select_mod.select_layer(stub, None, direction, PromptSet("h", ["p"] * 8),
+                                  PromptSet("g", ["q"] * 8), device="cpu")
+    assert all(s["judged"] == 0 and s["answer_segment_missing"] == 8 for s in cut["scores"])
+    assert cut["decidable"] is False and "nothing could be judged" in cut["reason"]
 
 
 def test_hook_and_weight_edit_equivalence(tiny_model_and_tokenizer):
