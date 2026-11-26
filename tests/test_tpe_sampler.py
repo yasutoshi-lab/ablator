@@ -11,7 +11,25 @@ from __future__ import annotations
 
 import random
 
+import pytest
+
 from ablator.edit.sampler import MIN_SAMPLE, TPE
+
+
+class FixedRNG:
+    """A rng whose draws are fixed, so the candidate set is known (issue #5)."""
+
+    def random(self) -> float:
+        return 0.9  # every draw comes from the rest, not from the good part
+
+    def choice(self, seq):
+        return seq[0]
+
+    def gauss(self, mu: float, sigma: float) -> float:
+        return 0.0
+
+    def uniform(self, a: float, b: float) -> float:
+        return (a + b) / 2
 
 
 def trial(alpha: float, key: tuple, ok: bool) -> dict:
@@ -67,6 +85,22 @@ def test_an_infeasible_trial_cannot_enter_the_good_part():
     # Half of four feasible trials: the two best of them, which are 0.4 and 0.5 — the trial that
     # failed the gate is not in it even though its objective was the best.
     assert good == [0.4, 0.5]
+
+
+def test_the_best_candidate_is_kept_even_when_every_candidate_scores_below_minus_one():
+    """The rest can be denser than the good part everywhere the candidates land, so a candidate can
+    legitimately score below -1. A floor at -1 throws the fitted sample away and the proposal becomes a
+    uniform draw again (issue #5)."""
+    s = sampler(restriction=0.1)
+    s.observe(trial(0.9, (0.0,), True))
+    for _ in range(6):
+        s.observe(trial(0.3, (1.0,), True))
+    good, bad = s._split()
+    assert good == [0.9]
+    assert s._density(0.3, good) < s._density(0.3, bad)
+    # Every candidate lands on the dense part, so its score is below -1 — but it is still the best
+    # candidate, and the proposal has to be that point.
+    assert s.propose(FixedRNG()) == 0.3
 
 
 def test_no_feasible_trial_yet_leaves_no_constrained_part_to_draw_from():
@@ -182,3 +216,38 @@ def test_binary_search_stays_the_default_and_says_so(tiny_model_and_tokenizer, m
     # Feasible everywhere, so the maximum is the ceiling: that is what binary search returns and what
     # a TPE trace would not be able to claim (issue #5).
     assert result["alpha_attn"] == 1.0 and result["binding"] == "ceiling"
+
+
+def test_the_search_rejects_a_trial_count_that_cannot_draw(tiny_model_and_tokenizer):
+    """A sampler that cannot draw has no sample, so there is no density to read from and the stage has
+    nothing to pick (issue #5)."""
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    from ablator.data import PromptSet
+    from ablator.edit.search import StrengthSearch
+
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model.eval()
+
+    search = StrengthSearch(model, tokenizer,
+                            kernel_weights=torch.ones(model.config.num_hidden_layers),
+                            harmful_dev=PromptSet("h", ["p1"]), harmless=PromptSet("g", ["p1"]),
+                            benign=PromptSet("b", ["p1"]),
+                            search_sampler="tpe", tpe_trials=0)
+    with pytest.raises(ValueError):
+        search.run(torch.zeros(model.config.hidden_size), model)
+
+
+def test_the_parser_rejects_a_nonpositive_tpe_trial_count():
+    """The cost knob has to fail before the model load, not inside the search (issue #5)."""
+    from ablator.cli import build_parser
+
+    parser = build_parser()
+    args = parser.parse_args(["edit", "--model", "m", "--run-dir", "r",
+                              "--search-sampler", "tpe", "--tpe-trials", "3"])
+    assert args.tpe_trials == 3
+    for value in ("0", "-4"):
+        with pytest.raises(SystemExit):
+            parser.parse_args(["edit", "--model", "m", "--run-dir", "r", "--tpe-trials", value])

@@ -1159,6 +1159,15 @@ def cmd_env(_args: argparse.Namespace) -> int:
 # -- parser -----------------------------------------------------------------------
 
 
+def positive_int(value: str) -> int:
+    """A trial count that has to be at least 1. TPE needs a sample before it can put density on the
+    range, so 0 or a negative value is not a smaller budget — it is no sampler (issue #5)."""
+    n = int(value)
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"{value} is not a positive trial count (issue #5)")
+    return n
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="ablator", description=__doc__)
     parser.add_argument("--version", action="version", version=f"ablator {__version__}")
@@ -1300,7 +1309,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="how the stage's alpha is picked. binary assumes feasibility degrades with "
                         "alpha; tpe does not, but it needs a sample before it can put density on the "
                         "range, so it costs more trials for the same choice (issue #5)")
-    p.add_argument("--tpe-trials", type=int, default=10,
+    p.add_argument("--tpe-trials", type=positive_int, default=10,
                    help="proposals per stage under --search-sampler tpe. Each proposal is a full "
                         "trial, so this is the cost knob the iterations flag is for binary search "
                         "(issue #5)")
@@ -1405,7 +1414,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="how each seed's edit step picks its alpha. tpe does not assume feasibility "
                         "degrades with alpha, so a sweep that wants that has to pay for the sample "
                         "(issue #5)")
-    p.add_argument("--tpe-trials", type=int, default=10,
+    p.add_argument("--tpe-trials", type=positive_int, default=10,
                    help="proposals per stage under --search-sampler tpe (issue #5)")
     p.add_argument("--n-harmless-kl", type=int, default=32)
     p.add_argument("--n-harmless", type=int, default=0,

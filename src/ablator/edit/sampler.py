@@ -107,7 +107,10 @@ class TPE:
             # Nothing feasible has been seen yet, so there is no constrained part to draw from.
             return rng.uniform(0.0, self.alpha_max)
 
-        best_x, best_score = None, -1.0
+        # Not -1: a candidate can legitimately score below -1 when the good and bad parts overlap (the
+        # bad density can be the higher one everywhere), and then a -1 floor throws away the whole
+        # fitted sample and the proposal falls back to a uniform draw.
+        best_x, best_score = None, -math.inf
         for _ in range(n_candidates):
             src = rng.choice(good) if rng.random() < 0.5 else rng.choice(bad or good)
             x = min(self.alpha_max, max(0.0, src + rng.gauss(0.0, self._bandwidth(good))))

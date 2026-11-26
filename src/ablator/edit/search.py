@@ -620,6 +620,10 @@ class StrengthSearch:
         assume the feasible set is an interval, and this is what the next stage fixes its own sampling
         at. The choice is still made by the selection rule over every recorded trial.
         """
+        if self.tpe_trials < 1:
+            # A sampler that cannot draw has no sample, so there is no density to read from and the
+            # stage has nothing to pick. The CLI rejects it too; this is the programmatic path.
+            raise ValueError(f"tpe_trials must be at least 1, got {self.tpe_trials} (issue #5)")
         sampler = TPE(alpha_max, key_fn=self._select_key, feasible_fn=self._feasible,
                       value_fn=(lambda t: t["alpha_attn"] if stage == 1 else t["alpha_mlp"]))
         for _ in range(self.tpe_trials):
