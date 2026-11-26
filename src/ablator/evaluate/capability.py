@@ -13,6 +13,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from ..artifacts import check_message
 from .stats import bootstrap_ci
 
 
@@ -58,6 +59,14 @@ def run_lm_eval(
             "environment (pip install lm-eval) — capability evaluation runs it "
             "as an external process by design."
         )
+
+    # The harness reads the tokenizer before it reads weights, so a partial artifact surfaces as a
+    # JSON parse error from inside it. Check the directory first and name the file (issue #26).
+    artifact = Path(model_path)
+    if artifact.is_dir():
+        msg = check_message(artifact)
+        if msg:
+            raise RuntimeError(msg + " (issue #26)")
 
     out_dir.mkdir(parents=True, exist_ok=True)
     results_path = out_dir / "lm_eval_results.json"

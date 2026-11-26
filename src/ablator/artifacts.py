@@ -1,0 +1,120 @@
+"""Verify a saved model directory before it is read (issue #26).
+
+`--save` writes shards, an index and tokenizer files. A write that stops halfway — a full disk is the
+case that happened — leaves a shard of 0 bytes and an empty index, and the read side then fails inside
+the tokenizer's JSON parse, which names no file. What can be checked without re-resolving the hub is
+what the index declares against what is on disk, and the size of every file that was written. So the
+sizes are recorded with the save event, and a partial directory is named per file at the moment it is
+written rather than at the moment something tries to load it. The check needs only json and pathlib,
+so it can also be run against an artifact directory on a machine with no checkout of the rest of the
+package.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+# Both checkpoint formats `from_pretrained` accepts are checked, so a local model saved as
+# `pytorch_model.bin` is not reported as incomplete by a safetensors-only rule.
+WEIGHT_SUFFIXES = (".safetensors", ".bin")
+INDEX_NAMES = ("model.safetensors.index.json", "pytorch_model.bin.index.json")
+
+
+def verify_artifact(path: Path, expected: dict[str, int] | None = None) -> dict[str, Any]:
+    """Sizes of the files in an artifact directory, plus what the index declares and is not on disk.
+
+    `expected` is the sizes a save event recorded for this artifact. A file shorter than what the save
+    wrote is the truncated one; a file the save did not record is not judged against the disk. Without
+    `expected` the check can only say what is empty, unreadable or missing.
+
+    A directory that saves a single shard writes no index, so the index is only reconciled when it is
+    there; when it is there but empty, it declares nothing and the 0-byte check names it instead.
+    """
+    path = Path(path)
+    files = [p for p in sorted(path.iterdir()) if p.is_file()]
+    sizes = {p.name: p.stat().st_size for p in files}
+    empty = [n for n, s in sizes.items() if s == 0]
+    missing: list[str] = []
+    malformed: list[str] = []
+
+    declared: set[str] = set()
+    index = next((path / n for n in INDEX_NAMES if (path / n).exists()), None)
+    if index is not None:
+        text = index.read_text(encoding="utf-8")
+        try:
+            declared = set((json.loads(text).get("weight_map") or {}).values())
+        except json.JSONDecodeError:
+            # A write that stopped mid-index parses to nothing. It cannot be reconciled, so name the
+            # file instead of calling the directory complete. A 0-byte index is already in `empty`.
+            if text.strip():
+                malformed.append(index.name)
+        missing += [n for n in sorted(declared) if not (path / n).exists()]
+
+    weights = sorted(n for n in sizes if n.endswith(WEIGHT_SUFFIXES))
+    if weights and "config.json" not in sizes:
+        missing.append("config.json")
+    short = sorted(n for n, s in sizes.items() if expected and n in expected and s < expected[n])
+
+    return {"path": str(path),
+            "ok": bool(weights) and "config.json" in sizes and not (empty or missing or malformed or short),
+            "declared_shards": len(declared) or len(weights),
+            "empty": sorted(empty),
+            "missing": sorted(missing),
+            "malformed": sorted(malformed),
+            "short": short,
+            "sizes": sizes}
+
+
+def expected_sizes(manifest: dict[str, Any]) -> dict[str, int]:
+    """The sizes the last save (or export) event recorded, so a later read can tell a truncated file
+    from one that was that size when it was written."""
+    for event in reversed(manifest.get("events") or []):
+        details = event.get("details") or {}
+        if event.get("event") in ("save", "export") and details.get("sizes"):
+            return dict(details["sizes"])
+    return {}
+
+
+def check_message(path: Path, expected: dict[str, int] | None = None) -> str | None:
+    """The sentence the read side should print for a partial artifact, or None when it is complete."""
+    info = verify_artifact(path, expected)
+    if info["ok"]:
+        return None
+    parts = []
+    for label, names in (("empty", info["empty"]), ("missing", info["missing"]),
+                         ("unparseable", info["malformed"]), ("shorter than saved", info["short"])):
+        if names:
+            parts.append(f"{label}: {', '.join(names)}")
+    return f"artifact incomplete ({'; '.join(parts)}) — {info['path']}"
+
+
+def save_and_verify(model, tokenizer, out: Path, run_dir: Path | None = None,
+                    manifest: dict | None = None, event: str = "save") -> dict[str, Any]:
+    """Write the artifact, verify it, and record the sizes with the event.
+
+    The event is what makes a half-written artifact traceable later: the sizes the write produced are
+    in it, so a file that is shorter than recorded can be told from a file that was never written. A
+    disk that fills mid-write raises from `save_pretrained`, so the partial directory is verified and
+    recorded before the exception is passed on.
+    """
+    from .manifest import append_event
+
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    try:
+        model.save_pretrained(out, safe_serialization=True)
+        tokenizer.save_pretrained(out)
+    except Exception as exc:
+        info = verify_artifact(out)
+        if manifest is not None:
+            append_event(run_dir, manifest, event, status="error", path=str(out), error=str(exc),
+                         sizes=info["sizes"], empty=info["empty"], missing=info["missing"])
+        raise
+
+    info = verify_artifact(out)
+    if manifest is not None:
+        append_event(run_dir, manifest, event, status="ok" if info["ok"] else "error",
+                     path=str(out), sizes=info["sizes"], empty=info["empty"], missing=info["missing"])
+    return info

@@ -15,6 +15,8 @@ from typing import Any
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
+from .artifacts import check_message
+
 BF16 = torch.bfloat16
 
 
@@ -65,6 +67,13 @@ def load_model_and_tokenizer(
     device: str = "cuda" if torch.cuda.is_available() else "cpu",
 ):
     """Load the model in BF16 (never quantized: we must not evaluate the quantizer)."""
+    # A local artifact is only read when it is whole: a half-written directory fails here as the
+    # file that is short, not as a JSON parse error inside the tokenizer (issue #26).
+    artifact = Path(source)
+    if artifact.is_dir():
+        msg = check_message(artifact)
+        if msg:
+            raise RuntimeError(msg + " (issue #26)")
     tokenizer = AutoTokenizer.from_pretrained(source, revision=revision)
     kwargs: dict[str, Any] = {"device_map": device}
     if os.environ.get("ABULATOR_MAX_MEMORY"):
