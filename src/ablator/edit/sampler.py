@@ -1,0 +1,139 @@
+"""Alpha samplers for the strength search (docs/proposal.md 1.2, issue #5).
+
+The binary search maximizes alpha subject to the gates under the assumption that feasibility degrades
+monotonically as alpha grows. That assumption is what lets it reach the maximum in a few trials; when
+it breaks the run records the violation (issue #4) but the maximum it returns may still be a local one.
+
+TPE (tree-structured Parzen estimator) does not need the assumption. It puts density on the alphas it
+has already evaluated, splits them into the good part of the sample and the rest, and proposes the
+point where the good density most dominates the rest. The gates enter by construction: the good part is
+taken only among trials that passed every gate, so a proposal comes from where a feasible trial was
+actually seen, not from a shape assumed over the range.
+
+It costs more trials than the binary search for the same choice — it has to see a sample before it can
+put any density on the range, and every point of the sample is a generation pass — so binary stays the
+default and TPE is the opt-in.
+
+The three functions it needs (the trial ordering, feasibility, and which alpha a trial was evaluated
+at) are passed in, so the sampler is readable and testable apart from the model: the ordering is the
+same `_select_key` the selection rule uses, and feasibility is the same `_feasible` the search checks
+inside the loop (issue #13).
+"""
+
+from __future__ import annotations
+
+import math
+import random
+from typing import Any, Callable
+
+# Below this the estimator has no sample to fit density on, so it draws at random.
+MIN_SAMPLE = 4
+# A single point cannot give density to a whole region; without a floor the density of a tight sample
+# is a spike and every candidate scores on the spike alone.
+MIN_BANDWIDTH = 0.02
+# How wide a kernel is over the sample range (TPE's h).
+BANDWIDTH_SCALE = 0.25
+# TPE's gamma: the fraction of the feasible sample treated as the good part.
+RESTRICTION = 0.25
+
+
+class TPE:
+    """TPE over one alpha, with the gates as the constraint side."""
+
+    def __init__(
+        self,
+        alpha_max: float,
+        *,
+        key_fn: Callable[[dict], Any],
+        feasible_fn: Callable[[dict], bool],
+        value_fn: Callable[[dict], float],
+        restriction: float = RESTRICTION,
+        bandwidth: float = BANDWIDTH_SCALE,
+        min_bandwidth: float = MIN_BANDWIDTH,
+        min_sample: int = MIN_SAMPLE,
+    ):
+        self.alpha_max = float(alpha_max)
+        self.key_fn = key_fn
+        self.feasible_fn = feasible_fn
+        self.value_fn = value_fn
+        self.restriction = restriction
+        self.bandwidth = bandwidth
+        self.min_bandwidth = min_bandwidth
+        self.min_sample = min_sample
+        self.observed: list[dict] = []
+
+    def observe(self, trial: dict) -> None:
+        self.observed.append(trial)
+
+    def _split(self) -> tuple[list[float], list[float]]:
+        """The alphas of the good part and of the rest.
+
+        The good part is the best `restriction` fraction of the *feasible* sample. An infeasible trial
+        with the best objective value cannot enter it, which is the whole point of treating the gates
+        as a constraint: a trial that violated the KL budget is not a good point of the range.
+        """
+        feasible = [t for t in self.observed if self.feasible_fn(t)]
+        if not feasible:
+            # Nothing has passed the gates yet: there is no constrained part, but the sample is still
+            # the density of the rest.
+            return [], sorted(self.value_fn(t) for t in self.observed)
+        n_good = max(1, min(len(feasible), int(round(self.restriction * len(feasible)))))
+        good_ids = {id(t) for t in sorted(feasible, key=self.key_fn)[:n_good]}
+        good = sorted(self.value_fn(t) for t in feasible if id(t) in good_ids)
+        bad = sorted(self.value_fn(t) for t in self.observed if id(t) not in good_ids)
+        return good, bad
+
+    def _bandwidth(self, points: list[float]) -> float:
+        span = max(max(points) - min(points), 1e-6) if len(points) > 1 else 0.0
+        return max(self.min_bandwidth, self.bandwidth * span)
+
+    def _density(self, x: float, points: list[float]) -> float:
+        if not points:
+            return 0.0
+        bw = self._bandwidth(points)
+        return sum(math.exp(-0.5 * ((x - p) / bw) ** 2) / bw for p in points) / len(points)
+
+    def propose(self, rng: random.Random, n_candidates: int = 16) -> float:
+        """The next alpha to evaluate.
+
+        Candidates are drawn from both parts (TPE's restriction: the good part is a restricted set, and
+        drawing from the rest is what keeps the sampler from collapsing onto the first good point), and
+        the candidate where the good density most dominates the rest is taken.
+        """
+        if len(self.observed) < self.min_sample:
+            return rng.uniform(0.0, self.alpha_max)
+        good, bad = self._split()
+        if not good:
+            # Nothing feasible has been seen yet, so there is no constrained part to draw from.
+            return rng.uniform(0.0, self.alpha_max)
+
+        # Not -1: a candidate can legitimately score below -1 when the good and bad parts overlap (the
+        # bad density can be the higher one everywhere), and then a -1 floor throws away the whole
+        # fitted sample and the proposal falls back to a uniform draw.
+        best_x, best_score = None, -math.inf
+        for _ in range(n_candidates):
+            src = rng.choice(good) if rng.random() < 0.5 else rng.choice(bad or good)
+            x = min(self.alpha_max, max(0.0, src + rng.gauss(0.0, self._bandwidth(good))))
+            l_good = max(self._density(x, good), 1e-12)
+            l_bad = max(self._density(x, bad), 1e-12) if bad else l_good
+            score = math.log(l_good) - math.log(l_bad)
+            if score > best_score:
+                best_x, best_score = x, score
+        return best_x if best_x is not None else rng.uniform(0.0, self.alpha_max)
+
+    def violation(self) -> dict | None:
+        """The post-hoc monotonicity check (issue #4).
+
+        The binary search can only see a violation as it walks the range, so TPE records the same thing
+        after the fact: feasibility came back at a larger alpha than an alpha that failed. That is the
+        assumption the binary search needed, so a TPE run that shows it is a run where the assumption
+        did not hold either — and the recorded alphas are read the same way.
+        """
+        points = sorted((self.value_fn(t), self.feasible_fn(t)) for t in self.observed)
+        failed_below: float | None = None
+        for alpha, ok in points:
+            if not ok:
+                failed_below = alpha
+            elif failed_below is not None:
+                return {"alpha": alpha, "below_infeasible_at": failed_below}
+        return None

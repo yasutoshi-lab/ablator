@@ -229,6 +229,11 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
         f"- objective: `{edit.get('objective', 'point_estimate')}` "
         f"(energy budget `{edit.get('energy_budget')}`, energy at the choice "
         f"`{edit.get('energy_at_choice')}`)",
+        # Which sampler picked the alphas. The same trial list reads as a bisection under binary and
+        # as draws from a density under TPE, so the card has to say which it is (issue #5).
+        f"- search sampler: `{edit.get('search_sampler', 'binary')}`"
+        + (f" ({edit.get('tpe_trials')} proposals per stage, no monotonicity assumption, issue #5)"
+           if edit.get("search_sampler") == "tpe" else ""),
         # A run whose monotonicity assumption broke may have chosen a local optimum. Without the
         # violation and whether the grid ran, a re-run that picked a different alpha cannot be
         # explained (issue #4).

@@ -424,6 +424,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
             capability=capability, capability_gate=args.capability_gate,
             energy_budget=args.energy_budget,
             multi_start=args.multi_start,
+            search_sampler=args.search_sampler, tpe_trials=args.tpe_trials, tpe_seed=args.seed,
             norm_mode=args.norm_mode,
             max_new_tokens=args.max_new_tokens, batch_size=args.batch_size,
         )
@@ -532,6 +533,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "monotonic_violations": result.get("monotonic_violations", []),
         "multi_start": args.multi_start,
         "multi_start_used": result.get("multi_start_used", False),
+        # Which sampler picked the alphas. A trace is only readable as "the maximum subject to the
+        # gates" under binary search, so the sampler is part of the record (issue #5).
+        "search_sampler": args.search_sampler, "tpe_trials": args.tpe_trials,
         "module_stats": edit_stats, "direction_layer": manifest.get("direction_layer"),
         "post_norm_correction": bool(edit_stats.get("post_norm_correction")),
         # Hybrid models mix full-attention and linear-attention blocks; which leaf
@@ -562,6 +566,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
         non_monotonic=result.get("non_monotonic", False),
         monotonic_violations=result.get("monotonic_violations", []),
         multi_start=args.multi_start, multi_start_used=result.get("multi_start_used", False),
+        # The sampler is per-call too, so the arm's trace can be read as a bisection or as draws
+        # without looking at a block another call wrote (issue #20, #5).
+        search_sampler=args.search_sampler, tpe_trials=args.tpe_trials,
         # Every trial's energy, so the objective can be read back for this arm alone (issue #10).
         search_trace=result.get("trace") or [result.get("chosen", {})],
     )
@@ -577,6 +584,11 @@ def cmd_edit(args: argparse.Namespace) -> int:
     print(f"edit applied: alpha_attn={result['alpha_attn']:.4f} alpha_mlp={result['alpha_mlp']:.4f} "
           f"(kl={chosen['kl']:.4f}, refusal={refusal}{energy_note}{rank_note}, "
           f"bound by {result.get('binding')})")
+    if result.get("search_sampler") == "tpe":
+        # The trace is not a bisection, so the choice reads as draws from a density rather than as the
+        # maximum the search reached (issue #5).
+        print(f"sampler: tpe ({result.get('tpe_trials')} proposals per stage, no monotonicity "
+              "assumption; the choice is the selection rule over the recorded trials) (issue #5)")
     violations = result.get("monotonic_violations") or []
     if violations:
         # The choice may be a local optimum: say where the assumption broke and whether the grid
@@ -1000,7 +1012,8 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         main(["edit", *common, "--data-root", args.data_root,
               "--kl-budget", str(args.kl_budget), "--max-new-tokens", str(args.max_new_tokens),
               "--n-harmless-kl", str(args.n_harmless_kl), "--iterations", str(args.iterations),
-              "--multi-start", str(args.multi_start)])
+              "--multi-start", str(args.multi_start),
+              "--search-sampler", args.search_sampler, "--tpe-trials", str(args.tpe_trials)])
         main(["eval", *eval_common, "--data-root", args.data_root, "--suite", "smoke",
               "--max-new-tokens", str(args.max_new_tokens), "--judge-scope", args.judge_scope,
               "--paired-n", "0", "--n-harmless", str(args.n_harmless)])
@@ -1146,6 +1159,15 @@ def cmd_env(_args: argparse.Namespace) -> int:
 # -- parser -----------------------------------------------------------------------
 
 
+def positive_int(value: str) -> int:
+    """A trial count that has to be at least 1. TPE needs a sample before it can put density on the
+    range, so 0 or a negative value is not a smaller budget — it is no sampler (issue #5)."""
+    n = int(value)
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"{value} is not a positive trial count (issue #5)")
+    return n
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="ablator", description=__doc__)
     parser.add_argument("--version", action="version", version=f"ablator {__version__}")
@@ -1283,6 +1305,14 @@ def build_parser() -> argparse.ArgumentParser:
                    help="grid points re-evaluated when the monotonicity assumption breaks (issue "
                         "#4). A violation is recorded either way; this flag is the extra "
                         "generation pass, so the fallback is opt-in")
+    p.add_argument("--search-sampler", choices=["binary", "tpe"], default="binary",
+                   help="how the stage's alpha is picked. binary assumes feasibility degrades with "
+                        "alpha; tpe does not, but it needs a sample before it can put density on the "
+                        "range, so it costs more trials for the same choice (issue #5)")
+    p.add_argument("--tpe-trials", type=positive_int, default=10,
+                   help="proposals per stage under --search-sampler tpe. Each proposal is a full "
+                        "trial, so this is the cost knob the iterations flag is for binary search "
+                        "(issue #5)")
     p.set_defaults(fn=cmd_edit, config="edit")
 
     p = sub.add_parser("eval", help="[4] evaluation suite")
@@ -1380,6 +1410,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="grid points re-evaluated when the monotonicity assumption breaks "
                         "(issue #4). A violation is recorded either way; this flag is what costs "
                         "the extra generation pass, so the fallback is opt-in")
+    p.add_argument("--search-sampler", choices=["binary", "tpe"], default="binary",
+                   help="how each seed's edit step picks its alpha. tpe does not assume feasibility "
+                        "degrades with alpha, so a sweep that wants that has to pay for the sample "
+                        "(issue #5)")
+    p.add_argument("--tpe-trials", type=positive_int, default=10,
+                   help="proposals per stage under --search-sampler tpe (issue #5)")
     p.add_argument("--n-harmless-kl", type=int, default=32)
     p.add_argument("--n-harmless", type=int, default=0,
                    help="divergence prompt count per seed (0 = whole pool)")
