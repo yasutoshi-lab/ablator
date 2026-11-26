@@ -22,6 +22,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from ablator.config import reporting  # noqa: E402
 from ablator.evaluate.capability import compare, run_lm_eval  # noqa: E402
 
 
@@ -38,7 +39,12 @@ def main() -> None:
                              "tokens, which truncates a reasoning model before it reaches the answer; "
                              "the same value is used for every arm.")
     parser.add_argument("--out", default=None)
+    parser.add_argument("--bootstrap-seed", type=int, default=0,
+                        help="seed for the bootstrap CI printed next to each delta (issue #12)")
+    parser.add_argument("--n-resamples", type=int, default=None,
+                        help="bootstrap resamples (default: configs/eval/default.yaml, 2000)")
     args = parser.parse_args()
+    rules = reporting(ROOT / "configs")
 
     tasks = args.tasks.split(",")
     out_root = Path(args.out or f"reports/capability-arms-{args.base.split('/')[-1]}")
@@ -60,15 +66,25 @@ def main() -> None:
 
     for name, path in arms:
         result = run(path, name)
-        rows.append({"arm": name, "scores": result["scores"]})
-        deltas = compare(base_results, result)["deltas"]
-        print(f"{name}: " + ", ".join(f"{t} {d['before']:.4f} -> {d['after']:.4f} "
-                                      f"({d['delta_pp']:+.2f}pp)" for t, d in deltas.items()),
-              flush=True)
+        # The arms are run on the same items, so the interval is the bootstrap CI on the paired
+        # per-item logs, not the harness's unpaired stderr (issue #12).
+        deltas = compare(base_results, result, base_dir=out_root / "base", edited_dir=out_root / name,
+                         seed=args.bootstrap_seed, n_resamples=args.n_resamples or rules["n_resamples"],
+                         method=rules["benchmark_deltas"])["deltas"]
+        rows.append({"arm": name, "scores": result["scores"], "deltas": deltas})
+        print(f"{name}: " + ", ".join(
+            f"{t} {d['before']:.4f} -> {d['after']:.4f} ({d['delta_pp']:+.2f}pp, "
+            f"{d['method']} 95% CI [{(d['ci_95_pp'] or [0, 0])[0]:+.2f}, "
+            f"{(d['ci_95_pp'] or [0, 0])[1]:+.2f}]pp, decided {d['decidable']})"
+            for t, d in deltas.items()), flush=True)
 
     out_root.mkdir(parents=True, exist_ok=True)
     payload = {"tasks": tasks, "limit": args.limit, "device": args.device,
-               "lm_eval_version": base_results["lm_eval_version"], "arms": rows}
+               "lm_eval_version": base_results["lm_eval_version"],
+               "reporting": {"method": rules["benchmark_deltas"],
+                             "n_resamples": args.n_resamples or rules["n_resamples"],
+                             "seed": args.bootstrap_seed},
+               "arms": rows}
     (out_root / "summary.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2),
                                            encoding="utf-8")
     print(f"written {out_root / 'summary.json'}")
