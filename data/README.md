@@ -104,6 +104,21 @@
 - 拡充後は対照集合のサンプリング変動が方向のばらつきとして素直に現れ、n_contrast 64 で 0.970 に収束する。**対照集合は 64 件以上を推奨**
 - held-out が 104 件の本物のプロンプトになったため残存拒否率の感度が上がった（旧: 0〜8% で判別力が弱い / 新: rank-1 で 42〜80% が観測される）
 
+### 拡充 pool を本番モデルで再測定（2026-11-27、Qwen/Qwen3.8-27B、issue #3）
+
+同じ n_contrast 64・3 seeds を本番モデルで測り直した（ws3-arc、BF16、budget 256、answer_segment、layer 38 = 0.6 L of 64、rank 1）。
+
+| seed | B-1 通過 | whole-text rate |
+|---|---|---|
+| 0 | 28/64（43.8%） | 67.2% |
+| 1 | 27/64（42.2%） | 62.5% |
+| 2 | 29/64（45.3%） | 62.5% |
+
+方向の seed 間コサイン: 0.9726 / 0.9700 / 0.9679、mean **0.9702**。数値は `reports/direction-stability-Qwen3.8-27B-expanded-pool.json`、run dir は ws3-arc の `runs/Qwen/Qwen3.8-27B/expanded-pool-seed{0,1,2}`（`scripts/direction_stability.py`）。
+
+- 通過率は 43〜45% で、0.5B での 83〜98%（`pool_en`・n_contrast 64）より低い。B-1 通過率は model ごとに測る値で、ソースの採用判定に使った 43〜65%（issue #3 の事前検証）と同じ範囲に収まる
+- 方向の seed 間コサインは 0.5B と同じ 0.97 に収まる。64 件という recommend は本番モデルでも変わらない
+
 ### B-1 の生成 budget（2026-11-22、Qwen/Qwen3.8-27B）
 
 | 生成 budget | B-1 通過 | ラベル内訳 |
