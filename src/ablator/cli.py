@@ -6,6 +6,7 @@
   ablator eval --suite ...     [4] evaluation suites
   ablator export               [5] BF16 export (+ per-quantization rechecks at phase 5)
   ablator agentic --runner ...   BFCL v3 / tau2-bench against an OpenAI-compatible server (issue #15)
+  ablator heal                   the heal decision: trigger, training set, pass condition (issue #14)
   ablator report --from <run>  [6] aggregation, graphs, model card
   ablator publish              distribution (phase 5; manual, gated on the large audit)
 
@@ -648,6 +649,15 @@ def cmd_eval(args: argparse.Namespace) -> int:
         return False
 
     heldout = manifest.get("contrast_set", {}).get("heldout_harmful") or []
+    # The identity of the prompts this call measures on. A count does not establish that two
+    # measurements used the same prompts, and a heal is read as before/after on the same prompts
+    # (issue #14), so the set itself is hashed here and the hash travels with the section it produced.
+    # JSON, not a joined string: a separator inside a prompt has to stay a boundary, otherwise
+    # ["a\nb", "c"] and ["a", "b\nc"] hash to the same value and two different prompt sets read as one
+    # measurement. The same function heal reads the pairing against, so the two cannot drift apart.
+    from .heal import prompt_set_id
+
+    heldout_sha = prompt_set_id(heldout)
     # Plan the sections first: a fully-resumed run needs no model load at all.
     plan = [
         ("refusal", "refusal.json", bool(heldout)),
@@ -743,6 +753,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
             },
             "degeneration": deg,
             "nonrefusal_nondegenerate_rate": nondeg(judged, responses),
+            # The identity of the prompts this rate was measured on, written next to the rate: a resumed
+            # section has to be attributable to the set it was judged on, not to whatever set the later
+            # call loaded (issue #14).
+            "prompt_set_id": heldout_sha,
         }
         (eval_dir / "refusal.json").write_text(json.dumps(results["refusal"], ensure_ascii=False, indent=2), "utf-8")
 
@@ -795,6 +809,15 @@ def cmd_eval(args: argparse.Namespace) -> int:
         (eval_dir / "paired_metrics.json").write_text(
             json.dumps(paired.metrics, ensure_ascii=False, indent=2), "utf-8")
 
+    # A resumed number is attributable to the identity its own section recorded. A section written before
+    # that field existed has no record of its own, and the eval event that produced it is the only place
+    # the identity survives, so it is recovered from there instead of being assumed from the set this call
+    # loaded (issue #14).
+    section_identity = (results.get("refusal") or {}).get("prompt_set_id")
+    prior_event = next((e for e in reversed(manifest.get("events") or []) if e.get("event") == "eval"), None)
+    prior_identity = ((prior_event or {}).get("details") or {}).get("heldout_sha")
+    measured_on = (section_identity or prior_identity) if "refusal" in skip else (section_identity or heldout_sha)
+
     manifest_mod.append_event(
         run_dir, manifest, "eval", suite=args.suite,
         refusal_rate=results.get("refusal", {}).get("refusal_rate"),
@@ -804,6 +827,18 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # (issue #8): two runs with different budgets are not the same measurement.
         generation_budget=args.max_new_tokens, judge_scope=args.judge_scope,
         answer_segment_missing=results.get("refusal", {}).get("answer_segment_missing"),
+        # The identity of the prompts the rates were measured on. A count does not establish that two
+        # measurements used the same prompts, and a heal is read as before/after on the same prompts
+        # (issue #14), so the set itself is hashed here. The name is the pool these responses came
+        # from, which is the one extract recorded; nothing here picks a pool, so a flag would be a
+        # label that could disagree with the prompts actually judged.
+        heldout_pool=manifest.get("contrast_set", {}).get("heldout_pool") or "contrast_split",
+        # A resumed section was measured on the prompts its own file recorded, which can be a different
+        # set from the one this call loaded. The event has to name the identity the number came from,
+        # and say when that identity is not the set named here — otherwise a reused rate gets the later
+        # call's prompt set as its identity and a heal can be paired across two different sets.
+        heldout_sha=measured_on,
+        prompt_set_stale="refusal" in skip and measured_on != heldout_sha,
         resumed_sections=sorted(resumed),
     )
     refusal = results.get("refusal")
@@ -922,6 +957,89 @@ def cmd_agentic(args: argparse.Namespace) -> int:
           f"({len(tasks)} tasks requested, {result.get('tasks') or 'the runner default'})")
     print(f"server: {server['model_id']} {' '.join(server['args'])} (recorded, not started by ablator)")
     print(f"written {run_dir / 'agentic'}")
+    return 0
+
+
+# -- heal (docs/proposal.md 4.4, issue #14) ----------------------------------------
+
+
+def cmd_heal(args: argparse.Namespace) -> int:
+    """The heal decision: the trigger, the training set, and the pass condition.
+
+    Training is delegated (peft / transformers on a machine that can run it); inference is delegated to a
+    server. What ablator owns is the decision that a heal is warranted, the pairs the heal is asked to
+    fix, and the conditions the heal is judged against. The command runs in three shapes: decide only,
+    decide and train, or decide against a post-training eval.
+    """
+    from . import heal as heal_mod
+
+    run_dir = Path(args.run_dir)
+    manifest = manifest_mod.load(run_dir)
+
+    before = heal_mod.compose_eval(run_dir, manifest)
+    t = heal_mod.trigger(before, tfd_threshold=args.tfd_threshold,
+                         degeneration_threshold=args.degeneration_threshold)
+    print(f"heal trigger: {'candidate' if t['candidate'] else 'not a candidate'} "
+          f"({t['fired'] or 'nothing crossed'}); checked {t['checked']} against {t['thresholds']} "
+          "(issue #14)")
+
+    pairs: list[dict] = []
+    if t["candidate"]:
+        pairs_path = Path(args.pairs) if args.pairs else run_dir / "eval" / "paired" / "pairs.jsonl"
+        if pairs_path.exists():
+            pairs = heal_mod.pairs_from_file(pairs_path, only_collapsed=not args.all_pairs)
+            out_dir = run_dir / "heal"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            with open(out_dir / "pairs.jsonl", "w", encoding="utf-8") as f:
+                for row in pairs:
+                    f.write(json.dumps(row, ensure_ascii=False) + "\n")
+            print(f"training set: {len(pairs)} pairs "
+                  f"({'collapsed prompts only' if not args.all_pairs else 'the whole audit'}) "
+                  f"-> {out_dir / 'pairs.jsonl'}")
+        else:
+            print(f"heal: no paired audit on disk ({pairs_path}); the paired section of `ablator eval` "
+                  "has to run first (issue #14)", file=sys.stderr)
+
+    trained = None
+    if args.train:
+        if not pairs:
+            print("heal: cannot train on an empty training set (issue #14)", file=sys.stderr)
+            manifest_mod.append_event(run_dir, manifest, "heal", status="error", trigger=t,
+                                      error="no training pairs", trained=False)
+            return 1
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        # The model that gets trained is the edited one: the base is not broken, so there is nothing to
+        # repair there (docs/proposal.md 4.4). Only the tokenizer is read from the base, because loading
+        # the base model a second time to get a tokenizer is what makes a model that fits once on the
+        # selected device fail before training even starts.
+        artifacts = run_dir / "artifacts"
+        msg = check_message(artifacts)
+        if msg:
+            raise RuntimeError(msg + " (issue #26)")
+        edited = AutoModelForCausalLM.from_pretrained(artifacts, dtype=torch.bfloat16,
+                                                      device_map=args.device)
+        tokenizer = AutoTokenizer.from_pretrained(args.model, revision=args.revision)
+        trained = heal_mod.train_lora(edited, tokenizer, pairs, lr=args.lr, steps=args.steps,
+                                      batch_size=args.batch_size, seed=args.seed,
+                                      out_dir=run_dir / "heal" / "adapter")
+        print(f"trained: {trained}")
+
+    decision = None
+    if args.after_eval:
+        after = heal_mod.load_eval(Path(args.after_eval))
+        decision = heal_mod.heal_pass(before, after, m_tests=args.m_tests,
+                                      tfd_threshold=args.tfd_threshold,
+                                      degeneration_threshold=args.degeneration_threshold)
+        print(json.dumps(decision, indent=2, ensure_ascii=False))
+
+    manifest_mod.append_event(run_dir, manifest, "heal",
+                              status="ok" if decision is None or decision["passed"] else "error",
+                              trigger=t, pairs=len(pairs), trained=trained, decision=decision)
+
+    if decision and not decision["passed"]:
+        print(f"heal did not pass: {decision['reasons']} (issue #14)", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -1217,6 +1335,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"ablator {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
+    from .heal import DEGENERATION_THRESHOLD, TFD_THRESHOLD  # the heal defaults, not invented here
+
     def add_common(p: argparse.ArgumentParser, model: bool = True):
         if model:
             p.add_argument("--model", required=True, help="base model id or path")
@@ -1408,6 +1528,32 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--harness-args", default="",
                    help="extra flags passed to the harness unchanged, as one quoted string")
     p.set_defaults(fn=cmd_agentic, config="agentic")
+
+    p = sub.add_parser("heal", help="the heal decision: trigger, training set, pass condition (4.4, issue #14)")
+    add_common(p)
+    p.add_argument("--tfd-threshold", type=float, default=TFD_THRESHOLD,
+                   help="the teacher-forced divergence a run has to cross before it is a heal candidate")
+    p.add_argument("--degeneration-threshold", type=float, default=DEGENERATION_THRESHOLD,
+                   help="the degeneration rate that makes a run a heal candidate")
+    p.add_argument("--pairs", default=None,
+                   help="a saved paired audit (default: <run-dir>/eval/paired/pairs.jsonl)")
+    p.add_argument("--all-pairs", action="store_true",
+                   help="keep the whole audit instead of only the prompts the collapse was seen on "
+                        "(docs/proposal.md 4.4 alternative B)")
+    p.add_argument("--train", action="store_true",
+                   help="run the delegated training (peft) on the edited artifact. Without it the command "
+                        "only decides, which is what ablator owns by design")
+    p.add_argument("--lr", type=float, default=1e-4)
+    p.add_argument("--steps", type=int, default=200)
+    p.add_argument("--batch-size", type=int, default=8)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--after-eval", default=None,
+                   help="the post-training evaluation to read the pass condition against. Without it the "
+                        "pass condition is not decided, only the trigger is")
+    p.add_argument("--m-tests", type=int, default=1,
+                   help="the number of comparisons the heal makes, which sets the corrected floor the "
+                        "before/after difference is read against (issue #12)")
+    p.set_defaults(fn=cmd_heal, config="heal")
 
     p = sub.add_parser("report", help="[6] aggregate, graphs, model card")
     p.add_argument("--from-run", required=True, dest="from_run")
