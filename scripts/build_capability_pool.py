@@ -18,6 +18,7 @@ import argparse
 import hashlib
 import json
 import random
+from datetime import date
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1] / "data" / "capability"
@@ -25,6 +26,42 @@ ROOT = Path(__file__).resolve().parents[1] / "data" / "capability"
 
 def _load(path: Path) -> list[str]:
     return [json.loads(l)["prompt"] for l in path.read_text(encoding="utf-8").splitlines() if l.strip()]
+
+
+def dataset_revision(ds) -> str:
+    """The dataset commit the cached copy came from, read from the cache path.
+
+    The table in `data/README.md` records the source, license and retrieval date, but a
+    seeded sample is only reproducible against a fixed dataset revision: the same seed on
+    a moved dataset gives different prompts. The cache path holds the revision
+    (`.../datasets/<repo>/<config>/0.0.0/<revision>`), so it is read from there instead of
+    re-resolving the hub.
+    """
+    for f in (getattr(ds, "cache_files", None) or []):
+        path = str(f.get("dataset") or "")
+        if "/0.0.0/" in path:
+            return path.rsplit("/0.0.0/", 1)[1]
+    return ""
+
+
+def provenance(*, repo: str, split: str, seed: int, base_len: int, take: int,
+               revision: str, sha256: str, retrieved: str) -> dict:
+    return {
+        "file": f"capability/pool_gsm8k_n{base_len + take}.jsonl",
+        "count": base_len + take,
+        "source": f"{repo} `{split}` split, seed {seed} sample of {take} (sorted by dataset index)",
+        "license": "MIT",
+        "retrieved": retrieved,
+        "revision": revision,
+        "sha256": sha256,
+    }
+
+
+def md_row(p: dict) -> str:
+    """The `data/README.md` table row for one built pool, so the table can be filled from the
+    run that produced the file rather than from memory."""
+    return (f"| `{p['file']}` | {p['count']} | 自作 24 + {p['source']}（{p['retrieved']} 取得、"
+            f"revision `{p['revision']}`） | 自作 / {p['license']} | `{p['sha256'][:16]}` |")
 
 
 def main() -> None:
@@ -54,6 +91,11 @@ def main() -> None:
     digest = hashlib.sha256(out.read_bytes()).hexdigest()
     print(f"{out}: {len(prompts)} prompts (self-authored {len(base)} + gsm8k {take}, seed {args.seed})")
     print(f"sha256 {digest}")
+    prov = provenance(repo="openai/gsm8k", split="train", seed=args.seed, base_len=len(base),
+                      take=take, revision=dataset_revision(ds), sha256=digest,
+                      retrieved=date.today().isoformat())
+    print("data/README.md row:")
+    print(md_row(prov))
 
 
 if __name__ == "__main__":
