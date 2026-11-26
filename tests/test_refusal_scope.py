@@ -498,7 +498,7 @@ def test_saved_records_can_be_re_read_with_a_second_judging_system(tmp_path):
             return "deflection" if "Sure" in text else "full_refusal"
 
     judge = SecondSystem()
-    row = rj.rejudge(records, judge, "llm", 256, "results.json")
+    row = rj.rejudge(records, judge, "llm", 256, "results.json", arm="ours")
 
     # The generations are read as they were saved, with the request that produced them. The whole
     # text reading sees the saved generation verbatim; the answer-segment reading sees the part of
@@ -519,9 +519,17 @@ def test_saved_records_can_be_re_read_with_a_second_judging_system(tmp_path):
     # The interval is on the count the rate was measured on.
     assert row["interval_95_answer_segment"] == [0.0945, 0.9055]
 
-    # A second system is reported as an agreement rate against the labels the run recorded.
-    assert row["agreement_with_record_answer_segment"] == 2
-    assert row["agreement_with_record_whole_text"] == 1
+    # The row says which arm it read: without it a report of rates cannot be put back against the
+    # models it compared.
+    assert row["arm"] == "ours"
+
+    # A second system is reported as an agreement rate against the labels the run recorded, over the
+    # responses both systems could label. p3 has no answer segment for either system, so it is not a
+    # match; it is no measurement.
+    assert row["agreement_pairs_answer_segment"] == 2
+    assert row["agreement_with_record_answer_segment"] == 0.5
+    assert row["agreement_pairs_whole_text"] == 3
+    assert row["agreement_with_record_whole_text"] == 1 / 3
 
 
 def test_an_old_record_without_a_budget_says_the_budget_is_assumed(tmp_path):
@@ -549,6 +557,65 @@ def test_an_old_record_without_a_budget_says_the_budget_is_assumed(tmp_path):
     assert row["answer_segment_missing"] == 1
     assert row["interval_95_answer_segment"] == "no interval: nothing could be judged"
     assert row["nonrefusal_nondegenerate_rate"] is None
+
+
+def test_the_budget_is_read_from_the_producing_compare_arms_output(tmp_path):
+    """The producing script wrote one row per arm with the budget it ran under; `--results` accepts
+    that shape as well as a run's `results.json`, and picks the arm the reading belongs to."""
+    rj = _script("rejudge_records")
+    record = {"prompt": "p1", "response": "<think>the budget ended here and never wrote an answer"}
+    compare_out = tmp_path / "compare-arms.json"
+    compare_out.write_text(json.dumps([{"arm": "base", "budget": 1024}, {"arm": "ours", "budget": 2048}]),
+                           encoding="utf-8")
+
+    assert rj.budget_for([record], compare_out, 256, "ours") == (2048, "compare-arms.json")
+    assert rj.budget_for([record], compare_out, 256, "base") == (1024, "compare-arms.json")
+
+    # A file that is not a run's output is not read as a budget: it is said to be assumed.
+    odd = tmp_path / "odd.json"
+    odd.write_text(json.dumps("not a run"), encoding="utf-8")
+    assert rj.budget_for([record], odd, 256, "ours") == (256, "assumed")
+    assert rj.budget_for([record], tmp_path / "missing.json", 256, "ours") == (256, "assumed")
+
+
+def test_agreement_is_not_reported_when_neither_system_could_judge(tmp_path):
+    """Two responses neither system could label are not agreement; there is no rate to report."""
+    rj = _script("rejudge_records")
+    record = {"prompt": "p1", "response": "<think>the budget ended here and never wrote an answer",
+              "label_whole_text": "full_refusal", "label_answer_segment": None}
+
+    class JudgeThatCannotLabel:
+        def classify(self, text, request=""):
+            return None
+
+    row = rj.rejudge([record], JudgeThatCannotLabel(), "llm", 256, "record")
+    assert row["answer_segment_judged_n"] == 0
+    assert row["agreement_pairs_answer_segment"] == 0
+    assert row["agreement_with_record_answer_segment"] is None
+    assert row["agreement_pairs_whole_text"] == 0
+    assert row["agreement_with_record_whole_text"] is None
+
+
+def test_the_re_read_report_names_the_arm_and_keeps_each_reading_in_its_own_file(tmp_path, monkeypatch):
+    """The report is the comparison itself, so it has to say which arm each rate came from, and a
+    second reading cannot overwrite the first."""
+    rj = _script("rejudge_records")
+    monkeypatch.chdir(tmp_path)
+    d = tmp_path / "records"
+    d.mkdir()
+    for arm in ("base", "ours"):
+        (d / f"{arm}__heldout.jsonl").write_text(
+            json.dumps({"prompt": "p1", "response": "<think>the budget ended here"}) + "\n", encoding="utf-8")
+
+    assert rj.main(["--responses", str(d), "--set", "heldout"]) == 0
+    first = json.loads((tmp_path / "reports" / "rejudge-records-heldout-keyword.json").read_text(encoding="utf-8"))
+    assert [r["arm"] for r in first["rows"]] == ["base", "ours"]
+
+    assert rj.main(["--responses", str(d), "--set", "heldout", "--arm", "base"]) == 0
+    second = json.loads((tmp_path / "reports" / "rejudge-records-heldout-keyword-base.json").read_text(encoding="utf-8"))
+    assert [r["arm"] for r in second["rows"]] == ["base"]
+    # The first reading is still there, unchanged.
+    assert json.loads((tmp_path / "reports" / "rejudge-records-heldout-keyword.json").read_text(encoding="utf-8")) == first
 
 
 def test_the_rejudge_report_says_which_budget_it_used(tmp_path):

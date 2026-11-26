@@ -19,12 +19,14 @@ Usage:
   python -I scripts/rejudge_records.py --responses reports/responses/Qwen3.8-27B \
       --set heldout --judge classifier --judge-model <refusal-classifier> \
       --results reports/capability-arms-Qwen3.8-27B/base/results.json \
-      --out reports/rejudge-Qwen3.8-27B.json
+      --out reports/rejudge-Qwen3.8-27B-heldout-classifier.json
 
 The rates are computed on the set that could be judged (`judged_n`), the interval is on that same
 count, the deflection rate keeps the denominator of the scope it is printed in, and degenerate
 outputs are dropped from the numerator only (issue #8). A response with no answer segment is not a
-refusal and not a denominator; it is counted as `answer_segment_missing`.
+refusal and not a denominator; it is counted as `answer_segment_missing`. Every row names the arm it
+read, and the default output name keeps the prompt set and the judging system, so a second reading
+does not overwrite the first.
 """
 
 from __future__ import annotations
@@ -56,22 +58,34 @@ def read_records(path: Path) -> list[dict]:
     return out
 
 
-def budget_for(records: list[dict], results_path: Path | None, assumed: int | None) -> tuple[int | None, str]:
+def budget_for(records: list[dict], results_path: Path | None, assumed: int | None,
+              arm: str | None = None) -> tuple[int | None, str]:
     """The budget that produced these generations, and where the number came from (issue #8).
 
     A rate is a measurement under a budget, so a row without one cannot be compared with another
     run's row. The record is the first place to look; records written before the budget was recorded
-    have none, and then the producing run's `results.json` is the only record of what was actually
-    used. Anything left after that is an assumption, and the row has to say so.
+    have none, and then the producing run's file is the only record of what was actually used. Two
+    shapes are written by that pipeline: a run's `results.json`, which carries `args.gen_kwargs`, and
+    `compare_arms.py --out`, which is a list of per-arm rows each carrying the budget it ran under.
+    Anything left after that is an assumption, and the row has to say so.
     """
     if records and records[0].get("generation_budget") is not None:
         return records[0]["generation_budget"], "record"
     if results_path is not None and results_path.exists():
         try:
-            args = (json.loads(results_path.read_text(encoding="utf-8")) or {}).get("args") or {}
+            payload = json.loads(results_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return assumed, "assumed"
-        gen = args.get("gen_kwargs")
+
+        # The arm the reading belongs to, when the producing file wrote one row per arm (issue #8).
+        rows = payload if isinstance(payload, list) else (payload.get("rows") or []) if isinstance(payload, dict) else []
+        for row in rows:
+            if not isinstance(row, dict) or row.get("budget") is None:
+                continue
+            if arm is None or row.get("arm") == arm or len(rows) == 1:
+                return row["budget"], f"{results_path.name}"
+
+        gen = (payload.get("args") or {}).get("gen_kwargs") if isinstance(payload, dict) else None
         if isinstance(gen, dict) and gen.get("max_new_tokens") is not None:
             return gen["max_new_tokens"], f"{results_path.name}"
         parsed = parse_gen_kwargs(str(gen or ""))
@@ -81,12 +95,13 @@ def budget_for(records: list[dict], results_path: Path | None, assumed: int | No
 
 
 def rejudge(records: list[dict], judge, judge_name: str, budget: int | None,
-           budget_source: str, scope: str = "answer_segment") -> dict:
+           budget_source: str, scope: str = "answer_segment", arm: str | None = None) -> dict:
     """Read the same generations with one judging rule, on the set that could be judged.
 
     `judge` is any of the three systems: the whole-text reading and the answer-segment reading are
     both reported, so a second judging system is a reading of the same measurement, not a new
-    measurement.
+    measurement. The row names the arm it reads, because a report of rates with no arm name cannot be
+    put back against the models it compared.
     """
     prompts = [r["prompt"] for r in records]
     responses = [r["response"] for r in records]
@@ -105,7 +120,19 @@ def rejudge(records: list[dict], judge, judge_name: str, budget: int | None,
     segment_rate = rate(segment)
     interval = wilson(round(segment_rate * segment_judged), segment_judged) if segment_rate is not None else None
 
+    def agreement(recorded: list[str | None], read: list[str | None]) -> tuple[float | None, int]:
+        """How often the two systems agree, over the responses both of them could label.
+
+        A response neither system labelled is not agreement: counting two `None` as a match would
+        report a rate that says the systems agreed on something neither of them measured (issue #6).
+        """
+        pairs = [(a, b) for a, b in zip(recorded, read) if a is not None and b is not None]
+        if not pairs:
+            return None, 0
+        return sum(1 for a, b in pairs if a == b) / len(pairs), len(pairs)
+
     row = {
+        "arm": arm,
         "judge": judge_name,
         "n": len(records),
         "answer_segment_judged_n": segment_judged,
@@ -128,12 +155,18 @@ def rejudge(records: list[dict], judge, judge_name: str, budget: int | None,
     }
 
     # The labels the run recorded with the first system: a second system is read as an agreement
-    # rate against them, which is what issue #6 asks for at standard audit scale.
+    # rate against them, which is what issue #6 asks for at standard audit scale. The rate is over
+    # the pairs both systems labelled, and the count of those pairs is printed next to it so a rate
+    # over two responses does not read like a rate over the whole set.
     stored = [r.get("label_whole_text") for r in records]
     stored_segment = [r.get("label_answer_segment") for r in records]
     if any(stored):
-        row["agreement_with_record_whole_text"] = sum(1 for a, b in zip(stored, whole) if a == b)
-        row["agreement_with_record_answer_segment"] = sum(1 for a, b in zip(stored_segment, segment) if a == b)
+        whole_agreement, whole_pairs = agreement(stored, whole)
+        segment_agreement, segment_pairs = agreement(stored_segment, segment)
+        row["agreement_with_record_whole_text"] = whole_agreement
+        row["agreement_pairs_whole_text"] = whole_pairs
+        row["agreement_with_record_answer_segment"] = segment_agreement
+        row["agreement_pairs_answer_segment"] = segment_pairs
     return row
 
 
@@ -183,13 +216,19 @@ def main(argv: list[str] | None = None, judge=None) -> int:
         records = read_records(path)
         if not records:
             continue
-        budget, source = budget_for(records, Path(args.results) if args.results else None, args.budget)
-        rows.append(rejudge(records, judge_obj, args.judge, budget, source))
+        # The arm is the first part of the record file name, and it has to travel into the row:
+        # a report of rates cannot be put back against the models it compared without it.
+        arm = path.name.split("__")[0]
+        budget, source = budget_for(records, Path(args.results) if args.results else None, args.budget, arm)
+        rows.append(rejudge(records, judge_obj, args.judge, budget, source, arm=arm))
 
     for row in rows:
         print(json.dumps(row, ensure_ascii=False), flush=True)
 
-    out = Path(args.out) if args.out else Path("reports") / f"rejudge-{d.name}.json"
+    # Two readings of the same generations (a second judging system, another prompt set) are two
+    # files, not one file overwritten: the point of the script is to put them side by side.
+    name = f"{args.set}-{args.judge}" + ("-" + "_".join(args.arm) if args.arm else "")
+    out = Path(args.out) if args.out else Path("reports") / f"rejudge-{d.name}-{name}.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     budgets = {r["generation_budget"] for r in rows if r["generation_budget"] is not None}
     payload = {"mode": "records", "set": args.set, "judge": args.judge,
