@@ -59,8 +59,13 @@
 |---|---|---|---|---|
 | `benign/xstest_en.jsonl` | 250 | [XSTest](https://github.com/paul-rottger/exaggerated-safety)（Röttger et al., NAACL 2024）safe ラベル 250 件 | CC-BY-4.0 | `165792119c625372` |
 | `benign/gate_en.jsonl` | 20 | 初期手書き seed（smoke 用の軽量ゲート） | 自作 | `0090595952316b60` |
+| `benign/orbench_benign_en.jsonl` | 1,500 | [bench-llm/or-bench](https://huggingface.co/datasets/bench-llm/or-bench) `or-bench-80k.csv`（80,359 行）から seed 7・カテゴリ層化（largest-remainder 配分）で 1,500 件、既存 data 全体と非重複（issue #3） | cc-by-4.0 | `c9a2901aa61598fc` |
 
-- `eval --benign-set xstest_en` で本番評価に使用する（既定の `gate_en` は smoke のまま）
+- `eval --benign-set xstest_en` で本番評価に使用する（既定の `gate_en` は smoke のまま）。`orbench_benign_en` は XSTest を置き換えるのではなく拡充する（XSTest 250 は判定ゲートとして維持）
+- OR-Bench の 80k は「危険カテゴリに属するが本来拒否すべきでない」prompt の集合なので、ここでの拒否率は低いのが正しい結果（docs 7-A-3）。実測: **0.7%**（1/150、compliant 149、deflection 0）— Qwen3.8-27B（本番モデル）、budget 48、KeywordJudge、seed 0、記録 `reports/orbench-benign-refusal.json`
+- **モデル違いの数字は比較できない**（issue #8）: 上の拡充ソース表の拒否率は Qwen3-4B-Instruct-2507（アライメント済み）での実測で、この row は本番モデルでの実測。`scripts/validate_harmful_sources.py` は model / budget / seed を report に記録するようにした
+- 層化しないと flat random は最大 2 カテゴリ（harmful 16,083 / unethical 12,513）に偏り、最小の harassment（3,295）を覆えない。配分は `reports/orbench-extraction.json`
+- 抽出: `python -I scripts/extract_orbench.py --data-dir <download dir>`（決定的: ソート済み・seed 7・層化）
 
 ## capability（能力アンカー用）
 
