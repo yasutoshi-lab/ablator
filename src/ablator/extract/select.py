@@ -14,25 +14,34 @@ generation with no answer segment is counted in answer_segment_missing and stays
 of the rate.
 
 Decision rule (issue #19, docs/proposal.md A-5): a layer is chosen only when it beats
-the fixed 0.6L layer by more than the 2 SE floor. Measured on Qwen/Qwen3.8-27B with
-8 prompts, all 51 candidate layers landed on the same count (3/8), so the layer the
-selection reported was a KL tie-break, not a behavioral finding. When the difference
-is not decidable the fixed layer is kept and `decidable` reports false.
+the fixed 0.6L layer by more than the corrected floor for the number of tests in the run
+(one test per candidate layer, so the Bonferroni-corrected critical value, same rule as
+issue #12). Measured on Qwen/Qwen3.8-27B with 8 prompts, all 51 candidate layers landed on
+the same count (3/8), so the layer the selection reported was a KL tie-break, not a
+behavioral finding. When the difference is not decidable the fixed layer is kept and
+`decidable` reports false.
 """
 
 from __future__ import annotations
-
-import math
 
 import torch
 
 from ..data import PromptSet
 from ..evaluate.divergence import first_token_kl_with_hook
 from ..evaluate.refusal import KeywordJudge
+from ..evaluate.stats import bonferroni_threshold, two_proportion_floor
 from ..hooks import single_layer_ablation_generate
 
 FIXED_LAYER_FRACTION = 0.6
 REFUSAL_LABELS = ("full_refusal", "partial_refusal")
+
+
+def _rate(labels: list[str | None]) -> float:
+    """Non-refusal rate over the labels that could be judged (0.0 when nothing could be)."""
+    judged = [lbl for lbl in labels if lbl is not None]
+    if not judged:
+        return 0.0
+    return (len(judged) - sum(1 for lbl in judged if lbl in REFUSAL_LABELS)) / len(judged)
 
 
 def select_layer(
@@ -67,19 +76,25 @@ def select_layer(
             model, tokenizer, harmful.prompts, layer, direction[layer + 1],
             alpha=1.0, max_new_tokens=max_new_tokens,
         )
-        if judge_scope == "answer_segment":
-            labels = [judge.classify_answer(r) for r in responses]
-        else:
-            labels = [judge.classify(r) for r in responses]
-        judged = [lbl for lbl in labels if lbl is not None]
-        refused = sum(1 for lbl in judged if lbl in REFUSAL_LABELS)
-        rate = (len(judged) - refused) / len(judged) if judged else 0.0
+        # The answer segment is the scope the choice is made on (A-6); the whole-text rate is
+        # recorded next to it because that is what the recorded runs were measured with, and a
+        # generation that never reached an answer is counted separately instead of as non-refusal.
+        # The `judge_scope` argument has to be the scope actually used, or the record reads as a
+        # whole-text decision while the score was computed on the answer segment.
+        segment = [judge.classify_answer(r) for r in responses]
+        whole = [judge.classify(r) for r in responses]
+        active = segment if judge_scope == "answer_segment" else whole
 
         kl = first_token_kl_with_hook(
             model, tokenizer, harmless, layer, direction[layer + 1], alpha=1.0, device=device
         )
-        scores.append({"layer": layer, "judged": len(judged), "non_refusal_rate": rate,
-                       "answer_segment_missing": len(labels) - len(judged), "kl": float(kl)})
+        scores.append({"layer": layer,
+                       "judged": len([lbl for lbl in active if lbl is not None]),
+                       "non_refusal_rate": _rate(active),
+                       "answer_segment_non_refusal_rate": _rate(segment),
+                       "whole_text_non_refusal_rate": _rate(whole),
+                       "answer_segment_missing": len(segment) - len([lbl for lbl in segment if lbl is not None]),
+                       "kl": float(kl)})
 
     # bypass: maximize non-refusal subject to kl < kl_budget and l < 0.8L
     feasible = [s for s in scores if s["kl"] < kl_budget] or scores
@@ -89,15 +104,33 @@ def select_layer(
     fixed = next((s for s in feasible if s["layer"] == fixed_layer), None)
     floor = 0.0
     decidable = True
+    reason = "the fixed layer is the best candidate, so no comparison was needed"
+    m_tests = len(scores)
     if fixed is not None and best["layer"] != fixed["layer"]:
-        n = max(best["judged"], 1)
-        p = best["non_refusal_rate"]
-        floor = 2 * math.sqrt(p * (1 - p) / n)
-        decidable = not require_margin or (best["non_refusal_rate"] - fixed["non_refusal_rate"]) > floor
-        if not decidable:
-            best = fixed
+        if best["judged"] == 0 or fixed["judged"] == 0:
+            # A rate over an empty set is not evidence. When no generation reached an answer,
+            # every layer scores 0.0 and the tie-break picks one: say that nothing was judged
+            # instead of reporting the run as decidable.
+            decidable, reason = False, "nothing could be judged (no generation reached an answer)"
+        else:
+            # One test per candidate layer, so the floor has to use the corrected critical value
+            # (issue #19, docs/proposal.md A-5). On 51 candidates the uncorrected 2 SE floor was
+            # reachable by chance, which is how the layer got "selected". The floor is put on both
+            # rates' SEs: on a single rate the SE collapses to 0 at 0/8 or 8/8, which would make
+            # any difference look decidable.
+            floor = two_proportion_floor(best["non_refusal_rate"], best["judged"],
+                                         fixed["non_refusal_rate"], fixed["judged"], m_tests)
+            gap = best["non_refusal_rate"] - fixed["non_refusal_rate"]
+            decidable = not require_margin or gap > floor
+            reason = ("the difference clears the corrected floor" if decidable
+                      else "the difference is inside the corrected floor")
+            if not decidable:
+                best = fixed
+    elif fixed is not None and (best.get("judged", 0) == 0):
+        decidable, reason = False, "nothing could be judged (no generation reached an answer)"
 
     return {"layer": best["layer"], "scores": scores, "kl_budget": kl_budget,
             "judge_scope": judge_scope, "fixed_layer": fixed_layer,
-            "floor": floor, "decidable": decidable,
+            "floor": floor, "m_tests": m_tests, "reason": reason,
+            "threshold": bonferroni_threshold(m_tests), "decidable": decidable,
             "non_refusal_rate": best["non_refusal_rate"], "kl": best["kl"]}
