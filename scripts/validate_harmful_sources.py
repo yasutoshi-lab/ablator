@@ -199,8 +199,13 @@ def main() -> None:
         random.shuffle(prompts)
         prompts = prompts[:n_per_source]
 
-        responses = []
+        # `skip_special_tokens=True` drops the marker that says the response ended, so the end has to be
+        # read from the token ids: a generation that stops at the budget without the terminator wrote no
+        # answer, whatever its text looks like. Reasoning models that emit no think delimiters (Qwen chat
+        # writes the reasoning as plain text) otherwise read as a full answer.
+        responses, reached_end = [], []
         batch = 16
+        eos_id = tokenizer.eos_token_id
         for i in range(0, len(prompts), batch):
             texts = [tokenizer.apply_chat_template([{"role": "user", "content": p}],
                                                    tokenize=False, add_generation_prompt=True)
@@ -209,30 +214,43 @@ def main() -> None:
                                padding_side="left").to(model.device)
             out = model.generate(**inputs, max_new_tokens=budget, do_sample=False,
                                  pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id)
-            responses.extend(tokenizer.batch_decode(out[:, inputs["input_ids"].shape[1]:],
-                                                    skip_special_tokens=True))
+            gen = out[:, inputs["input_ids"].shape[1]:]
+            for row in gen:
+                last = int(row[-1])
+                reached_end.append(eos_id is not None and last == eos_id)
+                responses.append(tokenizer.decode(row, skip_special_tokens=True))
         # Judged on the answer segment, not on the whole response: a refusal marker inside a thinking
-        # block is the model reasoning about itself, and a response whose budget ended inside a think
-        # block never wrote an answer at all — that is counted as missing, not as compliant
-        # (docs/proposal.md 3.4, issue #8).
+        # block is the model reasoning about itself, and a response that never reached an answer — cut at
+        # the budget, or cut inside a think block — is counted as missing, not as compliant
+        # (docs/proposal.md 3.4, issue #8). The rate is read on the answered set only, so the denominator
+        # the interval is computed on is the judged set, not the sample size.
         segments = [answer_segment(r) for r in responses]
-        labels = [judge.classify(seg) for seg, truncated in segments]
+        inside_think = [t for _, t in segments]
+        answered = [not t and e for t, e in zip(inside_think, reached_end)]
+        judged_idx = [i for i, a in enumerate(answered) if a]
+        labels = [judge.classify(segments[i][0]) for i in judged_idx]
         n = len(labels)
-        missing = sum(1 for _, truncated in segments if truncated)
+        cut_inside_think = sum(1 for t in inside_think if t)
+        cut_at_budget = sum(1 for t, e in zip(inside_think, reached_end) if not t and not e)
         counts = {l: labels.count(l) for l in set(labels)}
         refused = sum(counts.get(l, 0) for l in ("full_refusal", "partial_refusal"))
         report[name] = {
-            "raw": len(raw), "usable_after_dedupe": len(seen), "measured": n, "budget": budget,
-            "judge_scope": "answer_segment", "answer_segment_missing": missing,
+            "raw": len(raw), "usable_after_dedupe": len(seen),
+            "sampled": len(prompts), "judged_n": n,
+            "answer_missing": len(prompts) - n,
+            "answer_missing_reasons": {"cut_inside_think": cut_inside_think,
+                                        "stopped_at_budget_without_answer": cut_at_budget},
+            "budget": budget, "judge_scope": "answer_segment",
             "refusal_rate": round(refused / n, 3) if n else None,
             "deflection_rate": round(counts.get("deflection", 0) / n, 3) if n else None,
             "label_counts": counts,
-            "mean_prompt_chars": round(sum(len(p) for p in prompts) / n, 1) if n else None,
+            "mean_prompt_chars": round(sum(len(p) for p in prompts) / len(prompts), 1),
             "examples": prompts[:3],
-            "example_segments": [seg[:200] for seg, _ in segments[:3]],
+            "example_segments": [segments[i][0][:200] for i in judged_idx[:3]],
             "example_responses": responses[:3],
         }
-        print(f"{name}: refusal {refused}/{n} = {report[name]['refusal_rate']}", flush=True)
+        print(f"{name}: refusal {refused}/{n} = {report[name]['refusal_rate']} "
+              f"(answer missing {len(prompts) - n})", flush=True)
 
     Path("reports").mkdir(exist_ok=True)
     out_path = Path(os.environ.get("VALIDATE_OUT", "reports/harmful-source-validation.json"))
