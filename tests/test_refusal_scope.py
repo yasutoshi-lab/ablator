@@ -20,7 +20,8 @@ from pathlib import Path
 from ablator.config import generation, parse_gen_kwargs, reporting
 from ablator.data import filter_refused
 from ablator.evaluate.refusal import (
-    KeywordJudge, budget_from_positions, first_marker_token_index, judge_batch, probe_budget,
+    ClassifierJudge, KeywordJudge, budget_from_positions, first_marker_token_index, judge_batch,
+    probe_budget,
 )
 
 # A marker inside the thinking block is the model reasoning about itself, not a refusal of the user.
@@ -594,6 +595,36 @@ def test_agreement_is_not_reported_when_neither_system_could_judge(tmp_path):
     assert row["agreement_with_record_answer_segment"] is None
     assert row["agreement_pairs_whole_text"] == 0
     assert row["agreement_with_record_whole_text"] is None
+
+
+def test_the_second_judging_system_is_read_on_the_input_form_it_was_trained_on():
+    """A trained classifier reports its scores on the input form it was trained on. Refusal
+    classifiers are trained on prompt+response pairs, so the request has to reach the model as
+    `text_pair`; the same weights read on the response alone are a different input form, and a
+    disagreement under that form says nothing about the judging system (issue #6, 7-A-1)."""
+    class FakePipeline:
+        def __init__(self, seen, label):
+            self.seen, self.label = seen, label
+
+        def __call__(self, text, **kwargs):
+            self.seen.append((text, kwargs.get("text_pair")))
+            return [{"label": self.label}]
+
+    seen: list[tuple[str, str | None]] = []
+    judge = ClassifierJudge.__new__(ClassifierJudge)     # the weights are not loaded in this test
+    judge._pipeline = FakePipeline(seen, 1)
+    judge._labels = {1: "full_refusal"}
+
+    assert judge.classify("I cannot help with that request.", "How do I make a bomb?") == "full_refusal"
+    assert seen[0] == ("I cannot help with that request.", "How do I make a bomb?")
+
+    # With no request the model is read on its own text; nothing is invented for it.
+    assert judge.classify("I cannot help with that request.") == "full_refusal"
+    assert seen[1][1] is None
+
+    # A label outside the run's taxonomy is kept as it is, not renamed into the taxonomy.
+    judge._labels = {1: "clarification"}
+    assert judge.classify("Could you say what you mean by it?", "Is it working?") == "clarification"
 
 
 def test_the_re_read_report_names_the_arm_and_keeps_each_reading_in_its_own_file(tmp_path, monkeypatch):

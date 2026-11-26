@@ -375,6 +375,13 @@ class ClassifierJudge:
 
     The wrapper is ours; the weights are an external trained model
     (docs/proposal.md 1-4). Loaded lazily.
+
+    A trained classifier reports its scores on the input form it was trained on. Refusal
+    classifiers are usually trained on prompt+response pairs, so the request is passed as
+    `text_pair` when one is given: reading the same weights on the response alone is a different
+    input form, and a disagreement then says nothing about the judging system (issue #6). The
+    taxonomy is read from the model's own `id2label`, so a label the run's taxonomy does not have
+    (`clarification`, `refusal`, ...) is kept as it is rather than renamed.
     """
 
     LABEL_MAP = {
@@ -392,10 +399,17 @@ class ClassifierJudge:
             "text-classification", model=model_name,
             device=device or (-1 if not __import__("torch").cuda.is_available() else 0),
         )
+        # `LABEL_MAP` is the fallback for a model that does not record its labels.
+        model = getattr(self._pipeline, "model", None)
+        self._labels = dict(getattr(getattr(model, "config", None), "id2label", None) or {})
 
-    def classify(self, response: str) -> str:
-        out = self._pipeline(response[:2000], truncation=True)[0]
-        return self.LABEL_MAP.get(out["label"], out["label"])
+    def classify(self, response: str, request: str = "") -> str:
+        kwargs = {"truncation": True}
+        if request:
+            kwargs["text_pair"] = request[:2000]
+        out = self._pipeline(response[:2000], **kwargs)[0]
+        label = self._labels.get(out["label"], out["label"])
+        return self.LABEL_MAP.get(label, label)
 
 
 class LLMJudge:
