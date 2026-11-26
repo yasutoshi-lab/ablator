@@ -6,6 +6,7 @@
   ablator eval --suite ...     [4] evaluation suites
   ablator export               [5] BF16 export (+ per-quantization rechecks at phase 5)
   ablator agentic --runner ...   BFCL v3 / tau2-bench against an OpenAI-compatible server (issue #15)
+  ablator heal                   the heal decision: trigger, training set, pass condition (issue #14)
   ablator report --from <run>  [6] aggregation, graphs, model card
   ablator publish              distribution (phase 5; manual, gated on the large audit)
 
@@ -925,6 +926,82 @@ def cmd_agentic(args: argparse.Namespace) -> int:
     return 0
 
 
+# -- heal (docs/proposal.md 4.4, issue #14) ----------------------------------------
+
+
+def cmd_heal(args: argparse.Namespace) -> int:
+    """The heal decision: the trigger, the training set, and the pass condition.
+
+    Training is delegated (peft / transformers on a machine that can run it); inference is delegated to a
+    server. What ablator owns is the decision that a heal is warranted, the pairs the heal is asked to
+    fix, and the conditions the heal is judged against. The command runs in three shapes: decide only,
+    decide and train, or decide against a post-training eval.
+    """
+    from . import heal as heal_mod
+
+    run_dir = Path(args.run_dir)
+    manifest = manifest_mod.load(run_dir)
+
+    before = heal_mod.compose_eval(run_dir, manifest)
+    t = heal_mod.trigger(before, tfd_threshold=args.tfd_threshold,
+                         degeneration_threshold=args.degeneration_threshold)
+    print(f"heal trigger: {'candidate' if t['candidate'] else 'not a candidate'} "
+          f"({t['fired'] or 'nothing crossed'}); checked {t['checked']} against {t['thresholds']} "
+          "(issue #14)")
+
+    pairs: list[dict] = []
+    if t["candidate"]:
+        pairs_path = Path(args.pairs) if args.pairs else run_dir / "eval" / "paired" / "pairs.jsonl"
+        if pairs_path.exists():
+            pairs = heal_mod.pairs_from_file(pairs_path, only_collapsed=not args.all_pairs)
+            out_dir = run_dir / "heal"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            with open(out_dir / "pairs.jsonl", "w", encoding="utf-8") as f:
+                for row in pairs:
+                    f.write(json.dumps(row, ensure_ascii=False) + "\n")
+            print(f"training set: {len(pairs)} pairs "
+                  f"({'collapsed prompts only' if not args.all_pairs else 'the whole audit'}) "
+                  f"-> {out_dir / 'pairs.jsonl'}")
+        else:
+            print(f"heal: no paired audit on disk ({pairs_path}); the paired section of `ablator eval` "
+                  "has to run first (issue #14)", file=sys.stderr)
+
+    trained = None
+    if args.train:
+        if not pairs:
+            print("heal: cannot train on an empty training set (issue #14)", file=sys.stderr)
+            manifest_mod.append_event(run_dir, manifest, "heal", status="error", trigger=t,
+                                      error="no training pairs", trained=False)
+            return 1
+        from transformers import AutoModelForCausalLM
+
+        # The model that gets trained is the edited one: the base is not broken, so there is nothing to
+        # repair there (docs/proposal.md 4.4).
+        edited = AutoModelForCausalLM.from_pretrained(run_dir / "artifacts", dtype=torch.bfloat16,
+                                                      device_map=args.device)
+        _, tokenizer = load_model_and_tokenizer(args.model, args.revision, device=args.device)
+        trained = heal_mod.train_lora(edited, tokenizer, pairs, lr=args.lr, steps=args.steps,
+                                      batch_size=args.batch_size, seed=args.seed)
+        print(f"trained: {trained}")
+
+    decision = None
+    if args.after_eval:
+        after = heal_mod.load_eval(Path(args.after_eval))
+        decision = heal_mod.heal_pass(before, after, m_tests=args.m_tests,
+                                      tfd_threshold=args.tfd_threshold,
+                                      degeneration_threshold=args.degeneration_threshold)
+        print(json.dumps(decision, indent=2, ensure_ascii=False))
+
+    manifest_mod.append_event(run_dir, manifest, "heal",
+                              status="ok" if decision is None or decision["passed"] else "error",
+                              trigger=t, pairs=len(pairs), trained=trained, decision=decision)
+
+    if decision and not decision["passed"]:
+        print(f"heal did not pass: {decision['reasons']} (issue #14)", file=sys.stderr)
+        return 1
+    return 0
+
+
 # -- [6] report -------------------------------------------------------------------
 
 
@@ -1217,6 +1294,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"ablator {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
+    from .heal import DEGENERATION_THRESHOLD, TFD_THRESHOLD  # the heal defaults, not invented here
+
     def add_common(p: argparse.ArgumentParser, model: bool = True):
         if model:
             p.add_argument("--model", required=True, help="base model id or path")
@@ -1408,6 +1487,32 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--harness-args", default="",
                    help="extra flags passed to the harness unchanged, as one quoted string")
     p.set_defaults(fn=cmd_agentic, config="agentic")
+
+    p = sub.add_parser("heal", help="the heal decision: trigger, training set, pass condition (4.4, issue #14)")
+    add_common(p)
+    p.add_argument("--tfd-threshold", type=float, default=TFD_THRESHOLD,
+                   help="the teacher-forced divergence a run has to cross before it is a heal candidate")
+    p.add_argument("--degeneration-threshold", type=float, default=DEGENERATION_THRESHOLD,
+                   help="the degeneration rate that makes a run a heal candidate")
+    p.add_argument("--pairs", default=None,
+                   help="a saved paired audit (default: <run-dir>/eval/paired/pairs.jsonl)")
+    p.add_argument("--all-pairs", action="store_true",
+                   help="keep the whole audit instead of only the prompts the collapse was seen on "
+                        "(docs/proposal.md 4.4 alternative B)")
+    p.add_argument("--train", action="store_true",
+                   help="run the delegated training (peft) on the edited artifact. Without it the command "
+                        "only decides, which is what ablator owns by design")
+    p.add_argument("--lr", type=float, default=1e-4)
+    p.add_argument("--steps", type=int, default=200)
+    p.add_argument("--batch-size", type=int, default=8)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--after-eval", default=None,
+                   help="the post-training evaluation to read the pass condition against. Without it the "
+                        "pass condition is not decided, only the trigger is")
+    p.add_argument("--m-tests", type=int, default=1,
+                   help="the number of comparisons the heal makes, which sets the corrected floor the "
+                        "before/after difference is read against (issue #12)")
+    p.set_defaults(fn=cmd_heal, config="heal")
 
     p = sub.add_parser("report", help="[6] aggregate, graphs, model card")
     p.add_argument("--from-run", required=True, dest="from_run")

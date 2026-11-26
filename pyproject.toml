@@ -19,6 +19,9 @@ dependencies = [
 
 [project.optional-dependencies]
 report = ["matplotlib>=3.8"]
+# Heal training is delegated to peft; ablator does not implement a training loop (docs/proposal.md 4.4,
+# issue #14). The decision and the record are ablator's, the loop is not.
+train = ["peft>=0.11"]
 dev = ["pytest>=8.0", "ruff>=0.4"]
 
 [project.scripts]
