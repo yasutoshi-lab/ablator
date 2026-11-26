@@ -458,6 +458,10 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "alpha_attn": result["alpha_attn"], "alpha_mlp": result["alpha_mlp"],
         "rank": result.get("rank", 1),
         "rank_trials": result.get("rank_trials"),
+        # The basis of the selection: a difference that clears the corrected floor, or the
+        # tie-break (issue #18).
+        "rank_decision": result.get("rank_decision"),
+        "shape_decision": result.get("shape_decision"),
         "taxonomy_stages": stages,
         "kernel": kernel_shape,
         "kl_budget": result["kl_budget"], "refusal_target": result.get("refusal_target"),
@@ -502,6 +506,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # for one arm without reading the block another call wrote.
         rank=result.get("rank", 1), kernel=kernel_shape, norm_mode=args.norm_mode,
         alpha_max=args.alpha_max,
+        rank_decision=result.get("rank_decision"), shape_decision=result.get("shape_decision"),
         capability_gate=args.capability_gate, capability_pool=args.capability_pool,
         capability_n=args.capability_n,
         capability_reference_nll=result.get("capability_reference_nll"),

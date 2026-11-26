@@ -172,6 +172,20 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
     ext = extract_record(manifest)
     diag = ext.get("rank_diagnostic") or {}
     crit = criteria(manifest, arm)
+    # A selection over candidates is a decision only when the difference clears the corrected
+    # floor; otherwise the card says the candidates cannot be distinguished (issue #18).
+    sel_lines = []
+    for name, key in (("rank", "rank_decision"), ("shape", "shape_decision")):
+        d = edit.get(key)
+        if not d:
+            continue
+        if d.get("decidable_after_correction"):
+            sel_lines.append(f"- {name} selection: decided on the difference "
+                             f"(gap {d.get('gap')}, n={d.get('n')}, m={d.get('m_tests')})")
+        else:
+            sel_lines.append(f"- {name} selection: not decidable (gap {d.get('gap')} <= corrected "
+                             f"floor {d.get('floor')} on n={d.get('n')}, m={d.get('m_tests')}, "
+                             f"threshold {d.get('threshold')}); decided by the tie-break (issue #18)")
     lines = [
         f"# {manifest.get('model', 'model')} — ablator {manifest.get('config', '')}"
         + (f" (arm `{arm}`)" if arm else ""),
@@ -213,6 +227,7 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
           f"{ext.get('rank_used')} on the diagnosis (r90 `{diag.get('rank_energy_90')}`, "
           f"effective_rank `{diag.get('effective_rank')}`, cap `{diag.get('cap')}`, "
           f"divergence `{diag.get('divergence')}`) (issue #11)"] if diag else []),
+        *sel_lines,
         "",
         "## Evaluation",
     ]

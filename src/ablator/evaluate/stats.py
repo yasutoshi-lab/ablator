@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import math
 import random
+from statistics import NormalDist
 
 Z95 = 1.96
 SE_MULTIPLIER = 2.0
@@ -47,6 +48,19 @@ def two_se_floor(p: float, n: int, multiplier: float = SE_MULTIPLIER) -> float:
 
 def bonferroni_threshold(m_tests: int, alpha: float = 0.05) -> float:
     return alpha / max(m_tests, 1)
+
+
+def corrected_floor(p: float, n: int, m_tests: int, alpha: float = 0.05) -> float:
+    """The smallest gap between two rates that counts as a difference when the run makes m tests.
+
+    The plain 2 SE floor is the uncorrected case; with m tests the same rule has to use the
+    Bonferroni-corrected critical value (docs/proposal.md 7-A-5, issue #18). A selection that
+    reflects a gap inside this floor is not a decision, so the caller reports it as undecided.
+    """
+    if n <= 0:
+        return 0.0
+    z = NormalDist().inv_cdf(1 - alpha / 2 / max(m_tests, 1))
+    return z * math.sqrt(max(p * (1 - p), 0.0) / n)
 
 
 def bootstrap_ci(values: list[float], seed: int, n_resamples: int = 2000,

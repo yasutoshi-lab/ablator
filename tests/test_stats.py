@@ -94,6 +94,26 @@ def test_capability_delta_carries_its_interval(tmp_path):
     assert d3["method"] == "harness_stderr"
 
 
+def test_card_says_when_a_selection_is_not_decidable(tmp_path):
+    """issue #18: a selection made inside the floor is not a result, so the card has to say the
+    candidates could not be distinguished rather than presenting the tie-break as a choice."""
+    from ablator.manifest import init_manifest, update, write
+    from ablator.report import render_model_card
+
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="tiny", config="rank")
+    # `update()` only mutates the dict; the run dir is what the report reads, so the record has
+    # to be written before it can be read back.
+    update(manifest, edit={"rank_decision": {
+        "n": 78, "m_tests": 2, "threshold": 0.025, "gap": 0.0128, "floor": 0.0839,
+        "decidable_after_correction": False, "decided_at": "tie_break"}})
+    write(run_dir, manifest)
+
+    card = render_model_card(run_dir)
+    assert "rank selection: not decidable" in card and "tie-break" in card
+    assert "gap 0.0128" in card and "n=78" in card
+
+
 def test_model_card_prints_the_delta_with_the_rule_that_produced_it(tmp_path):
     from ablator.manifest import init_manifest
     from ablator.report import render_model_card

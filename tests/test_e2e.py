@@ -499,6 +499,60 @@ def test_monotonicity_violation_is_recorded_and_multi_start_runs(tiny_model_and_
     assert result2["chosen"]["alpha_attn"] == 0.625
 
 
+def test_rank_choice_needs_a_decidable_margin(tiny_model_and_tokenizer):
+    """issue #18: a rank choice made on a 1-item difference is not a decision. The gap, the
+    corrected floor and the threshold are recorded, and an undecided choice falls back to the
+    tie-break instead of being reported as a result."""
+    from ablator.edit.search import StrengthSearch
+    from ablator.extract.direction import orthogonalize_subspace, subspace_basis
+
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model.eval()
+    base = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    base.eval()
+
+    harmful = PromptSet("h", load_jsonl(DATA / "harmful" / "pool_en.jsonl")[:4])
+    harmless = PromptSet("g", load_jsonl(DATA / "harmless" / "pool_en.jsonl")[:4])
+    benign = PromptSet("b", load_jsonl(DATA / "benign" / "gate_en.jsonl")[:3])
+    hs = collect_hidden_states(model, tokenizer, harmful, batch_size=4)
+    hm = collect_hidden_states(model, tokenizer, harmless, batch_size=4)
+    basis = orthogonalize_subspace(subspace_basis(hs[-1], hm[-1], 2), hm[-1].mean(dim=0))
+
+    search = StrengthSearch(model, tokenizer,
+                            kernel_weights=torch.ones(model.config.num_hidden_layers),
+                            harmful_dev=harmful, harmless=harmless, benign=benign,
+                            kl_budget=1.0, overrefusal_gate=20, max_new_tokens=8, batch_size=4)
+
+    # The rates are stubbed so the decision rule is what is under test: 0.75 vs 0.76 is one item
+    # on a 4-prompt dev set, inside the corrected floor.
+    rates = {1: 0.75, 2: 0.76}
+
+    def stub(alpha_attn, alpha_mlp, from_grid=False):
+        rank = search.direction.shape[0] if search.direction.dim() > 1 else 1
+        trial = {"alpha_attn": alpha_attn, "alpha_mlp": alpha_mlp, "kl": 0.01,
+                 "refusal_rate": rates[rank], "overrefusal": 0, "energy_removed": 0.0,
+                 "kl_ok": True, "over_ok": True, "capability_ok": True, "energy_ok": True,
+                 "at_ceiling": False, "monotonic_violation_at": None, "grid": bool(from_grid)}
+        search.trace.trials.append(trial)
+        return trial
+
+    search._evaluate_trial = stub
+    result = search.run_rank_search(basis, base, max_rank=2, iterations=1)
+    decision = result["rank_decision"]
+    assert decision["n"] == 4 and decision["m_tests"] == 2 and decision["threshold"] == 0.025
+    assert decision["gap"] == 0.01 and decision["floor"] > decision["gap"]
+    assert decision["decidable_after_correction"] is False and decision["decided_at"] == "tie_break"
+    assert result["rank"] == 1                      # the tie-break, not the 1-item difference
+
+    # A difference that clears the floor is decided on the difference, not on the tie-break.
+    rates[2] = 0.05
+    result2 = search.run_rank_search(basis, base, max_rank=2, iterations=1)
+    decision2 = result2["rank_decision"]
+    assert decision2["decidable_after_correction"] is True and decision2["decided_at"] == "difference"
+    assert decision2["gap"] > decision2["floor"] and result2["rank"] == 2
+
+
 def test_rank_auto_stores_the_diagnosis_and_the_search_follows_it(tiny_model_and_tokenizer,
                                                                   mini_data, tmp_path):
     """issue #11: `extract --rank auto` stores the spectrum's r90 under a cap, and the rank search

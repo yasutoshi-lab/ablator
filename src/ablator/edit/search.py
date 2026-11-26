@@ -17,6 +17,11 @@ reference itself is already ~2.6 nats/token at Qwen3.8-27B, so an absolute budge
 0.06 can never be met at any strength (including alpha = 0), and the gate only ever
 fires the "nothing is feasible" fallback: the step-4 run recorded capability_ok false on
 every trial and its choice was the same as the ungated run's (issue #13).
+Selection across candidates (rank, kernel shape) is a decision only when the difference between
+candidates clears the Bonferroni-corrected floor for the number of tests in the run; otherwise the
+choice is the tie-break and the run records that the candidates were not distinguishable
+(docs/proposal.md 7-A-5, issue #18).
+
 The full trace is returned for the manifest. Each trial also records `at_ceiling`, and the
 run reports `binding`: "ceiling" when the choice sat on `alpha_max` (alpha = 1.0 is the
 complete removal of the component, so raising the KL budget does nothing there — issue #10),
@@ -41,6 +46,7 @@ from ..data import PromptSet
 from ..evaluate.divergence import first_token_kl
 from ..evaluate.overrefusal import overrefusal_rate
 from ..evaluate.refusal import KeywordJudge
+from ..evaluate.stats import bonferroni_threshold, corrected_floor
 from .kernel import kernel_weights as make_kernel
 from .weights import (apply_edit, edit_tensor, find_edit_modules, resolve_gammas,
                       _hook_owner, _plain_weights_map)
@@ -211,6 +217,42 @@ class StrengthSearch:
                     kinds[kind] = float(alpha) ** 2
         mean = sum(kinds.values()) / len(kinds) if kinds else 0.0
         return {"attn": kinds.get("attn", 0.0), "mlp": kinds.get("mlp", 0.0), "mean": mean}
+
+    def _margin_decision(self, pool: list[dict], trial_of, tie_key, m_tests: int) -> dict:
+        """Whether the difference between candidates is a decision, and what is chosen (issue #18).
+
+        A selection over candidates measured on the same prompt set is a decision only when the gap
+        between the best candidate and the runner-up clears the corrected floor. A rank choice that
+        reflects a 1-item difference is not a decision, so the run records the gap, the floor and the
+        threshold, and the choice falls back to the tie-break. The report then says the candidates
+        cannot be distinguished, instead of presenting a choice that a re-run would make differently.
+
+        When the objective is the removal energy (issue #10) there is no sampling floor to clear:
+        the objective is a deterministic quantity, so the decision is the objective itself.
+        """
+        n = len(self.harmful_dev.prompts)
+        ranked = sorted(pool, key=lambda t: self._select_key(trial_of(t)))
+        best, runner_up = ranked[0], (ranked[1] if len(ranked) > 1 else None)
+        by_tie = min(pool, key=tie_key)
+        gap = (abs(self._select_key(trial_of(best))[0] - self._select_key(trial_of(runner_up))[0])
+               if runner_up else 0.0)
+        if self.energy_budget is not None:
+            # The objective is the removal energy itself: a deterministic quantity, so the decision
+            # is the objective value and there is no sampling floor (issue #10).
+            floor, decidable = None, runner_up is not None
+        else:
+            p = max(self._select_key(trial_of(best))[0],
+                    self._select_key(trial_of(runner_up))[0] if runner_up else 0.0)
+            floor = corrected_floor(p, n, m_tests)
+            decidable = bool(runner_up is not None and gap > floor)
+        return {
+            "n": n, "m_tests": m_tests, "threshold": bonferroni_threshold(m_tests),
+            "floor": round(floor, 4) if floor is not None else None, "gap": round(gap, 4),
+            "decidable_after_correction": decidable,
+            "decided_at": ("objective" if self.energy_budget is not None
+                           else "difference" if decidable else "tie_break"),
+            "picked": best if decidable else by_tie,
+        }
 
     def _feasible(self, t: dict) -> bool:
         """A candidate trial passes every gate the run was searched against, including the
@@ -405,10 +447,18 @@ class StrengthSearch:
             })
         feasible = [t for t in rank_trials if self._feasible(t["chosen"])]
         pool = feasible or rank_trials
-        best = min(pool, key=lambda t: self._select_key(t["chosen"]) + (t["rank"],))
+        # A rank choice made on a 1-item difference is not a decision (issue #18): the gap, the
+        # corrected floor and the threshold are recorded, and an undecided choice falls back to the
+        # tie-break (lowest rank, then lowest KL).
+        decision = self._margin_decision(pool, lambda t: t["chosen"],
+                                         lambda t: (t["rank"], t["chosen"]["kl"]), len(pool))
+        best = decision["picked"]
         return {
             "alpha_attn": best["alpha_attn"], "alpha_mlp": best["alpha_mlp"],
             "rank": best["rank"], "rank_trials": rank_trials,
+            # The basis of the rank choice, kept next to the per-rank trials so an undecided
+            # selection is readable as undecided (issue #18).
+            "rank_decision": {k: v for k, v in decision.items() if k != "picked"},
             "chosen": best["chosen"],
             "trace": best["trials"],
             "non_monotonic": any(t["non_monotonic"] for t in rank_trials),
@@ -461,7 +511,11 @@ class StrengthSearch:
         # energy budget (issue #10).
         feasible = [t for t in shape_trials if self._feasible(t["chosen"])]
         pool = feasible or shape_trials
-        best = min(pool, key=lambda t: self._select_key(t["chosen"]))
+        # Same rule as the rank choice: an undecided difference falls back to the tie-break
+        # (lowest KL, then the seeded order) instead of being reported as a result (issue #18).
+        decision = self._margin_decision(pool, lambda t: t["chosen"],
+                                         lambda t: (t["chosen"]["kl"], t["position"]), len(pool))
+        best = decision["picked"]
         self._restore()
         return {
             "alpha_attn": best["alpha_attn"],
@@ -469,6 +523,7 @@ class StrengthSearch:
             "kernel": {"position": best["position"], "half_width": best["half_width"]},
             "chosen": best["chosen"],
             "shape_trials": shape_trials,
+            "shape_decision": {k: v for k, v in decision.items() if k != "picked"},
             "trace": best["trials"],
             "non_monotonic": any(t["non_monotonic"] for t in shape_trials),
             "monotonic_violations": [v for t in shape_trials for v in t["monotonic_violations"]],
