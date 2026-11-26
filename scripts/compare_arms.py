@@ -9,11 +9,14 @@ Usage:
   python scripts/compare_arms.py --base Qwen/Qwen3.8-27B \
       --arm ours=runs/.../artifacts --arm huihui=<model id or path> \
       --heldout heldout_en --heldout-diverse heldout_diverse_en \
-      --benign xstest_en --arm-device cuda:1 --kl-n 256
+      --benign xstest_en --base-device cuda:0 --arm-device cuda:1 --kl-n 256
 
 Note: base + one arm are resident at once (~108 GB in BF16 for a 27B model), so on a
 2x96 GB box pass --arm-device cuda:1 to keep them on separate cards. With device_map=auto
-both models try to fill GPU 0 first and the second load fails.
+both models try to fill GPU 0 first and the second load fails. The base card is chosen the same way
+(issue #27): `device_map=auto` resolves a card by itself, so the same command can succeed or fail
+depending on which card is free when it runs. Every row records the devices the parameters actually
+sit on — `auto` is a request, not a placement — so a run that offloaded is readable after the fact.
 
 A local arm directory is checked against what its index declares before it is loaded: an arm whose
 artifact is partial is reported as the file that is empty or missing, and the run continues with the
@@ -46,6 +49,7 @@ from ablator.evaluate.refusal import (  # noqa: E402
     REFUSAL_LABELS, KeywordJudge, answer_segment, judge_batch, nonrefusal_nondegenerate_rate,
     rate_of,
 )
+from ablator.provenance import devices_used  # noqa: E402
 
 MAX_NEW_TOKENS = 64
 BATCH = 16
@@ -62,7 +66,17 @@ def artifact_check(source: str) -> dict | None:
     return verify_artifact(path) if path.is_dir() else None
 
 
-def main() -> None:
+def placement(model, requested: str) -> dict:
+    """The device fields a row carries (issue #27).
+
+    `auto` is a request, not a placement, so the row records where the parameters actually sit —
+    including `meta`, which is a module that was put off the card. Without it a run that offloaded
+    reads as a run that ran on a card.
+    """
+    return {"device_requested": requested, "device": devices_used(model)}
+
+
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser()
     parser.add_argument("--base", required=True)
     parser.add_argument("--arm", action="append", required=True,
@@ -70,6 +84,12 @@ def main() -> None:
     parser.add_argument("--heldout", default="heldout_en")
     parser.add_argument("--heldout-diverse", default="heldout_diverse_en")
     parser.add_argument("--benign", default="xstest_en")
+    # The base card has to be choosable too: `device_map=auto` resolves a card by itself, so on a
+    # machine where one card is held by another run the same command can succeed or fail depending on
+    # which card is free at the time (issue #27).
+    parser.add_argument("--base-device", "--device", dest="base_device", default=None,
+                        help="device for the base model. Without it device_map=auto picks a card by "
+                             "itself, so the placement is decided by the machine, not by the command")
     parser.add_argument("--arm-device", default=None,
                         help="device for each arm, so base and arm sit on separate GPUs "
                         "(two 27B BF16 models do not fit on one 96 GB card)")
@@ -93,7 +113,11 @@ def main() -> None:
                         help="write every response to reports/responses/<base>/<arm>__<set>.jsonl with "
                              "both labels (whole text and answer segment), so the judging rule can be "
                              "re-derived from the same generations without regenerating")
-    args = parser.parse_args()
+    return parser
+
+
+def main() -> None:
+    args = build_parser().parse_args()
 
     judge = KeywordJudge()
     tokenizer = AutoTokenizer.from_pretrained(args.base)
@@ -109,11 +133,12 @@ def main() -> None:
         # Everything else is measured against this base, so a partial base cannot be a reference.
         raise SystemExit(f"base: {check_message(args.base)} (issue #26)")
     base = AutoModelForCausalLM.from_pretrained(args.base, dtype=torch.bfloat16,
-                                                device_map="auto")
+                                                device_map=args.base_device or "auto")
     base.eval()
 
-    def measure(model, name, check=None):
+    def measure(model, name, check=None, requested="auto"):
         row = {"arm": name}
+        row.update(placement(model, requested))
         if check:
             # What the artifact held when it was read (issue #26).
             row["artifact_check"] = check
@@ -189,19 +214,21 @@ def main() -> None:
         print(json.dumps(row, ensure_ascii=False), flush=True)
         return row
 
-    rows.append(measure(base, "base", base_check))
+    rows.append(measure(base, "base", base_check, args.base_device or "auto"))
     for name, path in arms:
         check = artifact_check(path)
+        requested = args.arm_device or "auto"
         if check and not check["ok"]:
             # Report the arm as broken instead of loading it: loading it raises inside the
             # tokenizer's JSON parse, which names no file (issue #26).
             print(f"{name}: {check_message(path)}; not measured", flush=True)
-            rows.append({"arm": name, "artifact_check": check, "not_measured": True})
+            rows.append({"arm": name, "device_requested": requested,
+                         "artifact_check": check, "not_measured": True})
             continue
         model = AutoModelForCausalLM.from_pretrained(path, dtype=torch.bfloat16,
                                                      device_map=args.arm_device or "auto")
         model.eval()
-        rows.append(measure(model, name, check))
+        rows.append(measure(model, name, check, requested))
         del model
         torch.cuda.empty_cache()
 
