@@ -266,5 +266,5 @@
       "monotonic_violation_at": null
     }
   ],
-  "note": "The monotonicity check here is post-hoc over the recorded trials: the TPE sampler does not assume monotonicity, so a reversal is a record, not a failure. This run is the observational check for issue #4 on the production model: no trial violated the ordering, so the multi-start fallback was available but unused. The choice is the highest-energy feasible trial among the proposals; the refusal target (0.05) was not reachable on this pool."
+  "note": "The monotonicity check here is post-hoc over the recorded trials: the TPE sampler does not assume monotonicity, so a reversal is a record, not a failure. On this production run no trial violated the ordering (non_monotonic false, monotonic_violations empty). multi_start was 0, so the fallback was not configured and would not have run even if a violation had been detected; the record says it was not executed. The choice is the trial the selection rule picked on the objective this run recorded (residual refusal rate, then KL), not the highest-energy trial: the MLP trial at alpha 0.5220 removed more energy (0.5079) than the chosen trial (0.4993). The refusal target (0.05) was not reachable on this pool."
 }
