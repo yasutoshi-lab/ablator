@@ -50,14 +50,19 @@ MIN_SPLITS = 2
 def subspace_similarity(a: torch.Tensor, b: torch.Tensor) -> dict:
     """Mean cosine between each component of `a` and its best match in `b`.
 
-    The singular values of a @ b.T are the cosines of the principal angles between the two subspaces,
-    so they are reported alongside the per-component values.
+    The singular values of a @ b.T are the cosines of the principal angles between the two subspaces.
+    They are reported for every top-k subspace separately, because the k-th singular value of the full
+    Gram describes the whole K space: two identical top-2 spaces whose leading components are swapped
+    give two angles of 1, while their top-1 subspaces are orthogonal directions. The decision is read
+    against the top-k subspaces, so each k is computed from its own sub-Gram.
     """
     gram = a.to(torch.float32) @ b.to(torch.float32).T
     per_component = [float(gram[i].max()) for i in range(gram.shape[0])]
-    angles = torch.linalg.svdvals(gram)
+    angles_by_k = {str(k): [float(v) for v in torch.linalg.svdvals(gram[:k, :k])]
+                   for k in range(1, gram.shape[0] + 1)}
     return {"mean_best_match_cosine": sum(per_component) / len(per_component),
-            "principal_angle_cosines": [float(v) for v in angles]}
+            "angles_by_k": angles_by_k,
+            "principal_angle_cosines": angles_by_k[str(gram.shape[0])]}
 
 
 def split_indices(n: int, seed: int) -> tuple[list[int], list[int]]:
@@ -67,34 +72,48 @@ def split_indices(n: int, seed: int) -> tuple[list[int], list[int]]:
 
 
 def decide_stable_k(splits: list[dict], threshold: float, min_splits: int = MIN_SPLITS) -> dict:
-    """The largest K whose K-th principal angle clears `threshold` in every usable split.
+    """The largest K whose top-K subspaces clear `threshold` in every usable split.
 
-    A split that is too thin for the component count is not usable, and fewer than `min_splits` usable
-    splits cannot carry a decision — that is the whole reason the rule asks for several splits.
+    A split that is too thin for the component count is not usable, fewer than `min_splits` usable
+    splits cannot carry a decision — that is the whole reason the rule asks for several splits — and a
+    repeated seed is the same half-pair counted twice, so it does not add an independent measurement.
+    The comparison is on the unrounded values; the reported numbers are rounded.
     """
-    usable = [s for s in splits if "principal_angle_cosines" in s and "skipped" not in s]
+    usable: list[dict] = []
+    seen: set[int] = set()
+    duplicates: list[int] = []
+    for s in splits:
+        if "skipped" in s or "angles_by_k" not in s:
+            continue
+        if s["seed"] in seen:
+            duplicates.append(s["seed"])
+            continue
+        seen.add(s["seed"])
+        usable.append(s)
     skipped = [s["seed"] for s in splits if "skipped" in s]
+
     if len(usable) < min_splits:
         return {"threshold": threshold, "min_splits": min_splits, "decided_k": None,
-                "splits_used": len(usable), "skipped": skipped,
+                "splits_used": len(usable), "skipped": skipped, "duplicate_seeds": duplicates,
                 "reason": f"{len(usable)} usable split: a single half-pair is one draw of the "
                           f"sampling variation, not a stability measurement"}
 
-    k_max = min(len(s["principal_angle_cosines"]) for s in usable)
+    k_max = min(max(int(k) for k in s["angles_by_k"]) for s in usable)
     per_k: dict[str, dict] = {}
     decided = 0
     for k in range(1, k_max + 1):
-        weakest = [round(s["principal_angle_cosines"][k - 1], 4) for s in usable]
-        means = [round(sum(s["principal_angle_cosines"][:k]) / k, 4) for s in usable]
+        weakest = [min(s["angles_by_k"][str(k)]) for s in usable]
+        means = [sum(s["angles_by_k"][str(k)]) / k for s in usable]
         clears = all(w >= threshold for w in weakest)
-        per_k[str(k)] = {"kth_angle_by_split": weakest, "mean_by_split": means, "clears": clears}
+        per_k[str(k)] = {"kth_angle_by_split": [round(w, 4) for w in weakest],
+                         "mean_by_split": [round(m, 4) for m in means], "clears": clears}
         if clears:
             decided = k
 
     return {"threshold": threshold, "min_splits": min_splits, "decided_k": decided,
-            "splits_used": len(usable), "skipped": skipped, "per_k": per_k,
-            "note": "the decision is the largest K that clears in every split; a K that fails in one "
-                    "split is not decided"}
+            "splits_used": len(usable), "skipped": skipped, "duplicate_seeds": duplicates, "per_k": per_k,
+            "note": "the decision is the largest K whose top-K subspaces clear in every split; a K "
+                    "that fails in one split is not decided"}
 
 
 def main() -> None:
