@@ -22,7 +22,7 @@ import torch
 
 from . import __version__
 from . import manifest as manifest_mod
-from .artifacts import check_message, save_and_verify, verify_artifact
+from .artifacts import check_message, expected_sizes, save_and_verify
 from .data import PromptSet, filter_refused, load_prompt_set, sample, split_contrast_and_eval
 from .edit.kernel import kernel_weights, kernel_weights as make_kernel
 from .edit.search import StrengthSearch, apply_final_edit
@@ -595,7 +595,10 @@ def cmd_edit(args: argparse.Namespace) -> int:
         info = save_and_verify(model, tokenizer, out, run_dir, manifest, event="save")
         print(f"saved edited weights to {out}")
         if not info["ok"]:
+            # A partial save is not a success, so the command fails here: a caller that only reads the
+            # exit status cannot treat a broken artifact as one that wrote (issue #26).
             print(f"INCOMPLETE: {check_message(out)} (issue #26)")
+            return 1
     return 0
 
 
@@ -842,11 +845,15 @@ def cmd_export(args: argparse.Namespace) -> int:
         print(f"exported BF16 weights to {out}")
         if not info["ok"]:
             print(f"INCOMPLETE: {check_message(out)} (issue #26)")
+            return 1
     else:
-        # An artifact that is already on disk is read as it stands, so say what is wrong with it
-        # before the GGUF stage tries to load a 0-byte shard (issue #26).
-        msg = check_message(out)
-        print(msg if msg else f"artifacts already exist at {out}; skipping BF16 export")
+        # An artifact that is already on disk is read as it stands, so it is checked against the sizes
+        # the save event recorded, before the GGUF stage tries to load a 0-byte shard (issue #26).
+        msg = check_message(out, expected_sizes(manifest))
+        if msg:
+            print(msg + " (issue #26)")
+            return 1
+        print(f"artifacts already exist at {out}; skipping BF16 export")
 
     # GGUF + per-quantization-level rechecks (4.2 [5], 7-A-3); separate model.
     if args.gguf:
