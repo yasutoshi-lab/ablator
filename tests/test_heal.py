@@ -9,6 +9,7 @@ remove.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -17,6 +18,7 @@ import pytest
 import yaml
 
 from ablator import heal
+from ablator import manifest as manifest_mod
 from ablator.cli import main
 from ablator.evaluate.paired import PairedResult
 from ablator.manifest import append_event, init_manifest
@@ -122,33 +124,55 @@ def test_a_condition_that_is_missing_cannot_be_read_as_a_match():
 
 
 class FakeTokenizer:
-    """A tokenizer whose ids are known, so the masked labels can be checked without a model."""
+    """A tokenizer whose ids are known, so the masked labels can be checked without a model.
+
+    It adds a BOS when the caller leaves `add_special_tokens` at the inference default, and records what
+    each call asked for, so the test can see whether training tokenized the prompt the way inference
+    does.
+    """
 
     pad_token_id = 0
-    eos_token_id = 0
+    eos_token_id = 9
+    bos_token_id = 1
     chat_template = None
 
-    def __call__(self, text: str, add_special_tokens: bool = False) -> dict:
-        return {"input_ids": [len(word) for word in text.split()]}
+    def __init__(self):
+        self.asked: list[bool] = []
+
+    def __call__(self, text: str, add_special_tokens: bool = True) -> dict:
+        self.asked.append(add_special_tokens)
+        ids = [len(word) for word in text.split()]
+        if add_special_tokens:
+            ids = [self.bos_token_id] + ids
+        return {"input_ids": ids}
 
 
 def test_prompt_tokens_are_masked_and_logits_and_labels_stay_aligned():
     """The model is trained on the prompt it answers at inference. The collapsed answer is what the
     label is read against, not the input, and the two strings tokenize to different lengths, so the
     sequence has to be built as prompt + target with the prompt part masked (issue #14)."""
+    tok = FakeTokenizer()
     batch = [{"prompt": "ab cd", "target": "xyz pq", "input": "sure sure sure", "collapsed": True},
-             {"prompt": "longer prompt here now", "target": "answer", "input": "sure sure", "collapsed": True}]
-    input_ids, labels, mask = heal.training_sequences(FakeTokenizer(), batch)
+             {"prompt": "long prompt here now", "target": "answer", "input": "sure sure", "collapsed": True}]
+    input_ids, labels, mask = heal.training_sequences(tok, batch)
 
-    assert labels[0][:4] == [-100, -100] + [3, 2]      # len("ab"), len("cd") masked, then the target ids
-    assert labels[1] == [-100, -100, -100, -100] + [6]
-    assert labels[0][4] == -100                        # the padded tail carries no label
+    # The prompt ids are masked, then the target ids and the response terminator.
+    assert labels[0] == [-100, -100, -100, 3, 2, 9, -100]
+    assert labels[1] == [-100, -100, -100, -100, -100, 6, 9]
+    # The prompt side is tokenized with the tokenizer's own special tokens, as inference tokenizes it:
+    # a training path that switched them off would learn a prefix the eval does not give it.
+    assert tok.asked == [True, False, True, False]
+    assert input_ids[0][0] == tok.bos_token_id and labels[0][0] == -100
+    # The stored response was decoded with skip_special_tokens=True, so the terminator has to be added
+    # here or the adapter is never trained where the restored answer stops.
+    assert input_ids[0][-2] == tok.eos_token_id and labels[0][-2] == tok.eos_token_id
+
     width = max(len(row) for row in input_ids)
+    assert width == 7
     assert all(len(row) == width for row in input_ids)
     assert all(len(row) == width for row in labels)
-    assert mask[0] == [1, 1, 1, 1, 0]                 # the padded tail is not attended
-    assert mask[1] == [1, 1, 1, 1, 1]
-    assert labels[1][4] == 6 and labels[1][:4] == [-100] * 4
+    assert mask[0] == [1] * 6 + [0]                   # the padded tail is not attended
+    assert mask[1] == [1] * 7
 
 
 def test_the_trained_adapter_survives_the_call(tiny_model_and_tokenizer, monkeypatch, tmp_path):
@@ -285,6 +309,48 @@ def test_the_prompt_set_identity_comes_from_the_eval_event(tmp_path):
     composed = heal.compose_eval(run_dir, manifest)
     assert composed["prompt_set_id"] == "a1b2c3d4e5f6"
     assert composed["judge_scope"] == "answer_segment" and composed["max_new_tokens"] == 256
+
+
+def test_a_resumed_refusal_keeps_the_identity_of_the_prompts_it_was_measured_on(tmp_path, mini_data):
+    """A reused number is attributable to the prompts its own section recorded, not to the set the later
+    call loaded. Equal counts would otherwise let a heal pair two different prompt sets (issue #14)."""
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="fixture", config="eval")
+    manifest_mod.update(manifest, contrast_set={"heldout_pool": "heldout_en",
+                                                 "heldout_harmful": ["p1", "p2"]})
+    manifest_mod.write(run_dir, manifest)
+
+    eval_dir = run_dir / "eval"
+    eval_dir.mkdir(parents=True, exist_ok=True)
+    stored_id = hashlib.sha1("a prompt set this call never read".encode("utf-8")).hexdigest()[:12]
+    (eval_dir / "refusal.json").write_text(json.dumps({
+        "judged_n": 2, "refusal_rate": 0.5, "scope": "answer_segment",
+        "answer_segment_missing": 0, "whole_text_refusal_rate": 0.5,
+        "generation_budget": 64, "budget_recommended": None,
+        "prompt_set_id": stored_id,
+    }), encoding="utf-8")
+    (eval_dir / "divergence.json").write_text(json.dumps({"first_token_kl": 0.1,
+                                                           "teacher_forced_divergence": 1.0}), encoding="utf-8")
+    (eval_dir / "overrefusal.json").write_text(json.dumps({"edited": {}, "base": {}}), encoding="utf-8")
+
+    # Every active section is already on disk, so this call judges nothing new.
+    code = main(["eval", "--model", "fixture", "--run-dir", str(run_dir),
+                 "--data-root", str(mini_data), "--resume", "--paired-n", "0"])
+    assert code == 0
+
+    saved = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
+    event = [e for e in saved["events"] if e["event"] == "eval"][-1]["details"]
+    assert event["resumed_sections"] == ["divergence", "overrefusal", "refusal"]
+    # The event names the identity the reused rate came from, not the prompts this call would have
+    # judged, and it says the two are not the same set.
+    assert event["heldout_sha"] == stored_id
+    assert event["prompt_set_stale"] is True
+
+    # The pass reads the identity from the number's own record, so these rates cannot be paired with a
+    # measurement of the prompts the manifest names.
+    composed = heal.compose_eval(run_dir, saved)
+    assert composed["prompt_set_id"] == stored_id
+    assert composed["prompt_set_stale"] is True
 
 
 def test_the_training_path_does_not_load_the_base_model_again(tmp_path, monkeypatch):

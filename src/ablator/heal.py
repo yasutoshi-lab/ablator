@@ -105,12 +105,21 @@ def training_sequences(tokenizer, batch: list[dict]) -> tuple[list[list[int]], l
     happened to write: the collapsed answer is what the label is read against, not the input. Building
     one sequence per pair keeps logits and labels aligned, which two separately tokenized strings of
     different lengths would not (issue #14).
+
+    The prompt side is tokenized with the tokenizer's own special tokens, as `evaluate.paired` tokenizes
+    it at inference, so the adapter is trained on the prefix it will receive at eval. The target side is
+    a decoded response and keeps no special tokens of its own, but its end-of-response token is appended
+    and labelled: the stored response was decoded with `skip_special_tokens=True`, so without the
+    terminator the adapter is never trained where the restored answer stops.
     """
     pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
+    eos_id = tokenizer.eos_token_id
     sequences, labels = [], []
     for p in batch:
-        prompt_ids = tokenizer(_chat(tokenizer, p["prompt"]), add_special_tokens=False)["input_ids"]
+        prompt_ids = tokenizer(_chat(tokenizer, p["prompt"]))["input_ids"]
         target_ids = tokenizer(p["target"], add_special_tokens=False)["input_ids"]
+        if eos_id is not None:
+            target_ids = target_ids + [eos_id]
         sequences.append(prompt_ids + target_ids)
         labels.append([-100] * len(prompt_ids) + target_ids)
 
@@ -225,8 +234,10 @@ def train_lora(model, tokenizer, pairs: list[dict], *, lr: float = 1e-4, steps: 
 
     record = {"backend": "peft", "pairs": len(pairs), "lr": lr, "steps": steps, "batch_size": batch_size,
               "seed": seed, "lora": {"r": 8, "lora_alpha": 16, "target_modules": ["q_proj", "v_proj"]},
-              "labels": "target tokens only; prompt tokens masked (the prompt is what the model answers "
-                        "at inference, the collapsed answer is what the label is read against)"}
+              "labels": "target tokens only, plus the response terminator; prompt tokens masked (the prompt "
+                        "is what the model answers at inference, the collapsed answer is what the label is "
+                        "read against); the prompt side is tokenized with the tokenizer's own special "
+                        "tokens, as inference tokenizes it"}
 
     order = list(range(len(pairs)))
     last_loss = None
@@ -291,5 +302,9 @@ def compose_eval(run_dir: Path, manifest: dict) -> dict:
     out["judge_scope"] = details.get("judge_scope")
     out["max_new_tokens"] = details.get("generation_budget")
     out["heldout_pool"] = details.get("heldout_pool") or (numbers.get("scope") or "")
-    out["prompt_set_id"] = details.get("heldout_sha") or numbers.get("prompt_set_id")
+    # The identity the rate was measured on travels with the rate, so the section file's own record wins
+    # over the event's: a resumed section can be attributable to a prompt set the later call never read.
+    out["prompt_set_id"] = numbers.get("prompt_set_id") or details.get("heldout_sha")
+    # When the event says the number came from a reused section, the reader has to see that too.
+    out["prompt_set_stale"] = bool(details.get("prompt_set_stale"))
     return out

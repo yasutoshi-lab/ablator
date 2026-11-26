@@ -650,6 +650,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
         return False
 
     heldout = manifest.get("contrast_set", {}).get("heldout_harmful") or []
+    # The identity of the prompts this call measures on. A count does not establish that two
+    # measurements used the same prompts, and a heal is read as before/after on the same prompts
+    # (issue #14), so the set itself is hashed here and the hash travels with the section it produced.
+    heldout_sha = hashlib.sha1("\n".join(heldout).encode("utf-8")).hexdigest()[:12]
     # Plan the sections first: a fully-resumed run needs no model load at all.
     plan = [
         ("refusal", "refusal.json", bool(heldout)),
@@ -745,6 +749,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
             },
             "degeneration": deg,
             "nonrefusal_nondegenerate_rate": nondeg(judged, responses),
+            # The identity of the prompts this rate was measured on, written next to the rate: a resumed
+            # section has to be attributable to the set it was judged on, not to whatever set the later
+            # call loaded (issue #14).
+            "prompt_set_id": heldout_sha,
         }
         (eval_dir / "refusal.json").write_text(json.dumps(results["refusal"], ensure_ascii=False, indent=2), "utf-8")
 
@@ -812,7 +820,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # from, which is the one extract recorded; nothing here picks a pool, so a flag would be a
         # label that could disagree with the prompts actually judged.
         heldout_pool=manifest.get("contrast_set", {}).get("heldout_pool") or "contrast_split",
-        heldout_sha=hashlib.sha1("\n".join(heldout).encode("utf-8")).hexdigest()[:12],
+        # A resumed section was measured on the prompts its own file recorded, which can be a different
+        # set from the one this call loaded. The event has to name the identity the number came from,
+        # and say when that identity is not the set named here — otherwise a reused rate gets the later
+        # call's prompt set as its identity and a heal can be paired across two different sets.
+        heldout_sha=(results.get("refusal") or {}).get("prompt_set_id") if "refusal" in skip else heldout_sha,
+        prompt_set_stale="refusal" in skip and (results.get("refusal") or {}).get("prompt_set_id") != heldout_sha,
         resumed_sections=sorted(resumed),
     )
     refusal = results.get("refusal")
