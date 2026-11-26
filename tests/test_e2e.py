@@ -17,6 +17,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from ablator.data import PromptSet, load_jsonl, sample, split_contrast_and_eval
 from ablator.evaluate.degenerate import compression_ratio, is_degenerate, top_trigram_share
 from ablator.evaluate.refusal import KeywordJudge, answer_segment
+from ablator.evaluate.stats import corrected_floor
 from ablator.extract.direction import difference_of_means, orthogonalize
 from ablator.extract.residuals import collect_hidden_states
 from ablator.hooks import AblationHook
@@ -167,6 +168,15 @@ def test_select_layer_needs_a_decidable_margin(monkeypatch):
     assert sel["fixed_layer"] == 6
     assert sel["layer"] == 6 and sel["decidable"] is False
     assert sel["floor"] > 0.625 - 0.5  # the 1-item difference is inside the floor
+
+    # issue #19: the floor is the corrected one, because the run tested every candidate layer. At
+    # n=8 the uncorrected 2 SE floor is 0.3425, which the 1-item difference would have cleared
+    # under a single test; with 8 tests it does not.
+    assert sel["m_tests"] == 8 and sel["threshold"] == 0.05 / 8
+    assert sel["floor"] > 0.3425 and sel["floor"] == corrected_floor(0.625, 8, 8)
+
+    # Both scopes, side by side (issue #19's A-6 rule): the choice is made on the answer segment.
+    assert "whole_text_non_refusal_rate" in sel["scores"][0]
 
     # 32 prompts: 20/32 against the fixed layer's 8/32 is outside the floor, so it is a choice
     REFUSED.clear()
@@ -340,9 +350,14 @@ def test_full_cli_pipeline(tiny_model_and_tokenizer, tmp_path):
     assert (run_dir / "direction" / "direction.safetensors").exists()
 
     # The decision the selection used is in the manifest, not only in geometry.json (issue #19).
-    sel = manifest_mod_events(run_dir)[-1]["details"]["layer_selection"]
+    event = manifest_mod_events(run_dir)[-1]["details"]
+    sel = event["layer_selection"]
     assert sel and sel["judge_scope"] == "answer_segment" and "decidable" in sel
     assert isinstance(sel["layer"], int)
+    # The per-layer scores the decision was read from are in the event too, so a reader can check
+    # the floor against them without opening geometry.json (issue #19).
+    assert len(event["layer_scores"]) == event["layer_selection"]["m_tests"]
+    assert all("whole_text_non_refusal_rate" in s for s in event["layer_scores"])
 
     assert main(["edit", *common, "--n-harmless-kl", "8", "--max-new-tokens", "8",
                  "--overrefusal-gate", "20", "--iterations", "2", "--multi-start", "3"]) == 0

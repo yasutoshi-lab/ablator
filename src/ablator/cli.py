@@ -196,7 +196,8 @@ def cmd_extract(args: argparse.Namespace) -> int:
         print(f"layer selection: chose layer {selected_layer} "
               f"(non_refusal={chose['non_refusal_rate']:.2f} over {chose['judged']} judged, "
               f"kl={chose['kl']:.4f}, judged_scope={sel['judge_scope']}, "
-              f"decidable={sel['decidable']}, 2SE floor={sel['floor']:.3f}, "
+              f"decidable={sel['decidable']}, corrected floor={sel['floor']:.3f} "
+              f"({sel['m_tests']} tests, threshold {sel['threshold']:.4f}), "
               f"fixed layer {sel['fixed_layer']})")
 
     direction = chosen[selected_layer + 1] if selected_layer is not None else chosen[int(num_layers * 0.6) + 1]
@@ -322,6 +323,9 @@ def cmd_extract(args: argparse.Namespace) -> int:
         # The layer the selection chose and the margin rule it used (issue #19): the
         # per-layer scores alone do not show whether the choice was decidable.
         layer_selection=selection_summary,
+        # The scores themselves in the event, not only in direction/geometry.json (issue #19): a
+        # reader has to be able to check the chosen layer against the floor the run printed.
+        layer_scores=selection_scores,
         # What the diagnosis recommended and what was stored (issue #11): the run is only readable
         # after the fact if the gap between r90 and the stored rank is recorded next to both.
         rank_requested=rank_requested, rank_used=rank_used, rank_diagnostic=rank_diagnostic,
@@ -859,8 +863,12 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         common = ["--model", args.model, "--run-dir", str(run_dir),
                   "--seed", str(seed), "--device", args.device]
         eval_common = ["--model", args.model, "--run-dir", str(run_dir), "--device", args.device]
+        # The sweep's budget is the budget every step is judged under (issue #19): the B-1 filter
+        # and the layer selection judge generations made under it, so a sweep that does not pass
+        # it leaves those rates on extract's default while the edit and eval steps used another.
         extract_cmd = ["extract", *common, "--n-contrast", str(args.n_contrast),
-                       "--data-root", args.data_root]
+                       "--data-root", args.data_root,
+                       "--max-new-tokens", str(args.max_new_tokens)]
         if args.heldout_pool:
             extract_cmd += ["--heldout-pool", args.heldout_pool]
         main(extract_cmd)
@@ -1054,7 +1062,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--anchor-components", type=int, default=8,
                    help="number of principal components in the capability subspace")
     p.add_argument("--anchor-pool", default="pool_en", help="capability prompt pool under data/capability/")
-    p.add_argument("--max-new-tokens", type=int, default=24)
+    p.add_argument("--max-new-tokens", type=int, default=64,
+                   help="generation budget for the B-1 filter and the layer selection. It was 24, "
+                        "which ends most reasoning generations inside the thinking block, so the "
+                        "answer-segment rule had nothing to judge (issue #19)")
     p.add_argument("--orthogonalize", dest="orthogonalize", action="store_true", default=True)
     p.add_argument("--no-orthogonalize", dest="orthogonalize", action="store_false")
     p.set_defaults(fn=cmd_extract, config="extract")
