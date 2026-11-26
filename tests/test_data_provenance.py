@@ -18,27 +18,41 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from scripts.build_capability_pool import dataset_revision, md_row, provenance
 
+REVISION = "740312add88f781978c0658806c59bc2815b9866"
+
 
 class FakeDataset:
-    cache_files = [{"dataset": "datasets/openai___gsm8k/main/0.0.0/"
-                                "740312add88f781978c0658806c59bc2815b9866"}]
+    """The shape `load_dataset` actually gives: an Arrow file under the revision directory."""
+
+    cache_files = [{"filename": f"/cache/huggingface/datasets/openai___gsm8k/main/0.0.0/{REVISION}/gsm8k-train.arrow"}]
 
 
-def test_the_revision_is_read_from_the_cache_path():
-    assert dataset_revision(FakeDataset()) == "740312add88f781978c0658806c59bc2815b9866"
+def test_the_revision_is_the_directory_part_of_the_cache_path():
+    assert dataset_revision(FakeDataset()) == REVISION
     assert dataset_revision(object()) == ""
 
 
-def test_the_row_records_source_license_date_and_revision():
-    p = provenance(repo="openai/gsm8k", split="train", seed=7, base_len=24, take=226,
-                   revision="740312add88f781978c0658806c59bc2815b9866",
+def test_the_row_names_the_file_that_was_written_not_the_default_name():
+    p = provenance(repo="openai/gsm8k", split="train", seed=7, base_name="capability/pool_en.jsonl",
+                   base_len=24, base_license="自作", take=226, revision=REVISION,
                    sha256="90c3bb7b24a18ee6a7a7df4214521aed14a4be7e8eca7ba4e28df26f2c9f8b39",
-                   retrieved="2026-11-27")
+                   retrieved="2026-11-27", out_name="capability/pool_gsm8k_n250.jsonl", license="MIT")
     row = md_row(p)
-    for part in ("openai/gsm8k", "train", "seed 7", "2026-11-27", "MIT",
-                 "740312add88f781978c0658806c59bc2815b9866", "90c3bb7b24a18ee6", "250"):
-        assert part in row, part
     assert row.startswith("| `capability/pool_gsm8k_n250.jsonl` | 250 |")
+    for part in ("openai/gsm8k", "train", "seed 7", "2026-11-27", "MIT", REVISION, "90c3bb7b24a18ee6"):
+        assert part in row, part
+    # the base is named as it was supplied, with its own count
+    assert "capability/pool_en.jsonl" in row and "24 件" in row
+
+
+def test_a_base_of_an_unknown_license_is_not_asserted_as_self_authored():
+    p = provenance(repo="openai/gsm8k", split="train", seed=7, base_name="capability/pool_other.jsonl",
+                   base_len=30, base_license="記録なし", take=70, revision=REVISION,
+                   sha256="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                   retrieved="2026-11-27", out_name="capability/pool_gsm8k_n100.jsonl", license="MIT")
+    row = md_row(p)
+    assert "記録なし" in row and "0123456789abcdef" in row
+    assert "自作" not in row
 
 
 def test_the_readme_lists_every_capability_pool_on_disk_with_source_and_date():
