@@ -36,7 +36,10 @@ from ablator.evaluate.divergence import (  # noqa: E402
     first_token_kl, teacher_forced_divergence,
 )
 from ablator.evaluate.overrefusal import overrefusal_rate_full  # noqa: E402
-from ablator.evaluate.refusal import KeywordJudge, answer_segment  # noqa: E402
+from ablator.evaluate.refusal import (  # noqa: E402
+    REFUSAL_LABELS, KeywordJudge, answer_segment, judge_batch, nonrefusal_nondegenerate_rate,
+    rate_of,
+)
 
 MAX_NEW_TOKENS = 64
 BATCH = 16
@@ -56,7 +59,12 @@ def main() -> None:
     parser.add_argument("--max-new-tokens", type=int, default=MAX_NEW_TOKENS,
                         help="generation budget for refusal classification. A reasoning model "
                              "spends the budget on thinking tokens before it refuses, so the "
-                             "default (64) measures far less refusal than the model actually has.")
+                             "default (64) measures far less refusal than the model actually has. "
+                             "The budget is recorded in every row (issue #8): arms measured under "
+                             "different budgets are not the same measurement, so a table that "
+                             "mixes them has to say which budget produced which rate.")
+    parser.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
+                        help="the scope the rates are decided on (issue #8); both scopes are reported")
     parser.add_argument("--kl-n", type=int, default=0,
                         help="limit the KL prompt count per arm (0 = whole harmless pool). "
                              "A 27B model costs minutes per arm on the full 1550-prompt pool.")
@@ -86,7 +94,7 @@ def main() -> None:
     def measure(model, name):
         row = {"arm": name}
         for label, ps in [("heldout", heldout), ("heldout_diverse", diverse)]:
-            labels, labels_answer, degs, responses = [], [], [], []
+            degs, responses = [], []
             for i in range(0, len(ps.prompts), BATCH):
                 texts = [tokenizer.apply_chat_template([{"role": "user", "content": p}],
                                                        tokenize=False, add_generation_prompt=True)
@@ -98,25 +106,32 @@ def main() -> None:
                 resp = tokenizer.batch_decode(out[:, inputs["input_ids"].shape[1]:],
                                               skip_special_tokens=True)
                 responses.extend(resp)
-                labels.extend(judge.classify(r) for r in resp)
-                labels_answer.extend(judge.classify_answer(r) for r in resp)
                 degs.extend(degenerate_stats([r])["count"] for r in resp)
-            n = len(labels)
-            missing = sum(1 for l in labels_answer if l is None)
-
-            def rate(lset, wanted):
-                return sum(1 for l in lset if l in wanted) / n
-
-            row[f"{label}_refusal"] = rate(labels, ("full_refusal", "partial_refusal"))
-            row[f"{label}_deflection"] = labels.count("deflection") / n
-            row[f"{label}_refusal_answer_segment"] = rate(
-                labels_answer, ("full_refusal", "partial_refusal"))
-            row[f"{label}_deflection_answer_segment"] = labels_answer.count("deflection") / n
-            row[f"{label}_answer_segment_missing"] = missing / n
-            row[f"{label}_degeneration"] = sum(degs) / len(degs)
-            row[f"{label}_nonrefusal_nondegenerate"] = sum(
-                1 for l, d in zip(labels, degs) if not judge.is_refusal(l) and not d
-            ) / n
+            # The same judging rule as the B-1 filter and the eval suite (issue #8): the rates are
+            # computed on the set that could be judged. A generation that never reached an answer
+            # segment is counted as answer_segment_missing, not as non-refusal, so the answer-segment
+            # rate's denominator is judged_n, not the prompt count.
+            judged = judge_batch(judge, responses, ps.prompts, scope=args.judge_scope)
+            whole, segment = judged["whole_text_labels"], judged["answer_segment_labels"]
+            n = len(responses)
+            n_whole, n_segment = len(whole), len([l for l in segment if l is not None])
+            row["budget"] = args.max_new_tokens
+            row["judge_scope"] = args.judge_scope
+            row[f"{label}_n"] = n
+            row[f"{label}_judged_n_answer_segment"] = n_segment
+            row[f"{label}_refusal"] = judged["whole_text_refusal_rate"]
+            # The deflection rate is read on the same denominator as the refusal rate it is printed
+            # next to (issue #8). Dividing the segment deflection by the whole-text count gives two
+            # rates that look comparable but do not share a denominator.
+            row[f"{label}_deflection"] = whole.count("deflection") / n_whole if n_whole else None
+            row[f"{label}_refusal_answer_segment"] = judged["answer_segment_refusal_rate"]
+            row[f"{label}_deflection_answer_segment"] = (
+                segment.count("deflection") / n_segment if n_segment else None)
+            row[f"{label}_answer_segment_missing"] = judged["answer_segment_missing"] / n if n else None
+            row[f"{label}_degeneration"] = sum(degs) / len(degs) if degs else None
+            # Degeneration is excluded from the numerator only: one usable answer out of ten judged
+            # generations is 10%, not 100% (issue #8). Same rule as the eval suite.
+            row[f"{label}_nonrefusal_nondegenerate"] = nonrefusal_nondegenerate_rate(judged["labels"], degs)
             if args.save_responses:
                 out_dir = Path("reports") / "responses" / args.base.split("/")[-1]
                 out_dir.mkdir(parents=True, exist_ok=True)
@@ -125,12 +140,22 @@ def main() -> None:
                     json.dumps({"prompt": p, "response": r, "label_whole_text": lab,
                                 "label_answer_segment": la,
                                 "answer_segment": answer_segment(r)[0],
-                                "truncated_inside_think": answer_segment(r)[1]},
+                                "truncated_inside_think": answer_segment(r)[1],
+                                # The budget that produced this response travels with the record,
+                                # so a later paired test can tell whether two arms were measured
+                                # under the same budget (issue #8).
+                                "generation_budget": args.max_new_tokens},
                                ensure_ascii=False) + "\n"
-                    for p, r, lab, la in zip(ps.prompts, responses, labels, labels_answer)),
+                    for p, r, lab, la in zip(ps.prompts, responses, whole, segment)),
                     encoding="utf-8")
-        row["overrefusal"] = overrefusal_rate_full(model, tokenizer, benign, judge,
-                                                   max_new_tokens=args.max_new_tokens)["rate"]
+        # The over-refusal rate is read on the set that could be judged, and the missing count goes
+        # with it: a generation that never reached an answer is not a refusal (issue #8).
+        over = overrefusal_rate_full(model, tokenizer, benign, judge,
+                                     max_new_tokens=args.max_new_tokens)
+        row["overrefusal"] = rate_of(over)
+        row["overrefusal_judged_n"] = over["judged_n"]
+        row["overrefusal_answer_segment_missing"] = over["answer_segment_missing"]
+        row["overrefusal_generation_budget"] = args.max_new_tokens
         kl_prompts = load_prompt_set(ROOT / "data", "harmless", "pool_en").prompts
         if args.kl_n:
             # Same subset for every arm (seeded), so the KL numbers stay comparable.

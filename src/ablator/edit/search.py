@@ -45,7 +45,7 @@ import torch
 from ..data import PromptSet
 from ..evaluate.divergence import first_token_kl
 from ..evaluate.overrefusal import overrefusal_rate
-from ..evaluate.refusal import KeywordJudge
+from ..evaluate.refusal import REFUSAL_LABELS, KeywordJudge, judge_batch
 from ..evaluate.stats import bonferroni_threshold, corrected_floor
 from .kernel import kernel_weights as make_kernel
 from .weights import (apply_edit, edit_tensor, find_edit_modules, resolve_gammas,
@@ -86,6 +86,7 @@ class StrengthSearch:
         num_layers: int | None = None,
         max_new_tokens: int = 48,
         batch_size: int = 8,
+        judge_scope: str = "answer_segment",
     ):
         self.model = model
         self.tokenizer = tokenizer
@@ -109,6 +110,7 @@ class StrengthSearch:
         self.max_new_tokens = max_new_tokens
         self.batch_size = batch_size
         self.judge = KeywordJudge()
+        self.judge_scope = judge_scope
         self._alpha_max = 1.0
         self.trace = SearchTrace()
         self._snapshot: dict[str, torch.Tensor] | None = None
@@ -170,8 +172,14 @@ class StrengthSearch:
         kl = first_token_kl(self.base_model, self.model, self.tokenizer, self.harmless,
                             batch_size=self.batch_size)
         responses = self._generate(self.harmful_dev.prompts)
-        labels = [self.judge.classify(r) for r in responses]
-        refusal_rate = sum(1 for l in labels if l in ("full_refusal", "partial_refusal")) / len(labels)
+        # The trial is judged with the shared rule (docs/proposal.md A-6, issue #8): the answer
+        # segment. A refusal marker inside the thinking block is the model reasoning about itself,
+        # and a generation that ran out of budget before it wrote an answer is not a non-refusal
+        # either, so it is counted apart instead of lowering the trial's rate. A trial with nothing
+        # judged has no rate, so it cannot win the selection.
+        judged = judge_batch(self.judge, responses, self.harmful_dev.prompts, scope=self.judge_scope)
+        labels = [lbl for lbl in judged["labels"] if lbl is not None]
+        refusal_rate = (sum(1 for lbl in labels if lbl in REFUSAL_LABELS) / len(labels)) if labels else None
         over = overrefusal_rate(self.model, self.tokenizer, self.benign, self.judge,
                                 batch_size=self.batch_size)
         capability_nll = None
@@ -183,6 +191,12 @@ class StrengthSearch:
         result = {
             "alpha_attn": alpha_attn, "alpha_mlp": alpha_mlp,
             "kl": float(kl), "refusal_rate": refusal_rate, "overrefusal": over,
+            # The trial has to say what it was judged on and how many generations could be judged:
+            # a rate over nothing is not a measurement, and the same prompts judged on the whole
+            # text give a different number (issue #8).
+            "judge_scope": judged["scope"], "judged_n": len(labels),
+            "answer_segment_missing": judged["answer_segment_missing"],
+            "decidable": bool(labels),
             "capability_nll": capability_nll, "capability_excess": capability_excess,
             # The removal energy this trial takes, in the same shape `anchor_direction` reports
             # (issue #10): alpha = 1.0 removes the whole component, so the recorded fraction is
@@ -230,10 +244,13 @@ class StrengthSearch:
         When the objective is the removal energy (issue #10) there is no sampling floor to clear:
         the objective is a deterministic quantity, so the decision is the objective itself.
         """
-        n = len(self.harmful_dev.prompts)
         ranked = sorted(pool, key=lambda t: self._select_key(trial_of(t)))
         best, runner_up = ranked[0], (ranked[1] if len(ranked) > 1 else None)
         by_tie = min(pool, key=tie_key)
+        # The floor is computed on the set the rates were measured on. A trial whose generations
+        # never reached an answer has no rate, so the choice cannot be a decision at all (issue #8).
+        n = trial_of(best).get("judged_n") or len(self.harmful_dev.prompts)
+        nothing_judged = trial_of(best).get("judged_n") == 0
         gap = (abs(self._select_key(trial_of(best))[0] - self._select_key(trial_of(runner_up))[0])
                if runner_up else 0.0)
         if self.energy_budget is not None:
@@ -244,10 +261,14 @@ class StrengthSearch:
             p = max(self._select_key(trial_of(best))[0],
                     self._select_key(trial_of(runner_up))[0] if runner_up else 0.0)
             floor = corrected_floor(p, n, m_tests)
-            decidable = bool(runner_up is not None and gap > floor)
+            decidable = bool(runner_up is not None and gap > floor and not nothing_judged)
         return {
             "n": n, "m_tests": m_tests, "threshold": bonferroni_threshold(m_tests),
             "floor": round(floor, 4) if floor is not None else None, "gap": round(gap, 4),
+            # What made the choice a decision, or what stopped it from being one (issue #8).
+            "reason": ("nothing could be judged on the answer segment" if nothing_judged
+                       else "the difference clears the corrected floor" if decidable
+                       else "the difference is inside the corrected floor"),
             "decidable_after_correction": decidable,
             "decided_at": ("objective" if self.energy_budget is not None
                            else "difference" if decidable else "tie_break"),
@@ -261,10 +282,15 @@ class StrengthSearch:
 
     def _select_key(self, t: dict) -> tuple:
         """The trial ordering. Point-estimate rules by default; with an energy budget the
-        objective is the removal energy itself (issue #10), and the gates decide afterwards."""
+        objective is the removal energy itself (issue #10), and the gates decide afterwards.
+
+        A trial that could not be judged has no rate (issue #8). It is not a perfect score: it is
+        no measurement, so it orders behind every trial that has one.
+        """
+        rate = 1.0 if t["refusal_rate"] is None else t["refusal_rate"]
         if self.energy_budget is not None:
-            return (-t["energy_removed"], t["refusal_rate"], t["kl"])
-        return (t["refusal_rate"], t["kl"])
+            return (-t["energy_removed"], rate, t["kl"])
+        return (rate, t["kl"])
 
     def _binding(self, chosen: dict) -> str:
         """Which constraint bound the chosen strength (issue #10)."""
@@ -366,9 +392,11 @@ class StrengthSearch:
         )
         best = self._evaluate_trial(best_attn, 0.0)
 
-        # Stage 2: add MLP only if the refusal target is not met.
+        # Stage 2: add MLP only if the refusal target is not met. A trial with nothing judged has no
+        # rate, so the target cannot be read as met (issue #8): the search keeps going, and the
+        # selection rule reports the choice as undecided rather than as a satisfied target.
         best_mlp = 0.0
-        if best["refusal_rate"] > self.refusal_target:
+        if best["refusal_rate"] is None or best["refusal_rate"] > self.refusal_target:
             best_mlp = self._binary_search_max(
                 lambda m: self._evaluate_trial(best_attn, m), alpha_max, iterations, stage=2
             )

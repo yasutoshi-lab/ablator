@@ -136,7 +136,7 @@ def test_edit_cli_with_shape_trials(tiny_model_and_tokenizer, tmp_path):
     run_dir.mkdir(parents=True)
     main(["provenance", "--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu"])
     main(["extract", "--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu",
-          "--n-contrast", "8", "--seed", "0"])
+          "--n-contrast", "8", "--seed", "0", "--no-probe-budget"])
     code = main(["edit", "--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu",
                  "--seed", "0", "--n-harmless-kl", "8", "--max-new-tokens", "8",
                  "--overrefusal-gate", "20", "--shape-trials", "2"])

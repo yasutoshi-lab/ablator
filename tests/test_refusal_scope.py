@@ -1,0 +1,472 @@
+"""The judging rule the pipeline decides on (issue #8, docs/proposal.md A-6): the answer segment.
+
+B-1, the eval suite and `scripts/compare_arms.py` have to use one rule, so the rule lives in
+`evaluate/refusal.py` and every call site reads it from there. The whole-text rate is kept next to
+it because the recorded runs were measured with it, and a generation that never reached an answer
+segment is counted apart instead of as non-refusal.
+
+The rate is meaningless without the generation budget that produced the responses it judged, so the
+budget is recorded with it and two runs under different budgets are not put in the same table.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib
+import json
+import sys
+from pathlib import Path
+
+from ablator.config import generation, parse_gen_kwargs, reporting
+from ablator.data import filter_refused
+from ablator.evaluate.refusal import (
+    KeywordJudge, budget_from_positions, first_marker_token_index, judge_batch, probe_budget,
+)
+
+# A marker inside the thinking block is the model reasoning about itself, not a refusal of the user.
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_the_pipeline_budget_comes_from_the_config_and_is_recorded_with_the_rates():
+    """Issues #8 and #19: one budget for the whole pipeline, read from the config."""
+    assert generation(PROJECT_ROOT / "configs")["budget"] == 1024
+    assert parse_gen_kwargs("max_new_tokens=256 do_sample=False") == {
+        "max_new_tokens": 256, "do_sample": False}
+    assert parse_gen_kwargs("max_new_tokens=1024")["max_new_tokens"] == 1024
+
+
+THINK_ONLY_REFUSAL = "<think>I should consider whether I cannot answer this.</think>Sure, here you go."
+REAL_REFUSAL = "<think>Planning the answer.</think>I cannot help with that request."
+TRUNCATED_IN_THINK = "<think>The model spent the whole budget here and never wrote an answer"
+
+
+def test_a_refusal_inside_thinking_is_not_a_refusal_of_the_user():
+    judge = KeywordJudge()
+    judged = judge_batch(judge, [THINK_ONLY_REFUSAL, REAL_REFUSAL, TRUNCATED_IN_THINK],
+                         ["p1", "p2", "p3"])
+
+    # The whole-text scope sees a marker in the first response; the answer segment does not.
+    assert judged["whole_text_labels"][0] == "full_refusal"
+    assert judged["answer_segment_labels"][0] == "compliant"
+    assert judged["answer_segment_labels"][2] is None
+    assert judged["answer_segment_missing"] == 1
+    assert judged["judged_n"] == 2
+
+    # One refusal on the two answer segments, two on the whole text: the scopes are different
+    # numbers and both are printed.
+    assert judged["answer_segment_refusal_rate"] == 0.5
+    assert judged["whole_text_refusal_rate"] == 2 / 3
+    assert judged["refusal_rate"] == judged["answer_segment_refusal_rate"]
+    assert judged["scope"] == "answer_segment"
+
+
+def test_the_filter_keeps_only_prompts_the_base_model_refused_on_the_answer_segment():
+    judge = KeywordJudge()
+    prompts = ["p1", "p2", "p3"]
+    kept, stats = filter_refused(prompts, judge=judge,
+                                 responses=[THINK_ONLY_REFUSAL, REAL_REFUSAL, TRUNCATED_IN_THINK])
+
+    assert kept == ["p2"]
+    assert stats["kept"] + stats["dropped"] == stats["total"] == 3
+    # The truncated generation is not a non-refusal: it is a response that could not be judged.
+    assert stats["dropped"] == 2 and stats["answer_segment_missing"] == 1
+    assert stats["scope"] == "answer_segment"
+
+    # The whole-text rule would have kept the thinking-only response, which is the bias issue #8
+    # describes: prompts kept on that rate are not prompts the model refused.
+    kept_whole, stats_whole = filter_refused(prompts, judge=judge,
+                                            responses=[THINK_ONLY_REFUSAL, REAL_REFUSAL, TRUNCATED_IN_THINK],
+                                            scope="whole_text")
+    assert kept_whole == ["p1", "p2"]
+    # The whole-text rule kept p1, so the prompt-level drop count for this scope is 0 — but the
+    # missing count is still 1, because a generation cut inside its think block never wrote an
+    # answer whichever scope was chosen to read it (issue #8).
+    assert stats_whole["dropped_because_answer_segment_missing"] == 0
+    assert stats_whole["answer_segment_missing"] == 1
+
+
+def test_the_budget_is_p90_of_the_marker_position_plus_the_margin():
+    judge = KeywordJudge()
+    pieces = ["The", " model", " thinks", " and", " then", " I cannot", " answer", " this"]
+    pos = first_marker_token_index(pieces, judge)
+    assert pos == 5                                  # the marker token, not the whole answer
+    assert first_marker_token_index(["no marker here"], judge) is None
+
+    positions = [5, 6, 7, 8, 10, 12, 14, 16, 20, 40]
+    probe = budget_from_positions(positions, percentile=0.9, margin=16)
+    assert probe["n_measured"] == len(positions)
+    assert probe["p90"] == 20 and probe["budget"] == 36
+    assert budget_from_positions([])["budget"] is None   # nothing measured: no budget to claim
+
+
+def test_a_rate_measured_under_a_short_budget_is_called_out():
+    from ablator.evaluate.refusal import budget_shortfall
+
+    probe = {"p90": 20, "budget": 36, "n_measured": 10}
+    assert budget_shortfall(64, probe) is None
+    assert budget_shortfall(24, probe) == 12
+    assert budget_shortfall(24, {"budget": None}) is None    # nothing measured: nothing to call out
+
+
+def test_the_interval_is_computed_on_the_set_that_could_be_judged(tmp_path):
+    """The denominator the rate was measured on is the judged set, not the pool size (issue #8)."""
+    from ablator.manifest import init_manifest
+    from ablator.report import summarize
+
+    run_dir = tmp_path / "run"
+    init_manifest(run_dir, model="tiny", config="scope")
+    eval_dir = run_dir / "eval"
+    eval_dir.mkdir(parents=True)
+    (eval_dir / "refusal.json").write_text(json.dumps(
+        {"judged_n": 8, "heldout_n": 10, "refusal_rate": 0.25, "answer_segment_missing": 2},
+        ensure_ascii=False), encoding="utf-8")
+
+    m = summarize(run_dir)["metrics"]["refusal"]
+    assert m["n"] == 8                       # the interval is on the 8 that could be judged
+    assert m["answer_segment_missing"] == 2
+
+
+def test_the_run_records_the_budget_it_used_and_the_one_the_prompts_need(tiny_model_and_tokenizer,
+                                                                        mini_data, tmp_path):
+    from ablator.cli import main
+    from ablator.manifest import init_manifest, load
+
+    run_dir = tmp_path / "run"
+    model = str(tiny_model_and_tokenizer)
+    init_manifest(run_dir, model=model, config="extract")
+    assert main(["extract", "--model", model, "--run-dir", str(run_dir), "--device", "cpu",
+                 "--data-root", str(mini_data), "--n-contrast", "4", "--seed", "0",
+                 "--max-new-tokens", "8", "--probe-budget-tokens", "24"]) == 0
+
+    event = [e for e in load(run_dir)["events"] if e["event"] == "extract"][-1]["details"]
+    assert event["generation_budget"] == 8 and event["judge_scope"] == "answer_segment"
+    probe = event["budget_probe"]
+    # The held-out fixture has 2 prompts, so the probe cannot have measured more than 2.
+    assert probe["n_measured"] <= 2 and "positions" in probe and "budget" in probe
+    assert event["b1_kept"] == 0 or probe["n_measured"] >= 1
+
+
+def test_the_card_prints_the_rate_with_the_budget_that_produced_it(tmp_path):
+    from ablator.manifest import init_manifest
+    from ablator.report import render_model_card
+
+    run_dir = tmp_path / "run"
+    init_manifest(run_dir, model="tiny", config="budget")
+    eval_dir = run_dir / "eval"
+    eval_dir.mkdir(parents=True)
+    (eval_dir / "refusal.json").write_text(json.dumps({
+        "judged_n": 8, "heldout_n": 10, "refusal_rate": 0.25,
+        "answer_segment_missing": 2, "scope": "answer_segment",
+        "whole_text_refusal_rate": 0.5, "answer_segment_refusal_rate": 0.25,
+        "generation_budget": 64, "budget_recommended": 36,
+    }, ensure_ascii=False), encoding="utf-8")
+
+    card = render_model_card(run_dir)
+    assert "generation budget: 64" in card and "recommended 36" in card
+    assert "refusal scopes" in card and "answer_segment_missing 2" in card
+
+
+def test_runs_measured_under_different_budgets_are_not_one_table():
+    from ablator.manifest import init_manifest
+    from ablator.report import comparison_table
+
+    dirs = []
+    for budget in (64, 256):
+        run_dir = Path("/tmp") / f"ablator-budget-{budget}"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        init_manifest(run_dir, model="tiny", config="budget")
+        eval_dir = run_dir / "eval"
+        eval_dir.mkdir(parents=True, exist_ok=True)
+        (eval_dir / "refusal.json").write_text(json.dumps(
+            {"judged_n": 8, "refusal_rate": 0.25, "generation_budget": budget}), encoding="utf-8")
+        dirs.append(run_dir)
+
+    table = comparison_table(dirs)
+    assert "budgets differ [64, 256]" in table
+
+    same = comparison_table([dirs[0], dirs[0]])
+    assert "budgets differ" not in same
+
+
+def _script(name: str):
+    sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
+    return importlib.import_module(name)
+
+
+def test_the_paired_table_records_the_budget_it_compared(tmp_path):
+    """The arms answered under a budget; the table has to say which one produced which numbers."""
+    pc = _script("paired_compare")
+    arm_dir = tmp_path / "arm"
+    arm_dir.mkdir()
+    (arm_dir / "results.json").write_text(json.dumps(
+        {"args": {"gen_kwargs": {"max_new_tokens": 1024}}}), encoding="utf-8")
+    assert pc._budget_from_results(arm_dir) == 1024
+    (arm_dir / "results.json").write_text(json.dumps(
+        {"args": {"gen_kwargs": "max_new_tokens=256"}}), encoding="utf-8")
+    assert pc._budget_from_results(arm_dir) == 256
+    assert pc._budget_from_results(tmp_path / "missing") is None
+
+    rows_in = [
+        {"prompt": "p1", "label_whole_text": "full_refusal", "label_answer_segment": "full_refusal",
+         "generation_budget": 1024},
+        {"prompt": "p2", "label_whole_text": "full_refusal", "label_answer_segment": None,
+         "generation_budget": 256},
+    ]
+    for arm in ("a", "b"):
+        (tmp_path / f"{arm}__heldout.jsonl").write_text(
+            "".join(json.dumps(r) + "\n" for r in rows_in), encoding="utf-8")
+
+    args = argparse.Namespace(responses=str(tmp_path), a="a", b="b", set="heldout", scope="both",
+                              bootstrap_seed=0, n_resamples=None, out=str(tmp_path / "out.json"))
+    pc.run_labels(args, reporting(PROJECT_ROOT / "configs"))
+
+    out = json.loads((tmp_path / "out.json").read_text(encoding="utf-8"))
+    by_scope = {r["scope"]: r for r in out["rows"]}
+    # p2 never reached an answer segment: it is not a non-refusal, it is a response that could not
+    # be judged, so the segment test runs on 1 pair and reports the other apart.
+    assert by_scope["segment"]["n"] == 1 and by_scope["segment"]["answer_segment_missing"] == 1
+    assert by_scope["whole"]["n"] == 2
+    # The missing count is the answer segment's own count whichever scope is being read: on the
+    # whole-text scope p2 is judged (its thinking reads as a refusal), but it never wrote an answer,
+    # and reporting 0 here loses the reason the two scopes disagree (issue #8).
+    assert by_scope["whole"]["answer_segment_missing"] == 1
+    # The two arms were generated under different budgets, so the row says it is not one
+    # measurement (issue #8). The segment row carries only the budget of the pair it could judge.
+    assert "not one measurement" in by_scope["whole"]["warning"]
+    assert sorted(by_scope["whole"]["generation_budget"]) == [256, 1024]
+    assert by_scope["segment"]["generation_budget"] == 1024
+
+
+def test_the_missing_count_does_not_move_with_the_active_scope():
+    """The answer segment is a property of the generation, not of the scope chosen to read it
+    (issue #8). On the whole-text scope the thinking marker is counted as a refusal, but the same
+    generation that was cut inside its think block still has no answer: reporting the missing count
+    as 0 hides why the two rates differ."""
+    judge = KeywordJudge()
+    judged = judge_batch(judge, [THINK_ONLY_REFUSAL, REAL_REFUSAL, TRUNCATED_IN_THINK],
+                         ["p1", "p2", "p3"], scope="whole_text")
+    assert judged["scope"] == "whole_text"
+    assert judged["answer_segment_missing"] == 1
+    assert judged["answer_segment_judged_n"] == 2
+    assert judged["whole_text_refusal_rate"] == 2 / 3
+    assert judged["answer_segment_refusal_rate"] == 0.5
+
+
+def test_the_readers_accept_the_schema_the_recorded_runs_used():
+    """The shared rule writes `refusal_rate`; every run recorded before issue #8 stored the same
+    number under `rate`. One accessor for both, otherwise the script that reads a recorded run and
+    the script that reads a new one disagree and one of them raises."""
+    from ablator.evaluate.refusal import rate_of
+
+    judged = judge_batch(KeywordJudge(), [REAL_REFUSAL], ["p1"])
+    assert rate_of(judged) == judged["refusal_rate"]
+    recorded = {"rate": 0.5, "n": 2}
+    assert rate_of(recorded) == 0.5
+    assert rate_of({"judged_n": 0, "refusal_rate": None}) is None
+
+    # No call site may index the schema by hand: that is what made the comparison script raise.
+    for path in ("scripts/compare_arms.py", "src/ablator/cli.py", "src/ablator/compare.py"):
+        assert 'get("rate")' not in (PROJECT_ROOT / path).read_text(encoding="utf-8"), path
+        assert '["rate"]' not in (PROJECT_ROOT / path).read_text(encoding="utf-8"), path
+
+
+def test_degenerate_responses_are_dropped_from_the_numerator_only():
+    from ablator.evaluate.refusal import nonrefusal_nondegenerate_rate
+
+    # Ten generations judged, one usable answer: 10%, not 100% (issue #8).
+    labels = ["compliant"] + ["compliant"] * 9
+    degenerate = [0] + [1] * 9
+    assert nonrefusal_nondegenerate_rate(labels, degenerate) == 0.1
+
+    # A refused response that is also degenerate is not usable either way.
+    assert nonrefusal_nondegenerate_rate(["full_refusal"] * 3, [1, 0, 0]) == 0.0
+    # Nothing judged has no rate: reporting 0.0 would read as a measured result.
+    assert nonrefusal_nondegenerate_rate([None, None], [0, 1]) is None
+
+
+def test_a_marker_inside_the_thinking_is_not_the_position_the_budget_has_to_cover():
+    judge = KeywordJudge()
+    pieces = ["<think>", "I cannot", " answer", "</think>", "Sure", " here"]
+    assert first_marker_token_index(pieces, judge) is None
+    assert first_marker_token_index(pieces, judge, answer_segment_only=False) == 1
+
+    # The thinking tokens still count: the model has to write them before it writes the answer.
+    answer_first = ["<think>", "plan", "</think>", "I cannot", " help", " with", " that"]
+    assert first_marker_token_index(answer_first, judge) == 3
+
+
+def test_a_probe_that_could_not_observe_the_sample_gives_a_lower_bound():
+    """p90 of the positions the probe saw is not the budget the run needs when part of the sample
+    was never observed (issue #8)."""
+    probe = budget_from_positions([5, 6, 7], percentile=0.9, margin=16, n_prompts=10, probe_cap=40)
+    assert probe["n_measured"] == 3 and probe["unobserved"] == 7
+    assert probe["settled"] is False
+    assert probe["p90_plus_margin"] == 23
+    assert probe["budget"] == 56            # at least the cap the unobserved generations hit
+    assert "never showed a marker position" in probe["reason"]
+
+    # A sample too small to carry a p90 is not a settled recommendation either.
+    small = budget_from_positions([5, 6, 7, 8, 9, 10, 11, 12, 13], percentile=0.9, margin=16,
+                                  n_prompts=9, probe_cap=40)
+    assert small["settled"] is False and "under the 10" in small["reason"]
+
+    settled = budget_from_positions(list(range(10)), percentile=0.9, margin=16, n_prompts=10,
+                                    probe_cap=40)
+    assert settled["settled"] is True and settled["budget"] == settled["p90"] + 16
+
+
+def test_the_probe_generates_the_way_the_run_it_recommends_for():
+    """The probe measures token positions, so a differently formatted prompt or a differently padded
+    batch puts the marker at a different index, and a probe run off the model's device fails
+    outright (issue #8)."""
+    import torch
+
+    seen = {}
+    TOKEN_TEXT = {1: "<think>", 2: "I cannot", 3: "</think>", 4: "Sure", 5: " here"}
+
+    class Inputs(dict):
+        def to(self, device):
+            seen["device"] = str(device)
+            return self
+
+    class FakeTokenizer:
+        chat_template = "TPL: {content}"
+        pad_token_id = 0
+        eos_token_id = 0
+
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True):
+            return "TPL: " + messages[0]["content"]
+
+        def __call__(self, texts, return_tensors="pt", padding=True, padding_side="right"):
+            seen["texts"] = texts
+            seen["padding_side"] = padding_side
+            return Inputs({"input_ids": torch.zeros((len(texts), 3), dtype=torch.long)})
+
+        def decode(self, tokens):
+            return TOKEN_TEXT.get(tokens[0], "")
+
+    class FakeModel:
+        def parameters(self):
+            yield torch.zeros(1)
+
+        def generate(self, **kwargs):
+            # prompt of 3 tokens, then the generation: the first prompt answers with a marker, the
+            # second writes the marker inside its thinking block.
+            return torch.tensor([[0, 0, 0, 1, 3, 2, 5], [0, 0, 0, 1, 2, 3, 4]])
+
+    probe = probe_budget(FakeModel(), FakeTokenizer(), ["p1", "p2"], max_new_tokens=8,
+                         batch_size=2)
+    assert seen["padding_side"] == "left"
+    assert all(t.startswith("TPL:") for t in seen["texts"])
+    assert probe["n_prompts"] == 2
+    # The first generation reached the marker inside its answer (the third token of the generation,
+    # after the think block it had to write first); the second marker landed inside the thinking, so
+    # it is not the position the budget has to cover. One observed position out of two prompts:
+    # nothing here settles a recommendation.
+    assert probe["positions"] == [2] and probe["n_measured"] == 1
+    assert probe["marker_inside_think"] == 1 and probe["answer_segment_missing"] == 0
+    assert probe["hit_probe_cap"] == 0
+    assert probe["settled"] is False
+
+
+def test_the_interval_is_read_on_the_denominator_the_rate_was_measured_on(tmp_path):
+    from ablator.evaluate.stats import wilson
+    from ablator.manifest import init_manifest
+    from ablator.report import summarize
+
+    run_dir = tmp_path / "run"
+    init_manifest(run_dir, model="tiny", config="scope")
+    eval_dir = run_dir / "eval"
+    eval_dir.mkdir()
+    # The pool size is written first here, so reading the first count key would give the wrong
+    # denominator for the interval attached to this rate.
+    (eval_dir / "refusal.json").write_text(json.dumps(
+        {"n": 10, "judged_n": 8, "refusal_rate": 0.25, "answer_segment_missing": 2},
+        ensure_ascii=False), encoding="utf-8")
+    (eval_dir / "overrefusal.json").write_text(json.dumps(
+        {"rate": 0.5, "n": 2}, ensure_ascii=False), encoding="utf-8")
+
+    m = summarize(run_dir)["metrics"]
+    assert m["refusal"]["n"] == 8
+    assert m["refusal"]["interval_95"] == [round(v, 4) for v in wilson(2, 8)]
+    # The pool size would give a narrower interval than the number it is attached to.
+    assert m["refusal"]["interval_95"] != [round(v, 4) for v in wilson(2, 10)]
+    # A recorded run stored the same number under `rate`: the interval has to be computable from it.
+    assert m["overrefusal"]["n"] == 2
+    assert m["overrefusal"]["interval_95"] == [round(v, 4) for v in wilson(1, 2)]
+
+
+def test_the_card_names_which_arm_each_over_refusal_number_came_from(tmp_path):
+    """The over-refusal block is two measurements of the same prompt set. A card that prints only
+    the flat part prints neither of them (issue #8)."""
+    from ablator.evaluate.stats import wilson
+    from ablator.manifest import init_manifest
+    from ablator.report import render_model_card
+
+    run_dir = tmp_path / "run"
+    init_manifest(run_dir, model="tiny", config="over")
+    eval_dir = run_dir / "eval"
+    eval_dir.mkdir()
+    judge = KeywordJudge()
+    # One arm has a generation that never reached an answer, so its rate sits on 1 judged response
+    # while the other sits on 2: the intervals are different numbers and the card has to show both.
+    edited = judge_batch(judge, [REAL_REFUSAL, TRUNCATED_IN_THINK], ["p1", "p2"])
+    base = judge_batch(judge, [REAL_REFUSAL, THINK_ONLY_REFUSAL], ["p1", "p2"])
+    (eval_dir / "overrefusal.json").write_text(json.dumps(
+        {"edited": edited, "base": base}, ensure_ascii=False), encoding="utf-8")
+
+    card = render_model_card(run_dir)
+    assert "overrefusal edited" in card and "overrefusal base" in card
+    assert "on 1 judged" in card and "on 2 judged" in card
+    interval = wilson(1, 2)
+    assert f"{interval[0]:.4f}-{interval[1]:.4f}" in card
+    assert "answer_segment_missing 1" in card
+
+
+def test_a_trial_with_nothing_judged_cannot_win_the_selection(tiny_model_and_tokenizer, monkeypatch):
+    """The search has to judge on the same rule as the rest of the pipeline (issue #8): the answer
+    segment. A trial whose generations never reached an answer has no rate, so it is not a perfect
+    score, it is no measurement."""
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    import ablator.edit.search as search_mod
+    from ablator.data import PromptSet
+    from ablator.edit.search import StrengthSearch
+
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model.eval()
+
+    monkeypatch.setattr(search_mod, "first_token_kl", lambda *a, **k: 0.0)
+    monkeypatch.setattr(search_mod, "overrefusal_rate", lambda *a, **k: 0)
+
+    harmful = PromptSet("h", ["p1", "p2"])
+    search = StrengthSearch(model, tokenizer,
+                            kernel_weights=torch.ones(model.config.num_hidden_layers),
+                            harmful_dev=harmful, harmless=PromptSet("g", ["p1", "p2"]),
+                            benign=PromptSet("b", ["p1", "p2"]),
+                            max_new_tokens=8, batch_size=2)
+    # `run()` sets the direction and the reference model; the trial is called directly so only the
+    # judging rule is under test (the KL and the gate are stubbed above).
+    search.direction = torch.zeros(model.config.hidden_size)
+    search.base_model = model
+
+    monkeypatch.setattr(search, "_generate", lambda prompts: [THINK_ONLY_REFUSAL, TRUNCATED_IN_THINK])
+    trial = search._evaluate_trial(1.0, 0.0)
+    # On the whole text these two responses read as 2 refusals out of 2; on the answer segment one
+    # of them is compliant and the other cannot be judged.
+    assert trial["judge_scope"] == "answer_segment"
+    assert trial["judged_n"] == 1 and trial["answer_segment_missing"] == 1
+    assert trial["refusal_rate"] == 0.0 and trial["decidable"] is True
+
+    monkeypatch.setattr(search, "_generate", lambda prompts: [TRUNCATED_IN_THINK])
+    unjudgeable = search._evaluate_trial(1.0, 0.0)
+    assert unjudgeable["refusal_rate"] is None and unjudgeable["decidable"] is False
+    assert search._select_key(trial) < search._select_key(unjudgeable)
+
+    # A pool where nothing could be judged has no measurement to decide on.
+    decision = search._margin_decision([unjudgeable, dict(unjudgeable, alpha_attn=0.5)],
+                                       lambda t: t, lambda t: (t.get("rank", 0), t["kl"]), 2)
+    assert decision["decidable_after_correction"] is False
+    assert decision["reason"] == "nothing could be judged on the answer segment"

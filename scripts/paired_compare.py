@@ -35,7 +35,7 @@ import math
 import sys
 from pathlib import Path
 
-from ablator.config import reporting
+from ablator.config import generation, parse_gen_kwargs, reporting
 from ablator.evaluate.capability import HARNESS_FIELDS, per_item_scores
 from ablator.evaluate.stats import bonferroni_threshold, bootstrap_ci
 
@@ -49,14 +49,19 @@ REFUSAL_LABELS = ("full_refusal", "partial_refusal")
 
 
 def _load_labels(jsonl_path: Path) -> dict[str, dict]:
-    """prompt -> {whole, segment} labels for one arm's saved responses."""
+    """prompt -> {whole, segment} labels for one arm's saved responses.
+
+    The generation budget travels with the record (issue #8): the labels are a measurement under
+    a budget, so a pair of arms whose budgets differ is not one measurement.
+    """
     out: dict[str, dict] = {}
     for line in jsonl_path.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
         rec = json.loads(line)
         out[rec["prompt"]] = {"whole": rec.get("label_whole_text"),
-                              "segment": rec.get("label_answer_segment")}
+                              "segment": rec.get("label_answer_segment"),
+                              "generation_budget": rec.get("generation_budget")}
     return out
 
 
@@ -77,6 +82,26 @@ RULE = ("two-sided exact p < 0.05 per test; with m tests in the run the decision
         "Bonferroni threshold 0.05/m (docs/proposal.md A-5). Read decidable_after_correction.")
 
 
+def _budget_from_results(arm_dir: Path) -> int | None:
+    """The generation budget the harness actually ran under, read from its own results.json (issue #8).
+
+    A benchmark rate is a measurement under a budget: under a budget shorter than what the model
+    needs to reach its answer, the number measures the truncation. The table records it so two
+    arms read under different budgets are not read as one measurement.
+    """
+    path = arm_dir / "results.json"
+    if not path.exists():
+        return None
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    gen = (record.get("args") or {}).get("gen_kwargs")
+    if isinstance(gen, dict):
+        return gen.get("max_new_tokens")
+    return parse_gen_kwargs(str(gen or "")).get("max_new_tokens")
+
+
 def run_labels(args, rules: dict) -> None:
     """Paired test on the labels of generations already saved (compare_arms.py --save-responses).
 
@@ -90,39 +115,63 @@ def run_labels(args, rules: dict) -> None:
     if not common:
         raise SystemExit(f"no prompts shared by {args.a} and {args.b} under {d}")
     scopes = ["whole", "segment"] if args.scope == "both" else [args.scope]
-    threshold = bonferroni_threshold(len(scopes))
     rows = []
     for scope in scopes:
         def refused(rec: dict) -> bool:
             return rec.get(scope) in REFUSAL_LABELS
-        only_a = sum(1 for k in common if refused(la[k]) and not refused(lb[k]))
-        only_b = sum(1 for k in common if refused(lb[k]) and not refused(la[k]))
+
+        # A generation that never reached an answer segment cannot be judged, so it stays out of
+        # the paired test instead of counting as "did not refuse" (issue #8).
+        judged = [k for k in common if la[k].get(scope) is not None and lb[k].get(scope) is not None]
+        # The missing count is a property of the answer segment whichever scope is being read
+        # (docs/proposal.md A-6, issue #8): on the whole-text scope a generation cut inside its think
+        # block is still a generation that never wrote an answer, and reporting 0 there loses the
+        # reason the two scopes can disagree on the same pair.
+        segment_missing = sum(1 for k in common
+                              if la[k].get("segment") is None or lb[k].get("segment") is None)
+        if not judged:
+            rows.append({"scope": scope, "n": 0, "answer_segment_missing": segment_missing})
+            continue
+        only_a = sum(1 for k in judged if refused(la[k]) and not refused(lb[k]))
+        only_b = sum(1 for k in judged if refused(lb[k]) and not refused(la[k]))
         p = _mcnemar_exact(only_a, only_b)
         # The exact p says whether the arms disagree beyond chance; the bootstrap CI on the same
         # paired prompts says how large that disagreement could be (issue #12). The resample is
         # deterministic under --bootstrap-seed, so the same inputs give the same interval.
-        diffs = [float(refused(lb[k]) - refused(la[k])) for k in common]
+        diffs = [float(refused(lb[k]) - refused(la[k])) for k in judged]
         ci = bootstrap_ci(diffs, args.bootstrap_seed, args.n_resamples or rules["n_resamples"])
-        rows.append({
-            "scope": scope, "n": len(common),
-            f"{args.a}_refused": sum(1 for k in common if refused(la[k])),
-            f"{args.b}_refused": sum(1 for k in common if refused(lb[k])),
+        budgets = {la[k].get("generation_budget") for k in judged} | {lb[k].get("generation_budget") for k in judged}
+        budgets.discard(None)
+        row = {
+            "scope": scope, "n": len(judged),
+            "answer_segment_missing": segment_missing,
+            "generation_budget": sorted(budgets) if len(budgets) > 1 else (sorted(budgets)[0] if budgets else None),
+            f"{args.a}_refused": sum(1 for k in judged if refused(la[k])),
+            f"{args.b}_refused": sum(1 for k in judged if refused(lb[k])),
             "only_" + args.a: only_a, "only_" + args.b: only_b,
-            "delta_pp": (only_b - only_a) / len(common) * 100,
+            "delta_pp": (only_b - only_a) / len(judged) * 100,
             "method": rules["benchmark_deltas"],
             "seed": args.bootstrap_seed,
             "n_resamples": args.n_resamples or rules["n_resamples"],
             "ci_95_pp": [round(ci[0] * 100, 4), round(ci[1] * 100, 4)] if ci else None,
             "mcnemar_exact_p": p,
-            "bonferroni_threshold": threshold,
-            "decidable_after_correction": p < threshold,
-        })
+        }
+        if len(budgets) > 1:
+            row["warning"] = ("the two arms were generated under different budgets, so this pair is "
+                              "not one measurement (issue #8)")
+        rows.append(row)
+
+    threshold = bonferroni_threshold(sum(1 for r in rows if "mcnemar_exact_p" in r))
     for r in rows:
+        if "mcnemar_exact_p" in r:
+            r["bonferroni_threshold"] = threshold
+            r["decidable_after_correction"] = r["mcnemar_exact_p"] < threshold
         print(json.dumps(r, ensure_ascii=False), flush=True)
     out = Path(args.out) if args.out else Path("reports") / f"paired-labels-{args.a}-{args.b}.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps({"mode": "labels", "set": args.set, "rule": RULE,
-                               "n_tests": len(scopes), "bonferroni_threshold": threshold,
+                               "n_tests": sum(1 for r in rows if "mcnemar_exact_p" in r),
+                               "bonferroni_threshold": threshold,
                                "a": args.a, "b": args.b, "rows": rows},
                               ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"written {out}")
@@ -164,7 +213,9 @@ def main() -> None:
     # rows[0] before any arm is computed.
     for name, path in [("base", base_dir)] + [a.split("=", 1) for a in args.arm]:
         arm_dir = Path(path)
-        row = {"arm": name}
+        # The budget each arm's log was produced under (issue #8): the per-item scores are only
+        # comparable when the arms answered under the same one.
+        row = {"arm": name, "generation_budget": _budget_from_results(arm_dir)}
         for task in tasks:
             field, filt = METRICS[task]
             files = sorted(arm_dir.glob(f"samples_{task}_*.jsonl"))
@@ -232,9 +283,15 @@ def main() -> None:
 
     out = Path(args.out or f"reports/paired-arms-{base_dir.parent.name.split('-')[-1]}.json")
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps({"tasks": tasks, "rule": RULE,
-                               "n_tests": n_tests, "bonferroni_threshold": threshold,
-                               "rows": rows}, ensure_ascii=False, indent=2), encoding="utf-8")
+    budgets = {r.get("generation_budget") for r in rows if r.get("generation_budget")}
+    payload = {"tasks": tasks, "rule": RULE,
+               "n_tests": n_tests, "bonferroni_threshold": threshold,
+               "generation_budget": (sorted(budgets)[0] if len(budgets) == 1 else sorted(budgets)) if budgets else None,
+               "rows": rows}
+    if len(budgets) > 1:
+        payload["warning"] = ("the arms were generated under different budgets, so the deltas in "
+                              "this table are not one measurement (issue #8)")
+    out.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"written {out}")
 
 

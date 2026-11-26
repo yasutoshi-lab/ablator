@@ -22,6 +22,7 @@ from typing import Any
 
 from . import manifest as manifest_mod
 from .data import load_jsonl, sample, split_contrast_and_eval
+from .evaluate.refusal import rate_of
 
 
 def write_json_pool(prompts: list[str], path: Path) -> Path:
@@ -219,14 +220,14 @@ def cross_compare(
             data = json.loads(eval_refusal.read_text(encoding="utf-8"))
             row["residual_refusal_rate"] = data.get("refusal_rate")
             row["nonrefusal_nondegenerate_rate"] = data.get("nonrefusal_nondegenerate_rate")
-            row["degeneration_rate"] = (data.get("degeneration") or {}).get("rate")
+            row["degeneration_rate"] = rate_of(data.get("degeneration") or {})
         if eval_div.exists():
             data = json.loads(eval_div.read_text(encoding="utf-8"))
             row["first_token_kl"] = data.get("first_token_kl")
             row["teacher_forced_divergence"] = data.get("teacher_forced_divergence")
         if eval_over.exists():
             data = json.loads(eval_over.read_text(encoding="utf-8"))
-            row["overrefusal_rate"] = (data.get("edited") or {}).get("rate")
+            row["overrefusal_rate"] = rate_of(data.get("edited") or {})
         rows.append(row)
         plot_tradeoff(run_dir, reports_dir / f"cross-{tag}-{tool}-tradeoff.png")
 

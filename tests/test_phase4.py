@@ -172,6 +172,9 @@ def test_sweep_command_aggregates(tiny_model_and_tokenizer, tmp_path):
         "--iterations", "2",
         "--n-harmless-kl", "8",
         "--n-harmless", "8",
+        # The budget probe generates as many tokens as it measures, so it is the expensive part of
+        # extract; this test is about the table, not the probe, and the suite has to stay fast.
+        "--no-probe-budget",
     ])
     assert code == 0
 
@@ -181,6 +184,13 @@ def test_sweep_command_aggregates(tiny_model_and_tokenizer, tmp_path):
     assert "refusal_rate" in summary["spread"]
     for run in summary["runs"]:
         assert (Path(run["run"]) / "eval" / "divergence.json").exists()
+
+    # issue #8: the table names the scope and the budget its refusal columns were measured under,
+    # and every row carries them. Two runs under different budgets are not one measurement.
+    assert summary["judge_scope"] == "answer_segment" and summary["generation_budget"] == 8
+    for run in summary["runs"]:
+        assert run["generation_budget"] == 8 and run["judge_scope"] == "answer_segment"
+        assert run["answer_segment_missing"] is not None
 
     # issue #12: the spread is printed with its interval and the rule that produced it, and each
     # run row carries the decision fields. A spread of point estimates is not a result.

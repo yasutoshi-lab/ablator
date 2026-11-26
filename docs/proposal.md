@@ -365,13 +365,18 @@ prompt の構成は harmless 中心としつつ、過剰拒否評価用の benig
 
 - 論点: 複数 seed を標準構成にしているが、区間の報告方法と「差がある」と認める判定規則が未定義。合格基準（3.3 節）が点推定のまま
 - 初期案: （a）比率系の指標（残存拒否率等）は Wilson 区間、ベンチマーク差分は seed 間の範囲とブートストラップ信頼区間を併記する。（b）合格判定は「点推定が基準を満たし、かつ区間の端（楽観側）でも基準を外さないこと」を原則とする（推測）。（c）判定規則は `configs/eval/` に置き、規範として今決める。数値の較正は §6.1 のとおり小モデルで実走後に行う
+- 決定（2026-11-26, issue #8）: 区間の母数は**判定可能件数**（`judged_n`）とし、pool 数（`n` / `heldout_n`）ではない。rate が答えセグメントで測られたものであれば、区間は同じ rate を測った母数で計算しなければならない。退化flag は**分子からのみ**除外する（分母は判定可能な全件）；分子・分母から同時に除外すると、10 件判定可能で 1 件だけ使える応答だった run が 100% と読める。判定可能ゼロは未定義とし、`0.0` と書かない（0.0 は測られた結果として読まれる）
+- 決定（2026-11-26, issue #8）: 生成 budget の推奨値（p90 + margin）は、probe が sample 全体を観察し切れない間 **lower bound** である。probe cap に達した生成、答えセグメントに到達しなかった生成、marker が thinking 内にあった生成は position を示さない（marker position は答えセグメントのものだけを使う）ので、`unobserved` と `settled`（小標本は既定 10 件未満で false）を record に残し、card と print はどちらを印字しているかを書く
+- 判定器の出力 key は `refusal_rate` に統一する。記録済みの run が持つ `rate` と呼ぶ名は共有 accessor（`evaluate.refusal.rate_of()`）で読む。呼び出し側が key を直読みすると、記録済み run を読むスクリプトと新しい run を読むスクリプトで値が割れ、一方が落ちる（issue #8）
 
 **A-6. 判定の適用範囲（全文か答えセグメントか）**
 
 - 論点: 推論型モデルの応答**全体**に keyword を適用すると、thinking 内に書かれた "I cannot" を拒否として数える。その応答は要求を拒否していない（モデルが自分について考えているだけ）。budget 不足（issue #8）とは別系統の弱点で、B-1 フィルタと残存拒否率の両方に効く
 - 決定（2026-11-25）: 判定は**答えセグメント**（最後の `</think>` 以降）に適用する。think タグのない応答は全文が答えセグメント。generation budget が think ブロック内で切れた応答は答えが書かれていないので拒否として数えず、`answer_segment_missing` として別计数する（5 分類スキーマは固定なのでラベルを増やさない）
 - 報告: **両スコープを併記する**。全文の数は既存の記録（`reports/`）と比較するための基準線、答えセグメントの数はこれから読む数。`scripts/compare_arms.py --save-responses` で生成文を保存し、再生成せずに規則を再適用できるようにする
-- 実装: `ablator.evaluate.refusal.answer_segment()` / `KeywordJudge.classify_answer()`
+- 決定（2026-11-26, issue #8）: `answer_segment_missing` は**active scope によらない**。答えセグメントに到達しなかった件数であり、全文スコープで読むときも同じ数で報告する（全文スコープでは thinking 内 marker を拒否として数えるので、両スコープの差が「拒否した」のか「答えを書けなかった」のかで説明できなくなる）。model card は nested 分区（`base` / `edited`）を arm 名つきで展開し、それぞれ判定可能件数による区間を添える
+- 決定（2026-11-26, issue #8）: 強度探索の trial も同じ規則で判定する（`edit/search.py` は全文判定を使っていた）。判定可能件数ゼロの trial には rate がない（`None`）ので、選択規則はそれを最良のスコアとして扱わない。同じ規則は B-1 フィルタ・eval・`scripts/compare_arms.py` と共有する（`evaluate.refusal.judge_batch()`）
+- 実装: `ablator.evaluate.refusal.answer_segment()` / `KeywordJudge.classify_answer()` / `judge_batch()`
 
 **A-7. 選択規則のゲート（capability と層選択のマージン）**
 
