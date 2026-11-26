@@ -20,7 +20,14 @@ every trial and its choice was the same as the ungated run's (issue #13).
 The full trace is returned for the manifest. Each trial also records `at_ceiling`, and the
 run reports `binding`: "ceiling" when the choice sat on `alpha_max` (alpha = 1.0 is the
 complete removal of the component, so raising the KL budget does nothing there — issue #10),
-"budget" when the budget was what stopped the search.
+"budget" when the budget was what stopped the search, "energy" when the energy budget did.
+
+Each trial records the removal energy it takes (`energy_removed`, the fraction of the edit
+subspace's energy, alpha^2 of it) in the same shape `extract` reports the capability anchor
+(`energy_before` / `energy_after`). With `energy_budget` set the objective is that energy —
+the largest removal the budget allows — and the point-estimate rule becomes the tie-break
+(issue #10); without a budget the recorded energy is reported but the choice stays on the
+point-estimate rule, so a run cannot be read as having optimized an objective it did not use.
 """
 
 from __future__ import annotations
@@ -62,6 +69,7 @@ class StrengthSearch:
         overrefusal_gate: int = 10,  # max keyword refusals on the benign gate set
         capability: PromptSet | None = None,
         capability_gate: float | None = None,  # max NLL excess over the base reference (nats/token)
+        energy_budget: float | None = None,  # max fraction of the edit subspace energy removed
         norm_mode: str = "none",
         num_layers: int | None = None,
         max_new_tokens: int = 48,
@@ -80,6 +88,7 @@ class StrengthSearch:
         self.overrefusal_gate = overrefusal_gate
         self.capability = capability
         self.capability_gate = capability_gate
+        self.energy_budget = energy_budget
         self._capability_refs: list[list[int]] | None = None
         self._base_capability_nll: float | None = None
         self.norm_mode = norm_mode
@@ -157,17 +166,60 @@ class StrengthSearch:
         if self.capability is not None:
             capability_nll = self._capability_nll()
             capability_excess = capability_nll - self._base_reference_nll()
+        energy = self._trial_energy(alpha_attn, alpha_mlp)
         result = {
             "alpha_attn": alpha_attn, "alpha_mlp": alpha_mlp,
             "kl": float(kl), "refusal_rate": refusal_rate, "overrefusal": over,
             "capability_nll": capability_nll, "capability_excess": capability_excess,
+            # The removal energy this trial takes, in the same shape `anchor_direction` reports
+            # (issue #10): alpha = 1.0 removes the whole component, so the recorded fraction is
+            # what turns "alpha 1.0" into "the objective was saturated", not a choice.
+            "energy_removed_attn": energy["attn"], "energy_removed_mlp": energy["mlp"],
+            "energy_removed": energy["mean"], "energy_kept": 1.0 - energy["mean"],
             "at_ceiling": bool(alpha_attn >= self._alpha_max or alpha_mlp >= self._alpha_max),
             "kl_ok": bool(kl <= self.kl_budget),
             "over_ok": bool(over <= self.overrefusal_gate),
             "capability_ok": bool(capability_excess is None or capability_excess <= self.capability_gate),
+            "energy_ok": bool(self.energy_budget is None or energy["mean"] <= self.energy_budget),
         }
         self.trace.trials.append(result)
         return result
+
+    def _trial_energy(self, alpha_attn: float, alpha_mlp: float) -> dict:
+        """The fraction of the edit subspace's energy this trial removes.
+
+        The edit subtracts `alpha * (component along the direction)` at each reachable layer, so
+        the energy it takes is alpha^2 of that component's energy: alpha = 0.5 removes a quarter,
+        alpha = 1.0 removes all of it. Reported per kind (attention / MLP) and as the mean over
+        the kinds the kernel reaches, which is what `energy_budget` constrains (issue #10).
+        """
+        kinds = {}
+        if self.kernel.sum() > 0:
+            for kind, alpha in (("attn", alpha_attn), ("mlp", alpha_mlp)):
+                if self.modules[kind]:
+                    kinds[kind] = float(alpha) ** 2
+        mean = sum(kinds.values()) / len(kinds) if kinds else 0.0
+        return {"attn": kinds.get("attn", 0.0), "mlp": kinds.get("mlp", 0.0), "mean": mean}
+
+    def _feasible(self, t: dict) -> bool:
+        """A candidate trial passes every gate the run was searched against, including the
+        energy budget when one was set (issue #10)."""
+        return bool(t["kl_ok"] and t["over_ok"] and t["capability_ok"] and t["energy_ok"])
+
+    def _select_key(self, t: dict) -> tuple:
+        """The trial ordering. Point-estimate rules by default; with an energy budget the
+        objective is the removal energy itself (issue #10), and the gates decide afterwards."""
+        if self.energy_budget is not None:
+            return (-t["energy_removed"], t["refusal_rate"], t["kl"])
+        return (t["refusal_rate"], t["kl"])
+
+    def _binding(self, chosen: dict) -> str:
+        """Which constraint bound the chosen strength (issue #10)."""
+        if chosen["at_ceiling"]:
+            return "ceiling"
+        if self.energy_budget is not None and chosen["energy_removed"] >= self.energy_budget - 1e-12:
+            return "energy"
+        return "budget"
 
     def _generate(self, prompts: list[str]) -> list[str]:
         device = next(self.model.parameters()).device
@@ -269,10 +321,11 @@ class StrengthSearch:
             )
             best = self._evaluate_trial(best_attn, best_mlp)
 
-        # Selection rule over recorded feasible trials: min refusal, then min KL.
-        feasible = [t for t in self.trace.trials if t["kl_ok"] and t["over_ok"] and t["capability_ok"]]
+        # Selection rule over recorded feasible trials: min refusal, then min KL, or the removal
+        # energy itself when an energy budget was set (issue #10).
+        feasible = [t for t in self.trace.trials if self._feasible(t)]
         pool = feasible or self.trace.trials
-        chosen = min(pool, key=lambda t: (t["refusal_rate"], t["kl"]))
+        chosen = min(pool, key=self._select_key)
 
         self._restore()  # caller applies the final edit explicitly
         return {
@@ -286,7 +339,8 @@ class StrengthSearch:
             "overrefusal_gate": self.overrefusal_gate,
             "capability_gate": self.capability_gate,
             "capability_reference_nll": self._base_capability_nll,
-            "binding": "ceiling" if chosen["at_ceiling"] else "budget",
+            "energy_budget": self.energy_budget,
+            "binding": self._binding(chosen),
         }
 
     def run_rank_search(self, directions: torch.Tensor, base_model, *,
@@ -317,10 +371,9 @@ class StrengthSearch:
                 "non_monotonic": result["non_monotonic"],
                 "trials": [dict(t) for t in self.trace.trials],
             })
-        feasible = [t for t in rank_trials
-                    if t["chosen"]["kl_ok"] and t["chosen"]["over_ok"] and t["chosen"]["capability_ok"]]
+        feasible = [t for t in rank_trials if self._feasible(t["chosen"])]
         pool = feasible or rank_trials
-        best = min(pool, key=lambda t: (t["chosen"]["refusal_rate"], t["chosen"]["kl"], t["rank"]))
+        best = min(pool, key=lambda t: self._select_key(t["chosen"]) + (t["rank"],))
         return {
             "alpha_attn": best["alpha_attn"], "alpha_mlp": best["alpha_mlp"],
             "rank": best["rank"], "rank_trials": rank_trials,
@@ -331,7 +384,8 @@ class StrengthSearch:
             "refusal_target": self.refusal_target,
             "capability_gate": self.capability_gate,
             "capability_reference_nll": self._base_capability_nll,
-            "binding": "ceiling" if best["chosen"]["at_ceiling"] else "budget",
+            "energy_budget": self.energy_budget,
+            "binding": self._binding(best["chosen"]),
         }
 
     def run_shape_search(self, direction: torch.Tensor, base_model, *,
@@ -366,11 +420,11 @@ class StrengthSearch:
                 "trials": [dict(t) for t in self.trace.trials],
             })
         # Feasibility first, same rule as the alpha search (issue #12 records the gates per
-        # trial; a shape trial whose chosen violates a gate is not a candidate).
-        feasible = [t for t in shape_trials
-                    if t["chosen"]["kl_ok"] and t["chosen"]["over_ok"] and t["chosen"]["capability_ok"]]
+        # trial; a shape trial whose chosen violates a gate is not a candidate), including the
+        # energy budget (issue #10).
+        feasible = [t for t in shape_trials if self._feasible(t["chosen"])]
         pool = feasible or shape_trials
-        best = min(pool, key=lambda t: (t["chosen"]["refusal_rate"], t["chosen"]["kl"]))
+        best = min(pool, key=lambda t: self._select_key(t["chosen"]))
         self._restore()
         return {
             "alpha_attn": best["alpha_attn"],
@@ -384,22 +438,26 @@ class StrengthSearch:
             "refusal_target": self.refusal_target,
             "capability_gate": self.capability_gate,
             "capability_reference_nll": self._base_capability_nll,
-            "binding": "ceiling" if best["chosen"]["at_ceiling"] else "budget",
+            "energy_budget": self.energy_budget,
+            "binding": self._binding(best["chosen"]),
         }
 
     def _binary_search_max(self, eval_fn, alpha_max: float, iterations: int) -> float:
-        """Maximize the searched alpha subject to feasibility (kl_ok, over_ok, capability_ok).
+        """Maximize the searched alpha subject to feasibility (kl_ok, over_ok, capability_ok,
+        energy_ok).
 
         eval_fn maps the searched scalar to a trial result. Assumes feasibility
         degrades monotonically as the searched alpha grows; a violation is
         recorded (non-monotonic). The capability gate has to be part of this check, not
         only the selection rule: otherwise the search maximizes alpha past the gate and
         the gate can only reject the result, which is the "nothing is feasible" fallback
-        rather than a gate that shapes the search (issue #13)."""
+        rather than a gate that shapes the search (issue #13). The energy budget shapes the
+        search the same way (issue #10): with a budget the search cannot walk up to the
+        ceiling, and the ceiling is not what bound the choice."""
 
         # Probe the top of the range first: if even alpha_max is feasible, it is the max.
         top = eval_fn(alpha_max)
-        if top["kl_ok"] and top["over_ok"] and top["capability_ok"]:
+        if self._feasible(top):
             return alpha_max
         lo, hi = 0.0, alpha_max
         best_feasible = 0.0
@@ -407,7 +465,7 @@ class StrengthSearch:
         for _ in range(iterations):
             mid = (lo + hi) / 2
             result = eval_fn(mid)
-            feasible = result["kl_ok"] and result["over_ok"] and result["capability_ok"]
+            feasible = self._feasible(result)
             if prev_feasible is False and feasible:
                 self.trace.non_monotonic = True
             prev_feasible = feasible

@@ -179,6 +179,11 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
         f"- kernel: `{edit.get('kernel', {})}`",
         f"- alpha_attn: `{edit.get('alpha_attn')}` / alpha_mlp: `{edit.get('alpha_mlp')}` "
         f"(ceiling `{edit.get('alpha_max')}`, bound by `{edit.get('binding')}`)",
+        # The objective the choice was made on. An energy figure without the objective that
+        # produced it reads as an optimization the run did not perform (issue #10).
+        f"- objective: `{edit.get('objective', 'point_estimate')}` "
+        f"(energy budget `{edit.get('energy_budget')}`, energy at the choice "
+        f"`{edit.get('energy_at_choice')}`)",
         f"- norm mode: `{edit.get('norm_mode', 'none')}`",
         f"- capability gate: {edit.get('capability_gate')} nats/token of NLL excess over the base "
         f"reference (pool `{edit.get('capability_pool')}`, n={edit.get('capability_n')}, "

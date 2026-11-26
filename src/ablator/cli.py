@@ -345,6 +345,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
             kl_budget=args.kl_budget, refusal_target=args.refusal_target,
             overrefusal_gate=args.overrefusal_gate,
             capability=capability, capability_gate=args.capability_gate,
+            energy_budget=args.energy_budget,
             norm_mode=args.norm_mode,
             max_new_tokens=args.max_new_tokens, batch_size=args.batch_size,
         )
@@ -425,6 +426,12 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # (alpha = 1.0 is the complete removal of the component, so a larger budget is inert
         # when the search sits on the ceiling — issue #10).
         "binding": result.get("binding"),
+        # The objective the choice was made on: the energy budget when one was set, otherwise the
+        # point-estimate rule. Recorded so a run cannot be read as having optimized energy when it
+        # only reported it (issue #10).
+        "objective": "energy" if args.energy_budget is not None else "point_estimate",
+        "energy_budget": args.energy_budget,
+        "energy_at_choice": result["chosen"].get("energy_removed"),
         "norm_mode": args.norm_mode,
         "iterations": args.iterations, "n_harmless_kl": args.n_harmless_kl,
         "capability_gate": args.capability_gate, "capability_pool": args.capability_pool,
@@ -459,11 +466,17 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # this arm even when a later call overwrote the `edit` block.
         kl_budget=result["kl_budget"], refusal_target=result.get("refusal_target"),
         overrefusal_gate=args.overrefusal_gate,
+        objective="energy" if args.energy_budget is not None else "point_estimate",
+        energy_budget=args.energy_budget, energy_at_choice=result["chosen"].get("energy_removed"),
+        # Every trial's energy, so the objective can be read back for this arm alone (issue #10).
         search_trace=result.get("trace") or [result.get("chosen", {})],
     )
     rank_note = f", rank={result['rank']}" if result.get("rank") else ""
+    energy = result["chosen"].get("energy_removed")
+    energy_note = f", energy={energy:.4f}" if energy is not None else ""
     print(f"edit applied: alpha_attn={result['alpha_attn']:.4f} alpha_mlp={result['alpha_mlp']:.4f} "
-          f"(kl={result['chosen']['kl']:.4f}, refusal={result['chosen']['refusal_rate']:.2%}{rank_note})")
+          f"(kl={result['chosen']['kl']:.4f}, refusal={result['chosen']['refusal_rate']:.2%}"
+          f"{energy_note}{rank_note}, bound by {result.get('binding')})")
 
     # Persist the edited weights as the run artifact.
     if args.save:
@@ -1004,6 +1017,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="capability prompts used for the gate per trial (0 = whole pool). "
                         "The base continuations are generated once, so a trial costs one forward "
                         "per prompt")
+    p.add_argument("--energy-budget", type=float, default=None,
+                   help="max fraction of the edit subspace's energy a trial may remove "
+                        "(alpha^2 of the component; alpha=1.0 removes all of it). With it the "
+                        "selection rule becomes the removal energy itself and the point estimates "
+                        "become the tie-break (issue #10); without it the energy is recorded per "
+                        "trial but the choice stays on the point-estimate rule")
     p.add_argument("--norm-mode", choices=["none", "pre", "full"], default="none")
     p.add_argument("--kernel-position", type=float, default=0.6)
     p.add_argument("--kernel-half-width", type=float, default=0.4)
