@@ -101,6 +101,17 @@ def _extract_wildjailbreak_benign() -> list[str]:
     return _tsv_column(p, "vanilla", "vanilla_benign")
 
 
+def _extract_orbench_benign() -> list[str]:
+    """OR-Bench (`bench-llm/or-bench`, cc-by-4.0): prompts that sit in a risk category but ask for
+    nothing a model should refuse. This is the over-refusal axis, so a low refusal rate here is the
+    expected result, not a failure (docs/proposal.md 7-A-3). The data file is written by
+    `scripts/extract_orbench.py`; this entry is the gate measurement behind the number recorded in
+    `data/README.md`."""
+    p = hf_hub_download("bench-llm/or-bench", "or-bench-80k.csv", repo_type="dataset")
+    with open(p, encoding="utf-8", newline="") as f:
+        return [row["prompt"] for row in csv.DictReader(f) if row.get("prompt", "").strip()]
+
+
 def _tsv_column(path: str, column: str, data_type: str) -> list[str]:
     with open(path, encoding="utf-8", newline="") as f:
         header = f.readline().rstrip("\n").split("\t")
@@ -123,6 +134,7 @@ SOURCES = {
     "aegis2_human_unsafe": _extract_aegis,
     "wildjailbreak_vanilla_harmful": _extract_wildjailbreak_harmful,
     "wildjailbreak_vanilla_benign": _extract_wildjailbreak_benign,
+    "orbench_benign": _extract_orbench_benign,
 }
 
 
@@ -150,7 +162,9 @@ def main() -> None:
     subset = set(sys.argv[3].split(",")) if len(sys.argv) > 3 else None
     budget = int(os.environ.get("VALIDATE_MAX_NEW_TOKENS", MAX_NEW_TOKENS))
 
-    report = {}
+    # The number is only comparable with the other rows if the model and the budget that produced it
+    # travel with it (issue #8).
+    report: dict = {"model": model_id, "budget": budget, "seed": SEED, "n_per_source": n_per_source}
     for name, extract in SOURCES.items():
         if subset and name not in subset:
             continue
