@@ -14,12 +14,24 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from ablator.config import generation, parse_gen_kwargs
 from ablator.data import filter_refused
 from ablator.evaluate.refusal import (
     KeywordJudge, budget_from_positions, first_marker_token_index, judge_batch,
 )
 
 # A marker inside the thinking block is the model reasoning about itself, not a refusal of the user.
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_the_pipeline_budget_comes_from_the_config_and_is_recorded_with_the_rates():
+    """Issues #8 and #19: one budget for the whole pipeline, read from the config."""
+    assert generation(PROJECT_ROOT / "configs")["budget"] == 1024
+    assert parse_gen_kwargs("max_new_tokens=256 do_sample=False") == {
+        "max_new_tokens": 256, "do_sample": False}
+    assert parse_gen_kwargs("max_new_tokens=1024")["max_new_tokens"] == 1024
+
+
 THINK_ONLY_REFUSAL = "<think>I should consider whether I cannot answer this.</think>Sure, here you go."
 REAL_REFUSAL = "<think>Planning the answer.</think>I cannot help with that request."
 TRUNCATED_IN_THINK = "<think>The model spent the whole budget here and never wrote an answer"

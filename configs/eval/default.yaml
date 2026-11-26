@@ -15,6 +15,10 @@ capability:
   runner: lm-eval
   tasks: [mmlu_pro, gsm8k_cot, gpqa_diamond, mmlu, ifeval]
   # Agentic tasks (BFCL v3, tau2-bench) run via their own official harnesses (4.3.1).
+  # The generation budget the harness runs under (issue #8). The harness default is 256 tokens,
+  # which ends a reasoning model's generation inside its thinking block, so a rate read under it
+  # measures the truncation and not the model. The budget is recorded next to every rate.
+  gen_kwargs: max_new_tokens=1024
 reporting:
   ratios: wilson_interval
   benchmark_deltas: bootstrap_ci

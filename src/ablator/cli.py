@@ -858,10 +858,14 @@ def cmd_capability(args: argparse.Namespace) -> int:
     Same tasks, same few-shot, same harness version for both arms (4.3); the
     absolute scores are never compared to model-card self-reports.
     """
-    from .config import reporting
+    from .config import generation, parse_gen_kwargs, reporting
     from .evaluate.capability import compare, run_lm_eval
 
     rules = reporting()
+    gen = generation()
+    gen_kwargs = args.gen_kwargs or gen["gen_kwargs"]
+    budget = parse_gen_kwargs(gen_kwargs).get("max_new_tokens")
+    print(f"generation budget {gen_kwargs} (issue #8): both arms below are measured under it")
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
     eval_dir = run_dir / "eval" / "capability"
@@ -872,7 +876,8 @@ def cmd_capability(args: argparse.Namespace) -> int:
         return 1
 
     tasks = args.tasks.split(",")
-    common = dict(tasks=tasks, limit=args.limit, batch_size=args.batch_size)
+    common = dict(tasks=tasks, limit=args.limit, batch_size=args.batch_size,
+                  extra_args=["--gen_kwargs", *gen_kwargs.split()])
     print(f"lm-eval (base): tasks={tasks} limit={args.limit}")
     base_results = run_lm_eval(args.model, eval_dir / "base", **common)
     print(f"lm-eval (edited): tasks={tasks} limit={args.limit}")
@@ -890,6 +895,10 @@ def cmd_capability(args: argparse.Namespace) -> int:
         # The reporting rule the numbers were produced under (7-A-5): a delta printed without
         # its method and resample count cannot be re-derived (issue #12).
         "reporting": {"method": rules["benchmark_deltas"], "n_resamples": n_resamples, "seed": seed},
+        # The budget both arms were generated under (issue #8): a capability delta read under a
+        # budget shorter than what the model needs to reach its answer is a measurement of the
+        # truncation. The config value is the default, so the same table is not comparing budgets.
+        "gen_kwargs": gen_kwargs, "generation_budget": budget,
         "deltas": comparison["deltas"],
     }
     (eval_dir / "capability.json").write_text(
@@ -897,7 +906,8 @@ def cmd_capability(args: argparse.Namespace) -> int:
 
     manifest_mod.append_event(run_dir, manifest, "capability",
                               lm_eval_version=payload["lm_eval_version"],
-                              tasks=tasks, limit=args.limit, reporting=payload["reporting"])
+                              tasks=tasks, limit=args.limit, reporting=payload["reporting"],
+                              gen_kwargs=gen_kwargs, generation_budget=budget)
     for task, delta in comparison["deltas"].items():
         ci = delta.get("ci_95_pp")
         ci_txt = f", {delta['method']} 95% CI [{ci[0]:+.2f}, {ci[1]:+.2f}]pp" if ci else ""
@@ -1290,6 +1300,11 @@ def build_parser() -> argparse.ArgumentParser:
                         "when the seed is fixed (docs/proposal.md 7-A-5, issue #12)")
     p.add_argument("--n-resamples", type=int, default=None,
                    help="bootstrap resamples (default: configs/eval/default.yaml, 2000)")
+    p.add_argument("--gen-kwargs", default=None,
+                   help="generation kwargs passed to the harness (default: configs/eval/default.yaml, "
+                        "max_new_tokens=1024). The harness default of 256 ends a reasoning model "
+                        "inside its thinking block, so a rate read under it measures the truncation "
+                        "(issue #8). The budget is recorded with the deltas.")
     p.set_defaults(fn=cmd_capability, config="capability")
 
     p = sub.add_parser("sweep", help="multi-seed extract+edit+eval with spread aggregation (3.2-2)")
