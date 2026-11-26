@@ -39,6 +39,16 @@ def real_device(model):
     return torch.device("cpu")
 
 
+def devices_used(model) -> list[str]:
+    """Every device the model's parameters sit on, sorted.
+
+    `meta` is reported, not skipped: a module `device_map` put off the card keeps meta parameters, so
+    meta in the list is the offload itself. A run that offloaded is not the same measurement as a run
+    that kept the model on a card, so the placement has to be readable from the record (issue #27).
+    """
+    return sorted({str(p.device) for p in model.parameters()})
+
+
 def _hash_file(path: Path) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
