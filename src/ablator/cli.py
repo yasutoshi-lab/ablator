@@ -205,19 +205,45 @@ def cmd_extract(args: argparse.Namespace) -> int:
     # Rank-r subspace (案A): top-r SVD basis of the centered difference samples
     # at the direction layer, harmless-mode-orthogonalized. rank=1 keeps the
     # plain difference-of-means direction.
+    # `auto` takes the spectrum's r90 at the direction layer under a cap, so the stored basis is
+    # the width the diagnosis recommends. Storing 4 while the diagnosis says 35 leaves the rank
+    # search unable to reach its own recommendation (issue #11).
+    rank_requested = str(args.rank)
+    rank_diagnostic = None
+    rank_used = args.rank if isinstance(args.rank, int) else 1
+    spectrum = None
+    if rank_requested == "auto":
+        from .extract.spectrum import difference_spectrum, summarize_spectrum
+
+        spectrum = difference_spectrum(harmful_states, harmless_states)
+        rank_diagnostic = summarize_spectrum(spectrum, direction_layer_used + 1)
+        rank_used = min(rank_diagnostic["rank_energy_90"], args.rank_cap)
+        # The decision as a record: the diagnosis, the cap that produced the stored rank, and the
+        # gap between the two (issue #11).
+        rank_diagnostic = {**rank_diagnostic, "cap": args.rank_cap, "rank_used": rank_used,
+                           "divergence": rank_used != rank_diagnostic["rank_energy_90"]}
+        print(f"rank auto: r90={rank_diagnostic['rank_energy_90']} "
+              f"(effective_rank {rank_diagnostic['effective_rank']}) at layer "
+              f"{direction_layer_used + 1} -> stored rank {rank_used} (cap {args.rank_cap})")
+
     basis_source = "dom"
-    if args.rank > 1:
+    if rank_used > 1:
         from .extract.direction import orthogonalize_subspace, subspace_basis
 
         basis = subspace_basis(harmful_states[direction_layer_used + 1],
-                               harmless_states[direction_layer_used + 1], args.rank)
+                               harmless_states[direction_layer_used + 1], rank_used)
         direction = orthogonalize_subspace(basis, harmless_mean)
         basis_source = "svd"
-        print(f"subspace basis: rank={args.rank} (SVD of centered difference samples)")
+        print(f"subspace basis: rank={rank_used} (SVD of centered difference samples)")
 
     geometry = {
         "direction_layer_used": selected_layer,
-        "rank": int(args.rank),
+        # What was asked for and what was stored. With `auto` the two can differ from the
+        # recommendation, and the recommendation is recorded next to them so the divergence is
+        # readable after the run (issue #11).
+        "rank_requested": rank_requested,
+        "rank": rank_used,
+        "rank_auto": rank_diagnostic,
         "basis_source": basis_source,
         "layer_selection": selection_scores,
         "layer_selection_decision": selection_summary,
@@ -256,10 +282,16 @@ def cmd_extract(args: argparse.Namespace) -> int:
 
     # Subspace spectrum diagnosis: is rank-1 enough, and if not, what rank?
     if args.spectrum:
-        from .extract.spectrum import difference_spectrum, plot_spectrum, save_spectrum, summarize_spectrum
+        from .extract.spectrum import plot_spectrum, save_spectrum, summarize_spectrum
 
-        spectrum = difference_spectrum(harmful_states, harmless_states)
-        summary = summarize_spectrum(spectrum, direction_layer_used + 1)
+        # `--rank auto` already computed the spectrum for its decision; the diagnosis is the same
+        # numbers, so it is not recomputed, and the recorded summary is the one the rank followed
+        # (issue #11).
+        if spectrum is None:
+            from .extract.spectrum import difference_spectrum
+
+            spectrum = difference_spectrum(harmful_states, harmless_states)
+        summary = rank_diagnostic or summarize_spectrum(spectrum, direction_layer_used + 1)
         plot_spectrum(spectrum, run_dir / "diagnostics" / "spectrum.png",
                       layer=direction_layer_used + 1)
         save_spectrum(spectrum, summary, run_dir)
@@ -290,6 +322,9 @@ def cmd_extract(args: argparse.Namespace) -> int:
         # The layer the selection chose and the margin rule it used (issue #19): the
         # per-layer scores alone do not show whether the choice was decidable.
         layer_selection=selection_summary,
+        # What the diagnosis recommended and what was stored (issue #11): the run is only readable
+        # after the fact if the gap between r90 and the stored rank is recorded next to both.
+        rank_requested=rank_requested, rank_used=rank_used, rank_diagnostic=rank_diagnostic,
     )
     print(f"direction extracted (layer {selected_layer}, B-1 kept {filter_stats['kept']}/{filter_stats['total']})")
     return 0
@@ -389,10 +424,14 @@ def cmd_edit(args: argparse.Namespace) -> int:
             for name, s in stage2_stats[kind].items():
                 edit_stats[kind][name] = s
         result = result2  # overall metrics: stage 2's KL/refusal vs the original base
-    elif args.rank > 1 and direction.dim() == 2:
+    elif direction.dim() == 2:
         search = _make_search()
-        # Rank selection over the stored subspace basis (案A).
-        result = search.run_rank_search(direction, base_model, max_rank=args.rank,
+        # Rank selection over the stored subspace basis (案A). The range is the rank extract
+        # stored — with `extract --rank auto` that is the diagnosis's r90 — not the number the
+        # caller happened to pass; `--rank` only caps it (issue #11).
+        stored = direction.shape[0]
+        max_rank = min(args.rank, stored) if args.rank > 1 else stored
+        result = search.run_rank_search(direction, base_model, max_rank=max_rank,
                                         alpha_max=args.alpha_max, iterations=args.iterations)
         edit_direction = direction[: result["rank"]]
     elif args.shape_trials > 0:
@@ -976,8 +1015,16 @@ def build_parser() -> argparse.ArgumentParser:
                         "choice and the fixed 0.6L layer is kept (issue #19)")
     p.add_argument("--spectrum", action="store_true",
                    help="diagnose the refusal-subspace spectrum (rank-1 sufficiency) and plot it")
-    p.add_argument("--rank", type=int, default=1,
-                   help="refusal-subspace rank: >1 stores an SVD basis (rank, hidden) instead of the rank-1 DoM direction")
+    def rank_value(value: str):
+        return "auto" if value == "auto" else int(value)
+
+    p.add_argument("--rank", type=rank_value, default=1,
+                   help="refusal-subspace rank: >1 stores an SVD basis (rank, hidden) instead of the "
+                        "rank-1 DoM direction. 'auto' stores the spectrum's r90 at the direction "
+                        "layer under --rank-cap, so the stored basis is the width the diagnosis "
+                        "recommends (issue #11)")
+    p.add_argument("--rank-cap", type=int, default=16,
+                   help="cap applied to --rank auto's r90 recommendation (issue #11)")
     p.add_argument("--taxonomy-split", action="store_true",
                    help="also estimate a deflection direction from deflection-classified contrast samples (案B)")
     p.add_argument("--capability-anchor", action="store_true",
@@ -1029,7 +1076,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-new-tokens", type=int, default=48)
     p.add_argument("--batch-size", type=int, default=8)
     p.add_argument("--rank", type=int, default=1,
-                   help=">1 selects the subspace rank automatically over the stored basis (top-r vectors, r = 1..N)")
+                   help="rank-search cap. The search runs over the rank extract stored (with "
+                        "extract --rank auto that is the diagnosis's r90), so the range is the "
+                        "stored basis and not the number passed here; a smaller value caps it "
+                        "(issue #11)")
     p.add_argument("--taxonomy-split", action="store_true",
                    help="two-stage removal: deflection direction applied after the refusal direction (requires extract --taxonomy-split)")
     p.add_argument("--save", action="store_true", help="persist edited weights to runs/<run>/artifacts/")

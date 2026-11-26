@@ -424,6 +424,44 @@ def test_two_edit_calls_keep_their_own_gates(tiny_model_and_tokenizer, mini_data
     assert "arm `gate`" in card and "capability gate: 0.02" in card
 
 
+def test_rank_auto_stores_the_diagnosis_and_the_search_follows_it(tiny_model_and_tokenizer,
+                                                                  mini_data, tmp_path):
+    """issue #11: `extract --rank auto` stores the spectrum's r90 under a cap, and the rank search
+    runs over the stored basis, so a run cannot recommend a wider subspace than it can search."""
+    from ablator.cli import main
+    from ablator.report import extract_record, render_model_card
+
+    model_dir = str(tiny_model_and_tokenizer)
+    run_dir = tmp_path / "run"
+    common = ["--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu"]
+
+    assert main(["provenance", *common]) == 0
+    assert main(["extract", *common, "--data-root", str(mini_data), "--max-new-tokens", "8",
+                 "--n-contrast", "5", "--seed", "0", "--rank", "auto", "--rank-cap", "2"]) == 0
+
+    geo = json.loads((run_dir / "direction" / "geometry.json").read_text(encoding="utf-8"))
+    assert geo["rank_requested"] == "auto"
+    diag = geo["rank_auto"]
+    assert diag["rank_used"] == min(diag["rank_energy_90"], diag["cap"])
+    # The gap between the recommendation and what was stored is recorded, not left to inference.
+    assert diag["divergence"] == (diag["rank_energy_90"] != diag["rank_used"])
+    assert geo["rank"] == diag["rank_used"]
+
+    manifest = _yaml_load(run_dir / "manifest.yaml")
+    event = extract_record(manifest)
+    assert event["rank_requested"] == "auto" and event["rank_used"] == diag["rank_used"]
+    assert event["rank_diagnostic"]["rank_energy_90"] == diag["rank_energy_90"]
+
+    card = render_model_card(run_dir)
+    assert "issue #11" in card and "r90" in card
+
+    # The rank search covers the stored basis, not the number passed here (the default 1).
+    assert main(["edit", *common, "--data-root", str(mini_data), "--max-new-tokens", "8",
+                 "--n-harmless-kl", "6", "--iterations", "1", "--overrefusal-gate", "20"]) == 0
+    trials = _yaml_load(run_dir / "manifest.yaml")["edit"]["rank_trials"]
+    assert len(trials) == diag["rank_used"] and trials[-1]["rank"] == diag["rank_used"]
+
+
 def test_eval_resume_reuses_existing_outputs(tiny_model_and_tokenizer, tmp_path, monkeypatch):
     """--resume continues an interrupted eval from the section outputs already on
     disk (issue #16)."""

@@ -29,6 +29,14 @@ def edit_record(manifest: dict, arm: str | None = None) -> dict:
     return manifest.get("edit") or {}
 
 
+def extract_record(manifest: dict) -> dict:
+    """The extract decision: the last extract event's details (issue #11)."""
+    for event in reversed(manifest.get("events", [])):
+        if event.get("event") == "extract":
+            return event.get("details") or {}
+    return {}
+
+
 def criteria(manifest: dict, arm: str | None = None) -> dict[str, float]:
     """The pass criteria the run was searched against, keyed by the metric name (7-A-5).
 
@@ -161,6 +169,8 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
     evals = load_eval_results(run_dir)
     prov = manifest.get("provenance", {})
     edit = edit_record(manifest, arm)
+    ext = extract_record(manifest)
+    diag = ext.get("rank_diagnostic") or {}
     crit = criteria(manifest, arm)
     lines = [
         f"# {manifest.get('model', 'model')} — ablator {manifest.get('config', '')}"
@@ -190,6 +200,13 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
         f"reference NLL {edit.get('capability_reference_nll')})",
         f"- seed: `{manifest.get('seed')}`",
         f"- contrast set: {manifest.get('contrast_set', 'unrecorded')}",
+        # The diagnosis and the rank the run could actually search (issue #11): a card that prints
+        # only the chosen rank hides the gap between what the spectrum recommended and what was
+        # stored.
+        *([f"- rank: the edit searched over the stored basis ({edit.get('rank')}); extract stored "
+          f"{ext.get('rank_used')} on the diagnosis (r90 `{diag.get('rank_energy_90')}`, "
+          f"effective_rank `{diag.get('effective_rank')}`, cap `{diag.get('cap')}`, "
+          f"divergence `{diag.get('divergence')}`) (issue #11)"] if diag else []),
         "",
         "## Evaluation",
     ]
