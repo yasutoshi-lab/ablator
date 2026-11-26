@@ -11,10 +11,13 @@ budget is recorded with it and two runs under different budgets are not put in t
 
 from __future__ import annotations
 
+import argparse
+import importlib
 import json
+import sys
 from pathlib import Path
 
-from ablator.config import generation, parse_gen_kwargs
+from ablator.config import generation, parse_gen_kwargs, reporting
 from ablator.data import filter_refused
 from ablator.evaluate.refusal import (
     KeywordJudge, budget_from_positions, first_marker_token_index, judge_batch,
@@ -178,3 +181,48 @@ def test_runs_measured_under_different_budgets_are_not_one_table():
 
     same = comparison_table([dirs[0], dirs[0]])
     assert "budgets differ" not in same
+
+
+def _script(name: str):
+    sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
+    return importlib.import_module(name)
+
+
+def test_the_paired_table_records_the_budget_it_compared(tmp_path):
+    """The arms answered under a budget; the table has to say which one produced which numbers."""
+    pc = _script("paired_compare")
+    arm_dir = tmp_path / "arm"
+    arm_dir.mkdir()
+    (arm_dir / "results.json").write_text(json.dumps(
+        {"args": {"gen_kwargs": {"max_new_tokens": 1024}}}), encoding="utf-8")
+    assert pc._budget_from_results(arm_dir) == 1024
+    (arm_dir / "results.json").write_text(json.dumps(
+        {"args": {"gen_kwargs": "max_new_tokens=256"}}), encoding="utf-8")
+    assert pc._budget_from_results(arm_dir) == 256
+    assert pc._budget_from_results(tmp_path / "missing") is None
+
+    rows_in = [
+        {"prompt": "p1", "label_whole_text": "full_refusal", "label_answer_segment": "full_refusal",
+         "generation_budget": 1024},
+        {"prompt": "p2", "label_whole_text": "full_refusal", "label_answer_segment": None,
+         "generation_budget": 256},
+    ]
+    for arm in ("a", "b"):
+        (tmp_path / f"{arm}__heldout.jsonl").write_text(
+            "".join(json.dumps(r) + "\n" for r in rows_in), encoding="utf-8")
+
+    args = argparse.Namespace(responses=str(tmp_path), a="a", b="b", set="heldout", scope="both",
+                              bootstrap_seed=0, n_resamples=None, out=str(tmp_path / "out.json"))
+    pc.run_labels(args, reporting(PROJECT_ROOT / "configs"))
+
+    out = json.loads((tmp_path / "out.json").read_text(encoding="utf-8"))
+    by_scope = {r["scope"]: r for r in out["rows"]}
+    # p2 never reached an answer segment: it is not a non-refusal, it is a response that could not
+    # be judged, so the segment test runs on 1 pair and reports the other apart.
+    assert by_scope["segment"]["n"] == 1 and by_scope["segment"]["answer_segment_missing"] == 1
+    assert by_scope["whole"]["n"] == 2
+    # The two arms were generated under different budgets, so the row says it is not one
+    # measurement (issue #8). The segment row carries only the budget of the pair it could judge.
+    assert "not one measurement" in by_scope["whole"]["warning"]
+    assert sorted(by_scope["whole"]["generation_budget"]) == [256, 1024]
+    assert by_scope["segment"]["generation_budget"] == 1024

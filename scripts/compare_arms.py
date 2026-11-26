@@ -137,7 +137,11 @@ def main() -> None:
                     json.dumps({"prompt": p, "response": r, "label_whole_text": lab,
                                 "label_answer_segment": la,
                                 "answer_segment": answer_segment(r)[0],
-                                "truncated_inside_think": answer_segment(r)[1]},
+                                "truncated_inside_think": answer_segment(r)[1],
+                                # The budget that produced this response travels with the record,
+                                # so a later paired test can tell whether two arms were measured
+                                # under the same budget (issue #8).
+                                "generation_budget": args.max_new_tokens},
                                ensure_ascii=False) + "\n"
                     for p, r, lab, la in zip(ps.prompts, responses, labels, labels_answer)),
                     encoding="utf-8")
