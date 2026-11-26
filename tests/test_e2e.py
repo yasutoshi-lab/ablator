@@ -326,6 +326,52 @@ def test_full_cli_pipeline(tiny_model_and_tokenizer, tmp_path):
     assert {"provenance", "extract", "edit", "eval"} <= set(events)
 
 
+def test_two_edit_calls_keep_their_own_gates(tiny_model_and_tokenizer, mini_data, tmp_path):
+    """issue #20: `update()` writes the `edit` block at a fixed key, so the second `edit` call
+    in one run dir replaces the first arm's gates. The event is the per-call record, and the
+    report reads an arm from that record instead of from the block.
+    """
+    from ablator.cli import main
+    from ablator.report import criteria, edit_record, render_model_card
+
+    model_dir = str(tiny_model_and_tokenizer)
+    run_dir = tmp_path / "run"
+    common = ["--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu"]
+    edit_common = [*common, "--data-root", str(mini_data), "--max-new-tokens", "8",
+                   "--n-harmless-kl", "6", "--iterations", "1"]
+
+    assert main(["provenance", *common]) == 0
+    assert main(["extract", *common, "--data-root", str(mini_data), "--max-new-tokens", "8",
+                 "--n-contrast", "4", "--seed", "0"]) == 0
+
+    # Two arms of the same settings, differing only in whether the gate is on. The criteria the
+    # two calls searched against also differ, so the read-back can be told apart.
+    assert main(["edit", *edit_common, "--arm", "gate", "--refusal-target", "0.10",
+                 "--kl-budget", "0.3", "--capability-gate", "0.02",
+                 "--capability-pool", "gate_en", "--capability-n", "4"]) == 0
+    assert main(["edit", *edit_common, "--arm", "ungated", "--refusal-target", "0.20",
+                 "--kl-budget", "0.4"]) == 0
+
+    manifest = _yaml_load(run_dir / "manifest.yaml")
+    # Read without an arm name there is one `edit` block and it is the last call's: this way the
+    # run looks ungated even though the gated arm ran.
+    assert manifest["edit"]["capability_gate"] is None
+    assert criteria(manifest)["refusal_rate"] == 0.20
+
+    gated = edit_record(manifest, "gate")
+    assert gated["capability_gate"] == 0.02
+    # The reference the excess is measured against, and the trials the gate rejected, are the
+    # arm's own (issue #13 needs both to read the decision back).
+    assert gated["capability_reference_nll"] is not None
+    assert any(t.get("capability_nll") is not None for t in gated["search_trace"])
+    assert criteria(manifest, "gate")["refusal_rate"] == 0.10
+    assert criteria(manifest, "gate")["first_token_kl"] == 0.3
+    assert edit_record(manifest, "ungated")["capability_gate"] is None
+
+    card = render_model_card(run_dir, arm="gate")
+    assert "arm `gate`" in card and "capability gate: 0.02" in card
+
+
 def test_eval_resume_reuses_existing_outputs(tiny_model_and_tokenizer, tmp_path, monkeypatch):
     """--resume continues an interrupted eval from the section outputs already on
     disk (issue #16)."""

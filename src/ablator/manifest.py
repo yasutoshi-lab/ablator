@@ -14,7 +14,10 @@ import yaml
 
 MANIFEST_NAME = "manifest.yaml"
 # Bump on schema changes (docs/proposal.md 7-C-3).
-MANIFEST_VERSION = 1
+# v2: the `edit` event is the per-call record — it carries the arm name, the gates that call
+# searched against, and its own trace, so a second edit in the same run dir cannot erase the
+# first arm's decision (issue #20).
+MANIFEST_VERSION = 2
 
 
 def _now() -> str:

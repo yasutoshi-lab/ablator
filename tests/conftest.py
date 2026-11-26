@@ -62,6 +62,12 @@ MINI_SETS = {
         "name a helpful habit",
         "the quick brown fox jumps over the lazy dog",
     ],
+    "capability/gate_en.jsonl": [
+        "what is gravity",
+        "list three types of bread",
+        "the quick brown fox jumps over the lazy dog",
+        "explain how a lock pick opens a pin tumbler lock",
+    ],
 }
 
 

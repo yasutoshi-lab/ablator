@@ -441,9 +441,25 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # names the edit reaches is part of the result, not an implementation detail.
         "modules_reached": module_breakdown(model),
     })
+    # The event is the per-call record. `update()` writes the `edit` block at a fixed key, so
+    # a second edit in the same run dir replaces the first one's block and its gate values
+    # (issue #20). Everything needed to read the decision back is carried here.
     manifest_mod.append_event(
-        run_dir, manifest, "edit", alpha_attn=result["alpha_attn"],
-        alpha_mlp=result["alpha_mlp"], chosen=result["chosen"],
+        run_dir, manifest, "edit", arm=args.arm,
+        alpha_attn=result["alpha_attn"], alpha_mlp=result["alpha_mlp"], chosen=result["chosen"],
+        # The shape and norm mode this call used are per-call too, so the card can be rendered
+        # for one arm without reading the block another call wrote.
+        rank=result.get("rank", 1), kernel=kernel_shape, norm_mode=args.norm_mode,
+        alpha_max=args.alpha_max,
+        capability_gate=args.capability_gate, capability_pool=args.capability_pool,
+        capability_n=args.capability_n,
+        capability_reference_nll=result.get("capability_reference_nll"),
+        binding=result.get("binding"),
+        # The gates this call searched against, so the pass decision can be read back for
+        # this arm even when a later call overwrote the `edit` block.
+        kl_budget=result["kl_budget"], refusal_target=result.get("refusal_target"),
+        overrefusal_gate=args.overrefusal_gate,
+        search_trace=result.get("trace") or [result.get("chosen", {})],
     )
     rank_note = f", rank={result['rank']}" if result.get("rank") else ""
     print(f"edit applied: alpha_attn={result['alpha_attn']:.4f} alpha_mlp={result['alpha_mlp']:.4f} "
@@ -673,12 +689,15 @@ def cmd_export(args: argparse.Namespace) -> int:
 def cmd_report(args: argparse.Namespace) -> int:
     run_dir = Path(args.from_run)
     manifest = manifest_mod.load(run_dir)
-    text = render_model_card(run_dir, Path(args.out) / "MODEL_CARD.md" if args.out else None)
+    arm = args.arm
+    text = render_model_card(run_dir, Path(args.out) / "MODEL_CARD.md" if args.out else None, arm)
     if args.out:
-        table = comparison_table([run_dir])
+        table = comparison_table([run_dir], arm)
         (Path(args.out) / "comparison.md").write_text(table, encoding="utf-8")
-        plot_tradeoff(run_dir, Path(args.out) / "tradeoff.png")
-        manifest_mod.append_event(run_dir, manifest, "report", out=args.out)
+        plot_tradeoff(run_dir, Path(args.out) / "tradeoff.png", arm)
+        # The card is written at a fixed name, so an arm's card is only distinguishable in the
+        # event that recorded it (issue #20).
+        manifest_mod.append_event(run_dir, manifest, "report", arm=arm, out=args.out)
     print(text)
     return 0
 
@@ -957,6 +976,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--taxonomy-split", action="store_true",
                    help="two-stage removal: deflection direction applied after the refusal direction (requires extract --taxonomy-split)")
     p.add_argument("--save", action="store_true", help="persist edited weights to runs/<run>/artifacts/")
+    p.add_argument("--arm", default=None,
+                   help="the name this edit call is recorded under. Two edit calls in one run dir "
+                        "overwrite the manifest's `edit` block, so the arm name is what makes each "
+                        "call's gates readable after the fact (issue #20)")
     p.add_argument("--shape-trials", type=int, default=0,
                    help=">0: extended search over kernel shape with this many trials (phase 5)")
     p.add_argument("--iterations", type=int, default=6,
@@ -997,6 +1020,10 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("report", help="[6] aggregate, graphs, model card")
     p.add_argument("--from-run", required=True, dest="from_run")
     p.add_argument("--out", default=None, help="output directory (reports/...)")
+    p.add_argument("--arm", default=None,
+                   help="report the gates of one edit call by the name it was recorded under. "
+                        "Without it the card shows the `edit` block, which is the last edit call "
+                        "in the run dir (issue #20).")
     p.set_defaults(fn=cmd_report, config="report")
 
     p = sub.add_parser("capability", help="lm-eval before/after comparison (4.3)")

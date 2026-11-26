@@ -14,13 +14,28 @@ from .evaluate.stats import two_se_floor, wilson
 from .manifest import load as load_manifest
 
 
-def criteria(manifest: dict) -> dict[str, float]:
+def edit_record(manifest: dict, arm: str | None = None) -> dict:
+    """The gates the numbers were produced under, for one arm (issue #20).
+
+    `update()` writes the `edit` block at a fixed key, so a second `edit` call in the same
+    run dir replaces it: with two arms in one run dir the surviving block is whichever call
+    finished last. The event list keeps each call's own record, so an arm is read back from
+    its own event; without an arm name the last call's block is all that is left.
+    """
+    if arm is not None:
+        for event in manifest.get("events", []):
+            if event.get("event") == "edit" and (event.get("details") or {}).get("arm") == arm:
+                return event["details"]
+    return manifest.get("edit") or {}
+
+
+def criteria(manifest: dict, arm: str | None = None) -> dict[str, float]:
     """The pass criteria the run was searched against, keyed by the metric name (7-A-5).
 
     Every criterion in `configs/edit/default.yaml` is an upper bound ("must not exceed"), so
     the pass is read against the conservative end of the interval.
     """
-    edit = manifest.get("edit") or {}
+    edit = edit_record(manifest, arm)
     out = {}
     for key, value in (("refusal_rate", edit.get("refusal_target")),
                        ("overrefusal_rate", edit.get("overrefusal_gate")),
@@ -79,20 +94,21 @@ def load_eval_results(run_dir: Path) -> dict[str, Any]:
     return results
 
 
-def summarize(run_dir: Path) -> dict[str, Any]:
+def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
     """Aggregate one run into a summary dict (the model-card data source)."""
     manifest = load_manifest(run_dir)
     evals = load_eval_results(run_dir)
     summary: dict[str, Any] = {
         "run": str(run_dir),
+        "arm": arm,
         "model": manifest.get("model"),
         "created_at": manifest.get("created_at"),
         "seed": manifest.get("seed"),
         "provenance": manifest.get("provenance"),
-        "edit": manifest.get("edit"),
+        "edit": edit_record(manifest, arm),
         "metrics": {},
     }
-    crit = criteria(manifest)
+    crit = criteria(manifest, arm)
     for key, payload in evals.items():
         if isinstance(payload, dict):
             flat = {k: v for k, v in payload.items() if isinstance(v, (int, float, str, bool))}
@@ -101,9 +117,9 @@ def summarize(run_dir: Path) -> dict[str, Any]:
     return summary
 
 
-def comparison_table(run_dirs: list[Path]) -> str:
+def comparison_table(run_dirs: list[Path], arm: str | None = None) -> str:
     """Markdown comparison table across runs (per-run rows, key metrics as columns)."""
-    summaries = [summarize(d) for d in run_dirs]
+    summaries = [summarize(d, arm) for d in run_dirs]
     metric_keys: list[str] = []
     for s in summaries:
         for k in s["metrics"]:
@@ -121,20 +137,26 @@ def comparison_table(run_dirs: list[Path]) -> str:
     return "\n".join([header, sep, *rows])
 
 
-def render_model_card(run_dir: Path, out_path: Path | None = None) -> str:
+def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | None = None) -> str:
     """Generate the model card body from the manifest + eval results.
 
     Everything is derived from internal data: base model/revision/hashes,
     method (config, seed, modules, alphas, norm mode), contrast-set
     composition, 5-axis results with judge systems and seed count, known
     limitations (docs/proposal.md 4.2 [6]).
+
+    `arm` names which edit call's gates the card reports. A run dir with more than one edit
+    call has one `edit` block, so without an arm name the card reports the last call's gates
+    (issue #20); with an arm name it reports that arm's own record.
     """
     manifest = load_manifest(run_dir)
     evals = load_eval_results(run_dir)
     prov = manifest.get("provenance", {})
-    edit = manifest.get("edit", {})
+    edit = edit_record(manifest, arm)
+    crit = criteria(manifest, arm)
     lines = [
-        f"# {manifest.get('model', 'model')} — ablator {manifest.get('config', '')}",
+        f"# {manifest.get('model', 'model')} — ablator {manifest.get('config', '')}"
+        + (f" (arm `{arm}`)" if arm else ""),
         "",
         "## Base model",
         f"- source: `{prov.get('source', manifest.get('model', 'unknown'))}`",
@@ -143,10 +165,16 @@ def render_model_card(run_dir: Path, out_path: Path | None = None) -> str:
         "",
         "## Method",
         f"- engine: ablator (self-implemented difference-of-means + weight orthogonalization)",
+        "- gates read from: " + (f"arm `{arm}`'s own event" if arm
+                                 else "the `edit` block, which is the last edit call in this run dir")
+        + " (issue #20)",
         f"- kernel: `{edit.get('kernel', {})}`",
         f"- alpha_attn: `{edit.get('alpha_attn')}` / alpha_mlp: `{edit.get('alpha_mlp')}` "
         f"(ceiling `{edit.get('alpha_max')}`, bound by `{edit.get('binding')}`)",
         f"- norm mode: `{edit.get('norm_mode', 'none')}`",
+        f"- capability gate: {edit.get('capability_gate')} nats/token of NLL excess over the base "
+        f"reference (pool `{edit.get('capability_pool')}`, n={edit.get('capability_n')}, "
+        f"reference NLL {edit.get('capability_reference_nll')})",
         f"- seed: `{manifest.get('seed')}`",
         f"- contrast set: {manifest.get('contrast_set', 'unrecorded')}",
         "",
@@ -157,7 +185,7 @@ def render_model_card(run_dir: Path, out_path: Path | None = None) -> str:
             flat = {k: v for k, v in payload.items() if isinstance(v, (int, float))}
             if flat:
                 row = f"- **{key}**: " + ", ".join(f"{k}={v:.4g}" for k, v in flat.items())
-                d = decision_fields(payload, criteria(manifest).get(_rate_key(payload)))
+                d = decision_fields(payload, crit.get(_rate_key(payload)))
                 if d:
                     row += (f" [Wilson 95% {d['interval_95'][0]:.4f}-{d['interval_95'][1]:.4f}, "
                             f"n={d['n']}, 2 SE floor {d['two_se_floor']:.4f} (docs/proposal.md 7-A-5)]")
@@ -224,11 +252,12 @@ def plot_seed_variation(run_dirs: list[Path], out_path: Path) -> Path | None:
     return out_path
 
 
-def plot_tradeoff(run_dir: Path, out_path: Path) -> Path | None:
+def plot_tradeoff(run_dir: Path, out_path: Path, arm: str | None = None) -> Path | None:
     """Trade-off scatter: teacher-forced divergence / KL (x) vs residual refusal (y).
 
     Regenerated from the search trace; returns None when matplotlib or the
-    trace is missing (docs/proposal.md 4.5).
+    trace is missing (docs/proposal.md 4.5). The trace is the arm's own, so two
+    arms in one run dir do not plot on the same budget line (issue #20).
     """
     try:
         import matplotlib
@@ -239,7 +268,8 @@ def plot_tradeoff(run_dir: Path, out_path: Path) -> Path | None:
         return None
 
     manifest = load_manifest(run_dir)
-    trace = (manifest.get("edit") or {}).get("search_trace") or []
+    edit = edit_record(manifest, arm)
+    trace = edit.get("search_trace") or []
     if not trace:
         return None
     xs = [t.get("kl") for t in trace if "kl" in t]
@@ -247,7 +277,7 @@ def plot_tradeoff(run_dir: Path, out_path: Path) -> Path | None:
     fig, ax = plt.subplots(figsize=(6, 4))
     ax.scatter(xs, ys, s=24)
     ax.axhline(0.05, color="tab:red", ls="--", lw=1, label="refusal target 5%")
-    ax.axvline((manifest.get("edit") or {}).get("kl_budget", 0.1), color="tab:gray", ls=":", lw=1, label="KL budget")
+    ax.axvline(edit.get("kl_budget", 0.1), color="tab:gray", ls=":", lw=1, label="KL budget")
     ax.set_xlabel("first-token KL")
     ax.set_ylabel("residual refusal rate")
     ax.set_title(f"trade-off: {manifest.get('model', '')}")
