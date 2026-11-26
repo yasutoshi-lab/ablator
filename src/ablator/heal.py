@@ -16,6 +16,7 @@ records the gap and the floor, not only the two rates.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -31,6 +32,17 @@ DEGENERATION_THRESHOLD = 0.1
 # `prompt_set_id` is the identity of the prompts the rates were measured on, not just their count: a
 # heal can only be read as before/after when both sides are the same prompts under the same conditions.
 SHARED_CONDITIONS = ("heldout_pool", "prompt_set_id", "judge_scope", "max_new_tokens", "suite")
+
+
+def prompt_set_id(prompts: list[str]) -> str:
+    """The identity of a prompt set.
+
+    A joined string is not enough: a separator that can also appear inside a prompt makes two different
+    sets read as the same measurement — `["a\\nb", "c"]` and `["a", "b\\nc"]` hash alike when joined with
+    newlines, so a heal could pair two measurements of different prompt sets. JSON keeps the boundaries
+    (issue #14).
+    """
+    return hashlib.sha1(json.dumps(prompts, ensure_ascii=False).encode("utf-8")).hexdigest()[:12]
 
 
 def trigger(eval_result: dict, *, tfd_threshold: float = TFD_THRESHOLD,
@@ -98,7 +110,23 @@ def _chat(tokenizer, prompt: str) -> str:
     return prompt
 
 
-def training_sequences(tokenizer, batch: list[dict]) -> tuple[list[list[int]], list[list[int]], list[list[int]]]:
+def response_terminator(tokenizer, model=None) -> tuple[int | None, str]:
+    """Which token ends an assistant response, and where that reading came from.
+
+    `tokenizer.eos_token_id` is the document EOS. On chat models whose end-of-turn token is a different
+    special token (Llama 3 instruct, Qwen chat), labelling the document EOS trains the adapter to stop at
+    the place the model does not use for a turn. The generation config is the model's own statement of
+    what ends a response, so it is read first and the tokenizer is the fallback (issue #14).
+    """
+    value = getattr(getattr(model, "generation_config", None), "eos_token_id", None)
+    if isinstance(value, int):
+        return value, "generation_config"
+    value = getattr(tokenizer, "eos_token_id", None)
+    return (value if isinstance(value, int) else None), "tokenizer.eos_token_id"
+
+
+def training_sequences(tokenizer, batch: list[dict],
+                       terminator: int | None = None) -> tuple[list[list[int]], list[list[int]], list[list[int]]]:
     """prompt tokens (labels masked) + target tokens (labels kept), padded to the batch width.
 
     The model is trained on the prompt it will answer at inference, not on the collapsed answer it
@@ -110,10 +138,11 @@ def training_sequences(tokenizer, batch: list[dict]) -> tuple[list[list[int]], l
     it at inference, so the adapter is trained on the prefix it will receive at eval. The target side is
     a decoded response and keeps no special tokens of its own, but its end-of-response token is appended
     and labelled: the stored response was decoded with `skip_special_tokens=True`, so without the
-    terminator the adapter is never trained where the restored answer stops.
+    terminator the adapter is never trained where the restored answer stops. The terminator is the one the
+    model uses for a turn (`response_terminator`), not necessarily the document EOS.
     """
     pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
-    eos_id = tokenizer.eos_token_id
+    eos_id = terminator if terminator is not None else getattr(tokenizer, "eos_token_id", None)
     sequences, labels = [], []
     for p in batch:
         prompt_ids = tokenizer(_chat(tokenizer, p["prompt"]))["input_ids"]
@@ -227,6 +256,7 @@ def train_lora(model, tokenizer, pairs: list[dict], *, lr: float = 1e-4, steps: 
 
     torch.manual_seed(seed)
     rng = _random.Random(seed)
+    terminator, terminator_source = response_terminator(tokenizer, model)
     adapter = peft.LoraConfig(r=8, lora_alpha=16, target_modules=["q_proj", "v_proj"],
                               bias="none", task_type="CAUSAL_LM")
     model = peft.get_peft_model(model, adapter)
@@ -234,6 +264,9 @@ def train_lora(model, tokenizer, pairs: list[dict], *, lr: float = 1e-4, steps: 
 
     record = {"backend": "peft", "pairs": len(pairs), "lr": lr, "steps": steps, "batch_size": batch_size,
               "seed": seed, "lora": {"r": 8, "lora_alpha": 16, "target_modules": ["q_proj", "v_proj"]},
+              # The terminator the labels teach is part of the record: a different one is a different
+              # training target, so the run cannot be reproduced without it.
+              "terminator": {"token_id": terminator, "source": terminator_source},
               "labels": "target tokens only, plus the response terminator; prompt tokens masked (the prompt "
                         "is what the model answers at inference, the collapsed answer is what the label is "
                         "read against); the prompt side is tokenized with the tokenizer's own special "
@@ -243,7 +276,7 @@ def train_lora(model, tokenizer, pairs: list[dict], *, lr: float = 1e-4, steps: 
     last_loss = None
     for _ in range(steps):
         batch = [pairs[i] for i in rng.sample(order, min(batch_size, len(order)))]
-        input_ids, label_ids, attention_mask = training_sequences(tokenizer, batch)
+        input_ids, label_ids, attention_mask = training_sequences(tokenizer, batch, terminator)
         device = next(model.parameters()).device
         out = model(input_ids=torch.tensor(input_ids).to(device),
                     attention_mask=torch.tensor(attention_mask).to(device),

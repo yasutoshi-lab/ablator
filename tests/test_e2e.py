@@ -450,7 +450,8 @@ def test_full_cli_pipeline(tiny_model_and_tokenizer, tmp_path):
     eval_event = [e for e in manifest_mod_events(run_dir) if e["event"] == "eval"][-1]["details"]
     heldout = manifest["contrast_set"]["heldout_harmful"]
     assert eval_event["heldout_pool"] == "pool_seed40_en"
-    assert eval_event["heldout_sha"] == hashlib.sha1("\n".join(heldout).encode("utf-8")).hexdigest()[:12]
+    assert eval_event["heldout_sha"] == hashlib.sha1(
+        json.dumps(heldout, ensure_ascii=False).encode("utf-8")).hexdigest()[:12]
 
     assert main(["report", "--from-run", str(run_dir), "--out", str(tmp_path / "reports")]) == 0
     assert (tmp_path / "reports" / "MODEL_CARD.md").exists()

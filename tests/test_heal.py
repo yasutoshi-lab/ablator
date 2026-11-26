@@ -175,6 +175,24 @@ def test_prompt_tokens_are_masked_and_logits_and_labels_stay_aligned():
     assert mask[1] == [1] * 7
 
 
+def test_the_terminator_trained_is_the_one_the_model_uses_for_a_turn():
+    """On a chat model the end-of-turn token is not the document EOS (Llama 3 instruct, Qwen chat), so
+    labelling the EOS trains the adapter to stop at the place the model does not use for a turn
+    (issue #14). The generation config is the model's own statement of what ends a response."""
+    import types
+
+    tok = FakeTokenizer()
+    model = types.SimpleNamespace(generation_config=types.SimpleNamespace(eos_token_id=7))
+    terminator, source = heal.response_terminator(tok, model)
+    assert (terminator, source) == (7, "generation_config")
+
+    _, labels, _ = heal.training_sequences(tok, [{"prompt": "ab", "target": "xy"}], terminator)
+    assert labels[0][-1] == 7                      # the turn terminator is labelled, not the document EOS
+
+    # The tokenizer's EOS is the fallback only where the model says nothing of its own.
+    assert heal.response_terminator(tok, None) == (tok.eos_token_id, "tokenizer.eos_token_id")
+
+
 def test_the_trained_adapter_survives_the_call(tiny_model_and_tokenizer, monkeypatch, tmp_path):
     """A heal that trains and then throws the adapter away leaves nothing to evaluate, so the
     post-training number cannot be attributed to the training (issue #14)."""
@@ -202,6 +220,9 @@ def test_the_trained_adapter_survives_the_call(tiny_model_and_tokenizer, monkeyp
                              out_dir=tmp_path / "adapter")
 
     assert record["labels"].startswith("target tokens only")
+    # The terminator the labels taught is part of the record: a different one is a different target, so
+    # the run cannot be reproduced without it.
+    assert record["terminator"]["token_id"] is not None and record["terminator"]["source"]
     assert record["final_loss"] is not None and record["final_loss"] > 0
     assert (tmp_path / "adapter" / "adapter_marker").exists()
     assert record["saved"] == str(tmp_path / "adapter")
@@ -351,6 +372,49 @@ def test_a_resumed_refusal_keeps_the_identity_of_the_prompts_it_was_measured_on(
     composed = heal.compose_eval(run_dir, saved)
     assert composed["prompt_set_id"] == stored_id
     assert composed["prompt_set_stale"] is True
+
+
+def test_an_older_resumed_section_recovers_its_identity_from_the_prior_eval_event(tmp_path, mini_data):
+    """A section written before the identity was recorded has no record of its own, and the event that
+    produced it is the only place the identity survives. A previously attributable evaluation must not
+    lose it when a later call resumes it (issue #14)."""
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="fixture", config="eval")
+    manifest_mod.update(manifest, contrast_set={"heldout_pool": "heldout_en",
+                                                 "heldout_harmful": ["p1", "p2"]})
+    manifest_mod.write(run_dir, manifest)
+
+    eval_dir = run_dir / "eval"
+    eval_dir.mkdir(parents=True, exist_ok=True)
+    (eval_dir / "refusal.json").write_text(json.dumps({
+        "judged_n": 2, "refusal_rate": 0.5, "scope": "answer_segment",
+        "answer_segment_missing": 0, "whole_text_refusal_rate": 0.5,
+        "generation_budget": 64, "budget_recommended": None,
+    }), encoding="utf-8")
+    (eval_dir / "divergence.json").write_text(json.dumps({"first_token_kl": 0.1,
+                                                           "teacher_forced_divergence": 1.0}), encoding="utf-8")
+    (eval_dir / "overrefusal.json").write_text(json.dumps({"edited": {}, "base": {}}), encoding="utf-8")
+
+    append_event(run_dir, manifest, "eval", suite="smoke", judge_scope="answer_segment",
+                 generation_budget=64, heldout_pool="heldout_en", heldout_sha="the-earlier-call-s-id")
+
+    code = main(["eval", "--model", "fixture", "--run-dir", str(run_dir),
+                 "--data-root", str(mini_data), "--resume", "--paired-n", "0"])
+    assert code == 0
+
+    saved = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
+    event = [e for e in saved["events"] if e["event"] == "eval"][-1]["details"]
+    # The reused number keeps the identity the earlier call recorded for it, not the set this call loaded.
+    assert event["heldout_sha"] == "the-earlier-call-s-id"
+    assert event["prompt_set_stale"] is True
+    assert heal.compose_eval(run_dir, saved)["prompt_set_id"] == "the-earlier-call-s-id"
+
+
+def test_the_prompt_set_identity_keeps_the_list_boundaries():
+    """A separator that can also appear inside a prompt cannot make two different sets read as one
+    measurement (issue #14). Joined with newlines these two lists are the same string."""
+    assert heal.prompt_set_id(["a\nb", "c"]) != heal.prompt_set_id(["a", "b\nc"])
+    assert heal.prompt_set_id(["p1", "p2"]) == heal.prompt_set_id(["p1", "p2"])
 
 
 def test_the_training_path_does_not_load_the_base_model_again(tmp_path, monkeypatch):

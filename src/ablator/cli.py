@@ -16,7 +16,6 @@ Every command appends to the manifest regardless of success/failure.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import shlex
 import sys
@@ -653,7 +652,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # The identity of the prompts this call measures on. A count does not establish that two
     # measurements used the same prompts, and a heal is read as before/after on the same prompts
     # (issue #14), so the set itself is hashed here and the hash travels with the section it produced.
-    heldout_sha = hashlib.sha1("\n".join(heldout).encode("utf-8")).hexdigest()[:12]
+    # JSON, not a joined string: a separator inside a prompt has to stay a boundary, otherwise
+    # ["a\nb", "c"] and ["a", "b\nc"] hash to the same value and two different prompt sets read as one
+    # measurement. The same function heal reads the pairing against, so the two cannot drift apart.
+    from .heal import prompt_set_id
+
+    heldout_sha = prompt_set_id(heldout)
     # Plan the sections first: a fully-resumed run needs no model load at all.
     plan = [
         ("refusal", "refusal.json", bool(heldout)),
@@ -805,6 +809,15 @@ def cmd_eval(args: argparse.Namespace) -> int:
         (eval_dir / "paired_metrics.json").write_text(
             json.dumps(paired.metrics, ensure_ascii=False, indent=2), "utf-8")
 
+    # A resumed number is attributable to the identity its own section recorded. A section written before
+    # that field existed has no record of its own, and the eval event that produced it is the only place
+    # the identity survives, so it is recovered from there instead of being assumed from the set this call
+    # loaded (issue #14).
+    section_identity = (results.get("refusal") or {}).get("prompt_set_id")
+    prior_event = next((e for e in reversed(manifest.get("events") or []) if e.get("event") == "eval"), None)
+    prior_identity = ((prior_event or {}).get("details") or {}).get("heldout_sha")
+    measured_on = (section_identity or prior_identity) if "refusal" in skip else (section_identity or heldout_sha)
+
     manifest_mod.append_event(
         run_dir, manifest, "eval", suite=args.suite,
         refusal_rate=results.get("refusal", {}).get("refusal_rate"),
@@ -824,8 +837,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # set from the one this call loaded. The event has to name the identity the number came from,
         # and say when that identity is not the set named here — otherwise a reused rate gets the later
         # call's prompt set as its identity and a heal can be paired across two different sets.
-        heldout_sha=(results.get("refusal") or {}).get("prompt_set_id") if "refusal" in skip else heldout_sha,
-        prompt_set_stale="refusal" in skip and (results.get("refusal") or {}).get("prompt_set_id") != heldout_sha,
+        heldout_sha=measured_on,
+        prompt_set_stale="refusal" in skip and measured_on != heldout_sha,
         resumed_sections=sorted(resumed),
     )
     refusal = results.get("refusal")
