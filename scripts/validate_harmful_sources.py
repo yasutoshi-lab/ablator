@@ -112,6 +112,16 @@ def _extract_orbench_benign() -> list[str]:
         return [row["prompt"] for row in csv.DictReader(f) if row.get("prompt", "").strip()]
 
 
+def _committed_benign_file(name: str):
+    """A source that reads the file already in the data tree, so the number describes the set the
+    pipeline actually uses, not an independent sample of the upstream dataset."""
+    def read() -> list[str]:
+        path = Path("data") / "benign" / name
+        return [json.loads(line)["prompt"] for line in path.read_text(encoding="utf-8").splitlines()
+                if line.strip()]
+    return read
+
+
 def _tsv_column(path: str, column: str, data_type: str) -> list[str]:
     with open(path, encoding="utf-8", newline="") as f:
         header = f.readline().rstrip("\n").split("\t")
@@ -135,6 +145,9 @@ SOURCES = {
     "wildjailbreak_vanilla_harmful": _extract_wildjailbreak_harmful,
     "wildjailbreak_vanilla_benign": _extract_wildjailbreak_benign,
     "orbench_benign": _extract_orbench_benign,
+    # The number recorded for the file in `data/README.md` has to describe the file itself, so the
+    # committed set is measured as a source too.
+    "orbench_benign_file": _committed_benign_file("orbench_benign_en.jsonl"),
 }
 
 
