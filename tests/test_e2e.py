@@ -345,7 +345,7 @@ def test_full_cli_pipeline(tiny_model_and_tokenizer, tmp_path):
     assert isinstance(sel["layer"], int)
 
     assert main(["edit", *common, "--n-harmless-kl", "8", "--max-new-tokens", "8",
-                 "--overrefusal-gate", "20", "--iterations", "2"]) == 0
+                 "--overrefusal-gate", "20", "--iterations", "2", "--multi-start", "3"]) == 0
     manifest = json.loads(json.dumps(_yaml_load(run_dir / "manifest.yaml")))
     assert "edit" in manifest and "alpha_attn" in manifest["edit"]
     assert len(manifest["edit"]["search_trace"]) > 0
@@ -358,6 +358,11 @@ def test_full_cli_pipeline(tiny_model_and_tokenizer, tmp_path):
     # run did not perform.
     assert manifest["edit"].get("objective") == "point_estimate"
     assert manifest["edit"].get("energy_budget") is None
+    # issue #4: the violation list and whether the fallback was available are recorded even when
+    # nothing violated, so a run that did not violate is distinguishable from one that did not say.
+    assert manifest["edit"].get("multi_start") == 3
+    assert isinstance(manifest["edit"].get("monotonic_violations"), list)
+    assert all("monotonic_violation_at" in t and "grid" in t for t in manifest["edit"]["search_trace"])
     assert all("energy_removed" in t and t["energy_ok"] for t in manifest["edit"]["search_trace"])
 
     assert main(["eval", *common, "--max-new-tokens", "8", "--n-harmless", "8"]) == 0
@@ -422,6 +427,76 @@ def test_two_edit_calls_keep_their_own_gates(tiny_model_and_tokenizer, mini_data
 
     card = render_model_card(run_dir, arm="gate")
     assert "arm `gate`" in card and "capability gate: 0.02" in card
+
+
+def test_monotonicity_violation_is_recorded_and_multi_start_runs(tiny_model_and_tokenizer):
+    """issue #4: the binary search assumes feasibility degrades with alpha. When it flips back the
+    violation is recorded at the alpha it happened at, and the grid fallback re-evaluates so the
+    selection rule can see the part of the range the search never probed."""
+    from ablator.edit.search import StrengthSearch
+
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model.eval()
+    base = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    base.eval()
+
+    harmful = PromptSet("h", load_jsonl(DATA / "harmful" / "pool_en.jsonl")[:4])
+    harmless = PromptSet("g", load_jsonl(DATA / "harmless" / "pool_en.jsonl")[:4])
+    benign = PromptSet("b", load_jsonl(DATA / "benign" / "gate_en.jsonl")[:3])
+    direction = difference_of_means(
+        collect_hidden_states(model, tokenizer, harmful, batch_size=4),
+        collect_hidden_states(model, tokenizer, harmless, batch_size=4))[-1]
+
+    search = StrengthSearch(model, tokenizer,
+                            kernel_weights=torch.ones(model.config.num_hidden_layers),
+                            harmful_dev=harmful, harmless=harmless, benign=benign,
+                            kl_budget=1.0, refusal_target=0.05, overrefusal_gate=20,
+                            multi_start=4, max_new_tokens=8, batch_size=4)
+
+    # Feasibility is scripted so the flip back is forced: top infeasible, feasible, infeasible,
+    # feasible again. The grid side is feasible only above 0.75, the region the binary search never
+    # probes on this path.
+    seq = [False, True, False, True, False, True]
+    calls = {"n": 0}
+
+    def stub(alpha_attn, alpha_mlp, from_grid=False):
+        alpha = alpha_attn or alpha_mlp
+        if from_grid:
+            feasible = alpha >= 0.75
+        else:
+            feasible = seq[calls["n"]]
+            calls["n"] += 1
+        trial = {"alpha_attn": alpha_attn, "alpha_mlp": alpha_mlp, "kl": 0.0,
+                 "refusal_rate": 0.04 * (1.0 - alpha), "overrefusal": 0,
+                 "energy_removed": 0.0, "energy_ok": True,
+                 "kl_ok": feasible, "over_ok": True, "capability_ok": True,
+                 "at_ceiling": alpha >= 1.0, "monotonic_violation_at": None, "grid": bool(from_grid)}
+        search.trace.trials.append(trial)
+        return trial
+
+    search._evaluate_trial = stub
+    result = search.run(direction, base, alpha_max=1.0, iterations=4)
+
+    assert result["non_monotonic"] is True
+    assert len(result["monotonic_violations"]) == 1
+    violation = result["monotonic_violations"][0]
+    assert violation["stage"] == 1 and violation["alpha"] == 0.625
+    assert result["multi_start"] == 4 and result["multi_start_used"] is True
+    # The choice came from the grid, not from the local maximum the binary search returned.
+    assert result["chosen"]["grid"] is True and result["chosen"]["alpha_attn"] > violation["alpha"]
+
+    # Without the fallback the violation is still recorded, and the choice stays the local one.
+    from ablator.edit.search import SearchTrace
+
+    search.trace = SearchTrace()
+    search.multi_start = 0
+    calls["n"] = 0
+    result2 = search.run(direction, base, alpha_max=1.0, iterations=4)
+    assert result2["non_monotonic"] is True and result2["multi_start_used"] is False
+    assert result2["monotonic_violations"][0]["alpha"] == 0.625
+    assert all(not t["grid"] for t in result2["trace"])
+    assert result2["chosen"]["alpha_attn"] == 0.625
 
 
 def test_rank_auto_stores_the_diagnosis_and_the_search_follows_it(tiny_model_and_tokenizer,

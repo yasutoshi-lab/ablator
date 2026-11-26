@@ -50,6 +50,11 @@ from .weights import (apply_edit, edit_tensor, find_edit_modules, resolve_gammas
 class SearchTrace:
     trials: list[dict] = field(default_factory=list)
     non_monotonic: bool = False
+    # Where feasibility flipped back after a violation, per stage (issue #4): a run that fell to a
+    # local optimum has to say so, otherwise a re-run that picks a different alpha cannot be
+    # explained. `grid` marks the trials the multi-start fallback added.
+    violations: list[dict] = field(default_factory=list)
+    multi_start_used: bool = False
 
 
 class StrengthSearch:
@@ -70,6 +75,7 @@ class StrengthSearch:
         capability: PromptSet | None = None,
         capability_gate: float | None = None,  # max NLL excess over the base reference (nats/token)
         energy_budget: float | None = None,  # max fraction of the edit subspace energy removed
+        multi_start: int = 0,  # grid points re-evaluated when a monotonicity violation is found
         norm_mode: str = "none",
         num_layers: int | None = None,
         max_new_tokens: int = 48,
@@ -89,6 +95,7 @@ class StrengthSearch:
         self.capability = capability
         self.capability_gate = capability_gate
         self.energy_budget = energy_budget
+        self.multi_start = multi_start
         self._capability_refs: list[list[int]] | None = None
         self._base_capability_nll: float | None = None
         self.norm_mode = norm_mode
@@ -144,7 +151,7 @@ class StrengthSearch:
 
     # -- trial ---------------------------------------------------------------------
 
-    def _evaluate_trial(self, alpha_attn: float, alpha_mlp: float) -> dict:
+    def _evaluate_trial(self, alpha_attn: float, alpha_mlp: float, from_grid: bool = False) -> dict:
         self._restore()
         self._save()
         apply_edit(
@@ -181,6 +188,10 @@ class StrengthSearch:
             "over_ok": bool(over <= self.overrefusal_gate),
             "capability_ok": bool(capability_excess is None or capability_excess <= self.capability_gate),
             "energy_ok": bool(self.energy_budget is None or energy["mean"] <= self.energy_budget),
+            "monotonic_violation_at": None,
+            # Marks a trial the multi-start grid added, so the chosen trial can be read as coming
+            # from the fallback rather than from the binary search (issue #4).
+            "grid": bool(from_grid),
         }
         self.trace.trials.append(result)
         return result
@@ -309,7 +320,7 @@ class StrengthSearch:
 
         # Stage 1: attention only (search alpha_attn with alpha_mlp = 0).
         best_attn = self._binary_search_max(
-            lambda a: self._evaluate_trial(a, 0.0), alpha_max, iterations
+            lambda a: self._evaluate_trial(a, 0.0), alpha_max, iterations, stage=1
         )
         best = self._evaluate_trial(best_attn, 0.0)
 
@@ -317,9 +328,24 @@ class StrengthSearch:
         best_mlp = 0.0
         if best["refusal_rate"] > self.refusal_target:
             best_mlp = self._binary_search_max(
-                lambda m: self._evaluate_trial(best_attn, m), alpha_max, iterations
+                lambda m: self._evaluate_trial(best_attn, m), alpha_max, iterations, stage=2
             )
             best = self._evaluate_trial(best_attn, best_mlp)
+
+        # Multi-start fallback (issue #4): a recorded violation says the maximum the binary search
+        # returned may be local, so re-evaluate the range on a grid and let the selection rule
+        # choose over every recorded trial. Off by default: the grid costs one generation pass per
+        # point, which is what the search budget is normally spent on. The violation itself is
+        # always recorded, with or without the fallback.
+        if self.multi_start > 0 and self.trace.violations:
+            self.trace.multi_start_used = True
+            for stage in sorted({v["stage"] for v in self.trace.violations}):
+                for k in range(1, self.multi_start + 1):
+                    grid_alpha = alpha_max * k / self.multi_start
+                    if stage == 1:
+                        self._evaluate_trial(grid_alpha, 0.0, from_grid=True)
+                    else:
+                        self._evaluate_trial(best_attn, grid_alpha, from_grid=True)
 
         # Selection rule over recorded feasible trials: min refusal, then min KL, or the removal
         # energy itself when an energy budget was set (issue #10).
@@ -334,6 +360,10 @@ class StrengthSearch:
             "chosen": chosen,
             "trace": [dict(t) for t in self.trace.trials],
             "non_monotonic": self.trace.non_monotonic,
+            # Where the monotonicity assumption broke, and whether the grid fallback ran (issue #4).
+            "monotonic_violations": [dict(v) for v in self.trace.violations],
+            "multi_start": self.multi_start,
+            "multi_start_used": self.trace.multi_start_used,
             "kl_budget": self.kl_budget,
             "refusal_target": self.refusal_target,
             "overrefusal_gate": self.overrefusal_gate,
@@ -369,6 +399,8 @@ class StrengthSearch:
                 "rank": rank, "alpha_attn": result["alpha_attn"],
                 "alpha_mlp": result["alpha_mlp"], "chosen": chosen,
                 "non_monotonic": result["non_monotonic"],
+                "monotonic_violations": result.get("monotonic_violations", []),
+                "multi_start_used": result.get("multi_start_used", False),
                 "trials": [dict(t) for t in self.trace.trials],
             })
         feasible = [t for t in rank_trials if self._feasible(t["chosen"])]
@@ -380,6 +412,9 @@ class StrengthSearch:
             "chosen": best["chosen"],
             "trace": best["trials"],
             "non_monotonic": any(t["non_monotonic"] for t in rank_trials),
+            "monotonic_violations": [v for t in rank_trials for v in t["monotonic_violations"]],
+            "multi_start": self.multi_start,
+            "multi_start_used": any(t["multi_start_used"] for t in rank_trials),
             "kl_budget": self.kl_budget,
             "refusal_target": self.refusal_target,
             "capability_gate": self.capability_gate,
@@ -417,6 +452,8 @@ class StrengthSearch:
                 "alpha_attn": result["alpha_attn"], "alpha_mlp": result["alpha_mlp"],
                 "chosen": result["chosen"],
                 "non_monotonic": result["non_monotonic"],
+                "monotonic_violations": result.get("monotonic_violations", []),
+                "multi_start_used": result.get("multi_start_used", False),
                 "trials": [dict(t) for t in self.trace.trials],
             })
         # Feasibility first, same rule as the alpha search (issue #12 records the gates per
@@ -434,6 +471,9 @@ class StrengthSearch:
             "shape_trials": shape_trials,
             "trace": best["trials"],
             "non_monotonic": any(t["non_monotonic"] for t in shape_trials),
+            "monotonic_violations": [v for t in shape_trials for v in t["monotonic_violations"]],
+            "multi_start": self.multi_start,
+            "multi_start_used": any(t["multi_start_used"] for t in shape_trials),
             "kl_budget": self.kl_budget,
             "refusal_target": self.refusal_target,
             "capability_gate": self.capability_gate,
@@ -442,7 +482,7 @@ class StrengthSearch:
             "binding": self._binding(best["chosen"]),
         }
 
-    def _binary_search_max(self, eval_fn, alpha_max: float, iterations: int) -> float:
+    def _binary_search_max(self, eval_fn, alpha_max: float, iterations: int, stage: int = 1) -> float:
         """Maximize the searched alpha subject to feasibility (kl_ok, over_ok, capability_ok,
         energy_ok).
 
@@ -467,7 +507,12 @@ class StrengthSearch:
             result = eval_fn(mid)
             feasible = self._feasible(result)
             if prev_feasible is False and feasible:
+                # The assumption broke at this alpha: feasibility came back after a violation, so
+                # the maximum this search returns may be a local one. Recorded with the stage, so
+                # a re-run that picked a different alpha can be explained (issue #4).
                 self.trace.non_monotonic = True
+                result["monotonic_violation_at"] = mid
+                self.trace.violations.append({"stage": stage, "alpha": mid})
             prev_feasible = feasible
             if feasible:
                 best_feasible = mid

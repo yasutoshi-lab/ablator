@@ -381,6 +381,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
             overrefusal_gate=args.overrefusal_gate,
             capability=capability, capability_gate=args.capability_gate,
             energy_budget=args.energy_budget,
+            multi_start=args.multi_start,
             norm_mode=args.norm_mode,
             max_new_tokens=args.max_new_tokens, batch_size=args.batch_size,
         )
@@ -481,6 +482,10 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "search_trace": result.get("trace", [result.get("chosen", {})]),
         "shape_trials": result.get("shape_trials"),
         "non_monotonic": result.get("non_monotonic", False),
+        # Where the monotonicity assumption broke, and whether the grid fallback ran (issue #4).
+        "monotonic_violations": result.get("monotonic_violations", []),
+        "multi_start": args.multi_start,
+        "multi_start_used": result.get("multi_start_used", False),
         "module_stats": edit_stats, "direction_layer": manifest.get("direction_layer"),
         "post_norm_correction": bool(edit_stats.get("post_norm_correction")),
         # Hybrid models mix full-attention and linear-attention blocks; which leaf
@@ -507,6 +512,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
         overrefusal_gate=args.overrefusal_gate,
         objective="energy" if args.energy_budget is not None else "point_estimate",
         energy_budget=args.energy_budget, energy_at_choice=result["chosen"].get("energy_removed"),
+        non_monotonic=result.get("non_monotonic", False),
+        monotonic_violations=result.get("monotonic_violations", []),
+        multi_start=args.multi_start, multi_start_used=result.get("multi_start_used", False),
         # Every trial's energy, so the objective can be read back for this arm alone (issue #10).
         search_trace=result.get("trace") or [result.get("chosen", {})],
     )
@@ -516,6 +524,14 @@ def cmd_edit(args: argparse.Namespace) -> int:
     print(f"edit applied: alpha_attn={result['alpha_attn']:.4f} alpha_mlp={result['alpha_mlp']:.4f} "
           f"(kl={result['chosen']['kl']:.4f}, refusal={result['chosen']['refusal_rate']:.2%}"
           f"{energy_note}{rank_note}, bound by {result.get('binding')})")
+    violations = result.get("monotonic_violations") or []
+    if violations:
+        # The choice may be a local optimum: say where the assumption broke and whether the grid
+        # was run, so a re-run that picked a different alpha can be explained (issue #4).
+        first = violations[0]
+        print(f"monotonicity violation at stage {first['stage']} alpha {first['alpha']:.4f} "
+              f"({len(violations)} recorded); multi-start "
+              f"{'ran' if result.get('multi_start_used') else 'not run'} (issue #4)")
 
     # Persist the edited weights as the run artifact.
     if args.save:
@@ -845,7 +861,8 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         main(extract_cmd)
         main(["edit", *common, "--data-root", args.data_root,
               "--kl-budget", str(args.kl_budget), "--max-new-tokens", str(args.max_new_tokens),
-              "--n-harmless-kl", str(args.n_harmless_kl), "--iterations", str(args.iterations)])
+              "--n-harmless-kl", str(args.n_harmless_kl), "--iterations", str(args.iterations),
+              "--multi-start", str(args.multi_start)])
         main(["eval", *eval_common, "--data-root", args.data_root, "--suite", "smoke",
               "--max-new-tokens", str(args.max_new_tokens), "--paired-n", "0",
               "--n-harmless", str(args.n_harmless)])
@@ -1093,6 +1110,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="binary search iterations per stage. Each iteration evaluates one trial "
                         "(KL + refusal + over-refusal), so this is the cost knob: a small value "
                         "is what makes the tiny-fixture tests finish in seconds")
+    p.add_argument("--multi-start", type=int, default=0,
+                   help="grid points re-evaluated when the monotonicity assumption breaks (issue "
+                        "#4). A violation is recorded either way; this flag is the extra "
+                        "generation pass, so the fallback is opt-in")
     p.set_defaults(fn=cmd_edit, config="edit")
 
     p = sub.add_parser("eval", help="[4] evaluation suite")
@@ -1166,6 +1187,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-new-tokens", type=int, default=32)
     p.add_argument("--iterations", type=int, default=6,
                    help="binary search iterations per stage for each seed's edit step")
+    p.add_argument("--multi-start", type=int, default=0,
+                   help="grid points re-evaluated when the monotonicity assumption breaks "
+                        "(issue #4). A violation is recorded either way; this flag is what costs "
+                        "the extra generation pass, so the fallback is opt-in")
     p.add_argument("--n-harmless-kl", type=int, default=32)
     p.add_argument("--n-harmless", type=int, default=0,
                    help="divergence prompt count per seed (0 = whole pool)")

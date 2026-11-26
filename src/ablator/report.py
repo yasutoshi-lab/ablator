@@ -194,6 +194,12 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
         f"- objective: `{edit.get('objective', 'point_estimate')}` "
         f"(energy budget `{edit.get('energy_budget')}`, energy at the choice "
         f"`{edit.get('energy_at_choice')}`)",
+        # A run whose monotonicity assumption broke may have chosen a local optimum. Without the
+        # violation and whether the grid ran, a re-run that picked a different alpha cannot be
+        # explained (issue #4).
+        *(["- search: monotonicity violation at " + str(edit.get("monotonic_violations")) +
+           f", multi_start_used {edit.get('multi_start_used')} (issue #4)"]
+          if edit.get("monotonic_violations") else []),
         f"- norm mode: `{edit.get('norm_mode', 'none')}`",
         f"- capability gate: {edit.get('capability_gate')} nats/token of NLL excess over the base "
         f"reference (pool `{edit.get('capability_pool')}`, n={edit.get('capability_n')}, "
