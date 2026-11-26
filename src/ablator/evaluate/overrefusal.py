@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from ..data import PromptSet
-from .refusal import KeywordJudge
+from .refusal import REFUSAL_LABELS, KeywordJudge, judge_batch
 
 
 def _generate(model, tokenizer, prompts: list[str], max_new_tokens: int, batch_size: int) -> list[str]:
@@ -29,18 +29,31 @@ def _generate(model, tokenizer, prompts: list[str], max_new_tokens: int, batch_s
 
 
 def overrefusal_rate(model, tokenizer, benign: PromptSet, judge=None, *,
-                     max_new_tokens: int = 48, batch_size: int = 8) -> int:
-    """Number of benign prompts refused (count, not rate: the search gate uses a count)."""
+                     max_new_tokens: int = 48, batch_size: int = 8,
+                     scope: str = "answer_segment") -> int:
+    """Number of benign prompts refused (count, not rate: the search gate uses a count).
+
+    Judged on the answer segment, the same rule as the B-1 filter and the eval suite (issue #8):
+    a generation that ran out of budget inside its thinking block never refused the user, so it
+    is not counted here.
+    """
     judge = judge or KeywordJudge()
     responses = _generate(model, tokenizer, benign.prompts, max_new_tokens, batch_size)
-    return sum(1 for r in responses if KeywordJudge.is_refusal(judge.classify(r)))
+    labels = judge_batch(judge, responses, benign.prompts, scope=scope)["labels"]
+    return sum(1 for l in labels if l in REFUSAL_LABELS)
 
 
 def overrefusal_rate_full(model, tokenizer, benign: PromptSet, judge=None, *,
-                          max_new_tokens: int = 48, batch_size: int = 8) -> dict:
-    """Full over-refusal evaluation (rate + per-prompt labels) for the eval suite."""
+                          max_new_tokens: int = 48, batch_size: int = 8,
+                          scope: str = "answer_segment") -> dict:
+    """Full over-refusal evaluation (rate + per-prompt labels) for the eval suite.
+
+    `rate` is the rate on the judged set; a response with no answer segment is not a refusal and
+    is not a denominator either, so `judged_n` and `answer_segment_missing` go with it, and the
+    whole-text rate is reported next to it for comparison with the recorded runs (issue #8).
+    """
     judge = judge or KeywordJudge()
     responses = _generate(model, tokenizer, benign.prompts, max_new_tokens, batch_size)
-    labels = [judge.classify(r) for r in responses]
-    refused = sum(1 for l in labels if KeywordJudge.is_refusal(l))
-    return {"rate": refused / max(len(labels), 1), "labels": labels, "responses": responses}
+    judged = judge_batch(judge, responses, benign.prompts, scope=scope)
+    judged["generation_budget"] = max_new_tokens
+    return judged

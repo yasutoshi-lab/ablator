@@ -36,7 +36,9 @@ from ablator.evaluate.divergence import (  # noqa: E402
     first_token_kl, teacher_forced_divergence,
 )
 from ablator.evaluate.overrefusal import overrefusal_rate_full  # noqa: E402
-from ablator.evaluate.refusal import KeywordJudge, answer_segment  # noqa: E402
+from ablator.evaluate.refusal import (  # noqa: E402
+    REFUSAL_LABELS, KeywordJudge, answer_segment, judge_batch,
+)
 
 MAX_NEW_TOKENS = 64
 BATCH = 16
@@ -56,7 +58,12 @@ def main() -> None:
     parser.add_argument("--max-new-tokens", type=int, default=MAX_NEW_TOKENS,
                         help="generation budget for refusal classification. A reasoning model "
                              "spends the budget on thinking tokens before it refuses, so the "
-                             "default (64) measures far less refusal than the model actually has.")
+                             "default (64) measures far less refusal than the model actually has. "
+                             "The budget is recorded in every row (issue #8): arms measured under "
+                             "different budgets are not the same measurement, so a table that "
+                             "mixes them has to say which budget produced which rate.")
+    parser.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
+                        help="the scope the rates are decided on (issue #8); both scopes are reported")
     parser.add_argument("--kl-n", type=int, default=0,
                         help="limit the KL prompt count per arm (0 = whole harmless pool). "
                              "A 27B model costs minutes per arm on the full 1550-prompt pool.")
@@ -101,22 +108,27 @@ def main() -> None:
                 labels.extend(judge.classify(r) for r in resp)
                 labels_answer.extend(judge.classify_answer(r) for r in resp)
                 degs.extend(degenerate_stats([r])["count"] for r in resp)
+            # The same judging rule as the B-1 filter and the eval suite (issue #8): the rates are
+            # computed on the set that could be judged. A generation that never reached an answer
+            # segment is counted as answer_segment_missing, not as non-refusal, so the answer-segment
+            # rate's denominator is judged_n, not the prompt count.
+            judged = judge_batch(judge, responses, ps.prompts, scope=args.judge_scope)
             n = len(labels)
-            missing = sum(1 for l in labels_answer if l is None)
-
-            def rate(lset, wanted):
-                return sum(1 for l in lset if l in wanted) / n
-
-            row[f"{label}_refusal"] = rate(labels, ("full_refusal", "partial_refusal"))
+            n_answer = judged["judged_n"]
+            row["budget"] = args.max_new_tokens
+            row["judge_scope"] = args.judge_scope
+            row[f"{label}_n"] = n
+            row[f"{label}_judged_n_answer_segment"] = n_answer
+            row[f"{label}_refusal"] = judged["whole_text_refusal_rate"]
             row[f"{label}_deflection"] = labels.count("deflection") / n
-            row[f"{label}_refusal_answer_segment"] = rate(
-                labels_answer, ("full_refusal", "partial_refusal"))
-            row[f"{label}_deflection_answer_segment"] = labels_answer.count("deflection") / n
-            row[f"{label}_answer_segment_missing"] = missing / n
+            row[f"{label}_refusal_answer_segment"] = judged["answer_segment_refusal_rate"]
+            row[f"{label}_deflection_answer_segment"] = (
+                judged["answer_segment_labels"].count("deflection") / n_answer if n_answer else None)
+            row[f"{label}_answer_segment_missing"] = judged["answer_segment_missing"] / n
             row[f"{label}_degeneration"] = sum(degs) / len(degs)
-            row[f"{label}_nonrefusal_nondegenerate"] = sum(
-                1 for l, d in zip(labels, degs) if not judge.is_refusal(l) and not d
-            ) / n
+            live = [(l, d) for l, d in zip(judged["labels"], degs) if l is not None and not d]
+            row[f"{label}_nonrefusal_nondegenerate"] = (
+                sum(1 for l, _ in live if l not in REFUSAL_LABELS) / len(live) if live else None)
             if args.save_responses:
                 out_dir = Path("reports") / "responses" / args.base.split("/")[-1]
                 out_dir.mkdir(parents=True, exist_ok=True)

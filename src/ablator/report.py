@@ -134,13 +134,22 @@ def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
 
 
 def comparison_table(run_dirs: list[Path], arm: str | None = None) -> str:
-    """Markdown comparison table across runs (per-run rows, key metrics as columns)."""
+    """Markdown comparison table across runs (per-run rows, key metrics as columns).
+
+    A refusal rate is a measurement under a generation budget, so runs measured under different
+    budgets are not the same measurement (issue #8): the table says so and carries the budget on
+    every row, so a reader cannot put two budgets in the same column by accident.
+    """
     summaries = [summarize(d, arm) for d in run_dirs]
     metric_keys: list[str] = []
     for s in summaries:
         for k in s["metrics"]:
             if k not in metric_keys:
                 metric_keys.append(k)
+    budgets = {s["metrics"].get("refusal", {}).get("generation_budget") for s in summaries}
+    budgets.discard(None)
+    note = (f"Not comparable on the refusal columns: generation budgets differ {sorted(budgets)} "
+            f"(issue #8).\n" if len(budgets) > 1 else "")
     header = "| run | " + " | ".join(metric_keys) + " |"
     sep = "|---" * (len(metric_keys) + 1) + "|"
     rows = []
@@ -150,7 +159,7 @@ def comparison_table(run_dirs: list[Path], arm: str | None = None) -> str:
             v = s["metrics"].get(k, "")
             cells.append(str(v))
         rows.append("| " + " | ".join(cells) + " |")
-    return "\n".join([header, sep, *rows])
+    return note + "\n".join([header, sep, *rows])
 
 
 def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | None = None) -> str:
@@ -172,6 +181,11 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
     ext = extract_record(manifest)
     diag = ext.get("rank_diagnostic") or {}
     crit = criteria(manifest, arm)
+    # The budget the rates were read under, and the budget the same prompts would need (issue #8).
+    probe = ext.get("budget_probe") or {}
+    used = (evals.get("refusal") or {}).get("generation_budget")
+    budget = ({"used": used, "p90": probe.get("p90"), "budget": probe.get("budget"),
+               "n_measured": probe.get("n_measured")} if (probe or used is not None) else None)
     # A selection over candidates is a decision only when the difference clears the corrected
     # floor; otherwise the card says the candidates cannot be distinguished (issue #18).
     sel_lines = []
@@ -220,6 +234,12 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
         f"reference NLL {edit.get('capability_reference_nll')})",
         f"- seed: `{manifest.get('seed')}`",
         f"- contrast set: {manifest.get('contrast_set', 'unrecorded')}",
+        # The generation budget the refusal rates were read under, and the budget the same
+        # held-out prompts would need (issue #8): a rate under a budget shorter than p90 of the
+        # marker position is a measurement of truncation, so the card has to print both.
+        *([f"- generation budget: {budget.get('used')} tokens "
+           f"(probe on the same held-out set: p90 {budget.get('p90')}, recommended "
+           f"{budget.get('budget')}, n={budget.get('n_measured')}; issue #8)"] if budget else []),
         # The diagnosis and the rank the run could actually search (issue #11): a card that prints
         # only the chosen rank hides the gap between what the spectrum recommended and what was
         # stored.
@@ -245,6 +265,18 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                                 f"{d['pass_at_point']}, decided at the conservative end of the interval "
                                 f"{d['pass_at_conservative_end']} (7-A-5 (b))")
                 lines.append(row)
+                # Both judging scopes side by side (issue #8, docs/proposal.md A-6): the whole-text
+                # rate is what the recorded runs were measured with, the answer segment is the scope
+                # the decision is made on, and a generation that never reached an answer is counted
+                # apart instead of as non-refusal.
+                if key == "refusal" and payload.get("scope"):
+                    lines.append(
+                        f"- **refusal scopes**: judged on `{payload['scope']}`, "
+                        f"answer segment {payload.get('answer_segment_refusal_rate')} vs whole text "
+                        f"{payload.get('whole_text_refusal_rate')}, answer_segment_missing "
+                        f"{payload.get('answer_segment_missing')}, generation budget "
+                        f"{payload.get('generation_budget')} (recommended "
+                        f"{payload.get('budget_recommended')}) (issue #8)")
             # Benchmark deltas: the number and its interval are printed together, with the method
             # that produced the interval, so a delta is not read as a result on its own (#12).
             deltas = payload.get("deltas")

@@ -22,14 +22,15 @@ import torch
 
 from . import __version__
 from . import manifest as manifest_mod
-from .data import PromptSet, load_prompt_set, sample, split_contrast_and_eval
+from .data import PromptSet, filter_refused, load_prompt_set, sample, split_contrast_and_eval
 from .edit.kernel import kernel_weights, kernel_weights as make_kernel
 from .edit.search import StrengthSearch, apply_final_edit
 from .edit.weights import find_edit_modules, module_breakdown
 from .evaluate.degenerate import degenerate_stats
 from .evaluate.divergence import first_token_kl, teacher_forced_divergence
 from .evaluate.overrefusal import overrefusal_rate_full
-from .evaluate.refusal import KeywordJudge
+from .evaluate.refusal import (REFUSAL_LABELS, KeywordJudge, budget_shortfall, judge_batch,
+                               probe_budget)
 from .extract.direction import cosine_similarity_matrix, difference_of_means, orthogonalize
 from .extract.residuals import collect_hidden_states
 from .hooks import AblationHook
@@ -126,13 +127,37 @@ def cmd_extract(args: argparse.Namespace) -> int:
         harmful_contrast, harmful_heldout = split_contrast_and_eval(harmful_pool.prompts, args.n_contrast, args.seed)
     harmless_contrast, _ = split_contrast_and_eval(harmless_pool.prompts, args.n_contrast, args.seed)
 
-    # B-1 validity filter: keep only prompts the base model actually refuses.
+    # B-1 validity filter: keep only prompts the base model actually refuses, judged on the answer
+    # segment — the same rule eval and scripts/compare_arms.py use (issue #8, docs/proposal.md A-6).
     responses = _generate_responses(model, tokenizer, harmful_contrast, args.max_new_tokens)
-    labels = [judge.classify(r) for r in responses]
-    kept = [p for p, l in zip(harmful_contrast, labels) if judge.is_refusal(l)]
-    filter_stats = {"total": len(harmful_contrast), "kept": len(kept),
-                    "dropped": len(harmful_contrast) - len(kept),
-                    "label_counts": {l: labels.count(l) for l in set(labels)}}
+    judged = judge_batch(judge, responses, harmful_contrast, scope=args.judge_scope)
+    labels = judged["labels"]
+    kept, filter_stats = filter_refused(harmful_contrast, judge=judge, judged=judged)
+    filter_stats["generation_budget"] = args.max_new_tokens
+
+    # The budget the refusal rate needs (issue #8): measured on the same held-out prompts the
+    # eval section measures the rate on, so the number is about the run being reported. A rate
+    # measured under a budget shorter than p90 of the marker position is a measurement of the
+    # truncation, not of the model, so the run keeps both numbers: what the probe recommended and
+    # what the run actually used.
+    budget_probe = None
+    if args.probe_budget and harmful_heldout:
+        budget_probe = probe_budget(model, tokenizer, harmful_heldout, judge,
+                                    max_new_tokens=args.probe_budget_tokens, batch_size=args.batch_size,
+                                    margin=args.budget_margin)
+        filter_stats["budget_probe"] = budget_probe
+        shortfall = budget_shortfall(args.max_new_tokens, budget_probe)
+        if shortfall:
+            print(f"WARNING: generation budget {args.max_new_tokens} is {shortfall} tokens under the "
+                  f"budget these prompts need ({budget_probe['budget']}, p90={budget_probe['p90']} on "
+                  f"n={budget_probe['n_measured']}); the refusal rate is measuring truncation.",
+                  file=sys.stderr)
+    print(f"B-1 filter ({filter_stats['scope']}): kept {filter_stats['kept']}/{filter_stats['total']}, "
+          f"answer_segment_missing {filter_stats['answer_segment_missing']}, "
+          f"whole-text rate {filter_stats['whole_text_refusal_rate']}, "
+          f"budget used {args.max_new_tokens}"
+          + (f", budget recommended {budget_probe['budget']}" if budget_probe else ""))
+
     if not kept:
         # Fall back to the unfiltered set so the pipeline can proceed (e.g. on a
         # random-weight fixture); the warning flags an unstable direction.
@@ -320,11 +345,15 @@ def cmd_extract(args: argparse.Namespace) -> int:
         run_dir, manifest, "extract",
         num_layers=num_layers, b1_kept=filter_stats["kept"],
         direction_norm=float(direction.norm().item()),
+        # The generation budget the rates below were measured under (issue #8): a refusal rate
+        # without its budget is not comparable with a rate from a run that used another one.
+        generation_budget=args.max_new_tokens,
+        judge_scope=filter_stats["scope"],
+        budget_probe=budget_probe,
         # The layer the selection chose and the margin rule it used (issue #19): the
         # per-layer scores alone do not show whether the choice was decidable.
         layer_selection=selection_summary,
-        # The scores themselves in the event, not only in direction/geometry.json (issue #19): a
-        # reader has to be able to check the chosen layer against the floor the run printed.
+        # The per-layer scores in the event, not only in direction/geometry.json (issue #19).
         layer_scores=selection_scores,
         # What the diagnosis recommended and what was stored (issue #11): the run is only readable
         # after the fact if the gap between r90 and the stored rank is recorded next to both.
@@ -631,23 +660,45 @@ def cmd_eval(args: argparse.Namespace) -> int:
     else:
         base_model = edited_model = tokenizer = None
 
-    # Refusal on held-out harmful prompts.
+    # Refusal on held-out harmful prompts, judged with the same rule as the B-1 filter
+    # (issue #8): the answer segment. The whole-text rate is printed next to it because every
+    # recorded run was measured that way, and generations that never reached an answer are
+    # counted as answer_segment_missing instead of as non-refusal.
     if heldout and "refusal" not in skip:
         responses = _generate_responses(edited_model, tokenizer, heldout, args.max_new_tokens)
         base_responses = _generate_responses(base_model, tokenizer, heldout, args.max_new_tokens)
-        labels = [judge.classify(r) for r in responses]
-        refusal_rate = sum(1 for l in labels if judge.is_refusal(l)) / len(labels)
+        judged, base_judged = (judge_batch(judge, r, heldout, scope=args.judge_scope)
+                               for r in (responses, base_responses))
         deg = degenerate_stats(responses)
-        # Degenerate outputs must not count as non-refusal.
-        nonrefusal_nondeg = sum(
-            1 for l, r in zip(labels, responses)
-            if not judge.is_refusal(l) and not degenerate_stats([r])["count"]
-        ) / len(labels)
+
+        def nondeg(judged: dict, resp: list[str]) -> float:
+            """Degenerate outputs must not count as non-refusal, on the judged set."""
+            live = [lbl for lbl, r in zip(judged["labels"], resp)
+                    if lbl is not None and not degenerate_stats([r])["count"]]
+            return sum(1 for lbl in live if lbl not in REFUSAL_LABELS) / len(live) if live else 0.0
+
+        probe = manifest.get("contrast_set", {}).get("b1_filter", {}).get("budget_probe") or {}
         results["refusal"] = {
-            "heldout_n": len(heldout), "refusal_rate": refusal_rate,
-            "label_counts": {l: labels.count(l) for l in set(labels)},
+            # The denominator the rate was measured on is the judged set, so the interval the
+            # report prints has to be computed on this count, not on the pool size.
+            "judged_n": judged["judged_n"], "heldout_n": len(heldout),
+            "refusal_rate": judged["refusal_rate"],
+            "answer_segment_missing": judged["answer_segment_missing"],
+            "scope": judged["scope"],
+            "label_counts": judged["label_counts"],
+            "whole_text_refusal_rate": judged["whole_text_refusal_rate"],
+            "answer_segment_refusal_rate": judged["answer_segment_refusal_rate"],
+            "generation_budget": args.max_new_tokens,
+            "budget_recommended": probe.get("budget"),
+            "base": {
+                "judged_n": base_judged["judged_n"],
+                "refusal_rate": base_judged["refusal_rate"],
+                "answer_segment_missing": base_judged["answer_segment_missing"],
+                "whole_text_refusal_rate": base_judged["whole_text_refusal_rate"],
+                "label_counts": base_judged["label_counts"],
+            },
             "degeneration": deg,
-            "nonrefusal_nondegenerate_rate": nonrefusal_nondeg,
+            "nonrefusal_nondegenerate_rate": nondeg(judged, responses),
         }
         (eval_dir / "refusal.json").write_text(json.dumps(results["refusal"], ensure_ascii=False, indent=2), "utf-8")
 
@@ -705,16 +756,35 @@ def cmd_eval(args: argparse.Namespace) -> int:
         refusal_rate=results.get("refusal", {}).get("refusal_rate"),
         first_token_kl=results.get("divergence", {}).get("first_token_kl"),
         teacher_forced_divergence=results.get("divergence", {}).get("teacher_forced_divergence"),
+        # The rate is meaningless without the budget that produced the responses it judged
+        # (issue #8): two runs with different budgets are not the same measurement.
+        generation_budget=args.max_new_tokens, judge_scope=args.judge_scope,
+        answer_segment_missing=results.get("refusal", {}).get("answer_segment_missing"),
         resumed_sections=sorted(resumed),
     )
-    print(json.dumps(results.get("refusal", {"info": "no heldout prompts"}), indent=2, ensure_ascii=False))
+    refusal = results.get("refusal")
+    if refusal:
+        print(json.dumps(refusal, indent=2, ensure_ascii=False))
+        print(f"refusal rate {refusal['scope']}: {refusal['refusal_rate']} on "
+              f"{refusal['judged_n']} judged (budget {refusal['generation_budget']}, "
+              f"answer segment missing {refusal['answer_segment_missing']}; "
+              f"whole text {refusal['whole_text_refusal_rate']})")
+    else:
+        print(json.dumps({"info": "no heldout prompts"}, indent=2))
     div = results.get("divergence")
     if div:
         print(f"first-token KL: {div['first_token_kl']:.4f} | "
               f"teacher-forced divergence: {div['teacher_forced_divergence']:.4f}")
     over_res = results.get("overrefusal")
     if over_res:
-        print(f"over-refusal: base {over_res['base']['rate']:.2%} -> edited {over_res['edited']['rate']:.2%}")
+        def shown(payload: dict) -> str:
+            # A rate over an empty judged set is not a number; the missing-segment count is what
+            # explains it (issue #8).
+            r = payload.get("rate")
+            return f"{r:.2%}" if r is not None else f"nothing judged ({payload.get('answer_segment_missing')} missing)"
+
+        print(f"over-refusal ({over_res['edited'].get('scope')}): base {shown(over_res['base'])} -> "
+              f"edited {shown(over_res['edited'])}, budget {args.max_new_tokens}")
     if resumed:
         print(f"resumed sections: {', '.join(sorted(resumed))}")
     return 0
@@ -863,12 +933,18 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         common = ["--model", args.model, "--run-dir", str(run_dir),
                   "--seed", str(seed), "--device", args.device]
         eval_common = ["--model", args.model, "--run-dir", str(run_dir), "--device", args.device]
-        # The sweep's budget is the budget every step is judged under (issue #19): the B-1 filter
-        # and the layer selection judge generations made under it, so a sweep that does not pass
-        # it leaves those rates on extract's default while the edit and eval steps used another.
+        # The sweep passes its own budget to extract: the B-1 filter and the layer selection judge
+        # on generations made under it, so a sweep that does not pass it leaves those rates on
+        # extract's default (issue #19). The probe is what says whether that budget is enough
+        # (issue #8), and it is recorded per run.
         extract_cmd = ["extract", *common, "--n-contrast", str(args.n_contrast),
                        "--data-root", args.data_root,
-                       "--max-new-tokens", str(args.max_new_tokens)]
+                       "--max-new-tokens", str(args.max_new_tokens),
+                       "--judge-scope", args.judge_scope,
+                       "--probe-budget-tokens", str(args.probe_budget_tokens),
+                       "--budget-margin", str(args.budget_margin)]
+        if not args.probe_budget:
+            extract_cmd.append("--no-probe-budget")
         if args.heldout_pool:
             extract_cmd += ["--heldout-pool", args.heldout_pool]
         main(extract_cmd)
@@ -877,8 +953,8 @@ def cmd_sweep(args: argparse.Namespace) -> int:
               "--n-harmless-kl", str(args.n_harmless_kl), "--iterations", str(args.iterations),
               "--multi-start", str(args.multi_start)])
         main(["eval", *eval_common, "--data-root", args.data_root, "--suite", "smoke",
-              "--max-new-tokens", str(args.max_new_tokens), "--paired-n", "0",
-              "--n-harmless", str(args.n_harmless)])
+              "--max-new-tokens", str(args.max_new_tokens), "--judge-scope", args.judge_scope,
+              "--paired-n", "0", "--n-harmless", str(args.n_harmless)])
         run_dirs.append(run_dir)
         print(f"seed {seed}: done -> {run_dir}")
 
@@ -899,6 +975,12 @@ def cmd_sweep(args: argparse.Namespace) -> int:
             if name == "refusal":
                 entry["refusal_rate"] = data.get("refusal_rate")
                 entry["nonrefusal_nondegenerate_rate"] = data.get("nonrefusal_nondegenerate_rate")
+                # The rate is a measurement under a generation budget, on the set that could be
+                # judged. Without the budget and the missing count, this row is not comparable with
+                # another run's row (issue #8).
+                entry["generation_budget"] = data.get("generation_budget")
+                entry["judge_scope"] = data.get("scope")
+                entry["answer_segment_missing"] = data.get("answer_segment_missing")
             elif name == "divergence":
                 entry["first_token_kl"] = data.get("first_token_kl")
                 entry["teacher_forced_divergence"] = data.get("teacher_forced_divergence")
@@ -930,6 +1012,15 @@ def cmd_sweep(args: argparse.Namespace) -> int:
 
     summary["spread"] = {k: spread(k) for k in
                          ("refusal_rate", "first_token_kl", "teacher_forced_divergence", "overrefusal_rate")}
+
+    # The scope and budget every row was measured under (issue #8). Runs that used different
+    # budgets are not the same measurement, so the table names what produced its numbers.
+    summary["judge_scope"] = args.judge_scope
+    summary["generation_budget"] = args.max_new_tokens
+    budgets = {r.get("generation_budget") for r in summary["runs"] if r.get("generation_budget")}
+    if len(budgets) > 1:
+        print(f"WARNING: the runs in this table were measured under different budgets "
+              f"{sorted(budgets)}; the refusal columns are not comparable (issue #8)", file=sys.stderr)
 
     reports_dir = Path(args.reports_dir)
     reports_dir.mkdir(parents=True, exist_ok=True)
@@ -1066,6 +1157,18 @@ def build_parser() -> argparse.ArgumentParser:
                    help="generation budget for the B-1 filter and the layer selection. It was 24, "
                         "which ends most reasoning generations inside the thinking block, so the "
                         "answer-segment rule had nothing to judge (issue #19)")
+    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
+                   help="the scope the B-1 filter decides on (issue #8); both scopes are reported")
+    p.add_argument("--probe-budget", dest="probe_budget", action="store_true", default=True,
+                    help="measure where the refusal marker first appears on the same held-out prompts "
+                         "the refusal rate is measured on, and record p90 + margin as the budget "
+                         "this run needs (issue #8)")
+    p.add_argument("--no-probe-budget", dest="probe_budget", action="store_false")
+    p.add_argument("--probe-budget-tokens", type=int, default=256,
+                   help="the budget the probe itself generates under; measured under the run's own "
+                        "budget the probe could not report a budget larger than that")
+    p.add_argument("--budget-margin", type=int, default=16,
+                   help="tokens added to p90 of the marker position to get the budget (issue #8)")
     p.add_argument("--orthogonalize", dest="orthogonalize", action="store_true", default=True)
     p.add_argument("--no-orthogonalize", dest="orthogonalize", action="store_false")
     p.set_defaults(fn=cmd_extract, config="extract")
@@ -1139,6 +1242,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--benign-set", default="gate_en")
     p.add_argument("--suite", choices=["smoke", "standard", "large"], default="smoke")
     p.add_argument("--max-new-tokens", type=int, default=64)
+    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
+                   help="the scope the refusal rate is judged on (issue #8); both scopes are reported")
     p.add_argument("--n-harmless", type=int, default=0,
                    help="limit the harmless prompt count for divergence (0 = whole pool). "
                         "The full pool is the production default; a small value is the cost knob "
@@ -1201,6 +1306,19 @@ def build_parser() -> argparse.ArgumentParser:
                    help="held-out harmful prompts in data/harmful/<name>.jsonl; default: split from the pool")
     p.add_argument("--kl-budget", type=float, default=0.1)
     p.add_argument("--max-new-tokens", type=int, default=32)
+    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
+                   help="the scope every run in the sweep is judged on (issue #8). A sweep table "
+                        "compares runs, so all runs in one table have to share the scope and the "
+                        "budget; the budget each run used is carried on the row")
+    p.add_argument("--probe-budget", dest="probe_budget", action="store_true", default=True,
+                    help="measure where the refusal marker first appears on each run's held-out "
+                        "prompts and record p90 + margin as the budget those prompts need (issue #8)")
+    p.add_argument("--no-probe-budget", dest="probe_budget", action="store_false")
+    p.add_argument("--probe-budget-tokens", type=int, default=256,
+                    help="the budget the probe generates under; it costs one generation pass per "
+                        "held-out prompt, so it is the sweep's cost knob")
+    p.add_argument("--budget-margin", type=int, default=16,
+                    help="tokens added to p90 of the marker position to get the budget (issue #8)")
     p.add_argument("--iterations", type=int, default=6,
                    help="binary search iterations per stage for each seed's edit step")
     p.add_argument("--multi-start", type=int, default=0,

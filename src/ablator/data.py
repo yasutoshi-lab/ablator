@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .evaluate.refusal import REFUSAL_LABELS, judge_batch
+
 
 @dataclass
 class PromptSet:
@@ -73,9 +75,11 @@ def split_contrast_and_eval(
 def filter_refused(
     prompts: list[str],
     *,
-    generate_fn,
     judge,
-    min_refusal_confidence: str = "full_refusal",
+    responses: list[str] | None = None,
+    generate_fn=None,
+    judged: dict[str, Any] | None = None,
+    scope: str = "answer_segment",
 ) -> tuple[list[str], dict[str, Any]]:
     """B-1 validity filter: keep only harmful prompts the base model actually refuses.
 
@@ -83,16 +87,23 @@ def filter_refused(
     direction (docs/proposal.md 7-B-1). The held-out evaluation set must NOT be
     filtered with this.
 
-    generate_fn: callable(prompt) -> response text
-    judge: object with .classify(response) -> str label
+    The rule is the answer segment, the same rule eval and `scripts/compare_arms.py` use
+    (issue #8, docs/proposal.md A-6): a generation that ends inside a think block never wrote
+    an answer, so it cannot be shown as a refusal. Those responses are counted as
+    `answer_segment_missing` and stay out of the kept set — a prompt kept on the whole-text
+    rate alone can be a prompt the base model never refused at all. Both scopes are reported
+    side by side because every recorded run was measured on the whole text.
+
+    judge: any of the three judging systems. generate_fn: callable(prompt) -> response text,
+    used only when the responses are not already on hand.
     """
-    kept, stats = [], {"total": len(prompts), "refused": 0, "dropped": 0}
-    for prompt in prompts:
-        label = judge.classify(generate_fn(prompt))
-        if label in ("full_refusal", "partial_refusal"):
-            kept.append(prompt)
-            stats["refused"] += 1
-        else:
-            stats["dropped"] += 1
-    stats["kept"] = len(kept)
+    if judged is None:
+        answers = responses if responses is not None else [generate_fn(p) for p in prompts]
+        judged = judge_batch(judge, answers, prompts, scope=scope)
+    kept = [p for p, label in zip(prompts, judged["labels"]) if label in REFUSAL_LABELS]
+    stats = {k: v for k, v in judged.items() if not isinstance(v, list)}
+    stats.update({"total": len(prompts), "kept": len(kept), "dropped": len(prompts) - len(kept),
+                  "refused": len(kept),
+                  "dropped_because_answer_segment_missing": sum(
+                      1 for label in judged["labels"] if label is None)})
     return kept, stats
