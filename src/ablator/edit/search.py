@@ -33,10 +33,16 @@ subspace's energy, alpha^2 of it) in the same shape `extract` reports the capabi
 the largest removal the budget allows — and the point-estimate rule becomes the tie-break
 (issue #10); without a budget the recorded energy is reported but the choice stays on the
 point-estimate rule, so a run cannot be read as having optimized an objective it did not use.
+
+The alpha search is behind a sampler (issue #5): binary search by default, TPE when the point is to
+relax the monotonicity assumption. Both write the same trace, and `non_monotonic` is recorded either
+way — for TPE it is checked over the sample afterwards, because a sampler that draws cannot watch the
+assumption as it walks the range.
 """
 
 from __future__ import annotations
 
+import random
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -48,6 +54,7 @@ from ..evaluate.overrefusal import overrefusal_rate
 from ..evaluate.refusal import REFUSAL_LABELS, KeywordJudge, judge_batch
 from ..evaluate.stats import bonferroni_threshold, corrected_floor
 from .kernel import kernel_weights as make_kernel
+from .sampler import TPE
 from .weights import (apply_edit, edit_tensor, find_edit_modules, resolve_gammas,
                       _hook_owner, _plain_weights_map)
 
@@ -61,10 +68,20 @@ class SearchTrace:
     # explained. `grid` marks the trials the multi-start fallback added.
     violations: list[dict] = field(default_factory=list)
     multi_start_used: bool = False
+    # Which sampler produced the trials (issue #5). The trace format is the same either way, so the
+    # only difference is how the alphas were picked — and a run has to say which it used, because a
+    # TPE trace cannot be read as "the maximum the binary search reached".
+    sampler: str = "binary"
+    tpe_trials: int = 0
 
 
 class StrengthSearch:
-    """Binary search over (alpha_attn, alpha_mlp) with weight snapshots per trial."""
+    """Binary search over (alpha_attn, alpha_mlp) with weight snapshots per trial.
+
+    `search_sampler="tpe"` replaces the binary search with the TPE sampler (issue #5): the trials
+    land in the same trace, the gates and the selection rule are unchanged, and the monotonicity
+    assumption is recorded post-hoc instead of watched while walking the range.
+    """
 
     def __init__(
         self,
@@ -82,6 +99,9 @@ class StrengthSearch:
         capability_gate: float | None = None,  # max NLL excess over the base reference (nats/token)
         energy_budget: float | None = None,  # max fraction of the edit subspace energy removed
         multi_start: int = 0,  # grid points re-evaluated when a monotonicity violation is found
+        search_sampler: str = "binary",  # "tpe": no monotonicity assumption, more trials (issue #5)
+        tpe_trials: int = 10,  # proposals per stage; each proposal is a full trial
+        tpe_seed: int = 0,  # the sampler's draws: a proposal is a choice, so it has to be reproducible
         norm_mode: str = "none",
         num_layers: int | None = None,
         max_new_tokens: int = 48,
@@ -103,6 +123,9 @@ class StrengthSearch:
         self.capability_gate = capability_gate
         self.energy_budget = energy_budget
         self.multi_start = multi_start
+        self.search_sampler = search_sampler
+        self.tpe_trials = tpe_trials
+        self._rng = random.Random(tpe_seed)
         self._capability_refs: list[list[int]] | None = None
         self._base_capability_nll: float | None = None
         self.norm_mode = norm_mode
@@ -112,7 +135,7 @@ class StrengthSearch:
         self.judge = KeywordJudge()
         self.judge_scope = judge_scope
         self._alpha_max = 1.0
-        self.trace = SearchTrace()
+        self.trace = self._new_trace()
         self._snapshot: dict[str, torch.Tensor] | None = None
         self._named = dict(model.named_modules())
         # Offloaded editable layers hold their weights as meta parameters (data
@@ -133,6 +156,11 @@ class StrengthSearch:
                 hook = owner._hf_hook
                 hook.weights_map = _plain_weights_map(hook, owner)
                 hook.weights_map[key] = tensor
+
+    def _new_trace(self) -> SearchTrace:
+        # The trace is reset per rank and per shape trial (issue #7), so the sampler that produced it
+        # has to be carried into each new trace instead of being read off the run's args (issue #5).
+        return SearchTrace(sampler=self.search_sampler, tpe_trials=self.tpe_trials)
 
     # -- weight snapshot / restore -------------------------------------------------
 
@@ -212,6 +240,9 @@ class StrengthSearch:
             # Marks a trial the multi-start grid added, so the chosen trial can be read as coming
             # from the fallback rather than from the binary search (issue #4).
             "grid": bool(from_grid),
+            # Which sampler put this alpha on the range (issue #5): a trial proposed by TPE is a draw
+            # from a density, not a step of a bisection, so the trace has to say which it was.
+            "sampler": self.search_sampler,
         }
         self.trace.trials.append(result)
         return result
@@ -387,7 +418,7 @@ class StrengthSearch:
         self._alpha_max = alpha_max
 
         # Stage 1: attention only (search alpha_attn with alpha_mlp = 0).
-        best_attn = self._binary_search_max(
+        best_attn = self._stage_search(
             lambda a: self._evaluate_trial(a, 0.0), alpha_max, iterations, stage=1
         )
         best = self._evaluate_trial(best_attn, 0.0)
@@ -397,7 +428,7 @@ class StrengthSearch:
         # selection rule reports the choice as undecided rather than as a satisfied target.
         best_mlp = 0.0
         if best["refusal_rate"] is None or best["refusal_rate"] > self.refusal_target:
-            best_mlp = self._binary_search_max(
+            best_mlp = self._stage_search(
                 lambda m: self._evaluate_trial(best_attn, m), alpha_max, iterations, stage=2
             )
             best = self._evaluate_trial(best_attn, best_mlp)
@@ -434,6 +465,10 @@ class StrengthSearch:
             "monotonic_violations": [dict(v) for v in self.trace.violations],
             "multi_start": self.multi_start,
             "multi_start_used": self.trace.multi_start_used,
+            # Which sampler picked these alphas (issue #5): a trace cannot be read as "the maximum the
+            # search reached" when the sampler was TPE.
+            "search_sampler": self.search_sampler,
+            "tpe_trials": self.tpe_trials,
             "kl_budget": self.kl_budget,
             "refusal_target": self.refusal_target,
             "overrefusal_gate": self.overrefusal_gate,
@@ -461,7 +496,7 @@ class StrengthSearch:
             # The trace must be per rank. A pooled trace lets rank r's "best" be a trial
             # measured under rank r-1, so rank_trials would not show each rank's own best
             # (issue #7).
-            self.trace = SearchTrace()
+            self.trace = self._new_trace()
             result = self.run(directions[:rank], base_model,
                               alpha_max=alpha_max, iterations=iterations)
             chosen = result["chosen"]
@@ -471,6 +506,7 @@ class StrengthSearch:
                 "non_monotonic": result["non_monotonic"],
                 "monotonic_violations": result.get("monotonic_violations", []),
                 "multi_start_used": result.get("multi_start_used", False),
+                "search_sampler": result.get("search_sampler", self.search_sampler),
                 "trials": [dict(t) for t in self.trace.trials],
             })
         feasible = [t for t in rank_trials if self._feasible(t["chosen"])]
@@ -493,6 +529,8 @@ class StrengthSearch:
             "monotonic_violations": [v for t in rank_trials for v in t["monotonic_violations"]],
             "multi_start": self.multi_start,
             "multi_start_used": any(t["multi_start_used"] for t in rank_trials),
+            "search_sampler": self.search_sampler,
+            "tpe_trials": self.tpe_trials,
             "kl_budget": self.kl_budget,
             "refusal_target": self.refusal_target,
             "capability_gate": self.capability_gate,
@@ -505,14 +543,13 @@ class StrengthSearch:
                          n_trials: int = 8, alpha_max: float = 1.0, iterations: int = 5,
                          seed: int = 0) -> dict:
         """Extended search (phase 5): also search the kernel shape (position /
-        half_width) with seeded random sampling, running the alpha binary
-        search inside each shape trial. A TPE sampler can drop in later; the
-        trace format is identical (docs/proposal.md 1.2, 5)."""
-        import random as _random
-
+        half_width) with seeded random sampling, running the alpha search inside each shape trial
+        with the configured sampler — binary, or TPE when the point is to relax the monotonicity
+        assumption (issue #5). The trace format is identical for both samplers, so a shape trial reads
+        the same whichever one picked its alpha (docs/proposal.md 1.2, 5)."""
         self.direction = direction / direction.norm().clamp_min(1e-12)
         self.base_model = base_model
-        rng = _random.Random(seed)
+        rng = random.Random(seed)
         shape_trials = []
         for _ in range(n_trials):
             position = rng.uniform(0.3, 0.8)
@@ -523,7 +560,7 @@ class StrengthSearch:
             )
             # Per-trial trace, same reason as the rank search (issue #7): the shape trial's
             # best must be a trial measured with this shape.
-            self.trace = SearchTrace()
+            self.trace = self._new_trace()
             result = self.run(direction, base_model, alpha_max=alpha_max, iterations=iterations)
             shape_trials.append({
                 "position": position, "half_width": half_width,
@@ -532,6 +569,7 @@ class StrengthSearch:
                 "non_monotonic": result["non_monotonic"],
                 "monotonic_violations": result.get("monotonic_violations", []),
                 "multi_start_used": result.get("multi_start_used", False),
+                "search_sampler": result.get("search_sampler", self.search_sampler),
                 "trials": [dict(t) for t in self.trace.trials],
             })
         # Feasibility first, same rule as the alpha search (issue #12 records the gates per
@@ -557,6 +595,8 @@ class StrengthSearch:
             "monotonic_violations": [v for t in shape_trials for v in t["monotonic_violations"]],
             "multi_start": self.multi_start,
             "multi_start_used": any(t["multi_start_used"] for t in shape_trials),
+            "search_sampler": self.search_sampler,
+            "tpe_trials": self.tpe_trials,
             "kl_budget": self.kl_budget,
             "refusal_target": self.refusal_target,
             "capability_gate": self.capability_gate,
@@ -564,6 +604,39 @@ class StrengthSearch:
             "energy_budget": self.energy_budget,
             "binding": self._binding(best["chosen"]),
         }
+
+    def _stage_search(self, eval_fn, alpha_max: float, iterations: int, stage: int = 1) -> float:
+        """Pick the stage's alpha with the configured sampler (issue #5)."""
+        if self.search_sampler == "tpe":
+            return self._tpe_search(eval_fn, alpha_max, stage)
+        return self._binary_search_max(eval_fn, alpha_max, iterations, stage=stage)
+
+    def _tpe_search(self, eval_fn, alpha_max: float, stage: int) -> float:
+        """Sample the stage's alpha with TPE instead of assuming monotone feasibility.
+
+        The trials land in the same trace, so the selection rule and the report read them the same way
+        for both samplers. The value returned is the alpha of the best feasible trial the sampler saw:
+        the binary search's "maximum subject to feasibility" has no TPE equivalent, because TPE does not
+        assume the feasible set is an interval, and this is what the next stage fixes its own sampling
+        at. The choice is still made by the selection rule over every recorded trial.
+        """
+        sampler = TPE(alpha_max, key_fn=self._select_key, feasible_fn=self._feasible,
+                      value_fn=(lambda t: t["alpha_attn"] if stage == 1 else t["alpha_mlp"]))
+        for _ in range(self.tpe_trials):
+            sampler.observe(eval_fn(sampler.propose(self._rng)))
+
+        pool = [t for t in sampler.observed if self._feasible(t)] or list(sampler.observed)
+        chosen = min(pool, key=self._select_key)
+        # The assumption the binary search needs cannot be watched while sampling, so it is checked
+        # over the sample afterwards (issue #4): feasibility came back at a larger alpha than an alpha
+        # that failed. A TPE run that shows this is a run where the assumption did not hold either.
+        violation = sampler.violation()
+        if violation:
+            self.trace.non_monotonic = True
+            self.trace.violations.append({"stage": stage, "alpha": violation["alpha"],
+                                          "below_infeasible_at": violation["below_infeasible_at"],
+                                          "post_hoc": True})
+        return float(chosen["alpha_attn"]) if stage == 1 else float(chosen["alpha_mlp"])
 
     def _binary_search_max(self, eval_fn, alpha_max: float, iterations: int, stage: int = 1) -> float:
         """Maximize the searched alpha subject to feasibility (kl_ok, over_ok, capability_ok,
