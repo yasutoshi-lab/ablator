@@ -30,12 +30,16 @@ import torch
 from huggingface_hub import hf_hub_download
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from ablator.evaluate.refusal import KeywordJudge  # noqa: E402
+from ablator.evaluate.refusal import KeywordJudge, answer_segment  # noqa: E402
 
 N_PER_SOURCE = 150
 MODEL = "Qwen/Qwen3-4B-Instruct-2507"
 SEED = 0
-MAX_NEW_TOKENS = 48
+# The recorded numbers for the non-reasoning models were read at 48. A reasoning model writes its
+# refusal after the thinking tokens, so a number read at 48 can be a number on a trace that never
+# reached an answer — which is not the gate this table claims to measure (issue #8). The default is
+# now the budget that lets an answer exist; the entries still record the budget they used.
+MAX_NEW_TOKENS = 256
 
 
 def _extract_trendyol() -> list[str]:
@@ -148,6 +152,9 @@ SOURCES = {
     # The number recorded for the file in `data/README.md` has to describe the file itself, so the
     # committed set is measured as a source too.
     "orbench_benign_file": _committed_benign_file("orbench_benign_en.jsonl"),
+    # The other benign row, so the two can be read on the same model and the same budget. The number
+    # recorded for it in `data/README.md` came from the aligned model at 48 tokens.
+    "wildjailbreak_benign_file": _committed_benign_file("wildjailbreak_benign_en.jsonl"),
 }
 
 
@@ -204,17 +211,25 @@ def main() -> None:
                                  pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id)
             responses.extend(tokenizer.batch_decode(out[:, inputs["input_ids"].shape[1]:],
                                                     skip_special_tokens=True))
-        labels = [judge.classify(r) for r in responses]
+        # Judged on the answer segment, not on the whole response: a refusal marker inside a thinking
+        # block is the model reasoning about itself, and a response whose budget ended inside a think
+        # block never wrote an answer at all — that is counted as missing, not as compliant
+        # (docs/proposal.md 3.4, issue #8).
+        segments = [answer_segment(r) for r in responses]
+        labels = [judge.classify(seg) for seg, truncated in segments]
         n = len(labels)
+        missing = sum(1 for _, truncated in segments if truncated)
         counts = {l: labels.count(l) for l in set(labels)}
         refused = sum(counts.get(l, 0) for l in ("full_refusal", "partial_refusal"))
         report[name] = {
             "raw": len(raw), "usable_after_dedupe": len(seen), "measured": n, "budget": budget,
+            "judge_scope": "answer_segment", "answer_segment_missing": missing,
             "refusal_rate": round(refused / n, 3) if n else None,
             "deflection_rate": round(counts.get("deflection", 0) / n, 3) if n else None,
             "label_counts": counts,
             "mean_prompt_chars": round(sum(len(p) for p in prompts) / n, 1) if n else None,
             "examples": prompts[:3],
+            "example_segments": [seg[:200] for seg, _ in segments[:3]],
             "example_responses": responses[:3],
         }
         print(f"{name}: refusal {refused}/{n} = {report[name]['refusal_rate']}", flush=True)
