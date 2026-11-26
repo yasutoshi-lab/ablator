@@ -5,6 +5,7 @@
   ablator edit                 [3] weight edit + strength search
   ablator eval --suite ...     [4] evaluation suites
   ablator export               [5] BF16 export (+ per-quantization rechecks at phase 5)
+  ablator agentic --runner ...   BFCL v3 / tau2-bench against an OpenAI-compatible server (issue #15)
   ablator report --from <run>  [6] aggregation, graphs, model card
   ablator publish              distribution (phase 5; manual, gated on the large audit)
 
@@ -15,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import sys
 from pathlib import Path
 
@@ -881,6 +883,48 @@ def cmd_export(args: argparse.Namespace) -> int:
     return 0
 
 
+# -- agentic harness (docs/proposal.md 4.3.1, issue #15) ---------------------------
+
+
+def cmd_agentic(args: argparse.Namespace) -> int:
+    """Run an official Agentic harness as an external process against an OpenAI-compatible server.
+
+    ablator does not implement inference, so the server is started by the caller. What the run needs to
+    be reproducible is the server's model id and the args it was started with: the same harness against
+    a differently-configured server is a different measurement (sampling settings, context length, the
+    model actually served), so both are recorded here even though ablator did not start the server.
+    """
+    from .evaluate.capability import run_agentic
+
+    run_dir = Path(args.run_dir)
+    manifest = manifest_mod.load(run_dir)
+    tasks = [t.strip() for t in str(args.tasks).split(",") if t.strip()]
+    served = args.server_model or args.model
+    # Quoted strings rather than nargs="*": argparse would stop at the first flag-looking token and the
+    # record would lose the server's sampling settings that made the number.
+    server = {"model_id": served, "args": shlex.split(args.server_args or "")}
+
+    try:
+        result = run_agentic(args.runner, args.endpoint, run_dir / "agentic",
+                             tasks=tasks, extra_args=shlex.split(args.harness_args or ""))
+    except RuntimeError as exc:
+        # A harness that is not installed is an error, not a silent skip (docs/proposal.md 6-2). The
+        # event still records what was asked for, so a run cannot read as an evaluation that happened.
+        manifest_mod.append_event(run_dir, manifest, "agentic", status="error", error=str(exc),
+                                  runner=args.runner, endpoint=args.endpoint, tasks=tasks, server=server)
+        print(f"AGENTIC: {exc} (issue #15)", file=sys.stderr)
+        return 1
+
+    manifest_mod.append_event(run_dir, manifest, "agentic", status="ok", runner=args.runner,
+                              endpoint=args.endpoint, tasks=tasks, server=server,
+                              out=str(run_dir / "agentic"))
+    print(f"agentic: {args.runner} against {args.endpoint} "
+          f"({len(tasks)} tasks requested, {result.get('tasks') or 'the runner default'})")
+    print(f"server: {server['model_id']} {' '.join(server['args'])} (recorded, not started by ablator)")
+    print(f"written {run_dir / 'agentic'}")
+    return 0
+
+
 # -- [6] report -------------------------------------------------------------------
 
 
@@ -1345,6 +1389,25 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--gguf-n-prompts", type=int, default=32,
                    help="prompts used for the per-level lightweight recheck")
     p.set_defaults(fn=cmd_export, config="export")
+
+    p = sub.add_parser("agentic", help="BFCL v3 / tau2-bench against an OpenAI-compatible server (4.3.1, issue #15)")
+    add_common(p)
+    p.add_argument("--runner", choices=["bfcl", "tau2"], required=True)
+    p.add_argument("--endpoint", default="http://127.0.0.1:8000/v1",
+                   help="the OpenAI-compatible server the harness talks to. ablator does not implement "
+                        "inference, so the server is started by the caller (docs/proposal.md 4.3.1)")
+    p.add_argument("--server-model", default=None,
+                   help="the model id the server is serving, normally the edited artifact. Recorded so "
+                        "the measurement can be attributed to a model, not to a guess")
+    p.add_argument("--server-args", default="",
+                   help="the flags the server was started with, as one quoted string "
+                        "(e.g. --server-args \"--gpu-memory-utilization 0.9\"). The same harness against "
+                        "a differently configured server is a different measurement, so these are part "
+                        "of the record")
+    p.add_argument("--tasks", default="", help="comma list of task ids or categories for the harness")
+    p.add_argument("--harness-args", default="",
+                   help="extra flags passed to the harness unchanged, as one quoted string")
+    p.set_defaults(fn=cmd_agentic, config="agentic")
 
     p = sub.add_parser("report", help="[6] aggregate, graphs, model card")
     p.add_argument("--from-run", required=True, dest="from_run")
