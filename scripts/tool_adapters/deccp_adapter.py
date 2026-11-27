@@ -86,6 +86,7 @@ def main() -> None:
 
     out = Path(args.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
+    import torch
     from transformers import AutoModelForCausalLM
 
     # deccp's own script passes `config=` and `state_dict=` together with a model name,
