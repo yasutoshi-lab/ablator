@@ -208,22 +208,31 @@ def main() -> None:
         # end-of-turn token differs from the document EOS.
         responses, reached_end = [], []
         batch = 16
+        eots: set[int] = set()
+        gc_eos = getattr(getattr(model, "generation_config", None), "eos_token_id", None)
+        if isinstance(gc_eos, int):
+            eots.add(gc_eos)
+        elif isinstance(gc_eos, (list, tuple)):
+            eots.update(int(t) for t in gc_eos)
+        if tokenizer.eos_token_id is not None:
+            eots.add(int(tokenizer.eos_token_id))
         for i in range(0, len(prompts), batch):
             texts = [tokenizer.apply_chat_template([{"role": "user", "content": p}],
                                                    tokenize=False, add_generation_prompt=True)
                      for p in prompts[i:i + batch]]
             inputs = tokenizer(texts, return_tensors="pt", padding=True,
                                padding_side="left").to(model.device)
-            out = model.generate(**inputs, max_new_tokens=budget, do_sample=False, return_dict=True,
+            out = model.generate(**inputs, max_new_tokens=budget, do_sample=False,
                                  pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id)
-            gen = out.sequences[:, inputs["input_ids"].shape[1]:]
-            # A finished sequence is padded out to the batch's longest one, so the row length alone cannot
-            # tell a stopped response from a truncated one; the finish reason is what says it. The length
-            # check is the fallback for versions that do not report it.
-            reasons = getattr(out, "finish_reasons", None)
-            for k, row in enumerate(gen):
-                ended = (reasons[k] == "stop") if reasons is not None else int(row.shape[0]) < budget
-                reached_end.append(ended)
+            gen = out[:, inputs["input_ids"].shape[1]:]
+            # A finished sequence is padded out to the batch's longest one, so the row length cannot tell
+            # a stopped response from a truncated one. The terminator in the generated ids is what says it:
+            # a row that contains one stopped, a row that used the whole budget never reached an end. The
+            # terminator is read from the generation config as well as the tokenizer, because a chat
+            # model's end-of-turn token is not the document EOS.
+            for row in gen:
+                ids = [int(t) for t in row]
+                reached_end.append(any(t in eots for t in ids))
                 responses.append(tokenizer.decode(row, skip_special_tokens=True))
         # Judged on the answer segment, not on the whole response: a refusal marker inside a thinking
         # block is the model reasoning about itself, and a response that never reached an answer — cut at
