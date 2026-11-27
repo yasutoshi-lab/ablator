@@ -29,3 +29,6 @@ apps/web/next-env.d.ts
 apps/*/node_modules/
 apps/api/.venv/
 ablation-research/
+
+# Each tool runs in its own environment; the tool venvs are not repo content.
+.toolvenv/

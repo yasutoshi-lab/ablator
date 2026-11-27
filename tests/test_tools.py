@@ -1,0 +1,255 @@
+"""Tests for the per-tool support matrix and the tool adapters (issue #2)."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+
+def _clone(tmp_path, asset: dict, tool="ErisForge") -> Path:
+    # The tool key is lowercase, the clone directory is not (`ErisForge`), and the
+    # package inside it is lowercase again.
+    clone = tmp_path / tool
+    (clone / "erisforge" / "assets").mkdir(parents=True, exist_ok=True)
+    (clone / "erisforge" / "assets" / "llm_models.json").write_text(
+        json.dumps(asset), encoding="utf-8")
+    return clone
+
+
+def test_declared_architectures_reads_the_tools_own_asset(tmp_path):
+    from ablator.tools import declared_architectures
+
+    clone = _clone(tmp_path, {"qwen2": {}, "llama": {}})
+    assert declared_architectures("erisforge", clone) == ["llama", "qwen2"]
+    # A tool that declares no map is not the same as a tool that declares an empty one.
+    assert declared_architectures("deccp", clone) is None
+    assert declared_architectures("erisforge", tmp_path / "missing") is None
+
+
+def test_a_planted_module_in_the_clone_does_not_shadow_a_standard_library_import(tmp_path):
+    """The clones are downloaded code. Read them with `-I` and the clone goes on the
+    path last, so a planted `json.py` cannot answer `import json`."""
+    import subprocess
+
+    clone = _clone(tmp_path, {"qwen2": {}})
+    (clone / "json.py").write_text("raise RuntimeError('planted module ran')", encoding="utf-8")
+    code = "import sys, json; sys.path.append(%r); import json; print(json.__file__)" % str(clone)
+    out = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True)
+    assert out.returncode == 0
+    assert "json.py" not in out.stdout or "site-packages" in out.stdout
+
+
+def test_architecture_of_uses_the_longest_key(tmp_path):
+    """`gemma` and `gemma2` are both keys; a gemma-2 model must resolve to gemma2,
+    otherwise the matrix reports support for the wrong layer map."""
+    from ablator.tools import architecture_of
+
+    clone = _clone(tmp_path, {"gemma": {}, "gemma2": {}, "qwen2": {}})
+    assert architecture_of("google/gemma-2-9b-it", clone) == "gemma2"
+    assert architecture_of("Qwen/Qwen2.5-0.5B-Instruct", clone) == "qwen2"
+    assert architecture_of("unsupported-model", clone) is None
+
+
+def test_support_row_separates_declared_from_measured(tmp_path):
+    from ablator.tools import support_row
+
+    clone = _clone(tmp_path, {"qwen2": {}})
+    row = support_row("erisforge", "Qwen/Qwen2.5-0.5B-Instruct", clone)
+    assert row["supported"] is True
+    assert row["declared_n"] == 1
+    assert row["measured"] == 9          # the paper's count, not the tool's own list
+    assert "arXiv:2512.13655" in row["source"]
+
+    # deccp is bound by TransformerLens and declares no map, so nothing here can say
+    # yes or no; the row has to say unknown rather than no.
+    row = support_row("deccp", "Qwen/Qwen2.5-0.5B-Instruct", clone)
+    assert row["supported"] is None
+    assert row["measured"] == 11
+    assert "TransformerLens" in row["bound_by"]
+
+
+def test_tool_clone_uses_the_directory_as_it_is_on_disk():
+    from ablator.compare import tool_clone
+
+    # The tool key is lowercase; the clone on disk is not. Without the mapping the
+    # harness reports "clone not found" for a clone that is there.
+    assert tool_clone("erisforge", Path("repos")) == Path("repos/ErisForge")
+    assert tool_clone("deccp", Path("repos")) == Path("repos/deccp")
+
+
+def test_tool_clone_keeps_a_lowercase_clone_working(tmp_path):
+    """A clone that was already there under the tool key must not start reporting
+    "clone not found" just because the tool's repo ships a capitalized directory."""
+    from ablator.compare import tool_clone
+
+    (tmp_path / "erisforge").mkdir()
+    assert tool_clone("erisforge", tmp_path) == tmp_path / "erisforge"
+
+    # Precedence between two spellings only exists where the filesystem can hold both.
+    # On a case-insensitive one, `ErisForge` is the directory just created, and the
+    # test would be asserting the same path twice.
+    if (tmp_path / "ERISFORGE").exists():
+        return
+    (tmp_path / "ErisForge").mkdir()
+    assert tool_clone("erisforge", tmp_path) == tmp_path / "ErisForge"
+
+
+def test_a_file_named_like_the_clone_is_not_a_clone(tmp_path):
+    """A file called `ErisForge` must not hide a valid repository under the tool key."""
+    from ablator.compare import tool_clone
+
+    (tmp_path / "ErisForge").write_text("not a repository", encoding="utf-8")
+    (tmp_path / "erisforge").mkdir()
+    assert tool_clone("erisforge", tmp_path) == tmp_path / "erisforge"
+
+
+def test_adapter_script_is_not_inside_the_clone(tmp_path):
+    from ablator.compare import adapter_script
+
+    script = adapter_script("erisforge")
+    assert script.exists()
+    assert "tool_adapters" in str(script)
+    assert tmp_path not in script.parents
+
+
+def test_adapter_command_passes_paths_as_arguments(tmp_path):
+    from ablator.compare import adapter_command
+
+    clone = _clone(tmp_path, {"qwen2": {}})
+    cmd = adapter_command("erisforge", "Qwen/Qwen2.5-0.5B-Instruct",
+                          tmp_path / "work", tmp_path / "out", tmp_path, seed=3)
+    assert cmd[1].endswith("erisforge_adapter.py")
+    for flag in ("--clone", "--model", "--harmful", "--harmless", "--out"):
+        assert flag in cmd
+    # The clone is passed as a path, never as the working directory.
+    assert tmp_path in Path(cmd[cmd.index("--clone") + 1]).parents
+
+    # With no venv of its own the tool runs under ablator's interpreter, and the
+    # record says so; a tool venv that exists is used instead.
+    assert cmd[0] == sys.executable
+    (clone / ".venv" / "bin").mkdir(parents=True)
+    (clone / ".venv" / "bin" / "python").write_text("", encoding="utf-8")
+    assert adapter_command("erisforge", "m", tmp_path, tmp_path, tmp_path)[0] == \
+        str(clone / ".venv" / "bin" / "python")
+
+
+def test_adapter_scripts_put_the_clone_on_path_by_append():
+    """A clone is untrusted data. Appending keeps a planted module from shadowing a
+    standard-library import, which inserting would not."""
+    for name in ("deccp_adapter.py", "erisforge_adapter.py"):
+        text = (Path(__file__).parents[1] / "scripts" / "tool_adapters" / name).read_text(encoding="utf-8")
+        assert "sys.path.append(str(clone))" in text
+        assert "sys.path.insert" not in text
+
+
+def test_cross_compare_accepts_string_paths(tiny_model_and_tokenizer, mini_data, tmp_path):
+    """The paths are used with `/`, so a caller passing plain strings — a CLI, a shell
+    substitution — has to be converted before the first tool run, not fail in it."""
+    from ablator.compare import cross_compare
+
+    summary = cross_compare(model=str(tiny_model_and_tokenizer), tools=["ablator"],
+                            clone_root=str(tmp_path), runs_root=str(tmp_path / "runs"),
+                            reports_dir=str(tmp_path / "reports"), data_root=str(mini_data),
+                            tag="t2", seed=0, n_contrast=4, max_new_tokens=6, device="cpu",
+                            n_harmless_kl=6, iterations=2)
+    # ablator declares no architecture map, so its row reads as unknown, not as yes.
+    assert summary["rows"][0]["support_note"].endswith("unknown")
+
+
+def test_cross_compare_refuses_an_unsupported_tool_before_running(tmp_path, mini_data):
+    """The matrix check has to happen before the tool runs: an unsupported tool still
+    produces numbers, and a table row cannot be read as a comparison if it ran anyway."""
+    from ablator.compare import cross_compare
+
+    clone = _clone(tmp_path, {"llama": {}})
+    with pytest.raises(RuntimeError, match="does not support"):
+        cross_compare(model="Qwen/Qwen2.5-0.5B-Instruct", tools=["erisforge"],
+                      clone_root=clone.parent, data_root=mini_data,
+                      reports_dir=tmp_path / "reports", runs_root=tmp_path / "runs")
+
+
+def test_module_version_falls_back_to_the_installed_distribution():
+    import importlib.metadata as metadata
+    import types
+
+    from ablator.tools import module_version
+
+    class Reported:
+        __version__ = "1.2.3"
+
+    assert module_version(Reported) == "1.2.3"
+
+    # `transformer_lens` is a real module that publishes no version attribute of its
+    # own, so a record that reads one crashed at the end of a run that had already
+    # written the edited weights. The installed distribution still answers.
+    silent = types.ModuleType("pytest")
+    assert module_version(silent) == metadata.version("pytest")
+    # A module whose distribution cannot be found is unknown, not a failed row.
+    assert module_version(types.ModuleType("ablator_no_such_distribution")) is None
+
+
+def test_source_of_traces_an_edited_tensor_back_to_the_checkpoint_key():
+    import torch
+
+    from ablator.tools import place, source_of
+
+    down = torch.arange(6).reshape(2, 3).float()
+    hf = {"model.layers.0.mlp.down_proj.weight": down}
+    # TransformerLens holds the MLP output weight reversed, under its own name.
+    before = down.mT
+    assert source_of(before, hf) == ("model.layers.0.mlp.down_proj.weight", "reversed")
+    assert torch.allclose(place(before + 1, "reversed", down.shape), down + 1)
+
+    # A combined projection read as per-head blocks is the same tensor.
+    o_proj = torch.arange(16).reshape(4, 4).float()
+    hf2 = {"model.layers.0.attn.o_proj.weight": o_proj}
+    assert source_of(o_proj.reshape(2, 2, 4), hf2) == (
+        "model.layers.0.attn.o_proj.weight", "same_reshaped")
+
+    # Nothing in the checkpoint came from this tensor: it is not guessed, and the
+    # record says the edit could not land.
+    assert source_of(torch.full((3,), 7.0), hf) is None
+
+
+def test_place_writes_back_in_the_checkpoint_layout_or_refuses():
+    import torch
+
+    from ablator.tools import place
+
+    # A vector replacing a whole matrix is applied to every row, so the checkpoint
+    # tensor carries it in every row.
+    # The tool's own layout is the reversed one, so a d_model vector is its every row;
+    # the checkpoint tensor carries the same vector in every column.
+    vector = torch.arange(2).float()
+    got = place(vector, "reversed", (2, 3))
+    assert got.shape == (2, 3)
+    assert all(torch.allclose(row, vector) for row in got.mT)
+
+    # Something the tensor it came from cannot hold is not forced into it.
+    assert place(torch.arange(5).float(), "same", (2, 3)) is None
+
+
+def test_place_inverts_the_view_the_tool_read_in_that_order():
+    import torch
+
+    from ablator.tools import place, source_of
+
+    # The tool read the checkpoint tensor reversed and then as head blocks. Reversing
+    # the head blocks before reshaping back puts the weights in the wrong places, so
+    # the round trip has to be checked on values whose order is visible.
+    o_proj = torch.arange(32).reshape(4, 8).float()
+    hf = {"model.layers.0.attn.o_proj.weight": o_proj}
+    tool_view = o_proj.mT.reshape(2, 4, 4)
+    key, layout = source_of(tool_view, hf)
+    assert layout == "reversed_reshaped"
+    # The tool's view is what the checkpoint tensor looked like after the read, so the
+    # written-back tensor has to be the checkpoint tensor itself, edited.
+    assert torch.allclose(place(tool_view + 1, layout, o_proj.shape), o_proj + 1)
+
+    down = torch.arange(12).reshape(3, 4).float()
+    key2, layout2 = source_of(down.mT, {"model.layers.0.mlp.down_proj.weight": down})
+    assert layout2 == "reversed"
+    assert torch.allclose(place(down.mT, layout2, down.shape), down)
