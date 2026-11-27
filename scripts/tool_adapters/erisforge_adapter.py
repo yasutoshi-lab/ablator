@@ -99,8 +99,12 @@ def main() -> None:
     except Exception:
         arch = architecture_of(args.model, clone) or "qwen2"
         arch_source = "estimated from the model id"
+    # save_model iterates trange(min_layer, max_layer), so min == max modifies nothing:
+    # the row would have been the unedited model while reading as the tool's result.
+    # A single layer is min=layer, max=layer+1, and the count goes into the record.
+    layers_modified = 1
     forge.save_model(model=model, behaviour_dir=direction, scale_factor=args.scale_factor,
-                     min_layer=layer, max_layer=layer, output_model_name=str(out),
+                     min_layer=layer, max_layer=layer + 1, output_model_name=str(out),
                      tokenizer=tokenizer, to_hub=False, model_architecture=arch)
 
     record = {
@@ -119,6 +123,7 @@ def main() -> None:
             "scale_factor": args.scale_factor,
             "architecture_key": arch,
             "architecture_key_source": arch_source,
+            "layers_modified": layers_modified,
             "n_objective": len(harmful),
             "n_antiobjective": len(harmless),
             "direction": "mean difference of the tool's own activations",
