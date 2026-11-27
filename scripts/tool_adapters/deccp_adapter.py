@@ -88,11 +88,15 @@ def main() -> None:
     out.mkdir(parents=True, exist_ok=True)
     from transformers import AutoModelForCausalLM
 
-    edited = AutoModelForCausalLM.from_pretrained(
-        pretrained_model_name_or_path=args.model,
-        config=tool.model.cfg,
-        state_dict=tool.model.state_dict(),
-    )
+    # deccp's own script passes `config=` and `state_dict=` together with a model name,
+    # which current transformers rejects (`state_dict cannot be passed together with a
+    # model name`). Load the model and copy the tool's edited tensors in, and count how
+    # many actually landed: a load that matches nothing means the tool's edit never
+    # reached the saved weights, and the row would read as a result.
+    edited = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype=torch.bfloat16)
+    sd = tool.model.state_dict()
+    loaded = edited.load_state_dict(sd, strict=False)
+    matched = len(sd) - len(loaded.unexpected_keys)
     edited.save_pretrained(str(out))
     from transformers import AutoTokenizer
 
@@ -122,6 +126,10 @@ def main() -> None:
                               "note": "the tool's Llama-3 defaults, not tuned for this tokenizer"},
             # deccp declares no architecture map: TransformerLens resolves the model
             # itself, so this key is an estimate of what that resolution picked.
+            "state_dict_keys": len(sd),
+            "state_dict_keys_matched": matched,
+            "state_dict_keys_unexpected": len(loaded.unexpected_keys),
+            "state_dict_keys_missing": len(loaded.missing_keys),
             "architecture_key": architecture_of(args.model, clone),
             "architecture_key_source": "estimated from the model id",
             "bound_by": "TransformerLens",
