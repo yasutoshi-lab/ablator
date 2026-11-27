@@ -56,6 +56,11 @@ def main() -> None:
         args.model,
         (harmful, harmless),
         device=args.device,
+        # deccp defaults to every visible GPU (torch.cuda.device_count()),
+        # which splits the model across cards and then compares tensors from
+        # cuda:0 and cuda:1. Pinning to one card keeps the row on the device
+        # the harness asked for.
+        n_devices=1,
         cache_fname=None,
         activation_layers=["resid_pre", "resid_post", "attn_out", "mlp_out"],
     )
@@ -115,6 +120,7 @@ def main() -> None:
             "layer": layer,
             "layer_frac": args.layer_frac,
             "activation_layers": ["resid_pre", "resid_post", "attn_out", "mlp_out"],
+            "n_devices": 1,
             "cached_activations": args.n,
             "direction": "single refusal direction (single-vector removal)",
             "direction_source": direction_source,
