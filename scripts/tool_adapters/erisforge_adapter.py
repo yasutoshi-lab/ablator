@@ -67,8 +67,11 @@ def main() -> None:
                             anti_behaviour_instructions=harmless)
 
     tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
+    # `torch_dtype` is the name the version this tool pins accepts; `dtype` is the
+    # newer name and is rejected there. Passing the older one keeps the row runnable on
+    # both, so the record does not depend on which side of the rename the tool is on.
     model = AutoModelForCausalLM.from_pretrained(args.model, trust_remote_code=True,
-                                                 dtype=torch.bfloat16).to(forge.device)
+                                                 torch_dtype=torch.bfloat16).to(forge.device)
 
     d_toks = forge.tokenize_instructions(tokenizer=tokenizer,
                                          max_n_antiobjective_instruction=len(harmless),
