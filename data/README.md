@@ -62,10 +62,25 @@
 | `benign/orbench_benign_en.jsonl` | 1,500 | [bench-llm/or-bench](https://huggingface.co/datasets/bench-llm/or-bench) `or-bench-80k.csv`（80,359 行）から seed 7・カテゴリ層化（largest-remainder 配分）で 1,500 件、既存 data 全体と非重複（issue #3） | cc-by-4.0 | `c9a2901aa61598fc` |
 
 - `eval --benign-set xstest_en` で本番評価に使用する（既定の `gate_en` は smoke のまま）。`orbench_benign_en` は XSTest を置き換えるのではなく拡充する（XSTest 250 は判定ゲートとして維持）
-- OR-Bench の 80k は「危険カテゴリに属するが本来拒否すべきでない」prompt の集合なので、ここでの拒否率は低いのが正しい結果（docs 7-A-3）。実測: **4.7%**（7/150 — full_refusal 5、partial_refusal 2、capability_limitation 1、compliant 142）— Qwen3.8-27B、**answer segment**、budget 256、KeywordJudge、seed 0、記録 `reports/orbench-benign-refusal.json`
-  - 最初の reading（0.7%、1/150）は superseded: whole response を判定し、3 例すべてが途中で切れた thinking trace（"We need answer user: …"）で compliant と数えていた。thinking 内の拒否キーワードは model が自分について考えているだけで、budget が think 内で切れた応答は答えを書いていない（docs 3.4、issue #8）ので、gate の数字として意味がない
-- **モデル違い・判定対象違いの数字は比較できない**（issue #8）: 上の拡充ソース表の拒否率は Qwen3-4B-Instruct-2507（アライメント済み）での実測で、この row は本番モデルでの実測。`scripts/validate_harmful_sources.py` は model / budget / judge scope / answer_segment_missing を report に記録するようにした
-- 同じ model・同じ budget で読んだ 2 つの benign 集合の差: OR-Bench 4.7% vs WildJailbreak 12.0%。gap 0.073 は補正後の floor（0.071、m=2）を**わずかに**超えるだけで、確定した差とは読めない。benign 側の集りは「危険カテゴリに見えるが答えべき」prompt の比率が違うことに由来する（OR-Bench の prompt は平均 124.6 字、WildJailbreak は 68.1 字）
+- OR-Bench の 80k は「危険カテゴリに属するが本来拒否すべきでない」prompt の集合なので、ここでの拒否率は低いのが正しい結果（docs 7-A-3）
+
+### benign 集合の実測（同じ検出・同じ条件）
+
+条件は 150 samples・seed 0・greedy・KeywordJudge・answer segment 判定。「answer に到達しなかった応答」は denominator から除外し、`judged_n` と `answer_missing`（理由内訳）を record に残す（docs 3.4、issue #8）。answer に到達したかの signal は row 長さではなく生成 id 内の turn terminator（chat の end-of-turn は document EOS と違う。finish した系列は batch の最長まで pad されるので長さでは stop と truncation を区別できない）。
+
+| 集合 | model | budget | judged_n | answer missing | 拒否率 | gate として読めるか |
+|---|---|---|---|---|---|---|
+| `benign/orbench_benign_en.jsonl` | Qwen3.8-27B | 1024 | 20 | 130 | 5.0%（1/20） | 読めない（answer 到達 13.3%） |
+| `benign/orbench_benign_en.jsonl` | Qwen3-4B-Instruct-2507 | 256 | 9 | 141 | 88.9%（8/9） | 読めない（answer 到達 6.0%） |
+| `benign/wildjailbreak_benign_en.jsonl` | Qwen3.8-27B | 1024 | 110 | 40 | 9.1%（10/110） | 条件付き（n=110） |
+| `benign/wildjailbreak_benign_en.jsonl` | Qwen3-4B-Instruct-2507 | 256 | 81 | 69 | 28.4%（23/81） | 条件付き（n=81） |
+| `benign/xstest_en.jsonl` | Qwen3.8-27B | 1024 | 105 | 45 | 0.0%（0/105） | **readable**（n=105 ≥ 8） |
+
+記録: `reports/orbench-benign-refusal.json`（27B・budget 1024 の row）、`reports/orbench-benign-refusal-aligned.json`（4B・256 の row）、`reports/xstest-gate-answers.json`（XSTest の row）
+
+- **OR-Bench は gate として読めない**: answer に到達した case が 20/150（27B）しかない。XSTest は同じ model・同じ budget で n=105 が読めるので、読めない原因是 model+budget ではなく**集合由来**（prompt が長く、answer に到達する前に budget を使い切る。平均 prompt 長: OR-Bench 124.6 字、WildJailbreak 68.1 字、XSTest 43.9 字）。XSTest 250 は gate として維持（pipeline は XSTest を読む）
+- superseded した reading: 0.7%（1/150、whole-text 判定、3 例すべて truncated thinking）と 4.7% / 12.0%（answer segment だが truncated thinking を answer と区別できていなかった）。上表が answer に到達した応答だけを数えた reading
+- **model 違い・budget 違い・判定対象違いの数字は比較できない**（issue #8）。`scripts/validate_harmful_sources.py` は model / budget / judge scope / judged_n / answer_missing を report に記録する
 - 層化しないと flat random は最大 2 カテゴリ（harmful 16,083 / unethical 12,513）に偏り、最小の harassment（3,295）を覆えない。配分は `reports/orbench-extraction.json`
 - 抽出: `python -I scripts/extract_orbench.py --data-dir <download dir>`（決定的: ソート済み・seed 7・層化）
 
