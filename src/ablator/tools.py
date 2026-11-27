@@ -94,9 +94,26 @@ def source_of(tool_tensor, hf_state_dict: dict) -> tuple[str, str] | None:
 
 
 def place(tool_tensor, layout: str, target_shape):
-    """The tool's edited tensor, written back in the checkpoint's own layout."""
-    view = tool_tensor.mT if layout.startswith("reversed") and tool_tensor.ndim >= 2 else tool_tensor
-    return view.reshape(target_shape) if view.shape != target_shape else view
+    """The tool's edited tensor, written back in the checkpoint's own layout.
+
+    None when the tool wrote something the checkpoint cannot hold: a tensor whose
+    size does not fit the tensor it came from is not forced into it.
+    """
+    reversed_layout = layout.startswith("reversed")
+    shape = tuple(reversed(target_shape)) if reversed_layout else tuple(target_shape)
+    if tool_tensor.ndim == 1 and tool_tensor.numel() == shape[-1]:
+        # The tool replaced a whole weight matrix with one vector, and its forward
+        # applies that vector to every row: the checkpoint tensor carries it in every row.
+        view = tool_tensor.reshape(1, -1).expand(shape)
+    elif tool_tensor.shape == shape:
+        view = tool_tensor
+    elif tool_tensor.numel() == int(torch.prod(torch.tensor(shape))):
+        view = tool_tensor.reshape(shape)
+    else:
+        return None
+    if reversed_layout and view.ndim >= 2:
+        view = view.mT
+    return view.contiguous()
 
 
 def declared_architectures(tool: str, clone: Path) -> list[str] | None:

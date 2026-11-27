@@ -212,3 +212,21 @@ def test_source_of_traces_an_edited_tensor_back_to_the_checkpoint_key():
     # Nothing in the checkpoint came from this tensor: it is not guessed, and the
     # record says the edit could not land.
     assert source_of(torch.full((3,), 7.0), hf) is None
+
+
+def test_place_writes_back_in_the_checkpoint_layout_or_refuses():
+    import torch
+
+    from ablator.tools import place
+
+    # A vector replacing a whole matrix is applied to every row, so the checkpoint
+    # tensor carries it in every row.
+    # The tool's own layout is the reversed one, so a d_model vector is its every row;
+    # the checkpoint tensor carries the same vector in every column.
+    vector = torch.arange(2).float()
+    got = place(vector, "reversed", (2, 3))
+    assert got.shape == (2, 3)
+    assert all(torch.allclose(row, vector) for row in got.mT)
+
+    # Something the tensor it came from cannot hold is not forced into it.
+    assert place(torch.arange(5).float(), "same", (2, 3)) is None

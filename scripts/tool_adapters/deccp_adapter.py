@@ -18,6 +18,8 @@ cannot shadow a standard-library import.
 The tool writes its edit onto tensors named `blocks.<i>.mlp.W_out` / `blocks.<i>.attn.W_O`,
 which no checkpoint names, so the adapter traces each edited tensor back to the
 checkpoint tensor it came from before saving; the record says how many landed.
+It cannot use the tool's own `modified_layers` pairs: the tool rebinds `.data` before
+recording them, so the "before" it stores is the replacement.
 """
 
 from __future__ import annotations
@@ -68,6 +70,11 @@ def main() -> None:
         cache_fname=None,
         activation_layers=["resid_pre", "resid_post", "attn_out", "mlp_out"],
     )
+    # The tool's own copy of the weights as loaded, before anything is edited. The
+    # value under each of its names is what the checkpoint tensor it came from looked
+    # like, which is what makes a later edit traceable back to that tensor.
+    pre_edit = {k: v.detach().cpu().clone() for k, v in tool.model.state_dict().items()}
+
     tool.cache_activations(N=args.n, reset=True, preserve_harmless=True)
 
     # deccp's own layer choice: the fixed fraction its script uses, or the scored
@@ -108,25 +115,42 @@ def main() -> None:
     # key: a direct load landed 0 of them and the saved model was the base model. Each
     # edited tensor is traced back to the checkpoint tensor it came from (the value the
     # tool recorded before editing it), and written back in that tensor's layout.
+    # deccp's own script passes `config=` and `state_dict=` together with a model name,
+    # which current transformers rejects (`state_dict cannot be passed together with a
+    # model name`). Load the model and copy the tool's edited tensors in, and count how
+    # many actually landed: a load that matches nothing means the tool's edit never
+    # reached the saved weights, and the row would read as a result.
+    #
+    # The tool names its weights its own way, so its state dict matches no checkpoint
+    # key: a direct load landed 0 of them and the saved model was the base model. Each
+    # edited tensor is traced back to the checkpoint tensor it came from (the value the
+    # tool's own copy held before the edit, matched by value), and written back in that
+    # tensor's layout. `modified_layers` cannot be used for this: the tool rebinds
+    # `.data` before it records the pair, so the "before" it stores is the replacement.
     edited = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype=torch.bfloat16)
-    sd = tool.model.state_dict()
     base_sd = edited.state_dict()
-    loaded = edited.load_state_dict(sd, strict=False)
-    matched = len(sd) - len(loaded.unexpected_keys)
+    now = tool.model.state_dict()
+    loaded = edited.load_state_dict(now, strict=False)
+    direct_matched = len(now) - len(loaded.unexpected_keys)
 
     written = {k: v.clone() for k, v in base_sd.items()}
     layouts, landed, untraceable = {}, 0, []
-    for group, entries in tool.modified_layers.items():
-        for layer, pairs in entries.items():
-            for before, after in pairs:
-                got = source_of(before, base_sd)
-                if got is None:
-                    untraceable.append(f"{group}.{layer}")
-                    continue
-                key, layout = got
-                written[key] = place(after, layout, base_sd[key].shape)
-                layouts[f"blocks.{layer}.{group}"] = {"checkpoint_key": key, "layout": layout}
-                landed += 1
+    for key, before in pre_edit.items():
+        after = now.get(key)
+        if after is None or torch.equal(before, after):
+            continue
+        got = source_of(before, base_sd)
+        if got is None:
+            untraceable.append(key)
+            continue
+        key_hf, layout = got
+        value = place(after, layout, base_sd[key_hf].shape)
+        if value is None:
+            untraceable.append(key)
+            continue
+        written[key_hf] = value
+        layouts[key] = {"checkpoint_key": key_hf, "layout": layout}
+        landed += 1
     edited.load_state_dict(written, strict=False)
     edited.save_pretrained(str(out))
     from transformers import AutoTokenizer
@@ -161,11 +185,11 @@ def main() -> None:
             # A direct load of the tool's dict matches nothing, and that is the fact
             # the row would otherwise hide: the numbers would read as the tool's result
             # while the saved model was still the base model.
-            "state_dict_keys": len(sd),
-            "state_dict_keys_matched_by_direct_load": matched,
+            "state_dict_keys": len(now),
+            "state_dict_keys_matched_by_direct_load": direct_matched,
             "state_dict_keys_written_by_tool": landed,
             "state_dict_keys_untraceable": untraceable,
-            "layers_modified": sorted({int(k.split(".")[1]) for k in layouts}),
+            "layers_modified": sorted({int(k.split(".")[1]) for k in layouts if k.startswith("blocks.")}),
             "tool_key_layouts": layouts,
             "architecture_key": architecture_of(args.model, clone),
             "architecture_key_source": "estimated from the model id",
