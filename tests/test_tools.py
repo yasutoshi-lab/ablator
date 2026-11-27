@@ -87,9 +87,23 @@ def test_tool_clone_keeps_a_lowercase_clone_working(tmp_path):
 
     (tmp_path / "erisforge").mkdir()
     assert tool_clone("erisforge", tmp_path) == tmp_path / "erisforge"
-    # When both spellings exist, the layout the tool's own repo ships wins.
+
+    # Precedence between two spellings only exists where the filesystem can hold both.
+    # On a case-insensitive one, `ErisForge` is the directory just created, and the
+    # test would be asserting the same path twice.
+    if (tmp_path / "ERISFORGE").exists():
+        return
     (tmp_path / "ErisForge").mkdir()
     assert tool_clone("erisforge", tmp_path) == tmp_path / "ErisForge"
+
+
+def test_a_file_named_like_the_clone_is_not_a_clone(tmp_path):
+    """A file called `ErisForge` must not hide a valid repository under the tool key."""
+    from ablator.compare import tool_clone
+
+    (tmp_path / "ErisForge").write_text("not a repository", encoding="utf-8")
+    (tmp_path / "erisforge").mkdir()
+    assert tool_clone("erisforge", tmp_path) == tmp_path / "erisforge"
 
 
 def test_adapter_script_is_not_inside_the_clone(tmp_path):

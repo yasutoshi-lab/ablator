@@ -49,7 +49,10 @@ def tool_clone(tool: str, clone_root: Path) -> Path:
     root = Path(clone_root)
     for name in (CLONE_DIR.get(tool, tool), tool, tool.capitalize()):
         path = root / name
-        if path.exists():
+        # A file named like the clone is not a clone. Accepting it would hide a valid
+        # repository under the other spelling, and the adapter would then be handed a
+        # path it cannot read as one.
+        if path.is_dir():
             return path
     return root / CLONE_DIR.get(tool, tool)
 
@@ -79,7 +82,7 @@ def adapter_command(tool: str, model: str, work_dir: Path, out_dir: Path,
                     clone_root: Path, *, seed: int = 0, device: str = "cuda") -> list[str]:
     """The command line for one adapter run, with every path passed as an argument."""
     clone = tool_clone(tool, clone_root)
-    if not clone.exists():
+    if not clone.is_dir():
         raise RuntimeError(f"clone not found: {clone}")
     return [tool_python(tool, clone), str(adapter_script(tool)),
             "--clone", str(clone), "--model", model,
