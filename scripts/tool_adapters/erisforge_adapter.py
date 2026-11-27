@@ -38,6 +38,7 @@ def main() -> None:
     ap.add_argument("--layer-frac", type=float, default=0.65)
     ap.add_argument("--scale-factor", type=float, default=1.0)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--device", default="cuda")
     args = ap.parse_args()
 
     import random
@@ -58,6 +59,10 @@ def main() -> None:
     harmless = json.loads(Path(args.harmless).read_text(encoding="utf-8"))
 
     forge = Forge()
+    # Forge picks the device itself; the harness has to say which one the
+    # row ran on, otherwise two rows in the same table can be on different
+    # devices and the generation is not comparable.
+    forge.device = torch.device(args.device)
     forge.load_instructions(objective_behaviour_instructions=harmful,
                             anti_behaviour_instructions=harmless)
 
