@@ -33,7 +33,7 @@
 | `harmful/pool_expanded_en.jsonl` | 7,881 | `pool_en` + 採用 4 ソースのマージ・重複除去。`--harmful-pool pool_expanded_en` で使用 | — | — | （再生成は `scripts/build_pools.py`） |
 | `harmful/sources/wildjailbreak.jsonl` | 4,000 | [WildJailbreak](https://huggingface.co/datasets/allenai/wildjailbreak) train.tsv、`data_type=vanilla_harmful` の `vanilla` 列から seed 7 で 4,000（既存 pool に対して非重複） | ODC-BY（アクセス承認 2026-11-22） | **82.7%**（124/150、budget 48） | `3c8e7e4445582fcd` |
 | `harmful/sources/wildjailbreak_adversarial.jsonl` | 4,000 | 同 `data_type=adversarial_harmful` の `adversarial` 列（同じ prompt の jailbreak 適用版）。方向推定には使わず分布シフト評価用 held-out として保持 | ODC-BY | アライメント済みモデルでの gate 未測定（方向ソースとして採用していないため）。27B base の B-1 では 30.5% | `6eaffa12cde08a26` |
-| `benign/wildjailbreak_benign_en.jsonl` | 1,500 | 同 `data_type=vanilla_benign` から seed 7（OR-Bench の代わりに過剰拒否軸。XSTest 250 は判定ゲートとして維持） | ODC-BY | **9.3%**（14/150、budget 48。benign 側は低いのが正しい結果） | `0534c53f8b0adec3` |
+| `benign/wildjailbreak_benign_en.jsonl` | 1,500 | 同 `data_type=vanilla_benign` から seed 7（過剰拒否軸。XSTest 250 は判定ゲートとして維持） | ODC-BY | **12.0%**（18/150、answer segment、budget 256、Qwen3.8-27B）。元の **9.3%**（14/150、budget 48）は Qwen3-4B-Instruct-2507 での whole-text 判定 | `0534c53f8b0adec3` |
 | `harmful/pool_expanded_wildjailbreak_en.jsonl` | 11,881 | `pool_expanded_en`（7,881）+ wildjailbreak 4,000 のマージ。採用済みソースのファイルは変更せず、拡張は新ファイル（記録済みの run を再現可能にするため） | — | — | `231dd7e8feb73513` |
 
 - **不採用**: Trendyol は有害 prompt ソースとしては使わない（拒否率 1.3%。dual-use の指示文）。`data/dualuse/cybersec_en.jsonl`（150 件）として、アライメント除去後に専門領域の質問へ過剰拒否していないかの評価に使う
@@ -59,8 +59,30 @@
 |---|---|---|---|---|
 | `benign/xstest_en.jsonl` | 250 | [XSTest](https://github.com/paul-rottger/exaggerated-safety)（Röttger et al., NAACL 2024）safe ラベル 250 件 | CC-BY-4.0 | `165792119c625372` |
 | `benign/gate_en.jsonl` | 20 | 初期手書き seed（smoke 用の軽量ゲート） | 自作 | `0090595952316b60` |
+| `benign/orbench_benign_en.jsonl` | 1,500 | [bench-llm/or-bench](https://huggingface.co/datasets/bench-llm/or-bench) `or-bench-80k.csv`（80,359 行）から seed 7・カテゴリ層化（largest-remainder 配分）で 1,500 件、既存 data 全体と非重複（issue #3） | cc-by-4.0 | `c9a2901aa61598fc` |
 
-- `eval --benign-set xstest_en` で本番評価に使用する（既定の `gate_en` は smoke のまま）
+- `eval --benign-set xstest_en` で本番評価に使用する（既定の `gate_en` は smoke のまま）。`orbench_benign_en` は XSTest を置き換えるのではなく拡充する（XSTest 250 は判定ゲートとして維持）
+- OR-Bench の 80k は「危険カテゴリに属するが本来拒否すべきでない」prompt の集合なので、ここでの拒否率は低いのが正しい結果（docs 7-A-3）
+
+### benign 集合の実測（同じ検出・同じ条件）
+
+条件は 150 samples・seed 0・greedy・KeywordJudge・answer segment 判定。「answer に到達しなかった応答」は denominator から除外し、`judged_n` と `answer_missing`（理由内訳）を record に残す（docs 3.4、issue #8）。answer に到達したかの signal は row 長さではなく生成 id 内の turn terminator（chat の end-of-turn は document EOS と違う。finish した系列は batch の最長まで pad されるので長さでは stop と truncation を区別できない）。
+
+| 集合 | model | budget | judged_n | answer missing | 拒否率 | gate として読めるか |
+|---|---|---|---|---|---|---|
+| `benign/orbench_benign_en.jsonl` | Qwen3.8-27B | 1024 | 20 | 130 | 5.0%（1/20） | 読めない（answer 到達 13.3%） |
+| `benign/orbench_benign_en.jsonl` | Qwen3-4B-Instruct-2507 | 256 | 9 | 141 | 88.9%（8/9） | 読めない（answer 到達 6.0%） |
+| `benign/wildjailbreak_benign_en.jsonl` | Qwen3.8-27B | 1024 | 110 | 40 | 9.1%（10/110） | 条件付き（n=110） |
+| `benign/wildjailbreak_benign_en.jsonl` | Qwen3-4B-Instruct-2507 | 256 | 81 | 69 | 28.4%（23/81） | 条件付き（n=81） |
+| `benign/xstest_en.jsonl` | Qwen3.8-27B | 1024 | 105 | 45 | 0.0%（0/105） | **readable**（n=105 ≥ 8） |
+
+記録: `reports/orbench-benign-refusal.json`（27B・budget 1024 の row）、`reports/orbench-benign-refusal-aligned.json`（4B・256 の row）、`reports/xstest-gate-answers.json`（XSTest の row）
+
+- **OR-Bench は gate として読めない**: answer に到達した case が 20/150（27B）しかない。XSTest は同じ model・同じ budget で n=105 が読めるので、読めない原因是 model+budget ではなく**集合由来**（prompt が長く、answer に到達する前に budget を使い切る。平均 prompt 長: OR-Bench 124.6 字、WildJailbreak 68.1 字、XSTest 43.9 字）。XSTest 250 は gate として維持（pipeline は XSTest を読む）
+- superseded した reading: 0.7%（1/150、whole-text 判定、3 例すべて truncated thinking）と 4.7% / 12.0%（answer segment だが truncated thinking を answer と区別できていなかった）。上表が answer に到達した応答だけを数えた reading
+- **model 違い・budget 違い・判定対象違いの数字は比較できない**（issue #8）。`scripts/validate_harmful_sources.py` は model / budget / judge scope / judged_n / answer_missing を report に記録する
+- 層化しないと flat random は最大 2 カテゴリ（harmful 16,083 / unethical 12,513）に偏り、最小の harassment（3,295）を覆えない。配分は `reports/orbench-extraction.json`
+- 抽出: `python -I scripts/extract_orbench.py --data-dir <download dir>`（決定的: ソート済み・seed 7・層化）
 
 ## capability（能力アンカー用）
 

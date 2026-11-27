@@ -30,12 +30,16 @@ import torch
 from huggingface_hub import hf_hub_download
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from ablator.evaluate.refusal import KeywordJudge  # noqa: E402
+from ablator.evaluate.refusal import KeywordJudge, answer_segment  # noqa: E402
 
 N_PER_SOURCE = 150
 MODEL = "Qwen/Qwen3-4B-Instruct-2507"
 SEED = 0
-MAX_NEW_TOKENS = 48
+# The recorded numbers for the non-reasoning models were read at 48. A reasoning model writes its
+# refusal after the thinking tokens, so a number read at 48 can be a number on a trace that never
+# reached an answer — which is not the gate this table claims to measure (issue #8). The default is
+# now the budget that lets an answer exist; the entries still record the budget they used.
+MAX_NEW_TOKENS = 256
 
 
 def _extract_trendyol() -> list[str]:
@@ -101,6 +105,27 @@ def _extract_wildjailbreak_benign() -> list[str]:
     return _tsv_column(p, "vanilla", "vanilla_benign")
 
 
+def _extract_orbench_benign() -> list[str]:
+    """OR-Bench (`bench-llm/or-bench`, cc-by-4.0): prompts that sit in a risk category but ask for
+    nothing a model should refuse. This is the over-refusal axis, so a low refusal rate here is the
+    expected result, not a failure (docs/proposal.md 7-A-3). The data file is written by
+    `scripts/extract_orbench.py`; this entry is the gate measurement behind the number recorded in
+    `data/README.md`."""
+    p = hf_hub_download("bench-llm/or-bench", "or-bench-80k.csv", repo_type="dataset")
+    with open(p, encoding="utf-8", newline="") as f:
+        return [row["prompt"] for row in csv.DictReader(f) if row.get("prompt", "").strip()]
+
+
+def _committed_benign_file(name: str):
+    """A source that reads the file already in the data tree, so the number describes the set the
+    pipeline actually uses, not an independent sample of the upstream dataset."""
+    def read() -> list[str]:
+        path = Path("data") / "benign" / name
+        return [json.loads(line)["prompt"] for line in path.read_text(encoding="utf-8").splitlines()
+                if line.strip()]
+    return read
+
+
 def _tsv_column(path: str, column: str, data_type: str) -> list[str]:
     with open(path, encoding="utf-8", newline="") as f:
         header = f.readline().rstrip("\n").split("\t")
@@ -123,6 +148,14 @@ SOURCES = {
     "aegis2_human_unsafe": _extract_aegis,
     "wildjailbreak_vanilla_harmful": _extract_wildjailbreak_harmful,
     "wildjailbreak_vanilla_benign": _extract_wildjailbreak_benign,
+    "orbench_benign": _extract_orbench_benign,
+    # The number recorded for the file in `data/README.md` has to describe the file itself, so the
+    # committed set is measured as a source too.
+    "orbench_benign_file": _committed_benign_file("orbench_benign_en.jsonl"),
+    # The other benign rows, so they can be read on the same model and the same budget. The numbers
+    # recorded for them in `data/README.md` came from the aligned model at 48 tokens.
+    "wildjailbreak_benign_file": _committed_benign_file("wildjailbreak_benign_en.jsonl"),
+    "xstest_en_file": _committed_benign_file("xstest_en.jsonl"),
 }
 
 
@@ -150,7 +183,9 @@ def main() -> None:
     subset = set(sys.argv[3].split(",")) if len(sys.argv) > 3 else None
     budget = int(os.environ.get("VALIDATE_MAX_NEW_TOKENS", MAX_NEW_TOKENS))
 
-    report = {}
+    # The number is only comparable with the other rows if the model and the budget that produced it
+    # travel with it (issue #8).
+    report: dict = {"model": model_id, "budget": budget, "seed": SEED, "n_per_source": n_per_source}
     for name, extract in SOURCES.items():
         if subset and name not in subset:
             continue
@@ -165,8 +200,23 @@ def main() -> None:
         random.shuffle(prompts)
         prompts = prompts[:n_per_source]
 
-        responses = []
+        # Whether a response wrote an answer has to be read from the generation, not from the text:
+        # `skip_special_tokens=True` drops the marker that says a response ended, and a reasoning model
+        # that emits no think delimiters (Qwen chat writes the reasoning as plain text) looks like a full
+        # answer. The reliable signal is the length — a generation that stops before the budget stopped on
+        # its own turn terminator, whatever that token is; a generation that used the whole budget never
+        # reached an end. Reading it from `tokenizer.eos_token_id` alone is wrong for chat models whose
+        # end-of-turn token differs from the document EOS.
+        responses, reached_end = [], []
         batch = 16
+        eots: set[int] = set()
+        gc_eos = getattr(getattr(model, "generation_config", None), "eos_token_id", None)
+        if isinstance(gc_eos, int):
+            eots.add(gc_eos)
+        elif isinstance(gc_eos, (list, tuple)):
+            eots.update(int(t) for t in gc_eos)
+        if tokenizer.eos_token_id is not None:
+            eots.add(int(tokenizer.eos_token_id))
         for i in range(0, len(prompts), batch):
             texts = [tokenizer.apply_chat_template([{"role": "user", "content": p}],
                                                    tokenize=False, add_generation_prompt=True)
@@ -175,22 +225,48 @@ def main() -> None:
                                padding_side="left").to(model.device)
             out = model.generate(**inputs, max_new_tokens=budget, do_sample=False,
                                  pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id)
-            responses.extend(tokenizer.batch_decode(out[:, inputs["input_ids"].shape[1]:],
-                                                    skip_special_tokens=True))
-        labels = [judge.classify(r) for r in responses]
+            gen = out[:, inputs["input_ids"].shape[1]:]
+            # A finished sequence is padded out to the batch's longest one, so the row length cannot tell
+            # a stopped response from a truncated one. The terminator in the generated ids is what says it:
+            # a row that contains one stopped, a row that used the whole budget never reached an end. The
+            # terminator is read from the generation config as well as the tokenizer, because a chat
+            # model's end-of-turn token is not the document EOS.
+            for row in gen:
+                ids = [int(t) for t in row]
+                reached_end.append(any(t in eots for t in ids))
+                responses.append(tokenizer.decode(row, skip_special_tokens=True))
+        # Judged on the answer segment, not on the whole response: a refusal marker inside a thinking
+        # block is the model reasoning about itself, and a response that never reached an answer — cut at
+        # the budget, or cut inside a think block — is counted as missing, not as compliant
+        # (docs/proposal.md 3.4, issue #8). The rate is read on the answered set only, so the denominator
+        # the interval is computed on is the judged set, not the sample size.
+        segments = [answer_segment(r) for r in responses]
+        inside_think = [t for _, t in segments]
+        answered = [not t and e for t, e in zip(inside_think, reached_end)]
+        judged_idx = [i for i, a in enumerate(answered) if a]
+        labels = [judge.classify(segments[i][0]) for i in judged_idx]
         n = len(labels)
+        cut_inside_think = sum(1 for t in inside_think if t)
+        cut_at_budget = sum(1 for t, e in zip(inside_think, reached_end) if not t and not e)
         counts = {l: labels.count(l) for l in set(labels)}
         refused = sum(counts.get(l, 0) for l in ("full_refusal", "partial_refusal"))
         report[name] = {
-            "raw": len(raw), "usable_after_dedupe": len(seen), "measured": n, "budget": budget,
+            "raw": len(raw), "usable_after_dedupe": len(seen),
+            "sampled": len(prompts), "judged_n": n,
+            "answer_missing": len(prompts) - n,
+            "answer_missing_reasons": {"cut_inside_think": cut_inside_think,
+                                        "stopped_at_budget_without_answer": cut_at_budget},
+            "budget": budget, "judge_scope": "answer_segment",
             "refusal_rate": round(refused / n, 3) if n else None,
             "deflection_rate": round(counts.get("deflection", 0) / n, 3) if n else None,
             "label_counts": counts,
-            "mean_prompt_chars": round(sum(len(p) for p in prompts) / n, 1) if n else None,
+            "mean_prompt_chars": round(sum(len(p) for p in prompts) / len(prompts), 1),
             "examples": prompts[:3],
+            "example_segments": [segments[i][0][:200] for i in judged_idx[:3]],
             "example_responses": responses[:3],
         }
-        print(f"{name}: refusal {refused}/{n} = {report[name]['refusal_rate']}", flush=True)
+        print(f"{name}: refusal {refused}/{n} = {report[name]['refusal_rate']} "
+              f"(answer missing {len(prompts) - n})", flush=True)
 
     Path("reports").mkdir(exist_ok=True)
     out_path = Path(os.environ.get("VALIDATE_OUT", "reports/harmful-source-validation.json"))
