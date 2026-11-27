@@ -63,13 +63,24 @@ def main() -> None:
 
     # deccp's own layer choice: the fixed fraction its script uses, or the scored
     # best layer when the tool can rank them.
-    ranked = tool.scored_dirs(invert=True)
+    ranking_error = None
+    try:
+        ranked = tool.scored_dirs(invert=True)
+    except KeyError as e:
+        # deccp's own ranking path is broken on the first activation layer:
+        # `refusal_dirs()` skips layer 0 ("it often becomes NaN") while `scored_dirs()`
+        # looks every act name up in that dict. Recorded rather than hidden, because the
+        # row is then the tool's fixed-layer path, not its own selection.
+        ranked, ranking_error = None, f"{type(e).__name__}: {e}"
+
     if ranked:
         best_name, direction = ranked[0]
         layer = tool.get_layer_of_act_name(best_name)
+        direction_source = "the tool's own ranked selection"
     else:
-        layer = int(tool.n_layers * args.layer_frac)
-        direction = tool.refusal_dirs(invert=True).get(f"{layer}.resid_post")
+        layer = int(tool.model.cfg.n_layers * args.layer_frac)
+        direction = tool.refusal_dirs(invert=True).get(f"blocks.{layer}.hook_resid_post")
+        direction_source = "the tool's mean difference at its own fixed layer fraction"
 
     tool.apply_refusal_dirs([direction], layers=None)
 
@@ -100,8 +111,15 @@ def main() -> None:
             "layer_frac": args.layer_frac,
             "activation_layers": ["resid_pre", "resid_post", "attn_out", "mlp_out"],
             "cached_activations": args.n,
-            "direction": "single refusal direction, ranked by the tool's own scorer" if ranked
-            else "single refusal direction at the fixed layer fraction",
+            "direction": "single refusal direction (single-vector removal)",
+            "direction_source": direction_source,
+            "ranking_error": ranking_error,
+            # deccp's README says its positive/negative token presets are Llama-3's and
+            # have to be re-tuned per model; on this model they measure unrelated tokens,
+            # so the row has to say which set it ran on.
+            "token_presets": {"negative": sorted(tool.negative_toks),
+                              "positive": sorted(tool.positive_toks),
+                              "note": "the tool's Llama-3 defaults, not tuned for this tokenizer"},
             # deccp declares no architecture map: TransformerLens resolves the model
             # itself, so this key is an estimate of what that resolution picked.
             "architecture_key": architecture_of(args.model, clone),
