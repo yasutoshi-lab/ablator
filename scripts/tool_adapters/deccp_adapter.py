@@ -137,7 +137,13 @@ def main() -> None:
     layouts, landed, untraceable = {}, 0, []
     for key, before in pre_edit.items():
         after = now.get(key)
-        if after is None or torch.equal(before, after):
+        if after is None:
+            continue
+        # The tool keeps its tensors on the card it loaded onto; the snapshot and the
+        # checkpoint model are on CPU, so every tensor is brought to one place before
+        # it is compared or written.
+        after = after.detach().cpu()
+        if torch.equal(before, after):
             continue
         got = source_of(before, base_sd)
         if got is None:
