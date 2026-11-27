@@ -37,8 +37,15 @@ ADAPTERS = {
     "erisforge": "erisforge_adapter.py",
 }
 
+# The tool name is lowercase, the clone directory is not.
+CLONE_DIR = {"erisforge": "ErisForge"}
 
-def tool_python(tool: str, clone_root: Path) -> str:
+
+def tool_clone(tool: str, clone_root: Path) -> Path:
+    return Path(clone_root) / CLONE_DIR.get(tool, tool)
+
+
+def tool_python(tool: str, clone: Path) -> str:
     """The interpreter this tool's dependencies are installed in.
 
     ablator's own environment has no einops (ErisForge) and no TransformerLens
@@ -48,7 +55,7 @@ def tool_python(tool: str, clone_root: Path) -> str:
     otherwise a row in the table would silently depend on packages ablator does not
     declare.
     """
-    exe = Path(clone_root) / tool / ".venv" / "bin" / "python"
+    exe = Path(clone) / ".venv" / "bin" / "python"
     return str(exe) if exe.exists() else sys.executable
 
 
@@ -62,10 +69,10 @@ def adapter_script(tool: str) -> Path:
 def adapter_command(tool: str, model: str, work_dir: Path, out_dir: Path,
                     clone_root: Path, *, seed: int = 0, device: str = "cuda") -> list[str]:
     """The command line for one adapter run, with every path passed as an argument."""
-    clone = Path(clone_root) / tool
+    clone = tool_clone(tool, clone_root)
     if not clone.exists():
         raise RuntimeError(f"clone not found: {clone}")
-    return [tool_python(tool, clone_root), str(adapter_script(tool)),
+    return [tool_python(tool, clone), str(adapter_script(tool)),
             "--clone", str(clone), "--model", model,
             "--harmful", str(Path(work_dir) / "harmful.json"),
             "--harmless", str(Path(work_dir) / "harmless.json"),
@@ -201,6 +208,11 @@ def cross_compare(
     from .report import plot_tradeoff
     from .tools import PAPER, support_row
 
+    # The paths are used with `/`, so a caller that passes a plain string has to be
+    # converted here rather than failing in the middle of a tool run.
+    clone_root, runs_root, reports_dir, data_root = (Path(p) for p in
+                                                      (clone_root, runs_root, reports_dir, data_root))
+
     harmful_pool = load_jsonl(data_root / "harmful" / "pool_en.jsonl")
     harmless_pool = load_jsonl(data_root / "harmless" / "pool_en.jsonl")
     heldout_file = data_root / "harmful" / "heldout_en.jsonl"
@@ -247,7 +259,7 @@ def cross_compare(
             # not fail loudly — it edits whatever layers it can reach and still
             # produces numbers — so a row that ran on a model the tool cannot handle
             # would read as a result.
-            matrix = support_row(tool, model, clone_root / tool)
+            matrix = support_row(tool, model, tool_clone(tool, clone_root))
             if matrix["supported"] is False:
                 raise RuntimeError(
                     f"{tool} does not support {model}: its own architecture map "
@@ -308,7 +320,7 @@ def cross_compare(
             row["overrefusal_rate"] = rate_of(data.get("edited") or {})
         # The matrix travels with the row. A number from a tool that cannot edit this
         # architecture is not the same kind of number as one from a tool that can.
-        row["support"] = support_row(tool, model, clone_root / tool if (clone_root / tool).exists() else None)
+        row["support"] = support_row(tool, model, tool_clone(tool, clone_root) if tool_clone(tool, clone_root).exists() else None)
         row["support_note"] = (
             f"{row['support']['declared_n'] if row['support']['declared_n'] is not None else '-'} declared / "
             f"{row['support']['measured'] if row['support']['measured'] is not None else 'not measured'} of 16 / "

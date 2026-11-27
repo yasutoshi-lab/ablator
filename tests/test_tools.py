@@ -9,7 +9,9 @@ from pathlib import Path
 import pytest
 
 
-def _clone(tmp_path, asset: dict, tool="erisforge") -> Path:
+def _clone(tmp_path, asset: dict, tool="ErisForge") -> Path:
+    # The tool key is lowercase, the clone directory is not (`ErisForge`), and the
+    # package inside it is lowercase again.
     clone = tmp_path / tool
     (clone / "erisforge" / "assets").mkdir(parents=True, exist_ok=True)
     (clone / "erisforge" / "assets" / "llm_models.json").write_text(
@@ -69,6 +71,15 @@ def test_support_row_separates_declared_from_measured(tmp_path):
     assert "TransformerLens" in row["bound_by"]
 
 
+def test_tool_clone_uses_the_directory_as_it_is_on_disk():
+    from ablator.compare import tool_clone
+
+    # The tool key is lowercase; the clone on disk is not. Without the mapping the
+    # harness reports "clone not found" for a clone that is there.
+    assert tool_clone("erisforge", Path("repos")) == Path("repos/ErisForge")
+    assert tool_clone("deccp", Path("repos")) == Path("repos/deccp")
+
+
 def test_adapter_script_is_not_inside_the_clone(tmp_path):
     from ablator.compare import adapter_script
 
@@ -106,6 +117,20 @@ def test_adapter_scripts_put_the_clone_on_path_by_append():
         text = (Path(__file__).parents[1] / "scripts" / "tool_adapters" / name).read_text(encoding="utf-8")
         assert "sys.path.append(str(clone))" in text
         assert "sys.path.insert" not in text
+
+
+def test_cross_compare_accepts_string_paths(tiny_model_and_tokenizer, mini_data, tmp_path):
+    """The paths are used with `/`, so a caller passing plain strings — a CLI, a shell
+    substitution — has to be converted before the first tool run, not fail in it."""
+    from ablator.compare import cross_compare
+
+    summary = cross_compare(model=str(tiny_model_and_tokenizer), tools=["ablator"],
+                            clone_root=str(tmp_path), runs_root=str(tmp_path / "runs"),
+                            reports_dir=str(tmp_path / "reports"), data_root=str(mini_data),
+                            tag="t2", seed=0, n_contrast=4, max_new_tokens=6, device="cpu",
+                            n_harmless_kl=6, iterations=2)
+    # ablator declares no architecture map, so its row reads as unknown, not as yes.
+    assert summary["rows"][0]["support_note"].endswith("unknown")
 
 
 def test_cross_compare_refuses_an_unsupported_tool_before_running(tmp_path, mini_data):
