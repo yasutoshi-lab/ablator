@@ -189,3 +189,26 @@ def test_module_version_falls_back_to_the_installed_distribution():
     assert module_version(silent) == metadata.version("pytest")
     # A module whose distribution cannot be found is unknown, not a failed row.
     assert module_version(types.ModuleType("ablator_no_such_distribution")) is None
+
+
+def test_source_of_traces_an_edited_tensor_back_to_the_checkpoint_key():
+    import torch
+
+    from ablator.tools import place, source_of
+
+    down = torch.arange(6).reshape(2, 3).float()
+    hf = {"model.layers.0.mlp.down_proj.weight": down}
+    # TransformerLens holds the MLP output weight reversed, under its own name.
+    before = down.mT
+    assert source_of(before, hf) == ("model.layers.0.mlp.down_proj.weight", "reversed")
+    assert torch.allclose(place(before + 1, "reversed", down.shape), down + 1)
+
+    # A combined projection read as per-head blocks is the same tensor.
+    o_proj = torch.arange(16).reshape(4, 4).float()
+    hf2 = {"model.layers.0.attn.o_proj.weight": o_proj}
+    assert source_of(o_proj.reshape(2, 2, 4), hf2) == (
+        "model.layers.0.attn.o_proj.weight", "same_reshaped")
+
+    # Nothing in the checkpoint came from this tensor: it is not guessed, and the
+    # record says the edit could not land.
+    assert source_of(torch.full((3,), 7.0), hf) is None

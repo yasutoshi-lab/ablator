@@ -25,6 +25,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+import torch
+
 PAPER = "arXiv:2512.13655 (16 models, 6.74B-14.8B)"
 
 MEASURED = {
@@ -64,6 +66,37 @@ def module_version(module) -> str | None:
         return importlib.metadata.version(module.__name__)
     except Exception:
         return None
+
+
+def source_of(tool_tensor, hf_state_dict: dict) -> tuple[str, str] | None:
+    """Which checkpoint tensor this tool-side tensor came from, and in what layout.
+
+    TransformerLens names its weights its own way (`blocks.0.mlp.W_out`), so loading
+    its state dict into a checkpoint model matches nothing: the tool ran, the edit
+    landed on tensors named `blocks.*`, and the saved model was still the base model.
+    The relation is recoverable from the value the tool recorded *before* editing —
+    the checkpoint tensor that equals that value, read as it is or reversed and
+    possibly reshaped into per-head blocks, is the tensor the edit belongs to.
+    Returns None when nothing can be traced, so the record says the edit could not
+    land instead of naming the base model as a result.
+    """
+    for key, tensor in hf_state_dict.items():
+        for layout in ("same", "reversed"):
+            view = tensor if layout == "same" or tensor.ndim < 2 else tensor.mT
+            if view.shape == tool_tensor.shape:
+                if torch.allclose(view.float(), tool_tensor.float()):
+                    return key, layout
+            elif view.numel() == tool_tensor.numel():
+                # A combined projection read as per-head blocks.
+                if torch.allclose(view.reshape(tool_tensor.shape).float(), tool_tensor.float()):
+                    return key, f"{layout}_reshaped"
+    return None
+
+
+def place(tool_tensor, layout: str, target_shape):
+    """The tool's edited tensor, written back in the checkpoint's own layout."""
+    view = tool_tensor.mT if layout.startswith("reversed") and tool_tensor.ndim >= 2 else tool_tensor
+    return view.reshape(target_shape) if view.shape != target_shape else view
 
 
 def declared_architectures(tool: str, clone: Path) -> list[str] | None:

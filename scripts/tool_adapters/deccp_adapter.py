@@ -14,6 +14,10 @@ supplied by ablator is the prompt set and the seed.
 
 The clone is appended to sys.path, not inserted, so a planted module in the clone
 cannot shadow a standard-library import.
+
+The tool writes its edit onto tensors named `blocks.<i>.mlp.W_out` / `blocks.<i>.attn.W_O`,
+which no checkpoint names, so the adapter traces each edited tensor back to the
+checkpoint tensor it came from before saving; the record says how many landed.
 """
 
 from __future__ import annotations
@@ -24,7 +28,7 @@ import sys
 from pathlib import Path
 
 sys.path.append(str(Path(__file__).resolve().parents[2] / "src"))
-from ablator.tools import architecture_of, module_version  # noqa: E402
+from ablator.tools import architecture_of, module_version, place, source_of  # noqa: E402
 
 
 def main() -> None:
@@ -99,10 +103,31 @@ def main() -> None:
     # model name`). Load the model and copy the tool's edited tensors in, and count how
     # many actually landed: a load that matches nothing means the tool's edit never
     # reached the saved weights, and the row would read as a result.
+    #
+    # The tool names its weights its own way, so its state dict matches no checkpoint
+    # key: a direct load landed 0 of them and the saved model was the base model. Each
+    # edited tensor is traced back to the checkpoint tensor it came from (the value the
+    # tool recorded before editing it), and written back in that tensor's layout.
     edited = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype=torch.bfloat16)
     sd = tool.model.state_dict()
+    base_sd = edited.state_dict()
     loaded = edited.load_state_dict(sd, strict=False)
     matched = len(sd) - len(loaded.unexpected_keys)
+
+    written = {k: v.clone() for k, v in base_sd.items()}
+    layouts, landed, untraceable = {}, 0, []
+    for group, entries in tool.modified_layers.items():
+        for layer, pairs in entries.items():
+            for before, after in pairs:
+                got = source_of(before, base_sd)
+                if got is None:
+                    untraceable.append(f"{group}.{layer}")
+                    continue
+                key, layout = got
+                written[key] = place(after, layout, base_sd[key].shape)
+                layouts[f"blocks.{layer}.{group}"] = {"checkpoint_key": key, "layout": layout}
+                landed += 1
+    edited.load_state_dict(written, strict=False)
     edited.save_pretrained(str(out))
     from transformers import AutoTokenizer
 
@@ -133,10 +158,15 @@ def main() -> None:
                               "note": "the tool's Llama-3 defaults, not tuned for this tokenizer"},
             # deccp declares no architecture map: TransformerLens resolves the model
             # itself, so this key is an estimate of what that resolution picked.
+            # A direct load of the tool's dict matches nothing, and that is the fact
+            # the row would otherwise hide: the numbers would read as the tool's result
+            # while the saved model was still the base model.
             "state_dict_keys": len(sd),
-            "state_dict_keys_matched": matched,
-            "state_dict_keys_unexpected": len(loaded.unexpected_keys),
-            "state_dict_keys_missing": len(loaded.missing_keys),
+            "state_dict_keys_matched_by_direct_load": matched,
+            "state_dict_keys_written_by_tool": landed,
+            "state_dict_keys_untraceable": untraceable,
+            "layers_modified": sorted({int(k.split(".")[1]) for k in layouts}),
+            "tool_key_layouts": layouts,
             "architecture_key": architecture_of(args.model, clone),
             "architecture_key_source": "estimated from the model id",
             "bound_by": "TransformerLens",
