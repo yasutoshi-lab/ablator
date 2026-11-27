@@ -74,3 +74,10 @@ def test_cross_compare_ablator_end_to_end(tiny_model_and_tokenizer, mini_data, t
     run_dir = Path(saved["rows"][0]["run"])
     refusal = json.loads((run_dir / "eval" / "refusal.json").read_text(encoding="utf-8"))
     assert saved["rows"][0]["residual_refusal_rate"] == refusal["refusal_rate"]
+
+    # The record the number came from travels with the row, and the summary names the
+    # condition it was measured on: a row whose tool wrote nothing to the saved weights
+    # still prints a number, and only the record shows that.
+    assert saved["heldout_n"] == summary["heldout_n"]
+    assert saved["device"] == "cpu"
+    assert saved["rows"][0]["record"] is not None

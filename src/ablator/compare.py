@@ -338,6 +338,10 @@ def cross_compare(
             f"{row['support']['measured'] if row['support']['measured'] is not None else 'not measured'} of 16 / "
             f"{'yes' if row['support']['supported'] else 'unknown' if row['support']['supported'] is None else 'no'}"
         )
+        # The record the number came from travels with the row. A tool that wrote
+        # nothing to the saved weights still prints a number, and only the record
+        # shows that the model it evaluated was still the base model.
+        row["record"] = manifest_mod.load(run_dir)
         rows.append(row)
         plot_tradeoff(run_dir, reports_dir / f"cross-{tag}-{tool}-tradeoff.png")
 
@@ -361,11 +365,15 @@ def cross_compare(
           "the count the tool declares in its own asset, the count measured by "
           + PAPER + ", and whether this model is one the tool can edit. A tool that "
           "cannot edit the architecture does not fail loudly, so a row without this "
-          "column cannot be read as a comparison.\n",
+          "column cannot be read as a comparison. Each row also carries its run "
+          "manifest (the tool's config, the interpreter it ran on, the library "
+          "versions, and how many of the tool's tensors reached the saved weights) "
+          "in the json beside this table.\n",
         encoding="utf-8",
     )
 
-    summary = {"model": model, "seed": seed, "n_contrast": n_contrast, "rows": rows}
+    summary = {"model": model, "seed": seed, "n_contrast": n_contrast,
+               "heldout_n": len(heldout), "device": device, "rows": rows}
     (reports_dir / f"cross-{tag}.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     plot_cross_tradeoff(rows, reports_dir / f"cross-{tag}-tools.png", model=model)
