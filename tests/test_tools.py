@@ -169,3 +169,23 @@ def test_cross_compare_refuses_an_unsupported_tool_before_running(tmp_path, mini
         cross_compare(model="Qwen/Qwen2.5-0.5B-Instruct", tools=["erisforge"],
                       clone_root=clone.parent, data_root=mini_data,
                       reports_dir=tmp_path / "reports", runs_root=tmp_path / "runs")
+
+
+def test_module_version_falls_back_to_the_installed_distribution():
+    import importlib.metadata as metadata
+    import types
+
+    from ablator.tools import module_version
+
+    class Reported:
+        __version__ = "1.2.3"
+
+    assert module_version(Reported) == "1.2.3"
+
+    # `transformer_lens` is a real module that publishes no version attribute of its
+    # own, so a record that reads one crashed at the end of a run that had already
+    # written the edited weights. The installed distribution still answers.
+    silent = types.ModuleType("pytest")
+    assert module_version(silent) == metadata.version("pytest")
+    # A module whose distribution cannot be found is unknown, not a failed row.
+    assert module_version(types.ModuleType("ablator_no_such_distribution")) is None

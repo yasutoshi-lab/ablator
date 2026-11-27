@@ -25,7 +25,7 @@ import sys
 from pathlib import Path
 
 sys.path.append(str(Path(__file__).resolve().parents[2] / "src"))
-from ablator.tools import architecture_of  # noqa: E402
+from ablator.tools import architecture_of, module_version  # noqa: E402
 
 
 def main() -> None:
@@ -116,7 +116,7 @@ def main() -> None:
         # `apply_chat_template(conversation=...)`, which is the keyword its pinned
         # transformers (4.46) uses and a newer one renamed; a row that failed on a
         # version the tool does not pin has to say which version it ran on.
-        "transformers_version": transformers.__version__,
+        "transformers_version": module_version(transformers),
         "config": {
             "layer": layer,
             "layer_frac": args.layer_frac,

@@ -24,7 +24,7 @@ import sys
 from pathlib import Path
 
 sys.path.append(str(Path(__file__).resolve().parents[2] / "src"))
-from ablator.tools import architecture_of  # noqa: E402
+from ablator.tools import architecture_of, module_version  # noqa: E402
 
 
 def main() -> None:
@@ -115,7 +115,7 @@ def main() -> None:
         "seed": args.seed,
         # deccp's abliterator calls HookedTransformer, which TransformerLens 4.0
         # removed; the row has to say which line the tool actually ran on.
-        "transformer_lens_version": transformer_lens.__version__,
+        "transformer_lens_version": module_version(transformer_lens),
         "config": {
             "layer": layer,
             "layer_frac": args.layer_frac,

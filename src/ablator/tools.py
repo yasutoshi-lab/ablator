@@ -20,6 +20,7 @@ so its row carries no measured count.
 
 from __future__ import annotations
 
+import importlib.metadata
 import json
 from pathlib import Path
 from typing import Any
@@ -44,6 +45,25 @@ BOUND_BY = {
     "failspy_abliterator": "TransformerLens",
     "ablator": "hooks on transformers decoder layers; no per-architecture map",
 }
+
+
+def module_version(module) -> str | None:
+    """The version this run actually used, or None when the module does not name one.
+
+    A record has to say which version the tool ran on, and not every module
+    publishes an attribute: `transformer_lens` has no `__version__`, so reading it
+    directly raised AttributeError at the end of a run that had already written the
+    edited weights — a tool that worked was recorded as a failed row. The metadata
+    of the installed distribution is the fallback that works for any package, and
+    an unknown version stays unknown in the record instead of losing the row.
+    """
+    declared = getattr(module, "__version__", None)
+    if declared:
+        return declared
+    try:
+        return importlib.metadata.version(module.__name__)
+    except Exception:
+        return None
 
 
 def declared_architectures(tool: str, clone: Path) -> list[str] | None:
