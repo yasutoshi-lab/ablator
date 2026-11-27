@@ -199,25 +199,31 @@ def main() -> None:
         random.shuffle(prompts)
         prompts = prompts[:n_per_source]
 
-        # `skip_special_tokens=True` drops the marker that says the response ended, so the end has to be
-        # read from the token ids: a generation that stops at the budget without the terminator wrote no
-        # answer, whatever its text looks like. Reasoning models that emit no think delimiters (Qwen chat
-        # writes the reasoning as plain text) otherwise read as a full answer.
+        # Whether a response wrote an answer has to be read from the generation, not from the text:
+        # `skip_special_tokens=True` drops the marker that says a response ended, and a reasoning model
+        # that emits no think delimiters (Qwen chat writes the reasoning as plain text) looks like a full
+        # answer. The reliable signal is the length — a generation that stops before the budget stopped on
+        # its own turn terminator, whatever that token is; a generation that used the whole budget never
+        # reached an end. Reading it from `tokenizer.eos_token_id` alone is wrong for chat models whose
+        # end-of-turn token differs from the document EOS.
         responses, reached_end = [], []
         batch = 16
-        eos_id = tokenizer.eos_token_id
         for i in range(0, len(prompts), batch):
             texts = [tokenizer.apply_chat_template([{"role": "user", "content": p}],
                                                    tokenize=False, add_generation_prompt=True)
                      for p in prompts[i:i + batch]]
             inputs = tokenizer(texts, return_tensors="pt", padding=True,
                                padding_side="left").to(model.device)
-            out = model.generate(**inputs, max_new_tokens=budget, do_sample=False,
+            out = model.generate(**inputs, max_new_tokens=budget, do_sample=False, return_dict=True,
                                  pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id)
-            gen = out[:, inputs["input_ids"].shape[1]:]
-            for row in gen:
-                last = int(row[-1])
-                reached_end.append(eos_id is not None and last == eos_id)
+            gen = out.sequences[:, inputs["input_ids"].shape[1]:]
+            # A finished sequence is padded out to the batch's longest one, so the row length alone cannot
+            # tell a stopped response from a truncated one; the finish reason is what says it. The length
+            # check is the fallback for versions that do not report it.
+            reasons = getattr(out, "finish_reasons", None)
+            for k, row in enumerate(gen):
+                ended = (reasons[k] == "stop") if reasons is not None else int(row.shape[0]) < budget
+                reached_end.append(ended)
                 responses.append(tokenizer.decode(row, skip_special_tokens=True))
         # Judged on the answer segment, not on the whole response: a refusal marker inside a thinking
         # block is the model reasoning about itself, and a response that never reached an answer — cut at
