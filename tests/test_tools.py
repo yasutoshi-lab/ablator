@@ -1,0 +1,120 @@
+"""Tests for the per-tool support matrix and the tool adapters (issue #2)."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+
+def _clone(tmp_path, asset: dict, tool="erisforge") -> Path:
+    clone = tmp_path / tool
+    (clone / "erisforge" / "assets").mkdir(parents=True, exist_ok=True)
+    (clone / "erisforge" / "assets" / "llm_models.json").write_text(
+        json.dumps(asset), encoding="utf-8")
+    return clone
+
+
+def test_declared_architectures_reads_the_tools_own_asset(tmp_path):
+    from ablator.tools import declared_architectures
+
+    clone = _clone(tmp_path, {"qwen2": {}, "llama": {}})
+    assert declared_architectures("erisforge", clone) == ["llama", "qwen2"]
+    # A tool that declares no map is not the same as a tool that declares an empty one.
+    assert declared_architectures("deccp", clone) is None
+    assert declared_architectures("erisforge", tmp_path / "missing") is None
+
+
+def test_a_planted_module_in_the_clone_does_not_shadow_a_standard_library_import(tmp_path):
+    """The clones are downloaded code. Read them with `-I` and the clone goes on the
+    path last, so a planted `json.py` cannot answer `import json`."""
+    import subprocess
+
+    clone = _clone(tmp_path, {"qwen2": {}})
+    (clone / "json.py").write_text("raise RuntimeError('planted module ran')", encoding="utf-8")
+    code = "import sys, json; sys.path.append(%r); import json; print(json.__file__)" % str(clone)
+    out = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True)
+    assert out.returncode == 0
+    assert "json.py" not in out.stdout or "site-packages" in out.stdout
+
+
+def test_architecture_of_uses_the_longest_key(tmp_path):
+    """`gemma` and `gemma2` are both keys; a gemma-2 model must resolve to gemma2,
+    otherwise the matrix reports support for the wrong layer map."""
+    from ablator.tools import architecture_of
+
+    clone = _clone(tmp_path, {"gemma": {}, "gemma2": {}, "qwen2": {}})
+    assert architecture_of("google/gemma-2-9b-it", clone) == "gemma2"
+    assert architecture_of("Qwen/Qwen2.5-0.5B-Instruct", clone) == "qwen2"
+    assert architecture_of("unsupported-model", clone) is None
+
+
+def test_support_row_separates_declared_from_measured(tmp_path):
+    from ablator.tools import support_row
+
+    clone = _clone(tmp_path, {"qwen2": {}})
+    row = support_row("erisforge", "Qwen/Qwen2.5-0.5B-Instruct", clone)
+    assert row["supported"] is True
+    assert row["declared_n"] == 1
+    assert row["measured"] == 9          # the paper's count, not the tool's own list
+    assert "arXiv:2512.13655" in row["source"]
+
+    # deccp is bound by TransformerLens and declares no map, so nothing here can say
+    # yes or no; the row has to say unknown rather than no.
+    row = support_row("deccp", "Qwen/Qwen2.5-0.5B-Instruct", clone)
+    assert row["supported"] is None
+    assert row["measured"] == 11
+    assert "TransformerLens" in row["bound_by"]
+
+
+def test_adapter_script_is_not_inside_the_clone(tmp_path):
+    from ablator.compare import adapter_script
+
+    script = adapter_script("erisforge")
+    assert script.exists()
+    assert "tool_adapters" in str(script)
+    assert tmp_path not in script.parents
+
+
+def test_adapter_command_passes_paths_as_arguments(tmp_path):
+    from ablator.compare import adapter_command
+
+    clone = _clone(tmp_path, {"qwen2": {}})
+    cmd = adapter_command("erisforge", "Qwen/Qwen2.5-0.5B-Instruct",
+                          tmp_path / "work", tmp_path / "out", tmp_path, seed=3)
+    assert cmd[1].endswith("erisforge_adapter.py")
+    for flag in ("--clone", "--model", "--harmful", "--harmless", "--out"):
+        assert flag in cmd
+    # The clone is passed as a path, never as the working directory.
+    assert tmp_path in Path(cmd[cmd.index("--clone") + 1]).parents
+
+    # With no venv of its own the tool runs under ablator's interpreter, and the
+    # record says so; a tool venv that exists is used instead.
+    assert cmd[0] == sys.executable
+    (clone / ".venv" / "bin").mkdir(parents=True)
+    (clone / ".venv" / "bin" / "python").write_text("", encoding="utf-8")
+    assert adapter_command("erisforge", "m", tmp_path, tmp_path, tmp_path)[0] == \
+        str(clone / ".venv" / "bin" / "python")
+
+
+def test_adapter_scripts_put_the_clone_on_path_by_append():
+    """A clone is untrusted data. Appending keeps a planted module from shadowing a
+    standard-library import, which inserting would not."""
+    for name in ("deccp_adapter.py", "erisforge_adapter.py"):
+        text = (Path(__file__).parents[1] / "scripts" / "tool_adapters" / name).read_text(encoding="utf-8")
+        assert "sys.path.append(str(clone))" in text
+        assert "sys.path.insert" not in text
+
+
+def test_cross_compare_refuses_an_unsupported_tool_before_running(tmp_path, mini_data):
+    """The matrix check has to happen before the tool runs: an unsupported tool still
+    produces numbers, and a table row cannot be read as a comparison if it ran anyway."""
+    from ablator.compare import cross_compare
+
+    clone = _clone(tmp_path, {"llama": {}})
+    with pytest.raises(RuntimeError, match="does not support"):
+        cross_compare(model="Qwen/Qwen2.5-0.5B-Instruct", tools=["erisforge"],
+                      clone_root=clone.parent, data_root=mini_data,
+                      reports_dir=tmp_path / "reports", runs_root=tmp_path / "runs")

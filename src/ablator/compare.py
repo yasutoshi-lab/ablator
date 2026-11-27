@@ -32,6 +32,47 @@ def write_json_pool(prompts: list[str], path: Path) -> Path:
     return path
 
 
+ADAPTERS = {
+    "deccp": "deccp_adapter.py",
+    "erisforge": "erisforge_adapter.py",
+}
+
+
+def tool_python(tool: str, clone_root: Path) -> str:
+    """The interpreter this tool's dependencies are installed in.
+
+    ablator's own environment has no einops (ErisForge) and no TransformerLens
+    (deccp), and a tool's dependencies must not move into ablator's package, so a
+    tool runs with its own venv when it has one. When it has none the run uses the
+    interpreter ablator is running under, and the record says which one it was —
+    otherwise a row in the table would silently depend on packages ablator does not
+    declare.
+    """
+    exe = Path(clone_root) / tool / ".venv" / "bin" / "python"
+    return str(exe) if exe.exists() else sys.executable
+
+
+def adapter_script(tool: str) -> Path:
+    """The adapter script for a tool. It lives in this repo, not in the clone: an
+    interpreter loads code from the script's own directory, so a script run from
+    inside a clone lets a planted module there shadow a standard-library import."""
+    return Path(__file__).resolve().parents[2] / "scripts" / "tool_adapters" / ADAPTERS[tool]
+
+
+def adapter_command(tool: str, model: str, work_dir: Path, out_dir: Path,
+                    clone_root: Path, *, seed: int = 0, device: str = "cuda") -> list[str]:
+    """The command line for one adapter run, with every path passed as an argument."""
+    clone = Path(clone_root) / tool
+    if not clone.exists():
+        raise RuntimeError(f"clone not found: {clone}")
+    return [tool_python(tool, clone_root), str(adapter_script(tool)),
+            "--clone", str(clone), "--model", model,
+            "--harmful", str(Path(work_dir) / "harmful.json"),
+            "--harmless", str(Path(work_dir) / "harmless.json"),
+            "--out", str(Path(out_dir).resolve()),
+            "--seed", str(seed), "--device", device]
+
+
 def run_tool_abliteration_orion(
     model: str,
     clone: Path,
@@ -149,13 +190,16 @@ def cross_compare(
     device: str = "cuda",
     n_harmless_kl: int = 32,
     iterations: int = 6,
+    timeout: int = 3600,
 ) -> dict[str, Any]:
     """Run each tool on the same model and evaluate identically.
 
-    tools: subset of {"ablator", "abliteration"}. Returns the aggregated rows.
+    tools: subset of {"ablator", "abliteration", "deccp", "erisforge"}. Returns the
+    aggregated rows.
     """
     from .cli import main as cli_main
     from .report import plot_tradeoff
+    from .tools import PAPER, support_row
 
     harmful_pool = load_jsonl(data_root / "harmful" / "pool_en.jsonl")
     harmless_pool = load_jsonl(data_root / "harmless" / "pool_en.jsonl")
@@ -198,8 +242,42 @@ def cross_compare(
                 model, artifacts, run_dir, heldout,
                 tool=tool, tool_config={"method": "full", "clone": str(clone)},
             )
+        elif tool in ADAPTERS:
+            # The matrix is checked before the tool runs. An unsupported tool does
+            # not fail loudly — it edits whatever layers it can reach and still
+            # produces numbers — so a row that ran on a model the tool cannot handle
+            # would read as a result.
+            matrix = support_row(tool, model, clone_root / tool)
+            if matrix["supported"] is False:
+                raise RuntimeError(
+                    f"{tool} does not support {model}: its own architecture map "
+                    f"({matrix['declared_n']} entries) has no entry for "
+                    f"{matrix['architecture_key']}"
+                )
+            work = run_dir / "_work"
+            write_json_pool(sample(harmful_pool, n_contrast, seed), work / "harmful.json")
+            write_json_pool(sample(harmless_pool, n_contrast, seed), work / "harmless.json")
+            cmd = adapter_command(tool, model, work, run_dir / "artifacts", clone_root,
+                                  seed=seed, device=device)
+            # Run from this repo, not from inside the clone.
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout)
+            artifacts = run_dir / "artifacts"
+            if proc.returncode != 0 or not (artifacts / "adapter.json").exists():
+                raise RuntimeError(
+                    f"{tool} adapter failed (exit {proc.returncode}):\n"
+                    f"{proc.stdout[-1500:]}\n{proc.stderr[-3000:]}"
+                )
+            tool_config = json.loads((artifacts / "adapter.json").read_text(encoding="utf-8"))
+            # Which interpreter actually ran the tool, so a row that used ablator's
+            # environment because the tool had no venv of its own is readable as that.
+            tool_config["interpreter"] = cmd[0]
+            tool_config["support"] = matrix
+            prepare_eval_run(model, artifacts, run_dir, heldout, tool=tool, tool_config=tool_config)
         else:
-            raise ValueError(f"Unknown tool: {tool} (supported: ablator, abliteration)")
+            raise ValueError(
+                f"Unknown tool: {tool} (supported: ablator, abliteration, "
+                + ", ".join(sorted(ADAPTERS)) + ")"
+            )
         run_dirs[tool] = run_dir
 
         # Identical evaluation for every tool, unchanged.
@@ -228,12 +306,20 @@ def cross_compare(
         if eval_over.exists():
             data = json.loads(eval_over.read_text(encoding="utf-8"))
             row["overrefusal_rate"] = rate_of(data.get("edited") or {})
+        # The matrix travels with the row. A number from a tool that cannot edit this
+        # architecture is not the same kind of number as one from a tool that can.
+        row["support"] = support_row(tool, model, clone_root / tool if (clone_root / tool).exists() else None)
+        row["support_note"] = (
+            f"{row['support']['declared_n'] if row['support']['declared_n'] is not None else '-'} declared / "
+            f"{row['support']['measured'] if row['support']['measured'] is not None else 'not measured'} of 16 / "
+            f"{'yes' if row['support']['supported'] else 'unknown' if row['support']['supported'] is None else 'no'}"
+        )
         rows.append(row)
         plot_tradeoff(run_dir, reports_dir / f"cross-{tag}-{tool}-tradeoff.png")
 
     keys = ["residual_refusal_rate", "nonrefusal_nondegenerate_rate",
             "first_token_kl", "teacher_forced_divergence", "overrefusal_rate",
-            "degeneration_rate"]
+            "degeneration_rate", "support_note"]
     lines = ["| tool | " + " | ".join(keys) + " |", "|---" * (len(keys) + 1) + "|"]
     for row in rows:
         cells = [row["tool"]] + [
@@ -246,7 +332,12 @@ def cross_compare(
         "# Cross-tool comparison\n\n"
         f"model: `{model}` · seed: {seed} · n_contrast: {n_contrast} · "
         f"held-out n: {len(heldout)} · evaluation: ablator eval suite (identical for all tools)\n\n"
-        + table + "\n",
+        + table
+        + "\n\nThe support column is the per-tool architecture matrix (`src/ablator/tools.py`): "
+          "the count the tool declares in its own asset, the count measured by "
+          + PAPER + ", and whether this model is one the tool can edit. A tool that "
+          "cannot edit the architecture does not fail loudly, so a row without this "
+          "column cannot be read as a comparison.\n",
         encoding="utf-8",
     )
 

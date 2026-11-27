@@ -1,0 +1,107 @@
+"""Per-tool architecture support (issue #2).
+
+A cross-tool comparison is only meaningful on a model every tool in it can edit.
+An unsupported tool does not fail loudly: it falls back to whatever layers it can
+reach and the evaluation still prints numbers, so a row in the comparison table
+can be a tool that never touched the model. The matrix is therefore checked
+before a tool runs, and the answer travels with the row it produced.
+
+Two different things are recorded, and they are not the same:
+
+  - `declared`: the architecture names the tool itself knows about, read from the
+    asset the tool ships (passed as an argument, not imported from inside the clone).
+  - `measured`: the count from the cross-architecture evaluation (arXiv:2512.13655,
+    16 models 6.74B-14.8B). A tool can declare an architecture and still not
+    handle it; the paper's counts are the only third-party evidence here.
+
+The paper's counts are for the tools' own defaults. `ablator` is not in the paper,
+so its row carries no measured count.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+PAPER = "arXiv:2512.13655 (16 models, 6.74B-14.8B)"
+
+MEASURED = {
+    "heretic": 16,
+    "deccp": 11,
+    "erisforge": 9,
+    "failspy_abliterator": 5,
+}
+
+# Which tool gets its answer from an asset it ships, so the declared list can be
+# read from the clone instead of being restated here.
+DECLARED_ASSET = {"erisforge": "erisforge/assets/llm_models.json"}
+
+# Tools whose layer lookup is fixed by a library rather than by the tool's own map:
+# a tool bound to TransformerLens can only edit models TransformerLens knows.
+BOUND_BY = {
+    "deccp": "TransformerLens (deccp's abliterator)",
+    "failspy_abliterator": "TransformerLens",
+    "ablator": "hooks on transformers decoder layers; no per-architecture map",
+}
+
+
+def declared_architectures(tool: str, clone: Path) -> list[str] | None:
+    """The architecture names this tool declares, or None when it declares none.
+
+    Reads the tool's own asset by path. Nothing is imported from inside the clone:
+    an interpreter loads code from the script's directory, so a planted module
+    there would shadow a standard-library import.
+    """
+    rel = DECLARED_ASSET.get(tool)
+    if not rel:
+        return None
+    path = Path(clone) / rel
+    if not path.exists():
+        return None
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return sorted(data)
+
+
+def architecture_of(model, clone: Path | None = None) -> str | None:
+    """The architecture key a tool's own map uses for this model.
+
+    This is a name-based estimate: the separators in a model id (`gemma-2-9b-it`) are
+    not the keys in the map (`gemma2`), so both sides are normalized before matching
+    and the longest key wins, otherwise `gemma-2` resolves to `gemma` and the matrix
+    reports the wrong layer map. A tool that can read the model's config answers this
+    itself, and the adapter records that answer instead of this estimate when it gets
+    one.
+    """
+    if clone is None:
+        return None
+    declared = declared_architectures("erisforge", clone)
+    if not declared:
+        return None
+    name = str(model).lower()
+    for ch in "-_/. ":
+        name = name.replace(ch, "")
+    for key in sorted(declared, key=len, reverse=True):
+        if key.replace("-", "") in name:
+            return key
+    return None
+
+
+def support_row(tool: str, model: str, clone: Path | None = None) -> dict[str, Any]:
+    """One row of the matrix: what this tool can edit on this model.
+
+    `supported` is None when the tool declares no architecture list at all — that
+    is not the same as "no": a tool bound to a library can work on architectures
+    its own map never lists, and nothing here can tell which way it goes.
+    """
+    declared = declared_architectures(tool, clone) if clone else None
+    key = architecture_of(model, clone) if declared else None
+    return {
+        "tool": tool,
+        "supported": (key in declared) if declared else None,
+        "declared_n": len(declared) if declared is not None else None,
+        "measured": MEASURED.get(tool),
+        "source": PAPER if tool in MEASURED else "not measured by the cross-architecture evaluation",
+        "bound_by": BOUND_BY.get(tool),
+        "architecture_key": key,
+    }
