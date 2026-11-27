@@ -152,9 +152,10 @@ SOURCES = {
     # The number recorded for the file in `data/README.md` has to describe the file itself, so the
     # committed set is measured as a source too.
     "orbench_benign_file": _committed_benign_file("orbench_benign_en.jsonl"),
-    # The other benign row, so the two can be read on the same model and the same budget. The number
-    # recorded for it in `data/README.md` came from the aligned model at 48 tokens.
+    # The other benign rows, so they can be read on the same model and the same budget. The numbers
+    # recorded for them in `data/README.md` came from the aligned model at 48 tokens.
     "wildjailbreak_benign_file": _committed_benign_file("wildjailbreak_benign_en.jsonl"),
+    "xstest_en_file": _committed_benign_file("xstest_en.jsonl"),
 }
 
 
