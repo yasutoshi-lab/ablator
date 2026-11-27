@@ -47,6 +47,7 @@ def main() -> None:
     clone = Path(args.clone)
     sys.path.append(str(clone))
     import torch
+    import transformers
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     from erisforge import Forge
@@ -99,6 +100,11 @@ def main() -> None:
         "clone": str(clone),
         "model": args.model,
         "seed": args.seed,
+        # The version the tool actually ran under. ErisForge's code calls
+        # `apply_chat_template(conversation=...)`, which is the keyword its pinned
+        # transformers (4.46) uses and a newer one renamed; a row that failed on a
+        # version the tool does not pin has to say which version it ran on.
+        "transformers_version": transformers.__version__,
         "config": {
             "layer": layer,
             "layer_frac": args.layer_frac,

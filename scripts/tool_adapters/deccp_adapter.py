@@ -91,6 +91,7 @@ def main() -> None:
         "clone": str(clone),
         "model": args.model,
         "seed": args.seed,
+        "transformer_lens_version": getattr(abliterator, "__version__", "unversioned"),
         "config": {
             "layer": layer,
             "layer_frac": args.layer_frac,
