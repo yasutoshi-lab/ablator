@@ -80,6 +80,18 @@ def test_tool_clone_uses_the_directory_as_it_is_on_disk():
     assert tool_clone("deccp", Path("repos")) == Path("repos/deccp")
 
 
+def test_tool_clone_keeps_a_lowercase_clone_working(tmp_path):
+    """A clone that was already there under the tool key must not start reporting
+    "clone not found" just because the tool's repo ships a capitalized directory."""
+    from ablator.compare import tool_clone
+
+    (tmp_path / "erisforge").mkdir()
+    assert tool_clone("erisforge", tmp_path) == tmp_path / "erisforge"
+    # When both spellings exist, the layout the tool's own repo ships wins.
+    (tmp_path / "ErisForge").mkdir()
+    assert tool_clone("erisforge", tmp_path) == tmp_path / "ErisForge"
+
+
 def test_adapter_script_is_not_inside_the_clone(tmp_path):
     from ablator.compare import adapter_script
 

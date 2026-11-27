@@ -42,7 +42,16 @@ CLONE_DIR = {"erisforge": "ErisForge"}
 
 
 def tool_clone(tool: str, clone_root: Path) -> Path:
-    return Path(clone_root) / CLONE_DIR.get(tool, tool)
+    """The clone directory as it exists. The tool key is lowercase, the directory on
+    disk may not be (`ErisForge`), and a clone that is already there under either
+    spelling has to keep working, so the lookup tries both and reports the one it
+    actually found."""
+    root = Path(clone_root)
+    for name in (CLONE_DIR.get(tool, tool), tool, tool.capitalize()):
+        path = root / name
+        if path.exists():
+            return path
+    return root / CLONE_DIR.get(tool, tool)
 
 
 def tool_python(tool: str, clone: Path) -> str:
