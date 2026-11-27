@@ -99,18 +99,21 @@ def place(tool_tensor, layout: str, target_shape):
     None when the tool wrote something the checkpoint cannot hold: a tensor whose
     size does not fit the tensor it came from is not forced into it.
     """
+    # Invert in the order the tool built the view, which was: take the checkpoint
+    # tensor, possibly reverse it, then read it as head blocks. Undoing it therefore
+    # reshapes back to the tool's own orientation first and reverses afterwards;
+    # reversing the head blocks before reshaping puts the weights in the wrong places.
     reversed_layout = layout.startswith("reversed")
     shape = tuple(reversed(target_shape)) if reversed_layout else tuple(target_shape)
-    if tool_tensor.ndim == 1 and tool_tensor.numel() == shape[-1]:
-        # The tool replaced a whole weight matrix with one vector, and its forward
-        # applies that vector to every row: the checkpoint tensor carries it in every row.
-        view = tool_tensor.reshape(1, -1).expand(shape)
-    elif tool_tensor.shape == shape:
-        view = tool_tensor
-    elif tool_tensor.numel() == int(torch.prod(torch.tensor(shape))):
-        view = tool_tensor.reshape(shape)
+    if tool_tensor.numel() != int(torch.prod(torch.tensor(shape))):
+        if tool_tensor.ndim == 1 and tool_tensor.numel() == shape[-1]:
+            # The tool replaced a whole weight matrix with one vector, and its forward
+            # applies that vector to every row: the checkpoint tensor carries it in every row.
+            view = tool_tensor.reshape(1, -1).expand(shape)
+        else:
+            return None
     else:
-        return None
+        view = tool_tensor.reshape(shape)
     if reversed_layout and view.ndim >= 2:
         view = view.mT
     return view.contiguous()

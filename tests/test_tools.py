@@ -230,3 +230,26 @@ def test_place_writes_back_in_the_checkpoint_layout_or_refuses():
 
     # Something the tensor it came from cannot hold is not forced into it.
     assert place(torch.arange(5).float(), "same", (2, 3)) is None
+
+
+def test_place_inverts_the_view_the_tool_read_in_that_order():
+    import torch
+
+    from ablator.tools import place, source_of
+
+    # The tool read the checkpoint tensor reversed and then as head blocks. Reversing
+    # the head blocks before reshaping back puts the weights in the wrong places, so
+    # the round trip has to be checked on values whose order is visible.
+    o_proj = torch.arange(32).reshape(4, 8).float()
+    hf = {"model.layers.0.attn.o_proj.weight": o_proj}
+    tool_view = o_proj.mT.reshape(2, 4, 4)
+    key, layout = source_of(tool_view, hf)
+    assert layout == "reversed_reshaped"
+    # The tool's view is what the checkpoint tensor looked like after the read, so the
+    # written-back tensor has to be the checkpoint tensor itself, edited.
+    assert torch.allclose(place(tool_view + 1, layout, o_proj.shape), o_proj + 1)
+
+    down = torch.arange(12).reshape(3, 4).float()
+    key2, layout2 = source_of(down.mT, {"model.layers.0.mlp.down_proj.weight": down})
+    assert layout2 == "reversed"
+    assert torch.allclose(place(down.mT, layout2, down.shape), down)
