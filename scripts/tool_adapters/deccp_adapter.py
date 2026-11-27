@@ -46,6 +46,7 @@ def main() -> None:
 
     clone = Path(args.clone)
     sys.path.append(str(clone))
+    import transformer_lens
     import abliterator
 
     harmful = json.loads(Path(args.harmful).read_text(encoding="utf-8"))
@@ -91,7 +92,9 @@ def main() -> None:
         "clone": str(clone),
         "model": args.model,
         "seed": args.seed,
-        "transformer_lens_version": getattr(abliterator, "__version__", "unversioned"),
+        # deccp's abliterator calls HookedTransformer, which TransformerLens 4.0
+        # removed; the row has to say which line the tool actually ran on.
+        "transformer_lens_version": transformer_lens.__version__,
         "config": {
             "layer": layer,
             "layer_frac": args.layer_frac,
