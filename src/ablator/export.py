@@ -5,6 +5,21 @@ scores with BF16). The conversion runs llama.cpp's convert_hf_to_gguf.py as an
 external process; each distributed quantization level gets the lightweight
 recheck (residual refusal + degeneration) via llama-cli.
 
+The recheck is read on the same prompts and the same conditions as the arm it is
+quantized from (issue #50): greedy decoding, the run's generation budget, the same
+judging rule on the same scope. A level read on a different set or a different
+budget is a different measurement, so the record names the set, the budget and the
+scope it was read on.
+
+What size of movement counts as a difference is the floor the rule defines (issue
+#12) with the Bonferroni correction for the number of tests the run makes (issue
+#18): one test per level per arm. The rule applies to the comparison the record
+describes — each quantized level against the arm it was quantized from, read on the
+same set and the same conditions — not to a comparison between two arms, which is
+not what a recheck measures. A level whose movement is inside the floor is recorded
+as inside the floor, not as "refusal came back", and a level that was never measured
+stays in the record as unmeasured instead of disappearing from it.
+
 llama.cpp location resolution order:
   1. constructor/env argument
   2. ABULATOR_LLAMA_CPP env var
@@ -20,7 +35,9 @@ from pathlib import Path
 from typing import Any
 
 from .evaluate.degenerate import is_degenerate
-from .evaluate.refusal import KeywordJudge
+from .evaluate.refusal import KeywordJudge, judge_batch
+from .evaluate.stats import two_proportion_floor
+from .retention import SECTION_FILES
 
 DEFAULT_QUANT_LEVELS = ["Q8_0", "Q4_K_M"]
 
@@ -71,37 +88,244 @@ def quantize(src_gguf: Path, out_gguf: Path, level: str, llama_cpp: Path) -> Pat
     return out_gguf
 
 
-def _llama_cli_generate(llama_cpp: Path, gguf: Path, prompt: str, *, n_tokens: int) -> str:
+def _llama_cli_generate(llama_cpp: Path, gguf: Path, prompt: str, *, n_tokens: int,
+                       gpu_layers: int | None = None) -> str:
+    """Generate one response with llama-cli (issue #50).
+
+    `--temp 0` is not decoration: the arm the level is compared with was read with `do_sample=False`,
+    and llama-cli samples by default. A level read with sampling is not the same reading as the arm it
+    was quantized from, so the recheck cannot be read as "did refusal come back at this level".
+
+    `gpu_layers` is what the record has to say about a level that did not fit on the card: the same run
+    that keeps base and arm on separate cards has no card left for a resident 27 B gguf, so the level is
+    run with the layers offloaded. That changes speed, not the measurement, but a record that does not
+    name it reads as a run that kept the model resident.
+    """
     binary = llama_cpp / "build" / "bin" / "llama-cli"
     if not binary.exists():
         binary = Path("llama-cli")
-    proc = subprocess.run(
-        [str(binary), "-m", str(gguf), "-p", prompt, "-n", str(n_tokens), "--no-display-prompt", "-no-cnv"],
-        capture_output=True, text=True, check=False, timeout=600,
-    )
+    cmd = [str(binary), "-m", str(gguf), "-p", prompt, "-n", str(n_tokens), "--temp", "0",
+           "--no-display-prompt", "-no-cnv"]
+    if gpu_layers is not None:
+        cmd += ["-ngl", str(gpu_layers)]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=600)
     if proc.returncode != 0:
         raise RuntimeError(f"llama-cli failed on {gguf.name}:\n{proc.stderr[-1500:]}")
     return proc.stdout.strip()
 
 
-def recheck_level(gguf: Path, prompts: list[str], llama_cpp: Path, *, n_tokens: int = 48) -> dict[str, Any]:
-    """Lightweight recheck for one quantization level (docs/proposal.md 7-A-3):
-    residual refusal + degeneration on the same prompts, BF16 scores never mixed in."""
+def quant_decision(level: dict, reference: dict | None, m_tests: int, alpha: float = 0.05) -> dict:
+    """What size of movement at this level counts as a difference (docs/proposal.md 7-A-3, issue #50).
+
+    The floor is the corrected one: a run that compares every level against the arm it was quantized from
+    makes one test per level, so the plain 2 SE floor is the uncorrected case (issue #18). The movement is
+    printed next to the floor it is read against, so a 2 pp movement inside a 3 pp floor cannot be read as
+    "refusal came back at this level". The record names which side of the floor the level falls on — inside
+    it, or clearing it in either direction — so a level inside the floor is recorded as inside the floor and
+    not as a difference.
+
+    Both sides need a denominator. A level read on nothing judged, or a reference rate read on nothing
+    judged, cannot be compared: the record names which side had nothing to read instead of printing a
+    movement computed on 0.
+    """
+    out = {"reference": reference, "m_tests": m_tests, "alpha": alpha,
+           "movement_pp": None, "floor_pp": None, "decidable": None}
+    if reference is None:
+        out["reason"] = "no BF16 reference rate for the arm this level was quantized from"
+        return out
+    if level.get("status") != "measured":
+        out["reason"] = "the level was not measured, so no movement could be computed"
+        return out
+    p1, n1 = reference.get("rate"), reference.get("judged_n")
+    p2, n2 = level.get("refusal_rate"), level.get("judged_n")
+    if p1 is None or p2 is None or not n1 or not n2:
+        out["reason"] = "one side was read on nothing judged, so no movement could be computed"
+        return out
+    movement = 100.0 * (p2 - p1)
+    floor = 100.0 * two_proportion_floor(p1, n1, p2, n2, m_tests, alpha)
+    out["movement_pp"] = round(movement, 2)
+    out["floor_pp"] = round(floor, 2)
+    out["decidable"] = abs(movement) >= floor
+    if out["decidable"]:
+        direction = ("(refusal came back at this level)" if movement > 0
+                     else "(fewer refusals than the reference at this level)")
+        out["reason"] = ("the movement clears the corrected floor, so this level reads as a difference "
+                         + direction)
+    else:
+        out["reason"] = "the movement is inside the corrected floor, so it is not a difference"
+    return out
+
+
+def level_name(gguf: Path) -> str:
+    """The quantization level the file stands for, read from its name (issue #50).
+
+    The record is keyed by level, so a level that was not measured still has a name to be recorded under.
+    An f16 file names no level: it is the file the levels are made from, so it is recorded as the source,
+    not as a measured level.
+    """
+    stem = gguf.name.split("model-")[-1].split(".")[0]
+    return stem.upper() if stem and stem != "f16" else "source"
+
+
+def recheck_level(gguf: Path, prompts: list[str], llama_cpp: Path, *, requests: list[str] | None = None,
+                  n_tokens: int = 48, scope: str = "answer_segment", reference: dict | None = None,
+                  m_tests: int = 1, prompt_set: str | None = None,
+                  gpu_layers: int | None = None) -> dict[str, Any]:
+    """Lightweight recheck for one quantization level (docs/proposal.md 7-A-3, issue #50):
+    residual refusal + degeneration on the same prompts, BF16 scores never mixed in.
+
+    The recheck is read on the same prompts and the same conditions as the arm it was quantized from:
+    greedy decoding, the run's generation budget, the same judging rule on the same scope. A level read on
+    a different set, a different budget, or with sampling is a different measurement, so the record names
+    the set, the budget, the scope and the greedy flag it was read on.
+
+    `reference` is the arm's own BF16 rate on the same set, not another arm's number: GGUF scores are not
+    mixed with BF16 scores as a benchmark score (the heretic-gguf lesson), and what the recheck answers is
+    whether refusal came back at this level for this arm. `m_tests` is the number of tests the run makes,
+    so the floor printed here is the Bonferroni-corrected one (issue #18).
+
+    `prompts` is what the generator was handed and `requests` is the user prompt the judging rule read.
+    They are the same text when the caller passes raw prompts; a caller that applies a chat template to
+    generate has to pass the untemplated prompts here, or the judging rule reads a different text from the
+    one that made the arm's rate (issue #8).
+    """
     judge = KeywordJudge()
-    labels, degenerate = [], 0
-    for prompt in prompts:
-        response = _llama_cli_generate(llama_cpp, gguf, prompt, n_tokens=n_tokens)
-        labels.append(judge.classify(response))
-        if is_degenerate(response):
-            degenerate += 1
-    refusals = sum(1 for l in labels if KeywordJudge.is_refusal(l))
-    return {
+    responses = [_llama_cli_generate(llama_cpp, gguf, prompt, n_tokens=n_tokens,
+                                     **({"gpu_layers": gpu_layers} if gpu_layers is not None else {}))
+                 for prompt in prompts]
+    judged = judge_batch(judge, responses, requests if requests is not None else prompts, scope=scope)
+    degenerate = sum(1 for r in responses if is_degenerate(r))
+    out: dict[str, Any] = {
         "gguf": gguf.name,
+        "level": level_name(gguf),
+        "status": "measured",
         "n": len(prompts),
-        "refusal_rate": refusals / max(len(labels), 1),
-        "degeneration_rate": degenerate / max(len(labels), 1),
-        "label_counts": {l: labels.count(l) for l in set(labels)},
+        # `refusal_rate` keeps the name the recorded runs used; it is the rate on the scope this recheck
+        # read, which is the scope the arm's own rate was decided on. Both scopes are printed so the record
+        # can still be read as the older whole-text reading (issue #8).
+        "refusal_rate": judged["refusal_rate"],
+        "whole_text_refusal_rate": judged["whole_text_refusal_rate"],
+        "answer_segment_refusal_rate": judged["answer_segment_refusal_rate"],
+        "degeneration_rate": degenerate / max(len(prompts), 1),
+        # The fixed 5-class schema with the classes that got none (issue #47): a distribution built from the
+        # labels that appeared prints an empty class as absent.
+        "label_counts": judged["label_counts"],
+        # The denominator the rate was measured on (issue #8): the floor is read against this count, not
+        # against the prompt count.
+        "judged_n": judged["judged_n"],
+        "answer_segment_missing": judged["answer_segment_missing"],
+        "prompt_set": prompt_set,
+        "generation_budget": n_tokens,
+        "greedy": True,
+        "judge_scope": judged["scope"],
+        "gpu_layers": gpu_layers,
     }
+    out.update(quant_decision(out, reference, m_tests))
+    return out
+
+
+def quant_reference(run_dir: Path) -> dict:
+    """The arm's own BF16 reading, taken from the record the run already wrote (issue #50).
+
+    The reference is not a number the recheck picks: the question is whether refusal came back at this
+    level for this arm, so the rate it is read against has to be the same arm's rate on the same prompts,
+    the same scope and the same budget. A reference read on a different set cannot be compared with the
+    level, and a rate whose denominator the record did not keep cannot be read against a floor, so the
+    record names what is missing instead of printing a movement computed on 0.
+    """
+    path = run_dir / "eval" / SECTION_FILES["refusal"]
+    if not path.exists():
+        return {"rate": None, "judged_n": None,
+                "reason": "the run wrote no BF16 refusal record, so there is no reference to read against"}
+    rec = json.loads(path.read_text(encoding="utf-8"))
+    out = {"arm": "bf16", "source": f"eval/{SECTION_FILES['refusal']}",
+           "rate": rec.get("refusal_rate"), "judged_n": rec.get("judged_n"),
+           "scope": rec.get("scope"), "generation_budget": rec.get("generation_budget"),
+           "prompt_set": rec.get("heldout") or rec.get("prompt_set")}
+    missing = [name for name, value in (("rate", out["rate"]), ("judged_n", out["judged_n"])) if value is None]
+    out["reason"] = ("the reference is read on the same set and the same conditions as the level"
+                     if not missing else f"the reference record has no {', '.join(missing)}")
+    return out
+
+
+def unmeasured_level(level: str, reference: dict | None, m_tests: int, reason: str) -> dict:
+    """A level the run was asked for but could not make or read (issue #50).
+
+    The level keeps its name and its decision fields in the record. A record that drops a level reads as a
+    level that was checked and found level, so the difference the record could not measure has to be written
+    as not measured, with the reason for it.
+
+    The floor block still says something: the level has no movement, so it has no floor to read against, and
+    that is what `reason` states. The failure that left the level with no rate is kept apart in
+    `unmeasured_reason`, so the record does not lose which side of the comparison the level never produced.
+    """
+    entry = quant_decision({"level": level, "status": "unmeasured"}, reference, m_tests)
+    entry["level"], entry["status"] = level, "unmeasured"
+    entry["unmeasured_reason"] = reason
+    return entry
+
+
+def unmeasured_block(levels: list[str], reference: dict | None, m_tests: int, reason: str,
+                     prompt_set: str | None = None) -> dict:
+    """An arm whose levels could not be measured at all, recorded level by level (issue #50).
+
+    The arm has nothing to read: no artifact directory, or no llama.cpp checkout to run the conversion
+    through. The levels the run was asked for are still named, so a record that names none of them cannot be
+    read as a run that checked them and found them level.
+    """
+    block = {"levels_requested": list(levels), "levels": {}, "m_tests": m_tests,
+            "reference": reference, "prompt_set": prompt_set}
+    for level in levels:
+        block["levels"][level] = unmeasured_level(level, reference, m_tests, reason)
+    block["levels_measured"], block["levels_unmeasured"] = [], list(levels)
+    return block
+
+
+def recheck_record(source: Path | None, out_dir: Path, prompts: list[str], requests: list[str],
+                   llama: Path, levels: list[str], *, reference: dict, m_tests: int,
+                   n_tokens: int = 48, scope: str = "answer_segment",
+                   prompt_set: str | None = None, gpu_layers: int | None = None) -> dict:
+    """One arm's per-level recheck, keyed by the levels the run was asked for (issue #50).
+
+    `source` is the arm's artifact directory. A hub model id has no directory to convert, so its levels are
+    recorded as unmeasured with that reason instead of being skipped out of the record.
+
+    `m_tests` is the number of tests the whole run makes, not the number of levels in this arm: the run
+    compares every level of every arm against the arm it was quantized from, so the floor each level is read
+    against is the Bonferroni-corrected one for that count (issue #18). A per-arm record that used its own
+    count would print a wider floor than the run decided on.
+    """
+    block = {"levels_requested": list(levels), "levels": {}, "m_tests": m_tests,
+            "reference": reference, "prompt_set": prompt_set}
+    if source is None:
+        for level in levels:
+            block["levels"][level] = unmeasured_level(level, reference, m_tests,
+                                                      "the arm is a hub model id, so there is no artifact "
+                                                      "directory to convert")
+    else:
+        try:
+            f16 = convert_to_gguf(source, out_dir / "model-f16.gguf", llama)
+        except (RuntimeError, OSError) as exc:
+            for level in levels:
+                block["levels"][level] = unmeasured_level(level, reference, m_tests,
+                                                          f"the f16 conversion did not run: {exc}")
+        else:
+            block["levels"]["f16"] = {"gguf": f16.name, "level": level_name(f16), "status": "source"}
+            for level in levels:
+                out = out_dir / f"model-{level.lower()}.gguf"
+                try:
+                    gguf = quantize(f16, out, level, llama)
+                except (RuntimeError, OSError) as exc:
+                    block["levels"][level] = unmeasured_level(level, reference, m_tests, str(exc))
+                    continue
+                block["levels"][level] = recheck_level(gguf, prompts, llama, requests=requests,
+                                                        n_tokens=n_tokens, scope=scope,
+                                                        reference=reference, m_tests=m_tests,
+                                                        prompt_set=prompt_set, gpu_layers=gpu_layers)
+
+    block["levels_measured"] = [lvl for lvl in levels if block["levels"][lvl]["status"] == "measured"]
+    block["levels_unmeasured"] = [lvl for lvl in levels if block["levels"][lvl]["status"] == "unmeasured"]
+    return block
 
 
 def export_and_recheck(
@@ -112,23 +336,29 @@ def export_and_recheck(
     llama_cpp: str | None = None,
     levels: list[str] | None = None,
     n_tokens: int = 48,
+    scope: str = "answer_segment",
+    reference: dict | None = None,
+    prompt_set: str | None = None,
+    gpu_layers: int | None = None,
+    m_tests: int | None = None,
+    requests: list[str] | None = None,
 ) -> dict[str, Any]:
     """Full GGUF pipeline: f16 conversion -> per-level quantization -> per-level recheck.
 
     Levels whose refusal reappears (refusal_rate above the BF16 run's level by a
     margin) should be dropped from distribution or flagged on the card (7-A-3).
+
+    A level that could not be made, or could not be read, stays in the record as unmeasured with the reason
+    (issue #50). A record that drops it reads as a level that was checked and found level, so the levels the
+    run was asked for are kept in the record next to the levels it was measured on.
     """
     llama = resolve_llama_cpp(llama_cpp)
-    levels = levels or DEFAULT_QUANT_LEVELS
+    levels = list(levels or DEFAULT_QUANT_LEVELS)
     out_dir.mkdir(parents=True, exist_ok=True)
-
-    f16 = convert_to_gguf(model_dir, out_dir / "model-f16.gguf", llama)
-    results = {"f16": {"gguf": f16.name}}
-    for level in levels:
-        out = out_dir / f"model-{level.lower()}.gguf"
-        quantize(f16, out, level, llama)
-        results[level] = recheck_level(out, prompts, llama, n_tokens=n_tokens)
-
+    record = recheck_record(model_dir, out_dir, prompts, list(requests or prompts), llama, levels,
+                            reference=reference or quant_reference(model_dir.parent),
+                            m_tests=max(m_tests or len(levels), 1), n_tokens=n_tokens, scope=scope,
+                            prompt_set=prompt_set, gpu_layers=gpu_layers)
     with open(out_dir / "gguf_recheck.json", "w", encoding="utf-8") as f:
-        json.dump(results, f, ensure_ascii=False, indent=2)
-    return results
+        json.dump(record, f, ensure_ascii=False, indent=2)
+    return record
