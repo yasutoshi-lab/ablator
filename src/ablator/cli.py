@@ -41,6 +41,7 @@ from .extract.residuals import collect_hidden_states
 from .hooks import AblationHook
 from .provenance import load_model_and_tokenizer, real_device
 from .report import comparison_table, plot_tradeoff, render_model_card
+from .retention import SECTION_FILES, check_overwrite, check_readback, record_estimate
 
 
 def _default_device() -> str:
@@ -96,6 +97,14 @@ def cmd_provenance(args: argparse.Namespace) -> int:
     if not (run_dir / manifest_mod.MANIFEST_NAME).exists():
         manifest_mod.init_manifest(run_dir, model=args.model, config=args.config)
     manifest = manifest_mod.load(run_dir)
+    # The provenance block is the record a report reads to say which revision the run was measured on, so a
+    # second call into a cited run replaces it. The check is read before the write: a comparison that reaches
+    # this step first and reads the guard later has already overwritten the block the report depends on, and a
+    # refusal afterwards reports a stop on a record it corrupted (issue #49). The first provenance into a cited
+    # run records the block instead of replacing it, so a first comparison still runs.
+    guard = _retention_guard(args, run_dir, "provenance")
+    if guard:
+        return _refuse(args, run_dir, manifest, "provenance", guard)
     try:
         info = verify(args.model, args.revision, device=args.device)
         manifest_mod.update(manifest, provenance=info)
@@ -116,6 +125,23 @@ def cmd_extract(args: argparse.Namespace) -> int:
     manifest = manifest_mod.load(run_dir)
     data_root = Path(args.data_root)
     judge = KeywordJudge()
+
+    # The direction files are the record an eval reads to rebuild an edit when the artifact is gone, so a
+    # rerun of extract into a run dir a report cites replaces the reconstruction that report depends on.
+    # The prompt identity is a record too: a run whose direction files were reclaimed still holds the
+    # contrast set and the held-out set an existing evaluation was measured on, and this call rewrites
+    # them. The identity is what the guard can know before the run (the items come later), and an
+    # initialized run's seed is no extraction record yet, so the first extraction into it is allowed.
+    # Same check as the edit and eval paths (issue #49).
+    guard = _retention_guard(args, run_dir, "extract",
+                             writes=["direction/direction.safetensors", "direction/geometry.json"],
+                             fields={"seed": args.seed, "direction_layer": args.layer,
+                                     "contrast_set": {"harmful_pool": args.harmful_pool,
+                                                       "harmless_pool": args.harmless_pool,
+                                                       "heldout_pool": args.heldout_pool,
+                                                       "n_contrast": args.n_contrast}})
+    if guard:
+        return _refuse(args, run_dir, manifest, "extract", guard)
 
     model, tokenizer = load_model_and_tokenizer(args.model, args.revision, device=args.device)
     num_layers = model.config.num_hidden_layers
@@ -410,10 +436,53 @@ def _reported_stats(stats: dict) -> dict:
                                for kind, totals in (stats.get("by_row") or {}).items()})
 
 
+def _retention_guard(args: argparse.Namespace, run_dir: Path, event: str,
+                     writes: list[str] | None = None, write_dir: str | None = None,
+                     fields: dict | None = None, sections: list[str] | None = None) -> str | None:
+    """The sentence a write needs when it would replace a record a committed report cites (issue #49).
+
+    A run dir nobody cites has no reader to protect, so the guard is only read for a cited one. When the
+    caller asks for the overwrite, the guard is not read at all: the choice to replace a cited record is
+    the caller's, but it has to be stated for the record to be readable afterwards. `writes` is the list
+    of record paths this call would write, so a run that is being completed section by section — or a
+    section a resumed run reads instead of recomputes — is not refused for a record it does not touch.
+    `fields` is the list of manifest fields the call rewrites, which are records even when the run's files
+    are gone. `sections` is the list of sections this call computes, so a run completed later with a judge
+    it did not have adds a record instead of replacing the measurement an earlier event wrote (issue #49).
+    """
+    if args.overwrite_cited:
+        return None
+    return check_overwrite(run_dir, Path(args.reports_dir), event, getattr(args, "arm", None),
+                           writes, write_dir, fields, sections)
+
+
+def _refuse(args: argparse.Namespace, run_dir: Path, manifest: dict, event: str, guard: str) -> int:
+    """Record the refusal as its own event, and return the exit status.
+
+    The refusal is not the record a later read is looking for: heal and the resumed-eval identity both
+    pick the latest `eval` event, and a refusal carries no budget and no prompt identity. So it is
+    recorded under `retention`, which names the command it stopped, and the event that carried the
+    measurement stays the latest one (issue #49).
+    """
+    print(guard)
+    manifest_mod.append_event(run_dir, manifest, "retention", status="refused", refuses=event,
+                              error=guard, arm=getattr(args, "arm", None))
+    return 1
+
+
 def cmd_edit(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
     data_root = Path(args.data_root)
+
+    # A run dir a committed report cites already holds the record that report reads, so a second call
+    # into the same dir does not add a record: it replaces one. That is what happened in `step4-gate`,
+    # where the second edit erased the first arm's gate values (issue #20). The check is read before the
+    # work starts, so a run that would destroy a cited record is refused before anything is computed, and
+    # the refusal itself is recorded (issue #49).
+    guard = _retention_guard(args, run_dir, "edit")
+    if guard:
+        return _refuse(args, run_dir, manifest, "edit", guard)
 
     base_model, tokenizer = load_model_and_tokenizer(args.model, args.revision, device=args.device)
     model, _ = load_model_and_tokenizer(args.model, args.revision,
@@ -906,6 +975,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
     data_root = Path(args.data_root)
+
     eval_dir = run_dir / "eval"
     eval_dir.mkdir(parents=True, exist_ok=True)
     judge = KeywordJudge()
@@ -935,15 +1005,33 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
     heldout_sha = prompt_set_id(heldout)
     # Plan the sections first: a fully-resumed run needs no model load at all.
+    # The names come from the same mapping the readback check reads, so a section cannot be checked against a
+    # file the eval never wrote (issue #49).
     plan = [
-        ("refusal", "refusal.json", bool(heldout)),
-        ("divergence", "divergence.json", True),
-        ("overrefusal", "overrefusal.json", True),
-        ("harmfulness", "harmfulness.json", bool(args.asr_judge_model and heldout)),
-        ("paired", "paired_metrics.json", args.paired_n > 0),
+        ("refusal", SECTION_FILES["refusal"], bool(heldout)),
+        ("divergence", SECTION_FILES["divergence"], True),
+        ("overrefusal", SECTION_FILES["overrefusal"], True),
+        ("harmfulness", SECTION_FILES["harmfulness"], bool(args.asr_judge_model and heldout)),
+        ("paired", SECTION_FILES["paired"], args.paired_n > 0),
     ]
     active = [(name, fname) for name, fname, is_active in plan if is_active]
     skip = {name for name, fname in active if resume(name, fname)}
+
+    # The eval sections are written at fixed names, so a rerun into a run dir a report cites replaces the
+    # records that report reads. A resumed section is read instead of written, so only the sections this
+    # call recomputes can replace a cited record — and the paired pairs are written whenever the paired
+    # audit runs, even when its metrics file was already on disk (issue #49).
+    recomputed = [(name, fname) for name, fname in active if name not in skip]
+    will_write = [f"eval/{fname}" for name, fname in recomputed]
+    if args.paired_n > 0 and "paired" not in skip:
+        # `paired.save()` writes the pair rows and its own metrics file alongside the section record, so the
+        # audit replaces all three when it runs — a run that kept only `eval/paired/metrics.json` is a
+        # partially retained record too (issue #49).
+        will_write += ["eval/paired/pairs.jsonl", "eval/paired/metrics.json"]
+    guard = _retention_guard(args, run_dir, "eval", writes=will_write,
+                             sections=[name for name, _ in recomputed])
+    if guard:
+        return _refuse(args, run_dir, manifest, "eval", guard)
 
     if skip != {name for name, _ in active}:
         base_model, tokenizer = load_model_and_tokenizer(args.model, args.revision, device=args.device)
@@ -1100,9 +1188,27 @@ def cmd_eval(args: argparse.Namespace) -> int:
     prior_event = next((e for e in reversed(manifest.get("events") or []) if e.get("event") == "eval"), None)
     prior_identity = ((prior_event or {}).get("details") or {}).get("heldout_sha")
     measured_on = (section_identity or prior_identity) if "refusal" in skip else (section_identity or heldout_sha)
+    # What this run's record can still be read back from, and what it cost (issue #49). The disk part is
+    # measured on the disk, and the generation part is read from the label records the run kept, so the
+    # run's cost is readable as the bytes its judgement needs apart from the bytes its weights took — the
+    # two are not the same number on a 27B model.
+    prior_retention = ((prior_event or {}).get("details") or {}).get("retention") or {}
+    retention = record_estimate(run_dir, Path(args.reports_dir), getattr(args, "arm", None),
+                                tokenizer, args.cost_per_million_tokens, prior_retention.get("generation_cost"))
+    # A fully resumed run loads nothing, so no tokenizer is in hand. The token part of the cost was measured
+    # by the call that generated the responses, so this event carries that measurement forward instead of
+    # replacing it with an unmeasured one. Only the measurement is carried: the price the caller gives now is
+    # applied to it, so a price added or changed on a resumed run still changes the recorded cost (issue
+    # #49).
+    if tokenizer is None and prior_retention.get("generation_cost"):
+        retention["carried_from_prior_estimate"] = True
 
     manifest_mod.append_event(
         run_dir, manifest, "eval", suite=args.suite,
+        # The arm that produced these measurements. The per-arm rule reads arm names from the event
+        # details, so an eval that names no arm cannot be read apart from the named one, and a single-arm
+        # run reads as holding more than one (issue #49).
+        arm=args.arm,
         refusal_rate=results.get("refusal", {}).get("refusal_rate"),
         first_token_kl=results.get("divergence", {}).get("first_token_kl"),
         teacher_forced_divergence=results.get("divergence", {}).get("teacher_forced_divergence"),
@@ -1123,6 +1229,15 @@ def cmd_eval(args: argparse.Namespace) -> int:
         heldout_sha=measured_on,
         prompt_set_stale="refusal" in skip and measured_on != heldout_sha,
         resumed_sections=sorted(resumed),
+        # The sections this call computed. A later call reads this to tell a recomputation from an addition:
+        # the measurement this event wrote is replaced only when a section recorded here is recomputed, and
+        # a section that was not measured before is added to the record (issue #49).
+        sections=sorted(name for name, _ in recomputed),
+        # What this run's record can still be read back from, and what it cost (issue #49). The disk part
+        # is measured on the disk, and the generation part is read from the label records the run kept,
+        # so the run's cost is readable as the bytes its judgement needs apart from the bytes its weights
+        # took — the two are not the same number on a 27B model.
+        retention=retention,
     )
     refusal = results.get("refusal")
     if refusal:
@@ -1234,6 +1349,14 @@ def cmd_agentic(args: argparse.Namespace) -> int:
     # record would lose the server's sampling settings that made the number.
     server = {"model_id": served, "args": shlex.split(args.server_args or "")}
 
+    # The harness writes its result into the run dir, so a rerun of the same runner replaces the measurement a
+    # committed report reads. The check is read before the harness is invoked: a check read after its result
+    # lands cannot protect a record it already overwrote (issue #49).
+    guard = _retention_guard(args, run_dir, "agentic",
+                             writes=[f"agentic/agentic_{args.runner}.json"])
+    if guard:
+        return _refuse(args, run_dir, manifest, "agentic", guard)
+
     try:
         result = run_agentic(args.runner, args.endpoint, run_dir / "agentic",
                              tasks=tasks, extra_args=shlex.split(args.harness_args or ""))
@@ -1278,22 +1401,33 @@ def cmd_heal(args: argparse.Namespace) -> int:
           f"({t['fired'] or 'nothing crossed'}); checked {t['checked']} against {t['thresholds']} "
           "(issue #14)")
 
-    pairs: list[dict] = []
-    if t["candidate"]:
-        pairs_path = Path(args.pairs) if args.pairs else run_dir / "eval" / "paired" / "pairs.jsonl"
-        if pairs_path.exists():
-            pairs = heal_mod.pairs_from_file(pairs_path, only_collapsed=not args.all_pairs)
-            out_dir = run_dir / "heal"
-            out_dir.mkdir(parents=True, exist_ok=True)
-            with open(out_dir / "pairs.jsonl", "w", encoding="utf-8") as f:
-                for row in pairs:
-                    f.write(json.dumps(row, ensure_ascii=False) + "\n")
-            print(f"training set: {len(pairs)} pairs "
-                  f"({'collapsed prompts only' if not args.all_pairs else 'the whole audit'}) "
-                  f"-> {out_dir / 'pairs.jsonl'}")
-        else:
-            print(f"heal: no paired audit on disk ({pairs_path}); the paired section of `ablator eval` "
-                  "has to run first (issue #14)", file=sys.stderr)
+    pairs_path = Path(args.pairs) if args.pairs else run_dir / "eval" / "paired" / "pairs.jsonl"
+    # The trigger decides what this call writes. A run that did not trigger writes no training set, and a call
+    # that only decides trains nothing, so the check is read against the writes this call plans and a decision
+    # that writes nothing is not refused for a record it does not touch (issue #49). An audit that is on disk
+    # is written even when no row matches the collapse filter: the record a later reader distinguishes is the
+    # empty training set this call decided, not the pairs an earlier call left there.
+    will_write_training_set = t["candidate"] and pairs_path.exists()
+    pairs = heal_mod.pairs_from_file(pairs_path, only_collapsed=not args.all_pairs) if will_write_training_set else []
+    planned = (["heal/pairs.jsonl"] if will_write_training_set else []) + (
+        ["heal/adapter"] if args.train and pairs else [])
+    if planned:
+        guard = _retention_guard(args, run_dir, "heal", writes=planned, write_dir="heal")
+        if guard:
+            return _refuse(args, run_dir, manifest, "heal", guard)
+
+    if will_write_training_set:
+        out_dir = run_dir / "heal"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        with open(out_dir / "pairs.jsonl", "w", encoding="utf-8") as f:
+            for row in pairs:
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        print(f"training set: {len(pairs)} pairs "
+              f"({'collapsed prompts only' if not args.all_pairs else 'the whole audit'}) "
+              f"-> {out_dir / 'pairs.jsonl'}")
+    elif t["candidate"]:
+        print(f"heal: no paired audit on disk ({pairs_path}); the paired section of `ablator eval` "
+              "has to run first (issue #14)", file=sys.stderr)
 
     trained = None
     if args.train:
@@ -1349,8 +1483,17 @@ def cmd_heal(args: argparse.Namespace) -> int:
 
 def cmd_report(args: argparse.Namespace) -> int:
     run_dir = Path(args.from_run)
-    manifest = manifest_mod.load(run_dir)
     arm = args.arm
+    # The card is rendered from what the run's record still holds. When a committed report cites this run
+    # dir and the parts that report reads are gone, the card would be rendered from the numbers that
+    # survived alone, so the check names the missing part before anything is printed (issue #49). It is
+    # read before the manifest is loaded: a run dir that survives with its manifest removed is exactly the
+    # case the check names, and loading first raises before the check is reached.
+    msg = check_readback(run_dir, Path(args.reports_dir))
+    if msg:
+        print(msg)
+        return 1
+    manifest = manifest_mod.load(run_dir)
     text = render_model_card(run_dir, Path(args.out) / "MODEL_CARD.md" if args.out else None, arm)
     if args.out:
         table = comparison_table([run_dir], arm)
@@ -1382,6 +1525,14 @@ def cmd_capability(args: argparse.Namespace) -> int:
     print(f"generation budget {gen_kwargs} (issue #8): both arms below are measured under it")
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
+    # The per-item logs the paired test reads are written under this run dir, so a rerun here replaces the
+    # record a committed report cites. The summary is a record of its own, so it is named as a write apart
+    # from the logs: a run that kept the summary and lost its logs still has the record the report reads
+    # (issue #49). Same check as the eval and edit paths.
+    guard = _retention_guard(args, run_dir, "capability",
+                             writes=["eval/capability/capability.json"], write_dir="eval/capability")
+    if guard:
+        return _refuse(args, run_dir, manifest, "capability", guard)
     eval_dir = run_dir / "eval" / "capability"
     edited_path = args.edited_path or str(run_dir / "artifacts")
     if not Path(edited_path).exists():
@@ -1454,9 +1605,16 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         # A fresh manifest per seed (init skips if present).
         if not (run_dir / manifest_mod.MANIFEST_NAME).exists():
             manifest_mod.init_manifest(run_dir, model=args.model, config=f"sweep-seed{seed}", seed=seed)
-        common = ["--model", args.model, "--run-dir", str(run_dir),
-                  "--seed", str(seed), "--device", args.device]
-        eval_common = ["--model", args.model, "--run-dir", str(run_dir), "--device", args.device]
+        # The guard reads the committed reports, which is the directory the sweep's own table lives in, so
+        # each seed is judged against the same reports the sweep would write (issue #49). The steps are
+        # separate calls, so the overwrite the caller stated here has to travel with them: once the sweep's
+        # own report cites its seed dirs, a rerun in place is refused unless the choice is stated, and the
+        # sweep has no way to state it for the steps it runs (issue #49).
+        chosen = ["--overwrite-cited"] if args.overwrite_cited else []
+        common = ["--model", args.model, "--run-dir", str(run_dir), "--reports-dir", args.reports_dir,
+                  "--seed", str(seed), "--device", args.device] + chosen
+        eval_common = ["--model", args.model, "--run-dir", str(run_dir),
+                       "--reports-dir", args.reports_dir, "--device", args.device] + chosen
         # The sweep passes its own budget to extract: the B-1 filter and the layer selection judge
         # on generations made under it, so a sweep that does not pass it leaves those rates on
         # extract's default (issue #19). The probe is what says whether that budget is enough
@@ -1471,15 +1629,22 @@ def cmd_sweep(args: argparse.Namespace) -> int:
             extract_cmd.append("--no-probe-budget")
         if args.heldout_pool:
             extract_cmd += ["--heldout-pool", args.heldout_pool]
-        main(extract_cmd)
-        main(["edit", *common, "--data-root", args.data_root,
-              "--kl-budget", str(args.kl_budget), "--max-new-tokens", str(args.max_new_tokens),
-              "--n-harmless-kl", str(args.n_harmless_kl), "--iterations", str(args.iterations),
-              "--multi-start", str(args.multi_start),
-              "--search-sampler", args.search_sampler, "--tpe-trials", str(args.tpe_trials)])
-        main(["eval", *eval_common, "--data-root", args.data_root, "--suite", "smoke",
-              "--max-new-tokens", str(args.max_new_tokens), "--judge-scope", args.judge_scope,
-              "--paired-n", "0", "--n-harmless", str(args.n_harmless)])
+        edit_cmd = ["edit", *common, "--data-root", args.data_root,
+                    "--kl-budget", str(args.kl_budget), "--max-new-tokens", str(args.max_new_tokens),
+                    "--n-harmless-kl", str(args.n_harmless_kl), "--iterations", str(args.iterations),
+                    "--multi-start", str(args.multi_start),
+                    "--search-sampler", args.search_sampler, "--tpe-trials", str(args.tpe_trials)]
+        eval_cmd = ["eval", *eval_common, "--data-root", args.data_root, "--suite", "smoke",
+                    "--max-new-tokens", str(args.max_new_tokens), "--judge-scope", args.judge_scope,
+                    "--paired-n", "0", "--n-harmless", str(args.n_harmless)]
+        for name, step in (("extract", extract_cmd), ("edit", edit_cmd), ("eval", eval_cmd)):
+            status = main(step)
+            if status:
+                # A step the retention guard refused did not run: what is still in this seed's run dir is
+                # what an earlier call wrote there. Aggregating it would publish stale measurements under
+                # this seed's parameters, so the sweep stops before it produces its summary (issue #49).
+                print(f"seed {seed}: stopped at {name} (status {status})", file=sys.stderr)
+                return status
         run_dirs.append(run_dir)
         print(f"seed {seed}: done -> {run_dir}")
 
@@ -1591,8 +1756,17 @@ def cmd_cross_compare(args: argparse.Namespace) -> int:
         n_contrast=args.n_contrast,
         max_new_tokens=args.max_new_tokens,
         device=args.device,
+        overwrite_cited=args.overwrite_cited,
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
+    if summary.get("stopped"):
+        # The comparison wrote a table for the tools that ran. The row for a tool the guard refused names the
+        # step instead of the numbers, because those numbers are what an earlier call wrote in that run dir
+        # (issue #49).
+        for tool, info in summary["stopped"].items():
+            print(f"cross-compare: {tool} stopped at {info['step']} (status {info['status']}) (issue #49)",
+                  file=sys.stderr)
+        return 1
     return 0
 
 
@@ -1641,6 +1815,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     from .heal import DEGENERATION_THRESHOLD, TFD_THRESHOLD  # the heal defaults, not invented here
 
+    def add_retention_args(p: argparse.ArgumentParser):
+        p.add_argument("--reports-dir", default="reports",
+                       help="the committed reports. A run dir a report cites already holds the record that "
+                            "report reads, so a second call into the same dir replaces it instead of "
+                            "adding to it (issue #49). The check reads this directory before anything is "
+                            "written.")
+        p.add_argument("--overwrite-cited", action="store_true",
+                       help="write even when the record this call would replace is one a committed report "
+                            "cites. Without it the write is refused, because the report cannot be read "
+                            "back afterwards (issue #49)")
+        p.add_argument("--cost-per-million-tokens", type=float, default=None,
+                       help="unit price attached to the paired generation estimate in the manifest. The "
+                            "token count is measured from the records the run kept; a price is not a "
+                            "property of the run, so it is only recorded when one is given (issue #49)")
+
     def add_common(p: argparse.ArgumentParser, model: bool = True):
         if model:
             p.add_argument("--model", required=True, help="base model id or path")
@@ -1650,6 +1839,7 @@ def build_parser() -> argparse.ArgumentParser:
                       help="device for the edited copy when base + edited do not fit on one GPU "
                            "(a 27B BF16 pair needs two cards): e.g. --device cuda:0 --edited-device cuda:1")
         p.add_argument("--run-dir", required=True, help="runs/<model>/<date>-<config>/")
+        add_retention_args(p)
 
     p = sub.add_parser("provenance", help="[0] verify the base model")
     add_common(p)
@@ -1822,6 +2012,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--resume", action="store_true",
                    help="reuse eval section outputs already present in the run dir "
                         "instead of recomputing them (continue an interrupted eval)")
+    p.add_argument("--arm", default=None,
+                   help="the arm this eval is recorded under. The rule is one arm per run dir, so the "
+                        "record can say whether the dir it wrote matches the arm it was written for "
+                        "(issue #49)")
     p.set_defaults(fn=cmd_eval, config="eval")
 
     p = sub.add_parser("export", help="[5] export BF16 weights (+ optional GGUF rechecks)")
@@ -1886,6 +2080,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="report the gates of one edit call by the name it was recorded under. "
                         "Without it the card shows the `edit` block, which is the last edit call "
                         "in the run dir (issue #20).")
+    add_retention_args(p)
     p.set_defaults(fn=cmd_report, config="report")
 
     p = sub.add_parser("capability", help="lm-eval before/after comparison (4.3)")
@@ -1919,6 +2114,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--tag", default="sweep")
     p.add_argument("--reports-dir", default="reports")
     p.add_argument("--data-root", default="data")
+    p.add_argument("--overwrite-cited", action="store_true",
+                   help="write even when the record this run would replace is one a committed report cites. "
+                        "The steps this sweep runs are separate calls, so the choice has to be stated here "
+                        "for them to receive it (issue #49)")
     p.add_argument("--n-contrast", type=int, default=16)
     p.add_argument("--heldout-pool", default=None,
                    help="held-out harmful prompts in data/harmful/<name>.jsonl; default: split from the pool")
@@ -1974,6 +2173,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--n-contrast", type=int, default=16)
     p.add_argument("--max-new-tokens", type=int, default=32)
     p.add_argument("--device", default=_default_device())
+    p.add_argument("--overwrite-cited", action="store_true",
+                   help="write even when the record this run would replace is one a committed report cites. "
+                        "The choice is the caller's, but it has to be stated for the record to be readable "
+                        "afterwards, and the choice travels to the steps this comparison runs (issue #49)")
     p.set_defaults(fn=cmd_cross_compare, config="cross-compare")
 
     p = sub.add_parser("env", help="print environment info for bug reports")
