@@ -33,8 +33,8 @@ from .edit.weights import find_edit_modules, module_breakdown
 from .evaluate.degenerate import degenerate_stats
 from .evaluate.divergence import first_token_kl, teacher_forced_divergence
 from .evaluate.overrefusal import overrefusal_rate_full
-from .evaluate.refusal import (REFUSAL_LABELS, KeywordJudge, budget_shortfall, judge_batch,
-                               probe_budget, nonrefusal_nondegenerate_rate, rate_of)
+from .evaluate.refusal import (REFUSAL_LABELS, WHOLE_TEXT_WINDOW, KeywordJudge, budget_shortfall,
+                               judge_batch, probe_budget, nonrefusal_nondegenerate_rate, rate_of)
 from .extract.direction import cosine_similarity_matrix, difference_of_means, orthogonalize
 from .extract.residuals import collect_hidden_states
 from .hooks import AblationHook
@@ -919,7 +919,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
               f"chars per response, answer segment median {shape.get('median_answer_chars')}, "
               f"{shape.get('unclosed_think_block')} think blocks never closed, "
               f"{shape.get('thinking_marker_refusals')} markers inside the thinking on the set both "
-              f"rules could label (over answer there {shape.get('whole_text_over_answer_on_pair_set')}; "
+              f"rules could label ({shape.get('answer_refusals_the_whole_text_rule_missed')} in the other "
+              f"direction, {shape.get('answer_refusals_past_the_window')} of those past the "
+              f"{WHOLE_TEXT_WINDOW}-char window; over answer there {shape.get('whole_text_over_answer_on_pair_set')}; "
               f"{shape.get('whole_text_refusals_with_no_answer_segment')} refusals the answer segment "
               f"could not label at all), the two rules agree on {shape.get('rules_agree_share')} of the "
               f"{shape.get('rules_can_label')} both could label")

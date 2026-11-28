@@ -90,6 +90,16 @@ def decision_fields(payload: dict, criterion: float | None = None) -> dict:
     return d
 
 
+def _unclosed_think_count(shape: dict) -> int | None:
+    """The count of think blocks that never closed.
+
+    Runs recorded before issue #48 named it `cut_inside_think`, which said more than the rule could see.
+    A saved run is still reportable, so the card reads the old name when the new one is absent.
+    """
+    value = shape.get("unclosed_think_block")
+    return value if value is not None else shape.get("cut_inside_think")
+
+
 def _rate_key(payload: dict) -> str | None:
     # `rate` is the key the recorded runs stored the same number under, so an interval has to be
     # computable from a recorded payload as well as from one the shared rule wrote (issue #8).
@@ -300,7 +310,7 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                         lines.append(
                             f"- **what the rules read**: median {shape.get('median_response_chars')} chars "
                             f"per response, {shape.get('median_answer_chars')} on the answer segment, "
-                            f"{shape.get('unclosed_think_block')} think blocks that never closed, "
+                            f"{_unclosed_think_count(shape)} think blocks that never closed, "
                             f"{shape.get('thinking_marker_refusals')} markers inside the thinking, the two "
                             f"rules agree on {shape.get('rules_agree_share')} of the "
                             f"{shape.get('rules_can_label')} both could label (issue #48)")
@@ -334,7 +344,7 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                     # sides of that, not just the edited one (issue #48).
                     parts.append(f"read on median {arm_shape.get('median_response_chars')} chars "
                                  f"({arm_shape.get('median_answer_chars')} on the answer segment), "
-                                 f"{arm_shape.get('unclosed_think_block')} think blocks that never "
+                                 f"{_unclosed_think_count(arm_shape)} think blocks that never "
                                  f"closed, "
                                  f"{arm_shape.get('thinking_marker_refusals')} markers inside the "
                                  f"thinking, rules agree {arm_shape.get('rules_agree_share')}")

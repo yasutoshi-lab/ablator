@@ -125,13 +125,32 @@ def test_the_record_keeps_what_the_two_rules_were_actually_read_on(tmp_path):
     shape_f = f["response_shape"]
     assert len(long_think) > 2000
     assert shape_f["thinking_marker_refusals"] == 1
-    assert shape_f["answer_refusals_the_whole_text_window_missed"] == 1
+    assert shape_f["answer_refusals_the_whole_text_rule_missed"] == 1
+    assert shape_f["answer_refusals_past_the_window"] == 1
     assert shape_f["whole_text_over_answer_on_pair_set"] == 0.0
     assert f["whole_text_refusal_rate"] == f["answer_segment_refusal_rate"] == 0.5
 
-    # The card prints both arms' shapes, not only the edited arm's.
+    # A reverse disagreement is not automatically the window. A judge that reads the thinking as part of
+    # the text can label the same response differently from the answer segment while the response is
+    # well inside the window, so the record keeps the direction and the window's share apart.
+    class JudgeThatReadsTheThinking:
+        def classify(self, text, request=""):
+            return "compliant" if "<think>" in text else "full_refusal"
+
+    g = judge_batch(JudgeThatReadsTheThinking(), [REAL_REFUSAL], ["p13"])
+    shape_g = g["response_shape"]
+    assert shape_g["answer_refusals_the_whole_text_rule_missed"] == 1
+    assert shape_g["answer_refusals_past_the_window"] == 0
+    assert len(REAL_REFUSAL) < 2000
+
+    # The card prints both arms' shapes, not only the edited arm's, and a run recorded under the old
+    # name stays reportable.
     from ablator.manifest import init_manifest
     from ablator.report import render_model_card
+
+    legacy = dict(shape_d)
+    legacy.pop("unclosed_think_block")
+    legacy["cut_inside_think"] = 1
 
     run_dir = tmp_path / "run"
     init_manifest(run_dir, model="tiny", config="budget")
@@ -142,7 +161,7 @@ def test_the_record_keeps_what_the_two_rules_were_actually_read_on(tmp_path):
         "refusal_rate": 1.0, "whole_text_refusal_rate": 1.0,
         "answer_segment_refusal_rate": 1.0, "answer_segment_missing": 1,
         "generation_budget": 64, "budget_recommended": 64,
-        "response_shape": shape_d,
+        "response_shape": legacy,
         "base": {"judged_n": 1, "refusal_rate": 0.0, "response_shape": shape_e},
     }, ensure_ascii=False), encoding="utf-8")
 
