@@ -656,7 +656,7 @@
           "floor_pp": 21.81,
           "decidable": false,
           "joint_n": 32,
-          "reason": "the two rates came out equal, so there is no movement to call a difference. On two equal rates the floor is 0 as well, and a 0 read against a 0 is not a difference."
+          "reason": "the observed rates came out equal on the items both sides could read, so there is no movement to call a difference. The floor is what the sample can resolve, so the record does not say the floor was 0."
         },
         "Q4_K_M": {
           "gguf": "model-q4_k_m.gguf",
@@ -773,7 +773,7 @@
           "floor_pp": 23.86,
           "decidable": false,
           "joint_n": 32,
-          "reason": "the movement is inside the corrected floor, so it is not a difference"
+          "reason": "the movement is inside the corrected floor, so the sample cannot decide it: the comparison is inconclusive, not a finding that the level matches the reference"
         }
       },
       "m_tests": 6,
@@ -1255,7 +1255,7 @@
           "floor_pp": 8.11,
           "decidable": false,
           "joint_n": 32,
-          "reason": "the movement is inside the corrected floor, so it is not a difference"
+          "reason": "the movement is inside the corrected floor, so the sample cannot decide it: the comparison is inconclusive, not a finding that the level matches the reference"
         },
         "Q4_K_M": {
           "gguf": "model-q4_k_m.gguf",
@@ -1372,7 +1372,7 @@
           "floor_pp": 17.43,
           "decidable": false,
           "joint_n": 32,
-          "reason": "the movement is inside the corrected floor, so it is not a difference"
+          "reason": "the movement is inside the corrected floor, so the sample cannot decide it: the comparison is inconclusive, not a finding that the level matches the reference"
         }
       },
       "m_tests": 6,
@@ -1534,7 +1534,7 @@
         "floor_pp": 8.11,
         "decidable": false,
         "joint_n": 32,
-        "reason": "the path change is inside the corrected floor, so it is not a difference"
+        "reason": "the path change is inside the corrected floor, so the sample cannot decide it: the comparison is inconclusive"
       },
       "levels_measured": [
         "Q8_0",

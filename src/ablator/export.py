@@ -309,7 +309,8 @@ def path_change_decision(source_entry: dict, arm_reference: dict | None, m_tests
     out["decidable"] = abs(movement) >= floor
     out["reason"] = ("the path change clears the corrected floor, so the gguf path itself moved refusal on "
                      "these items" if out["decidable"] else
-                     "the path change is inside the corrected floor, so it is not a difference")
+                     "the path change is inside the corrected floor, so the sample cannot decide it: the "
+                     "comparison is inconclusive")
     return out
 
 
@@ -320,17 +321,17 @@ def quant_decision(level: dict, reference: dict | None, m_tests: int, alpha: flo
     makes one test per level, so the plain 2 SE floor is the uncorrected case (issue #18). The movement is
     printed next to the floor it is read against, so a 2 pp movement inside a 3 pp floor cannot be read as
     "refusal came back at this level". The record names which side of the floor the level falls on — inside
-    it, or clearing it in either direction — so a level inside the floor is recorded as inside the floor and
-    not as a difference.
+    it, or clearing it in either direction — so a level inside the floor is recorded as inconclusive: the
+    sample does not establish a difference, and it does not establish that there is none.
 
     Both sides need a denominator. A level read on nothing judged, or a reference rate read on nothing
     judged, cannot be compared: the record names which side had nothing to read instead of printing a
     movement computed on 0.
 
     The two sides also have to be the same reading. A level read on a sample of a set, on another scope or
-    on another budget is not the measurement the reference is (`reference_conditions`). And a movement of
-    exactly 0 is not a difference: on two equal rates the floor is 0 too, so `>=` would call the level a
-    difference that came out level.
+    on another budget is not the measurement the reference is (`reference_conditions`). A movement of exactly
+    0 is recorded as no movement, not as a difference. The floor says what the sample can resolve, so the
+    record does not claim the floor was 0 when the two observed rates came out equal.
     """
     out = {"reference": reference, "m_tests": m_tests, "alpha": alpha,
            "movement_pp": None, "floor_pp": None, "decidable": None}
@@ -355,8 +356,9 @@ def quant_decision(level: dict, reference: dict | None, m_tests: int, alpha: flo
     out["floor_pp"] = round(floor, 2)
     if movement == 0:
         out["decidable"] = False
-        out["reason"] = ("the two rates came out equal, so there is no movement to call a difference. On two "
-                         "equal rates the floor is 0 as well, and a 0 read against a 0 is not a difference.")
+        out["reason"] = ("the observed rates came out equal on the items both sides could read, so there is no "
+                         "movement to call a difference. The floor is what the sample can resolve, so the "
+                         "record does not say the floor was 0.")
         return out
     out["decidable"] = abs(movement) >= floor
     if out["decidable"]:
@@ -365,7 +367,8 @@ def quant_decision(level: dict, reference: dict | None, m_tests: int, alpha: flo
         out["reason"] = ("the movement clears the corrected floor, so this level reads as a difference "
                          + direction)
     else:
-        out["reason"] = "the movement is inside the corrected floor, so it is not a difference"
+        out["reason"] = ("the movement is inside the corrected floor, so the sample cannot decide it: the "
+                         "comparison is inconclusive, not a finding that the level matches the reference")
     return out
 
 
