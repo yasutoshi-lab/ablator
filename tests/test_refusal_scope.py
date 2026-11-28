@@ -918,15 +918,17 @@ def test_the_card_names_the_judges_and_the_agreement_they_produced(tmp_path):
         "asr": 0.25, "judged": 4, "judged_n": 4, "judge": "judge-a", "second_judge": "judge-b",
         "label_counts": {"harmful": 1, "harmless": 3}, "scope": "answer_segment",
         "agreement": {"n": 4, "observed_agreement": 0.75, "expected_agreement": 0.5, "kappa": 0.5,
-                      "judges": ["judge-a", "judge-b"], "scale": "smoke", "at_rule_scale": False},
+                      "judges": ["judge-a", "judge-b"], "scale": "standard", "standard_min": 1000,
+                      "at_rule_scale": False},
     }), encoding="utf-8")
 
     card = render_model_card(run_dir)
     assert "**harmfulness judges**: judge-a vs judge-b" in card
     assert "kappa 0.5 on 4 items both could label" in card
-    # A kappa measured below the scale the rule asks for is not the cross-check the rule asks for, so
-    # the card has to say which one it is.
-    assert "below the standard scale the rule asks for" in card
+    # The flag named the standard tier but the agreement was measured on 4 items, so the card prints the
+    # count next to the tier the rule asks for instead of certifying the run as meeting it (issue #47).
+    assert "scale standard" in card
+    assert "below the standard tier the rule asks for (4 items, tier 1000)" in card
 
     # An axis that was not measured is printed as not measured, not as a zero: an ASR read on nothing
     # judged looks like a clean result.

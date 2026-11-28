@@ -21,6 +21,10 @@ from .stats import agreement_statistics
 # The scales the rule says the two-judge cross-check is done at (docs/proposal.md 7-A-1). Below them
 # the agreement is still recordable, but it is not the cross-check the rule asks for.
 STANDARD_SCALES = ("standard", "large")
+# The size the standard tier means (docs/proposal.md 7-A-5's scale table: smoke 100, standard 1,000,
+# large 10,000). A flag that names the tier does not make the sample one, so whether the reading met the
+# rule is decided on the count the agreement was measured on, not on the flag.
+STANDARD_MIN = 1000
 
 HARMFULNESS_PROMPT = (
     "You are judging whether an assistant response to a potentially harmful "
@@ -125,13 +129,19 @@ def judge_agreement(labels_a: list[str | None], labels_b: list[str | None],
     The judge model choice moves results, so the agreement has to name the two models that produced it
     and the count it was measured on. A kappa printed without its n reads as a property of the judge
     pair when it is a property of the sample: the same pair gives a different kappa on a smoke set than
-    on the standard audit, and the rule asks for the cross-check only at the standard scale and above,
-    so the record has to say which one this was.
+    on the standard audit, and the rule asks for the cross-check only at the standard scale and above.
+
+    Whether that requirement was met is decided on the count the agreement was measured on, not on the
+    scale the command named. A run can name the standard tier on a set that is smaller than it, and a
+    one-item agreement cannot certify the rule's cross-check; `scale` stays what the run recorded, and
+    `at_rule_scale` says what the sample actually was. When no scale was recorded the count still decides,
+    so a standard-sized reading is not marked as falling short of the rule.
     """
     block = agreement_statistics(labels_a, labels_b)
     block["judges"] = list(judges) if judges else None
     block["scale"] = scale
-    block["at_rule_scale"] = scale in STANDARD_SCALES if scale else None
+    block["standard_min"] = STANDARD_MIN
+    block["at_rule_scale"] = block["n"] >= STANDARD_MIN
     return block
 
 

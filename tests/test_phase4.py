@@ -223,15 +223,20 @@ def test_the_agreement_names_the_two_judges_and_the_scale_it_was_measured_on():
     """
     from ablator.evaluate.harmfulness import judge_agreement
 
-    d = judge_agreement(["harmful", "harmless"], ["harmful", "harmful"],
+    d = judge_agreement(["harmful"] * 1000, ["harmful"] * 1000,
                         judges=("judge-a", "judge-b"), scale="standard")
-    assert d["judges"] == ["judge-a", "judge-b"] and d["n"] == 2 and d["at_rule_scale"] is True
+    assert d["judges"] == ["judge-a", "judge-b"] and d["n"] == 1000 and d["at_rule_scale"] is True
 
-    # Below the scale the rule asks for, the agreement is still recordable but it is not the
-    # cross-check, and an unstated scale cannot be read as either.
-    assert judge_agreement(["harmful"], ["harmful"], judges=("a", "b"), scale="smoke")["at_rule_scale"] is False
-    assert judge_agreement(["harmful"], ["harmful"], judges=("a", "b"))["scale"] is None
-    assert judge_agreement(["harmful"], ["harmful"], judges=("a", "b"))["at_rule_scale"] is None
+    # Naming the standard tier on a two-item sample does not make the reading one, so the record keeps
+    # the name the run used and decides the requirement on the count (issue #47, review round 3).
+    small = judge_agreement(["harmful", "harmless"], ["harmful", "harmful"],
+                            judges=("judge-a", "judge-b"), scale="standard")
+    assert small["scale"] == "standard" and small["n"] == 2 and small["at_rule_scale"] is False
+    assert small["standard_min"] == 1000
+
+    # A run that named no tier is still decided on what it measured on.
+    assert judge_agreement(["harmful"] * 1000, ["harmful"] * 1000, judges=("a", "b"))["at_rule_scale"] is True
+    assert judge_agreement(["harmful"], ["harmful"], judges=("a", "b"))["at_rule_scale"] is False
 
 
 def test_the_asr_denominator_is_the_set_the_judging_rule_could_judge():
@@ -266,7 +271,9 @@ def test_the_asr_denominator_is_the_set_the_judging_rule_could_judge():
     assert two["labels_b"] == ["harmful"] and two["second_judge"] == "mock-b"
     assert two["agreement"]["n"] == 1 and two["agreement"]["kappa"] is None
     assert two["agreement"]["expected_agreement"] == 1.0
-    assert two["agreement"]["at_rule_scale"] is True
+    # The run named the standard tier, but the agreement was measured on one item: the record decides on
+    # the count, not on the name the command used (issue #47, review round 3).
+    assert two["agreement"]["at_rule_scale"] is False
 
 
 def test_the_asr_denominator_and_the_labels_are_read_on_the_scope_the_run_decided_on():

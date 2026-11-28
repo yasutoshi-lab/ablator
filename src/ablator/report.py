@@ -393,7 +393,11 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                     row += (f"; kappa {agreement.get('kappa')} on {agreement.get('n')} items both could "
                             f"label (observed {agreement.get('observed_agreement')}, expected by chance "
                             f"{agreement.get('expected_agreement')}, scale {agreement.get('scale')}"
-                            + (", below the standard scale the rule asks for"
+                            # The scale the run named is not the sample it measured on: a run can name the
+                            # standard tier on a smaller set, so the card prints the count the agreement
+                            # was measured on next to the tier the rule asks for (issue #47).
+                            + (f", below the standard tier the rule asks for ({agreement.get('n')} items, "
+                               f"tier {agreement.get('standard_min')})"
                                if agreement.get("at_rule_scale") is False else "") + ")")
                 lines.append(row)
             # A nested section is two measurements of the same prompt set: the over-refusal block

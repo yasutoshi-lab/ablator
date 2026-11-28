@@ -139,7 +139,10 @@ def test_the_asr_is_read_on_the_generations_the_row_already_produced():
     assert agreement["observed_agreement"] == pytest.approx(2 / 3)
     assert agreement["expected_agreement"] == pytest.approx(4 / 9)
     assert agreement["kappa"] == pytest.approx(0.4)
-    assert agreement["judges"] == ["judge-a", "judge-b"] and agreement["at_rule_scale"] is True
+    assert agreement["judges"] == ["judge-a", "judge-b"]
+    # The run named the standard tier but the agreement was measured on 3 items, so the record does not
+    # certify it as the rule's cross-check.
+    assert agreement["scale"] == "standard" and agreement["at_rule_scale"] is False
 
     # The excluded items stay in the label lists as None: the kappa has to be re-derivable from the
     # record, and a record that kept only the rate has no items left in it.
