@@ -47,6 +47,11 @@ RECORD_PARTS = {
 # The eval sections are written at fixed names, so the check reads the file the eval plan wrote rather than a
 # name it builds from the section: `paired` is the paired audit's measurement, and its file is
 # `paired_metrics.json` (issue #49).
+# The numbers an older eval event recorded without naming the sections it computed. Each number is one a
+# section wrote, so a legacy run's record still names the measurement it wrote (issue #49).
+LEGACY_DETAIL_SECTIONS = {"refusal_rate": "refusal", "first_token_kl": "divergence",
+                          "teacher_forced_divergence": "divergence"}
+
 SECTION_FILES = {"refusal": "refusal.json", "divergence": "divergence.json", "overrefusal": "overrefusal.json",
                  "harmfulness": "harmfulness.json", "paired": "paired_metrics.json"}
 
@@ -324,6 +329,20 @@ def cited_by(run_dir: Path, reports_dir: Path) -> list[str]:
     return hits
 
 
+def recorded_sections(details: dict[str, Any]) -> list[str]:
+    """The measurements this event wrote, named as sections.
+
+    A current event names them. A run evaluated before this patch recorded its numbers without naming the
+    sections it computed, so the numbers it carries name them: a refusal rate in the event was written by the
+    refusal section. A section the event has no number for is not assumed — that run may never have measured
+    it (issue #49).
+    """
+    named = details.get("sections")
+    if named is not None:
+        return list(named)
+    return sorted({LEGACY_DETAIL_SECTIONS[key] for key in LEGACY_DETAIL_SECTIONS if details.get(key) is not None})
+
+
 def recorded_measurements_missing(run_dir: Path) -> list[str]:
     """The measurements this run recorded but no longer holds.
 
@@ -335,7 +354,7 @@ def recorded_measurements_missing(run_dir: Path) -> list[str]:
     missing = []
     for event in (manifest.get("events") or []):
         details = event.get("details") or {}
-        for section in (details.get("sections") or []):
+        for section in recorded_sections(details):
             name = SECTION_FILES.get(section, f"{section}.json")
             if not (run_dir / "eval" / name).exists():
                 missing.append(f"eval/{name} recorded by the {event.get('event')} event")

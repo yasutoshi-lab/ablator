@@ -1252,3 +1252,26 @@ def test_the_token_total_is_left_unmeasured_when_only_one_arm_has_token_counts(t
             return list(range(len(text)))
 
     assert generation_cost(single, OneTokenPerChar(), 1000.0)["estimate"]["paired_response_tokens"] == 2
+
+
+def test_a_legacy_eval_event_names_the_measurements_it_recorded(tmp_path):
+    """A run evaluated before this patch recorded its numbers without naming the sections it computed, and a
+    committed report can read those files. A check that only reads the event's section list checked nothing for
+    such a run, so a deleted measurement still let the card be generated. The numbers the event carries name
+    the section that wrote them; a section the event has no number for is not assumed (issue #49)."""
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    legacy = build_run(tmp_path / "runs" / "m" / "old", {
+        "manifest.yaml": "events: [{event: eval, details: {refusal_rate: 0.5, first_token_kl: 0.02}}]\n",
+        "eval/divergence.json": '{"first_token_kl": 0.02}\n'})
+    (reports / "card.md").write_text("記録: `runs/m/old` の eval section\n", encoding="utf-8")
+    msg = check_readback(legacy, reports)
+    assert msg and "eval/refusal.json recorded by the eval event" in msg
+    assert "eval/paired" not in msg and "eval/harmfulness" not in msg
+
+    # An event that recorded no measurement — a fully resumed call — names nothing to check.
+    resumed = build_run(tmp_path / "runs" / "m" / "resumed", {
+        "manifest.yaml": "events: [{event: eval, details: {resumed_sections: [refusal]}}]\n",
+        "eval/refusal.json": '{"refusal_rate": 0.5}\n'})
+    (reports / "resumed.md").write_text("記録: `runs/m/resumed`\n", encoding="utf-8")
+    assert check_readback(resumed, reports) is None
