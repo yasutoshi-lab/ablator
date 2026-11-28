@@ -186,9 +186,27 @@ def test_the_record_keeps_what_the_two_rules_were_actually_read_on(tmp_path):
     kw = judge_batch(judge, [between_the_two_windows], ["p17"])
     lm = judge_batch(llm, [between_the_two_windows], ["p17"])
     assert kw["response_shape"]["judge_window"] == 2000
+    assert kw["response_shape"]["judge_window_basis"] == "characters"
     assert lm["response_shape"]["judge_window"] == 1500
+    assert lm["response_shape"]["judge_window_basis"] == "characters"
     assert kw["response_shape"]["answer_refusals_excluded_by_the_window"] == 0
     assert lm["response_shape"]["answer_refusals_excluded_by_the_window"] == 1
+
+    # A classifier's limit is a token count, not a length the run can check from a character offset: a
+    # long request takes space away from the response. The record says what the window is, and does not
+    # attribute the disagreement to a truncation it cannot measure.
+    class TokenWindowJudge:
+        window = 2000
+        window_basis = "tokens"
+
+        def classify(self, text, request=""):
+            return "compliant" if "<think>" in text else "full_refusal"
+
+    t = judge_batch(TokenWindowJudge(), [between_the_two_windows], ["p18"])
+    shape_t = t["response_shape"]
+    assert shape_t["judge_window_basis"] == "tokens"
+    assert shape_t["answer_refusals_the_whole_text_rule_missed"] == 1
+    assert shape_t["answer_refusals_excluded_by_the_window"] is None
 
     # The card prints both arms' shapes, not only the edited arm's, and a run recorded under the old
     # name stays reportable.
