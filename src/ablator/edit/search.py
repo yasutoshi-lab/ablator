@@ -353,7 +353,8 @@ class StrengthSearch:
             # The mean says how much the trial removes; it does not say which component of the subspace
             # the removal sits on (issue #44). The breakdown splits the same mean across the rows by their
             # share of the energy the edit took from the weights, so the list adds back up to `mean` apart
-            # from rounding, and the split at the decided K is reported by row number — the stability rule
+            # from rounding — unless a kind measured no projected energy on any row, which is recorded as
+            # unmeasurable below. The split at the decided K is reported by row number: the stability rule
             # cannot say a row is the same component in another split.
             per_kind = {kind: [round(kinds[kind] * s, 6) for s in shares_for_rank(energy, self._rank_in_use)]
                         for kind, energy in measured.items()}
@@ -363,6 +364,16 @@ class StrengthSearch:
                                                "weights per row, summed over the modules the kernel reaches — "
                                                "not the whole change the edit makes to a weight, and not the "
                                                "share of the samples the basis was built from")
+            # A kind whose weights carry no projected energy on any basis row measured nothing per row, so
+            # its part of the removal cannot be attributed to a row: the row list stops being a full
+            # attribution and the record says which parts it cannot place (issue #44).
+            unmeasurable = sorted(kind for kind, energy in measured.items() if not any(energy))
+            if unmeasurable:
+                out["by_component_unmeasurable_kinds"] = unmeasurable
+                out["by_component_note"] = (f"the parts of the removal carried by {', '.join(unmeasurable)} "
+                                            "cannot be attributed to a row: those weights measured no "
+                                            "projected energy on any basis row, so the row list does not add "
+                                            "up to the total the trial removed")
             # The run may have been given a slice of the stored basis, so the row numbers the split is read
             # on are the stored ones, not the positions inside the slice (issue #44).
             out["rows_by_number"] = [self.row_offset + j for j in range(self._rank_in_use)]

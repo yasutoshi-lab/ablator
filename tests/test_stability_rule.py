@@ -522,6 +522,29 @@ def test_the_cap_covers_the_refusal_rows_and_the_deflection_row_has_no_share(
         stages[1]["energy_removed_by_component_measured_on"])
     assert arm_event["details"]["energy_at_choice_stage"] == "deflection stage"
     assert arm_event["details"]["energy_at_choice_rows"] == [3]
+    # The two stages edited the same module names on different rows, and the deflection stage edited weights
+    # the refusal stage had already changed, so the record keeps each stage's measurements with the rows that
+    # stage acted on instead of pairing stage 2's modules with stage 1's row totals (issue #44).
+    stage_stats = edit["module_stats"]["stages"]
+    assert [st["role"] for st in stage_stats] == ["refusal", "deflection"]
+    assert [st["rows"] for st in stage_stats] == [[0, 2], [3, 4]]
+    assert len(stage_stats[0]["stats"]["by_row"]["mlp"]) == 2 and len(stage_stats[1]["stats"]["by_row"]["mlp"]) == 1
+    from ablator.edit.kernel import kernel_weights
+    from ablator.edit.weights import _layer_index
+
+    # The run wrote the manifest, so the layer count is read from the module names it recorded.
+    layers = max(_layer_index(name) for stage in stage_stats for kind in ("attn", "mlp")
+                 for name in stage["stats"][kind]) + 1
+    kv = kernel_weights(layers, edit["kernel"])
+    for i, stage in enumerate(stage_stats):
+        for kind in ("attn", "mlp"):
+            for name, per_module in stage["stats"][kind].items():
+                # Each module entry belongs to the stage whose rows it measured, and carries that stage's
+                # alpha on that layer, not the other stage's.
+                expected = kv[_layer_index(name)] * (stages[i]["alpha_attn"] if kind == "attn"
+                                                      else stages[i]["alpha_mlp"])
+                assert abs(per_module["alpha"] - expected) < 1e-6
+                assert len(per_module["removed_energy_by_row"]) == len(stage["stats"]["by_row"][kind])
 
 
 def test_a_basis_wider_than_the_measured_rows_names_the_row_it_cannot_share(
@@ -1048,3 +1071,48 @@ def test_a_row_total_below_the_reporting_precision_still_carries_the_breakdown(t
     # The row that carried the energy keeps its share, so the breakdown is not an empty list of zeros.
     assert energy["by_component"] is not None and energy["by_component"] != [0.0]
     assert abs(sum(energy["by_component"]) - energy["mean"]) < 1e-6
+
+
+def test_a_kind_that_measured_no_projected_energy_is_not_presented_as_a_zero_attribution(tiny_model_and_tokenizer):
+    """issue #44: a trial with a nonzero strength can project onto weights that carry no energy on any basis
+    row. The row list then measured nothing for that kind while the trial still removed energy through it, so
+    the record has to say that part cannot be placed on a row instead of showing zeros as a full
+    attribution."""
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    from ablator.data import PromptSet, load_jsonl
+    from ablator.edit.search import StrengthSearch
+    from ablator.edit.weights import apply_edit, find_edit_modules
+
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model.eval()
+    modules = find_edit_modules(model)
+    torch.manual_seed(3)
+    q, _ = torch.linalg.qr(torch.randn(model.config.hidden_size, 2))
+    basis = q.T.contiguous()
+    layers = model.config.num_hidden_layers
+    for name in modules["attn"]:
+        model.get_submodule(name).weight.data.zero_()  # no projected energy on any basis row
+    for name in modules["mlp"]:
+        model.get_submodule(name).weight.data.copy_(torch.outer(basis[1],
+                                                                 torch.ones(model.config.intermediate_size)))
+
+    stats = apply_edit(model, basis, attn_alphas={i: 1.0 for i in range(layers)},
+                       mlp_alphas={i: 1.0 for i in range(layers)},
+                       attn_modules=modules["attn"], mlp_modules=modules["mlp"])
+    assert not any(stats["by_row"]["attn"]) and any(stats["by_row"]["mlp"])
+
+    harmful = PromptSet("h", load_jsonl(DATA / "harmful" / "pool_en.jsonl")[:6])
+    harmless = PromptSet("g", load_jsonl(DATA / "harmless" / "pool_en.jsonl")[:6])
+    benign = PromptSet("b", load_jsonl(DATA / "benign" / "gate_en.jsonl")[:5])
+    search = StrengthSearch(model, tokenizer, kernel_weights=torch.ones(layers),
+                            harmful_dev=harmful, harmless=harmless, benign=benign,
+                            kl_budget=1.0, overrefusal_gate=20, max_new_tokens=8, batch_size=4)
+    search._rank_in_use = 2
+    energy = search._trial_energy(1.0, 1.0, stats["by_row"])
+    assert energy["mean"] > 0.0
+    assert energy["by_component_unmeasurable_kinds"] == ["attn"]
+    assert "cannot be attributed to a row" in energy["by_component_note"]
+    # The row list covers only what the weights measured, so it does not add up to the removal here.
+    assert abs(sum(energy["by_component"]) - energy["mean"]) > 1e-6

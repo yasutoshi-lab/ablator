@@ -402,6 +402,14 @@ def cmd_extract(args: argparse.Namespace) -> int:
 # -- [3] edit ---------------------------------------------------------------------
 
 
+
+def _reported_stats(stats: dict) -> dict:
+    """The manifest's copy of a measurement. `apply_edit` keeps the row totals unrounded so the trial can
+    normalize them into shares; the record reports the rounded number (issue #44)."""
+    return dict(stats, by_row={kind: [round(v, 6) for v in totals]
+                               for kind, totals in (stats.get("by_row") or {}).items()})
+
+
 def cmd_edit(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
@@ -550,7 +558,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
             # stage's (issue #44).
             stable_block["stage"] = "refusal stage"
             energy_stage = "deflection stage"
-        edit_stats = apply_final_edit(
+        stage1_stats = apply_final_edit(
             model, direction[:refusal_rows], result["alpha_attn"], result["alpha_mlp"], kernel,
             find_edit_modules(model), norm_mode=args.norm_mode,
         )
@@ -579,9 +587,15 @@ def cmd_edit(args: argparse.Namespace) -> int:
                        "energy_removed_by_component": result2["chosen"].get("energy_removed_by_component"),
                        "energy_removed_by_component_measured_on":
                            result2["chosen"].get("energy_removed_by_component_measured_on")})
-        for kind in ("attn", "mlp"):
-            for name, s in stage2_stats[kind].items():
-                edit_stats[kind][name] = s
+        # The two stages edit the same module names on different rows, and stage 2 edits weights stage 1
+        # already changed, so the run has no single set of module measurements: each stage's numbers stay
+        # with the rows that stage projected onto, instead of pairing stage 2's modules with stage 1's row
+        # totals (issue #44).
+        edit_stats = {"norm_mode": args.norm_mode,
+                      "post_norm_correction": bool(stage1_stats.get("post_norm_correction")),
+                      "stages": [{"role": "refusal", "rows": [0, refusal_rows], "stats": stage1_stats},
+                                 {"role": "deflection", "rows": [defl_row, defl_row + 1],
+                                  "stats": stage2_stats}]}
         result = result2  # overall metrics: stage 2's KL/refusal vs the original base
     elif direction.dim() == 2:
         search = _make_search()
@@ -696,8 +710,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "search_sampler": args.search_sampler, "tpe_trials": args.tpe_trials,
         # The per-row measurement is normalized into shares before it is reported, so it is kept unrounded
         # in `apply_edit`; this is the point where the reported number is rounded (issue #44).
-        "module_stats": dict(edit_stats, by_row={kind: [round(v, 6) for v in totals]
-                                                  for kind, totals in (edit_stats.get("by_row") or {}).items()}),
+        "module_stats": (_reported_stats(edit_stats) if "stages" not in edit_stats else
+                         dict(edit_stats, stages=[dict(stage, stats=_reported_stats(stage["stats"]))
+                                                  for stage in edit_stats["stages"]])),
         "direction_layer": manifest.get("direction_layer"),
         "post_norm_correction": bool(edit_stats.get("post_norm_correction")),
         # Hybrid models mix full-attention and linear-attention blocks; which leaf
