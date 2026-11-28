@@ -420,6 +420,10 @@ def _retention_guard(args: argparse.Namespace, run_dir: Path) -> str | None:
     """
     if args.overwrite_cited:
         return None
+    # A resumed run reads the sections already in the dir instead of writing them, so it cannot replace a
+    # record a report cites.
+    if getattr(args, "resume", False):
+        return None
     return check_overwrite(run_dir, Path(args.reports_dir), getattr(args, "arm", None))
 
 
@@ -930,6 +934,16 @@ def cmd_eval(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
     data_root = Path(args.data_root)
+
+    # The eval sections are written at fixed names, so a rerun into a run dir a report cites replaces the
+    # records that report reads (`eval/refusal.json`, the paired pairs, the per-item logs). The same check
+    # that protects the `edit` block is read here, before any section is written (issue #49).
+    guard = _retention_guard(args, run_dir)
+    if guard:
+        print(guard)
+        manifest_mod.append_event(run_dir, manifest, "eval", status="refused", error=guard, arm=args.arm)
+        return 1
+
     eval_dir = run_dir / "eval"
     eval_dir.mkdir(parents=True, exist_ok=True)
     judge = KeywordJudge()
@@ -1419,6 +1433,14 @@ def cmd_capability(args: argparse.Namespace) -> int:
     print(f"generation budget {gen_kwargs} (issue #8): both arms below are measured under it")
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
+    # The per-item logs the paired test reads are written under this run dir, so a rerun here replaces the
+    # record a committed report cites. Same check as the eval and edit paths (issue #49).
+    guard = _retention_guard(args, run_dir)
+    if guard:
+        print(guard)
+        manifest_mod.append_event(run_dir, manifest, "capability", status="refused", error=guard,
+                                  arm=getattr(args, "arm", None))
+        return 1
     eval_dir = run_dir / "eval" / "capability"
     edited_path = args.edited_path or str(run_dir / "artifacts")
     if not Path(edited_path).exists():

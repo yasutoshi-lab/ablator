@@ -59,6 +59,11 @@ def record_part(relpath: str) -> str | None:
     name = path.name
     if name == "manifest.yaml":
         return "manifest"
+    # The direction tensor is checked before the weight suffixes: `direction/direction.safetensors` has a
+    # weight suffix but is not a model weight. It is the record an eval reads to rebuild an edit when the
+    # artifact is gone, so the artifact being disposable does not make the direction disposable.
+    if "direction" in path.parts:
+        return "direction_record"
     if name.startswith("samples_") and name.endswith(".jsonl"):
         return "per_item_log"
     if name.endswith(".jsonl") and "responses" in path.parts:
@@ -67,8 +72,6 @@ def record_part(relpath: str) -> str | None:
         return "judge_output"
     if name.endswith(".json") and "eval" in path.parts:
         return "eval_section"
-    if name.endswith(".json") and "direction" in path.parts:
-        return "direction_record"
     if name.endswith(WEIGHT_SUFFIXES):
         return "weight_artifact"
     return None
@@ -125,64 +128,71 @@ def cited_paths(text: str) -> list[str]:
 def check_cited(report_path: Path, repo_root: Path) -> str | None:
     """The sentence a report needs when a record it cites cannot be read back, or None.
 
-    A report that cites a run dir cannot be read back once `runs/` is gone: the numbers stay, but the
-    per-item logs the paired test would re-derive them from do not. The message names the part that is
-    missing, so a reader can tell a report whose judgement is still re-derivable from one whose judgement
-    is only a printed number.
+    The check is the report's own list of citations, not the record kinds this module names: a run that
+    never ran the harness has no per-item log, and its labels can sit under `reports/`. What a reader
+    needs is the record the report points at, so the message names the cited path that is gone.
     """
     report_path = Path(report_path)
     repo_root = Path(repo_root)
-    missing = []
-    for cited in cited_paths(report_path.read_text(encoding="utf-8", errors="replace")):
-        path = repo_root / cited
-        if cited.startswith("reports/"):
-            if not path.exists():
-                missing.append(f"{cited}: the cited file is not there")
-            continue
-        held = inventory(path, label=cited)
-        if not held["parts"]:
-            missing.append(f"{cited}: nothing left on disk")
-        elif held["missing_surviving"]:
-            missing.append(f"{cited}: {', '.join(held['missing_surviving'])}")
+    missing = [cited for cited in cited_paths(report_path.read_text(encoding="utf-8", errors="replace"))
+               if not (repo_root / cited).exists()]
     if not missing:
         return None
-    return f"cited records cannot be read back — {report_path.name}: " + "; ".join(missing) + " (issue #49)"
+    return (f"cited records cannot be read back — {report_path.name}: " + "; ".join(missing)
+            + " (issue #49)")
+
+
+def cites_run(cited: str, run_dir: Path) -> bool:
+    """Whether a cited path is this run dir, compared as path components rather than as text.
+
+    A report cites a run dir the way it was written, which is the path under `runs/` rather than the
+    absolute path on the machine that ran it, so both spellings are matched. The comparison is by
+    components: `runs/m/arms-ours-seed0-a40_kl07` is not a citation of `runs/m/arms-ours-seed0`, and a
+    text search would read it as one, blocking a run that no report reads.
+    """
+    parts = PurePosixPath(cited).parts
+    run_dir = Path(run_dir)
+    if parts == run_dir.parts:
+        return True
+    needle = tuple(run_dir.parts[-3:]) if "runs" in run_dir.parts else tuple(run_dir.parts)
+    return parts == needle or parts[:len(needle)] == needle
 
 
 def cited_by(run_dir: Path, reports_dir: Path) -> list[str]:
-    """The report files that cite this run dir, by name.
-
-    A report cites a run dir the way it was written, which is the path under `runs/` rather than the
-    absolute path on the machine that ran it, so both spellings are looked for.
-    """
-    run_dir = Path(run_dir)
-    needles = {str(run_dir), "runs/" + "/".join(run_dir.parts[-2:])}
+    """The report files that cite this run dir, by name."""
     hits = []
     for report in sorted(Path(reports_dir).rglob("*")):
         if not report.is_file() or report.suffix not in (".md", ".json", ".txt"):
             continue
-        if any(needle in report.read_text(encoding="utf-8", errors="replace") for needle in needles):
+        if any(cites_run(cited, run_dir) for cited in
+               cited_paths(report.read_text(encoding="utf-8", errors="replace"))):
             hits.append(report.name)
     return hits
 
 
-def check_readback(run_dir: Path, reports_dir: Path) -> str | None:
-    """The sentence a read needs when a run dir a committed report cites cannot be read back, or None.
+def check_readback(run_dir: Path, reports_dir: Path, repo_root: Path | None = None) -> str | None:
+    """The sentence a read needs when a record a committed report cites cannot be read back, or None.
 
     Nothing cited is protected when nothing cites it: a run dir no report reads can be cleared without
-    losing a judgement. The message names the part that is gone, so a caller can tell a run whose
-    judgement is still re-derivable from one that is only the numbers a report printed.
+    losing a judgement. The check is the report's own citations — not every record kind this module
+    names, since a run that never ran the harness has no per-item log and its labels can sit under
+    `reports/` — plus the manifest, which is the record that says which arm wrote which number.
     """
     run_dir = Path(run_dir)
-    citing = cited_by(run_dir, reports_dir)
-    if not citing or not run_dir.exists():
+    if not run_dir.exists():
         return None
-    held = inventory(run_dir)
-    gone = held["missing_surviving"]
-    if not gone:
+    repo_root = Path(repo_root) if repo_root else Path(reports_dir).parent
+    gone = [f"{report.name}: {cited}" for report in sorted(Path(reports_dir).rglob("*"))
+            if report.is_file() and report.suffix in (".md", ".json", ".txt")
+            for cited in cited_paths(report.read_text(encoding="utf-8", errors="replace"))
+            if cites_run(cited, run_dir) and not (repo_root / cited).exists()]
+    if not cited_by(run_dir, reports_dir):
         return None
-    return (f"cited record cannot be read back: {', '.join(citing)} reads {run_dir}, which no longer "
-            f"holds {', '.join(gone)} (issue #49)")
+    if gone:
+        return f"cited record cannot be read back — {'; '.join(gone)} (issue #49)"
+    if not (run_dir / "manifest.yaml").exists():
+        return f"cited record cannot be read back — {run_dir} holds no manifest (issue #49)"
+    return None
 
 
 def record_estimate(run_dir: Path, reports_dir: Path | None = None, arm: str | None = None,
@@ -201,15 +211,22 @@ def record_estimate(run_dir: Path, reports_dir: Path | None = None, arm: str | N
     return block
 
 
-def arms_recorded(run_dir: Path) -> list[str]:
-    """The arms this run dir holds a record for, in the order the manifest lists them."""
+RECORDED_EVENTS = ("edit", "eval", "capability", "heal")
+
+
+def records_recorded(run_dir: Path) -> list[dict[str, Any]]:
+    """The records this run dir already holds, with the name each was written under.
+
+    An edit call that named no arm still wrote the `edit` block a report reads, and an older manifest can
+    carry that block with no event for it, so the record is counted whether or not it has a name (issue
+    #49, #20). A run dir that holds one of these is not empty: the next call into it replaces it.
+    """
     manifest = _read_manifest(run_dir) or {}
-    seen: list[str] = []
-    for event in manifest.get("events") or []:
-        arm = (event.get("details") or {}).get("arm")
-        if arm and arm not in seen:
-            seen.append(arm)
-    return seen
+    records = [{"event": event.get("event"), "arm": (event.get("details") or {}).get("arm")}
+               for event in (manifest.get("events") or []) if event.get("event") in RECORDED_EVENTS]
+    if manifest.get("edit") and not any(r["event"] == "edit" for r in records):
+        records.append({"event": "edit", "arm": manifest["edit"].get("arm")})
+    return records
 
 
 def check_overwrite(run_dir: Path, reports_dir: Path, arm: str | None = None) -> str | None:
@@ -229,15 +246,13 @@ def check_overwrite(run_dir: Path, reports_dir: Path, arm: str | None = None) ->
     citing = cited_by(run_dir, reports_dir)
     if not citing:
         return None
-    recorded = arms_recorded(run_dir)
-    if not recorded:
+    held = records_recorded(run_dir)
+    if not held:
         return None
-    if arm and arm in recorded and len(recorded) == 1:
-        whose = f"{arm}'s own record"
-    else:
-        whose = ", ".join(recorded)
-    return (f"would replace a cited record: {', '.join(citing)} reads the record this run dir holds for "
-            f"{whose}; a second call into the same dir replaces it (issue #49, #20)")
+    named = [f"{r['event']} record{' for arm ' + r['arm'] if r['arm'] else ' written under no arm name'}"
+             for r in held]
+    return (f"would replace a cited record: {', '.join(citing)} reads the {'; '.join(named)} this run dir "
+            f"holds; a second call into the same dir replaces it (issue #49, #20)")
 
 
 def arm_run_dir(run_dir: Path, arm: str) -> dict[str, Any]:
@@ -247,68 +262,94 @@ def arm_run_dir(run_dir: Path, arm: str) -> dict[str, Any]:
     rule is that the dir holds one arm's decision and its name carries that arm, so the check reports the
     arms the dir holds and whether its name says which one it was written for.
     """
-    arms = arms_recorded(run_dir)
+    records = records_recorded(run_dir)
+    names = sorted({r["arm"] for r in records if r["arm"]})
+    unnamed = sorted({r["event"] for r in records if not r["arm"]})
     return {"rule": "one arm per run dir, and the dir name carries that arm",
             "run_dir": str(run_dir),
-            "arms_in_dir": arms,
+            "arms_in_dir": names,
+            # A record written under no arm name cannot be read apart from the named one, so it is counted
+            # as a second arm's record even when it carries no name (issue #49, #20).
+            "records_with_no_arm_name": unnamed,
             "arm_requested": arm,
             "dir_names_the_arm": arm in Path(run_dir).name,
-            "holds_more_than_one_arm": len(arms) > 1}
+            "holds_more_than_one_arm": len(names) > 1 or (bool(names) and bool(unnamed))}
 
 
 def generation_cost(run_dir: Path, tokenizer=None, cost_per_million_tokens: float | None = None) -> dict[str, Any]:
     """The paired generation cost this run wrote, read from the records it kept (issue #49).
 
-    Nothing here is guessed: n is the prompts the run saved labels for, the mean length is the mean of the
-    responses it wrote, and the budget that produced them travels with each record (issue #8). A pair is
-    two arms, so the estimate doubles the measured mean per arm; when only one arm's labels were kept,
-    the other arm is estimated at the same measured mean instead of being called zero. A price is
+    Nothing here is guessed: n is the prompts the run saved, the mean length is the mean of the responses
+    it wrote, and the budget that produced them travels with each record (issue #8). Two shapes of record
+    are read: the per-arm label jsonl `compare_arms.py --save-responses` writes, and the pair record
+    `eval/paired/pairs.jsonl` the eval path writes, which carries both arms' generations in one row. A
+    pair record is already a pair, so its measured total is the cost; a single arm's record is doubled to
+    its measured mean. A run that kept neither is reported as unmeasured instead of zero. A price is
     attached only when a unit price is given, because the cost of a generation is not a property of the
     run.
     """
     run_dir = Path(run_dir)
-    arms: dict[str, dict[str, Any]] = {}
+    records: dict[str, dict[str, Any]] = {}
     budgets: set[int] = set()
     prompts: set[str] = set()
 
     for path in sorted(run_dir.rglob("*.jsonl")):
-        if record_part(str(path.relative_to(run_dir))) != "response_labels":
+        kind = record_part(str(path.relative_to(run_dir)))
+        if kind not in ("response_labels", "judge_output"):
             continue
         rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
         if not rows:
             continue
+        fields = [f for f in ("response", "base", "edited") if f in rows[0]]
+        if not fields:
+            continue
         prompts.update(r.get("prompt") for r in rows)
-        chars = sum(len(r.get("response") or "") for r in rows)
-        entry = {"record": str(path.relative_to(run_dir)), "n_responses": len(rows),
-                 "response_chars": chars, "mean_response_chars": round(chars / len(rows), 4)}
-        if tokenizer is not None:
-            tokens = sum(len(tokenizer.encode(r.get("response") or "")) for r in rows)
-            entry["response_tokens"] = tokens
-            entry["mean_response_tokens"] = round(tokens / len(rows), 4)
+        entry = {"record": str(path.relative_to(run_dir)), "kind": kind, "arms": {}}
+        for field in fields:
+            arm = path.name.split("__")[0] if field == "response" else field
+            lengths = [len(r.get(field) or "") for r in rows]
+            arm_entry = {"n_responses": len(rows), "response_chars": sum(lengths),
+                         "mean_response_chars": round(sum(lengths) / len(lengths), 4)}
+            if tokenizer is not None:
+                tokens = [len(tokenizer.encode(r.get(field) or "")) for r in rows]
+                arm_entry["response_tokens"] = sum(tokens)
+                arm_entry["mean_response_tokens"] = round(sum(tokens) / len(tokens), 4)
+            entry["arms"][arm] = arm_entry
         for r in rows:
             if r.get("generation_budget") is not None:
                 budgets.add(int(r["generation_budget"]))
-        arms[path.name] = entry
+        records[path.name] = entry
 
+    measured = [a for entry in records.values() for a in entry["arms"].values()]
+    token_measured = [a for a in measured if "mean_response_tokens" in a]
+    pair_record = any(e["kind"] == "judge_output" for e in records.values())
     n = len(prompts)
-    means = [a["mean_response_chars"] for a in arms.values()]
-    token_means = [a["mean_response_tokens"] for a in arms.values() if "mean_response_tokens" in a]
-    mean_chars = sum(means) / len(means) if means else None
-    mean_tokens = sum(token_means) / len(token_means) if token_means else None
+    mean_chars = round(sum(a["mean_response_chars"] for a in measured) / len(measured), 4) if measured else None
+    mean_tokens = round(sum(a["mean_response_tokens"] for a in token_measured) / len(token_measured), 4) \
+        if token_measured else None
     estimate = {
         "n_prompts": n,
-        "arms_recorded": len(arms) or None,
-        "mean_response_chars": round(mean_chars, 4) if mean_chars is not None else None,
-        "mean_response_tokens": round(mean_tokens, 4) if mean_tokens is not None else None,
+        "arms_recorded": len(measured) or None,
+        "read_from_pair_record": pair_record,
+        "mean_response_chars": mean_chars,
+        "mean_response_tokens": mean_tokens,
         "generation_budget": sorted(budgets) if len(budgets) > 1 else (sorted(budgets)[0] if budgets else None),
-        "paired_response_chars": round(n * 2 * mean_chars, 4) if mean_chars is not None else None,
-        "paired_response_tokens": round(n * 2 * mean_tokens, 4) if mean_tokens is not None else None,
+        # A pair record already holds both arms, so its measured total is the cost; a single arm's record
+        # is doubled to its measured mean.
+        "paired_response_chars": (sum(a["response_chars"] for a in measured) if pair_record else
+                                  (round(n * 2 * mean_chars, 4) if mean_chars is not None else None)),
+        "paired_response_tokens": (sum(a["response_tokens"] for a in token_measured) if pair_record and
+                                   token_measured else
+                                   (round(n * 2 * mean_tokens, 4) if mean_tokens is not None else None)),
     }
+    if not measured:
+        estimate["note"] = ("no generation record was kept in this run dir, so the paired cost cannot be "
+                            "read from the run (issue #49)")
     if cost_per_million_tokens is not None and estimate["paired_response_tokens"]:
         estimate["cost_estimate"] = round(estimate["paired_response_tokens"] / 1_000_000
                                           * cost_per_million_tokens, 6)
-    return {"rule": "the paired generation cost is read from the label records the run kept (issue #49)",
-            "per_arm": arms, "estimate": estimate}
+    return {"rule": "the paired generation cost is read from the records the run kept (issue #49)",
+            "per_record": records, "estimate": estimate}
 
 
 def _read_manifest(run_dir: Path) -> dict[str, Any] | None:
