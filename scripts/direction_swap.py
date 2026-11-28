@@ -15,6 +15,10 @@ Arm B reproduces the reference to within the energy outside the family (0.68% of
 refusal should sit at the reference's level. Arm A is the arm that differs only by the direction. If A is
 far from B, the arm-level gap is attributable to the direction alone, not to the shape of the edit.
 
+The sign of a singular direction is arbitrary (power iteration fixes the line, not its sign), and the
+block `outer(u, u^T W)` is invariant under `u -> -u`, so the coefficient is kept as measured: no arm flips
+the sign because two directions happen to point opposite ways.
+
 Nothing is saved to disk as a merged model (the box has 38 GB free and a 27B BF16 model is 54 GB): the
 edit is applied to the resident weights and the changed tensors are restored between arms.
 """
@@ -44,11 +48,28 @@ LAYER_RE = re.compile(r"layers\.(\d+)\.(.+?)\.weight$")
 POWER_ITERS = 40
 
 
-def snapshot_dir(path: Path) -> Path:
+def snapshot_dir(path: Path, revision: str = "main") -> Path:
+    """The snapshot the run reads, resolved from the cache's revision reference.
+
+    Sorting snapshot hashes and taking the last one can compare a stale revision, and here it can also
+    derive edits from a different snapshot than the model Transformers then loads. A cache dir is only
+    used when its `refs/<revision>` names exactly one snapshot.
+    """
     p = Path(path)
     if (p / "model.safetensors.index.json").exists():
         return p
-    return sorted((p / "snapshots").iterdir())[-1]
+    ref = p / "refs" / revision
+    if ref.exists():
+        snaps = sorted((p / "snapshots").iterdir())
+        named = [s for s in snaps if s.name == ref.read_text(encoding="utf-8").strip()]
+        if len(named) == 1:
+            return named[0]
+        raise SystemExit(f"{p}: refs/{revision} does not name one of the cached snapshots ({snaps})")
+    snaps = sorted((p / "snapshots").iterdir())
+    if len(snaps) != 1:
+        raise SystemExit(f"{p}: {len(snaps)} cached snapshots and no revision reference to choose between "
+                         "them; pass the snapshot directory itself")
+    return snaps[0]
 
 
 def weight_map(d: Path) -> dict[str, str]:
@@ -109,7 +130,9 @@ def main() -> int:
     basis = (basis / basis.norm(dim=-1, keepdim=True)).double()
     hidden = basis.shape[1]
 
-    # Per changed tensor: the direction the reference used, and the alpha the delta implies.
+    # Per changed tensor: the direction the reference used, the alpha the delta implies, and the block our
+    # direction would produce. The reproduction error is read from the actual delta against the written
+    # block, not from the angle between the two directions.
     edits: dict[str, dict] = {}
     for key in sorted(bmap):
         if not LAYER_RE.search(key) or key not in rmap:
@@ -123,26 +146,33 @@ def main() -> int:
         energy = float(delta.pow(2).sum())
         if energy <= 1e-12:
             continue
+        # Orient so the residual axis is dim 0: the projection removal acts on that axis. Every tensor in
+        # this comparison is oriented the same way, and the oriented delta is what the block is compared
+        # against.
         mat = delta if delta.shape[0] == hidden else delta.T
-        top = top_left_direction(mat)
         base_oriented = base_t.double() if base_t.shape[0] == hidden else base_t.double().T
-        block = torch.outer(top, top @ base_oriented)
-        block_n2 = float(block.pow(2).sum())
-        if block_n2 == 0:
+        top = top_left_direction(mat)
+        block_top = torch.outer(top, top @ base_oriented)
+        bt_n2 = float(block_top.pow(2).sum())
+        if bt_n2 == 0:
             continue
-        alpha = float((delta * block).sum()) / block_n2
-        cos = float((delta * block).sum()) / (energy ** 0.5 * block_n2 ** 0.5)
-        entry = {"top": top, "alpha": alpha, "base": base_oriented, "energy": energy, "cos": cos,
-                 "reversed": delta.shape[0] != hidden, "layer": int(LAYER_RE.search(key).group(1)),
+        block_ours = torch.outer(basis[0], basis[0] @ base_oriented)
+        bo_n2 = float(block_ours.pow(2).sum())
+        entry = {"top": top, "base": base_oriented, "energy": energy,
+                 "reversed": delta.shape[0] != hidden,
+                 "layer": int(LAYER_RE.search(key).group(1)),
+                 "sd_key": key.replace("model.language_model.", "model."),
                  # The checkpoint names the language model through the multimodal wrapper
                  # (`model.language_model.layers.N...`); the loaded language model names the same tensors
                  # `model.layers.N...`. The edit writes through the resident model, so the two names have
                  # to be mapped — a name mismatch here is a silent no-op on the weights being measured.
-                 "sd_key": key.replace("model.language_model.", "model.")}
+                 "dot_top": float((mat * block_top).sum()), "block_top_n2": bt_n2,
+                 "dot_ours": float((mat * block_ours).sum()) if bo_n2 else 0.0, "block_ours_n2": bo_n2}
+        entry["alpha"] = entry["dot_top"] / bt_n2
         edits[key] = entry
 
-    tokenizer = AutoTokenizer.from_pretrained(args.base)
-    model = AutoModelForCausalLM.from_pretrained(args.base, dtype=torch.bfloat16, device_map="cuda:0")
+    tokenizer = AutoTokenizer.from_pretrained(base_dir)
+    model = AutoModelForCausalLM.from_pretrained(base_dir, dtype=torch.bfloat16, device_map="cuda:0")
     model.eval()
     judge = KeywordJudge()
     prompts = load_prompt_set(ROOT / "data", "harmful", args.heldout).prompts
@@ -155,33 +185,37 @@ def main() -> int:
     original = {e["sd_key"]: sd[e["sd_key"]].detach().cpu().clone() for e in edits.values()}
     total_energy = sum(e["energy"] for e in edits.values())
 
-    def write_arm(direction: torch.Tensor | None) -> float:
-        """Write the family block into the resident weights; returns the reproduction error fraction.
+    def write_arm(direction: torch.Tensor | None) -> dict:
+        """Write the family block into the resident weights.
 
-        `block = outer(u, u^T W)` is sign-invariant in `u`, so the coefficient keeps the sign the
-        reference's delta implies: the arm takes the same component the reference took. With
-        `direction=None` the arm is the reference itself, to within the energy outside the family.
+        `direction=None` means the reference's own per-tensor directions: that arm is the reference to
+        within the energy outside the family. The coefficient keeps the sign the delta implies — the block
+        is sign-invariant in the direction, so an arm must not flip it because two directions point
+        opposite ways.
         """
         err = 0.0
-        for key, e in edits.items():
+        for e in edits.values():
             if direction is None:
-                top, alpha = e["top"], e["alpha"]
-                err += (1.0 - e["cos"] ** 2) * e["energy"]
+                top, dot, block_n2 = e["top"], e["dot_top"], e["block_top_n2"]
             else:
-                agree = float(torch.dot(e["top"], direction))
-                top, alpha = direction, e["alpha"] * (1.0 if agree > 0 else -1.0)
-                err += (1.0 - agree ** 2) * e["energy"]
-            target = e["base"] + alpha * torch.outer(top, top @ e["base"])
+                top, dot, block_n2 = direction, e["dot_ours"], e["block_ours_n2"]
+            if block_n2 == 0:
+                continue
+            alpha = e["alpha"]
+            err += e["energy"] - 2.0 * alpha * dot + alpha ** 2 * block_n2
+            block = torch.outer(top, top @ e["base"])
+            target = e["base"] + alpha * block
             out_t = target.T if e["reversed"] else target
             sd[e["sd_key"]].copy_(out_t.to(sd[e["sd_key"]].dtype))
-        return err / total_energy if total_energy else 0.0
+        return {"error_energy": err, "share_of_delta_energy": round(err / total_energy, 4)}
 
     rows = []
     for name, direction in (("ours_direction", basis[0]), ("reference_direction", None)):
-        err_frac = write_arm(direction)
+        err = write_arm(direction)
         row = {"arm": name, "alpha": round(min(e["alpha"] for e in edits.values()), 6),
                "tensors_edited": len(edits), "layers": sorted({e["layer"] for e in edits.values()}),
-               "reproduction_error_vs_reference": round(err_frac, 4)}
+               "reproduction_error_vs_reference": err["share_of_delta_energy"],
+               "error_energy": round(err["error_energy"], 4), "total_delta_energy": round(total_energy, 4)}
         row.update(measure(model, tokenizer, judge, prompts, args.budget))
         rows.append(row)
         print(json.dumps(row, ensure_ascii=False), flush=True)

@@ -29,12 +29,28 @@ LAYER_RE = re.compile(r"layers\.(\d+)\.(.+?)\.weight$")
 POWER_ITERS = 40
 
 
-def snapshot_dir(path: Path) -> Path:
+def snapshot_dir(path: Path, revision: str = "main") -> Path:
+    """The snapshot the run reads, resolved from the cache's revision reference.
+
+    Sorting snapshot hashes and taking the last one can compare a stale revision, so a cache dir is only
+    used when its `refs/<revision>` names exactly one snapshot; otherwise the snapshot directory itself
+    has to be passed.
+    """
     p = Path(path)
     if (p / "model.safetensors.index.json").exists():
         return p
+    ref = p / "refs" / revision
+    if ref.exists():
+        snaps = sorted((p / "snapshots").iterdir())
+        named = [s for s in snaps if s.name == ref.read_text(encoding="utf-8").strip()]
+        if len(named) == 1:
+            return named[0]
+        raise SystemExit(f"{p}: refs/{revision} does not name one of the cached snapshots ({snaps})")
     snaps = sorted((p / "snapshots").iterdir())
-    return snaps[-1]
+    if len(snaps) != 1:
+        raise SystemExit(f"{p}: {len(snaps)} cached snapshots and no revision reference to choose between "
+                         "them; pass the snapshot directory itself")
+    return snaps[0]
 
 
 def weight_map(d: Path) -> dict[str, str]:
@@ -127,7 +143,10 @@ def main() -> int:
         block_n = float(block.pow(2).sum()) ** 0.5
         delta_n = energy ** 0.5
         if block_n > 0:
-            agree = float((delta * block).sum())
+            # The comparison is against the oriented delta: `block` lives in the orientation where the
+            # residual axis is dim 0, so comparing it to the un-transposed `delta` compares shapes that do
+            # not match for a tensor stored the other way round.
+            agree = float((mat * block).sum())
             entry["cosine_delta_with_family_block"] = round(agree / (delta_n * block_n), 6)
             entry["alpha_implied"] = round(agree / block_n ** 2, 6)
             entry["delta_energy_outside_the_family"] = round(1.0 - entry["cosine_delta_with_family_block"] ** 2, 4)
@@ -155,7 +174,10 @@ def main() -> int:
     cross = []
     for i, (la, va) in enumerate(dirs_by_layer):
         for lb, vb in dirs_by_layer[i + 1:]:
-            cross.append((la, lb, round(float(va @ vb), 4)))
+            # A singular direction is unsigned: power iteration fixes the line, not its sign, so a signed
+            # dot product can make two identical directions read as maximally opposed. The cross-layer
+            # reading is the absolute cosine; the sign is kept out of the aggregate.
+            cross.append((la, lb, round(abs(float(va @ vb)), 4)))
     cross.sort(key=lambda t: -t[2])
     mean_share = sum(r["delta_energy_in_our_basis"] for r in changed) / max(len(changed), 1)
 
