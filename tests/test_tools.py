@@ -461,3 +461,52 @@ def test_cross_compare_stops_at_the_provenance_step_instead_of_rewriting_the_blo
     events = manifest_mod.load(run_dir)["events"]
     assert [e["event"] for e in events] == ["provenance", "retention"]
     assert events[-1]["details"]["refuses"] == "provenance"
+
+
+def test_a_stopped_comparison_keeps_the_plots_the_committed_comparison_published(tmp_path, mini_data,
+                                                                                 monkeypatch):
+    """The comparison's own files are records a report cites, so a run that was refused writes its attempt under
+    its own name and the committed table survives. The figures are records too: a comparison that stopped after
+    one tool ran wrote that tool's plot under the committed name, replacing the figure the committed comparison
+    published while preserving its markdown and JSON (issue #49)."""
+    from ablator import cli
+    from ablator import manifest as manifest_mod
+    from ablator.compare import cross_compare
+
+    monkeypatch.setattr(cli, "main", lambda cmd: 0)
+
+    model = "Qwen/Qwen2.5-0.5B-Instruct"
+    clone = _clone(tmp_path, {"qwen2": {}})
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    run_ablator = tmp_path / "runs" / model.replace("/", "--") / "t8-ablator"
+    run_eris = tmp_path / "runs" / model.replace("/", "--") / "t8-erisforge"
+    run_ablator.mkdir(parents=True)
+    run_eris.mkdir(parents=True)
+    # The plot is regenerated from the search trace, so the run that ran has one.
+    manifest = manifest_mod.init_manifest(run_ablator, model=model, config="cross-ablator")
+    manifest_mod.update(manifest, edit={"kl_budget": 0.1,
+                                        "search_trace": [{"kl": 0.05, "refusal_rate": 0.1}]})
+    manifest_mod.write(run_ablator, manifest)
+    eris_manifest = manifest_mod.init_manifest(run_eris, model=model, config="cross-erisforge")
+    manifest_mod.append_event(run_eris, eris_manifest, "eval", arm="erisforge", sections=["refusal"])
+    (run_eris / "artifacts").mkdir()
+    (run_eris / "artifacts" / "adapter.json").write_text("{}", encoding="utf-8")
+    (reports / "cross.md").write_text(f"記録: `runs/{model.replace('/', '--')}/t8-erisforge`\n",
+                                      encoding="utf-8")
+
+    committed = "the committed figure\n"
+    (reports / "cross-t8-ablator-tradeoff.png").write_text(committed, encoding="utf-8")
+    committed_table = "# Cross-tool comparison\n\nthe committed table\n"
+    (reports / "cross-t8.md").write_text(committed_table, encoding="utf-8")
+
+    summary = cross_compare(model=model, tools=["ablator", "erisforge"], clone_root=clone.parent,
+                            runs_root=str(tmp_path / "runs"), reports_dir=reports,
+                            data_root=str(mini_data), tag="t8", n_contrast=4, device="cpu")
+    assert summary["stopped"]["erisforge"]["step"] == "prepare"
+    # The committed figure is still readable, and this attempt wrote its own under the attempt's name.
+    assert (reports / "cross-t8-ablator-tradeoff.png").read_text(encoding="utf-8") == committed
+    attempt = reports / "cross-t8-stopped-ablator-tradeoff.png"
+    assert attempt.exists()
+    assert (reports / "cross-t8.md").read_text(encoding="utf-8") == committed_table
+    assert (reports / "cross-t8-stopped.md").read_text(encoding="utf-8").startswith("# Cross-tool comparison")

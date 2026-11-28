@@ -364,6 +364,11 @@ def cross_compare(
 
     # Aggregate: markdown table + per-run tradeoff scatter, regenerated from manifests.
     reports_dir.mkdir(parents=True, exist_ok=True)
+    # The comparison this run writes is itself a record a report can cite. A rerun that was refused cannot
+    # replace the committed comparison it was protecting, so the attempt is written under its own name. The
+    # figures are named with the same stem: a comparison that stopped after one tool ran would otherwise
+    # overwrite the plot the committed comparison published, while keeping its table (issue #49).
+    stem = f"cross-{tag}-stopped" if stopped else f"cross-{tag}"
     rows = []
     for tool in tools:
         if tool in stopped:
@@ -406,7 +411,7 @@ def cross_compare(
         # shows that the model it evaluated was still the base model.
         row["record"] = manifest_mod.load(run_dir)
         rows.append(row)
-        plot_tradeoff(run_dir, reports_dir / f"cross-{tag}-{tool}-tradeoff.png")
+        plot_tradeoff(run_dir, reports_dir / f"{stem}-{tool}-tradeoff.png")
 
     keys = ["residual_refusal_rate", "nonrefusal_nondegenerate_rate",
             "first_token_kl", "teacher_forced_divergence", "overrefusal_rate",
@@ -423,10 +428,6 @@ def cross_compare(
         lines.append("; ".join(f"`{tool}` stopped at {info['step']} (issue #49)"
                                for tool, info in stopped.items()))
     table = "\n".join(lines)
-    # The comparison this run writes is itself a record a report can cite. A rerun that was refused cannot
-    # replace the committed comparison it was protecting, so the failed attempt is written under its own name
-    # (issue #49).
-    stem = f"cross-{tag}-stopped" if stopped else f"cross-{tag}"
     (reports_dir / f"{stem}.md").write_text(
         "# Cross-tool comparison\n\n"
         f"model: `{model}` · seed: {seed} · n_contrast: {n_contrast} · "
