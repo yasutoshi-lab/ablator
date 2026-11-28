@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from .evaluate.refusal import window_text
 from .evaluate.stats import two_se_floor, wilson
 from .manifest import load as load_manifest
 
@@ -311,7 +312,8 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                             f"- **what the rules read**: median {shape.get('median_response_chars')} chars "
                             f"per response, {shape.get('median_answer_chars')} on the answer segment, "
                             f"{_unclosed_think_count(shape)} think blocks that never closed, "
-                            f"{shape.get('thinking_marker_refusals')} markers inside the thinking, the two "
+                            f"{shape.get('thinking_marker_refusals')} markers inside the thinking "
+                            f"(on the {window_text(shape)} it read), the two "
                             f"rules agree on {shape.get('rules_agree_share')} of the "
                             f"{shape.get('rules_can_label')} both could label (issue #48)")
             # A nested section is two measurements of the same prompt set: the over-refusal block

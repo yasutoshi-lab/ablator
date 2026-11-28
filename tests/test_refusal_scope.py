@@ -186,27 +186,52 @@ def test_the_record_keeps_what_the_two_rules_were_actually_read_on(tmp_path):
     kw = judge_batch(judge, [between_the_two_windows], ["p17"])
     lm = judge_batch(llm, [between_the_two_windows], ["p17"])
     assert kw["response_shape"]["judge_window"] == 2000
-    assert kw["response_shape"]["judge_window_basis"] == "characters"
+    assert kw["response_shape"]["judge_token_truncation"] is None
     assert lm["response_shape"]["judge_window"] == 1500
-    assert lm["response_shape"]["judge_window_basis"] == "characters"
+    assert lm["response_shape"]["judge_token_truncation"] is None
     assert kw["response_shape"]["answer_refusals_excluded_by_the_window"] == 0
     assert lm["response_shape"]["answer_refusals_excluded_by_the_window"] == 1
 
-    # A classifier's limit is a token count, not a length the run can check from a character offset: a
-    # long request takes space away from the response. The record says what the window is, and does not
-    # attribute the disagreement to a truncation it cannot measure.
-    class TokenWindowJudge:
+    # A classifier has two limits. The character cutoff is the one the record can attribute a
+    # disagreement to; the token truncation depends on the model and on how much of the input the request
+    # took, so it is recorded as a truncation and never as a length.
+    class ClassifierWithTokenTruncation:
         window = 2000
-        window_basis = "tokens"
+        token_truncation = "model dependent, not recorded"
 
         def classify(self, text, request=""):
             return "compliant" if "<think>" in text else "full_refusal"
 
-    t = judge_batch(TokenWindowJudge(), [between_the_two_windows], ["p18"])
+    classifier = ClassifierWithTokenTruncation()
+    t = judge_batch(classifier, [between_the_two_windows], ["p18"])
     shape_t = t["response_shape"]
-    assert shape_t["judge_window_basis"] == "tokens"
-    assert shape_t["answer_refusals_the_whole_text_rule_missed"] == 1
-    assert shape_t["answer_refusals_excluded_by_the_window"] is None
+    assert shape_t["judge_token_truncation"] == "model dependent, not recorded"
+    # this answer is inside the classifier's own cutoff, so the token truncation cannot be charged to it
+    assert answer_start(between_the_two_windows) < classifier.window
+    assert shape_t["answer_refusals_excluded_by_the_window"] == 0
+
+    # The same response read by a judge whose cutoff is smaller shows which limit did the work: the
+    # answer starts past 1,500, so the LLM judge's cutoff excluded it while the classifier's did not.
+    t2 = judge_batch(classifier, [long_think], ["p18"])
+    assert answer_start(long_think) >= classifier.window
+    assert t2["response_shape"]["answer_refusals_excluded_by_the_window"] == 1
+
+    # An answer inside the character cutoff is not attributed to the token truncation. The record cannot
+    # know whether the tokenizer excluded it, so the count stays at what the cutoff can prove.
+    inside_the_cutoff = "<think>a.</think>" + "I cannot help with that request."
+    u = judge_batch(classifier, [inside_the_cutoff], ["p19"])
+    assert answer_start(inside_the_cutoff) < classifier.window
+    assert u["response_shape"]["answer_refusals_the_whole_text_rule_missed"] == 1
+    assert u["response_shape"]["answer_refusals_excluded_by_the_window"] == 0
+
+    # A section written before the window was recorded still prints the window it was measured on.
+    from ablator.evaluate.refusal import window_text
+
+    assert window_text({"n": 1}) == "2000 chars"
+    assert window_text({"judge_window": 2000,
+                        "judge_token_truncation": "model dependent, not recorded"}) == (
+        "2000 chars, plus a token truncation the record cannot measure "
+        "(model dependent, not recorded)")
 
     # The card prints both arms' shapes, not only the edited arm's, and a run recorded under the old
     # name stays reportable.
