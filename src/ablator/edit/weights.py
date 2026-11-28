@@ -70,6 +70,20 @@ def _layer_index(module_name: str) -> int:
     raise ValueError(f"Cannot parse layer index from module name: {module_name}")
 
 
+def _row_norms(W: torch.Tensor, chunk_rows: int = 256) -> torch.Tensor:
+    """Per-row L2 norms reduced in float32, without materializing the whole weight in float32 (issue #44).
+
+    A reduced-precision weight sums its squares in its own dtype, where a small row rounds to zero, so the
+    reduction has to leave the dtype — but copying the whole weight to do it would raise peak memory on a
+    production-size model. The chunk is the only memory this allocates beyond the weight itself.
+    """
+    parts = []
+    for start in range(0, W.shape[0], chunk_rows):
+        block = W[start:start + chunk_rows].to(torch.float32)
+        parts.append((block * block).sum(dim=1).sqrt())
+    return torch.cat(parts) if parts else torch.zeros(0, dtype=torch.float32)
+
+
 def _hook_owner(model, param_name: str):
     """The hooked module that loads `param_name`, and the key its weights_map uses."""
     parts = param_name.split(".")
@@ -228,12 +242,13 @@ def apply_edit(
             W_orig = W.detach().clone()
             W_base = W_orig / W_orig.norm(dim=1, keepdim=True).clamp_min(1e-12) if norm_mode == "pre" else W_orig
             W_new = project_out_rows(W_base, r_device, alpha, gamma)
+            row_norms = _row_norms(W_orig)
             factor = None
             if norm_mode == "full":
-                orig_norms = W_orig.norm(dim=1, keepdim=True).clamp_min(1e-12)
-                new_norms = W_new.norm(dim=1, keepdim=True).clamp_min(1e-12)
-                factor = orig_norms / new_norms
-                W_new = W_new * factor
+                # The rescale is per output row, so it needs one value per row, not a full-size copy: the
+                # factor is read from the row norms and applied in the weight's own dtype.
+                factor = (row_norms / _row_norms(W_new).clamp_min(1e-12)).reshape(-1)
+                W_new = W_new * factor.to(W.dtype).reshape(-1, 1)
             with torch.no_grad():
                 W.copy_(W_new.to(W.dtype))
             # The projection is measured on the base the edit actually used, in that weight's own dtype and
@@ -268,10 +283,13 @@ def apply_edit(
             # Two terms move the weight and belong to no basis row: the base normalization under `pre`, and
             # the rescale `(1 - factor) * W_base` under `full`. They are recorded apart so the row list is
             # not read as the whole change this call made to the weight.
+            # Read from the row norms alone, so the diagnostic allocates one value per row rather than a
+            # float32 copy of the weight on every trial: under `pre` the base row is `W_i / n_i`, and under
+            # `full` the rescale is `factor_i * W_i`, so each term's squared norm is `(factor_i - 1)^2 n_i^2`.
             if norm_mode == "pre":
-                unattributed = float(((W_base - W_orig).to(torch.float32) ** 2).sum())
+                unattributed = float((((1.0 / row_norms.clamp_min(1e-12)) - 1.0) ** 2 * row_norms ** 2).sum())
             elif norm_mode == "full":
-                unattributed = float((((factor - 1.0) * W_base).to(torch.float32) ** 2).sum())
+                unattributed = float(((factor - 1.0) ** 2 * row_norms ** 2).sum())
             else:
                 unattributed = 0.0
             stats[kind][name] = {

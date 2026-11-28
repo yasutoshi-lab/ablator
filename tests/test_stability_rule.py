@@ -915,3 +915,87 @@ def test_a_small_module_contribution_is_not_rounded_away_before_the_total_is_rep
     unrounded = sum(float((basis @ crafted[name]).pow(2).sum()) for name in crafted)
     assert unrounded > 0.0 and round(unrounded, 6) > 0.0
     assert stats["by_row"]["mlp"] == [round(unrounded, 6)]
+
+
+def test_the_stable_core_cap_stops_when_nothing_was_decided(tiny_model_and_tokenizer, tmp_path):
+    """issue #44: `--stable-core` asks for the rank to be capped at the K the rule decided. With no record,
+    or a record that decided nothing, the run would search the full stored basis and record a restriction it
+    did not run under, so the run stops instead of printing a warning and continuing."""
+    import pytest
+    import yaml
+    from ablator.cli import main
+
+    model_dir = str(tiny_model_and_tokenizer)
+    run_dir = tmp_path / "run"
+    common = ["--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu"]
+
+    assert main(["provenance", *common]) == 0
+    assert main(["extract", *common, "--n-contrast", "8", "--seed", "0",
+                 "--heldout-pool", "pool_seed40_en", "--rank", "3"]) == 0
+    # Nothing was recorded for the two stopped runs: the manifest has no edit block until a run ran.
+    assert "edit" not in yaml.safe_load((run_dir / "manifest.yaml").read_text())
+
+    with pytest.raises(SystemExit):
+        main(["edit", *common, "--n-harmless-kl", "8", "--max-new-tokens", "8",
+              "--overrefusal-gate", "20", "--rank", "3", "--iterations", "1", "--stable-core"])
+
+    stability = tmp_path / "nothing_decided.json"
+    stability.write_text(json.dumps({"model": model_dir, "pool": "pool_gsm8k_n100", "layer": 2,
+                                     "components": 2,
+                                     "decision": {"threshold": 0.85, "min_splits": 2, "decided_k": None,
+                                                  "splits_used": 1,
+                                                  "reason": "one usable split: a single half-pair is one draw"}}),
+                         encoding="utf-8")
+    with pytest.raises(SystemExit):
+        main(["edit", *common, "--n-harmless-kl", "8", "--max-new-tokens", "8",
+              "--overrefusal-gate", "20", "--rank", "3", "--iterations", "1",
+              "--stability-record", str(stability), "--stable-core"])
+
+    # A run that was not asked for the cap records no cap; the stopped runs recorded nothing.
+    assert main(["edit", *common, "--n-harmless-kl", "8", "--max-new-tokens", "8",
+                 "--overrefusal-gate", "20", "--rank", "3", "--iterations", "1"]) == 0
+    edit = yaml.safe_load((run_dir / "manifest.yaml").read_text())["edit"]
+    assert edit["rank_rule_applied"] is None and edit["rank_against_decided_k"]["decided_k"] is None
+    # The rank recorded is the one the run searched on the stored basis, not a cap it could not read.
+
+
+def test_the_unattributed_term_is_reduced_in_float32_without_copying_the_weight(tiny_model_and_tokenizer):
+    """issue #44: the term no basis row accounts for has to be summed in float32, but a full float32 copy of
+    every edited weight on every trial is what pushes a production-size reduced-precision model over the
+    memory limit. The row norms are the whole calculation, and the reduction is chunked so a float16 row
+    that rounds to zero in its own dtype is still measured."""
+    from transformers import AutoModelForCausalLM
+
+    from ablator.edit.weights import _row_norms, apply_edit, find_edit_modules, normalize_direction, resolve_gammas
+
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer).to(torch.float16)
+    model.eval()
+    modules = find_edit_modules(model)
+    hidden = model.config.hidden_size
+    direction = torch.full((hidden,), 1 / (hidden ** 0.5))
+    direction[:12] *= -1
+    direction = direction / direction.norm()
+    crafted = {}
+    for name in modules["mlp"]:
+        W = model.get_submodule(name).weight
+        W.data.copy_(torch.outer(torch.full((hidden,), 1.5e-4, dtype=torch.float16),
+                                 torch.ones(W.shape[1], dtype=torch.float16)))
+        crafted[name] = W.detach().clone()
+
+    layers = model.config.num_hidden_layers
+    stats = apply_edit(model, direction, attn_alphas={}, mlp_alphas={i: 1.0 for i in range(layers)},
+                       attn_modules=modules["attn"], mlp_modules=modules["mlp"], norm_mode="full",
+                       gammas=resolve_gammas(model, modules))
+    d16 = direction.to(torch.float16)
+    for name, s in stats["mlp"].items():
+        W = crafted[name]
+        # In float16 the squares of this weight round below the smallest subnormal, so a dtype reduction
+        # reads as nothing was taken.
+        assert float(((W ** 2).sum(dim=1)).sum()) == 0.0
+        n = _row_norms(W)
+        p = _row_norms(W - torch.outer(d16, d16 @ W))
+        factor = n / p.clamp_min(1e-12)
+        assert float((n ** 2).sum()) > 0.0
+        assert s["removed_energy_unattributed_to_rows"] == round(float(((factor - 1.0) ** 2 * n ** 2).sum()), 6)
+        # Chunking does not change the value.
+        assert torch.allclose(_row_norms(W, chunk_rows=4), n)

@@ -449,10 +449,12 @@ def cmd_edit(args: argparse.Namespace) -> int:
                 "the stability record names, not on the edit basis this run projects onto, so the cap is "
                 "the caller's choice and the rows it keeps are the edit basis's first K rows by number")
     decided_k = stability.get("decided_k") if stability else None
-    rule_applied = bool(args.stable_core and decided_k is not None)
     if args.stable_core and decided_k is None:
-        print("--stable-core cannot cap the rank: the record carries no decided K, so the run searched "
-              "the full stored basis (issue #44)")
+        # The caller asked for the restriction. Running the full stored basis because nothing was decided
+        # would record an operating condition the run did not run under, so the run stops instead.
+        raise SystemExit("--stable-core needs a stability record that carries a decided K: without one the "
+                         "run searches the full stored basis, which is not the cap asked for (issue #44)")
+    rule_applied = bool(args.stable_core)
     if args.stable_core and decided_k == 0:
         # Every tested K failed the rule, so a cap at 0 leaves no row to search. Running the stored basis
         # under a cap of 0 would record a restriction the run did not apply; "no rows" is an outcome the
