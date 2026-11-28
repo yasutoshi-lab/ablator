@@ -56,7 +56,10 @@ def snapshot_dir(path: Path, revision: str = "main") -> Path:
     used when its `refs/<revision>` names exactly one snapshot.
     """
     p = Path(path)
-    if (p / "model.safetensors.index.json").exists():
+    # A plain model directory — a saved fixture, an artifact dir, a converted GGUF-adjacent folder — is
+    # read as it is: there is no cache layout to resolve, and a dir that holds weights directly is a
+    # valid path even when it has no index file.
+    if (p / "model.safetensors.index.json").exists() or any(p.glob("*.safetensors")):
         return p
     ref = p / "refs" / revision
     if ref.exists():
@@ -65,6 +68,8 @@ def snapshot_dir(path: Path, revision: str = "main") -> Path:
         if len(named) == 1:
             return named[0]
         raise SystemExit(f"{p}: refs/{revision} does not name one of the cached snapshots ({snaps})")
+    if not (p / "snapshots").exists():
+        raise SystemExit(f"{p}: no weight files and no cache layout to resolve")
     snaps = sorted((p / "snapshots").iterdir())
     if len(snaps) != 1:
         raise SystemExit(f"{p}: {len(snaps)} cached snapshots and no revision reference to choose between "
