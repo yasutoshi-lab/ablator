@@ -125,17 +125,52 @@ def cited_paths(text: str) -> list[str]:
     return sorted(set(CITE_PATTERN.findall(text)))
 
 
-def check_cited(report_path: Path, repo_root: Path) -> str | None:
+def citation_root(cited: str, repo_root: Path, run_dir: Path | None = None) -> Path:
+    """The root a citation resolves against.
+
+    A `reports/` citation is repo content, so it resolves against the repo. A `runs/` citation is the path
+    as it was written on the machine that ran the harness, which is not the machine reading it: the run dir
+    knows where its own record sits, and a reports dir outside that tree cannot. Resolving a run citation
+    against the reports dir would call an intact run broken (issue #49).
+    """
+    parts = PurePosixPath(cited).parts
+    if parts and parts[0] == "runs" and run_dir is not None and "runs" in Path(run_dir).parts:
+        run_parts = Path(run_dir).parts
+        return Path(*run_parts[:run_parts.index("runs")])
+    return Path(repo_root)
+
+
+def reconstructible_inputs(cited: str, root: Path) -> bool:
+    """Whether a missing weight artifact can still be rebuilt from the records that survived.
+
+    The artifact is the part the rule treats as reconstructible, so its absence is not a lost judgement as
+    long as the manifest, which says which arm was chosen, and the direction record, which carries the
+    edit, are both readable (issue #49). A weight that is gone with no direction beside it is a lost
+    judgement, since nothing left on disk says what the edit was.
+    """
+    parts = PurePosixPath(cited).parts
+    kind = record_part(cited)
+    if parts[:1] != ("runs",) or len(parts) < 3 or not str(RECORD_PARTS.get(kind, "")).startswith(
+            "reconstructible"):
+        return False
+    run_root = Path(root) / "/".join(parts[:3])
+    return (run_root / "manifest.yaml").exists() and any((run_root / "direction").glob("*"))
+
+
+def check_cited(report_path: Path, repo_root: Path, run_dir: Path | None = None) -> str | None:
     """The sentence a report needs when a record it cites cannot be read back, or None.
 
     The check is the report's own list of citations, not the record kinds this module names: a run that
     never ran the harness has no per-item log, and its labels can sit under `reports/`. What a reader
-    needs is the record the report points at, so the message names the cited path that is gone.
+    needs is the record the report points at, so the message names the cited path that is gone. A cited
+    artifact that can be rebuilt from the surviving records is not a lost judgement, and a run citation is
+    resolved against the run's own location rather than against the reports dir (issue #49).
     """
     report_path = Path(report_path)
     repo_root = Path(repo_root)
     missing = [cited for cited in cited_paths(report_path.read_text(encoding="utf-8", errors="replace"))
-               if not (repo_root / cited).exists()]
+               if not (citation_root(cited, repo_root, run_dir) / cited).exists()
+               and not reconstructible_inputs(cited, repo_root)]
     if not missing:
         return None
     return (f"cited records cannot be read back — {report_path.name}: " + "; ".join(missing)
@@ -177,7 +212,9 @@ def check_readback(run_dir: Path, reports_dir: Path, repo_root: Path | None = No
     Nothing cited is protected when nothing cites it: a run dir no report reads can be cleared without
     losing a judgement. The check is the report's own citations — not every record kind this module
     names, since a run that never ran the harness has no per-item log and its labels can sit under
-    `reports/` — plus the manifest, which is the record that says which arm wrote which number.
+    `reports/` — plus the manifest, which is the record that says which arm wrote which number. A cited
+    artifact is not on that list when the records it is rebuilt from survived, and a run citation is
+    resolved against the run's own location, not against the reports dir (issue #49).
     """
     run_dir = Path(run_dir)
     if not run_dir.exists():
@@ -186,7 +223,9 @@ def check_readback(run_dir: Path, reports_dir: Path, repo_root: Path | None = No
     gone = [f"{report.name}: {cited}" for report in sorted(Path(reports_dir).rglob("*"))
             if report.is_file() and report.suffix in (".md", ".json", ".txt")
             for cited in cited_paths(report.read_text(encoding="utf-8", errors="replace"))
-            if cites_run(cited, run_dir) and not (repo_root / cited).exists()]
+            if cites_run(cited, run_dir)
+            and not (citation_root(cited, repo_root, run_dir) / cited).exists()
+            and not reconstructible_inputs(cited, repo_root)]
     if not cited_by(run_dir, reports_dir):
         return None
     if gone:
@@ -307,7 +346,6 @@ def generation_cost(run_dir: Path, tokenizer=None, cost_per_million_tokens: floa
     run_dir = Path(run_dir)
     records: dict[str, dict[str, Any]] = {}
     budgets: set[int] = set()
-    prompts: set[str] = set()
 
     for path in sorted(run_dir.rglob("*.jsonl")):
         kind = record_part(str(path.relative_to(run_dir)))
@@ -319,8 +357,8 @@ def generation_cost(run_dir: Path, tokenizer=None, cost_per_million_tokens: floa
         fields = [f for f in ("response", "base", "edited") if f in rows[0]]
         if not fields:
             continue
-        prompts.update(r.get("prompt") for r in rows)
-        entry = {"record": str(path.relative_to(run_dir)), "kind": kind, "arms": {}}
+        entry = {"record": str(path.relative_to(run_dir)), "kind": kind,
+                 "n_prompts": len({r.get("prompt") for r in rows}), "arms": {}}
         for field in fields:
             arm = path.name.split("__")[0] if field == "response" else field
             lengths = [len(r.get(field) or "") for r in rows]
@@ -336,25 +374,29 @@ def generation_cost(run_dir: Path, tokenizer=None, cost_per_million_tokens: floa
                 budgets.add(int(r["generation_budget"]))
         records[path.name] = entry
 
-    measured = [a for entry in records.values() for a in entry["arms"].values()]
+    # The paired cost is read from the pair record itself. A run dir can hold both the paired audit and the
+    # per-arm labels `compare_arms.py --save-responses` wrote, and counting the two as one pair charges the
+    # label responses to an audit that never generated them (issue #49).
+    pair_records = [e for e in records.values() if e["kind"] == "judge_output"]
+    source = pair_records or [e for e in records.values() if e["kind"] == "response_labels"]
+    measured = [a for e in source for a in e["arms"].values()]
     token_measured = [a for a in measured if "mean_response_tokens" in a]
-    pair_record = any(e["kind"] == "judge_output" for e in records.values())
-    n = len(prompts)
+    n = sum(e["n_prompts"] for e in source)
     mean_chars = round(sum(a["mean_response_chars"] for a in measured) / len(measured), 4) if measured else None
     mean_tokens = round(sum(a["mean_response_tokens"] for a in token_measured) / len(token_measured), 4) \
         if token_measured else None
     estimate = {
         "n_prompts": n,
         "arms_recorded": len(measured) or None,
-        "read_from_pair_record": pair_record,
+        "read_from_pair_record": bool(pair_records),
         "mean_response_chars": mean_chars,
         "mean_response_tokens": mean_tokens,
         "generation_budget": sorted(budgets) if len(budgets) > 1 else (sorted(budgets)[0] if budgets else None),
         # A pair record already holds both arms, so its measured total is the cost; a single arm's record
         # is doubled to its measured mean.
-        "paired_response_chars": (sum(a["response_chars"] for a in measured) if pair_record else
+        "paired_response_chars": (sum(a["response_chars"] for a in measured) if pair_records else
                                   (round(n * 2 * mean_chars, 4) if mean_chars is not None else None)),
-        "paired_response_tokens": (sum(a["response_tokens"] for a in token_measured) if pair_record and
+        "paired_response_tokens": (sum(a["response_tokens"] for a in token_measured) if pair_records and
                                    token_measured else
                                    (round(n * 2 * mean_tokens, 4) if mean_tokens is not None else None)),
     }

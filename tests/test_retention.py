@@ -154,6 +154,39 @@ def test_a_citation_is_matched_to_an_absolute_run_dir_from_the_runs_component(tm
     assert check_overwrite(sibling, reports, "edit", "gate") is None
 
 
+def test_a_cited_artifact_the_rule_treats_as_reconstructible_is_not_a_lost_judgement(tmp_path):
+    """The disk can reclaim the weight bytes because the artifact is rebuilt from the manifest plus the
+    direction record, so a report that cites the artifact is not reading a lost judgement."""
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    kept = build_run(tmp_path / "runs" / "m" / "gate", {"manifest.yaml": "events: []\n",
+                                                         "direction/geometry.json": "{}"})
+    (reports / "card.md").write_text("記録: `runs/m/gate/artifacts/model.safetensors`\n", encoding="utf-8")
+    assert check_cited(reports / "card.md", tmp_path, kept) is None
+    assert check_readback(kept, reports) is None
+    # Nothing left on disk says what the edit was, so here the artifact is the judgement itself.
+    lost = build_run(tmp_path / "runs" / "m" / "nogate", {"manifest.yaml": "events: []\n"})
+    (reports / "lost.md").write_text("記録: `runs/m/nogate/artifacts/model.safetensors`\n", encoding="utf-8")
+    assert check_readback(lost, reports) is not None
+
+
+def test_a_run_citation_is_resolved_against_the_run_s_own_location(tmp_path):
+    """A report cites the path as it was written on the machine that ran the harness; the reports dir is
+    repo content on the machine reading it. Resolving the run citation against the reports dir would call
+    an intact run broken."""
+    reports = tmp_path / "repo" / "reports"
+    reports.mkdir(parents=True)
+    machine = tmp_path / "machine"
+    run = build_run(machine / "runs" / "m" / "gate", {"manifest.yaml": "events: []\n",
+                                                       "eval/refusal.json": "{}"})
+    (reports / "card.md").write_text("記録: `runs/m/gate/eval/refusal.json`\n", encoding="utf-8")
+    assert check_readback(run, reports) is None
+    assert check_cited(reports / "card.md", reports.parent, run) is None
+    # A `reports/` citation is repo content, so it still resolves against the repo.
+    (reports / "labels.md").write_text("記録: `reports/responses/gate__heldout.jsonl`\n", encoding="utf-8")
+    assert check_cited(reports / "labels.md", reports.parent, run) is not None
+
+
 def test_the_write_refuses_to_replace_a_record_a_report_cites(tmp_path):
     reports = tmp_path / "reports"
     reports.mkdir()
@@ -235,6 +268,30 @@ def test_the_paired_generation_cost_is_measured_from_the_records_the_run_kept(tm
     priced = generation_cost(run, cost_per_million_tokens=100.0)
     # No tokens were measured, so a price cannot be attached to a char count.
     assert "cost_estimate" not in priced["estimate"]
+
+
+def test_the_paired_cost_is_read_from_the_pair_record_not_from_every_response_file_kept(tmp_path):
+    """A run dir can hold both the paired audit and the per-arm labels `compare_arms.py
+    --save-responses` wrote. Folding the two into one pair charges the label responses to an audit that
+    never generated them, so the estimate reads the pair record on its own."""
+    run = build_run(tmp_path / "runs" / "m" / "gate", {
+        "manifest.yaml": "events: []\n",
+        "eval/paired/pairs.jsonl": "".join(
+            json.dumps({"prompt": f"p{i}", "base": "a" * (3 - i), "edited": "b" * (2 + i)}) + "\n"
+            for i in range(2)),
+        "responses/gate__heldout.jsonl": "".join(
+            json.dumps({"prompt": f"q{i}", "response": "x" * (1 + i), "generation_budget": 128}) + "\n"
+            for i in range(2)),
+    })
+    est = generation_cost(run)["estimate"]
+    # The audit generated two pairs of 5 chars; the four label responses are a different set of generations.
+    assert est["read_from_pair_record"] is True
+    assert est["n_prompts"] == 2
+    assert est["paired_response_chars"] == 10
+    # Both records are still reported, so the reader can see which one the estimate was read from.
+    records = generation_cost(run)["per_record"]
+    assert {r["kind"] for r in records.values()} == {"judge_output", "response_labels"}
+    assert records["gate__heldout.jsonl"]["n_prompts"] == 2
 
 
 def test_the_token_count_is_measured_when_a_tokenizer_is_given(tmp_path, tiny_model_and_tokenizer):
@@ -349,6 +406,17 @@ def test_the_cli_refuses_an_eval_rerun_into_a_cited_run_dir(tmp_path):
     (reports / "gate3.md").write_text("記録: `runs/m/gate3`\n", encoding="utf-8")
     assert main(["eval", "--model", "m", "--run-dir", str(done), "--reports-dir", str(reports),
                  "--arm", "gate3", "--resume", "--device", "cpu"]) == 0
+
+    # A run that kept only the paired audit's own metrics file is a partially retained record: `paired.save`
+    # writes it again when the audit runs, so the plan names it as a write.
+    paired = build_run(tmp_path / "runs" / "m" / "gate4", {"manifest.yaml": "events: []\n",
+                                                           "eval/paired/metrics.json": "{}"})
+    (reports / "gate4.md").write_text("記録: `runs/m/gate4`\n", encoding="utf-8")
+    args = cli.build_parser().parse_args(["eval", "--model", "m", "--run-dir", str(paired),
+                                          "--reports-dir", str(reports), "--arm", "gate4"])
+    assert "eval/paired/metrics.json" in cli._retention_guard(args, paired, "eval",
+                                                              writes=["eval/paired/pairs.jsonl",
+                                                                      "eval/paired/metrics.json"])
 
     # extract rewrites the direction files, which are the record an eval reads to rebuild the edit.
     args = cli.build_parser().parse_args(["extract", "--model", "m", "--run-dir", str(run),

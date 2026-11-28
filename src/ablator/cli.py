@@ -1000,7 +1000,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # audit runs, even when its metrics file was already on disk (issue #49).
     will_write = [f"eval/{fname}" for name, fname in active if name not in skip]
     if args.paired_n > 0 and "paired" not in skip:
-        will_write.append("eval/paired/pairs.jsonl")
+        # `paired.save()` writes the pair rows and its own metrics file alongside the section record, so the
+        # audit replaces all three when it runs — a run that kept only `eval/paired/metrics.json` is a
+        # partially retained record too (issue #49).
+        will_write += ["eval/paired/pairs.jsonl", "eval/paired/metrics.json"]
     guard = _retention_guard(args, run_dir, "eval", writes=will_write)
     if guard:
         return _refuse(args, run_dir, manifest, "eval", guard)
