@@ -360,7 +360,9 @@ class StrengthSearch:
             # from rounding — unless a kind measured no projected energy on any row, which is recorded as
             # unmeasurable below. The split at the decided K is reported by row number: the stability rule
             # cannot say a row is the same component in another split.
-            per_kind = {kind: [round(kinds[kind] * s, 6) for s in shares_for_rank(energy, self._rank_in_use)]
+            # The contributions are averaged before anything is rounded: a small contribution rounded to the
+            # reporting precision first is already gone, and the average of the rounded parts cannot recover it.
+            per_kind = {kind: [kinds[kind] * s for s in shares_for_rank(energy, self._rank_in_use)]
                         for kind, energy in measured.items()}
             out["by_component"] = [round(sum(vals[j] for vals in per_kind.values()) / len(per_kind), 6)
                                    for j in range(self._rank_in_use)]

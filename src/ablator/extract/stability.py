@@ -129,17 +129,18 @@ def component_energy_share(basis: torch.Tensor, samples: torch.Tensor) -> list[f
 def shares_for_rank(share: list[float], rank: int) -> list[float]:
     """The share renormalized over the top `rank` rows, so the row list sums to 1 at that rank.
 
-    The stored basis is wider than the rank a trial used. The energy the trial removes is the energy of
-    the subspace it projects onto, so the breakdown has to be read on that subspace: without the
-    renormalization the rows past the rank would keep a share the trial did not act on. The caller has to
-    check `unmeasured_rows` first: renormalizing over rows that were never measured makes the measured
-    rows carry the whole removal.
+    The stored basis is wider than the rank a trial used. The energy the trial removes is the energy of the
+    subspace it projects onto, so the breakdown has to be read on that subspace: without the renormalization
+    the rows past the rank would keep a share the trial did not act on. The caller has to check
+    `unmeasured_rows` first: renormalizing over rows that were never measured makes the measured rows carry
+    the whole removal. The values are left unrounded: a share rounded to the reporting precision can drop a
+    contribution before the caller combines it, so the caller rounds when it reports (issue #44).
     """
     part = share[:rank]
     total = sum(part)
     if total <= 0:
         return [0.0] * len(part)
-    return [round(v / total, 6) for v in part]
+    return [v / total for v in part]
 
 
 def unmeasured_rows(share: list[float], row_numbers: list[int]) -> list[int]:

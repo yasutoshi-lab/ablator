@@ -162,7 +162,8 @@ def test_the_breakdown_is_read_on_the_rows_the_trial_actually_projected_onto():
     # touched: it is renormalized over the subspace the trial projected onto. The renormalization is only
     # allowed when the share covers every row the trial used.
     assert len(at_2) == 2 and abs(sum(at_2) - 1.0) < 1e-6
-    assert at_2 == [round(0.60 / 0.85, 6), round(0.25 / 0.85, 6)]
+    # The shares are left unrounded so the caller can combine them before reporting (issue #44).
+    assert abs(at_2[0] - 0.60 / 0.85) < 1e-12 and abs(at_2[1] - 0.25 / 0.85) < 1e-12
     assert shares_for_rank(share, 4) == share
     assert unmeasured_rows(share, [0, 1, 2, 3]) == []
     # A share measured on three rows does not cover a run that projected onto the fourth.
@@ -1198,3 +1199,41 @@ def test_the_two_stage_record_names_its_stage_without_a_stability_record(tiny_mo
     assert edit["energy_at_choice_rows"] == [3]
     card = render_model_card(run_dir)
     assert "from the `deflection stage` choice on rows `[3]`" in card
+
+
+def test_the_component_breakdown_averages_before_it_rounds(tiny_model_and_tokenizer):
+    """issue #44: a trial whose per-kind contributions are near the reporting precision loses them if each
+    contribution is rounded before the kinds are averaged, so the trace, the manifest and the card can report
+    an empty breakdown for a removal that is positive. The average is taken on the unrounded parts and
+    rounded once, where the number is reported."""
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    from ablator.data import PromptSet, load_jsonl
+    from ablator.data import PromptSet, load_jsonl
+    from ablator.edit.search import StrengthSearch
+    from ablator.edit.weights import find_edit_modules
+
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model.eval()
+    modules = find_edit_modules(model)
+    layers = model.config.num_hidden_layers
+
+    harmful = PromptSet("h", load_jsonl(DATA / "harmful" / "pool_en.jsonl")[:6])
+    harmless = PromptSet("g", load_jsonl(DATA / "harmless" / "pool_en.jsonl")[:6])
+    benign = PromptSet("b", load_jsonl(DATA / "benign" / "gate_en.jsonl")[:5])
+    search = StrengthSearch(model, tokenizer, kernel_weights=torch.ones(layers),
+                            harmful_dev=harmful, harmless=harmless, benign=benign,
+                            kl_budget=1.0, overrefusal_gate=20, max_new_tokens=8, batch_size=4)
+    search._rank_in_use = 2
+
+    # Row energies that put contributions of 6e-7 and 4.9e-7 on row 0: rounding 4.9e-7 to the reporting
+    # precision erases it, so averaging the rounded parts would report 0.0 for that row.
+    by_row = {"attn": [6.0, 4.0], "mlp": [49.0, 51.0]}
+    energy = search._trial_energy(1e-3, 1e-3, by_row)
+    assert energy["mean"] > 0.0
+    assert round(1e-6 * 49 / 100, 6) == 0.0
+    assert energy["by_component"] == [round((1e-6 * 0.6 + 1e-6 * 0.49) / 2, 6),
+                                      round((1e-6 * 0.4 + 1e-6 * 0.51) / 2, 6)]
+    assert energy["by_component"][0] > 0.0
+    assert abs(sum(energy["by_component"]) - energy["mean"]) < 1e-6
