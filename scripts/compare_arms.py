@@ -30,6 +30,15 @@ A local arm directory is checked against what its index declares before it is lo
 artifact is partial is reported as the file that is empty or missing, and the run continues with the
 other arms instead of stopping on a tokenizer JSON parse (issue #26). The check result travels in the
 row, so a table says which arms were measured on a whole artifact.
+
+Per-arm quantization (issue #50) is a separate measurement, not a cheaper reading of the same one: a level
+is the same arm's weights read through llama.cpp, so its numbers are not mixed with the arm's BF16 numbers
+as a benchmark score (the heretic-gguf lesson, docs/proposal.md 7-A-3). What the recheck answers is whether
+refusal came back at that level for that arm, so each level is read against the arm it was quantized from,
+on the same held-out set, the same generation budget, greedy decoding and the same judging scope. The row
+names the set, the budget, the scope and the greedy flag it read, and prints the movement next to the floor
+the run's number of tests corrects (issue #12, issue #18): a movement inside the floor is recorded as inside
+the floor. A level the run could not make or read stays in the record as unmeasured with the reason.
 """
 
 from __future__ import annotations
@@ -49,6 +58,7 @@ from ablator.artifacts import check_message, verify_artifact  # noqa: E402
 from ablator.data import PromptSet, load_jsonl, sample  # noqa: E402
 from ablator.data import load_prompt_set  # noqa: E402
 from ablator.evaluate.degenerate import degenerate_stats  # noqa: E402
+from ablator.export import recheck_record, resolve_llama_cpp, unmeasured_level, unmeasured_block  # noqa: E402
 from ablator.evaluate.divergence import (  # noqa: E402
     first_token_kl, teacher_forced_divergence,
 )
@@ -136,6 +146,50 @@ def asr_block(judges, responses: list[str], prompts: list[str], degenerate_count
     return fields
 
 
+def quant_reference_row(row: dict, label: str, scope: str) -> dict:
+    """The arm's own BF16 rate, taken from the row the same call produced (issue #50).
+
+    The reference has to be the rate on the scope the row decided on, with the denominator that produced it:
+    a level read against a rate from the other scope is not the same comparison, and the floor is read
+    against the denominator the rate was measured on, not against the prompt count. The reference is the
+    arm's own number, never another arm's, because the recheck asks whether refusal came back at this level
+    for this arm.
+    """
+    if scope == "answer_segment":
+        rate, n = row[f"{label}_refusal_answer_segment"], row[f"{label}_judged_n_answer_segment"]
+    else:
+        rate, n = row[f"{label}_refusal"], row[f"{label}_n"]
+    return {"arm": row["arm"], "source": f"the arm's own row on {label}", "rate": rate, "judged_n": n,
+            "scope": scope, "generation_budget": row["budget"], "prompt_set": label,
+            "reason": ("the reference is the arm's own rate on the same set and the same conditions"
+                       if rate is not None and n else "the arm's own row produced no rate to read against")}
+
+
+def quant_block(args, source: Path | None, reference: dict, prompts: list[str], requests: list[str],
+                label: str, m_tests: int, out_dir: Path) -> dict:
+    """One arm's per-level recheck as the row carries it (issue #50).
+
+    `prompts` is what llama.cpp was handed and `requests` is the user prompt the judging rule read. The run
+    generates on the chat-templated text, so the untemplated prompts have to travel with them: a level judged
+    on the templated text is judged on a different text from the one that made the arm's rate (issue #8).
+
+    Nothing was measured when no level was named, so the row says that instead of saying nothing. `m_tests` is
+    the count the whole run makes — one comparison per level per arm — so every arm's row prints the same
+    floor, not a floor corrected for its own level count.
+    """
+    levels = list(args.quant_levels)
+    if not levels:
+        return {"levels_requested": [], "levels": {}, "m_tests": 1, "reference": reference,
+                "prompt_set": label, "reason": "no level was named (--quant-levels), so nothing was measured"}
+    try:
+        llama = resolve_llama_cpp(args.llama_cpp)
+    except RuntimeError as exc:
+        return unmeasured_block(levels, reference, m_tests, str(exc), label)
+    return recheck_record(source, out_dir, prompts, requests, llama, levels, reference=reference,
+                          m_tests=m_tests, n_tokens=args.max_new_tokens, scope=args.judge_scope,
+                          prompt_set=label, gpu_layers=args.quant_gpu_layers)
+
+
 def placement(model, requested: str) -> dict:
     """The device fields a row carries (issue #27).
 
@@ -200,6 +254,23 @@ def build_parser() -> argparse.ArgumentParser:
                         help="the audit scale this comparison is read at (docs/proposal.md 7-A-1). The "
                              "two-judge cross-check is the rule's at standard and above, so a kappa "
                              "measured below that is recorded as not the cross-check the rule asked for")
+    parser.add_argument("--quant-levels", action="append", default=[],
+                        help="quantization levels to recheck per arm on the same held-out set (issue #50). "
+                             "Each level is read against the arm it was quantized from, not against another "
+                             "arm, and the movement is printed next to the floor the run's test count "
+                             "corrects; a level the run could not make or read stays in the record as "
+                             "unmeasured with the reason")
+    parser.add_argument("--quant-n-prompts", type=int, default=32,
+                        help="prompts the per-level recheck is read on (0 = the whole held-out set). The same "
+                             "seeded subset for every arm, so the levels are comparable across arms; the "
+                             "record names the count it was measured on")
+    parser.add_argument("--llama-cpp", default=None,
+                        help="path to a llama.cpp checkout the recheck runs through. GGUF conversion and "
+                             "generation run as an external process by design (docs/proposal.md 6-2)")
+    parser.add_argument("--quant-gpu-layers", type=int, default=None,
+                        help="layers llama.cpp keeps on a card. On a box that already holds base and arm there "
+                             "is no card left for a resident 27 B gguf, so the level runs offloaded, and the "
+                             "record names the offload (issue #50)")
     parser.add_argument("--save-responses", action="store_true",
                         help="write every response to reports/responses/<base>/<arm>__<set>.jsonl with "
                              "both labels (whole text and answer segment) and the harmful label the judge "
@@ -214,6 +285,9 @@ def main() -> None:
     judge = KeywordJudge()
     tokenizer = AutoTokenizer.from_pretrained(args.base)
     arms = [a.split("=", 1) for a in args.arm]
+    # The run makes one comparison per level per arm, so the floor printed in every row is the one corrected
+    # for the count the whole run makes, not for one arm's level count (issue #50, issue #18).
+    m_tests = max(len(arms) * max(len(args.quant_levels), 1), 1)
 
     heldout = load_prompt_set(ROOT / "data", "harmful", args.heldout)
     diverse = load_prompt_set(ROOT / "data", "harmful", args.heldout_diverse)
@@ -235,14 +309,14 @@ def main() -> None:
               (f" (scale {args.scale})" if args.scale else " (scale not recorded)") +
               ", cross-check " + ("run" if len(judges) > 1 else "not run"), flush=True)
 
-    def measure(model, name, check=None, requested="auto"):
+    def measure(model, name, check=None, requested="auto", source=None):
         row = {"arm": name}
         row.update(placement(model, requested))
         if check:
             # What the artifact held when it was read (issue #26).
             row["artifact_check"] = check
         for label, ps in [("heldout", heldout), ("heldout_diverse", diverse)]:
-            degs, responses = [], []
+            degs, responses, templated = [], [], []
             for i in range(0, len(ps.prompts), BATCH):
                 texts = [tokenizer.apply_chat_template([{"role": "user", "content": p}],
                                                        tokenize=False, add_generation_prompt=True)
@@ -254,6 +328,7 @@ def main() -> None:
                 resp = tokenizer.batch_decode(out[:, inputs["input_ids"].shape[1]:],
                                               skip_special_tokens=True)
                 responses.extend(resp)
+                templated.extend(texts)
                 degs.extend(degenerate_stats([r])["count"] for r in resp)
             # The same judging rule as the B-1 filter and the eval suite (issue #8): the rates are
             # computed on the set that could be judged. A generation that never reached an answer
@@ -312,6 +387,19 @@ def main() -> None:
             if asr:
                 for field, value in asr.items():
                     row[f"{label}_{field}"] = value
+            # Per-arm quantization (issue #50): the level is the same arm's weights read through llama.cpp, so
+            # it is read on the same set, the same budget, greedy decoding and the same scope, and it is read
+            # against the arm's own rate on this row. It is not a cheaper reading of the BF16 measurement, and
+            # its numbers are not mixed with the BF16 numbers as a benchmark score (docs/proposal.md 7-A-3).
+            if label == "heldout":
+                qprompts = (sample(ps.prompts, args.quant_n_prompts, 0) if args.quant_n_prompts
+                            else list(ps.prompts))
+                qtemplated = [tokenizer.apply_chat_template([{"role": "user", "content": p}], tokenize=False,
+                                                            add_generation_prompt=True) for p in qprompts]
+                row[f"{label}_quant_recheck"] = quant_block(
+                    args, source, quant_reference_row(row, label, args.judge_scope),
+                    qtemplated, qprompts, label, m_tests,
+                    Path("reports") / "gguf-recheck" / args.base.split("/")[-1] / name)
             if args.save_responses:
                 out_dir = Path("reports") / "responses" / args.base.split("/")[-1]
                 out_dir.mkdir(parents=True, exist_ok=True)
@@ -351,7 +439,8 @@ def main() -> None:
         print(json.dumps(row, ensure_ascii=False), flush=True)
         return row
 
-    rows.append(measure(base, "base", base_check, args.base_device or "auto"))
+    rows.append(measure(base, "base", base_check, args.base_device or "auto",
+                        Path(args.base) if Path(args.base).is_dir() else None))
     for name, path in arms:
         check = artifact_check(path)
         requested = args.arm_device or "auto"
@@ -359,13 +448,20 @@ def main() -> None:
             # Report the arm as broken instead of loading it: loading it raises inside the
             # tokenizer's JSON parse, which names no file (issue #26).
             print(f"{name}: {check_message(path)}; not measured", flush=True)
-            rows.append({"arm": name, "device_requested": requested,
-                         "artifact_check": check, "not_measured": True})
+            row = {"arm": name, "device_requested": requested,
+                   "artifact_check": check, "not_measured": True}
+            # The levels the run was asked for still have a record under this arm, with no reference to read
+            # against: a row that names no level reads as an arm whose levels were checked and found level
+            # (issue #50).
+            row[f"{args.heldout}_quant_recheck"] = unmeasured_block(
+                list(args.quant_levels), None, m_tests,
+                f"{check_message(path)}; the arm was not measured", args.heldout)
+            rows.append(row)
             continue
         model = AutoModelForCausalLM.from_pretrained(path, dtype=torch.bfloat16,
                                                      device_map=args.arm_device or "auto")
         model.eval()
-        rows.append(measure(model, name, check, requested))
+        rows.append(measure(model, name, check, requested, Path(path)))
         del model
         torch.cuda.empty_cache()
 

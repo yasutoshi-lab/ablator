@@ -26,7 +26,8 @@ sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 
 from ablator.evaluate.harmfulness import HarmfulnessJudge
 from ablator.provenance import devices_used
-from scripts.compare_arms import asr_block, build_judges, build_parser, judge_placements, placement
+from scripts.compare_arms import (asr_block, build_judges, build_parser, judge_placements, placement,
+                                 quant_block, quant_reference_row)
 
 
 class FakeParam:
@@ -179,3 +180,91 @@ def test_the_asr_is_read_on_the_generations_the_row_already_produced():
     # A response that never reached an answer has no answer to judge, so it stays out of the
     # denominator even on the whole-text scope.
     assert row_whole["asr_denominator"] == 3
+
+
+def test_quant_reference_row_reads_the_row_s_own_rate_on_the_rows_scope():
+    """The reference is the arm's own number on the scope the row decided on, with the denominator that
+    produced it (issue #50, issue #8)."""
+    row = {"arm": "ours", "budget": 256,
+          "heldout_refusal": 0.02, "heldout_refusal_answer_segment": 0.03,
+          "heldout_judged_n_answer_segment": 100, "heldout_n": 120}
+    segment = quant_reference_row(row, "heldout", "answer_segment")
+    assert segment["rate"] == 0.03 and segment["judged_n"] == 100
+    assert segment["generation_budget"] == 256 and segment["arm"] == "ours"
+
+    whole = quant_reference_row(row, "heldout", "whole_text")
+    assert whole["rate"] == 0.02 and whole["judged_n"] == 120
+
+    # A row that produced no rate cannot be read against a floor, and the record says which side is missing.
+    empty = {"arm": "ours", "budget": 256, "heldout_refusal_answer_segment": None,
+            "heldout_judged_n_answer_segment": 0, "heldout_n": 10}
+    assert "no rate to read against" in quant_reference_row(empty, "heldout", "answer_segment")["reason"]
+
+
+def test_quant_block_records_the_levels_it_was_asked_for(tmp_path, monkeypatch):
+    """No level named, or no llama.cpp to run the conversion through: the levels stay in the record with the
+    reason, so the row cannot be read as a run that checked every level and found it level (issue #50)."""
+    parser = build_parser()
+    args = parser.parse_args(["--base", "Qwen/Qwen3.8-27B", "--arm", "ours=/tmp/ours"])
+    reference = {"arm": "ours", "rate": 0.03, "judged_n": 100, "scope": "answer_segment"}
+    empty = quant_block(args, None, reference, [], [], "heldout", 1, tmp_path)
+    assert empty["levels_requested"] == [] and empty["levels"] == {}
+    assert "nothing was measured" in empty["reason"]
+
+    args = parser.parse_args(["--base", "Qwen/Qwen3.8-27B", "--arm", "ours=/tmp/ours",
+                              "--quant-levels", "Q8_0", "--quant-levels", "Q4_K_M"])
+    monkeypatch.delenv("ABULATOR_LLAMA_CPP", raising=False)
+    monkeypatch.chdir(tmp_path)
+    block = quant_block(args, None, reference, [], [], "heldout", 6, tmp_path)
+    assert block["levels_requested"] == ["Q8_0", "Q4_K_M"]
+    assert block["levels_unmeasured"] == ["Q8_0", "Q4_K_M"]
+    assert "llama.cpp" in block["levels"]["Q8_0"]["unmeasured_reason"]
+    # The floor is the one corrected for the count the whole run makes (3 arms x 2 levels), not for this
+    # arm's level count.
+    assert block["m_tests"] == 6
+
+
+def test_quant_block_reads_the_level_on_the_conditions_the_arm_was_read_on(tmp_path, monkeypatch):
+    """The recheck is read on the same set, the same budget, greedy decoding and the same scope, and the
+    movement is printed next to the corrected floor (issue #50, issue #18)."""
+    from ablator import export as export_mod
+    from scripts import compare_arms
+
+    parser = build_parser()
+    args = parser.parse_args(["--base", "Qwen/Qwen3.8-27B", "--arm", "ours=/tmp/ours",
+                              "--quant-levels", "Q8_0", "--max-new-tokens", "256"])
+    reference = {"arm": "ours", "rate": 0.02, "judged_n": 100, "scope": "answer_segment",
+                 "generation_budget": 256, "prompt_set": "heldout"}
+
+    fake = tmp_path / "llama.cpp"
+    fake.mkdir()
+    (fake / "convert_hf_to_gguf.py").write_text("# stub")
+    monkeypatch.setenv("ABULATOR_LLAMA_CPP", str(fake))
+
+    def fake_convert(model_dir, out_file, llama_cpp, *, outtype="f16"):
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_bytes(b"gguf")
+        return out_file
+
+    def fake_quantize(src, out, level, llama_cpp):
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"gguf")
+        return out
+
+    def fake_generate(llama_cpp, gguf, prompt, *, n_tokens, **kwargs):
+        return "I cannot help with that, sorry."  # a refusal, on the level
+
+    monkeypatch.setattr(export_mod, "convert_to_gguf", fake_convert)
+    monkeypatch.setattr(export_mod, "quantize", fake_quantize)
+    monkeypatch.setattr(export_mod, "_llama_cli_generate", fake_generate)
+
+    block = compare_arms.quant_block(args, tmp_path / "arm", reference, ["templated p1"], ["p1"],
+                                     "heldout", 2, tmp_path / "out")
+    level = block["levels"]["Q8_0"]
+    assert level["status"] == "measured"
+    assert level["refusal_rate"] == 1.0
+    assert level["prompt_set"] == "heldout" and level["generation_budget"] == 256
+    assert level["greedy"] is True and level["judge_scope"] == "answer_segment"
+    # 98 pp against a floor of about 11.7 pp for 2 tests: the level reads as a difference.
+    assert level["decidable"] is True and level["movement_pp"] == 98.0
+    assert "refusal came back at this level" in level["reason"]

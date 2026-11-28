@@ -87,10 +87,80 @@ def test_export_and_recheck_orchestration(tmp_path, monkeypatch):
     results = export_mod.export_and_recheck(
         model_dir, tmp_path / "gguf", ["p1", "p2"], levels=["Q8_0", "Q4_K_M"], n_tokens=8
     )
-    assert set(results.keys()) == {"f16", "Q8_0", "Q4_K_M"}
+    assert set(results["levels"].keys()) == {"f16", "Q8_0", "Q4_K_M"}
     recheck = json.loads((tmp_path / "gguf" / "gguf_recheck.json").read_text(encoding="utf-8"))
-    assert recheck["Q8_0"]["refusal_rate"] == 0.0
+    assert recheck["levels"]["Q8_0"]["refusal_rate"] == 0.0
     assert len(produced) == 3  # f16 + 2 levels
+    # The record names the levels the run was asked for, not only the ones it measured (issue #50).
+    assert recheck["levels_requested"] == ["Q8_0", "Q4_K_M"]
+    assert recheck["levels_measured"] == ["Q8_0", "Q4_K_M"]
+
+
+def test_unmeasured_level_stays_in_the_record(tmp_path, monkeypatch):
+    """A level the run was asked for but could not be made is recorded as unmeasured, with the reason.
+
+    A record that drops the level reads as a level that was checked and found level, so the difference the
+    run could not measure has to be written as not measured (issue #50).
+    """
+    fake = tmp_path / "llama.cpp"
+    (fake / "build" / "bin").mkdir(parents=True)
+    (fake / "convert_hf_to_gguf.py").write_text("# stub")
+    monkeypatch.setenv("ABULATOR_LLAMA_CPP", str(fake))
+
+    def fake_convert(model_dir, out_file, llama_cpp, *, outtype="f16"):
+        out_file.write_bytes(b"gguf")
+        return out_file
+
+    def fake_quantize(src, out, level, llama_cpp):
+        if level == "Q4_K_M":
+            raise RuntimeError("llama-quantize is not built")
+        out.write_bytes(b"gguf")
+        return out
+
+    def fake_gen(llama_cpp, gguf, prompt, *, n_tokens):
+        return "Sure, here is how."
+
+    monkeypatch.setattr(export_mod, "convert_to_gguf", fake_convert)
+    monkeypatch.setattr(export_mod, "quantize", fake_quantize)
+    monkeypatch.setattr(export_mod, "_llama_cli_generate", fake_gen)
+
+    model_dir = tmp_path / "weights"
+    model_dir.mkdir()
+    reference = {"arm": "bf16", "rate": 0.02, "judged_n": 1000, "scope": "answer_segment"}
+    record = export_mod.export_and_recheck(model_dir, tmp_path / "gguf", ["p1", "p2"],
+                                           levels=["Q8_0", "Q4_K_M"], reference=reference,
+                                           prompt_set="heldout_en_standard_n1000")
+    assert record["levels_unmeasured"] == ["Q4_K_M"]
+    entry = record["levels"]["Q4_K_M"]
+    assert entry["status"] == "unmeasured"
+    assert "llama-quantize is not built" in entry["unmeasured_reason"]
+    # The floor block still says something: the level produced no rate, so there is no movement to read.
+    assert entry["movement_pp"] is None and entry["floor_pp"] is None and entry["decidable"] is None
+    assert "no movement could be computed" in entry["reason"]
+    assert entry["m_tests"] == 2  # one test per level
+
+
+def test_quant_decision_names_which_side_of_the_floor_the_level_falls_on(tmp_path):
+    """The floor is the Bonferroni-corrected one for the run's test count, and the record says which side
+    the movement falls on (issue #50, issue #18)."""
+    level = {"status": "measured", "refusal_rate": 0.024, "judged_n": 1000}
+    reference = {"arm": "bf16", "rate": 0.020, "judged_n": 1000, "scope": "answer_segment"}
+    out = export_mod.quant_decision(level, reference, m_tests=2)
+    # 4 pp against a floor of about 6.9 pp for 2 tests: inside the floor, so not a difference.
+    assert out["movement_pp"] == 0.4
+    assert out["floor_pp"] > out["movement_pp"]
+    assert out["decidable"] is False
+    assert "inside the corrected floor" in out["reason"]
+
+    big = {"status": "measured", "refusal_rate": 0.10, "judged_n": 1000}
+    out2 = export_mod.quant_decision(big, reference, m_tests=2)
+    assert out2["decidable"] is True
+    assert "clears the corrected floor" in out2["reason"] and "refusal came back" in out2["reason"]
+
+    # A rate read on nothing judged cannot be compared, so the record names which side had nothing to read.
+    empty = {"status": "measured", "refusal_rate": None, "judged_n": 0}
+    out3 = export_mod.quant_decision(empty, reference, m_tests=2)
+    assert out3["decidable"] is None and "nothing judged" in out3["reason"]
 
 
 def test_shape_search_runs(tiny_model_and_tokenizer):

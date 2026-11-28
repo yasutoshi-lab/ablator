@@ -1365,15 +1365,33 @@ def cmd_export(args: argparse.Namespace) -> int:
 
     # GGUF + per-quantization-level rechecks (4.2 [5], 7-A-3); separate model.
     if args.gguf:
-        from .export import export_and_recheck
+        from .export import DEFAULT_QUANT_LEVELS, export_and_recheck, quant_reference
 
         heldout = manifest.get("contrast_set", {}).get("heldout_harmful") or []
+        levels = list(args.quant_levels or DEFAULT_QUANT_LEVELS)
         gguf_dir = run_dir / "artifacts-gguf"
+        # The reference is the arm's own BF16 rate on the same set, read on the run's decision scope
+        # (issue #50): the recheck answers whether refusal came back at this level for this arm, so the rate
+        # it is read against has to be the same arm's number on the same prompts.
+        reference = quant_reference(run_dir)
         results = export_and_recheck(out, gguf_dir, heldout[: args.gguf_n_prompts],
-                                     llama_cpp=args.llama_cpp)
+                                     llama_cpp=args.llama_cpp, levels=levels,
+                                     n_tokens=args.gguf_n_tokens, scope=args.judge_scope,
+                                     reference=reference, gpu_layers=args.quant_gpu_layers,
+                                     prompt_set=manifest.get("contrast_set", {}).get("heldout_pool"))
+        unmeasured = [lvl for lvl in levels if results["levels"][lvl]["status"] == "unmeasured"]
         manifest_mod.append_event(run_dir, manifest, "export-gguf",
-                                  levels=list(results.keys()), recheck=gguf_dir.name)
+                                  levels=levels, measured=results["levels_measured"],
+                                  unmeasured=unmeasured, recheck=gguf_dir.name)
         print(f"GGUF rechecks written to {gguf_dir / 'gguf_recheck.json'}")
+    elif args.quant_levels:
+        # Levels named but no stage to make them: they stay in the record as unmeasured. A record that names
+        # no level reads as a record that checked every level and found it level (issue #50).
+        manifest_mod.append_event(run_dir, manifest, "export-gguf", status="skipped",
+                                  levels=list(args.quant_levels), unmeasured=list(args.quant_levels),
+                                  reason="the GGUF stage was not run (--gguf)")
+        print(f"quant levels named: {', '.join(args.quant_levels)}; recorded as unmeasured "
+              "(the GGUF stage was not run)")
     return 0
 
 
@@ -2080,6 +2098,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--llama-cpp", default=None, help="path to a llama.cpp checkout")
     p.add_argument("--gguf-n-prompts", type=int, default=32,
                    help="prompts used for the per-level lightweight recheck")
+    p.add_argument("--quant-levels", action="append", metavar="LEVEL",
+                   help="the quantization levels the recheck is asked to run on (issue #50). A level that "
+                        "could not be made or read stays in the record as unmeasured with the reason, so a "
+                        "record that names no level cannot be read as a level that was checked and found level")
+    p.add_argument("--gguf-n-tokens", type=int, default=48,
+                   help="generation budget for the per-level recheck. It has to be the budget the arm's own "
+                        "rate was read on, or the level's rate and the arm's rate are not the same "
+                        "measurement (issue #50)")
+    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
+                    help="the scope the recheck is judged on (issue #8). It has to be the scope the arm's "
+                        "rate was decided on, so the level is read on the same text the arm was read on")
+    p.add_argument("--quant-gpu-layers", type=int, default=None,
+                    help="layers llama.cpp keeps on a card for the recheck. A level that does not fit on the "
+                        "card runs offloaded; the record names the offload (issue #50)")
     p.set_defaults(fn=cmd_export, config="export")
 
     p = sub.add_parser("agentic", help="BFCL v3 / tau2-bench against an OpenAI-compatible server (4.3.1, issue #15)")
