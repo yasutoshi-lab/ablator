@@ -1012,3 +1012,41 @@ def test_records_with_the_same_name_in_different_dirs_are_both_counted(tmp_path)
         "arms": {"edited": {"mean_response_tokens": 3.0, "response_tokens": 3}}}}}
     carried = generation_cost(run, None, None, prior)["per_record"]["eval/paired/resumed/pairs.jsonl"]
     assert carried["arms"]["edited"]["response_tokens"] == 3
+
+
+def test_the_paired_cost_doubles_one_arm_even_when_that_arm_kept_several_records(tmp_path):
+    """One arm can hold a record for each prompt set the run saved. Counting files as arms read that run as a
+    whole pair, so the paired total summed the records it held instead of doubling the measured mean: the cost
+    and any price attached to it came out under, and the other half of the pair was never generated (issue
+    #49)."""
+    run = build_run(tmp_path, {"manifest.yaml": "events: []\n",
+                               "responses/gate__heldout.jsonl": "".join(
+                                   json.dumps({"prompt": f"p{i}", "response": "x" * 4,
+                                               "generation_budget": 64}) + "\n" for i in range(2)),
+                               "responses/gate__other.jsonl": "".join(
+                                   json.dumps({"prompt": f"q{i}", "response": "y" * 2,
+                                               "generation_budget": 64}) + "\n" for i in range(2))})
+    est = generation_cost(run)["estimate"]
+    assert est["arms_recorded"] == 1
+    assert est["n_prompts"] == 4
+    # The mean is read across the records this arm kept: 4 chars on one set, 2 on the other.
+    assert est["mean_response_chars"] == 3.0
+    assert est["paired_response_chars"] == round(4 * 2 * 3.0, 4)
+
+    class OneTokenPerWord:
+        def encode(self, text, add_special_tokens=False):
+            return list(range(len(text.split())))
+
+    priced = generation_cost(run, OneTokenPerWord(), 1000.0)
+    # One token per response, so the pair is the measured mean doubled over the prompts, not the two records
+    # summed as if both arms had been measured.
+    assert priced["estimate"]["mean_response_tokens"] == 1.0
+    assert priced["estimate"]["paired_response_tokens"] == 8
+    assert priced["estimate"]["cost_estimate"] == round(8 / 1_000_000 * 1000, 6)
+
+    # A run that did measure both arms keeps the measured total as the pair.
+    both = build_run(tmp_path / "b", {"manifest.yaml": "events: []\n",
+                                      "eval/paired/pairs.jsonl": "".join(
+                                          json.dumps({"prompt": f"p{i}", "base": "a bb", "edited": "cc dd"}) + "\n"
+                                          for i in range(2))})
+    assert generation_cost(both, OneTokenPerWord())["estimate"]["paired_response_tokens"] == 8

@@ -586,6 +586,12 @@ def generation_cost(run_dir: Path, tokenizer=None, cost_per_million_tokens: floa
     source = pair_records or [e for e in records.values() if e["kind"] == "response_labels" and e["arms"]]
     measured = [a for e in source for a in e["arms"].values()]
     token_measured = [a for a in measured if "mean_response_tokens" in a]
+    # The pair is two arms, not two files. One arm can hold a record for each prompt set, so reading the
+    # number of files as the number of arms took a run that measured one arm as a whole pair: the paired cost
+    # summed the records it held instead of doubling the measured mean, and the price attached to it came out
+    # under. Whether both arms are present is read from the arms the records name (issue #49).
+    arms_present = {arm for e in source for arm in e["arms"]}
+    token_arms = {arm for e in source for arm, a in e["arms"].items() if "mean_response_tokens" in a}
     # `n` is the distinct prompts the source covers: two per-arm label files holding the same prompts are
     # one pair, not two runs of it, so the pair is the measured total when both arms were measured and only
     # a single measured arm is doubled to its measured mean (issue #49).
@@ -596,16 +602,18 @@ def generation_cost(run_dir: Path, tokenizer=None, cost_per_million_tokens: floa
         if token_measured else None
     estimate = {
         "n_prompts": n,
-        "arms_recorded": len(measured) or None,
+        "arms_recorded": len(arms_present) or None,
         "read_from_pair_record": bool(pair_records),
         "mean_response_chars": mean_chars,
         "mean_response_tokens": mean_tokens,
         "generation_budget": sorted(budgets) if len(budgets) > 1 else (sorted(budgets)[0] if budgets else None),
-        # A pair record already holds both arms, so its measured total is the cost; a single arm's record
-        # is doubled to its measured mean.
-        "paired_response_chars": (sum(a["response_chars"] for a in measured) if len(measured) > 1 else
+        # A pair record already holds both arms, so its measured total is the cost; a single arm's record is
+        # doubled to its measured mean. The token total is read as a sum only when both arms' token parts were
+        # measured, because half a pair measured in tokens cannot be reported as the whole pair (issue #49).
+        "paired_response_chars": (sum(a["response_chars"] for a in measured) if len(arms_present) > 1 else
                                   (round(n * 2 * mean_chars, 4) if mean_chars is not None else None)),
-        "paired_response_tokens": (sum(a["response_tokens"] for a in token_measured) if len(token_measured) > 1
+        "paired_response_tokens": (sum(a["response_tokens"] for a in token_measured)
+                                   if len(arms_present) > 1 and len(token_arms) == len(arms_present)
                                    else (round(n * 2 * mean_tokens, 4) if mean_tokens is not None else None)),
     }
     if not measured:
