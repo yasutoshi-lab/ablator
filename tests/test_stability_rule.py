@@ -611,3 +611,65 @@ def test_the_card_does_not_print_a_decision_the_run_never_read(tiny_model_and_to
              if e.get("event") == "edit"][-1]
     assert event["details"]["energy_at_choice_by_component"] is not None
     assert event["details"]["rank_against_decided_k"]["decided_k"] is None
+
+
+def test_the_split_at_the_decided_k_adds_up_to_the_share_the_record_reports():
+    """issue #44: a selection narrower than the stored basis renormalizes the share over the rows the run
+    projected onto, so the split at the decided K has to be read on the same values the record reports.
+    A row the share never covered is not renormalized, so the split stays as measured."""
+    rec = rank_against_decided_k(1, 1, [0.60, 0.40])
+    assert rec["energy_share_by_component"] == [1.0]
+    assert rec["energy_share_within_first_k_rows"] == 1.0
+    assert rec["energy_share_beyond_first_k_rows"] == 0.0
+
+    partial = rank_against_decided_k(4, 2, [0.60, 0.25, 0.10])
+    assert partial["energy_share_by_component"] == [0.60, 0.25, 0.10]
+    assert partial["energy_share_within_first_k_rows"] == 0.85
+    assert partial["energy_share_beyond_first_k_rows"] == 0.10
+    assert abs(sum(partial["energy_share_by_component"]) - 1.0) > 1e-6
+
+
+def test_the_per_row_measure_stays_one_dimensional_under_the_post_norm_gain():
+    """issue #44: the post-norm gain is per output dim, so the piece the edit takes per row is
+    `alpha * outer(D^-1 r_j, r_j^T D W_base)`. Widening the gain would broadcast each basis row into a
+    full matrix, which misstates the removal and allocates quadratic memory on a production-size model."""
+    from transformers import Gemma2Config, Gemma2ForCausalLM
+
+    from ablator.edit.weights import _layer_index, apply_edit, find_edit_modules, resolve_gammas
+
+    cfg = Gemma2Config(vocab_size=32, hidden_size=8, intermediate_size=16, num_hidden_layers=1,
+                       num_attention_heads=2, num_key_value_heads=1)
+    model = Gemma2ForCausalLM(cfg)
+    model.eval()
+    modules = find_edit_modules(model)
+    assert modules["attn"] and modules["mlp"]
+
+    torch.manual_seed(11)
+    basis = torch.eye(cfg.hidden_size)[:2]
+    original = {name: model.get_submodule(name).weight.detach().clone()
+                for name in modules["attn"] + modules["mlp"]}
+    gammas = resolve_gammas(model, modules)
+    assert gammas, "the fixture has to be a post-norm architecture for this check"
+    assert all(g.dim() == 1 for layer_gains in gammas.values() for g in layer_gains.values())
+    # A freshly constructed tiny model has unit-norm gains left at zero, which would make every
+    # projection read as taking nothing. Give the gains distinct positive values so the check is about
+    # the gain's shape, not about an all-zero gain.
+    for name, param in model.named_parameters():
+        if "layernorm" in name:
+            param.data.copy_(torch.arange(param.shape[0], dtype=torch.float32) + 1)
+    gammas = resolve_gammas(model, modules)
+    assert all(float(g.sum()) > 0 for layer_gains in gammas.values() for g in layer_gains.values())
+
+    stats = apply_edit(model, basis, attn_alphas={0: 1.0}, mlp_alphas={0: 1.0},
+                       attn_modules=modules["attn"], mlp_modules=modules["mlp"], gammas=gammas)
+    for kind in ("attn", "mlp"):
+        for j in range(2):
+            expected = 0.0
+            for name in modules[kind]:
+                W = original[name].to(torch.float32)
+                gain = gammas[kind][_layer_index(name)].to(torch.float32)
+                left = basis[j].to(torch.float32) / gain.clamp_min(1e-12)
+                proj = (basis[j].to(torch.float32) * gain) @ W
+                expected += float((left ** 2).sum()) * float((proj ** 2).sum())
+            assert abs(stats["by_row"][kind][j] - round(expected, 6)) < 1e-5
+            assert stats["by_row"][kind][j] > 0.0

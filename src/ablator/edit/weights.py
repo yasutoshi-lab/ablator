@@ -234,18 +234,20 @@ def apply_edit(
                 W.copy_(W_new.to(W.dtype))
             # The projection is measured on the base the edit actually used, in that weight's own dtype and
             # device: `r_j^T D W_base` is the same vector as `(D r_j)^T W_base`, so the gain can sit on the
-            # row instead of copying the whole weight.
-            r32 = rows.to(torch.float32)
+            # row instead of copying the whole weight. The gain and the rescale stay one-dimensional here:
+            # they are per output dim, so widening them would broadcast each row to a full matrix.
+            r32 = rows.to(device=W.device, dtype=torch.float32)
             r_cast = rows.to(device=W.device, dtype=W.dtype)
-            gain32 = gamma.to(torch.float32).unsqueeze(-1).clamp_min(1e-12) if gamma is not None else None
-            gain_cast = gamma.unsqueeze(-1) if gamma is not None else None
-            factor32 = factor.to(torch.float32) if factor is not None else None
+            gain32 = gamma.to(torch.float32) if gamma is not None else None
+            factor32 = factor.to(torch.float32).reshape(-1) if factor is not None else None
             per_row = []
             for j in range(rows.shape[0]):
-                left = r32[j] / gain32 if gain32 is not None else r32[j]
+                # `project_out_rows` clamps the gain only where it divides, so the left factor uses the
+                # clamped gain and the projection uses the gain as the edit applies it.
+                left = r32[j] / gain32.clamp_min(1e-12) if gain32 is not None else r32[j]
                 if factor32 is not None:
                     left = factor32 * left
-                proj = (gain_cast * r_cast[j]) @ W_base if gain_cast is not None else r_cast[j] @ W_base
+                proj = (gain32 * r_cast[j]) @ W_base if gain32 is not None else r_cast[j] @ W_base
                 taken = float((left ** 2).sum()) * float((proj ** 2).sum().to(torch.float32))
                 per_row.append(round(float(alpha) ** 2 * taken, 6))
                 stats["by_row"][kind][j] += per_row[-1]

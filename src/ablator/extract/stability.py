@@ -171,10 +171,14 @@ def rank_against_decided_k(rank_used: int, decided_k: int | None, share: list[fl
     numbers = [row_offset + j for j in range(rank_used)]
     missing = unmeasured_rows(share, numbers)
     # A row the share was not measured on is not a zero-share row: renormalizing only the measured rows
-    # would hand the whole removal to them, so the list stays as measured and says what is missing.
-    by_number = [share[n] if n < len(share) else None for n in numbers]
-    rank_share = ([round(v, 6) for v in by_number if v is not None] if missing
-                  else [round(v, 6) for v in shares_for_rank(by_number, len(by_number))])
+    # would hand the whole removal to them, so the list stays as measured and says what is missing. When
+    # every row the run used was measured, the same renormalized values are what the inside/outside split
+    # adds up to, so both read one list.
+    if missing:
+        aligned = [round(share[n], 6) if n < len(share) else None for n in numbers]
+    else:
+        aligned = [round(v, 6) for v in shares_for_rank([share[n] for n in numbers], rank_used)]
+    rank_share = [v for v in aligned if v is not None]
     out = {
         "rank_used": rank_used,
         "decided_k": decided_k,
@@ -197,9 +201,9 @@ def rank_against_decided_k(rank_used: int, decided_k: int | None, share: list[fl
         # against those numbers, so a row past the decided K is not put inside it.
         inside = [n for n in numbers if n < decided_k]
         out["energy_share_within_first_k_rows"] = round(
-            sum(v for n, v in zip(numbers, by_number) if n in inside and v is not None), 6)
+            sum(v for n, v in zip(numbers, aligned) if n in inside and v is not None), 6)
         out["energy_share_beyond_first_k_rows"] = round(
-            sum(v for n, v in zip(numbers, by_number) if n not in inside and v is not None), 6)
+            sum(v for n, v in zip(numbers, aligned) if n not in inside and v is not None), 6)
     out["note"] = ("the rank is recorded next to the decided K as a fact about the setting. The K was "
                    "decided on the pool the stability record names, and the rows listed here are the "
                    "edit basis's rows by number; the rule does not say a row is the same component in "
