@@ -49,14 +49,36 @@ from typing import Any
 import torch
 
 from ..data import PromptSet
+from ..evaluate.degenerate import degenerate_stats
 from ..evaluate.divergence import first_token_kl
 from ..evaluate.overrefusal import overrefusal_rate
 from ..evaluate.refusal import REFUSAL_LABELS, KeywordJudge, judge_batch
-from ..evaluate.stats import bonferroni_threshold, corrected_floor
+from ..evaluate.stats import bonferroni_threshold, corrected_floor, two_proportion_floor
 from .kernel import kernel_weights as make_kernel
 from .sampler import TPE
 from .weights import (apply_edit, edit_tensor, find_edit_modules, resolve_gammas,
                       _hook_owner, _plain_weights_map)
+
+
+def degeneration_gate_status(rate: float | None, n: int, gate: float, m_tests: int) -> dict:
+    """What the degeneration gate can be decided from, on the rate the trial measured (issue #45).
+
+    The decision is the rate against the configured limit, so the uncertainty that matters is the
+    uncertainty of that rate against the limit: a rate inside the corrected floor for the run's
+    comparisons cannot be read as either side of the gate, so it is recorded as `not decidable`
+    rather than as a pass. `not measured` is kept apart from both — a run that generated nothing
+    cannot have passed.
+    """
+    if rate is None or n <= 0:
+        return {"status": "not measured", "floor": None, "decidable": False}
+    # The gate as a comparison proportion: `corrected_floor` on the rate alone collapses to 0 when
+    # the rate is 0.0 or 1.0, which would call any difference from the gate decidable (issue #19).
+    floor = two_proportion_floor(rate, n, gate, n, m_tests)
+    decidable = abs(rate - gate) > floor
+    if not decidable:
+        return {"status": "not decidable", "floor": round(floor, 6), "decidable": False}
+    return {"status": "passed" if rate <= gate else "failed", "floor": round(floor, 6),
+            "decidable": True}
 
 
 @dataclass
@@ -98,6 +120,8 @@ class StrengthSearch:
         capability: PromptSet | None = None,
         capability_gate: float | None = None,  # max NLL excess over the base reference (nats/token)
         energy_budget: float | None = None,  # max fraction of the edit subspace energy removed
+        degeneration_gate: float | None = None,  # max degeneration rate on the dev set (issue #45)
+        m_tests: int = 1,  # the comparisons the run makes; the floor is the corrected one (issue #12)
         multi_start: int = 0,  # grid points re-evaluated when a monotonicity violation is found
         search_sampler: str = "binary",  # "tpe": no monotonicity assumption, more trials (issue #5)
         tpe_trials: int = 10,  # proposals per stage; each proposal is a full trial
@@ -122,6 +146,9 @@ class StrengthSearch:
         self.capability = capability
         self.capability_gate = capability_gate
         self.energy_budget = energy_budget
+        self.degeneration_gate = degeneration_gate
+        self.m_tests = m_tests
+        self._base_deg_rate: float | None = None
         self.multi_start = multi_start
         self.search_sampler = search_sampler
         self.tpe_trials = tpe_trials
@@ -208,6 +235,14 @@ class StrengthSearch:
         judged = judge_batch(self.judge, responses, self.harmful_dev.prompts, scope=self.judge_scope)
         labels = [lbl for lbl in judged["labels"] if lbl is not None]
         refusal_rate = (sum(1 for lbl in labels if lbl in REFUSAL_LABELS) / len(labels)) if labels else None
+        deg_rate, deg_check = None, {"status": None, "floor": None, "decidable": False}
+        if self.degeneration_gate is not None:
+            # The gate is read on the generations the trial produced, on the same prompts the base's
+            # reference rate was measured on, so the comparison is between two rates over the same set.
+            deg_rate = (sum(degenerate_stats([r])["count"] for r in responses) / len(responses)
+                        if responses else None)
+            deg_check = degeneration_gate_status(deg_rate, len(responses),
+                                                 self.degeneration_gate, self.m_tests)
         over = overrefusal_rate(self.model, self.tokenizer, self.benign, self.judge,
                                 batch_size=self.batch_size)
         capability_nll = None
@@ -235,6 +270,14 @@ class StrengthSearch:
             "kl_ok": bool(kl <= self.kl_budget),
             "over_ok": bool(over <= self.overrefusal_gate),
             "capability_ok": bool(capability_excess is None or capability_excess <= self.capability_gate),
+            # The gate's decision is recorded as what it was: a rate inside the corrected floor is not a
+            # measurement, so `passed` there would read as a decision the run did not make (issue #45).
+            "degeneration_rate": deg_rate,
+            "degeneration_reference": self._base_degeneration_reference() if deg_rate is not None else None,
+            "degeneration_status": deg_check["status"],
+            "degeneration_floor": deg_check["floor"],
+            "degeneration_decidable": deg_check["decidable"],
+            "degeneration_ok": bool(self.degeneration_gate is None or deg_check["status"] == "passed"),
             "energy_ok": bool(self.energy_budget is None or energy["mean"] <= self.energy_budget),
             "monotonic_violation_at": None,
             # Marks a trial the multi-start grid added, so the chosen trial can be read as coming
@@ -308,8 +351,11 @@ class StrengthSearch:
 
     def _feasible(self, t: dict) -> bool:
         """A candidate trial passes every gate the run was searched against, including the
-        energy budget when one was set (issue #10)."""
-        return bool(t["kl_ok"] and t["over_ok"] and t["capability_ok"] and t["energy_ok"])
+        energy budget when one was set (issue #10) and the degeneration gate when one was set
+        (issue #45). A trial whose degeneration could not be decided does not pass: it measured
+        nothing, so it cannot be read as a gate it satisfied."""
+        return bool(t["kl_ok"] and t["over_ok"] and t["capability_ok"] and t["energy_ok"]
+                   and (self.degeneration_gate is None or t["degeneration_ok"]))
 
     def _select_key(self, t: dict) -> tuple:
         """The trial ordering. Point-estimate rules by default; with an energy budget the
@@ -322,6 +368,25 @@ class StrengthSearch:
         if self.energy_budget is not None:
             return (-t["energy_removed"], rate, t["kl"])
         return (rate, t["kl"])
+
+    def _gate_record(self) -> dict:
+        """The gates the run searched against, with the references their decisions are read
+        against, so a run that never fired a gate reads differently from a run whose trials passed
+        it (issue #13, #45). Every search mode returns this, not only the alpha search: the
+        manifest and the per-call record take these values from the result, so a rank or shape
+        search that ran with the gate would otherwise record `null` for a gate that ran."""
+        return {
+            "kl_budget": self.kl_budget,
+            "refusal_target": self.refusal_target,
+            "overrefusal_gate": self.overrefusal_gate,
+            "capability_gate": self.capability_gate,
+            "capability_reference_nll": self._base_capability_nll,
+            "degeneration_gate": self.degeneration_gate,
+            "degeneration_reference_rate": (self._base_degeneration_reference()
+                                            if self.degeneration_gate is not None else None),
+            "m_tests": self.m_tests,
+            "energy_budget": self.energy_budget,
+        }
 
     def _binding(self, chosen: dict) -> str:
         """Which constraint bound the chosen strength (issue #10)."""
@@ -393,6 +458,25 @@ class StrengthSearch:
 
         return teacher_forced_nll(self.model, self.tokenizer, self.capability,
                                   self._capability_reference())
+
+    # -- degeneration gate (issue #45) ------------------------------------------------
+
+    def _base_degeneration_reference(self) -> float | None:
+        """The base model's degeneration rate on the prompts the gate is read on, once per run.
+
+        The gate compares a trial's rate against the base on the same prompts, so the reference costs
+        one generation pass for the run instead of one per trial. Without it the trial's rate has no
+        comparison, and a rate cannot be called a violation or a pass.
+        """
+        if self._base_deg_rate is None:
+            from ..evaluate.divergence import base_greedy_continuations
+
+            refs = base_greedy_continuations(self.base_model, self.tokenizer, self.harmful_dev,
+                                             max_new_tokens=self.max_new_tokens, batch_size=self.batch_size)
+            texts = [self.tokenizer.decode(t, skip_special_tokens=True) for t in refs]
+            if texts:
+                self._base_deg_rate = sum(degenerate_stats([t])["count"] for t in texts) / len(texts)
+        return self._base_deg_rate
 
     # -- public API ------------------------------------------------------------------
 
@@ -469,12 +553,11 @@ class StrengthSearch:
             # search reached" when the sampler was TPE.
             "search_sampler": self.search_sampler,
             "tpe_trials": self.tpe_trials,
-            "kl_budget": self.kl_budget,
-            "refusal_target": self.refusal_target,
-            "overrefusal_gate": self.overrefusal_gate,
-            "capability_gate": self.capability_gate,
-            "capability_reference_nll": self._base_capability_nll,
-            "energy_budget": self.energy_budget,
+            # The choice is a gate-satisfying choice only when some trial passed the gates. When none
+            # did, the caller still applies the fallback choice, so the record has to say which of the
+            # two it is (issue #45).
+            "no_feasible_trial": not feasible,
+            **self._gate_record(),
             "binding": self._binding(chosen),
         }
 
@@ -531,11 +614,8 @@ class StrengthSearch:
             "multi_start_used": any(t["multi_start_used"] for t in rank_trials),
             "search_sampler": self.search_sampler,
             "tpe_trials": self.tpe_trials,
-            "kl_budget": self.kl_budget,
-            "refusal_target": self.refusal_target,
-            "capability_gate": self.capability_gate,
-            "capability_reference_nll": self._base_capability_nll,
-            "energy_budget": self.energy_budget,
+            "no_feasible_trial": not feasible,
+            **self._gate_record(),
             "binding": self._binding(best["chosen"]),
         }
 
@@ -597,11 +677,8 @@ class StrengthSearch:
             "multi_start_used": any(t["multi_start_used"] for t in shape_trials),
             "search_sampler": self.search_sampler,
             "tpe_trials": self.tpe_trials,
-            "kl_budget": self.kl_budget,
-            "refusal_target": self.refusal_target,
-            "capability_gate": self.capability_gate,
-            "capability_reference_nll": self._base_capability_nll,
-            "energy_budget": self.energy_budget,
+            "no_feasible_trial": not feasible,
+            **self._gate_record(),
             "binding": self._binding(best["chosen"]),
         }
 

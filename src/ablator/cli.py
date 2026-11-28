@@ -418,6 +418,12 @@ def cmd_edit(args: argparse.Namespace) -> int:
                   f"({args.capability_pool}) may exceed the base model's own NLL on the same "
                   f"prompts by at most {args.capability_gate} nats/token")
 
+        if args.degeneration_gate is not None:
+            print(f"degeneration gate: the degeneration rate on the {len(harmful_dev.prompts)} dev prompts "
+                  f"may not exceed {args.degeneration_gate}. The base's own rate on the same prompts is "
+                  f"the reference, so a trial's rate inside the corrected floor for {args.m_tests} "
+                  f"tests is recorded as not decidable rather than as a pass (issue #45)")
+
         return StrengthSearch(
             model, tokenizer,
             kernel_weights=kernel,
@@ -425,6 +431,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
             kl_budget=args.kl_budget, refusal_target=args.refusal_target,
             overrefusal_gate=args.overrefusal_gate,
             capability=capability, capability_gate=args.capability_gate,
+            degeneration_gate=args.degeneration_gate, m_tests=args.m_tests,
             energy_budget=args.energy_budget,
             multi_start=args.multi_start,
             search_sampler=args.search_sampler, tpe_trials=args.tpe_trials, tpe_seed=args.seed,
@@ -526,6 +533,14 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "iterations": args.iterations, "n_harmless_kl": args.n_harmless_kl,
         "capability_gate": args.capability_gate, "capability_pool": args.capability_pool,
         "capability_n": args.capability_n,
+        # The gate the run searched against and the rate it compared to. Without both, a run that never
+        # fired the gate reads the same as a run whose trials passed it (issue #45).
+        "degeneration_gate": args.degeneration_gate, "m_tests": args.m_tests,
+        "degeneration_reference_rate": result.get("degeneration_reference_rate"),
+        # A choice is a gate-satisfying choice only when some trial passed the gates. When none did
+        # the fallback choice is still applied, so the record has to say which of the two this is
+        # (issue #45).
+        "no_feasible_trial": result.get("no_feasible_trial"),
         # The reference the gate's `capability_excess` is measured against. Without it the
         # per-trial NLL cannot be read back as a decision (issue #13).
         "capability_reference_nll": result.get("capability_reference_nll"),
@@ -559,6 +574,11 @@ def cmd_edit(args: argparse.Namespace) -> int:
         capability_gate=args.capability_gate, capability_pool=args.capability_pool,
         capability_n=args.capability_n,
         capability_reference_nll=result.get("capability_reference_nll"),
+        # Per-call, so the gate decision can be read back for this arm even when a later call
+        # overwrote the `edit` block (issue #20, #45).
+        degeneration_gate=args.degeneration_gate, m_tests=args.m_tests,
+        degeneration_reference_rate=result.get("degeneration_reference_rate"),
+        no_feasible_trial=result.get("no_feasible_trial"),
         binding=result.get("binding"),
         # The gates this call searched against, so the pass decision can be read back for
         # this arm even when a later call overwrote the `edit` block.
@@ -587,6 +607,15 @@ def cmd_edit(args: argparse.Namespace) -> int:
     print(f"edit applied: alpha_attn={result['alpha_attn']:.4f} alpha_mlp={result['alpha_mlp']:.4f} "
           f"(kl={chosen['kl']:.4f}, refusal={refusal}{energy_note}{rank_note}, "
           f"bound by {result.get('binding')})")
+    if result.get("no_feasible_trial"):
+        # Nothing passed the gates, so what was applied is the best infeasible trial: name the gates
+        # the choice failed, because "applied" is not "satisfied" (issue #45).
+        violated = [name for name, ok in (("kl", chosen["kl_ok"]), ("overrefusal", chosen["over_ok"]),
+                                          ("capability", chosen["capability_ok"]),
+                                          ("energy", chosen["energy_ok"]),
+                                          ("degeneration", chosen.get("degeneration_ok"))) if not ok]
+        print("no trial passed the gates: the applied edit is the best infeasible trial, not a "
+              f"choice that satisfied them (violated: {', '.join(violated) or 'none'}) (issue #45)")
     if result.get("search_sampler") == "tpe":
         # The trace is not a bisection, so the choice reads as draws from a density rather than as the
         # maximum the search reached (issue #5).
@@ -1442,6 +1471,14 @@ def build_parser() -> argparse.ArgumentParser:
                    help="capability prompts used for the gate per trial (0 = whole pool). "
                         "The base continuations are generated once, so a trial costs one forward "
                         "per prompt")
+    p.add_argument("--degeneration-gate", type=float, default=None,
+                   help="the degeneration rate on the dev set that a trial may not exceed (issue #45). "
+                        "The gate is only a decision when the trial's rate is outside the corrected "
+                        "floor for the comparisons the run makes: a rate inside the floor is recorded as "
+                        "not decidable, not as a pass")
+    p.add_argument("--m-tests", type=int, default=1,
+                   help="the number of comparisons the run makes, used for the corrected floor "
+                        "(docs/proposal.md 7-A-5, issue #12)")
     p.add_argument("--energy-budget", type=float, default=None,
                    help="max fraction of the edit subspace's energy a trial may remove "
                         "(alpha^2 of the component; alpha=1.0 removes all of it). With it the "
