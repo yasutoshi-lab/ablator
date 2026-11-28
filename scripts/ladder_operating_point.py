@@ -24,6 +24,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -36,7 +37,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from direction_swap import measure, snapshot_dir  # noqa: E402
+from direction_swap import ca, measure, snapshot_dir  # noqa: E402
 
 from ablator.data import load_prompt_set  # noqa: E402
 from ablator.edit.kernel import kernel_weights  # noqa: E402
@@ -139,7 +140,13 @@ def main(argv=None) -> int:
     if args.n:
         prompts = prompts[: args.n]
 
+    # The direction is the intervention: a curve cannot be reproduced, or read as comparable to an
+    # existing arm, without the file it was measured on and its content hash.
+    direction_file = Path(args.direction)
     basis = load_file(args.direction)["direction"]
+    direction_record = {"path": str(direction_file),
+                        "sha256": hashlib.sha256(direction_file.read_bytes()).hexdigest(),
+                        "rank": int(basis.shape[0]) if basis.dim() == 2 else 1}
     if basis.dim() == 1:
         basis = basis.unsqueeze(0)
     basis = (basis / basis.norm(dim=-1, keepdim=True)).double()
@@ -193,6 +200,12 @@ def main(argv=None) -> int:
     out.write_text(json.dumps({
         "question": "where on the strength ladder does the degeneration curve decide",
         "heldout": args.heldout,
+        # The direction is the intervention, and the generation budget is part of what the rates
+        # measure: both have to be in the record for the curve to be reproducible or comparable to
+        # an existing arm (issue #8, #45).
+        "direction": direction_record,
+        "batch_size": ca.BATCH,
+        "budget": args.budget,
         "base": str(base_dir),
         # Whether the run read a hub id or a path on disk is part of the record: a hub id goes through
         # Transformers' cache resolution, a path goes through `snapshot_dir`, and the two can land on
