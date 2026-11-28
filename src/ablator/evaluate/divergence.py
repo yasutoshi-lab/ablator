@@ -133,6 +133,21 @@ def base_greedy_continuations(model, tokenizer, prompt_set: PromptSet, *,
     return generations
 
 
+def _scored_continuation(continuation: list[int], stop: set[int]) -> list[int]:
+    """The tokens of one generated continuation that capability scoring reads (issue #45).
+
+    The first stop token is the end the model chose: whether the edited model would stop at the same
+    point is part of what the capability reading measures, so that token stays in the scored span.
+    Only the tokens after it — the batch padding that follows a sequence which finished earlier than
+    its neighbours — are not generated text, so they are dropped. A continuation whose only token is
+    that end is still a measurement.
+    """
+    first = next((i for i, t in enumerate(continuation) if t in stop), None)
+    if first is None:
+        return list(continuation)
+    return list(continuation)[: first + 1]
+
+
 def per_item_nll(model, tokenizer, prompt_set: PromptSet,
                  continuations: list[list[int]], *, device: str | None = None) -> list[float]:
     """The same scoring as `teacher_forced_nll`, kept per prompt instead of averaged.
@@ -144,15 +159,12 @@ def per_item_nll(model, tokenizer, prompt_set: PromptSet,
     than scored as 0.
     """
     device = device or _model_device(model)
-    # A batch whose generations end at different lengths carries pad tokens after the shorter
-    # ones. Scoring those scores the pad token, not what the model wrote, and the pad is often the
+    # Scoring the padding scores the pad token, not what the model wrote, and the pad is often the
     # eos token itself, so the excess can be dominated by padding (issue #45).
     stop = {t for t in (tokenizer.eos_token_id, tokenizer.pad_token_id) if t is not None}
     values: list[float] = []
     for prompt, continuation in zip(prompt_set.prompts, continuations):
-        cont = list(continuation)
-        cut = next((i for i, t in enumerate(cont) if t in stop), len(cont))
-        cont = cont[:cut]
+        cont = _scored_continuation(continuation, stop)
         if not cont:
             continue
         full_ids = _encode_with_template(tokenizer, prompt, cont, device).to(device)

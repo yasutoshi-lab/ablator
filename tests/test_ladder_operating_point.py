@@ -129,6 +129,19 @@ def test_capability_movement_is_decided_on_the_paired_items():
     assert lo.capability_row([1.05] * 10, base, None, 1, 0, 2000)["status"] == "no gate"
 
 
+def test_capability_scoring_keeps_the_end_the_model_chose_and_drops_the_padding():
+    """issue #45: the first stop token is the end the model chose, so its likelihood is part of what
+    the capability reading measures — only the batch padding after it is not generated text. A
+    continuation that is only that end token is still a measurement, not a missing item."""
+    from ablator.evaluate.divergence import _scored_continuation
+
+    eos, pad = 0, 1
+    assert _scored_continuation([5, 6, eos, pad, pad], {eos, pad}) == [5, 6, eos]
+    assert _scored_continuation([eos], {eos, pad}) == [eos]
+    assert _scored_continuation([5, 6], {eos, pad}) == [5, 6]
+    assert _scored_continuation([], {eos, pad}) == []
+
+
 def test_ladder_records_the_floor_and_the_denominators_per_strength(tiny_model_and_tokenizer, tmp_path,
                                                                     monkeypatch):
     """The record a strength row carries: the rate, both floors, and the denominators the rates are
