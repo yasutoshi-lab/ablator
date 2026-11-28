@@ -45,26 +45,30 @@ CITE_TAIL = r"/[^\s`'\)\]\",]+"
 CITE_PATTERN = re.compile(r"(?:runs|reports)" + CITE_TAIL)
 
 
-def run_root_name(run_dir: Path | None = None, cited_first: str | None = None) -> str:
-    """The name the run layout starts with, which is `runs` by default.
+def run_root_names(run_dir: Path | None = None, cited_first: str | None = None) -> set[str]:
+    """The names a citation's first component can be: the run layout's root, as the run dir names it.
 
     A sweep can point `--runs-root` at another directory, and its summary records the paths under that
-    directory, so a citation beginning with that name is the same record as one beginning with `runs/`.
-    The name is read from the run dir itself, which is the layout the harness wrote (issue #49).
+    name, so a citation beginning with it names the same record as one beginning with `runs/`. A model id
+    can hold a `/`, so the layout is not a fixed depth: the name is read both from the run dir's first
+    component and from the depth the layout assumes (issue #49).
     """
+    names = {"runs"}
     parts = Path(run_dir).parts if run_dir is not None else ()
-    if cited_first and cited_first in parts:
-        return cited_first
-    if "runs" in parts:
-        return "runs"
-    return parts[-3] if len(parts) >= 3 else "runs"
+    if parts:
+        names.add(parts[0])
+        if len(parts) >= 3:
+            names.add(parts[-3])
+    if cited_first:
+        names.add(cited_first)
+    return names
 
 
 def citation_pattern(run_dir: Path | None = None) -> re.Pattern[str]:
-    """The pattern that reads a report's citations, with the run layout name the run dir holds."""
+    """The pattern that reads a report's citations, with the run layout names the run dir can hold."""
     if run_dir is None:
         return CITE_PATTERN
-    roots = sorted({run_root_name(run_dir), "reports"})
+    roots = sorted(run_root_names(run_dir) | {"reports"})
     return re.compile("(?:%s)%s" % ("|".join(re.escape(r) for r in roots), CITE_TAIL))
 
 
@@ -160,9 +164,15 @@ def citation_root(cited: str, repo_root: Path, run_dir: Path | None = None) -> P
     """
     parts = PurePosixPath(cited).parts
     run_parts = Path(run_dir).parts if run_dir is not None else ()
-    root = run_root_name(run_dir, parts[0] if parts else None)
-    if parts and parts[0] == root and root in run_parts:
-        return Path(*run_parts[:run_parts.index(root)])
+    if parts and parts[0] == "reports":
+        return Path(repo_root)
+    n = len(parts)
+    # The citation is the run path as it was recorded, so it aligns with the trailing components of the run
+    # dir's own path; a model id can hold a `/`, so the layout is not read at a fixed depth (issue #49).
+    if run_parts and n and len(run_parts) >= n and tuple(run_parts[-n:]) == parts:
+        return Path(*run_parts[:len(run_parts) - n])
+    if parts and parts[0] in run_parts:
+        return Path(*run_parts[:run_parts.index(parts[0])])
     return Path(repo_root)
 
 
@@ -183,8 +193,7 @@ def reconstructible_inputs(cited: str, root: Path, run_dir: Path | None = None) 
     kind = record_part(cited)
     if kind is None and "artifacts" in parts:
         kind = "weight_artifact"
-    if parts[:1] != (run_root_name(run_dir, parts[0] if parts else None),) or not str(
-            RECORD_PARTS.get(kind, "")).startswith("reconstructible"):
+    if not parts or parts[0] == "reports" or not str(RECORD_PARTS.get(kind, "")).startswith("reconstructible"):
         return False
     candidates = []
     if run_dir is not None and cites_run(cited, run_dir):
@@ -233,8 +242,20 @@ def cites_run(cited: str, run_dir: Path) -> bool:
     run_parts = Path(run_dir).parts
     if parts == run_parts:
         return True
-    root = run_root_name(run_dir, parts[0] if parts else None)
-    needle = run_parts[run_parts.index(root):] if root in run_parts else run_parts
+    if not parts:
+        return False
+    n = len(parts)
+    # The citation is the run path as it was recorded: the same components read from the run root, which is
+    # where the run dir's own path starts on the machine that ran it. A model id can hold a `/`, so the
+    # layout is not read at a fixed depth (issue #49).
+    if n <= len(run_parts) and tuple(run_parts[-n:]) == parts:
+        return True
+    # A run root name that the run dir's own path holds can be aligned to; a citation whose first component
+    # is a root the run dir does not hold (a `reports/` card, or another machine's run root) cannot be, so
+    # it is read at the depth the layout assumes (issue #49).
+    root = run_root_names(run_dir)
+    needle = (run_parts[run_parts.index(parts[0]):] if parts[0] in root and parts[0] in run_parts
+              else run_parts[max(len(run_parts) - 3, 0):])
     return parts == needle or parts[:len(needle)] == needle
 
 
@@ -378,9 +399,13 @@ def check_overwrite(run_dir: Path, reports_dir: Path, event: str, arm: str | Non
         # (issue #49). The history is read across the run's eval events: a fully resumed call records no
         # section, so reading only the last event would let a later recomputation replace an earlier
         # measurement. When the caller names no sections, every write is read as the recorded measurement.
-        recorded_sections = {s for e in events for s in ((e.get("details") or {}).get("sections") or [])}
+        sections_by_event = [(e.get("details") or {}).get("sections") for e in events]
+        # An event that names no sections has unknown coverage: it may have measured a section a later event
+        # did not, so a later list cannot be read as the whole record (issue #49).
+        recorded = {s for lst in sections_by_event if lst is not None for s in lst}
         candidates = list(sections) if sections else list(writes or [])
-        hits = candidates if not recorded_sections else [c for c in candidates if c in recorded_sections]
+        hits = candidates if any(lst is None for lst in sections_by_event) or not recorded else [
+            c for c in candidates if c in recorded]
         if hits:
             arm_of_record = held[0]["arm"]
             replaced.append(f"the recorded {event} measurement"
@@ -436,9 +461,11 @@ def generation_cost(run_dir: Path, tokenizer=None, cost_per_million_tokens: floa
     are read: the per-arm label jsonl `compare_arms.py --save-responses` writes, and the pair record
     `eval/paired/pairs.jsonl` the eval path writes, which carries both arms' generations in one row. A
     pair record is already a pair, so its measured total is the cost; a single arm's record is doubled to
-    its measured mean. A run that kept neither is reported as unmeasured instead of zero. A price is
-    attached only when a unit price is given, because the cost of a generation is not a property of the
-    run.
+    its measured mean. A run that kept neither is reported as unmeasured instead of zero. A record whose
+    lines do not parse — the half a generation leaves when it is interrupted — is named as malformed rather
+    than raising, because this is read after the measurements are done and cannot abort the record the run
+    writes (issue #49). A price is attached only when a unit price is given, because the cost of a
+    generation is not a property of the run.
     """
     run_dir = Path(run_dir)
     records: dict[str, dict[str, Any]] = {}
@@ -449,8 +476,29 @@ def generation_cost(run_dir: Path, tokenizer=None, cost_per_million_tokens: floa
         kind = record_part(str(path.relative_to(run_dir)))
         if kind not in ("response_labels", "judge_output"):
             continue
-        rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        rows: list[dict] = []
+        malformed = 0
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                # An interrupted generation leaves a truncated last line. The estimate is read after the
+                # measurements are done, so a half-written record cannot abort the record this run writes;
+                # it is named instead (issue #49).
+                malformed += 1
+                continue
+            if isinstance(row, dict):
+                rows.append(row)
+            else:
+                malformed += 1
         if not rows:
+            if malformed:
+                record = str(path.relative_to(run_dir))
+                records[path.name] = {"record": record, "kind": kind, "n_prompts": 0, "arms": {},
+                                      "malformed_records": malformed}
+                prompt_sets[record] = set()
             continue
         fields = [f for f in ("response", "base", "edited") if f in rows[0]]
         if not fields:
@@ -458,6 +506,8 @@ def generation_cost(run_dir: Path, tokenizer=None, cost_per_million_tokens: floa
         prompts = {r.get("prompt") for r in rows}
         entry = {"record": str(path.relative_to(run_dir)), "kind": kind,
                  "n_prompts": len(prompts), "arms": {}}
+        if malformed:
+            entry["malformed_records"] = malformed
         prompt_sets[entry["record"]] = prompts
         for field in fields:
             arm = path.name.split("__")[0] if field == "response" else field

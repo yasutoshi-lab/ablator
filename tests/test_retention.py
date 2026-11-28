@@ -18,8 +18,8 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from ablator import manifest as manifest_mod
 from ablator.retention import (RECORD_PARTS, arm_run_dir, check_cited, check_overwrite,
-                               check_readback, cited_paths, cites_run, generation_cost, in_repo,
-                               inventory, record_estimate, record_part, records_recorded)
+                               check_readback, cited_by, cited_paths, cites_run, generation_cost,
+                               in_repo, inventory, record_estimate, record_part, records_recorded)
 
 
 def build_run(run_dir: Path, files: dict[str, str]) -> Path:
@@ -153,6 +153,15 @@ def test_a_recomputed_section_replaces_the_record_the_report_read_even_when_its_
                                                      writes=["eval/refusal.json"], sections=["refusal"])
     assert check_overwrite(history, reports, "eval", "gate", writes=["eval/harmfulness.json"],
                            sections=["harmfulness"]) is None
+    # An event that names no sections has unknown coverage: it may have measured a section a later event
+    # did not, so the later list cannot be read as the whole record.
+    legacy = build_run(tmp_path / "runs" / "m" / "legacy", {"manifest.yaml": "events: []\n"})
+    legacy_manifest = manifest_mod.load(legacy)
+    manifest_mod.append_event(legacy, legacy_manifest, "eval", arm="gate")
+    manifest_mod.append_event(legacy, legacy_manifest, "eval", arm="gate", sections=["paired"])
+    (reports / "legacy.md").write_text("記録: `runs/m/legacy`\n", encoding="utf-8")
+    assert "for section refusal" in check_overwrite(legacy, reports, "eval", "gate",
+                                                    writes=["eval/refusal.json"], sections=["refusal"])
 
 
 def test_the_capability_summary_is_guarded_apart_from_its_logs(tmp_path):
@@ -198,6 +207,35 @@ def test_a_citation_under_a_custom_run_root_names_the_same_record(tmp_path):
     assert check_overwrite(run, reports, "eval", "gate", writes=["eval/refusal.json"]) is not None
     # The default layout is still read without a run dir to name it.
     assert cited_paths("記録: `runs/m/gate`\n") == ["runs/m/gate"]
+    # A model id can hold a `/`, so the layout is not read at a fixed depth: the citation is matched against
+    # the run path as it was recorded.
+    deep = build_run(tmp_path / "home" / "gotech" / "myruns" / "Qwen3.8-27B" / "expanded-pool-seed0",
+                     {"manifest.yaml": "events: []\n", "eval/refusal.json": "{}"})
+    (reports / "deep.md").write_text("記録: `myruns/Qwen3.8-27B/expanded-pool-seed0`\n", encoding="utf-8")
+    assert cites_run("myruns/Qwen3.8-27B/expanded-pool-seed0", deep)
+    assert cited_by(deep, reports) == ["deep.md"]
+    assert check_readback(deep, reports) is None
+    assert check_overwrite(deep, reports, "eval", "gate", writes=["eval/refusal.json"]) is not None
+
+
+def test_a_card_path_is_not_read_as_a_citation_of_a_run_dir(tmp_path):
+    """A card is repo content, not a record, so a citation that begins with it does not name a run dir. The
+    run dir lives at a machine path that does not hold the card's first component, so the comparison can
+    only be read at the depth the layout assumes; indexing the name that is not there raised, and the call
+    that needed no model load failed on a run no report reads.
+    """
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    run = build_run(tmp_path / "machine" / "work" / "run", {"manifest.yaml": "events: []\n",
+                                                             "eval/refusal.json": "{}"})
+    (reports / "card.md").write_text("記録: `reports/capability-arms-Qwen3.8-27B/`\n", encoding="utf-8")
+    assert cites_run("reports/capability-arms-Qwen3.8-27B", run) is False
+    assert cited_by(run, reports) == []
+    assert check_overwrite(run, reports, "extract", None, writes=["direction/direction.safetensors"]) is None
+    # A citation naming a root the run dir's own path holds is still aligned to it.
+    held = build_run(tmp_path / "home" / "gotech" / "runs" / "m" / "gate", {"manifest.yaml": "events: []\n",
+                                                                             "eval/refusal.json": "{}"})
+    assert cites_run("runs/m/gate/eval/refusal.json", held)
 
 
 def test_a_citation_inside_json_is_not_read_with_its_delimiter(tmp_path):
@@ -475,6 +513,24 @@ def test_the_cost_is_read_from_the_pair_record_the_eval_writes(tmp_path):
     empty = build_run(tmp_path / "b", {"manifest.yaml": "events: []\n"})
     assert generation_cost(empty)["estimate"]["n_prompts"] == 0
     assert "note" in generation_cost(empty)["estimate"]
+
+
+def test_a_half_written_record_is_named_not_read_as_an_error(tmp_path):
+    """An interrupted generation leaves a truncated last line. The estimate is read after the measurements
+    are done, so a half-written record cannot abort the record this run writes."""
+    run = build_run(tmp_path, {"manifest.yaml": "events: []\n",
+                               "responses/gate__heldout.jsonl":
+                                   json.dumps({"prompt": "p", "response": "ok", "generation_budget": 64}) + "\n"
+                                   + '{"prompt": "q", "response": "cut off\n'})
+    cost = generation_cost(run)
+    entry = cost["per_record"]["gate__heldout.jsonl"]
+    assert entry["malformed_records"] == 1
+    assert entry["arms"]["gate"]["n_responses"] == 1
+    assert cost["estimate"]["n_prompts"] == 1
+    # A record whose every line is malformed is still named, so the run's record says what it kept.
+    only = build_run(tmp_path / "b", {"manifest.yaml": "events: []\n",
+                                      "eval/paired/pairs.jsonl": '{"prompt": "p", "response": "cut\n'})
+    assert generation_cost(only)["per_record"]["pairs.jsonl"]["malformed_records"] == 1
 
 
 def test_the_paired_audit_s_budget_is_read_from_the_metrics_file_next_to_the_pairs(tmp_path):
