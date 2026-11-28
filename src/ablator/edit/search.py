@@ -382,7 +382,8 @@ class StrengthSearch:
         `chosen`, the alpha pool holds the trials themselves."""
         return candidate.get("chosen", candidate)
 
-    def _gate_record(self, candidates: list[dict] | None = None, chosen: dict | None = None) -> dict:
+    def _gate_record(self, candidates: list[dict] | None = None, chosen: dict | None = None,
+                     tie_key=None) -> dict:
         """The gates the run searched against, with the references their decisions are read
         against, so a run that never fired a gate reads differently from a run whose trials passed
         it (issue #13, #45). Every search mode returns this, not only the alpha search: the
@@ -396,6 +397,11 @@ class StrengthSearch:
         gates made. `candidates` is the whole set the selection ran over, not the feasible subset:
         reading it on the feasible subset would count nobody as excluded, because the gate's own
         exclusions are already out of that subset.
+
+        The counterfactual applies the same selection rule the run used — including the tie-break the
+        rank and shape searches fall back to — and reads each candidate's own best trial without the
+        gate. The trial recorded under the gate is not necessarily the one that would have won without
+        it, so comparing against that trial would credit the gate with a choice it did not make.
         """
         out = {
             "kl_budget": self.kl_budget,
@@ -413,33 +419,50 @@ class StrengthSearch:
         if self.capability_gate is None or self.capability is None:
             return out
 
-        from ..evaluate.stats import mean_se
+        from ..evaluate.stats import mean_se, weighted_mean_se
 
-        # The ratio is read off the SE the record carries, so the record's two numbers agree.
-        se = round(mean_se([loss for loss, _ in self._capability_values()]), 6)
-        out["capability_reference_se"] = se
-        out["capability_gate_over_reference_se"] = (round(self.capability_gate / se, 6) if se > 0 else None)
+        pairs = self._capability_values()
+        # The gate constrains the token-weighted mean, so the scale it can be read against is the SE of
+        # that mean: a prompt that generated more text carries more of it. The unweighted SE over the
+        # per-prompt losses is a different statistic, so it is recorded as itself and not as the gate's
+        # scale (issue #46). The ratio is read off the SE the record carries, so the record's two
+        # numbers agree.
+        gate_se = round(weighted_mean_se(pairs), 6)
+        out["capability_gate_aggregate"] = "token-weighted mean over scored tokens"
+        out["capability_reference_se"] = gate_se
+        out["capability_gate_over_reference_se"] = (round(self.capability_gate / gate_se, 6)
+                                                     if gate_se > 0 else None)
+        out["capability_reference_item_se"] = round(mean_se([loss for loss, _ in pairs]), 6)
 
-        def other_ok(candidate: dict) -> bool:
-            c = self._trial_of(candidate)
-            return bool(c["kl_ok"] and c["over_ok"] and c["energy_ok"]
-                        and (self.degeneration_gate is None or c["degeneration_ok"]))
+        def other_ok(trial: dict) -> bool:
+            return bool(trial["kl_ok"] and trial["over_ok"] and trial["energy_ok"]
+                        and (self.degeneration_gate is None or trial["degeneration_ok"]))
+
+        def inner_best(candidate: dict) -> dict | None:
+            """The candidate's own best trial under every gate but the capability one: the trial
+            recorded as its `chosen` was picked under the capability gate, so it is not what the
+            candidate would have contributed without it."""
+            trials = [t for t in (candidate.get("trials") or [candidate]) if other_ok(t)]
+            return min(trials, key=self._select_key) if trials else None
 
         # The candidates the capability gate removed from the pool: those that would have been eligible
         # under every other gate. A candidate that was already out for another reason is not the gate's
         # doing, so counting the whole trace would credit the gate with a decision it did not make.
-        others = [t for t in (candidates or []) if other_ok(t)]
+        eligible = [c for c in (candidates or []) if inner_best(c)]
         out["capability_gate_excluded_candidates"] = sum(
-            1 for t in others if not self._trial_of(t)["capability_ok"])
-        without = min(others, key=lambda t: self._select_key(self._trial_of(t))) if others else None
+            1 for c in eligible if not inner_best(c)["capability_ok"])
+
+        without = None
+        if eligible:
+            without = (min(eligible, key=lambda c: self._select_key(inner_best(c))) if tie_key is None
+                       else self._margin_decision(eligible, inner_best, tie_key, len(eligible))["picked"])
+        picked = inner_best(without) if without is not None else None
         out["capability_choice_without_gate"] = (
-            {"alpha_attn": self._trial_of(without)["alpha_attn"],
-             "alpha_mlp": self._trial_of(without)["alpha_mlp"],
-             "capability_excess": self._trial_of(without)["capability_excess"]} if without else None)
+            {"alpha_attn": picked["alpha_attn"], "alpha_mlp": picked["alpha_mlp"],
+             "capability_excess": picked["capability_excess"]} if picked else None)
         # The gate is binding only when it changed the choice: a run whose every candidate satisfied
         # it reads as a run that made no decision on it, whatever the choice looks like.
-        out["capability_gate_binding"] = bool(without is not None and chosen is not None
-                                             and self._trial_of(without) is not chosen)
+        out["capability_gate_binding"] = bool(picked is not None and chosen is not None and picked is not chosen)
         return out
 
     def _binding(self, chosen: dict) -> str:

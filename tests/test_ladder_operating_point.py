@@ -155,6 +155,15 @@ def test_capability_scoring_keeps_the_end_the_model_chose_and_drops_the_padding(
     assert _scored_continuation([], {eos, pad}) == []
 
 
+def test_the_capability_gate_is_recorded_with_the_scale_it_is_read_against():
+    """issue #46: a gate on a mean has no scale until the mean's SE is known. A run that scored items
+    without setting a gate has no decision to read against a scale, so the ratio is null rather than a
+    division by a threshold the run never set."""
+    assert lo.gate_scale(0.06, 0.002) == 30.0
+    assert lo.gate_scale(None, 0.002) is None
+    assert lo.gate_scale(0.06, 0) is None
+
+
 def test_ladder_records_the_floor_and_the_denominators_per_strength(tiny_model_and_tokenizer, tmp_path,
                                                                     monkeypatch):
     """The record a strength row carries: the rate, both floors, and the denominators the rates are
@@ -256,9 +265,28 @@ def test_ladder_records_the_capability_reading_on_the_same_items(tiny_model_and_
     # The scale the gate was read against (issue #46): the gate is a budget on a mean of four per-item
     # scores, so the record carries the SE of that mean and how many SEs the gate is wide. The tiny
     # fixture's items are not all equal, so the SE is not zero and the ratio is computable.
+    # The aggregate the record says it read the decision on, and the scale that aggregate has
+    # (issue #46): the SE is the scale of the quantity the gate constrains, not of some other mean.
     se = record["capability"]["reference_se"]
     assert se is not None and se > 0
-    assert record["capability"]["gate_over_reference_se"] == round(0.06 / se, 6)
+    assert record["capability"]["aggregate"] == "per-item mean"
+    assert record["capability"]["gate_over_reference_se"] == lo.gate_scale(0.06, se)
+
+    # A run that scored the same items without setting a gate still writes its record: the ratio is
+    # null, not a division by a threshold the run never set, and the rows report the movement without
+    # a decision (issue #46).
+    argv = ["--base", str(tiny_model_and_tokenizer), "--direction", str(direction),
+           "--strengths", "1.0,2.0", "--heldout", "pool_en", "--n", "400", "--budget", "8",
+           "--degeneration-gate", "0.02", "--capability-pool", "pool_en", "--capability-n", "4",
+           "--seed", "0", "--device", "cpu"]
+    seen[0] = 0  # the same counts decide the same rows on the second run
+    out2 = tmp_path / "ladder_no_gate.json"
+    assert lo.main(argv + ["--out", str(out2)]) == 0
+    record2 = json.loads(out2.read_text(encoding="utf-8"))
+    assert record2["capability"]["gate"] is None and record2["capability"]["gate_over_reference_se"] is None
+    assert all(r["capability"]["status"] == "no gate" and r["capability"]["margin"] is None
+               for r in record2["rows"])
+    assert record2["operating_point"]["readings"] == ["degeneration"]
     rows = record["rows"]
     assert all(r["capability"]["margin"] == round(r["capability"]["excess"] - 0.06, 6) for r in rows)
     # The base row is scored against its own items: the difference is exactly 0, so no movement is

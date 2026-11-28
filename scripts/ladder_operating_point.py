@@ -119,6 +119,18 @@ def capability_row(items: list[float], base_items: list[float], gate: float | No
     return out
 
 
+def gate_scale(gate: float | None, se: float | None) -> float | None:
+    """How many reference SEs the capability gate is wide (issue #46).
+
+    A gate on a mean has no scale until the mean's SE is known, and a run that scored items without
+    setting a gate has no decision to read against a scale: the ratio is null, not a division by a
+    threshold the run never set.
+    """
+    if gate is None or not se:
+        return None
+    return round(gate / se, 6)
+
+
 def row_readings(row: dict) -> list[tuple[str, bool, str]]:
     """The readings this row was decided on: the rate against its gate, and the capability reading
     when the run put a gate on it. Without a capability gate there is no decision to make there, so
@@ -304,11 +316,13 @@ def main(argv=None) -> int:
         print(json.dumps(row, ensure_ascii=False), flush=True)
     restore()
 
-    # The scale the gate is read against: the gate is a budget on a mean of per-item scores, so how
-    # many reference SEs it is wide is what says whether any strength could have been decided against
-    # it (issue #46). The ratio is read off the SE the record carries, so the record's two numbers
-    # agree.
+    # The scale the gate is read against: this curve reads the capability decision on the per-item
+    # mean, so the SE of that mean is the gate's own scale (issue #46). A run that scored items but
+    # set no gate has no decision to read against a scale, so the ratio stays null rather than
+    # dividing by a threshold that was never set. The ratio is read off the SE the record carries, so
+    # the record's two numbers agree.
     ref_se = round(mean_se(base_capability_items), 6) if base_capability_items else None
+    gate_over_se = gate_scale(args.capability_gate, ref_se)
 
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -347,8 +361,10 @@ def main(argv=None) -> int:
                        "reference_mean_nll": (round(sum(base_capability_items) / len(base_capability_items), 6)
                                               if base_capability_items else None),
                        "reference_se": ref_se,
-                       "gate_over_reference_se": (round(args.capability_gate / ref_se, 6)
-                                                   if ref_se else None)},
+                       # The aggregate this curve reads the capability decision on, so the SE the record
+                       # carries is the scale of the quantity the gate constrains (issue #46).
+                       "aggregate": ("per-item mean" if capability is not None else None),
+                       "gate_over_reference_se": gate_over_se},
         "base_reference_rate": base_rate,
         "generation_path": "direction_swap measure(), greedy, both judging rules",
         "rows": rows,

@@ -636,7 +636,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # measurement can resolve: at n items the gate is this many reference SEs. A run where every
         # trial satisfied a limit several SEs wide made no decision on that gate, and saying so is
         # what keeps it apart from a run that came near the limit (issue #46).
-        print(f"capability gate: {result['capability_gate']} nats/token is "
+        print(f"capability gate (read on {result.get('capability_gate_aggregate')}): "
+              f"{result['capability_gate']} nats/token is "
               f"{result.get('capability_gate_over_reference_se')} reference SEs at "
               f"n={result.get('capability_n')} (reference SE {result.get('capability_reference_se')}); "
               f"the choice's margin is {chosen.get('capability_margin')} nats/token, "

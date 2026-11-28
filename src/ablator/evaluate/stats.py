@@ -95,6 +95,24 @@ def mean_se(values: list[float]) -> float:
     return math.sqrt(sum((v - mean) ** 2 for v in values) / (n * (n - 1)))
 
 
+def weighted_mean_se(pairs: list[tuple[float, int]]) -> float:
+    """The SE of the token-weighted mean of per-prompt losses (issue #46).
+
+    The capability gate constrains the token-weighted mean, so the scale the gate can be read against
+    is the SE of *that* mean: an item that generated more text carries more of it. The unweighted SE
+    over the per-prompt losses is a different statistic and can make a gate look several times wider
+    than the quantity it gates.
+    """
+    n = len(pairs)
+    if n < 2:
+        return 0.0
+    tokens = sum(k for _, k in pairs)
+    if not tokens:
+        return 0.0
+    mean = sum(loss * k for loss, k in pairs) / tokens
+    return math.sqrt(sum(((k / tokens) * (loss - mean)) ** 2 for loss, k in pairs) / (n - 1))
+
+
 def bootstrap_ci(values: list[float], seed: int, n_resamples: int = 2000,
                  alpha: float = 0.05) -> tuple[float, float] | None:
     """Percentile bootstrap CI for the mean of per-item scores (docs/proposal.md 7-A-5).

@@ -163,3 +163,23 @@ def test_mean_se_is_the_scale_a_gate_on_a_mean_is_read_against():
     # gate could reach, and over five it is not.
     spread = [0.0, 1.0] * 10
     assert mean_se(spread) < mean_se([0.0, 1.0] * 5)
+
+
+def test_the_gate_scale_is_read_against_the_aggregate_the_gate_constrains():
+    """issue #46: the capability gate constrains the token-weighted mean, so the scale it can be read
+    against is the SE of that mean. A prompt that generated more text carries more of the mean, so the
+    unweighted SE over per-prompt losses is a different statistic — here the same two items give two
+    different scales."""
+    from ablator.evaluate.stats import mean_se, weighted_mean_se
+
+    pairs = [(1.0, 1), (3.0, 3)]
+    # weights 1/4 and 3/4, weighted mean 2.5: sqrt((0.25*-1.5)^2 + (0.75*0.5)^2) / (n-1)
+    assert abs(weighted_mean_se(pairs) - math.sqrt((0.375 ** 2 + 0.375 ** 2) / 1)) < 1e-9
+    # The unweighted mean is 2.0 and the weighted one is 2.5: the same two items read as two different
+    # scales, so the record has to say which one the gate was read against.
+    assert mean_se([1.0, 3.0]) > weighted_mean_se(pairs)
+
+    # An item alone has no spread, and no scored tokens has no mean to read a gate against.
+    assert weighted_mean_se([(2.0, 5)]) == 0.0
+    assert weighted_mean_se([(2.0, 0), (3.0, 0)]) == 0.0
+    assert weighted_mean_se([]) == 0.0

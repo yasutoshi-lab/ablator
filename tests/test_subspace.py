@@ -343,8 +343,12 @@ def test_capability_gate_records_and_filters(tiny_model_and_tokenizer):
         return bool(t["kl_ok"] and t["over_ok"] and t["energy_ok"] and t["degeneration_ok"])
 
     def read_back(result, gate):
+        # The scale recorded is the SE of the aggregate the gate constrains (issue #46): the unweighted
+        # SE over the per-prompt losses is a different statistic and is recorded as itself.
         se = result["capability_reference_se"]
         assert se > 0 and result["capability_n"] == len(capability.prompts)
+        assert result["capability_gate_aggregate"] == "token-weighted mean over scored tokens"
+        assert result["capability_reference_item_se"] > 0
         assert result["capability_gate_over_reference_se"] == round(gate / se, 6)
         assert all(t["capability_margin"] == round(t["capability_excess"] - gate, 6) for t in result["trace"])
         # The candidates the gate removed are those that would have been eligible under every other
