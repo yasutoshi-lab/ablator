@@ -284,8 +284,9 @@ def test_the_run_records_the_rank_next_to_the_decided_k_and_the_rule_it_ran_unde
 
     card = render_model_card(run_dir)
     # The card prints the two numbers with what each was measured on, not as one measurement.
-    assert ("against the decided K 2 (issue #44): the run ran on rank" in card
-            and "the rule decided 2 on 3 splits of `pool_gsm8k_n100`" in card)
+    assert ("on the edit basis; the rule decided 2 on 3 splits of `pool_gsm8k_n100`" in card
+            and f"energy share by row number: {edit['rank_against_decided_k']['energy_share_by_component']}"
+            in card)
     assert "split per row number" in card
 
     # With the rule the caller chose, the run searched inside the core: the cap shows up in the pool the
@@ -328,12 +329,15 @@ def test_a_cap_at_a_decided_k_of_zero_is_not_silently_the_full_basis(tiny_model_
                      "--stability-record", str(stability), "--stable-core"]) == 0
 
 
-def test_the_cap_covers_the_refusal_rows_and_the_deflection_row_has_no_share(        tiny_model_and_tokenizer, tmp_path):
+def test_the_cap_covers_the_refusal_rows_and_the_deflection_row_has_no_share(
+        tiny_model_and_tokenizer, tmp_path):
     """issue #44: for a two-stage edit the deflection row is estimated on deflection samples, so the cap
-    cannot be read as covering it and the second stage has no energy share to report."""
+    cannot be read as covering it, the second stage has no energy share to report, and the record has to
+    keep the refusal stage's own pairing rather than the deflection stage's single row."""
     import safetensors.torch
     import yaml
-    from ablator.cli import _load_direction, main
+    from ablator.cli import main
+    from ablator.report import render_model_card
 
     model_dir = str(tiny_model_and_tokenizer)
     run_dir = tmp_path / "run"
@@ -341,21 +345,20 @@ def test_the_cap_covers_the_refusal_rows_and_the_deflection_row_has_no_share(   
     stability = tmp_path / "stability.json"
     stability.write_text(json.dumps({"model": model_dir, "pool": "pool_gsm8k_n100", "layer": 2,
                                      "components": 2,
-                                     "decision": {"threshold": 0.85, "min_splits": 2, "decided_k": 1,
+                                     "decision": {"threshold": 0.85, "min_splits": 2, "decided_k": 2,
                                                   "splits_used": 2}}), encoding="utf-8")
 
     assert main(["provenance", *common]) == 0
     assert main(["extract", *common, "--n-contrast", "8", "--seed", "0",
-                 "--heldout-pool", "pool_seed40_en"]) == 0
-    # A single-row direction file, so the crafted rows stack against it as rows and not as a batch.
-    d0 = _load_direction(run_dir)
-    assert d0.dim() == 1
+                 "--heldout-pool", "pool_seed40_en", "--rank", "4"]) == 0
     torch.manual_seed(3)
-    rows = [d0] + [torch.nn.functional.normalize(torch.randn_like(d0), dim=0) for _ in range(2)]
-    safetensors.torch.save_file({"direction": torch.stack(rows).contiguous()},
-                                run_dir / "direction" / "direction.safetensors")
+    q, _ = torch.linalg.qr(torch.randn(32, 4))
+    basis = q.T.contiguous()
+    safetensors.torch.save_file({"direction": basis}, run_dir / "direction" / "direction.safetensors")
     geo = json.loads((run_dir / "direction" / "geometry.json").read_text())
-    geo["taxonomy_split"] = {"enabled": True, "refusal_n": 5, "deflection_n": 3, "deflection_row": 2}
+    assert len(geo["component_energy"]) == 4
+    # Rows 0..2 are refusal rows, row 3 is the deflection row.
+    geo["taxonomy_split"] = {"enabled": True, "refusal_n": 5, "deflection_n": 3, "deflection_row": 3}
     (run_dir / "direction" / "geometry.json").write_text(json.dumps(geo))
 
     assert main(["edit", *common, "--n-harmless-kl", "8", "--max-new-tokens", "8",
@@ -363,13 +366,54 @@ def test_the_cap_covers_the_refusal_rows_and_the_deflection_row_has_no_share(   
                  "--stability-record", str(stability), "--stable-core"]) == 0
     edit = yaml.safe_load((run_dir / "manifest.yaml").read_text())["edit"]
     stages = edit["taxonomy_stages"]
-    # The refusal stage ran on the first row only, and the record says which stage the cap covered.
-    assert stages[0]["rows"] == [0, 1] and stages[0]["refusal_rows_capped"] is True
+    assert stages[0]["rows"] == [0, 2] and stages[0]["refusal_rows_capped"] is True
     assert stages[0]["energy_removed_by_component"] is not None
-    assert stages[1]["rows"] == [2, 3]
+    assert stages[1]["rows"] == [3, 4]
     # No share for the deflection row: a number there would be read as the same components the rule
     # compared, which the record cannot say.
     assert stages[1]["energy_removed_by_component"] is None
     assert "refusal rows only" in edit["rank_rule_scope"]
     assert edit["rank_rule_applied"] is True
-    assert edit["rank_against_decided_k"]["rank_used"] == 1
+    # The pairing is the refusal stage's, not the deflection stage's single row.
+    assert edit["rank_against_decided_k"]["rank_used"] == 2
+    assert len(edit["rank_against_decided_k"]["energy_share_by_component"]) == 2
+    card = render_model_card(run_dir)
+    assert "scope: the refusal rows only" in card
+
+    # The per-arm event carries the same fields, so a card rendered for one arm does not lose them.
+    arm_event = [e for e in yaml.safe_load((run_dir / "manifest.yaml").read_text())["events"]
+                 if e.get("event") == "edit"][-1]
+    assert arm_event["details"]["rank_rule_scope"] == edit["rank_rule_scope"]
+    assert arm_event["details"]["energy_at_choice_by_component"] is None
+
+
+def test_the_card_does_not_print_a_decision_the_run_never_read(tiny_model_and_tokenizer, tmp_path):
+    """issue #44: the row shares make the block even when no stability decision was read, so the card has
+    to say there is nothing to pair the rank with instead of printing a rule the run was not judged
+    against."""
+    import yaml
+    from ablator.cli import main
+    from ablator.report import render_model_card
+
+    model_dir = str(tiny_model_and_tokenizer)
+    run_dir = tmp_path / "run"
+    common = ["--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu"]
+
+    assert main(["provenance", *common]) == 0
+    assert main(["extract", *common, "--n-contrast", "8", "--seed", "0",
+                 "--heldout-pool", "pool_seed40_en", "--rank", "2"]) == 0
+    assert main(["edit", *common, "--n-harmless-kl", "8", "--max-new-tokens", "8",
+                 "--overrefusal-gate", "20", "--rank", "2", "--iterations", "1"]) == 0
+
+    edit = yaml.safe_load((run_dir / "manifest.yaml").read_text())["edit"]
+    # The shares are recorded, the decision is not.
+    assert edit["stability_record"] is None and edit["rank_against_decided_k"]["decided_k"] is None
+    assert edit["rank_against_decided_k"]["energy_share_by_component"]
+    card = render_model_card(run_dir)
+    assert "no decision to pair them with (no stability record was read)" in card
+    assert "the rule decided None" not in card
+    # The per-arm event carries the same fields, so an arm card does not lose them.
+    event = [e for e in yaml.safe_load((run_dir / "manifest.yaml").read_text())["events"]
+             if e.get("event") == "edit"][-1]
+    assert event["details"]["energy_at_choice_by_component"] is not None
+    assert event["details"]["rank_against_decided_k"]["decided_k"] is None

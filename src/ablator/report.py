@@ -224,16 +224,22 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
         # being past that K is a fact about the setting. The rows listed are the edit basis's rows by
         # number, which the rule does not say are the components it measured.
         sc = edit["rank_against_decided_k"]
-        row = (f"- rank {sc.get('rank_used')} against the decided K {sc.get('decided_k')} (issue #44): "
-               f"the run ran on rank {sc.get('rank_used')} on the edit basis; the rule decided "
-               f"{sc.get('decided_k')} on {(edit.get('stability_record') or {}).get('splits_used')} splits "
-               f"of `{(edit.get('stability_record') or {}).get('pool')}` (threshold "
-               f"{(edit.get('stability_record') or {}).get('threshold')}, record "
-               f"`{(edit.get('stability_record') or {}).get('source')}`)")
-        if sc.get("rank_over_decided_k"):
-            row += "; the rank is past that K — recorded as the setting, not as a rule failed"
-        row += (f"; energy share by row number: {sc.get('energy_share_by_component')} "
-                f"(within the first {sc.get('decided_k')} rows {sc.get('energy_share_within_first_k_rows')})")
+        prov = edit.get("stability_record") or {}
+        row = (f"- rank {sc.get('rank_used')} (issue #44): the run ran on rank {sc.get('rank_used')} "
+               f"on the edit basis")
+        if sc.get("decided_k") is None:
+            # The row shares alone make this block, but there is no decision to pair them with. Printing a
+            # decision here would present an unmeasured rule as a result (issue #44).
+            row += f"; no decision to pair them with ({prov.get('reason') or 'no stability record was read'})"
+        else:
+            row += (f"; the rule decided {sc.get('decided_k')} on {prov.get('splits_used')} splits of "
+                    f"`{prov.get('pool')}` (threshold {prov.get('threshold')}, record `{prov.get('source')}`)")
+            if sc.get("rank_over_decided_k"):
+                row += "; the rank is past that K — recorded as the setting, not as a rule failed"
+        row += f"; energy share by row number: {sc.get('energy_share_by_component')}"
+        if sc.get("decided_k") is not None:
+            row += f" (within the first {sc.get('decided_k')} rows " \
+                   f"{sc.get('energy_share_within_first_k_rows')})"
         if sc.get("rule"):
             row += f"; rule the run ran under: {sc['rule']} (applied {edit.get('rank_rule_applied')}, "
             row += f"scope: {edit.get('rank_rule_scope')})"

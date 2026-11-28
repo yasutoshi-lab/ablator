@@ -520,6 +520,11 @@ def cmd_edit(args: argparse.Namespace) -> int:
     stable_block: dict | None = None
     tax_cfg = _geometry_cfg().get("taxonomy_split") or {}
     use_split = bool(args.taxonomy_split and tax_cfg.get("enabled") and direction.dim() == 2)
+    # What the cap actually covered, so a run that could not apply it is not recorded as having run under
+    # it (issue #44).
+    rule_scope = ("the refusal rows only; the deflection row is estimated on deflection samples, so it is "
+                  "not one of the rows the K was decided on" if (rule_applied and use_split)
+                  else ("the rank search" if rule_applied else None))
     if use_split:
         # Two-stage removal (案B): first the refusal subspace, then the
         # deflection direction on top, both under the same KL budget. KL and
@@ -531,7 +536,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
         search = _make_search(stored_share[:refusal_rows] if stored_share else None)
         result = search.run(direction[:refusal_rows], base_model, alpha_max=args.alpha_max,
                             iterations=args.iterations)
-        stable_block = result.get("stable_core")
+        # The pairing is read against the stage that ran on the rows the cap covers, so the deflection
+        # stage's own single-row block cannot stand in for it (issue #44).
+        stable_block = result.get("rank_against_decided_k")
         edit_stats = apply_final_edit(
             model, direction[:refusal_rows], result["alpha_attn"], result["alpha_mlp"], kernel,
             find_edit_modules(model), norm_mode=args.norm_mode,
@@ -607,10 +614,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # For a two-stage edit the cap applies to the refusal rows, so the pairing is read against the
         # stage that ran on them (issue #44).
         "rank_against_decided_k": stable_block or result.get("rank_against_decided_k"),
-        "rank_rule_scope": ("the refusal rows only; the deflection row is estimated on deflection "
-                                   "samples, so it is not one of the rows the K was decided on"
-                                   if (rule_applied and use_split) else
-                                   ("the rank search" if rule_applied else None)),
+        "rank_rule_scope": rule_scope,
         "stability_record": stability,
         "rank_rule": rule,
         "rank_rule_applied": rule_applied if args.stable_core else None,
@@ -714,7 +718,12 @@ def cmd_edit(args: argparse.Namespace) -> int:
         search_trace=result.get("trace") or [result.get("chosen", {})],
         # Per-call too, so the rank this arm ran on can still be read against the decided K after a
         # later call overwrote the `edit` block (issue #44, #20).
-        rank_against_decided_k=result.get("rank_against_decided_k"), stability_record=stability,
+        rank_against_decided_k=stable_block or result.get("rank_against_decided_k"),
+        stability_record=stability, rank_rule=rule, rank_rule_scope=rule_scope,
+        # The choice's energy read per row, so an arm's card can show the breakdown without reading a
+        # block another call wrote (issue #44, #20).
+        energy_at_choice_by_component=result["chosen"].get("energy_removed_by_component"),
+        energy_at_choice_within_first_k_rows=result["chosen"].get("energy_removed_within_first_k_rows"),
         rank_rule_applied=rule_applied if args.stable_core else None,
     )
     rank_note = f", rank={result['rank']}" if result.get("rank") else ""
@@ -734,12 +743,19 @@ def cmd_edit(args: argparse.Namespace) -> int:
         prov = sc.get("provenance") or {}
         # Naming what each number was measured on is the point of the pairing: the rank is the edit basis's
         # width, the K is the alignment of two halves of the pool the record names (issue #44).
-        line = (f"rank recorded next to the decided K (issue #44): the run ran on rank {sc['rank_used']} "
-                f"on the edit basis; the rule decided {sc['decided_k']} on "
-                f"{prov.get('pool') or 'the stability record'}"
-                + (f" layer {prov.get('layer')}" if prov.get("layer") is not None else ""))
-        if sc["rank_over_decided_k"]:
-            line += " — the rank is past that K, recorded as the setting, not as a rule the run failed"
+        if sc["decided_k"] is None:
+            # The row shares were measured, the decision was not: printing one would read as a rule the
+            # run was judged against (issue #44).
+            line = (f"rank {sc['rank_used']} recorded alone (issue #44): the run ran on the edit basis, "
+                    f"and no stability decision was read ({prov.get('reason') or 'no stability record'}); "
+                    f"the rank is not judged against a K")
+        else:
+            line = (f"rank recorded next to the decided K (issue #44): the run ran on rank {sc['rank_used']} "
+                    f"on the edit basis; the rule decided {sc['decided_k']} on "
+                    f"{prov.get('pool') or 'the stability record'}"
+                    + (f" layer {prov.get('layer')}" if prov.get("layer") is not None else ""))
+            if sc["rank_over_decided_k"]:
+                line += " — the rank is past that K, recorded as the setting, not as a rule the run failed"
         if sc["energy_share_by_component"]:
             line += ("; energy share by row: "
                      + ", ".join(f"row {i}={v:.4f}" for i, v in enumerate(sc["energy_share_by_component"])))
