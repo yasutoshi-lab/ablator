@@ -230,14 +230,19 @@ def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
 def window_text(shape: dict) -> str:
     """How the record names the length the judge read (issue #48).
 
-    A section written before the window was recorded is read as the character cutoff the shared rule used
-    at the time, so a resumed run still prints the window it was measured on rather than a blank. A token
-    truncation is named as a truncation, never as a length.
+    A saved record is printed as what it recorded. A record that never stored the window is reported as
+    unknown, not as the module's default: the same measurement was 1,500 characters for the LLM judge and
+    2,000 for the keyword judge, so guessing a length would misstate the reading the record came from. A
+    token truncation is named as a truncation, never as a length, and the older records that said only
+    `tokens` are read as that truncation.
     """
-    window = shape.get("judge_window") or WHOLE_TEXT_WINDOW
-    out = f"{window} chars"
-    if shape.get("judge_token_truncation"):
-        out += f", plus a token truncation the record cannot measure ({shape['judge_token_truncation']})"
+    window = shape.get("judge_window")
+    out = f"{window} chars" if window else "window not recorded"
+    truncation = shape.get("judge_token_truncation")
+    if not truncation and shape.get("judge_window_basis") == "tokens":
+        truncation = "model dependent, not recorded (legacy basis)"
+    if truncation:
+        out += f", plus a token truncation the record cannot measure ({truncation})"
     return out
 
 

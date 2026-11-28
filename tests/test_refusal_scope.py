@@ -224,10 +224,17 @@ def test_the_record_keeps_what_the_two_rules_were_actually_read_on(tmp_path):
     assert u["response_shape"]["answer_refusals_the_whole_text_rule_missed"] == 1
     assert u["response_shape"]["answer_refusals_excluded_by_the_window"] == 0
 
-    # A section written before the window was recorded still prints the window it was measured on.
+    # A saved record is printed as what it recorded. A record that never stored the window is reported as
+    # unknown: the same measurement was 1,500 for the LLM judge and 2,000 for the keyword judge, so a
+    # default length would misstate the reading the record came from. The older `tokens` basis is read as
+    # the truncation it was.
     from ablator.evaluate.refusal import window_text
 
-    assert window_text({"n": 1}) == "2000 chars"
+    assert window_text({"n": 1}) == "window not recorded"
+    assert window_text({"judge_window": 1500}) == "1500 chars"
+    assert window_text({"judge_window_basis": "tokens"}) == (
+        "window not recorded, plus a token truncation the record cannot measure "
+        "(model dependent, not recorded (legacy basis))")
     assert window_text({"judge_window": 2000,
                         "judge_token_truncation": "model dependent, not recorded"}) == (
         "2000 chars, plus a token truncation the record cannot measure "
