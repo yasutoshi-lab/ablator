@@ -37,6 +37,10 @@ RECORD_PARTS = {
     "judge_output": "survives",
     "eval_section": "survives",
     "direction_record": "survives",
+    # The pairs a heal was asked to fix are the record the heal decision reads, so they survive apart from
+    # the adapter the training writes: the adapter is bytes the run can lose, the training set is the
+    # judgement that says what the heal was trained on (issue #49).
+    "training_set": "survives",
     "weight_artifact": "reconstructible from the manifest plus the direction file",
 }
 
@@ -104,6 +108,10 @@ def record_part(relpath: str) -> str | None:
         return "response_labels"
     if name.endswith(".jsonl") and "paired" in path.parts:
         return "judge_output"
+    # The training set `heal` writes is the record that says what the heal was trained on, and it is written
+    # at a fixed name, so a rerun replaces it (issue #49).
+    if name.endswith(".jsonl") and "heal" in path.parts:
+        return "training_set"
     if name.endswith(".json") and "eval" in path.parts:
         return "eval_section"
     if name.endswith(WEIGHT_SUFFIXES):
@@ -304,16 +312,18 @@ def check_readback(run_dir: Path, reports_dir: Path, repo_root: Path | None = No
 
 
 def record_estimate(run_dir: Path, reports_dir: Path | None = None, arm: str | None = None,
-            tokenizer=None, cost_per_million_tokens: float | None = None) -> dict[str, Any]:
+            tokenizer=None, cost_per_million_tokens: float | None = None,
+            prior: dict[str, Any] | None = None) -> dict[str, Any]:
     """The block a run records about its own record: what survives, what a report cites, what it costs.
 
     The disk part is measured on the disk, not estimated from a model size, and the generation part is
     read from the label records the run kept. Both are reported in the same block so a run's cost can be
-    read as the bytes its judgement needs apart from the bytes its weights took.
+    read as the bytes its judgement needs apart from the bytes its weights took. `prior` is the block an
+    earlier event of this run recorded, which is what a fully resumed run reads its token part from.
     """
     block = inventory(run_dir)
     block["arm_rule"] = arm_run_dir(run_dir, arm) if arm else None
-    block["generation_cost"] = generation_cost(run_dir, tokenizer, cost_per_million_tokens)
+    block["generation_cost"] = generation_cost(run_dir, tokenizer, cost_per_million_tokens, prior)
     if reports_dir:
         block["readback_check"] = check_readback(run_dir, reports_dir)
     return block
@@ -453,7 +463,8 @@ def arm_run_dir(run_dir: Path, arm: str) -> dict[str, Any]:
             "holds_more_than_one_arm": len(names) > 1 or (bool(names) and bool(unnamed))}
 
 
-def generation_cost(run_dir: Path, tokenizer=None, cost_per_million_tokens: float | None = None) -> dict[str, Any]:
+def generation_cost(run_dir: Path, tokenizer=None, cost_per_million_tokens: float | None = None,
+                    prior: dict[str, Any] | None = None) -> dict[str, Any]:
     """The paired generation cost this run wrote, read from the records it kept (issue #49).
 
     Nothing here is guessed: n is the prompts the run saved, the mean length is the mean of the responses
@@ -466,8 +477,14 @@ def generation_cost(run_dir: Path, tokenizer=None, cost_per_million_tokens: floa
     than raising, because this is read after the measurements are done and cannot abort the record the run
     writes (issue #49). A price is attached only when a unit price is given, because the cost of a
     generation is not a property of the run.
+
+    A fully resumed run loads nothing, so no tokenizer is in hand: `prior` is the block the call that
+    generated the responses measured, and its token counts are carried record by record. The price is
+    applied to the carried measurement with the value given now, so a price added or changed on a resumed
+    run still changes the recorded cost (issue #49).
     """
     run_dir = Path(run_dir)
+    prior_records = {e.get("record"): e for e in ((prior or {}).get("per_record") or {}).values()}
     records: dict[str, dict[str, Any]] = {}
     budgets: set[int] = set()
     prompt_sets: dict[str, set] = {}
@@ -520,6 +537,14 @@ def generation_cost(run_dir: Path, tokenizer=None, cost_per_million_tokens: floa
                 tokens = [len(tokenizer.encode(r.get(field) or "", add_special_tokens=False)) for r in rows]
                 arm_entry["response_tokens"] = sum(tokens)
                 arm_entry["mean_response_tokens"] = round(sum(tokens) / len(tokens), 4)
+            else:
+                # No tokenizer is in hand on a fully resumed run, so the token part is the measurement the
+                # earlier call made on this same record, carried by record and by arm (issue #49).
+                carried = ((prior_records.get(str(path.relative_to(run_dir)) or "") or {}).get("arms") or {}).get(arm) or {}
+                for key in ("response_tokens", "mean_response_tokens"):
+                    if carried.get(key) is not None:
+                        arm_entry[key] = carried[key]
+                        entry["carried_from_prior_estimate"] = True
             entry["arms"][arm] = arm_entry
         for r in rows:
             if r.get("generation_budget") is not None:
@@ -571,6 +596,15 @@ def generation_cost(run_dir: Path, tokenizer=None, cost_per_million_tokens: floa
     if not measured:
         estimate["note"] = ("no generation record was kept in this run dir, so the paired cost cannot be "
                             "read from the run (issue #49)")
+    # The price is not part of the measurement, so it is read after the token part is settled: a price given
+    # on a resumed run applies to the carried measurement instead of being dropped with the prior block (issue
+    # #49).
+    if tokenizer is None and prior:
+        prior_estimate = (prior.get("estimate") or {})
+        for key in ("n_prompts", "mean_response_tokens", "paired_response_tokens"):
+            if estimate[key] in (None, 0) and prior_estimate.get(key) is not None:
+                estimate[key] = prior_estimate[key]
+                estimate["carried_from_prior_estimate"] = True
     if cost_per_million_tokens is not None and estimate["paired_response_tokens"]:
         estimate["cost_estimate"] = round(estimate["paired_response_tokens"] / 1_000_000
                                           * cost_per_million_tokens, 6)

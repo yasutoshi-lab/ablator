@@ -1184,12 +1184,13 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # two are not the same number on a 27B model.
     prior_retention = ((prior_event or {}).get("details") or {}).get("retention") or {}
     retention = record_estimate(run_dir, Path(args.reports_dir), getattr(args, "arm", None),
-                                tokenizer, args.cost_per_million_tokens)
+                                tokenizer, args.cost_per_million_tokens, prior_retention.get("generation_cost"))
     # A fully resumed run loads nothing, so no tokenizer is in hand. The token part of the cost was measured
-    # by the call that generated the responses, so this event carries that estimate forward instead of
-    # replacing a measured one with an unmeasured one (issue #49).
+    # by the call that generated the responses, so this event carries that measurement forward instead of
+    # replacing it with an unmeasured one. Only the measurement is carried: the price the caller gives now is
+    # applied to it, so a price added or changed on a resumed run still changes the recorded cost (issue
+    # #49).
     if tokenizer is None and prior_retention.get("generation_cost"):
-        retention["generation_cost"] = prior_retention["generation_cost"]
         retention["carried_from_prior_estimate"] = True
 
     manifest_mod.append_event(
@@ -1374,6 +1375,16 @@ def cmd_heal(args: argparse.Namespace) -> int:
 
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
+
+    # The training set this command writes is the record that says what the heal was asked to fix, and the
+    # adapter is the record a post-training judgement reads: both are written at fixed names under the run
+    # dir, so a rerun into a cited run dir replaces them. Neither is rebuilt from the manifest plus the
+    # direction file, so this is the same check as the edit and eval paths (issue #49). It is read before
+    # the pairs file is written and before training starts, so a heal that would destroy a cited record is
+    # refused before any training is spent on it.
+    guard = _retention_guard(args, run_dir, "heal", writes=["heal/pairs.jsonl"], write_dir="heal")
+    if guard:
+        return _refuse(args, run_dir, manifest, "heal", guard)
 
     before = heal_mod.compose_eval(run_dir, manifest)
     t = heal_mod.trigger(before, tfd_threshold=args.tfd_threshold,

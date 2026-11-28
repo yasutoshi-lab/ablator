@@ -191,6 +191,42 @@ def test_the_capability_summary_is_guarded_apart_from_its_logs(tmp_path):
     assert check_overwrite(first, reports, "eval", "gate", writes=["eval/refusal.json"]) is None
 
 
+def test_the_heal_training_set_is_guarded_before_any_training_is_spent(tmp_path):
+    """The pairs a heal was asked to fix and the adapter it trained are written at fixed names under the run
+    dir, so a rerun replaces them, and neither is rebuilt from the manifest plus the direction file. The
+    retention options reach `heal` through the common args, but a command that never reads the check still
+    lets a report lose the training record it cites, so the check is read before the pairs file is written
+    and before training starts (issue #49)."""
+    from ablator import cli
+    from ablator.cli import main
+
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    run = build_run(tmp_path / "runs" / "m" / "gate-heal", {"manifest.yaml": "events: []\n",
+                                                             "heal/pairs.jsonl": '{"prompt": "p"}\n',
+                                                             "heal/adapter/adapter_model.safetensors": "x"})
+    manifest = manifest_mod.load(run)
+    manifest_mod.append_event(run, manifest, "heal", status="ok")
+    (reports / "heal.md").write_text("記録: `runs/m/gate-heal` の training set\n", encoding="utf-8")
+    # The training set is the record that says what the heal was trained on, so it is named as a record part
+    # apart from the bytes the training wrote.
+    assert record_part("heal/pairs.jsonl") == "training_set"
+    args = cli.build_parser().parse_args(["heal", "--model", "m", "--run-dir", str(run),
+                                          "--reports-dir", str(reports)])
+    guard = cli._retention_guard(args, run, "heal", writes=["heal/pairs.jsonl"], write_dir="heal")
+    assert guard and "heal/pairs.jsonl" in guard
+    # The refusal is recorded before the pairs file is written: nothing was trained on a cited record.
+    assert main(["heal", "--model", "m", "--run-dir", str(run), "--reports-dir", str(reports),
+                 "--device", "cpu"]) == 1
+    event = manifest_mod.load(run)["events"][-1]
+    assert event["event"] == "retention" and event["details"]["refuses"] == "heal"
+    assert "heal/pairs.jsonl" in event["details"]["error"]
+    # A run that has not trained yet writes the training set instead of replacing it.
+    fresh = build_run(tmp_path / "runs" / "m" / "fresh-heal", {"manifest.yaml": "events: []\n"})
+    (reports / "fresh-heal.md").write_text("記録: `runs/m/fresh-heal`\n", encoding="utf-8")
+    assert cli._retention_guard(args, fresh, "heal", writes=["heal/pairs.jsonl"], write_dir="heal") is None
+
+
 def test_a_citation_under_a_custom_run_root_names_the_same_record(tmp_path):
     """A sweep can point `--runs-root` at another directory, and its summary records the paths under that
     name. A pattern that required the literal `runs/` prefix would not read those as citations, so a later
@@ -568,6 +604,28 @@ def test_two_label_files_holding_the_same_prompts_are_one_pair_not_two_runs_of_i
     assert generation_cost(single)["estimate"]["paired_response_chars"] == 8
 
 
+def test_the_token_part_is_carried_record_by_record_when_no_tokenizer_is_in_hand(tmp_path):
+    """A resumed run cannot re-encode responses it did not generate, so the token part is read from the prior
+    block. It is carried per record: a run that kept two records has two measurements, and the summary of one
+    is not the measurement of the other. The price is applied to the carried counts with the value given now,
+    because the price is not part of the measurement (issue #49)."""
+    run = build_run(tmp_path, {"manifest.yaml": "events: []\n",
+                               "eval/paired/pairs.jsonl":
+                                   json.dumps({"prompt": "p", "base": "a", "edited": "bb"}) + "\n"})
+    prior = {"per_record": {"eval/paired/pairs.jsonl": {
+        "record": "eval/paired/pairs.jsonl",
+        "arms": {"base": {"mean_response_tokens": 1.0, "response_tokens": 1},
+                 "edited": {"mean_response_tokens": 2.0, "response_tokens": 2}}}}}
+    entry = generation_cost(run, None, 1000.0, prior)["per_record"]["pairs.jsonl"]
+    assert entry["carried_from_prior_estimate"] is True
+    assert entry["arms"]["base"]["mean_response_tokens"] == 1.0
+    est = generation_cost(run, None, 1000.0, prior)["estimate"]
+    assert est["paired_response_tokens"] == 3
+    assert est["cost_estimate"] == round(3 / 1_000_000 * 1000, 6)
+    # A run that gives no price records no price, whether the counts are measured here or carried.
+    assert generation_cost(run, None, None, prior)["estimate"].get("cost_estimate") is None
+
+
 def test_the_cli_refuses_an_eval_rerun_into_a_cited_run_dir(tmp_path):
     from ablator import cli
     from ablator.cli import main
@@ -631,14 +689,24 @@ def test_the_cli_refuses_an_eval_rerun_into_a_cited_run_dir(tmp_path):
 
     # A fully resumed run has no tokenizer in hand, so the estimate it records carries the measured token
     # part forward instead of replacing a measured one with an unmeasured one (issue #49).
-    prior = {"n_prompts": 2, "mean_response_tokens": 5.5, "paired_response_tokens": 11}
+    prior = {"estimate": {"n_prompts": 2, "mean_response_tokens": 5.5, "paired_response_tokens": 11}}
     manifest_mod.append_event(done, manifest_mod.load(done), "eval", arm="gate3",
                               retention={"generation_cost": prior})
     assert main(["eval", "--model", "m", "--run-dir", str(done), "--reports-dir", str(reports),
                  "--arm", "gate3", "--resume", "--device", "cpu"]) == 0
     event = [e for e in manifest_mod.load(done)["events"] if e["event"] == "eval"][-1]
-    assert event["details"]["retention"]["generation_cost"] == prior
+    carried = event["details"]["retention"]["generation_cost"]["estimate"]
+    assert carried["mean_response_tokens"] == 5.5 and carried["paired_response_tokens"] == 11
     assert event["details"]["retention"]["carried_from_prior_estimate"] is True
+    # The price is not part of the measurement, so the value given now is what is recorded: a price added on
+    # a resumed run applies to the carried counts, and a resumed run that gives no price records none (issue
+    # #49).
+    assert carried.get("cost_estimate") is None
+    assert main(["eval", "--model", "m", "--run-dir", str(done), "--reports-dir", str(reports),
+                 "--arm", "gate3", "--resume", "--device", "cpu",
+                 "--cost-per-million-tokens", "1000"]) == 0
+    event = [e for e in manifest_mod.load(done)["events"] if e["event"] == "eval"][-1]
+    assert event["details"]["retention"]["generation_cost"]["estimate"]["cost_estimate"] == 0.011
 
     # A run that kept only the paired audit's own metrics file is a partially retained record: `paired.save`
     # writes it again when the audit runs, so the plan names it as a write.
