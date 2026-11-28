@@ -261,25 +261,26 @@ def apply_edit(
             r_cast = rows.to(device=W.device, dtype=W.dtype)
             gain32 = gamma.to(torch.float32) if gamma is not None else None
             factor32 = factor.to(torch.float32).reshape(-1) if factor is not None else None
-            per_row = []
-            for j in range(rows.shape[0]):
-                # `project_out_rows` clamps the gain only where it divides, so the left factor uses the
-                # clamped gain and the projection uses the gain as the edit applies it.
-                left = r32[j] / gain32.clamp_min(1e-12) if gain32 is not None else r32[j]
-                if factor32 is not None:
-                    left = factor32 * left
-                proj = (gamma * r_cast[j]) @ W_base if gamma is not None else r_cast[j] @ W_base
-                # The product is read in the weight's dtype, but the reduction is in float32: squaring and
-                # summing in float16 underflows small entries and overflows a large sum, so a row can read
-                # as zero or infinite, and an infinite value turns into a NaN once the trial normalizes the
-                # shares over the rows.
-                taken = float((left ** 2).sum()) * float((proj.to(torch.float32) ** 2).sum())
-                # The value is kept unrounded while the modules of a kind add into the same row: rounding
-                # here would drop a small module's contribution before the total is read, so a trial whose
-                # removal is positive could report a breakdown of zeros.
-                value = float(alpha) ** 2 * taken
-                per_row.append(value)
-                stats["by_row"][kind][j] += value
+            # `project_out_rows` clamps the gain only where it divides, so the left factor uses the clamped
+            # gain and the projection uses the gain as the edit applies it. The rows are batched: one
+            # matrix-vector product per module and one read of the small per-row result, because taking each
+            # row out of the device synchronizes it for every row of every module on every trial — hundreds
+            # of serial synchronizations across a rank search, including runs that never asked for a
+            # stability record.
+            left_all = r32 / gain32.clamp_min(1e-12) if gain32 is not None else r32
+            if factor32 is not None:
+                left_all = factor32 * left_all
+            proj_all = (gamma * r_cast) @ W_base if gamma is not None else r_cast @ W_base
+            # The products are read in the weight's dtype, but the reductions run in float32: squaring and
+            # summing in float16 underflows small entries and overflows a large sum, so a row can read as
+            # zero or infinite, and an infinite value turns into a NaN once the trial normalizes the shares
+            # over the rows. The values stay unrounded while the modules of a kind add into the same row:
+            # rounding here would drop a small module's contribution before the total is read, so a trial
+            # whose removal is positive could report a breakdown of zeros.
+            taken = (left_all ** 2).sum(dim=1) * (proj_all.to(torch.float32) ** 2).sum(dim=1)
+            values = (float(alpha) ** 2 * taken).tolist()
+            for j, v in enumerate(values):
+                stats["by_row"][kind][j] += v
             # Two terms move the weight and belong to no basis row: the base normalization under `pre`, and
             # the rescale `(1 - factor) * W_base` under `full`. They are recorded apart so the row list is
             # not read as the whole change this call made to the weight.
@@ -297,7 +298,7 @@ def apply_edit(
                 "gamma_corrected": gamma is not None,
                 "fro_before": float(W_orig.norm().item()),
                 "fro_after": float(W_new.norm().item()),
-                "removed_energy_by_row": [round(v, 6) for v in per_row],
+                "removed_energy_by_row": [round(v, 6) for v in values],
                 "removed_energy_unattributed_to_rows": round(unattributed, 6),
             }
     # `by_row` stays unrounded here: the caller normalizes the rows into shares, and a total below the

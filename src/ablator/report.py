@@ -290,6 +290,9 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
               f"`{edit.get('energy_at_choice_rows')}`" if edit.get("energy_at_choice_stage") else "")
            + f", within the first decided K rows "
            f"`{edit.get('energy_at_choice_within_first_k_rows')}`, issue #44)"
+           # Which parts of the removal the breakdown cannot place, so a partial list is read as partial.
+           + (f" — {edit.get('energy_at_choice_by_component_note')}"
+              if edit.get("energy_at_choice_by_component_note") else "")
            if edit.get("energy_at_choice_by_component") else ""),
         # Which sampler picked the alphas. The same trial list reads as a bisection under binary and
         # as draws from a density under TPE, so the card has to say which it is (issue #5).

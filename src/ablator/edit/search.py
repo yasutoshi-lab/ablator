@@ -295,6 +295,10 @@ class StrengthSearch:
             # The numbers these rows have in the stored basis, so a run given a slice of it is not read as
             # having acted on the first rows of the basis (issue #44).
             "energy_removed_by_component_rows": energy.get("rows_by_number"),
+            # The parts of the removal the breakdown cannot place on a row, so a partial list is not read as
+            # a full attribution (issue #44).
+            "energy_removed_by_component_unmeasurable_kinds": energy.get("by_component_unmeasurable_kinds"),
+            "energy_removed_by_component_note": energy.get("by_component_note"),
             "energy_removed_within_first_k_rows": energy.get("within_first_k_rows"),
             "at_ceiling": bool(alpha_attn >= self._alpha_max or alpha_mlp >= self._alpha_max),
             "kl_ok": bool(kl <= self.kl_budget),
@@ -367,7 +371,10 @@ class StrengthSearch:
             # A kind whose weights carry no projected energy on any basis row measured nothing per row, so
             # its part of the removal cannot be attributed to a row: the row list stops being a full
             # attribution and the record says which parts it cannot place (issue #44).
-            unmeasurable = sorted(kind for kind, energy in measured.items() if not any(energy))
+            # Only a kind the trial acted on can have a part that cannot be placed: a kind with no strength
+            # removed nothing, so there is nothing for the breakdown to attribute.
+            unmeasurable = sorted(kind for kind, energy in measured.items()
+                                  if kinds[kind] > 0.0 and not any(energy))
             if unmeasurable:
                 out["by_component_unmeasurable_kinds"] = unmeasurable
                 out["by_component_note"] = (f"the parts of the removal carried by {', '.join(unmeasurable)} "

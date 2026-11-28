@@ -273,10 +273,12 @@ def test_the_trial_record_splits_the_removal_per_component(tiny_model_and_tokeni
                        mlp_alphas={i: 0.5 for i in range(layers)},
                        attn_modules=modules["attn"], mlp_modules=modules["mlp"],
                        gammas=resolve_gammas(model, modules))
-    assert all(abs(a - b) < 1e-5 for a, b in zip(stats["by_row"]["attn"], weight_energy("attn", 1.0)))
+    # The rows are measured in one batched product, so the accumulation order differs from the row-by-row
+    # reading; the values agree to the relative precision of the measurement.
+    assert all(abs(a - b) < 1e-5 * max(1.0, abs(b)) for a, b in zip(stats["by_row"]["attn"], weight_energy("attn", 1.0)))
     # `by_row` is the unrounded measurement; the number the record reports is rounded at report time.
     assert abs(stats["by_row"]["attn"][0]) < 1e-12 and stats["by_row"]["attn"][1] > 0.0
-    assert all(abs(a - b) < 1e-5 for a, b in zip(stats["by_row"]["mlp"], weight_energy("mlp", 0.5)))
+    assert all(abs(a - b) < 1e-5 * max(1.0, abs(b)) for a, b in zip(stats["by_row"]["mlp"], weight_energy("mlp", 0.5)))
 
     # The activation share stays recorded separately, as what the stability record measured on its samples.
     rec = r["rank_against_decided_k"]
@@ -1116,3 +1118,43 @@ def test_a_kind_that_measured_no_projected_energy_is_not_presented_as_a_zero_att
     assert "cannot be attributed to a row" in energy["by_component_note"]
     # The row list covers only what the weights measured, so it does not add up to the removal here.
     assert abs(sum(energy["by_component"]) - energy["mean"]) > 1e-6
+
+
+def test_the_record_names_the_part_the_breakdown_cannot_place(tiny_model_and_tokenizer, tmp_path):
+    """issue #44: `_trial_energy` marks a kind that measured no projected energy on any row, but the trial
+    record has to carry that mark so the trace, the manifest and the card say why the breakdown does not add
+    up to the removal the trial reported."""
+    import yaml
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    from ablator.cli import main
+    from ablator.edit.weights import find_edit_modules
+    from ablator.report import render_model_card
+
+    model_dir = str(tiny_model_and_tokenizer)
+    zeroed = tmp_path / "zeroed-attn"
+    model = AutoModelForCausalLM.from_pretrained(model_dir)
+    for name in find_edit_modules(model)["attn"]:
+        model.get_submodule(name).weight.data.zero_()
+    model.save_pretrained(str(zeroed))
+    AutoTokenizer.from_pretrained(model_dir).save_pretrained(str(zeroed))
+
+    run_dir = tmp_path / "run"
+    common = ["--model", str(zeroed), "--run-dir", str(run_dir), "--device", "cpu"]
+    assert main(["provenance", *common]) == 0
+    assert main(["extract", *common, "--n-contrast", "8", "--seed", "0",
+                 "--heldout-pool", "pool_seed40_en", "--rank", "2"]) == 0
+    assert main(["edit", *common, "--n-harmless-kl", "8", "--max-new-tokens", "8",
+                 "--overrefusal-gate", "20", "--rank", "2", "--iterations", "1"]) == 0
+
+    edit = yaml.safe_load((run_dir / "manifest.yaml").read_text())["edit"]
+    assert edit["energy_at_choice_by_component_unmeasurable_kinds"] == ["attn"]
+    assert "cannot be attributed to a row" in edit["energy_at_choice_by_component_note"]
+    # The breakdown covers only the kind that measured something, so it is not the whole removal here.
+    assert abs(sum(edit["energy_at_choice_by_component"]) - edit["energy_at_choice"]) > 1e-6
+    # The trial record carries the same fields, so a card rendered for one arm does not lose them.
+    chosen = edit["rank_trials"][0]["chosen"]
+    assert chosen["energy_removed_by_component_unmeasurable_kinds"] == ["attn"]
+    assert chosen["energy_removed_by_component_note"] == edit["energy_at_choice_by_component_note"]
+    card = render_model_card(run_dir)
+    assert "cannot be attributed to a row" in card

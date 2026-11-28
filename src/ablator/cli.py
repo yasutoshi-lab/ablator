@@ -674,6 +674,10 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # stage 1's rank, so the record has to say which stage each belongs to (issue #44).
         "energy_at_choice_stage": energy_stage,
         "energy_at_choice_rows": result["chosen"].get("energy_removed_by_component_rows"),
+        # Which parts of the removal the breakdown cannot place, so a partial list is read as partial (issue #44).
+        "energy_at_choice_by_component_unmeasurable_kinds":
+            result["chosen"].get("energy_removed_by_component_unmeasurable_kinds"),
+        "energy_at_choice_by_component_note": result["chosen"].get("energy_removed_by_component_note"),
         "energy_at_choice_within_first_k_rows": result["chosen"].get("energy_removed_within_first_k_rows"),
         "norm_mode": args.norm_mode,
         "iterations": args.iterations, "n_harmless_kl": args.n_harmless_kl,
@@ -771,6 +775,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
             "energy_removed_by_component_measured_on"),
         energy_at_choice_stage=energy_stage,
         energy_at_choice_rows=result["chosen"].get("energy_removed_by_component_rows"),
+        energy_at_choice_by_component_unmeasurable_kinds=result["chosen"].get(
+            "energy_removed_by_component_unmeasurable_kinds"),
+        energy_at_choice_by_component_note=result["chosen"].get("energy_removed_by_component_note"),
         energy_at_choice_within_first_k_rows=result["chosen"].get("energy_removed_within_first_k_rows"),
         rank_rule_applied=rule_applied if args.stable_core else None,
     )
@@ -820,6 +827,10 @@ def cmd_edit(args: argparse.Namespace) -> int:
                      "decided K is read on those numbers")
         removed = chosen.get("energy_removed_by_component")
         if removed and chosen.get("energy_removed_within_first_k_rows") is not None:
+            if chosen.get("energy_removed_by_component_note"):
+                # The breakdown cannot place every part of the removal, so print which parts it cannot instead
+                # of a list that reads as complete (issue #44).
+                line += "; " + chosen["energy_removed_by_component_note"]
             # Read on the weights the trial edits, not on the activation share above (issue #44). It is the
             # piece the projection removes per row, so under `pre`/`full` it is not the whole change the
             # edit made to a weight (issue #44).
