@@ -156,17 +156,30 @@ def test_a_citation_is_matched_to_an_absolute_run_dir_from_the_runs_component(tm
 
 def test_a_cited_artifact_the_rule_treats_as_reconstructible_is_not_a_lost_judgement(tmp_path):
     """The disk can reclaim the weight bytes because the artifact is rebuilt from the manifest plus the
-    direction record, so a report that cites the artifact is not reading a lost judgement."""
+    direction record, so a report that cites the artifact is not reading a lost judgement. A report can
+    cite the artifact dir instead of one weight file, and a run dir can sit deeper than `runs/<model>`."""
     reports = tmp_path / "reports"
     reports.mkdir()
-    kept = build_run(tmp_path / "runs" / "m" / "gate", {"manifest.yaml": "events: []\n",
-                                                         "direction/geometry.json": "{}"})
-    (reports / "card.md").write_text("記録: `runs/m/gate/artifacts/model.safetensors`\n", encoding="utf-8")
-    assert check_cited(reports / "card.md", tmp_path, kept) is None
+    machine = tmp_path / "home" / "gotech"
+    kept = build_run(machine / "runs" / "Qwen3.8-27B" / "expanded-pool-seed0", {
+        "manifest.yaml": "events: []\n",
+        "direction/direction.safetensors": "0",
+        "direction/geometry.json": "{}",
+    })
+    (reports / "card.md").write_text(
+        "記録: `runs/Qwen3.8-27B/expanded-pool-seed0/artifacts` の重みと "
+        "`runs/Qwen3.8-27B/expanded-pool-seed0/manifest.yaml`\n", encoding="utf-8")
+    # The reports dir is repo content here; the run record lives on the machine that ran the harness.
+    assert check_cited(reports / "card.md", reports.parent, kept) is None
     assert check_readback(kept, reports) is None
-    # Nothing left on disk says what the edit was, so here the artifact is the judgement itself.
+    # The reconstruction reads the tensor, so a dir that kept only the geometry cannot rebuild the edit, and
+    # an artifact gone with no direction beside it is the judgement itself.
+    geometry = build_run(tmp_path / "runs" / "m" / "geom", {"manifest.yaml": "events: []\n",
+                                                            "direction/geometry.json": "{}"})
+    (reports / "geom.md").write_text("記録: `runs/m/geom/artifacts/model.safetensors`\n", encoding="utf-8")
+    assert check_readback(geometry, reports) is not None
     lost = build_run(tmp_path / "runs" / "m" / "nogate", {"manifest.yaml": "events: []\n"})
-    (reports / "lost.md").write_text("記録: `runs/m/nogate/artifacts/model.safetensors`\n", encoding="utf-8")
+    (reports / "lost.md").write_text("記録: `runs/m/nogate/artifacts`\n", encoding="utf-8")
     assert check_readback(lost, reports) is not None
 
 
@@ -364,6 +377,28 @@ def test_the_cost_is_read_from_the_pair_record_the_eval_writes(tmp_path):
     assert "note" in generation_cost(empty)["estimate"]
 
 
+def test_two_label_files_holding_the_same_prompts_are_one_pair_not_two_runs_of_it(tmp_path):
+    """`compare_arms.py --save-responses` writes one label file per arm over the same prompts. Counting each
+    file's prompts and doubling the count again charges the run twice for a generation it made once."""
+    run = build_run(tmp_path, {
+        "manifest.yaml": "events: []\n",
+        "responses/gate__heldout.jsonl": "".join(
+            json.dumps({"prompt": f"p{i}", "response": "x" * 4, "generation_budget": 64}) + "\n"
+            for i in range(2)),
+        "responses/nogate__heldout.jsonl": "".join(
+            json.dumps({"prompt": f"p{i}", "response": "y" * 2, "generation_budget": 64}) + "\n"
+            for i in range(2)),
+    })
+    est = generation_cost(run)["estimate"]
+    assert est["n_prompts"] == 2
+    assert est["paired_response_chars"] == 4 * 2 + 2 * 2
+    # A single arm's record is still one half of a pair, so it is doubled to its measured mean.
+    single = build_run(tmp_path / "b", {"manifest.yaml": "events: []\n",
+                                        "responses/gate__heldout.jsonl":
+                                            json.dumps({"prompt": "p0", "response": "x" * 4}) + "\n"})
+    assert generation_cost(single)["estimate"]["paired_response_chars"] == 8
+
+
 def test_the_cli_refuses_an_eval_rerun_into_a_cited_run_dir(tmp_path):
     from ablator import cli
     from ablator.cli import main
@@ -424,6 +459,27 @@ def test_the_cli_refuses_an_eval_rerun_into_a_cited_run_dir(tmp_path):
     build_run(run / "direction", {"geometry.json": "{}"})
     assert "direction/geometry.json" in cli._retention_guard(args, run, "extract",
                                                              writes=["direction/geometry.json"])
+
+
+def test_extract_refuses_to_replace_the_prompt_identity_a_report_reads(tmp_path):
+    """The direction files can be reclaimed while the manifest survives, so the guard cannot see them; the
+    manifest still names the held-out set an existing evaluation was measured on, and `extract` rewrites it."""
+    from ablator import cli
+
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    run = build_run(tmp_path / "runs" / "m" / "gate", {
+        "manifest.yaml": "seed: 0\ndirection_layer: 16\ncontrast_set:\n  heldout_harmful: [p1]\nevents: []\n"})
+    (reports / "compare-arms.md").write_text("記録: `runs/m/gate` の manifest\n", encoding="utf-8")
+    args = cli.build_parser().parse_args(["extract", "--model", "m", "--run-dir", str(run),
+                                          "--reports-dir", str(reports)])
+    fields = ["seed", "direction_layer", "contrast_set"]
+    guard = cli._retention_guard(args, run, "extract", fields=fields)
+    assert guard and "contrast_set" in guard and "direction_layer" in guard and "seed" in guard
+    # A run that wrote nothing yet is not read as broken: the call records the prompt set instead of
+    # replacing it, and a run nothing cites has no reader to protect.
+    empty = build_run(tmp_path / "runs" / "m" / "fresh", {"manifest.yaml": "events: []\n"})
+    assert cli._retention_guard(args, empty, "extract", fields=fields) is None
 
 
 def test_the_cli_refuses_an_edit_that_would_replace_a_cited_record(tmp_path):

@@ -140,21 +140,34 @@ def citation_root(cited: str, repo_root: Path, run_dir: Path | None = None) -> P
     return Path(repo_root)
 
 
-def reconstructible_inputs(cited: str, root: Path) -> bool:
+def reconstructible_inputs(cited: str, root: Path, run_dir: Path | None = None) -> bool:
     """Whether a missing weight artifact can still be rebuilt from the records that survived.
 
     The artifact is the part the rule treats as reconstructible, so its absence is not a lost judgement as
     long as the manifest, which says which arm was chosen, and the direction record, which carries the
-    edit, are both readable (issue #49). A weight that is gone with no direction beside it is a lost
-    judgement, since nothing left on disk says what the edit was.
+    edit, are both readable (issue #49). The reconstruction reads the tensor, not the geometry alone, so a
+    dir that kept only `geometry.json` cannot rebuild the edit. A report can cite the artifact dir rather
+    than one weight file, so a citation naming the dir is read as the same part.
+
+    The run dir a citation points at is not at a fixed depth: `runs/Qwen/Qwen3.8-27B/expanded-pool-seed0`
+    is a run dir. The inputs are read against the run dir given, or against the ancestor of the cited path
+    that holds a manifest, and against the location the citation resolves to rather than the repo.
     """
     parts = PurePosixPath(cited).parts
     kind = record_part(cited)
-    if parts[:1] != ("runs",) or len(parts) < 3 or not str(RECORD_PARTS.get(kind, "")).startswith(
-            "reconstructible"):
+    if kind is None and "artifacts" in parts:
+        kind = "weight_artifact"
+    if parts[:1] != ("runs",) or not str(RECORD_PARTS.get(kind, "")).startswith("reconstructible"):
         return False
-    run_root = Path(root) / "/".join(parts[:3])
-    return (run_root / "manifest.yaml").exists() and any((run_root / "direction").glob("*"))
+    candidates = []
+    if run_dir is not None and cites_run(cited, run_dir):
+        candidates.append(Path(run_dir))
+    for depth in range(len(parts), 1, -1):
+        candidates.append(Path(root) / "/".join(parts[:depth]))
+    for run_root in candidates:
+        if (run_root / "manifest.yaml").exists() and (run_root / "direction" / "direction.safetensors").exists():
+            return True
+    return False
 
 
 def check_cited(report_path: Path, repo_root: Path, run_dir: Path | None = None) -> str | None:
@@ -170,7 +183,7 @@ def check_cited(report_path: Path, repo_root: Path, run_dir: Path | None = None)
     repo_root = Path(repo_root)
     missing = [cited for cited in cited_paths(report_path.read_text(encoding="utf-8", errors="replace"))
                if not (citation_root(cited, repo_root, run_dir) / cited).exists()
-               and not reconstructible_inputs(cited, repo_root)]
+               and not reconstructible_inputs(cited, citation_root(cited, repo_root, run_dir), run_dir)]
     if not missing:
         return None
     return (f"cited records cannot be read back — {report_path.name}: " + "; ".join(missing)
@@ -225,7 +238,7 @@ def check_readback(run_dir: Path, reports_dir: Path, repo_root: Path | None = No
             for cited in cited_paths(report.read_text(encoding="utf-8", errors="replace"))
             if cites_run(cited, run_dir)
             and not (citation_root(cited, repo_root, run_dir) / cited).exists()
-            and not reconstructible_inputs(cited, repo_root)]
+            and not reconstructible_inputs(cited, citation_root(cited, repo_root, run_dir), run_dir)]
     if not cited_by(run_dir, reports_dir):
         return None
     if gone:
@@ -270,15 +283,19 @@ def records_recorded(run_dir: Path) -> list[dict[str, Any]]:
 
 
 def check_overwrite(run_dir: Path, reports_dir: Path, event: str, arm: str | None = None,
-                    writes: list[str] | None = None, write_dir: str | None = None) -> str | None:
+                    writes: list[str] | None = None, write_dir: str | None = None,
+                    fields: list[str] | None = None) -> str | None:
     """The sentence a write needs when it would replace a record a committed report cites, or None.
 
     The check is read before the write, and it is only about what this call replaces. A run being
     completed section by section writes nothing that is already there, so it is not refused; a call that
-    rewrites a record the report reads is. Two shapes are replaced:
+    rewrites a record the report reads is. Three shapes are replaced:
 
     - a manifest block written at a fixed key (`edit`), which the card reads when no arm is named, so a
       second call replaces the record the first one wrote (`step4-gate`, issue #20);
+    - a manifest field the call rewrites (`fields`), which is the record the eval reads its prompt identity
+      from — a run that lost its direction files still holds it, so `extract` replaces the held-out set an
+      existing evaluation was measured on (issue #49);
     - a record file that already exists where this call writes.
 
     A write into a dir nothing cites is not judged: there is no reader to protect.
@@ -297,6 +314,9 @@ def check_overwrite(run_dir: Path, reports_dir: Path, event: str, arm: str | Non
         replaced.append(f"the manifest `{event}` block"
                         + (f" written for arm {arm_of_block}" if arm_of_block else
                            " written under no arm name"))
+    for field in fields or []:
+        if manifest.get(field) is not None:
+            replaced.append(f"the manifest `{field}` field this run wrote")
     existing = [w for w in (writes or []) if (run_dir / w).exists()]
     if write_dir:
         base = run_dir / write_dir
@@ -346,6 +366,7 @@ def generation_cost(run_dir: Path, tokenizer=None, cost_per_million_tokens: floa
     run_dir = Path(run_dir)
     records: dict[str, dict[str, Any]] = {}
     budgets: set[int] = set()
+    prompt_sets: dict[str, set] = {}
 
     for path in sorted(run_dir.rglob("*.jsonl")):
         kind = record_part(str(path.relative_to(run_dir)))
@@ -357,8 +378,10 @@ def generation_cost(run_dir: Path, tokenizer=None, cost_per_million_tokens: floa
         fields = [f for f in ("response", "base", "edited") if f in rows[0]]
         if not fields:
             continue
+        prompts = {r.get("prompt") for r in rows}
         entry = {"record": str(path.relative_to(run_dir)), "kind": kind,
-                 "n_prompts": len({r.get("prompt") for r in rows}), "arms": {}}
+                 "n_prompts": len(prompts), "arms": {}}
+        prompt_sets[entry["record"]] = prompts
         for field in fields:
             arm = path.name.split("__")[0] if field == "response" else field
             lengths = [len(r.get(field) or "") for r in rows]
@@ -381,7 +404,11 @@ def generation_cost(run_dir: Path, tokenizer=None, cost_per_million_tokens: floa
     source = pair_records or [e for e in records.values() if e["kind"] == "response_labels"]
     measured = [a for e in source for a in e["arms"].values()]
     token_measured = [a for a in measured if "mean_response_tokens" in a]
-    n = sum(e["n_prompts"] for e in source)
+    # `n` is the distinct prompts the source covers: two per-arm label files holding the same prompts are
+    # one pair, not two runs of it, so the pair is the measured total when both arms were measured and only
+    # a single measured arm is doubled to its measured mean (issue #49).
+    prompts = set().union(*(prompt_sets[e["record"]] for e in source)) if source else set()
+    n = len(prompts)
     mean_chars = round(sum(a["mean_response_chars"] for a in measured) / len(measured), 4) if measured else None
     mean_tokens = round(sum(a["mean_response_tokens"] for a in token_measured) / len(token_measured), 4) \
         if token_measured else None
@@ -394,11 +421,10 @@ def generation_cost(run_dir: Path, tokenizer=None, cost_per_million_tokens: floa
         "generation_budget": sorted(budgets) if len(budgets) > 1 else (sorted(budgets)[0] if budgets else None),
         # A pair record already holds both arms, so its measured total is the cost; a single arm's record
         # is doubled to its measured mean.
-        "paired_response_chars": (sum(a["response_chars"] for a in measured) if pair_records else
+        "paired_response_chars": (sum(a["response_chars"] for a in measured) if len(measured) > 1 else
                                   (round(n * 2 * mean_chars, 4) if mean_chars is not None else None)),
-        "paired_response_tokens": (sum(a["response_tokens"] for a in token_measured) if pair_records and
-                                   token_measured else
-                                   (round(n * 2 * mean_tokens, 4) if mean_tokens is not None else None)),
+        "paired_response_tokens": (sum(a["response_tokens"] for a in token_measured) if len(token_measured) > 1
+                                   else (round(n * 2 * mean_tokens, 4) if mean_tokens is not None else None)),
     }
     if not measured:
         estimate["note"] = ("no generation record was kept in this run dir, so the paired cost cannot be "

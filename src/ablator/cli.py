@@ -120,9 +120,12 @@ def cmd_extract(args: argparse.Namespace) -> int:
 
     # The direction files are the record an eval reads to rebuild an edit when the artifact is gone, so a
     # rerun of extract into a run dir a report cites replaces the reconstruction that report depends on.
-    # Same check as the edit and eval paths (issue #49).
+    # The prompt identity is a record too: a run whose direction files were reclaimed still holds the
+    # contrast set and the held-out set an existing evaluation was measured on, and this call rewrites
+    # them. Same check as the edit and eval paths (issue #49).
     guard = _retention_guard(args, run_dir, "extract",
-                             writes=["direction/direction.safetensors", "direction/geometry.json"])
+                             writes=["direction/direction.safetensors", "direction/geometry.json"],
+                             fields=["seed", "direction_layer", "contrast_set"])
     if guard:
         return _refuse(args, run_dir, manifest, "extract", guard)
 
@@ -420,7 +423,8 @@ def _reported_stats(stats: dict) -> dict:
 
 
 def _retention_guard(args: argparse.Namespace, run_dir: Path, event: str,
-                     writes: list[str] | None = None, write_dir: str | None = None) -> str | None:
+                     writes: list[str] | None = None, write_dir: str | None = None,
+                     fields: list[str] | None = None) -> str | None:
     """The sentence a write needs when it would replace a record a committed report cites (issue #49).
 
     A run dir nobody cites has no reader to protect, so the guard is only read for a cited one. When the
@@ -428,11 +432,13 @@ def _retention_guard(args: argparse.Namespace, run_dir: Path, event: str,
     the caller's, but it has to be stated for the record to be readable afterwards. `writes` is the list
     of record paths this call would write, so a run that is being completed section by section — or a
     section a resumed run reads instead of recomputes — is not refused for a record it does not touch.
+    `fields` is the list of manifest fields the call rewrites, which are records even when the run's files
+    are gone.
     """
     if args.overwrite_cited:
         return None
     return check_overwrite(run_dir, Path(args.reports_dir), event, getattr(args, "arm", None),
-                           writes, write_dir)
+                           writes, write_dir, fields)
 
 
 def _refuse(args: argparse.Namespace, run_dir: Path, manifest: dict, event: str, guard: str) -> int:
