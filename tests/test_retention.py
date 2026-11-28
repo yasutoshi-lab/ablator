@@ -1092,7 +1092,8 @@ def test_an_attempt_the_check_stopped_is_not_a_committed_report(tmp_path):
     run = build_run(tmp_path / "runs" / "m" / "t9-ablator", {"manifest.yaml": "events: []\n",
                                                              "eval/refusal.json": '{"refusal_rate": 0.5}\n'})
     text = "記録: `runs/m/t9-ablator`\n"
-    (reports / "cross-t9-stopped.md").write_text(text, encoding="utf-8")
+    (reports / "cross-t9-stopped.md").write_text(
+        text + "the attempt that the retention check stopped\n", encoding="utf-8")
     assert cited_by(run, reports) == []
     assert check_overwrite(run, reports, "eval", writes=["eval/refusal.json"]) is None
     assert check_readback(run, reports) is None
@@ -1113,7 +1114,8 @@ def test_the_readback_check_reads_the_committed_report_not_the_aborted_attempt(t
                                                        "eval/refusal.json": '{"refusal_rate": 0.5}\n'})
     (reports / "card.md").write_text("記録: `runs/m/gate` の manifest\n", encoding="utf-8")
     (reports / "cross-gate-stopped.md").write_text(
-        "記録: `runs/m/gate/eval/paired/pairs.jsonl`\n", encoding="utf-8")
+        "記録: `runs/m/gate/eval/paired/pairs.jsonl`\n"
+        "this file is the attempt that the retention check stopped\n", encoding="utf-8")
     assert check_readback(run, reports) is None
 
     # The committed report itself names a record that cannot be read back, and it is the one reported.
@@ -1162,8 +1164,21 @@ def test_a_comparison_that_ran_with_a_tag_containing_stopped_is_a_committed_repo
     run = build_run(tmp_path / "runs" / "m" / "gate", {"manifest.yaml": "events: []\n",
                                                        "eval/refusal.json": '{"refusal_rate": 0.5}\n'})
     text = "記録: `runs/m/gate`\n"
-    (reports / "cross-stopped-model.md").write_text(text, encoding="utf-8")
-    assert is_stopped_attempt(Path("cross-stopped-model.md")) is False
-    assert is_stopped_attempt(Path("cross-t9-stopped.md")) is True
-    assert cited_by(run, reports) == ["cross-stopped-model.md"]
+    marker = "the attempt that the retention check stopped"
+    completed = reports / "cross-stopped-model.md"
+    completed.write_text(text, encoding="utf-8")
+    completed_json = reports / "cross-stopped-model.json"
+    completed_json.write_text(json.dumps({"rows": [{"run": "runs/m/gate"}], "stopped": {}}),
+                              encoding="utf-8")
+    attempt = reports / "cross-t9-stopped.md"
+    attempt.write_text(text + marker + "\n", encoding="utf-8")
+    attempt_json = reports / "cross-t9-stopped.json"
+    attempt_json.write_text(json.dumps({"rows": [], "stopped": {"ablator": {"step": "extract", "status": 1}}}),
+                            encoding="utf-8")
+    assert is_stopped_attempt(completed) is False
+    assert is_stopped_attempt(completed_json) is False
+    assert is_stopped_attempt(attempt) is True
+    assert is_stopped_attempt(attempt_json) is True
+    # The completed comparison is the reader the checks protect; the attempt is not.
+    assert cited_by(run, reports) == ["cross-stopped-model.json", "cross-stopped-model.md"]
     assert check_overwrite(run, reports, "eval", writes=["eval/refusal.json"]) is not None

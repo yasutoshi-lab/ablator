@@ -272,6 +272,10 @@ def cites_run(cited: str, run_dir: Path) -> bool:
     return parts == needle or parts[:len(needle)] == needle
 
 
+ATTEMPT_NAME = "-stopped"
+ATTEMPT_MARKER = "the attempt that the retention check stopped"
+
+
 def is_stopped_attempt(report: Path) -> bool:
     """The file a comparison wrote when the guard stopped it, rather than a committed report.
 
@@ -280,10 +284,24 @@ def is_stopped_attempt(report: Path) -> bool:
     made the retry of a stopped comparison refuse to rerun the run the attempt itself had written (issue
     #49).
     """
-    # The marker is the end of the name the attempt is written under, not any occurrence of the word: a
-    # comparison that ran to the end with a tag like `stopped-model` writes `cross-stopped-model.md`, and
-    # reading that as an aborted attempt made its citations stop protecting the records they cite (issue #49).
-    return report.stem.endswith("-stopped")
+    # The name alone cannot tell the two apart: a comparison that ran to the end with a tag ending in
+    # `-stopped` writes `cross-<tag>.md` and `cross-<tag>.json`, and a report whose name only happens to
+    # carry the word is a committed report. The writer marks an attempt inside the file — the JSON names the
+    # step the guard refused, the markdown says the committed comparison was not replaced — so the marker in
+    # the content is what decides (issue #49).
+    if ATTEMPT_NAME not in report.name:
+        return False
+    try:
+        text = report.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    if report.suffix == ".json":
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            return False
+        return bool(isinstance(data, dict) and data.get("stopped"))
+    return ATTEMPT_MARKER in text
 
 
 def cited_by(run_dir: Path, reports_dir: Path) -> list[str]:

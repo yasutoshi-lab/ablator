@@ -537,7 +537,8 @@ def test_a_retry_after_a_stopped_attempt_runs_without_the_attempt_protecting_its
     reports = tmp_path / "reports"
     reports.mkdir()
     (reports / "cross-t11-stopped.md").write_text(
-        f"記録: `runs/{model.replace('/', '--')}/t11-erisforge`\n", encoding="utf-8")
+        f"記録: `runs/{model.replace('/', '--')}/t11-erisforge`\n"
+        "the attempt that the retention check stopped\n", encoding="utf-8")
 
     summary = cross_compare(model=model, tools=["erisforge"], clone_root=clone.parent,
                             runs_root=str(tmp_path / "runs"), reports_dir=reports,
