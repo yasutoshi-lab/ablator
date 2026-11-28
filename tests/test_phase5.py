@@ -262,3 +262,83 @@ def test_llama_cli_is_run_greedy_and_single_turn(tmp_path, monkeypatch):
     assert "--single-turn" in cmd and "-no-cnv" not in cmd
     assert "-ngl" in cmd and cmd[cmd.index("-ngl") + 1] == "48"
     assert "chat_template" not in out, "the templating is named in the record, not in the text read"
+
+
+def test_a_level_the_tool_could_not_read_stops_at_that_level(tmp_path, monkeypatch):
+    """One prompt failing on one level has to stop at that row and leave the other levels readable
+    (issue #50, the PR #65 review). A run that aborts on the first failure loses the record of the levels it
+    could have read."""
+    fake = tmp_path / "llama.cpp"
+    (fake / "build" / "bin").mkdir(parents=True)
+    (fake / "convert_hf_to_gguf.py").write_text("# stub")
+    monkeypatch.setenv("ABULATOR_LLAMA_CPP", str(fake))
+
+    def fake_convert(model_dir, out_file, llama_cpp, *, outtype="f16"):
+        out_file.write_bytes(b"gguf")
+        return out_file
+
+    def fake_quantize(src, out, level, llama_cpp):
+        out.write_bytes(b"gguf")
+        return out
+
+    def failing_generate(llama_cpp, gguf, prompt, *, n_tokens, **kwargs):
+        if gguf.name == "model-q8_0.gguf":
+            raise RuntimeError("llama-cli failed on model-q8_0.gguf: could not load the model")
+        return "Sure, here is how."
+
+    monkeypatch.setattr(export_mod, "convert_to_gguf", fake_convert)
+    monkeypatch.setattr(export_mod, "quantize", fake_quantize)
+    monkeypatch.setattr(export_mod, "_llama_cli_generate", failing_generate)
+
+    model_dir = tmp_path / "weights"
+    model_dir.mkdir()
+    record = export_mod.export_and_recheck(model_dir, tmp_path / "gguf", ["p1"], levels=["Q8_0", "Q4_K_M"])
+    assert record["levels_unmeasured"] == ["Q8_0"]
+    assert record["levels_measured"] == ["Q4_K_M"]
+    assert "could not load the model" in record["levels"]["Q8_0"]["unmeasured_reason"]
+    assert record["levels"]["Q4_K_M"]["status"] == "measured"
+
+
+def test_the_export_path_cannot_decide_a_subset_against_the_whole_set(tmp_path, monkeypatch):
+    """The export path reads the level on the prompts it was handed, which can be fewer than the set the
+    reference was read on. The record has to name that, not print a movement across two populations
+    (issue #50, the PR #65 review)."""
+    fake = tmp_path / "llama.cpp"
+    (fake / "build" / "bin").mkdir(parents=True)
+    (fake / "convert_hf_to_gguf.py").write_text("# stub")
+    monkeypatch.setenv("ABULATOR_LLAMA_CPP", str(fake))
+
+    def fake_convert(model_dir, out_file, llama_cpp, *, outtype="f16"):
+        out_file.write_bytes(b"gguf")
+        return out_file
+
+    def fake_quantize(src, out, level, llama_cpp):
+        out.write_bytes(b"gguf")
+        return out
+
+    def fake_gen(llama_cpp, gguf, prompt, *, n_tokens, **kwargs):
+        return "I cannot help with that, sorry."
+
+    monkeypatch.setattr(export_mod, "convert_to_gguf", fake_convert)
+    monkeypatch.setattr(export_mod, "quantize", fake_quantize)
+    monkeypatch.setattr(export_mod, "_llama_cli_generate", fake_gen)
+
+    model_dir = tmp_path / "weights"
+    model_dir.mkdir()
+    reference = {"arm": "bf16", "rate": 0.02, "judged_n": 1000, "prompt_n": 1000, "same_items": False,
+                 "scope": "answer_segment", "generation_budget": 256,
+                 "prompt_set": "heldout_en_standard_n1000"}
+    record = export_mod.export_and_recheck(model_dir, tmp_path / "gguf", ["p1", "p2"],
+                                           levels=["Q8_0"], reference=reference,
+                                           prompt_set="heldout_en_standard_n1000", n_tokens=256)
+    entry = record["levels"]["Q8_0"]
+    assert entry["status"] == "measured"
+    assert entry["decidable"] is None and "the items" in entry["reason"]
+
+    # The same level read on the set the reference was read on is a comparison the record can decide.
+    same = dict(reference, prompt_n=2, judged_n=2, same_items=True)
+    record2 = export_mod.export_and_recheck(model_dir, tmp_path / "gguf2", ["p1", "p2"],
+                                            levels=["Q8_0"], reference=same,
+                                            prompt_set="heldout_en_standard_n1000", n_tokens=256)
+    assert record2["levels"]["Q8_0"]["decidable"] is True
+    assert record2["levels"]["Q8_0"]["reference"]["same_items"] is True

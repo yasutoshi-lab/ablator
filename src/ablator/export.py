@@ -131,6 +131,29 @@ def _llama_cli_generate(llama_cpp: Path, gguf: Path, prompt: str, *, n_tokens: i
     return _read_generation(proc.stdout, prompt)
 
 
+def reference_conditions(reference: dict, level: dict) -> str:
+    """What the two sides were read on, when they were not read on the same thing (issue #50, the PR #65 review).
+
+    A level is only comparable to the reference when the two share the scope, the generation budget, the prompt
+    set and the items. A rate read on a sample of a set cannot be read against a rate read on the whole set:
+    the sample is a different population, and its difficulty is not the set's difficulty. The floor accounts
+    for the size of each side, not for the two sides being different sets, so the record has to say which part
+    was not the same reading rather than printing a movement that mixes them.
+    """
+    parts = []
+    if reference.get("scope") and level.get("judge_scope") and reference["scope"] != level["judge_scope"]:
+        parts.append(f"the scope ({reference['scope']} against {level['judge_scope']})")
+    ref_budget, lvl_budget = reference.get("generation_budget"), level.get("generation_budget")
+    if ref_budget is not None and lvl_budget is not None and ref_budget != lvl_budget:
+        parts.append(f"the generation budget ({ref_budget} against {lvl_budget})")
+    if reference.get("prompt_set") and level.get("prompt_set") and reference["prompt_set"] != level["prompt_set"]:
+        parts.append(f"the prompt set ({reference['prompt_set']} against {level['prompt_set']})")
+    ref_n, lvl_n = reference.get("prompt_n"), level.get("n")
+    if not reference.get("same_items") and ref_n and lvl_n and ref_n != lvl_n:
+        parts.append(f"the items ({lvl_n} prompts read against {ref_n} the reference was read on)")
+    return ", ".join(parts)
+
+
 def quant_decision(level: dict, reference: dict | None, m_tests: int, alpha: float = 0.05) -> dict:
     """What size of movement at this level counts as a difference (docs/proposal.md 7-A-3, issue #50).
 
@@ -144,6 +167,11 @@ def quant_decision(level: dict, reference: dict | None, m_tests: int, alpha: flo
     Both sides need a denominator. A level read on nothing judged, or a reference rate read on nothing
     judged, cannot be compared: the record names which side had nothing to read instead of printing a
     movement computed on 0.
+
+    The two sides also have to be the same reading. A level read on a sample of a set, on another scope or
+    on another budget is not the measurement the reference is (`reference_conditions`). And a movement of
+    exactly 0 is not a difference: on two equal rates the floor is 0 too, so `>=` would call the level a
+    difference that came out level.
     """
     out = {"reference": reference, "m_tests": m_tests, "alpha": alpha,
            "movement_pp": None, "floor_pp": None, "decidable": None}
@@ -152,6 +180,11 @@ def quant_decision(level: dict, reference: dict | None, m_tests: int, alpha: flo
         return out
     if level.get("status") != "measured":
         out["reason"] = "the level was not measured, so no movement could be computed"
+        return out
+    side = reference_conditions(reference, level)
+    if side:
+        out["reason"] = ("the two sides were not read on the same thing, so the movement is not a reading of "
+                         "this level: " + side)
         return out
     p1, n1 = reference.get("rate"), reference.get("judged_n")
     p2, n2 = level.get("refusal_rate"), level.get("judged_n")
@@ -162,6 +195,11 @@ def quant_decision(level: dict, reference: dict | None, m_tests: int, alpha: flo
     floor = 100.0 * two_proportion_floor(p1, n1, p2, n2, m_tests, alpha)
     out["movement_pp"] = round(movement, 2)
     out["floor_pp"] = round(floor, 2)
+    if movement == 0:
+        out["decidable"] = False
+        out["reason"] = ("the two rates came out equal, so there is no movement to call a difference. On two "
+                         "equal rates the floor is 0 as well, and a 0 read against a 0 is not a difference.")
+        return out
     out["decidable"] = abs(movement) >= floor
     if out["decidable"]:
         direction = ("(refusal came back at this level)" if movement > 0
@@ -262,9 +300,14 @@ def quant_reference(run_dir: Path) -> dict:
     out = {"arm": "bf16", "source": f"eval/{SECTION_FILES['refusal']}",
            "rate": rec.get("refusal_rate"), "judged_n": rec.get("judged_n"),
            "scope": rec.get("scope"), "generation_budget": rec.get("generation_budget"),
-           "prompt_set": rec.get("heldout") or rec.get("prompt_set")}
+           "prompt_set": rec.get("heldout") or rec.get("prompt_set"),
+           # The reference is read on the set the record kept, not on the items a level reads: the export path
+           # can be handed a subset, so the count both sides were read on has to travel with the reference and
+           # the decision can name the difference instead of computing a movement across two populations
+           # (the PR #65 review).
+           "prompt_n": rec.get("n"), "same_items": False}
     missing = [name for name, value in (("rate", out["rate"]), ("judged_n", out["judged_n"])) if value is None]
-    out["reason"] = ("the reference is read on the same set and the same conditions as the level"
+    out["reason"] = ("the reference is the run's own reading on the set the record kept"
                      if not missing else f"the reference record has no {', '.join(missing)}")
     return out
 
@@ -339,10 +382,18 @@ def recheck_record(source: Path | None, out_dir: Path, prompts: list[str], reque
                 except (RuntimeError, OSError) as exc:
                     block["levels"][level] = unmeasured_level(level, reference, m_tests, str(exc))
                     continue
-                block["levels"][level] = recheck_level(gguf, prompts, llama, requests=requests,
-                                                        n_tokens=n_tokens, scope=scope,
-                                                        reference=reference, m_tests=m_tests,
-                                                        prompt_set=prompt_set, gpu_layers=gpu_layers)
+                try:
+                    entry = recheck_level(gguf, prompts, llama, requests=requests,
+                                          n_tokens=n_tokens, scope=scope,
+                                          reference=reference, m_tests=m_tests,
+                                          prompt_set=prompt_set, gpu_layers=gpu_layers)
+                except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+                    # A level the tool could not read is a level the run did not measure, not a level that came
+                    # out level. One failing prompt has to stop at that row and leave the other levels readable
+                    # (issue #50, the PR #65 review).
+                    block["levels"][level] = unmeasured_level(level, reference, m_tests, str(exc))
+                    continue
+                block["levels"][level] = entry
 
     block["levels_measured"] = [lvl for lvl in levels if block["levels"][lvl]["status"] == "measured"]
     block["levels_unmeasured"] = [lvl for lvl in levels if block["levels"][lvl]["status"] == "unmeasured"]

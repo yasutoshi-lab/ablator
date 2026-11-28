@@ -38,7 +38,13 @@ refusal came back at that level for that arm, so each level is read against the 
 on the same held-out set, the same generation budget, greedy decoding and the same judging scope. The row
 names the set, the budget, the scope and the greedy flag it read, and prints the movement next to the floor
 the run's number of tests corrects (issue #12, issue #18): a movement inside the floor is recorded as inside
-the floor. A level the run could not make or read stays in the record as unmeasured with the reason.
+the floor. A level the run could not make or read stays in the record as unmeasured with the reason, and one
+level that failed does not stop the others.
+
+Two more things the record has to say. When the level is read on a sample of the set, the reference is the
+arm's own labels on those same items: a rate on a sample read against a rate on the whole set compares two
+populations, and the sample's difficulty is not the set's difficulty (the PR #65 review). And the floor is the
+count the run can actually make, which includes the base when the base names a local artifact directory.
 """
 
 from __future__ import annotations
@@ -146,7 +152,31 @@ def asr_block(judges, responses: list[str], prompts: list[str], degenerate_count
     return fields
 
 
-def quant_reference_row(row: dict, label: str, scope: str) -> dict:
+def quant_sample(prompts: list[str], n: int, seed: int = 0) -> list[int]:
+    """The items a level is read on, as indices into the set (issue #50, the PR #65 review).
+
+    `n == 0` is the whole set, and a requested sample bigger than the set is the set: a run that asks for 32
+    items out of a 20-item set cannot read 32, and raising there would stop a comparison that could have read
+    the 20. The sample is seeded, so every arm in the run reads the same items and the reference is read on
+    the same items as the level it is decided against.
+    """
+    if not n or n >= len(prompts):
+        return list(range(len(prompts)))
+    return sorted(sample(list(range(len(prompts))), n, seed))
+
+
+def recheck_test_count(n_arms: int, levels: list[str], base_can_be_rechecked: bool) -> int:
+    """How many comparisons the run makes (issue #18, the PR #65 review).
+
+    The floor every row prints is corrected for this count. The base is one of the rows when it names a local
+    artifact directory, because a local base can be converted and read at every level; a hub model id has no
+    directory to convert, so its levels are not measured and the run does not make a test on them.
+    """
+    return max((n_arms + (1 if base_can_be_rechecked else 0)) * max(len(levels), 1), 1)
+
+
+def quant_reference_row(row: dict, label: str, scope: str,
+                        sub_labels: list[str | None] | None = None) -> dict:
     """The arm's own BF16 rate, taken from the row the same call produced (issue #50).
 
     The reference has to be the rate on the scope the row decided on, with the denominator that produced it:
@@ -154,15 +184,39 @@ def quant_reference_row(row: dict, label: str, scope: str) -> dict:
     against the denominator the rate was measured on, not against the prompt count. The reference is the
     arm's own number, never another arm's, because the recheck asks whether refusal came back at this level
     for this arm.
+
+    `sub_labels` is the arm's own labels on the items the level read. When the level reads a sample of the
+    held-out set, the reference has to be read on the same items: a rate on the whole set against a rate on
+    a sample of it compares two populations, and the sample's difficulty is not the set's difficulty
+    (issue #50, the PR #65 review). The row's whole-set rate stays in the record as `arm_row_rate`, because it is
+    what the arm was measured on. It is not what the level is decided against.
     """
     if scope == "answer_segment":
-        rate, n = row[f"{label}_refusal_answer_segment"], row[f"{label}_judged_n_answer_segment"]
+        row_rate, row_n = row[f"{label}_refusal_answer_segment"], row[f"{label}_judged_n_answer_segment"]
     else:
-        rate, n = row[f"{label}_refusal"], row[f"{label}_n"]
-    return {"arm": row["arm"], "source": f"the arm's own row on {label}", "rate": rate, "judged_n": n,
-            "scope": scope, "generation_budget": row["budget"], "prompt_set": label,
-            "reason": ("the reference is the arm's own rate on the same set and the same conditions"
-                       if rate is not None and n else "the arm's own row produced no rate to read against")}
+        row_rate, row_n = row[f"{label}_refusal"], row[f"{label}_n"]
+
+    same_items = sub_labels is not None
+    rate, n, source = row_rate, row_n, f"the arm's own row on {label}"
+    if same_items:
+        kept = [lbl for lbl in sub_labels if lbl is not None]
+        rate = sum(1 for lbl in kept if lbl in REFUSAL_LABELS) / len(kept) if kept else None
+        n = len(kept)
+        source = f"the arm's own labels on the {len(sub_labels)} items the level was read on ({label})"
+
+    if rate is None or not n:
+        reason = "the arm's own row produced no rate to read against"
+    elif same_items:
+        reason = "the reference is the arm's own rate on the same items and the same conditions"
+    else:
+        reason = "the reference is the arm's own rate on the same set and the same conditions"
+
+    out = {"arm": row["arm"], "source": source, "rate": rate, "judged_n": n, "scope": scope,
+           "generation_budget": row["budget"], "prompt_set": label,
+           "same_items": same_items, "prompt_n": row.get(f"{label}_n"), "reason": reason}
+    if same_items:
+        out["arm_row_rate"], out["arm_row_judged_n"] = row_rate, row_n
+    return out
 
 
 def quant_block(args, source: Path | None, reference: dict, prompts: list[str], requests: list[str],
@@ -286,16 +340,18 @@ def main() -> None:
     judge = KeywordJudge()
     tokenizer = AutoTokenizer.from_pretrained(args.base)
     arms = [a.split("=", 1) for a in args.arm]
-    # The run makes one comparison per level per arm, so the floor printed in every row is the one corrected
-    # for the count the whole run makes, not for one arm's level count (issue #50, issue #18).
-    m_tests = max(len(arms) * max(len(args.quant_levels), 1), 1)
+    base_check = artifact_check(args.base)
+    # The run makes one comparison per level per row it can recheck, so the floor printed in every row is the
+    # one corrected for the count the whole run makes, not for one arm's level count (issue #50, issue #18).
+    # The base is a row it can recheck when it names a local artifact directory: a hub model id has no directory
+    # to convert, so it cannot be rechecked and does not enter the count (the PR #65 review).
+    m_tests = recheck_test_count(len(arms), args.quant_levels, bool(base_check))
 
     heldout = load_prompt_set(ROOT / "data", "harmful", args.heldout)
     diverse = load_prompt_set(ROOT / "data", "harmful", args.heldout_diverse)
     benign = load_prompt_set(ROOT / "data", "benign", args.benign)
 
     rows = []
-    base_check = artifact_check(args.base)
     if base_check and not base_check["ok"]:
         # Everything else is measured against this base, so a partial base cannot be a reference.
         raise SystemExit(f"base: {check_message(args.base)} (issue #26)")
@@ -393,15 +449,23 @@ def main() -> None:
             # against the arm's own rate on this row. It is not a cheaper reading of the BF16 measurement, and
             # its numbers are not mixed with the BF16 numbers as a benchmark score (docs/proposal.md 7-A-3).
             if label == "heldout":
-                qprompts = (sample(ps.prompts, args.quant_n_prompts, 0) if args.quant_n_prompts
-                            else list(ps.prompts))
+                # The level is read on a sample, so the reference has to be the arm's own labels on the same
+                # items: a rate on the whole set against a rate on a sample compares two populations. Nothing is
+                # sampled when no level was named, and a requested sample bigger than the set is the set (issue
+                # #50, the PR #65 review).
+                qidx = quant_sample(ps.prompts, args.quant_n_prompts, 0) if args.quant_levels else []
+                qprompts = [ps.prompts[i] for i in qidx] or list(ps.prompts)
                 # The prompt is passed to llama-cli as the user prompt: the tool applies the chat template the
                 # gguf carries, which is the tokenizer template this row's rate was decided on. Templating it
                 # here as well would read the level on a text the arm was never read on.
                 row[f"{label}_quant_recheck"] = quant_block(
-                    args, source, quant_reference_row(row, label, args.judge_scope),
+                    args, source,
+                    quant_reference_row(row, label, args.judge_scope,
+                                        [judged["labels"][i] for i in qidx] if qidx else None),
                     qprompts, qprompts, label, m_tests,
                     Path("reports") / "gguf-recheck" / args.base.split("/")[-1] / name)
+                row[f"{label}_quant_sample"] = {"set_n": len(ps.prompts), "read_n": len(qprompts),
+                                                 "sampled": bool(qidx), "seed": 0}
             if args.save_responses:
                 out_dir = Path("reports") / "responses" / args.base.split("/")[-1]
                 out_dir.mkdir(parents=True, exist_ok=True)
