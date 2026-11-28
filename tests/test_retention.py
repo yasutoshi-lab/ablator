@@ -18,7 +18,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from ablator import manifest as manifest_mod
 from ablator.retention import (RECORD_PARTS, arm_run_dir, check_cited, check_overwrite,
-                               check_readback, cites_run, generation_cost, in_repo,
+                               check_readback, cited_paths, cites_run, generation_cost, in_repo,
                                inventory, record_estimate, record_part, records_recorded)
 
 
@@ -119,34 +119,87 @@ def test_a_citation_to_a_longer_run_name_is_not_a_citation_of_its_prefix(tmp_pat
     assert cites_run("runs/m/arms-ours-seed0-a40_kl07", short) is False
 
 
+def test_a_citation_inside_json_is_not_read_with_its_delimiter(tmp_path):
+    """A machine-written card cites its record as a JSON string. Reading the closing quote or the comma as
+    part of the path turns a record that is on disk into one that is missing."""
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    run = build_run(tmp_path / "runs" / "m" / "gate", {"manifest.yaml": "events: []\n",
+                                                        "eval/refusal.json": "{}"})
+    text = json.dumps({"record": "runs/m/gate/eval/refusal.json",
+                       "parts": ["runs/m/gate/manifest.yaml"]})
+    (reports / "card.json").write_text(text, encoding="utf-8")
+    assert cited_paths(text) == ["runs/m/gate/eval/refusal.json", "runs/m/gate/manifest.yaml"]
+    assert check_cited(reports / "card.json", tmp_path) is None
+
+
+def test_a_citation_is_matched_to_an_absolute_run_dir_from_the_runs_component(tmp_path):
+    """The report lives in the repo and cites the path as it was written; the run dir is the absolute path
+    on the machine that ran it. A match at a fixed depth would not see the same record, since a run dir can
+    sit deeper under `runs`."""
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    machine = tmp_path / "home" / "gotech"
+    deep = build_run(machine / "runs" / "Qwen3.8-27B" / "expanded-pool-seed0",
+                     {"manifest.yaml": "events: []\n"})
+    (reports / "card.md").write_text(
+        "記録: `runs/Qwen3.8-27B/expanded-pool-seed0`\n", encoding="utf-8")
+    assert cites_run("runs/Qwen3.8-27B/expanded-pool-seed0", deep)
+    # A citation of a record inside the dir is a citation of the dir the report reads its judgement from.
+    assert cites_run("runs/Qwen3.8-27B/expanded-pool-seed0/eval/refusal.json", deep)
+    assert check_readback(deep, reports, repo_root=machine) is None
+    # A sibling run dir under the same `runs` is a different record, so it has no reader to protect.
+    sibling = build_run(machine / "runs" / "Qwen3.8-27B" / "seed1", {"manifest.yaml": "events: []\n"})
+    assert cites_run("runs/Qwen3.8-27B/expanded-pool-seed0", sibling) is False
+    assert check_overwrite(sibling, reports, "edit", "gate") is None
+
+
 def test_the_write_refuses_to_replace_a_record_a_report_cites(tmp_path):
     reports = tmp_path / "reports"
     reports.mkdir()
     run = build_run(tmp_path / "runs" / "m" / "step4-gate", {"manifest.yaml": "events: []\n"})
     manifest = manifest_mod.load(run)
+    # `cmd_edit` writes the block at a fixed key and appends its own event; the card reads the block when
+    # no arm is named, so the block is what a second call replaces (issue #20).
+    manifest_mod.update(manifest, edit={"arm": "gate"})
     manifest_mod.append_event(run, manifest, "edit", arm="gate", energy_at_choice=0.09)
     (reports / "compare-arms.md").write_text("記録: `runs/m/step4-gate` の manifest\n", encoding="utf-8")
 
-    msg = check_overwrite(run, reports, "nogate")
-    assert msg and "compare-arms.md" in msg and "edit record for arm gate" in msg
+    msg = check_overwrite(run, reports, "edit", "nogate")
+    assert msg and "compare-arms.md" in msg and "manifest `edit` block written for arm gate" in msg
     # A rewrite of the same arm replaces the same cited line, so it is named too.
-    assert "edit record for arm gate" in check_overwrite(run, reports, "gate")
-    # A write that names no arm still replaces the cited record, so it is refused too.
-    assert "edit record for arm gate" in check_overwrite(run, reports)
+    assert "manifest `edit` block" in check_overwrite(run, reports, "edit", "gate")
+    # A write that names no arm still replaces the cited block, so it is refused too.
+    assert "manifest `edit` block" in check_overwrite(run, reports, "edit")
     # A dir nothing cites has no reader to protect.
     uncited = build_run(tmp_path / "runs" / "m" / "fresh", {"manifest.yaml": "events: []\n"})
-    assert check_overwrite(uncited, reports, "gate") is None
+    assert check_overwrite(uncited, reports, "edit", "gate") is None
 
-    # An edit written under no arm name wrote the same block the report reads, so it is a record even
-    # without a name; the same is true of an older manifest that carries the block with no event.
-    unnamed = build_run(tmp_path / "runs" / "m" / "gate2", {"manifest.yaml": "events: []\n"})
-    manifest_mod.append_event(unnamed, manifest_mod.load(unnamed), "edit", energy_at_choice=0.09)
+    # The block is what the card reads when no arm is named, so an edit written under no arm name is a
+    # record even without a name; an older manifest carries the block with no event for it.
+    unnamed = build_run(tmp_path / "runs" / "m" / "gate2", {"manifest.yaml": "edit: {}\n"})
     (reports / "second.md").write_text(f"記録: {unnamed}\n", encoding="utf-8")
-    assert records_recorded(unnamed) == [{"event": "edit", "arm": None}]
-    assert "written under no arm name" in check_overwrite(unnamed, reports, "nogate")
+    assert "written under no arm name" in check_overwrite(unnamed, reports, "edit", "nogate")
     old = build_run(tmp_path / "runs" / "m" / "old", {"manifest.yaml": "edit:\n  arm: legacy\n"})
     (reports / "old.md").write_text(f"記録: {old}\n", encoding="utf-8")
-    assert records_recorded(old) == [{"event": "edit", "arm": "legacy"}]
+    assert "written for arm legacy" in check_overwrite(old, reports, "edit", "new")
+
+    # The guard is about what this call writes: a first eval into a cited run does not replace the edit
+    # record, so it is not refused for it (issue #49).
+    assert check_overwrite(run, reports, "eval", "gate", writes=["eval/refusal.json"]) is None
+    # A section already on disk is a record the report reads, so writing it again is the overwrite.
+    full = build_run(tmp_path / "runs" / "m" / "gate", {"manifest.yaml": "events: []\n",
+                                                        "eval/refusal.json": "{}"})
+    (reports / "gate.md").write_text(f"記録: {full} の eval section\n", encoding="utf-8")
+    assert "eval/refusal.json" in check_overwrite(full, reports, "eval", "gate", writes=["eval/refusal.json"])
+    # A resumed eval reads the sections already there, so only the sections it recomputes can replace a
+    # cited record.
+    assert check_overwrite(full, reports, "eval", "gate", writes=["eval/divergence.json"]) is None
+    # The capability path writes the per-item logs the paired test reads.
+    assert "eval/capability/samples_gsm8k_0.jsonl" in check_overwrite(
+        build_run(tmp_path / "runs" / "m" / "gate", {"manifest.yaml": "events: []\n",
+            "eval/capability/samples_gsm8k_0.jsonl": '{"doc_id": 0}\n'}), reports, "capability",
+        "gate", write_dir="eval/capability")
 
 
 def test_the_per_arm_rule_names_the_arms_the_dir_holds_and_whether_its_name_says_which(tmp_path):
@@ -260,8 +313,12 @@ def test_the_cli_refuses_an_eval_rerun_into_a_cited_run_dir(tmp_path):
 
     reports = tmp_path / "reports"
     reports.mkdir()
-    run = build_run(tmp_path / "runs" / "m" / "gate", {"manifest.yaml": "events: []\n"})
-    manifest_mod.append_event(run, manifest_mod.load(run), "eval", arm="gate")
+    # `divergence` is a section every eval call plans, so the guard reads against a write this call makes
+    # even when the run recorded no held-out prompts.
+    run = build_run(tmp_path / "runs" / "m" / "gate", {"manifest.yaml": "events: []\n",
+                                                        "eval/divergence.json": "{}"})
+    manifest = manifest_mod.load(run)
+    manifest_mod.append_event(run, manifest, "eval", arm="gate", generation_budget=64)
     # A report cites the run dir the way it was written, under `runs/`, not as an absolute path.
     (reports / "compare-arms.md").write_text("記録: `runs/m/gate` の manifest\n", encoding="utf-8")
 
@@ -270,12 +327,35 @@ def test_the_cli_refuses_an_eval_rerun_into_a_cited_run_dir(tmp_path):
     assert main(["eval", "--model", "m", "--run-dir", str(run), "--reports-dir", str(reports),
                  "--arm", "gate", "--device", "cpu"]) == 1
     event = manifest_mod.load(run)["events"][-1]
-    assert event["status"] == "refused" and "compare-arms.md" in event["details"]["error"]
+    assert event["event"] == "retention" and event["details"]["refuses"] == "eval"
+    assert event["status"] == "refused" and "eval/divergence.json" in event["details"]["error"]
+    # The measurement event stays the latest one heal and the resumed-eval identity read.
+    assert [e for e in manifest_mod.load(run)["events"] if e["event"] == "eval"][-1]["details"][
+        "generation_budget"] == 64
 
-    # A resumed eval reads what is already in the dir instead of writing it, so it cannot overwrite.
-    args = cli.build_parser().parse_args(["eval", "--model", "m", "--run-dir", str(run),
-                                          "--reports-dir", str(reports), "--arm", "gate", "--resume"])
-    assert cli._retention_guard(args, run) is None
+    # A first eval into the same cited run writes nothing that is already there, so it is not refused.
+    fresh = build_run(tmp_path / "runs" / "m" / "gate2", {"manifest.yaml": "events: []\n"})
+    (reports / "gate2.md").write_text("記録: `runs/m/gate2`\n", encoding="utf-8")
+    args = cli.build_parser().parse_args(["eval", "--model", "m", "--run-dir", str(fresh),
+                                          "--reports-dir", str(reports), "--arm", "gate2"])
+    assert cli._retention_guard(args, fresh, "eval", writes=["eval/divergence.json"]) is None
+
+    # A resumed eval reads the sections already on disk instead of writing them, so it can complete a cited
+    # run without replacing the record that run's report reads.
+    done = build_run(tmp_path / "runs" / "m" / "gate3", {"manifest.yaml": "events: []\n",
+                                                          "eval/divergence.json": "{}",
+                                                          "eval/overrefusal.json": "{}",
+                                                          "eval/paired_metrics.json": "{}"})
+    (reports / "gate3.md").write_text("記録: `runs/m/gate3`\n", encoding="utf-8")
+    assert main(["eval", "--model", "m", "--run-dir", str(done), "--reports-dir", str(reports),
+                 "--arm", "gate3", "--resume", "--device", "cpu"]) == 0
+
+    # extract rewrites the direction files, which are the record an eval reads to rebuild the edit.
+    args = cli.build_parser().parse_args(["extract", "--model", "m", "--run-dir", str(run),
+                                          "--reports-dir", str(reports)])
+    build_run(run / "direction", {"geometry.json": "{}"})
+    assert "direction/geometry.json" in cli._retention_guard(args, run, "extract",
+                                                             writes=["direction/geometry.json"])
 
 
 def test_the_cli_refuses_an_edit_that_would_replace_a_cited_record(tmp_path):
@@ -288,24 +368,26 @@ def test_the_cli_refuses_an_edit_that_would_replace_a_cited_record(tmp_path):
     reports.mkdir()
     run = build_run(tmp_path / "runs" / "m" / "gate", {"manifest.yaml": "events: []\n"})
     manifest = manifest_mod.load(run)
+    manifest_mod.update(manifest, edit={"arm": "gate"})
     manifest_mod.append_event(run, manifest, "edit", arm="gate")
     (reports / "compare-arms.md").write_text("記録: `runs/m/gate` の manifest\n", encoding="utf-8")
 
     assert main(["edit", "--model", "m", "--run-dir", str(run), "--reports-dir", str(reports),
                  "--arm", "nogate", "--device", "cpu"]) == 1
     event = manifest_mod.load(run)["events"][-1]
-    # The refusal names the record the report reads, not the work the run skipped, and it is recorded so
-    # the run dir says why it did not write.
+    # The refusal is recorded under its own event: heal and the resumed-eval identity pick the latest
+    # `edit`/`eval` event, and a refusal carries no measurement to read.
+    assert event["event"] == "retention" and event["details"]["refuses"] == "edit"
     assert event["status"] == "refused" and "compare-arms.md" in event["details"]["error"]
-    assert "gate" in event["details"]["error"]
+    assert "manifest `edit` block" in event["details"]["error"]
 
     # The escape hatch is asked for, not assumed: with it the guard is not read at all.
     args = parser.parse_args(["edit", "--model", "m", "--run-dir", str(run), "--reports-dir", str(reports),
                               "--arm", "nogate"])
-    assert cli._retention_guard(args, run) is not None
+    assert cli._retention_guard(args, run, "edit") is not None
     assert cli._retention_guard(parser.parse_args(["edit", "--model", "m", "--run-dir", str(run),
                                                    "--reports-dir", str(reports), "--arm", "nogate",
-                                                   "--overwrite-cited"]), run) is None
+                                                   "--overwrite-cited"]), run, "edit") is None
 
 
 def test_the_cli_report_names_a_cited_record_it_cannot_read_back(tmp_path):

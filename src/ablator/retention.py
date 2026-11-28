@@ -41,7 +41,7 @@ RECORD_PARTS = {
 }
 
 WEIGHT_SUFFIXES = (".safetensors", ".bin", ".gguf")
-CITE_PATTERN = re.compile(r"(?:runs|reports)/[^\s`'\)\]]+")
+CITE_PATTERN = re.compile(r"(?:runs|reports)/[^\s`'\)\]\",]+")
 
 RULE = ("a record a report cites survives only while it is kept: everything under `runs/` is gitignored, "
         "so the parts a later judgement reads have to be kept on disk or committed under `reports/`. "
@@ -147,14 +147,15 @@ def cites_run(cited: str, run_dir: Path) -> bool:
 
     A report cites a run dir the way it was written, which is the path under `runs/` rather than the
     absolute path on the machine that ran it, so both spellings are matched. The comparison is by
-    components: `runs/m/arms-ours-seed0-a40_kl07` is not a citation of `runs/m/arms-ours-seed0`, and a
-    text search would read it as one, blocking a run that no report reads.
+    components from the `runs` part, not by a fixed depth: `runs/Qwen/Qwen3.8-27B/expanded-pool-seed0`
+    has three components under `runs`, and `runs/m/arms-ours-seed0-a40_kl07` is not a citation of
+    `runs/m/arms-ours-seed0`. A text search would read it as one, blocking a run that no report reads.
     """
     parts = PurePosixPath(cited).parts
-    run_dir = Path(run_dir)
-    if parts == run_dir.parts:
+    run_parts = Path(run_dir).parts
+    if parts == run_parts:
         return True
-    needle = tuple(run_dir.parts[-3:]) if "runs" in run_dir.parts else tuple(run_dir.parts)
+    needle = run_parts[run_parts.index("runs"):] if "runs" in run_parts else run_parts
     return parts == needle or parts[:len(needle)] == needle
 
 
@@ -229,14 +230,17 @@ def records_recorded(run_dir: Path) -> list[dict[str, Any]]:
     return records
 
 
-def check_overwrite(run_dir: Path, reports_dir: Path, arm: str | None = None) -> str | None:
+def check_overwrite(run_dir: Path, reports_dir: Path, event: str, arm: str | None = None,
+                    writes: list[str] | None = None, write_dir: str | None = None) -> str | None:
     """The sentence a write needs when it would replace a record a committed report cites, or None.
 
-    The check is read before the write. A run dir a report cites already carries the decision that report
-    reads, so a second call into the same dir does not add a record; it replaces one. The message names
-    the report and the arm whose record would be lost, which is what the second edit in `step4-gate`
-    could not say (issue #20). A rewrite of the same arm is covered too: the report reads that arm's
-    record, and a second call is what makes it a different record.
+    The check is read before the write, and it is only about what this call replaces. A run being
+    completed section by section writes nothing that is already there, so it is not refused; a call that
+    rewrites a record the report reads is. Two shapes are replaced:
+
+    - a manifest block written at a fixed key (`edit`), which the card reads when no arm is named, so a
+      second call replaces the record the first one wrote (`step4-gate`, issue #20);
+    - a record file that already exists where this call writes.
 
     A write into a dir nothing cites is not judged: there is no reader to protect.
     """
@@ -246,13 +250,25 @@ def check_overwrite(run_dir: Path, reports_dir: Path, arm: str | None = None) ->
     citing = cited_by(run_dir, reports_dir)
     if not citing:
         return None
-    held = records_recorded(run_dir)
-    if not held:
+    manifest = _read_manifest(run_dir) or {}
+    replaced = []
+    # An empty block is still the block the card reads, so the check is on the key, not on its contents.
+    if event in manifest:
+        arm_of_block = (manifest.get(event) or {}).get("arm")
+        replaced.append(f"the manifest `{event}` block"
+                        + (f" written for arm {arm_of_block}" if arm_of_block else
+                           " written under no arm name"))
+    existing = [w for w in (writes or []) if (run_dir / w).exists()]
+    if write_dir:
+        base = run_dir / write_dir
+        existing += [str(f.relative_to(run_dir)) for f in sorted(base.rglob("*"))
+                     if f.is_file() and record_part(str(f.relative_to(run_dir)))]
+    if existing:
+        replaced.append("the record file(s) " + ", ".join(sorted(existing)))
+    if not replaced:
         return None
-    named = [f"{r['event']} record{' for arm ' + r['arm'] if r['arm'] else ' written under no arm name'}"
-             for r in held]
-    return (f"would replace a cited record: {', '.join(citing)} reads the {'; '.join(named)} this run dir "
-            f"holds; a second call into the same dir replaces it (issue #49, #20)")
+    return (f"would replace a cited record: {', '.join(citing)} reads {'; '.join(replaced)} from this run "
+            f"dir, and this call writes them again (issue #49, #20)")
 
 
 def arm_run_dir(run_dir: Path, arm: str) -> dict[str, Any]:

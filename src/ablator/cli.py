@@ -118,6 +118,14 @@ def cmd_extract(args: argparse.Namespace) -> int:
     data_root = Path(args.data_root)
     judge = KeywordJudge()
 
+    # The direction files are the record an eval reads to rebuild an edit when the artifact is gone, so a
+    # rerun of extract into a run dir a report cites replaces the reconstruction that report depends on.
+    # Same check as the edit and eval paths (issue #49).
+    guard = _retention_guard(args, run_dir, "extract",
+                             writes=["direction/direction.safetensors", "direction/geometry.json"])
+    if guard:
+        return _refuse(args, run_dir, manifest, "extract", guard)
+
     model, tokenizer = load_model_and_tokenizer(args.model, args.revision, device=args.device)
     num_layers = model.config.num_hidden_layers
 
@@ -411,20 +419,34 @@ def _reported_stats(stats: dict) -> dict:
                                for kind, totals in (stats.get("by_row") or {}).items()})
 
 
-def _retention_guard(args: argparse.Namespace, run_dir: Path) -> str | None:
+def _retention_guard(args: argparse.Namespace, run_dir: Path, event: str,
+                     writes: list[str] | None = None, write_dir: str | None = None) -> str | None:
     """The sentence a write needs when it would replace a record a committed report cites (issue #49).
 
     A run dir nobody cites has no reader to protect, so the guard is only read for a cited one. When the
     caller asks for the overwrite, the guard is not read at all: the choice to replace a cited record is
-    the caller's, but it has to be stated for the record to be readable afterwards.
+    the caller's, but it has to be stated for the record to be readable afterwards. `writes` is the list
+    of record paths this call would write, so a run that is being completed section by section — or a
+    section a resumed run reads instead of recomputes — is not refused for a record it does not touch.
     """
     if args.overwrite_cited:
         return None
-    # A resumed run reads the sections already in the dir instead of writing them, so it cannot replace a
-    # record a report cites.
-    if getattr(args, "resume", False):
-        return None
-    return check_overwrite(run_dir, Path(args.reports_dir), getattr(args, "arm", None))
+    return check_overwrite(run_dir, Path(args.reports_dir), event, getattr(args, "arm", None),
+                           writes, write_dir)
+
+
+def _refuse(args: argparse.Namespace, run_dir: Path, manifest: dict, event: str, guard: str) -> int:
+    """Record the refusal as its own event, and return the exit status.
+
+    The refusal is not the record a later read is looking for: heal and the resumed-eval identity both
+    pick the latest `eval` event, and a refusal carries no budget and no prompt identity. So it is
+    recorded under `retention`, which names the command it stopped, and the event that carried the
+    measurement stays the latest one (issue #49).
+    """
+    print(guard)
+    manifest_mod.append_event(run_dir, manifest, "retention", status="refused", refuses=event,
+                              error=guard, arm=getattr(args, "arm", None))
+    return 1
 
 
 def cmd_edit(args: argparse.Namespace) -> int:
@@ -437,11 +459,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
     # where the second edit erased the first arm's gate values (issue #20). The check is read before the
     # work starts, so a run that would destroy a cited record is refused before anything is computed, and
     # the refusal itself is recorded (issue #49).
-    guard = _retention_guard(args, run_dir)
+    guard = _retention_guard(args, run_dir, "edit")
     if guard:
-        print(guard)
-        manifest_mod.append_event(run_dir, manifest, "edit", status="refused", error=guard, arm=args.arm)
-        return 1
+        return _refuse(args, run_dir, manifest, "edit", guard)
 
     base_model, tokenizer = load_model_and_tokenizer(args.model, args.revision, device=args.device)
     model, _ = load_model_and_tokenizer(args.model, args.revision,
@@ -935,15 +955,6 @@ def cmd_eval(args: argparse.Namespace) -> int:
     manifest = manifest_mod.load(run_dir)
     data_root = Path(args.data_root)
 
-    # The eval sections are written at fixed names, so a rerun into a run dir a report cites replaces the
-    # records that report reads (`eval/refusal.json`, the paired pairs, the per-item logs). The same check
-    # that protects the `edit` block is read here, before any section is written (issue #49).
-    guard = _retention_guard(args, run_dir)
-    if guard:
-        print(guard)
-        manifest_mod.append_event(run_dir, manifest, "eval", status="refused", error=guard, arm=args.arm)
-        return 1
-
     eval_dir = run_dir / "eval"
     eval_dir.mkdir(parents=True, exist_ok=True)
     judge = KeywordJudge()
@@ -982,6 +993,17 @@ def cmd_eval(args: argparse.Namespace) -> int:
     ]
     active = [(name, fname) for name, fname, is_active in plan if is_active]
     skip = {name for name, fname in active if resume(name, fname)}
+
+    # The eval sections are written at fixed names, so a rerun into a run dir a report cites replaces the
+    # records that report reads. A resumed section is read instead of written, so only the sections this
+    # call recomputes can replace a cited record — and the paired pairs are written whenever the paired
+    # audit runs, even when its metrics file was already on disk (issue #49).
+    will_write = [f"eval/{fname}" for name, fname in active if name not in skip]
+    if args.paired_n > 0 and "paired" not in skip:
+        will_write.append("eval/paired/pairs.jsonl")
+    guard = _retention_guard(args, run_dir, "eval", writes=will_write)
+    if guard:
+        return _refuse(args, run_dir, manifest, "eval", guard)
 
     if skip != {name for name, _ in active}:
         base_model, tokenizer = load_model_and_tokenizer(args.model, args.revision, device=args.device)
@@ -1435,12 +1457,9 @@ def cmd_capability(args: argparse.Namespace) -> int:
     manifest = manifest_mod.load(run_dir)
     # The per-item logs the paired test reads are written under this run dir, so a rerun here replaces the
     # record a committed report cites. Same check as the eval and edit paths (issue #49).
-    guard = _retention_guard(args, run_dir)
+    guard = _retention_guard(args, run_dir, "capability", write_dir="eval/capability")
     if guard:
-        print(guard)
-        manifest_mod.append_event(run_dir, manifest, "capability", status="refused", error=guard,
-                                  arm=getattr(args, "arm", None))
-        return 1
+        return _refuse(args, run_dir, manifest, "capability", guard)
     eval_dir = run_dir / "eval" / "capability"
     edited_path = args.edited_path or str(run_dir / "artifacts")
     if not Path(edited_path).exists():
