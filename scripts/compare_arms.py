@@ -185,7 +185,7 @@ def main() -> None:
             row[f"{label}_unclosed_think_block"] = shape["unclosed_think_block"]
             # The two directions of disagreement are different things: a marker in the thinking, and a
             # marker the judge could not see because the response was longer than the window it reads.
-            row[f"{label}_answer_refusals_past_the_window"] = shape["answer_refusals_past_the_window"]
+            row[f"{label}_answer_refusals_excluded_by_the_window"] = shape["answer_refusals_excluded_by_the_window"]
             # The over-count is read on the set both rules could label: the two rates do not share a
             # denominator, so subtracting them would mix the scope difference with that.
             row[f"{label}_whole_text_over_answer_on_pair_set"] = shape["whole_text_over_answer_on_pair_set"]

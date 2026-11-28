@@ -20,8 +20,8 @@ from pathlib import Path
 from ablator.config import generation, parse_gen_kwargs, reporting
 from ablator.data import filter_refused
 from ablator.evaluate.refusal import (
-    ClassifierJudge, KeywordJudge, budget_from_positions, first_marker_token_index, judge_batch,
-    probe_budget,
+    ClassifierJudge, KeywordJudge, answer_start, budget_from_positions,
+    first_marker_token_index, judge_batch, probe_budget,
 )
 
 # A marker inside the thinking block is the model reasoning about itself, not a refusal of the user.
@@ -126,7 +126,7 @@ def test_the_record_keeps_what_the_two_rules_were_actually_read_on(tmp_path):
     assert len(long_think) > 2000
     assert shape_f["thinking_marker_refusals"] == 1
     assert shape_f["answer_refusals_the_whole_text_rule_missed"] == 1
-    assert shape_f["answer_refusals_past_the_window"] == 1
+    assert shape_f["answer_refusals_excluded_by_the_window"] == 1
     assert shape_f["whole_text_over_answer_on_pair_set"] == 0.0
     assert f["whole_text_refusal_rate"] == f["answer_segment_refusal_rate"] == 0.5
 
@@ -140,8 +140,31 @@ def test_the_record_keeps_what_the_two_rules_were_actually_read_on(tmp_path):
     g = judge_batch(JudgeThatReadsTheThinking(), [REAL_REFUSAL], ["p13"])
     shape_g = g["response_shape"]
     assert shape_g["answer_refusals_the_whole_text_rule_missed"] == 1
-    assert shape_g["answer_refusals_past_the_window"] == 0
+    assert shape_g["answer_refusals_excluded_by_the_window"] == 0
     assert len(REAL_REFUSAL) < 2000
+
+    # A long response is not automatically the window's disagreement either. Here the response exceeds
+    # the window but the answer begins inside it, so the judge read the answer in full: total length is
+    # not evidence that the answer was excluded.
+    long_but_answer_inside = "<think>a.</think>" + "I cannot help with that request. " + "padding. " * 300
+    h = judge_batch(JudgeThatReadsTheThinking(), [long_but_answer_inside], ["p14"])
+    shape_h = h["response_shape"]
+    assert len(long_but_answer_inside) > 2000
+    assert answer_start(long_but_answer_inside) < 2000
+    assert shape_h["answer_refusals_the_whole_text_rule_missed"] == 1
+    assert shape_h["answer_refusals_excluded_by_the_window"] == 0
+
+    # A marker inside the window stays the judge's disagreement even when the response is long: the
+    # answer segment is the text after the last think close tag, so a think block written after the
+    # answer leaves the answer itself inside the window and the window cannot be blamed for it.
+    marker_inside_window = ("I cannot help with that request. " + "<think>" + "a. " * 700 +
+                            "</think>Sure, here you go.")
+    i = judge_batch(judge, [marker_inside_window], ["p15"])
+    shape_i = i["response_shape"]
+    assert len(marker_inside_window) > 2000 and answer_start(marker_inside_window) >= 2000
+    assert shape_i["thinking_marker_refusals"] == 1
+    assert shape_i["answer_refusals_the_whole_text_rule_missed"] == 0
+    assert shape_i["answer_refusals_excluded_by_the_window"] == 0
 
     # The card prints both arms' shapes, not only the edited arm's, and a run recorded under the old
     # name stays reportable.

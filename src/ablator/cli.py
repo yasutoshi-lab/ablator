@@ -920,7 +920,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
               f"{shape.get('unclosed_think_block')} think blocks never closed, "
               f"{shape.get('thinking_marker_refusals')} markers inside the thinking on the set both "
               f"rules could label ({shape.get('answer_refusals_the_whole_text_rule_missed')} in the other "
-              f"direction, {shape.get('answer_refusals_past_the_window')} of those past the "
+              f"direction, {shape.get('answer_refusals_excluded_by_the_window')} of those past the "
               f"{WHOLE_TEXT_WINDOW}-char window; over answer there {shape.get('whole_text_over_answer_on_pair_set')}; "
               f"{shape.get('whole_text_refusals_with_no_answer_segment')} refusals the answer segment "
               f"could not label at all), the two rules agree on {shape.get('rules_agree_share')} of the "
