@@ -170,9 +170,13 @@ def recheck_test_count(n_arms: int, levels: list[str], base_can_be_rechecked: bo
 
     The floor every row prints is corrected for this count. The base is one of the rows when it names a local
     artifact directory, because a local base can be converted and read at every level; a hub model id has no
-    directory to convert, so its levels are not measured and the run does not make a test on them.
+    directory to convert, so its levels are not measured and the run does not make a test on them. Each row
+    that can be rechecked makes one more comparison: its BF16 reading against the unquantized gguf read
+    through the path, which is the path change (issue #67, PR #74 round 4).
     """
-    return max((n_arms + (1 if base_can_be_rechecked else 0)) * max(len(levels), 1), 1)
+    rows = n_arms + (1 if base_can_be_rechecked else 0)
+    tests_per_row = len(levels) + (1 if levels else 0)
+    return max(rows * tests_per_row, 1)
 
 
 def quant_reference_row(row: dict, label: str, scope: str,

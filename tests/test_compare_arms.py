@@ -341,6 +341,7 @@ def test_equal_rates_are_not_a_difference():
 def test_the_test_count_includes_the_base_when_the_base_can_be_rechecked():
     """A local base is a row the run can convert and read at every level, so it belongs in the count the
     floor is corrected for. A hub model id is not (issue #18, the PR #65 review)."""
-    assert recheck_test_count(3, ["Q8_0", "Q4_K_M"], True) == 8
-    assert recheck_test_count(3, ["Q8_0", "Q4_K_M"], False) == 6
+    # 3 arms x (2 levels + the path change), and the base when it names a local artifact directory.
+    assert recheck_test_count(3, ["Q8_0", "Q4_K_M"], True) == 12
+    assert recheck_test_count(3, ["Q8_0", "Q4_K_M"], False) == 9
     assert recheck_test_count(1, [], False) == 1

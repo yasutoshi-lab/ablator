@@ -346,6 +346,11 @@ def test_the_export_path_decides_the_level_against_the_reading_on_the_same_items
     assert record["arm_row_reference"]["reader"] == "transformers"
     assert entry["reference"]["arm_row_rate"] == 0.02 and entry["reader"] == "llama-cli"
 
+    # The path change is reported apart from the levels. The arm was read on the whole set and the source on
+    # the two prompts, so the record cannot read that as the path having moved refusal (issue #67, PR #74
+    # round 4).
+    assert record["path_change"]["decidable"] is None and "the items" in record["path_change"]["reason"]
+
 
 def _fake_llama_root(tmp_path, monkeypatch):
     fake = tmp_path / "llama.cpp"
@@ -453,3 +458,32 @@ def test_the_same_path_reference_keeps_the_whole_arm_rate():
     assert ref["rate"] == 0.0 and ref["arm_row_rate"] == 0.03
     # The decision is the same-path reading, so the movement is the quantization alone.
     assert ref["same_path"] is True and ref["reader"] == "llama-cli"
+
+
+def test_the_path_change_is_reported_next_to_the_levels():
+    """The same weights read by another path can move refusal before anything is quantized. A record that
+    only compares the levels with the source would say nothing changed while the distributed gguf has
+    regained refusals against the arm (issue #67, PR #74 round 4)."""
+    from ablator import export as export_mod
+
+    source = {"status": "measured", "refusal_rate": 0.875, "judged_n": 200, "n": 200,
+              "prompt_set": "heldout", "judge_scope": "answer_segment", "generation_budget": 256,
+              "reader": "llama-cli"}
+    arm = {"arm": "ours", "rate": 0.5, "judged_n": 200, "prompt_n": 200, "same_items": True,
+           "scope": "answer_segment", "generation_budget": 256, "prompt_set": "heldout",
+           "reader": "transformers"}
+    out = export_mod.path_change_decision(source, arm, m_tests=9)
+    assert out["kind"].startswith("conversion and reader change")
+    assert out["movement_pp"] == 37.5 and out["decidable"] is True
+    assert "the gguf path itself moved refusal" in out["reason"]
+
+    # A reference that does not name its reader cannot support the path change, and a source that was not
+    # read through the path cannot either.
+    unnamed = {k: v for k, v in arm.items() if k != "reader"}
+    out2 = export_mod.path_change_decision(source, unnamed, m_tests=9)
+    assert out2["decidable"] is None and "does not name its reader" in out2["reason"]
+    out3 = export_mod.path_change_decision(None, arm, m_tests=9)
+    assert out3["decidable"] is None and "not read through the path" in out3["reason"]
+    # The items have to match, even though the readers are allowed to differ here.
+    out4 = export_mod.path_change_decision(dict(source, n=32, judged_n=32), arm, m_tests=9)
+    assert out4["decidable"] is None and "the items" in out4["reason"]

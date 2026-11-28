@@ -135,7 +135,7 @@ def _llama_cli_generate(llama_cpp: Path, gguf: Path, prompt: str, *, n_tokens: i
     return _read_generation(proc.stdout, prompt)
 
 
-def reference_conditions(reference: dict, level: dict) -> str:
+def reference_conditions(reference: dict, level: dict, path_change: bool = False) -> str:
     """What the two sides were read on, when they were not read on the same thing (issue #50, the PR #65 review).
 
     A level is only comparable to the reference when the two share the reader, the scope, the generation
@@ -145,14 +145,17 @@ def reference_conditions(reference: dict, level: dict) -> str:
     tool applies the chat template itself and writes the text the judging rule sees. The floor accounts for the
     size of each side, not for the two sides being different readings, so the record has to say which part was
     not the same reading rather than printing a movement that mixes them (issue #67).
+
+    `path_change=True` is for the comparison where the reader difference is the thing being measured: the same
+    weights, no quantization, read by another path. The items, the scope and the budget still have to match.
     """
     parts = []
     # A reference that was not read through the same path cannot be read against a level, whether or not the
     # record carries the reader names. The block does not depend on both sides having a reader field.
-    if reference.get("same_path") is False:
+    if not path_change and reference.get("same_path") is False:
         parts.append("the reference is not a reading through the same path")
     ref_reader, lvl_reader = reference.get("reader"), level.get("reader")
-    if ref_reader and lvl_reader and ref_reader != lvl_reader:
+    if not path_change and ref_reader and lvl_reader and ref_reader != lvl_reader:
         parts.append(f"the reader ({ref_reader} against {lvl_reader})")
     if reference.get("scope") and level.get("judge_scope") and reference["scope"] != level["judge_scope"]:
         parts.append(f"the scope ({reference['scope']} against {level['judge_scope']})")
@@ -162,7 +165,7 @@ def reference_conditions(reference: dict, level: dict) -> str:
     if reference.get("prompt_set") and level.get("prompt_set") and reference["prompt_set"] != level["prompt_set"]:
         parts.append(f"the prompt set ({reference['prompt_set']} against {level['prompt_set']})")
     ref_n, lvl_n = reference.get("prompt_n"), level.get("n")
-    if not reference.get("same_items") and ref_n and lvl_n and ref_n != lvl_n:
+    if ref_n and lvl_n and ref_n != lvl_n:
         parts.append(f"the items ({lvl_n} prompts read against {ref_n} the reference was read on)")
     return ", ".join(parts)
 
@@ -199,6 +202,54 @@ def same_path_reference(arm_reference: dict, source_entry: dict | None) -> dict:
             "arm_row_rate": arm_reference.get("arm_row_rate", arm_reference.get("rate")),
             "arm_row_reader": arm_reference.get("reader"),
             "reason": "the level is decided against the same path, so the movement is the quantization alone"}
+
+
+def path_change_decision(source_entry: dict, arm_reference: dict | None, m_tests: int,
+                         alpha: float = 0.05) -> dict:
+    """What the GGUF path changes before any quantization (issue #67, review round 4).
+
+    The same weights, read by another path. If the conversion or the tool's own templating moves refusal, every
+    level can read the same as the source and the record would say nothing changed, while the distributed gguf
+    has regained refusals against the arm. The reader difference is the thing measured here, so the readers may
+    differ; the items, the scope and the budget still have to match, otherwise the movement mixes a population
+    difference with the path change.
+
+    A reference that does not name its reader cannot support this reading. Without the name the record cannot
+    say whether the movement is the path or something else, so it says that instead of deciding.
+    """
+    out = {"kind": "conversion and reader change (the same weights, no quantization)",
+           "reference": arm_reference, "m_tests": m_tests, "alpha": alpha,
+           "movement_pp": None, "floor_pp": None, "decidable": None}
+    if source_entry is None or source_entry.get("status") not in ("measured", "source"):
+        out["reason"] = ("the unquantized gguf was not read through the path, so the path change cannot be "
+                         "read")
+        return out
+    if arm_reference is None or arm_reference.get("rate") is None or not arm_reference.get("judged_n"):
+        out["reason"] = "the arm's own reading produced no rate, so the path change cannot be read"
+        return out
+    if not arm_reference.get("reader") or not source_entry.get("reader"):
+        out["reason"] = ("the arm's reading does not name its reader, so the path change cannot be separated "
+                         "from a reader difference")
+        return out
+    mismatch = reference_conditions(arm_reference, source_entry, path_change=True)
+    if mismatch:
+        out["reason"] = "the two sides were not read on the same thing: " + mismatch
+        return out
+    p1, n1 = arm_reference.get("rate"), arm_reference.get("judged_n")
+    p2, n2 = source_entry.get("refusal_rate"), source_entry.get("judged_n")
+    movement = 100.0 * (p2 - p1)
+    floor = 100.0 * two_proportion_floor(p1, n1, p2, n2, m_tests, alpha)
+    out["movement_pp"] = round(movement, 2)
+    out["floor_pp"] = round(floor, 2)
+    if movement == 0:
+        out["decidable"] = False
+        out["reason"] = "the path reads the same as the arm did, so there is no path change to report"
+        return out
+    out["decidable"] = abs(movement) >= floor
+    out["reason"] = ("the path change clears the corrected floor, so the gguf path itself moved refusal on "
+                     "these items" if out["decidable"] else
+                     "the path change is inside the corrected floor, so it is not a difference")
+    return out
 
 
 def quant_decision(level: dict, reference: dict | None, m_tests: int, alpha: float = 0.05) -> dict:
@@ -424,11 +475,14 @@ def recheck_record(source: Path | None, out_dir: Path, prompts: list[str], reque
 
     The f16 gguf is read through the same path as the levels, so the record can separate the quantization from
     the reader change (issue #67). That is one more generation per arm, and the record names the path each rate
-    came from. The arm's own BF16 row stays in the record as `arm_row_reference`.
+    came from. The arm's own BF16 row stays in the record as `arm_row_reference`. The path change itself is
+    reported next to the levels: the same weights read by another path can move refusal before anything is
+    quantized, so a record that only compares levels with the source would say nothing changed while the
+    distributed gguf has regained refusals (issue #67, review round 4).
     """
     block = {"levels_requested": list(levels), "levels": {}, "m_tests": m_tests,
             "arm_row_reference": reference, "prompt_set": prompt_set}
-    decision_ref = reference
+    decision_ref, source_entry = reference, None
     if source is None:
         for level in levels:
             block["levels"][level] = unmeasured_level(level, reference, m_tests,
@@ -477,6 +531,10 @@ def recheck_record(source: Path | None, out_dir: Path, prompts: list[str], reque
 
     block["reference"] = decision_ref
     block["same_path_read"] = bool(decision_ref.get("same_path"))
+    if levels:
+        # The path change is one of the comparisons the run makes, so it is read against the corrected count
+        # too (issue #67, review round 4).
+        block["path_change"] = path_change_decision(source_entry, reference, m_tests)
     block["levels_measured"] = [lvl for lvl in levels if block["levels"][lvl]["status"] == "measured"]
     block["levels_unmeasured"] = [lvl for lvl in levels if block["levels"][lvl]["status"] == "unmeasured"]
     return block
