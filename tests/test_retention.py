@@ -1100,3 +1100,22 @@ def test_an_attempt_the_check_stopped_is_not_a_committed_report(tmp_path):
     (reports / "cross-t9.md").write_text(text, encoding="utf-8")
     assert cited_by(run, reports) == ["cross-t9.md"]
     assert check_overwrite(run, reports, "eval", writes=["eval/refusal.json"]) is not None
+
+
+def test_the_readback_check_reads_the_committed_report_not_the_aborted_attempt(tmp_path):
+    """The readback check names a record a committed report cites and cannot be read back. A stopped attempt is
+    not a committed report, so a file it named that the run did not keep cannot make an otherwise readable
+    committed record refuse to render (issue #49)."""
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    run = build_run(tmp_path / "runs" / "m" / "gate", {"manifest.yaml": "events: []\n",
+                                                       "eval/refusal.json": '{"refusal_rate": 0.5}\n'})
+    (reports / "card.md").write_text("記録: `runs/m/gate` の manifest\n", encoding="utf-8")
+    (reports / "cross-gate-stopped.md").write_text(
+        "記録: `runs/m/gate/eval/paired/pairs.jsonl`\n", encoding="utf-8")
+    assert check_readback(run, reports) is None
+
+    # The committed report itself names a record that cannot be read back, and it is the one reported.
+    (reports / "card.md").write_text("記録: `runs/m/gate/eval/paired/pairs.jsonl`\n", encoding="utf-8")
+    msg = check_readback(run, reports)
+    assert msg and "card.md" in msg and "cross-gate-stopped.md" not in msg

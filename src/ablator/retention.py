@@ -316,8 +316,12 @@ def check_readback(run_dir: Path, reports_dir: Path, repo_root: Path | None = No
     # read, so the check names the dir before anything else is read.
     if not run_dir.exists():
         return f"cited record cannot be read back — {run_dir} is gone ({', '.join(citing)} reads it) (issue #49)"
+    # The scan reads the committed reports, not the attempt an earlier comparison left behind: an aborted
+    # attempt names the files it wrote, and a file it named that the run did not keep cannot make an otherwise
+    # readable committed record refuse to render (issue #49).
     gone = [f"{report.name}: {cited}" for report in sorted(Path(reports_dir).rglob("*"))
             if report.is_file() and report.suffix in (".md", ".json", ".txt")
+            and not is_stopped_attempt(report)
             for cited in cited_paths(report.read_text(encoding="utf-8", errors="replace"), run_dir)
             if cites_run(cited, run_dir)
             and not (citation_root(cited, repo_root, run_dir) / cited).exists()
