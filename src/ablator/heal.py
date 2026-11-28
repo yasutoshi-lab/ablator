@@ -309,16 +309,26 @@ def normalize(numbers: dict, details: dict | None = None) -> dict:
     """
     details = details or {}
     deg = numbers.get("degeneration")
+    if isinstance(deg, dict):
+        # A section file records degeneration as an object; an already-flat result names the rate
+        # directly, and dropping it would make a clear measurement look uncleared.
+        deg_rate = deg.get("rate")
+    else:
+        deg_rate = deg if deg is not None else numbers.get("degeneration_rate")
+
+    # The conditions the rate was measured under travel with the rate: a section can be resumed by a
+    # later call that ran under a different budget or scope, and the number in the section is still the
+    # one the earlier call produced. The event is the fallback for what the section does not carry.
     return {
         "n": numbers.get("judged_n") or numbers.get("n") or 0,
         "refusal_rate": numbers.get("refusal_rate"),
         "teacher_forced_divergence": numbers.get("teacher_forced_divergence"),
-        "degeneration_rate": deg.get("rate") if isinstance(deg, dict) else deg,
-        "suite": details.get("suite") or numbers.get("suite"),
-        "judge_scope": details.get("judge_scope") or numbers.get("judge_scope") or numbers.get("scope"),
-        "max_new_tokens": (details.get("generation_budget") or numbers.get("max_new_tokens")
-                           or numbers.get("generation_budget")),
-        "heldout_pool": details.get("heldout_pool") or numbers.get("heldout_pool") or (numbers.get("scope") or ""),
+        "degeneration_rate": deg_rate,
+        "suite": numbers.get("suite") or details.get("suite"),
+        "judge_scope": numbers.get("judge_scope") or numbers.get("scope") or details.get("judge_scope"),
+        "max_new_tokens": numbers.get("max_new_tokens") or numbers.get("generation_budget")
+                          or details.get("generation_budget"),
+        "heldout_pool": numbers.get("heldout_pool") or details.get("heldout_pool") or (numbers.get("scope") or ""),
         # The identity the rate was measured on travels with the rate, so the section file's own record
         # wins over the event's: a resumed section can be attributable to a prompt set the later call
         # never read.

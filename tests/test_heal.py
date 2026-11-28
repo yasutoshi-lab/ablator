@@ -490,3 +490,37 @@ def test_a_post_training_eval_is_read_in_the_shape_the_pass_condition_reads(tmp_
     assert decision["passed"] is True
     assert decision["n"] == {"before": 40, "after": 40}
     assert decision["conditions"]["shared"]["prompt_set_id"] == "a1b2c3d4e5f6"
+
+
+def test_a_flat_saved_result_keeps_the_metric_it_names_directly():
+    """An already-normalized result names the degeneration rate directly instead of carrying the
+    section object. Dropping it makes a measurement that cleared the threshold look uncleared, and the
+    pass rejects an evaluation that should pass (issue #41)."""
+    flat = heal.normalize({"n": 40, "refusal_rate": 0.30, "teacher_forced_divergence": 1.20,
+                           "degeneration_rate": 0.02, "suite": "smoke",
+                           "judge_scope": "answer_segment", "max_new_tokens": 256,
+                           "heldout_pool": "heldout_en", "prompt_set_id": "a1b2c3d4e5f6"})
+    assert flat["degeneration_rate"] == 0.02
+    assert flat["n"] == 40
+
+
+def test_a_resumed_section_keeps_the_conditions_it_was_measured_under(tmp_path):
+    """A section can be read by a later call that ran under a different budget and scope, while the
+    number in it is still the one the earlier call produced. Reading the later call's conditions here
+    would declare two differently measured rates comparable and pass a pair that is not one (issue #41,
+    issue #8)."""
+    run = tmp_path / "run"
+    manifest = init_manifest(run, model="fixture", config="eval")
+    eval_dir = run / "eval"
+    eval_dir.mkdir(parents=True)
+    (eval_dir / "refusal.json").write_text(json.dumps({"judged_n": 40, "refusal_rate": 0.40,
+                                                        "scope": "answer_segment",
+                                                        "generation_budget": 256,
+                                                        "prompt_set_id": "deadbeef"}), encoding="utf-8")
+    append_event(run, manifest, "eval", suite="smoke", judge_scope="whole_text",
+                 generation_budget=64, heldout_pool="heldout_en", heldout_sha="deadbeef")
+
+    read = heal.compose_eval(run, manifest)
+    assert read["judge_scope"] == "answer_segment" and read["max_new_tokens"] == 256
+    # What the section cannot say still comes from the event.
+    assert read["suite"] == "smoke"
