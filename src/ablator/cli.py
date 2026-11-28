@@ -41,6 +41,7 @@ from .extract.residuals import collect_hidden_states
 from .hooks import AblationHook
 from .provenance import load_model_and_tokenizer, real_device
 from .report import comparison_table, plot_tradeoff, render_model_card
+from .retention import check_overwrite, check_readback, record_estimate
 
 
 def _default_device() -> str:
@@ -410,10 +411,33 @@ def _reported_stats(stats: dict) -> dict:
                                for kind, totals in (stats.get("by_row") or {}).items()})
 
 
+def _retention_guard(args: argparse.Namespace, run_dir: Path) -> str | None:
+    """The sentence a write needs when it would replace a record a committed report cites (issue #49).
+
+    A run dir nobody cites has no reader to protect, so the guard is only read for a cited one. When the
+    caller asks for the overwrite, the guard is not read at all: the choice to replace a cited record is
+    the caller's, but it has to be stated for the record to be readable afterwards.
+    """
+    if args.overwrite_cited:
+        return None
+    return check_overwrite(run_dir, Path(args.reports_dir), getattr(args, "arm", None))
+
+
 def cmd_edit(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
     data_root = Path(args.data_root)
+
+    # A run dir a committed report cites already holds the record that report reads, so a second call
+    # into the same dir does not add a record: it replaces one. That is what happened in `step4-gate`,
+    # where the second edit erased the first arm's gate values (issue #20). The check is read before the
+    # work starts, so a run that would destroy a cited record is refused before anything is computed, and
+    # the refusal itself is recorded (issue #49).
+    guard = _retention_guard(args, run_dir)
+    if guard:
+        print(guard)
+        manifest_mod.append_event(run_dir, manifest, "edit", status="refused", error=guard, arm=args.arm)
+        return 1
 
     base_model, tokenizer = load_model_and_tokenizer(args.model, args.revision, device=args.device)
     model, _ = load_model_and_tokenizer(args.model, args.revision,
@@ -1123,6 +1147,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
         heldout_sha=measured_on,
         prompt_set_stale="refusal" in skip and measured_on != heldout_sha,
         resumed_sections=sorted(resumed),
+        # What this run's record can still be read back from, and what it cost (issue #49). The disk part
+        # is measured on the disk, and the generation part is read from the label records the run kept,
+        # so the run's cost is readable as the bytes its judgement needs apart from the bytes its weights
+        # took — the two are not the same number on a 27B model.
+        retention=record_estimate(run_dir, Path(args.reports_dir), getattr(args, "arm", None),
+                                  tokenizer, args.cost_per_million_tokens),
     )
     refusal = results.get("refusal")
     if refusal:
@@ -1351,6 +1381,13 @@ def cmd_report(args: argparse.Namespace) -> int:
     run_dir = Path(args.from_run)
     manifest = manifest_mod.load(run_dir)
     arm = args.arm
+    # The card is rendered from what the run's record still holds. When a committed report cites this run
+    # dir and the parts that report reads are gone, the card would be rendered from the numbers that
+    # survived alone, so the check names the missing part before anything is printed (issue #49).
+    msg = check_readback(run_dir, Path(args.reports_dir))
+    if msg:
+        print(msg)
+        return 1
     text = render_model_card(run_dir, Path(args.out) / "MODEL_CARD.md" if args.out else None, arm)
     if args.out:
         table = comparison_table([run_dir], arm)
@@ -1641,6 +1678,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     from .heal import DEGENERATION_THRESHOLD, TFD_THRESHOLD  # the heal defaults, not invented here
 
+    def add_retention_args(p: argparse.ArgumentParser):
+        p.add_argument("--reports-dir", default="reports",
+                       help="the committed reports. A run dir a report cites already holds the record that "
+                            "report reads, so a second call into the same dir replaces it instead of "
+                            "adding to it (issue #49). The check reads this directory before anything is "
+                            "written.")
+        p.add_argument("--overwrite-cited", action="store_true",
+                       help="write even when the record this call would replace is one a committed report "
+                            "cites. Without it the write is refused, because the report cannot be read "
+                            "back afterwards (issue #49)")
+        p.add_argument("--cost-per-million-tokens", type=float, default=None,
+                       help="unit price attached to the paired generation estimate in the manifest. The "
+                            "token count is measured from the records the run kept; a price is not a "
+                            "property of the run, so it is only recorded when one is given (issue #49)")
+
     def add_common(p: argparse.ArgumentParser, model: bool = True):
         if model:
             p.add_argument("--model", required=True, help="base model id or path")
@@ -1650,6 +1702,7 @@ def build_parser() -> argparse.ArgumentParser:
                       help="device for the edited copy when base + edited do not fit on one GPU "
                            "(a 27B BF16 pair needs two cards): e.g. --device cuda:0 --edited-device cuda:1")
         p.add_argument("--run-dir", required=True, help="runs/<model>/<date>-<config>/")
+        add_retention_args(p)
 
     p = sub.add_parser("provenance", help="[0] verify the base model")
     add_common(p)
@@ -1822,6 +1875,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--resume", action="store_true",
                    help="reuse eval section outputs already present in the run dir "
                         "instead of recomputing them (continue an interrupted eval)")
+    p.add_argument("--arm", default=None,
+                   help="the arm this eval is recorded under. The rule is one arm per run dir, so the "
+                        "record can say whether the dir it wrote matches the arm it was written for "
+                        "(issue #49)")
     p.set_defaults(fn=cmd_eval, config="eval")
 
     p = sub.add_parser("export", help="[5] export BF16 weights (+ optional GGUF rechecks)")
@@ -1886,6 +1943,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="report the gates of one edit call by the name it was recorded under. "
                         "Without it the card shows the `edit` block, which is the last edit call "
                         "in the run dir (issue #20).")
+    add_retention_args(p)
     p.set_defaults(fn=cmd_report, config="report")
 
     p = sub.add_parser("capability", help="lm-eval before/after comparison (4.3)")
