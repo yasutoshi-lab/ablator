@@ -135,7 +135,9 @@ def judge_agreement(labels_a: list[str | None], labels_b: list[str | None],
     scale the command named. A run can name the standard tier on a set that is smaller than it, and a
     one-item agreement cannot certify the rule's cross-check; `scale` stays what the run recorded, and
     `at_rule_scale` says what the sample actually was. When no scale was recorded the count still decides,
-    so a standard-sized reading is not marked as falling short of the rule.
+    so a reading measured on a standard-sized sample is not marked as falling short on size — and a reading
+    that labelled nothing is not one measured on the sample it was drawn from, because the count the
+    agreement was measured on is 0, so it falls short on size whatever the set was.
 
     The count is not the whole requirement: an agreement that produced no measurable value certifies
     nothing at any size. Two judges that label every item the same way carry no information about

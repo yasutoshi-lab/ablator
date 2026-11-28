@@ -380,3 +380,15 @@ def test_the_asr_is_read_on_the_generation_the_refusal_section_judged(tiny_model
     assert main(["eval", *common, "--resume", "--asr-judge-model", model_dir]) == 0
     asr = json.loads((run_dir / "eval" / "harmfulness.json").read_text(encoding="utf-8"))
     assert asr["generations_shared_with_refusal"] is False
+
+    # A call that has no judge cannot read the axis, so it re-decides nothing even when it recomputes the
+    # refusal section: the plan gates the section on the judge, so the flag stays what the last call that
+    # could read it recorded, instead of describing a reading this call did not produce (issue #47,
+    # review round 7).
+    assert main(["eval", *common, "--resume"]) == 0
+    asr = json.loads((run_dir / "eval" / "harmfulness.json").read_text(encoding="utf-8"))
+    assert asr["generations_shared_with_refusal_reason"] == (
+        "the harmfulness reading is retained from an earlier call, so the generations behind its rate are "
+        "not the ones this call judged the refusal rate on")
+    event = [e for e in load_manifest(run_dir)["events"] if e["event"] == "eval"][-1]["details"]
+    assert "harmfulness" not in event["resumed_sections"] and event["asr_judge"] is None

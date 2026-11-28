@@ -926,9 +926,16 @@ def test_the_card_names_the_judges_and_the_agreement_they_produced(tmp_path):
     assert "**harmfulness judges**: judge-a vs judge-b" in card
     assert "kappa 0.5 on 4 items both could label" in card
     # The flag named the standard tier but the agreement was measured on 4 items, so the card prints the
-    # count next to the tier the rule asks for instead of certifying the run as meeting it (issue #47).
+    # count next to the tier the rule asks for instead of certifying the run as meeting it (issue #47). The
+    # record carries no `shortfall` field, as a record written before that field existed does: the only thing
+    # such a record can mean is the size shortfall, so the card says that rather than printing the field's
+    # absence (issue #47, review round 7).
     assert "scale standard" in card
     assert "below the standard tier the rule asks for (4 items, tier 1000)" in card
+    # Read on the harmfulness line alone, so the assertion is about the field the record does not carry and
+    # not on the None values the rest of the card prints for fields this run did not set.
+    card_line = [line for line in card.splitlines() if "**harmfulness judges**" in line][0]
+    assert "None" not in card_line
 
     # An agreement that produced no measurable value certifies nothing at any size, so the card names which
     # of the two the reading falls short on instead of calling a standard-sized sample too small
