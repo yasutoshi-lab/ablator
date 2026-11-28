@@ -117,7 +117,7 @@ def test_the_record_pairs_the_rank_with_the_decided_k_without_judging_it():
     # Being past the core is recorded as the setting. Nothing here says the run failed a rule, and the
     # rule says nothing about what the components past the core are.
     assert rec["rank_over_decided_k"] is True
-    assert rec["energy_share_inside_decided_k"] == 0.85 and rec["energy_share_outside_decided_k"] == 0.15
+    assert rec["energy_share_within_first_k_rows"] == 0.85 and rec["energy_share_beyond_first_k_rows"] == 0.15
 
     # A rank inside the core records the same block without the "past the core" reading, and no rule.
     inside = rank_against_decided_k(2, 2, share)
@@ -131,7 +131,15 @@ def test_the_record_pairs_the_rank_with_the_decided_k_without_judging_it():
     # A rule that decided nothing is kept apart from a core of size 0.
     undecided = rank_against_decided_k(3, None, share)
     assert undecided["decided_k"] is None and undecided["rank_over_decided_k"] is False
-    assert "energy_share_inside_decided_k" not in undecided
+    assert "energy_share_within_first_k_rows" not in undecided
+
+    # The block names what each of its numbers was measured on, so a reader cannot merge the rank and the
+    # K into one measurement.
+    rec2 = rank_against_decided_k(4, 2, share, provenance={"pool": "pool_gsm8k_n100", "layer": 38})
+    assert rec2["rank_measured_on"] == "the edit basis this run projected onto"
+    assert "splits of the pool the stability record names" in rec2["decided_k_measured_on"]
+    assert "by row number" in rec2["energy_share_measured_on"]
+    assert rec2["provenance"]["pool"] == "pool_gsm8k_n100"
 
 
 def test_component_energy_share_is_measured_on_the_samples_the_basis_was_built_from():
@@ -200,8 +208,8 @@ def test_the_trial_record_splits_the_removal_per_component(tiny_model_and_tokeni
         assert by is not None and len(by) == 3
         # The breakdown is the same removal read per row, so it adds back up to the recorded mean.
         assert abs(sum(by) - t["energy_removed"]) < 1e-5
-        assert abs(t["energy_removed_stable_core"] - sum(by[:2])) < 1e-5
-    rec = r["stable_core"]
+        assert abs(t["energy_removed_within_first_k_rows"] - sum(by[:2])) < 1e-5
+    rec = r["rank_against_decided_k"]
     assert rec["rank_used"] == 3 and rec["decided_k"] == 2 and rec["rank_over_decided_k"] is True
     assert rec["energy_share_by_component"] == share
 
@@ -213,7 +221,7 @@ def test_the_trial_record_splits_the_removal_per_component(tiny_model_and_tokeni
     # The row's share is the removal read on that row: the recorded mean is the mean over the kinds the
     # kernel reaches, so the breakdown is that mean split by the renormalized share.
     assert abs(by2[0] - r2["chosen"]["energy_removed"] * (0.60 / 0.85)) < 1e-5
-    assert abs(r2["chosen"]["energy_removed_stable_core"] - r2["chosen"]["energy_removed"]) < 1e-5
+    assert abs(r2["chosen"]["energy_removed_within_first_k_rows"] - r2["chosen"]["energy_removed"]) < 1e-5
 
     # A run that did not measure the component energy records nothing there, and a run whose rule decided
     # nothing does not invent a core.
@@ -225,7 +233,7 @@ def test_the_trial_record_splits_the_removal_per_component(tiny_model_and_tokeni
     )
     r3 = plain.run(basis, base, iterations=1)
     assert all(t["energy_removed_by_component"] is None for t in r3["trace"])
-    assert r3["stable_core"] is None
+    assert r3["rank_against_decided_k"] is None
 
 
 def test_the_run_records_the_rank_next_to_the_decided_k_and_the_rule_it_ran_under(
@@ -262,20 +270,23 @@ def test_the_run_records_the_rank_next_to_the_decided_k_and_the_rule_it_ran_unde
     edit = yaml.safe_load((run_dir / "manifest.yaml").read_text())["edit"]
     assert edit["stability_record"]["pool"] == "pool_gsm8k_n100"
     assert edit["stability_record"]["decided_k"] == 2
-    assert edit["stable_core"]["rule"] is None
-    assert edit["stable_core"]["rank_used"] == edit["rank"]
-    assert edit["stable_core"]["rank_over_decided_k"] == (edit["rank"] > 2)
+    assert edit["rank_against_decided_k"]["rule"] is None
+    assert edit["rank_against_decided_k"]["rank_used"] == edit["rank"]
+    assert edit["rank_against_decided_k"]["rank_over_decided_k"] == (edit["rank"] > 2)
     # The breakdown is read on the rows the run projected onto, so it sums to 1 over those rows and not
     # over the stored basis.
-    assert len(edit["stable_core"]["energy_share_by_component"]) == edit["rank"]
-    assert abs(sum(edit["stable_core"]["energy_share_by_component"]) - 1.0) < 1e-5
+    assert len(edit["rank_against_decided_k"]["energy_share_by_component"]) == edit["rank"]
+    assert abs(sum(edit["rank_against_decided_k"]["energy_share_by_component"]) - 1.0) < 1e-5
     # The choice's energy is recorded both as one number and per row, so the split is readable.
     assert abs(sum(edit["energy_at_choice_by_component"]) - edit["energy_at_choice"]) < 1e-5
     inside = round(sum(edit["energy_at_choice_by_component"][:2]), 6)
-    assert abs(edit["energy_at_choice_stable_core"] - inside) < 1e-6
+    assert abs(edit["energy_at_choice_within_first_k_rows"] - inside) < 1e-6
 
     card = render_model_card(run_dir)
-    assert "against the decided K 2 (issue #44)" in card and "split per component" in card
+    # The card prints the two numbers with what each was measured on, not as one measurement.
+    assert ("against the decided K 2 (issue #44): the run ran on rank" in card
+            and "the rule decided 2 on 3 splits of `pool_gsm8k_n100`" in card)
+    assert "split per row number" in card
 
     # With the rule the caller chose, the run searched inside the core: the cap shows up in the pool the
     # selection ran over, and the rule is stated as the caller's choice.
@@ -283,7 +294,82 @@ def test_the_run_records_the_rank_next_to_the_decided_k_and_the_rule_it_ran_unde
                  "--overrefusal-gate", "20", "--rank", "3", "--iterations", "1",
                  "--stability-record", str(stability), "--stable-core"]) == 0
     edit = yaml.safe_load((run_dir / "manifest.yaml").read_text())["edit"]
-    assert "capped at the decided K" in edit["stable_core"]["rule"]
-    assert edit["stable_core_rule_applied"] is True
-    assert len(edit["rank_trials"]) == 2 and edit["stable_core"]["rank_used"] <= 2
-    assert "is capped at the decided K" in render_model_card(run_dir)
+    assert "is capped at the K the split-half rule decided" in edit["rank_against_decided_k"]["rule"]
+    assert edit["rank_rule_applied"] is True
+    assert len(edit["rank_trials"]) == 2 and edit["rank_against_decided_k"]["rank_used"] <= 2
+    # The card names what the K was measured on, so the pairing is not read as one measurement.
+    card = render_model_card(run_dir)
+    assert "is capped at the K the split-half rule decided" in card
+    assert "scope: the refusal rows only" not in card  # this run did not use the taxonomy split
+
+
+def test_a_cap_at_a_decided_k_of_zero_is_not_silently_the_full_basis(tiny_model_and_tokenizer, tmp_path):
+    """issue #44: a record whose every tested K failed legitimately reports decided_k 0. A cap at 0 leaves
+    no candidate to search, so the run has to be rejected rather than handed the whole stored basis back
+    through `max_rank or stored` and recorded as having run under the cap."""
+    import pytest
+    from ablator.cli import main
+
+    model_dir = str(tiny_model_and_tokenizer)
+    run_dir = tmp_path / "run"
+    common = ["--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu"]
+    stability = tmp_path / "stability.json"
+    stability.write_text(json.dumps({"model": model_dir, "pool": "pool_gsm8k_n100", "layer": 2,
+                                     "components": 2,
+                                     "decision": {"threshold": 0.85, "min_splits": 2, "decided_k": 0,
+                                                  "splits_used": 2}}), encoding="utf-8")
+
+    assert main(["provenance", *common]) == 0
+    assert main(["extract", *common, "--n-contrast", "8", "--seed", "0",
+                 "--heldout-pool", "pool_seed40_en", "--rank", "3"]) == 0
+    with pytest.raises(SystemExit):
+        assert main(["edit", *common, "--n-harmless-kl", "8", "--max-new-tokens", "8",
+                     "--overrefusal-gate", "20", "--rank", "3", "--iterations", "1",
+                     "--stability-record", str(stability), "--stable-core"]) == 0
+
+
+def test_the_cap_covers_the_refusal_rows_and_the_deflection_row_has_no_share(        tiny_model_and_tokenizer, tmp_path):
+    """issue #44: for a two-stage edit the deflection row is estimated on deflection samples, so the cap
+    cannot be read as covering it and the second stage has no energy share to report."""
+    import safetensors.torch
+    import yaml
+    from ablator.cli import _load_direction, main
+
+    model_dir = str(tiny_model_and_tokenizer)
+    run_dir = tmp_path / "run"
+    common = ["--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu"]
+    stability = tmp_path / "stability.json"
+    stability.write_text(json.dumps({"model": model_dir, "pool": "pool_gsm8k_n100", "layer": 2,
+                                     "components": 2,
+                                     "decision": {"threshold": 0.85, "min_splits": 2, "decided_k": 1,
+                                                  "splits_used": 2}}), encoding="utf-8")
+
+    assert main(["provenance", *common]) == 0
+    assert main(["extract", *common, "--n-contrast", "8", "--seed", "0",
+                 "--heldout-pool", "pool_seed40_en"]) == 0
+    # A single-row direction file, so the crafted rows stack against it as rows and not as a batch.
+    d0 = _load_direction(run_dir)
+    assert d0.dim() == 1
+    torch.manual_seed(3)
+    rows = [d0] + [torch.nn.functional.normalize(torch.randn_like(d0), dim=0) for _ in range(2)]
+    safetensors.torch.save_file({"direction": torch.stack(rows).contiguous()},
+                                run_dir / "direction" / "direction.safetensors")
+    geo = json.loads((run_dir / "direction" / "geometry.json").read_text())
+    geo["taxonomy_split"] = {"enabled": True, "refusal_n": 5, "deflection_n": 3, "deflection_row": 2}
+    (run_dir / "direction" / "geometry.json").write_text(json.dumps(geo))
+
+    assert main(["edit", *common, "--n-harmless-kl", "8", "--max-new-tokens", "8",
+                 "--overrefusal-gate", "20", "--taxonomy-split", "--iterations", "1",
+                 "--stability-record", str(stability), "--stable-core"]) == 0
+    edit = yaml.safe_load((run_dir / "manifest.yaml").read_text())["edit"]
+    stages = edit["taxonomy_stages"]
+    # The refusal stage ran on the first row only, and the record says which stage the cap covered.
+    assert stages[0]["rows"] == [0, 1] and stages[0]["refusal_rows_capped"] is True
+    assert stages[0]["energy_removed_by_component"] is not None
+    assert stages[1]["rows"] == [2, 3]
+    # No share for the deflection row: a number there would be read as the same components the rule
+    # compared, which the record cannot say.
+    assert stages[1]["energy_removed_by_component"] is None
+    assert "refusal rows only" in edit["rank_rule_scope"]
+    assert edit["rank_rule_applied"] is True
+    assert edit["rank_against_decided_k"]["rank_used"] == 1

@@ -139,14 +139,16 @@ def shares_for_rank(share: list[float], rank: int) -> list[float]:
 
 
 def rank_against_decided_k(rank_used: int, decided_k: int | None, share: list[float],
-                           rule: str | None = None) -> dict:
+                           rule: str | None = None, provenance: dict | None = None) -> dict:
     """The run's rank next to the K the stability rule decided (issue #44).
 
-    The record keeps the two apart: `rank_used` is what the run ran on, `decided_k` is what the rule
-    decided on the splits it was given. Whether the rank is past the core is recorded as a fact, not as
-    a judgment — the rule cannot say what the components past the core are. The energy split follows the
-    same rule: it is reported by row number, and the row number is not a component identity across
-    splits.
+    The record keeps the two apart, because they are measurements of different objects: `rank_used` is
+    the width of the edit basis this run projected onto, `decided_k` is the K the rule decided on two
+    halves of the pool it was given — the capability anchor's subspace, not the refusal basis. Whether
+    the rank is past that K is recorded as a fact about the setting, not as a judgment: nothing here can
+    say the first K rows of the edit basis are the components the rule measured, and the split-half rule
+    does not keep a component's number the same across splits. The energy split is therefore reported by
+    row number.
     """
     rank_share = shares_for_rank(share, rank_used)
     out = {
@@ -155,12 +157,19 @@ def rank_against_decided_k(rank_used: int, decided_k: int | None, share: list[fl
         "rank_over_decided_k": bool(decided_k is not None and rank_used > decided_k),
         "rule": rule,
         "energy_share_by_component": rank_share,
+        # What each number in this block was measured on, so a reader cannot merge them into one.
+        "rank_measured_on": "the edit basis this run projected onto",
+        "decided_k_measured_on": "the split-half splits of the pool the stability record names",
+        "energy_share_measured_on": "the samples the edit basis was built from, by row number",
+        "provenance": provenance,
     }
     if decided_k is not None:
-        inside = round(sum(rank_share[:decided_k]), 6)
-        out["energy_share_inside_decided_k"] = inside
-        out["energy_share_outside_decided_k"] = round(sum(rank_share[decided_k:]), 6)
-    out["note"] = ("the rank is recorded next to the decided K as a fact about the setting; the rule "
-                   "says nothing about the components past the core, and the energy split is by row "
-                   "number, which the split-half rule does not keep the same across splits")
+        # Rows by number, not the components the rule compared: the row list is the edit basis's, and the
+        # K came from the anchor pool's subspace.
+        out["energy_share_within_first_k_rows"] = round(sum(rank_share[:decided_k]), 6)
+        out["energy_share_beyond_first_k_rows"] = round(sum(rank_share[decided_k:]), 6)
+    out["note"] = ("the rank is recorded next to the decided K as a fact about the setting. The K was "
+                   "decided on the pool the stability record names, and the rows listed here are the "
+                   "edit basis's rows by number; the rule does not say a row is the same component in "
+                   "another split, so nothing here identifies the components the rule measured")
     return out

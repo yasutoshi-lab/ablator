@@ -133,7 +133,8 @@ class StrengthSearch:
         judge_scope: str = "answer_segment",
         component_energy: list[float] | None = None,  # per-row share of the subspace energy (issue #44)
         decided_k: int | None = None,  # the K the split-half stability rule decided (issue #44)
-        stable_core_rule: str | None = None,  # the rule the caller restricted the rank with, if any
+        rank_rule: str | None = None,  # the rule the caller restricted the rank with, if any
+        stability_provenance: dict | None = None,  # what the decided K was measured on (issue #44)
     ):
         self.model = model
         self.tokenizer = tokenizer
@@ -167,7 +168,8 @@ class StrengthSearch:
         self.judge_scope = judge_scope
         self.component_energy = component_energy
         self.decided_k = decided_k
-        self.stable_core_rule = stable_core_rule
+        self.rank_rule = rank_rule
+        self.stability_provenance = stability_provenance
         self._rank_in_use = 1
         self._alpha_max = 1.0
         self.trace = self._new_trace()
@@ -284,7 +286,7 @@ class StrengthSearch:
             # where it sits. The list is over the rows the trial projected onto, so a run at rank 4 on a
             # stored basis of 6 does not carry the rows it never acted on.
             "energy_removed_by_component": energy.get("by_component"),
-            "energy_removed_stable_core": energy.get("stable_core"),
+            "energy_removed_within_first_k_rows": energy.get("within_first_k_rows"),
             "at_ceiling": bool(alpha_attn >= self._alpha_max or alpha_mlp >= self._alpha_max),
             "kl_ok": bool(kl <= self.kl_budget),
             "over_ok": bool(over <= self.overrefusal_gate),
@@ -341,10 +343,10 @@ class StrengthSearch:
             out["by_component"] = ([round(sum(vals[j] for vals in per_kind.values()) / len(per_kind), 6)
                                     for j in range(len(shares))] if per_kind else [0.0] * len(shares))
             if self.decided_k is not None:
-                out["stable_core"] = round(sum(out["by_component"][:self.decided_k]), 6)
+                out["within_first_k_rows"] = round(sum(out["by_component"][:self.decided_k]), 6)
         return out
 
-    def _stable_core_record(self, rank_used: int) -> dict | None:
+    def _rank_record(self, rank_used: int) -> dict | None:
         """The rank this run ran on, next to the K the stability rule decided (issue #44).
 
         Nothing here is a decision: the run's rank and the rule's K come from different measurements,
@@ -355,7 +357,7 @@ class StrengthSearch:
         if self.component_energy is None and self.decided_k is None:
             return None
         return rank_against_decided_k(rank_used, self.decided_k, self.component_energy or [],
-                                      rule=self.stable_core_rule)
+                                      rule=self.rank_rule, provenance=self.stability_provenance)
 
     def _margin_decision(self, pool: list[dict], trial_of, tie_key, m_tests: int) -> dict:
         """Whether the difference between candidates is a decision, and what is chosen (issue #18).
@@ -724,7 +726,7 @@ class StrengthSearch:
             **self._gate_record(self.trace.trials, chosen),
             "binding": self._binding(chosen),
             # The rank as recorded, next to the K the stability rule decided (issue #44).
-            "stable_core": self._stable_core_record(self._rank_in_use),
+            "rank_against_decided_k": self._rank_record(self._rank_in_use),
         }
 
     def run_rank_search(self, directions: torch.Tensor, base_model, *,
@@ -739,7 +741,13 @@ class StrengthSearch:
         singular value. Returns the run() payload plus "rank" and
         "rank_trials"."""
         stored = directions.shape[0] if directions.dim() == 2 else 1
-        max_rank = max_rank or stored
+        # A cap of 0 is not "no cap": a caller that capped at a decided K of 0 would get the whole stored
+        # basis back through `max_rank or stored` and still be recorded as having run under the cap
+        # (issue #44).
+        if max_rank is not None and max_rank <= 0:
+            raise ValueError(f"rank cap {max_rank} leaves no candidate to search: the caller has to "
+                             f"record a run that applied no edit, not a run that searched the stored basis")
+        max_rank = max_rank if max_rank is not None else stored
         rank_trials = []
         for rank in range(1, min(max_rank, stored) + 1):
             # The trace must be per rank. A pooled trace lets rank r's "best" be a trial
@@ -787,7 +795,7 @@ class StrengthSearch:
             "binding": self._binding(best["chosen"]),
             # The rank the run chose, recorded next to the K the split-half rule decided (issue #44).
             # Being past the core is a fact about the setting, not a judgment about the subspace.
-            "stable_core": self._stable_core_record(best["rank"]),
+            "rank_against_decided_k": self._rank_record(best["rank"]),
         }
 
     def run_shape_search(self, direction: torch.Tensor, base_model, *,
@@ -854,7 +862,7 @@ class StrengthSearch:
             "binding": self._binding(best["chosen"]),
             # The same pairing as the rank case (issue #44); the shape search does not choose a rank, so
             # the rank here is the width of the basis it was given.
-            "stable_core": self._stable_core_record(
+            "rank_against_decided_k": self._rank_record(
                 self.direction.shape[0] if self.direction.dim() == 2 else 1),
         }
 

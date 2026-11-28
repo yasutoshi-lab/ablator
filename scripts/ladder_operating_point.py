@@ -292,12 +292,13 @@ def main(argv=None) -> int:
         # not the edit basis this curve applies. Keeping the name apart is what keeps the two from being
         # read as the same components (issue #44).
         direction_record["anchor_component_energy_share"] = rec.get("component_energy_share")
-        direction_record["anchor_energy_share_inside_decided_k"] = (
+        direction_record["anchor_energy_share_within_decided_k"] = (
             round(sum(rec["component_energy_share"][:decision["decided_k"]]), 6)
             if decision.get("decided_k") is not None and rec.get("component_energy_share") else None)
         print(f"rank {direction_record['rank']} recorded next to the decided K "
-              f"{direction_record['decided_k']} (issue #44)"
-              + (": the curve ran past the decided core" if direction_record["rank_over_decided_k"] else "")
+              f"{direction_record['decided_k']} (issue #44): the rank is this curve's edit basis, the K "
+              f"is the alignment of two halves of the anchor pool"
+              + (", so the curve ran past that K" if direction_record["rank_over_decided_k"] else "")
               + f"; anchor energy share: {direction_record.get('anchor_component_energy_share')}",
               flush=True)
     if basis.dim() == 1:

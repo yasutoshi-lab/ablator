@@ -366,7 +366,7 @@ def test_the_ladder_records_the_rank_next_to_the_decided_k(tiny_model_and_tokeni
     # Named as the anchor's share: the rule measures the anchor's subspace, and the curve applies the
     # edit basis, whose components are not the ones the rule compared.
     assert d["anchor_component_energy_share"] == [0.6, 0.25, 0.15]
-    assert d["anchor_energy_share_inside_decided_k"] == 0.85
+    assert d["anchor_energy_share_within_decided_k"] == 0.85
 
     # A record that carries no decision is recorded as such: the rank cannot be called past a core the
     # rule never decided.

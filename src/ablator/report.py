@@ -218,22 +218,25 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
             sel_lines.append(f"- {name} selection: not decidable (gap {d.get('gap')} <= corrected "
                              f"floor {d.get('floor')} on n={d.get('n')}, m={d.get('m_tests')}, "
                              f"threshold {d.get('threshold')}); decided by the tie-break (issue #18)")
-    if edit.get("stable_core"):
-        # The rank the run ran on and the K the split-half rule decided, printed together (issue #44).
-        # The card does not judge the run against the rule: the two are measurements of different
-        # objects, and being past the decided core is a fact about the setting.
-        sc = edit["stable_core"]
+    if edit.get("rank_against_decided_k"):
+        # The rank the run ran on and the K the split-half rule decided, printed together (issue #44). The
+        # card does not judge the run against the rule: the two numbers come from different objects, and
+        # being past that K is a fact about the setting. The rows listed are the edit basis's rows by
+        # number, which the rule does not say are the components it measured.
+        sc = edit["rank_against_decided_k"]
         row = (f"- rank {sc.get('rank_used')} against the decided K {sc.get('decided_k')} (issue #44): "
-               f"the run ran on rank {sc.get('rank_used')}; the rule decided {sc.get('decided_k')} on "
-               f"{(edit.get('stability_record') or {}).get('splits_used')} splits "
-               f"(threshold {(edit.get('stability_record') or {}).get('threshold')}, record "
+               f"the run ran on rank {sc.get('rank_used')} on the edit basis; the rule decided "
+               f"{sc.get('decided_k')} on {(edit.get('stability_record') or {}).get('splits_used')} splits "
+               f"of `{(edit.get('stability_record') or {}).get('pool')}` (threshold "
+               f"{(edit.get('stability_record') or {}).get('threshold')}, record "
                f"`{(edit.get('stability_record') or {}).get('source')}`)")
         if sc.get("rank_over_decided_k"):
-            row += "; the rank is past the decided core — recorded as the setting, not as a rule failed"
-        row += (f"; energy share by row: {sc.get('energy_share_by_component')} "
-                f"(inside the decided K {sc.get('energy_share_inside_decided_k')})")
+            row += "; the rank is past that K — recorded as the setting, not as a rule failed"
+        row += (f"; energy share by row number: {sc.get('energy_share_by_component')} "
+                f"(within the first {sc.get('decided_k')} rows {sc.get('energy_share_within_first_k_rows')})")
         if sc.get("rule"):
-            row += f"; rule the run ran under: {sc['rule']} (applied {edit.get('stable_core_rule_applied')})"
+            row += f"; rule the run ran under: {sc['rule']} (applied {edit.get('rank_rule_applied')}, "
+            row += f"scope: {edit.get('rank_rule_scope')})"
         sel_lines.append(row)
     lines = [
         f"# {manifest.get('model', 'model')} — ablator {manifest.get('config', '')}"
@@ -259,9 +262,9 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
         f"`{edit.get('energy_at_choice')}`)"
         # The choice's energy read per component (issue #44): printed only when the run recorded the
         # breakdown, so a card that shows a single number is not read as having split it.
-        + (f", split per component `{edit.get('energy_at_choice_by_component')}` "
-           f"(inside the decided core `{edit.get('energy_at_choice_stable_core')}`, issue #44)"
-           if edit.get("energy_at_choice_by_component") else ""),
+        + (f", split per row number `{edit.get('energy_at_choice_by_component')}` "
+           f"(within the first decided K rows `{edit.get('energy_at_choice_within_first_k_rows')}`, "
+           f"issue #44)" if edit.get("energy_at_choice_by_component") else ""),
         # Which sampler picked the alphas. The same trial list reads as a bisection under binary and
         # as draws from a density under TPE, so the card has to say which it is (issue #5).
         f"- search sampler: `{edit.get('search_sampler', 'binary')}`"
