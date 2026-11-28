@@ -495,6 +495,21 @@ def quant_reference(run_dir: Path) -> dict:
     return out
 
 
+def recheck_budget(requested: int | None, reference: dict | None, fallback: int = 48) -> int:
+    """The generation budget the recheck reads on (issue #67, PR #74 round 8).
+
+    The path change compares the same weights read by another path, so the two sides have to be read on the
+    same budget. When the run did not name one, the budget the recorded evaluation used is the only one the
+    comparison can be made on: a default that differs from it turns every path change into a budget mismatch,
+    and the standard export reports no difference without having established whether the conversion or the
+    reader restored refusals.
+    """
+    if requested:
+        return requested
+    recorded = (reference or {}).get("generation_budget")
+    return recorded or fallback
+
+
 def reference_on_items(reference: dict, recorded_set: list[str], n: int) -> dict:
     """The arm's recorded reading, restricted to the items a recheck reads (issue #67, PR #74 rounds 6 and 7).
 

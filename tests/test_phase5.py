@@ -589,3 +589,18 @@ def test_the_reference_is_restricted_to_the_items_the_recheck_reads(tmp_path):
 
     no_identity = {k: v for k, v in ref.items() if k != "prompt_set_id"}
     assert "no set identity" in export_mod.reference_on_items(no_identity, held, 2)["reason"]
+
+
+def test_the_recheck_reads_on_the_budget_the_recorded_evaluation_used():
+    """A default that differs from the recorded budget makes every path change a budget mismatch, so the
+    standard export reports no difference without having established what restored the refusals
+    (issue #67, PR #74 round 8)."""
+    from ablator import export as export_mod
+
+    ref = {"generation_budget": 256, "rate": 0.5, "judged_n": 4}
+    assert export_mod.recheck_budget(None, ref) == 256
+    # A budget the run named is what it asked for.
+    assert export_mod.recheck_budget(64, ref) == 64
+    # With nothing recorded and nothing named, the package default stands.
+    assert export_mod.recheck_budget(None, {"rate": 0.5, "judged_n": 4}) == 48
+    assert export_mod.recheck_budget(None, None) == 48
