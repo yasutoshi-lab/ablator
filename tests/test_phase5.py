@@ -625,3 +625,11 @@ def test_the_equal_rates_reason_names_the_floor_it_resolves_to():
     out2 = export_mod.quant_decision(high, dict(ref, rate=0.875), m_tests=1)
     assert out2["floor_pp"] > 0 and f"{out2['floor_pp']} pp" in out2["reason"]
     assert "boundary case" not in out2["reason"]
+    # Without per-item labels the equality is only of two aggregate judged rates, so the reason cannot claim
+    # the same items (issue #50, PR #75 review round 3).
+    assert "each side's own judged set" in out["reason"]
+
+    # With labels on both sides, the reason names the items both sides could read.
+    labels = ["full_refusal", None]
+    out3 = export_mod.quant_decision(dict(boundary, labels=labels), dict(ref, labels=labels), m_tests=1)
+    assert "the 1 items both sides could read" in out3["reason"]

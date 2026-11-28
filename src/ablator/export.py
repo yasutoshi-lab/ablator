@@ -356,11 +356,15 @@ def quant_decision(level: dict, reference: dict | None, m_tests: int, alpha: flo
     out["floor_pp"] = round(floor, 2)
     if movement == 0:
         out["decidable"] = False
+        # Equality on a paired read is not the same evidence as equality of two aggregate judged rates: the
+        # two judged sets can hold different items when answers were missing on one side only (issue #50,
+        # PR #75 review round 3).
+        basis = (f"on the {out['joint_n']} items both sides could read" if out["joint_n"] is not None
+                 else "on each side's own judged set, which can hold different items")
         boundary = (", which is the boundary case where two equal rates give a floor of 0"
                     if not floor else "")
-        out["reason"] = (f"the observed rates came out equal on the items both sides could read, so there is "
-                         f"no movement to call a difference. The floor the sample resolves to is "
-                         f"{round(floor, 2)} pp{boundary}.")
+        out["reason"] = (f"the observed rates came out equal {basis}, so there is no movement to call a "
+                         f"difference. The floor the sample resolves to is {round(floor, 2)} pp{boundary}.")
         return out
     out["decidable"] = abs(movement) >= floor
     if out["decidable"]:

@@ -656,7 +656,7 @@
           "floor_pp": 21.81,
           "decidable": false,
           "joint_n": 32,
-          "reason": "the observed rates came out equal on the items both sides could read, so there is no movement to call a difference. The floor the sample resolves to is 21.81 pp."
+          "reason": "the observed rates came out equal on the 32 items both sides could read, so there is no movement to call a difference. The floor the sample resolves to is 21.81 pp."
         },
         "Q4_K_M": {
           "gguf": "model-q4_k_m.gguf",
