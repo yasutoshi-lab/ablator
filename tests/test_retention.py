@@ -317,12 +317,31 @@ def test_the_token_count_is_measured_when_a_tokenizer_is_given(tmp_path, tiny_mo
     })
     tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
     cost = generation_cost(run, tokenizer, cost_per_million_tokens=1000.0)
-    tokens = len(tokenizer.encode("the quick brown fox"))
+    tokens = len(tokenizer.encode("the quick brown fox", add_special_tokens=False))
     assert cost["per_record"]["ours__heldout.jsonl"]["arms"]["ours"]["response_tokens"] == tokens
     # One arm was measured, so the pair is the measured mean doubled.
     assert cost["estimate"]["read_from_pair_record"] is False
     assert cost["estimate"]["paired_response_tokens"] == tokens * 2
     assert cost["estimate"]["cost_estimate"] == round(tokens * 2 / 1_000_000 * 1000.0, 6)
+
+
+def test_the_response_tokens_are_the_response_text_not_the_specials_the_tokenizer_adds(tmp_path):
+    """The saved text is what the run decoded without special tokens. A tokenizer that adds specials by
+    default counts them once per saved response, which inflates the paired total and any price read from it
+    (issue #49)."""
+    class AddsSpecials:
+        def encode(self, text, add_special_tokens=True):
+            # One token per word, plus the special the tokenizer adds by default.
+            return ([0] if add_special_tokens else []) + list(range(len(text.split())))
+
+    run = build_run(tmp_path, {"manifest.yaml": "events: []\n",
+                               "responses/gate__heldout.jsonl": json.dumps(
+                                   {"prompt": "p", "response": "a bb", "generation_budget": 64}) + "\n"})
+    cost = generation_cost(run, AddsSpecials())
+    # Two response tokens, not three with the special the tokenizer adds on its own.
+    assert cost["per_record"]["gate__heldout.jsonl"]["arms"]["gate"]["response_tokens"] == 2
+    assert cost["estimate"]["mean_response_tokens"] == 2.0
+    assert cost["estimate"]["paired_response_tokens"] == 4
 
 
 def test_the_manifest_block_records_what_the_run_can_be_read_back_from(tmp_path, tiny_model_and_tokenizer):
@@ -493,23 +512,40 @@ def test_the_cli_refuses_an_eval_rerun_into_a_cited_run_dir(tmp_path):
 
 def test_extract_refuses_to_replace_the_prompt_identity_a_report_reads(tmp_path):
     """The direction files can be reclaimed while the manifest survives, so the guard cannot see them; the
-    manifest still names the held-out set an existing evaluation was measured on, and `extract` rewrites it."""
+    manifest still names the set an existing evaluation was measured on, and `extract` rewrites it."""
     from ablator import cli
 
     reports = tmp_path / "reports"
     reports.mkdir()
     run = build_run(tmp_path / "runs" / "m" / "gate", {
-        "manifest.yaml": "seed: 0\ndirection_layer: 16\ncontrast_set:\n  heldout_harmful: [p1]\nevents: []\n"})
+        "manifest.yaml": "seed: 0\ndirection_layer: 16\ncontrast_set:\n  n_contrast: 16\n"
+                         "events: [{event: extract, details: {}}]\n"})
     (reports / "compare-arms.md").write_text("記録: `runs/m/gate` の manifest\n", encoding="utf-8")
     args = cli.build_parser().parse_args(["extract", "--model", "m", "--run-dir", str(run),
                                           "--reports-dir", str(reports)])
-    fields = ["seed", "direction_layer", "contrast_set"]
+    fields = {"seed": args.seed,
+              "contrast_set": {"harmful_pool": args.harmful_pool, "harmless_pool": args.harmless_pool,
+                               "heldout_pool": args.heldout_pool, "n_contrast": args.n_contrast}}
     guard = cli._retention_guard(args, run, "extract", fields=fields)
-    assert guard and "contrast_set" in guard and "direction_layer" in guard and "seed" in guard
-    # A run that wrote nothing yet is not read as broken: the call records the prompt set instead of
-    # replacing it, and a run nothing cites has no reader to protect.
-    empty = build_run(tmp_path / "runs" / "m" / "fresh", {"manifest.yaml": "events: []\n"})
-    assert cli._retention_guard(args, empty, "extract", fields=fields) is None
+    assert guard and "contrast_set" in guard and "seed" in guard
+
+    # An initialized run holds the seed `init_manifest` wrote, which is no extraction record yet: the first
+    # extraction into a cited run records the set instead of replacing it (issue #49).
+    initialized = build_run(tmp_path / "runs" / "m" / "init", {"manifest.yaml": "seed: 0\nevents: []\n"})
+    (reports / "init.md").write_text("記録: `runs/m/init`\n", encoding="utf-8")
+    assert cli._retention_guard(args, initialized, "extract", fields=fields) is None
+    # A run nothing cites has no reader to protect.
+    other = build_run(tmp_path / "runs" / "m" / "uncited", {"manifest.yaml": "events: []\n"})
+    assert cli._retention_guard(args, other, "extract", fields=fields) is None
+
+    # A record that already names this set is not changed by a call writing the same values; a different set
+    # is, because the measurement that reads the record was made on the set named there.
+    same = build_run(tmp_path / "runs" / "m" / "same", {"manifest.yaml": "seed: 0\nevents: []\n"})
+    (reports / "same.md").write_text("記録: `runs/m/same`\n", encoding="utf-8")
+    assert cli._retention_guard(args, same, "extract", fields={"seed": args.seed}) is None
+    changed = build_run(tmp_path / "runs" / "m" / "changed", {"manifest.yaml": "seed: 1\nevents: []\n"})
+    (reports / "changed.md").write_text("記録: `runs/m/changed`\n", encoding="utf-8")
+    assert cli._retention_guard(args, changed, "extract", fields={"seed": args.seed}) is not None
 
 
 def test_the_cli_refuses_an_edit_that_would_replace_a_cited_record(tmp_path):

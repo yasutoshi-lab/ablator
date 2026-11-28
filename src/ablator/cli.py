@@ -122,10 +122,16 @@ def cmd_extract(args: argparse.Namespace) -> int:
     # rerun of extract into a run dir a report cites replaces the reconstruction that report depends on.
     # The prompt identity is a record too: a run whose direction files were reclaimed still holds the
     # contrast set and the held-out set an existing evaluation was measured on, and this call rewrites
-    # them. Same check as the edit and eval paths (issue #49).
+    # them. The identity is what the guard can know before the run (the items come later), and an
+    # initialized run's seed is no extraction record yet, so the first extraction into it is allowed.
+    # Same check as the edit and eval paths (issue #49).
     guard = _retention_guard(args, run_dir, "extract",
                              writes=["direction/direction.safetensors", "direction/geometry.json"],
-                             fields=["seed", "direction_layer", "contrast_set"])
+                             fields={"seed": args.seed, "direction_layer": args.layer,
+                                     "contrast_set": {"harmful_pool": args.harmful_pool,
+                                                       "harmless_pool": args.harmless_pool,
+                                                       "heldout_pool": args.heldout_pool,
+                                                       "n_contrast": args.n_contrast}})
     if guard:
         return _refuse(args, run_dir, manifest, "extract", guard)
 
@@ -424,7 +430,7 @@ def _reported_stats(stats: dict) -> dict:
 
 def _retention_guard(args: argparse.Namespace, run_dir: Path, event: str,
                      writes: list[str] | None = None, write_dir: str | None = None,
-                     fields: list[str] | None = None) -> str | None:
+                     fields: dict | None = None) -> str | None:
     """The sentence a write needs when it would replace a record a committed report cites (issue #49).
 
     A run dir nobody cites has no reader to protect, so the guard is only read for a cited one. When the

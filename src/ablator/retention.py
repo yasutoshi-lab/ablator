@@ -285,9 +285,21 @@ def records_recorded(run_dir: Path) -> list[dict[str, Any]]:
     return records
 
 
+def changes(existing: Any, value: Any) -> bool:
+    """Whether the value a call would write changes what the record already holds.
+
+    A dict is compared on the parts the guard can know before the run — the identity of the set, not the
+    items the run computes — so writing the same identity over a record that already names it is not a
+    replacement (issue #49).
+    """
+    if isinstance(existing, dict) and isinstance(value, dict):
+        return any(existing.get(k) != v for k, v in value.items())
+    return existing != value
+
+
 def check_overwrite(run_dir: Path, reports_dir: Path, event: str, arm: str | None = None,
                     writes: list[str] | None = None, write_dir: str | None = None,
-                    fields: list[str] | None = None) -> str | None:
+                    fields: dict[str, Any] | None = None) -> str | None:
     """The sentence a write needs when it would replace a record a committed report cites, or None.
 
     The check is read before the write, and it is only about what this call replaces. A run being
@@ -296,9 +308,13 @@ def check_overwrite(run_dir: Path, reports_dir: Path, event: str, arm: str | Non
 
     - a manifest block written at a fixed key (`edit`), which the card reads when no arm is named, so a
       second call replaces the record the first one wrote (`step4-gate`, issue #20);
-    - a manifest field the call rewrites (`fields`), which is the record the eval reads its prompt identity
-      from — a run that lost its direction files still holds it, so `extract` replaces the held-out set an
-      existing evaluation was measured on (issue #49);
+    - a manifest field the call rewrites (`fields`, with the value the call would write). `contrast_set` is
+      the record the eval reads its prompt identity from, so a run that lost its direction files still
+      holds it (issue #49). An initialized run holds the seed `init_manifest` wrote, which is no extraction
+      record yet, so the first extraction into it records the set instead of replacing it: the field is a
+      record when this event already wrote one, or when the value this call writes is different. A dict is
+      compared on the parts the guard can know before the run — the identity of the set, not the items the
+      run computes;
     - a record file that already exists where this call writes.
 
     A write into a dir nothing cites is not judged: there is no reader to protect.
@@ -317,8 +333,12 @@ def check_overwrite(run_dir: Path, reports_dir: Path, event: str, arm: str | Non
         replaced.append(f"the manifest `{event}` block"
                         + (f" written for arm {arm_of_block}" if arm_of_block else
                            " written under no arm name"))
-    for field in fields or []:
-        if manifest.get(field) is not None:
+    recorded = any(e.get("event") == event for e in (manifest.get("events") or []))
+    for field, value in (fields or {}).items():
+        existing = manifest.get(field)
+        if existing is None:
+            continue
+        if recorded or (value is not None and changes(existing, value)):
             replaced.append(f"the manifest `{field}` field this run wrote")
     existing = [w for w in (writes or []) if (run_dir / w).exists()]
     if write_dir:
@@ -391,7 +411,9 @@ def generation_cost(run_dir: Path, tokenizer=None, cost_per_million_tokens: floa
             arm_entry = {"n_responses": len(rows), "response_chars": sum(lengths),
                          "mean_response_chars": round(sum(lengths) / len(lengths), 4)}
             if tokenizer is not None:
-                tokens = [len(tokenizer.encode(r.get(field) or "")) for r in rows]
+                # The saved text is what the run decoded without special tokens, so re-encoding it with the
+                # tokenizer's own specials would count tokens the generation never produced (issue #49).
+                tokens = [len(tokenizer.encode(r.get(field) or "", add_special_tokens=False)) for r in rows]
                 arm_entry["response_tokens"] = sum(tokens)
                 arm_entry["mean_response_tokens"] = round(sum(tokens) / len(tokens), 4)
             entry["arms"][arm] = arm_entry
