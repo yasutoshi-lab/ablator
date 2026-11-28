@@ -1158,3 +1158,43 @@ def test_the_record_names_the_part_the_breakdown_cannot_place(tiny_model_and_tok
     assert chosen["energy_removed_by_component_note"] == edit["energy_at_choice_by_component_note"]
     card = render_model_card(run_dir)
     assert "cannot be attributed to a row" in card
+
+
+def test_the_two_stage_record_names_its_stage_without_a_stability_record(tiny_model_and_tokenizer, tmp_path):
+    """issue #44: the deflection stage's energy is still the deflection stage's when no pairing was read. A
+    direction extracted before the share was recorded, with no stability record, has no rank block to name,
+    so the card would otherwise print the deflection row's number as if it described the whole edit."""
+    import json
+
+    import safetensors.torch
+    import yaml
+    from ablator.cli import main
+    from ablator.report import render_model_card
+
+    model_dir = str(tiny_model_and_tokenizer)
+    run_dir = tmp_path / "run"
+    common = ["--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu"]
+
+    assert main(["provenance", *common]) == 0
+    assert main(["extract", *common, "--n-contrast", "8", "--seed", "0",
+                 "--heldout-pool", "pool_seed40_en", "--rank", "4"]) == 0
+    torch.manual_seed(3)
+    q, _ = torch.linalg.qr(torch.randn(32, 4))
+    basis = q.T.contiguous()
+    safetensors.torch.save_file({"direction": basis}, run_dir / "direction" / "direction.safetensors")
+    geo = json.loads((run_dir / "direction" / "geometry.json").read_text())
+    # The run this direction came from recorded no per-row share, so nothing can be paired with a decision.
+    geo["component_energy"] = None
+    geo["taxonomy_split"] = {"enabled": True, "refusal_n": 5, "deflection_n": 3, "deflection_row": 3}
+    (run_dir / "direction" / "geometry.json").write_text(json.dumps(geo))
+
+    assert main(["edit", *common, "--n-harmless-kl", "8", "--max-new-tokens", "8",
+                 "--overrefusal-gate", "20", "--taxonomy-split", "--iterations", "1"]) == 0
+
+    edit = yaml.safe_load((run_dir / "manifest.yaml").read_text())["edit"]
+    assert edit["rank_against_decided_k"] is None
+    # The stage labels do not depend on the pairing.
+    assert edit["energy_at_choice_stage"] == "deflection stage"
+    assert edit["energy_at_choice_rows"] == [3]
+    card = render_model_card(run_dir)
+    assert "from the `deflection stage` choice on rows `[3]`" in card

@@ -552,12 +552,12 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # The pairing is read against the stage that ran on the rows the cap covers, so the deflection
         # stage's own single-row block cannot stand in for it (issue #44).
         stable_block = result.get("rank_against_decided_k")
+        # The top-level energy fields below come from stage 2's choice whether or not a rank record was
+        # read: a direction extracted before the share was recorded, or a run with no stability record, has
+        # no pairing to name, but the deflection row's energy is still the deflection stage's (issue #44).
+        energy_stage = "deflection stage"
         if stable_block is not None:
-            # The top-level energy fields below come from stage 2's choice, so the card has to say which
-            # stage each number belongs to instead of reading the deflection row's energy as the refusal
-            # stage's (issue #44).
             stable_block["stage"] = "refusal stage"
-            energy_stage = "deflection stage"
         stage1_stats = apply_final_edit(
             model, direction[:refusal_rows], result["alpha_attn"], result["alpha_mlp"], kernel,
             find_edit_modules(model), norm_mode=args.norm_mode,
