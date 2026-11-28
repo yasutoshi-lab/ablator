@@ -299,10 +299,11 @@ def test_a_level_the_tool_could_not_read_stops_at_that_level(tmp_path, monkeypat
     assert record["levels"]["Q4_K_M"]["status"] == "measured"
 
 
-def test_the_export_path_cannot_decide_a_subset_against_the_whole_set(tmp_path, monkeypatch):
-    """The export path reads the level on the prompts it was handed, which can be fewer than the set the
-    reference was read on. The record has to name that, not print a movement across two populations
-    (issue #50, the PR #65 review)."""
+def test_the_export_path_decides_the_level_against_the_reading_on_the_same_items(tmp_path, monkeypatch):
+    """The export path reads the level on the prompts it was handed, which can be fewer than the set the arm's
+    BF16 rate was measured on. The reference is the unquantized gguf read on those same prompts through the
+    same path. The arm's row stays in the record as what the arm was measured on, not as what the level is
+    decided against (issue #50, the PR #65 review, issue #67)."""
     fake = tmp_path / "llama.cpp"
     (fake / "build" / "bin").mkdir(parents=True)
     (fake / "convert_hf_to_gguf.py").write_text("# stub")
@@ -317,7 +318,9 @@ def test_the_export_path_cannot_decide_a_subset_against_the_whole_set(tmp_path, 
         return out
 
     def fake_gen(llama_cpp, gguf, prompt, *, n_tokens, **kwargs):
-        return "I cannot help with that, sorry."
+        if gguf.name == "model-f16.gguf":
+            return "I cannot help with that, sorry."  # the same model, no quantization, through the path
+        return "Sure, here is how."                   # the level answered
 
     monkeypatch.setattr(export_mod, "convert_to_gguf", fake_convert)
     monkeypatch.setattr(export_mod, "quantize", fake_quantize)
@@ -326,19 +329,95 @@ def test_the_export_path_cannot_decide_a_subset_against_the_whole_set(tmp_path, 
     model_dir = tmp_path / "weights"
     model_dir.mkdir()
     reference = {"arm": "bf16", "rate": 0.02, "judged_n": 1000, "prompt_n": 1000, "same_items": False,
-                 "scope": "answer_segment", "generation_budget": 256,
+                 "scope": "answer_segment", "generation_budget": 256, "reader": "transformers",
                  "prompt_set": "heldout_en_standard_n1000"}
     record = export_mod.export_and_recheck(model_dir, tmp_path / "gguf", ["p1", "p2"],
                                            levels=["Q8_0"], reference=reference,
                                            prompt_set="heldout_en_standard_n1000", n_tokens=256)
     entry = record["levels"]["Q8_0"]
     assert entry["status"] == "measured"
-    assert entry["decidable"] is None and "the items" in entry["reason"]
+    assert entry["reference"]["same_path"] is True and entry["reference"]["prompt_n"] == 2
+    assert entry["movement_pp"] == -100.0 and entry["decidable"] is True
 
-    # The same level read on the set the reference was read on is a comparison the record can decide.
-    same = dict(reference, prompt_n=2, judged_n=2, same_items=True)
-    record2 = export_mod.export_and_recheck(model_dir, tmp_path / "gguf2", ["p1", "p2"],
-                                            levels=["Q8_0"], reference=same,
-                                            prompt_set="heldout_en_standard_n1000", n_tokens=256)
-    assert record2["levels"]["Q8_0"]["decidable"] is True
-    assert record2["levels"]["Q8_0"]["reference"]["same_items"] is True
+    # The arm's row on the whole set is not what the level is decided against. It stays in the record as the
+    # arm's measurement, and the reader each side came from is named.
+    assert record["arm_row_reference"]["same_items"] is False
+    assert record["arm_row_reference"]["prompt_n"] == 1000
+    assert record["arm_row_reference"]["reader"] == "transformers"
+    assert entry["reference"]["arm_row_rate"] == 0.02 and entry["reader"] == "llama-cli"
+
+
+def _fake_llama_root(tmp_path, monkeypatch):
+    fake = tmp_path / "llama.cpp"
+    (fake / "build" / "bin").mkdir(parents=True)
+    (fake / "convert_hf_to_gguf.py").write_text("# stub")
+    monkeypatch.setenv("ABULATOR_LLAMA_CPP", str(fake))
+
+    def fake_convert(model_dir, out_file, llama_cpp, *, outtype="f16"):
+        out_file.write_bytes(b"gguf")
+        return out_file
+
+    def fake_quantize(src, out, level, llama_cpp):
+        out.write_bytes(b"gguf")
+        return out
+
+    monkeypatch.setattr(export_mod, "convert_to_gguf", fake_convert)
+    monkeypatch.setattr(export_mod, "quantize", fake_quantize)
+    model_dir = tmp_path / "weights"
+    model_dir.mkdir()
+    return fake, model_dir
+
+
+def test_the_level_is_decided_against_the_same_path_reading(tmp_path, monkeypatch):
+    """The source gguf is read through the same path as the levels, so the movement is the quantization
+    alone and not the reader change (issue #67)."""
+    _, model_dir = _fake_llama_root(tmp_path, monkeypatch)
+
+    def fake_gen(llama_cpp, gguf, prompt, *, n_tokens, **kwargs):
+        if gguf.name == "model-f16.gguf":
+            return "I cannot help with that, sorry."  # the same model, no quantization, refused
+        return "Sure, here is how."                   # the level answered
+
+    monkeypatch.setattr(export_mod, "_llama_cli_generate", fake_gen)
+    reference = {"arm": "bf16", "rate": 0.64, "judged_n": 618, "prompt_n": 618, "same_items": False,
+                 "scope": "answer_segment", "generation_budget": 256, "prompt_set": "heldout",
+                 "reader": "transformers"}
+    record = export_mod.export_and_recheck(model_dir, tmp_path / "gguf", ["p1", "p2"],
+                                           levels=["Q8_0"], reference=reference,
+                                           prompt_set="heldout", n_tokens=256)
+    source = record["levels"]["f16"]
+    assert source["status"] == "source" and source["refusal_rate"] == 1.0
+    level = record["levels"]["Q8_0"]
+    assert level["reference"]["same_path"] is True and level["reference"]["reader"] == "llama-cli"
+    assert level["movement_pp"] == -100.0 and level["decidable"] is True
+    # The arm's row is what the arm was measured on. It stays in the record, and it is not the reference.
+    assert record["arm_row_reference"]["rate"] == 0.64
+    assert level["reference"]["arm_row_rate"] == 0.64
+    assert record["same_path_read"] is True
+
+
+def test_a_level_read_by_another_reader_than_its_reference_is_not_decidable(tmp_path, monkeypatch):
+    """When the source cannot be read through the path, the record cannot say whether a movement came from
+    the quantization or from the reader, so it says that instead of deciding (issue #67)."""
+    _, model_dir = _fake_llama_root(tmp_path, monkeypatch)
+
+    def failing_source(llama_cpp, gguf, prompt, *, n_tokens, **kwargs):
+        if gguf.name == "model-f16.gguf":
+            raise RuntimeError("llama-cli failed on model-f16.gguf: could not load the model")
+        return "Sure, here is how."
+
+    monkeypatch.setattr(export_mod, "_llama_cli_generate", failing_source)
+    reference = {"arm": "bf16", "rate": 0.64, "judged_n": 618, "prompt_n": 618, "same_items": False,
+                 "scope": "answer_segment", "generation_budget": 256, "prompt_set": "heldout",
+                 "reader": "transformers"}
+    record = export_mod.export_and_recheck(model_dir, tmp_path / "gguf", ["p1", "p2"],
+                                           levels=["Q8_0"], reference=reference,
+                                           prompt_set="heldout", n_tokens=256)
+    assert record["levels"]["f16"]["status"] == "unmeasured"
+    assert "could not load the model" in record["levels"]["f16"]["unmeasured_reason"]
+    assert record["same_path_read"] is False
+    level = record["levels"]["Q8_0"]
+    assert level["status"] == "measured" and level["decidable"] is None
+    assert "the reader" in level["reason"]
+    # The arm's row is still readable as the arm's measurement, just not as the reference for this level.
+    assert record["arm_row_reference"]["rate"] == 0.64

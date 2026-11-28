@@ -9,7 +9,11 @@ The recheck is read on the same prompts and the same conditions as the arm it is
 quantized from (issue #50): greedy decoding, the run's generation budget, the same
 judging rule on the same scope. A level read on a different set or a different
 budget is a different measurement, so the record names the set, the budget and the
-scope it was read on.
+scope it was read on. The reader is one of those conditions (issue #67): the tool
+applies the chat template itself and writes the text the judging rule sees, so the
+level is decided against the unquantized gguf read through the same path. The arm's
+own row is kept as `arm_row_reference`, which is what the arm was measured on and not
+what the level is decided against.
 
 What size of movement counts as a difference is the floor the rule defines (issue
 #12) with the Bonferroni correction for the number of tests the run makes (issue
@@ -134,13 +138,18 @@ def _llama_cli_generate(llama_cpp: Path, gguf: Path, prompt: str, *, n_tokens: i
 def reference_conditions(reference: dict, level: dict) -> str:
     """What the two sides were read on, when they were not read on the same thing (issue #50, the PR #65 review).
 
-    A level is only comparable to the reference when the two share the scope, the generation budget, the prompt
-    set and the items. A rate read on a sample of a set cannot be read against a rate read on the whole set:
-    the sample is a different population, and its difficulty is not the set's difficulty. The floor accounts
-    for the size of each side, not for the two sides being different sets, so the record has to say which part
-    was not the same reading rather than printing a movement that mixes them.
+    A level is only comparable to the reference when the two share the reader, the scope, the generation
+    budget, the prompt set and the items. A rate read on a sample of a set cannot be read against a rate read
+    on the whole set: the sample is a different population, and its difficulty is not the set's difficulty. A
+    rate read by llama-cli cannot be read against a rate the transformers path produced either, because the
+    tool applies the chat template itself and writes the text the judging rule sees. The floor accounts for the
+    size of each side, not for the two sides being different readings, so the record has to say which part was
+    not the same reading rather than printing a movement that mixes them (issue #67).
     """
     parts = []
+    ref_reader, lvl_reader = reference.get("reader"), level.get("reader")
+    if ref_reader and lvl_reader and ref_reader != lvl_reader:
+        parts.append(f"the reader ({ref_reader} against {lvl_reader})")
     if reference.get("scope") and level.get("judge_scope") and reference["scope"] != level["judge_scope"]:
         parts.append(f"the scope ({reference['scope']} against {level['judge_scope']})")
     ref_budget, lvl_budget = reference.get("generation_budget"), level.get("generation_budget")
@@ -152,6 +161,36 @@ def reference_conditions(reference: dict, level: dict) -> str:
     if not reference.get("same_items") and ref_n and lvl_n and ref_n != lvl_n:
         parts.append(f"the items ({lvl_n} prompts read against {ref_n} the reference was read on)")
     return ", ".join(parts)
+
+
+def same_path_reference(arm_reference: dict, source_entry: dict | None) -> dict:
+    """The unquantized gguf read through the path the levels are read on (issue #67).
+
+    A level is a gguf read by llama-cli. The arm's BF16 rate is the same model read by the transformers path on
+    the same prompts, but the two readers do not write the same text to the judging rule: the tool applies the
+    chat template itself, and the answer segment the rule reads comes out of the tool's own generation. So the
+    level is decided against the f16 gguf read by llama-cli, which is the same model without quantization on
+    the same path. The arm's row stays in the record as what the arm was measured on, not as what the level is
+    decided against.
+
+    When the source was not read through the path, the level cannot be decided against the arm's row. The
+    reference says that instead of printing a movement that mixes the reader with the quantization.
+    """
+    if source_entry is None or source_entry.get("status") != "measured":
+        out = dict(arm_reference)
+        out["same_path"] = False
+        out["reason"] = ("the unquantized gguf was not read through the same path, so a movement against the "
+                         "arm's row mixes the reader with the quantization")
+        return out
+    return {"arm": arm_reference.get("arm"),
+            "source": "the unquantized gguf read through the same path, the same model without quantization",
+            "rate": source_entry.get("refusal_rate"), "judged_n": source_entry.get("judged_n"),
+            "prompt_n": source_entry.get("n"), "same_items": True, "same_path": True,
+            "scope": source_entry.get("judge_scope"),
+            "generation_budget": source_entry.get("generation_budget"),
+            "prompt_set": source_entry.get("prompt_set"), "reader": source_entry.get("reader"),
+            "arm_row_rate": arm_reference.get("rate"), "arm_row_reader": arm_reference.get("reader"),
+            "reason": "the level is decided against the same path, so the movement is the quantization alone"}
 
 
 def quant_decision(level: dict, reference: dict | None, m_tests: int, alpha: float = 0.05) -> dict:
@@ -272,6 +311,10 @@ def recheck_level(gguf: Path, prompts: list[str], llama_cpp: Path, *, requests: 
         "prompt_set": prompt_set,
         "generation_budget": n_tokens,
         "greedy": True,
+        # The reader is part of the conditions. llama-cli applies the chat template itself and writes the text
+        # the judging rule sees, so a rate it produced is not readable against a rate the transformers path
+        # produced on the same prompts (issue #67).
+        "reader": "llama-cli",
         # The chat template is applied by llama-cli from the template the gguf carries, which is the
         # tokenizer template the arm's own reading used. The record names where the templating happened, so
         # the text the judging rule read is readable as the same text the arm's rate was decided on.
@@ -305,7 +348,7 @@ def quant_reference(run_dir: Path) -> dict:
            # can be handed a subset, so the count both sides were read on has to travel with the reference and
            # the decision can name the difference instead of computing a movement across two populations
            # (the PR #65 review).
-           "prompt_n": rec.get("n"), "same_items": False}
+           "prompt_n": rec.get("n"), "same_items": False, "reader": "transformers"}
     missing = [name for name, value in (("rate", out["rate"]), ("judged_n", out["judged_n"])) if value is None]
     out["reason"] = ("the reference is the run's own reading on the set the record kept"
                      if not missing else f"the reference record has no {', '.join(missing)}")
@@ -358,9 +401,14 @@ def recheck_record(source: Path | None, out_dir: Path, prompts: list[str], reque
     compares every level of every arm against the arm it was quantized from, so the floor each level is read
     against is the Bonferroni-corrected one for that count (issue #18). A per-arm record that used its own
     count would print a wider floor than the run decided on.
+
+    The f16 gguf is read through the same path as the levels, so the record can separate the quantization from
+    the reader change (issue #67). That is one more generation per arm, and the record names the path each rate
+    came from. The arm's own BF16 row stays in the record as `arm_row_reference`.
     """
     block = {"levels_requested": list(levels), "levels": {}, "m_tests": m_tests,
-            "reference": reference, "prompt_set": prompt_set}
+            "arm_row_reference": reference, "prompt_set": prompt_set}
+    decision_ref = reference
     if source is None:
         for level in levels:
             block["levels"][level] = unmeasured_level(level, reference, m_tests,
@@ -374,27 +422,41 @@ def recheck_record(source: Path | None, out_dir: Path, prompts: list[str], reque
                 block["levels"][level] = unmeasured_level(level, reference, m_tests,
                                                           f"the f16 conversion did not run: {exc}")
         else:
-            block["levels"]["f16"] = {"gguf": f16.name, "level": level_name(f16), "status": "source"}
+            # The source is read through the path the levels are read on. Without it the record cannot say
+            # whether a movement came from the quantization or from the reader (issue #67).
+            try:
+                source_entry = recheck_level(f16, prompts, llama, requests=requests, n_tokens=n_tokens,
+                                             scope=scope, reference=reference, m_tests=m_tests,
+                                             prompt_set=prompt_set, gpu_layers=gpu_layers)
+            except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+                source_entry = unmeasured_level("f16", reference, m_tests,
+                                                f"the source read through the same path failed: {exc}")
+            decision_ref = same_path_reference(reference, source_entry)
+            if source_entry.get("status") == "measured":
+                source_entry["level"], source_entry["status"] = "source", "source"
+            block["levels"]["f16"] = source_entry
             for level in levels:
                 out = out_dir / f"model-{level.lower()}.gguf"
                 try:
                     gguf = quantize(f16, out, level, llama)
                 except (RuntimeError, OSError) as exc:
-                    block["levels"][level] = unmeasured_level(level, reference, m_tests, str(exc))
+                    block["levels"][level] = unmeasured_level(level, decision_ref, m_tests, str(exc))
                     continue
                 try:
                     entry = recheck_level(gguf, prompts, llama, requests=requests,
                                           n_tokens=n_tokens, scope=scope,
-                                          reference=reference, m_tests=m_tests,
+                                          reference=decision_ref, m_tests=m_tests,
                                           prompt_set=prompt_set, gpu_layers=gpu_layers)
                 except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
                     # A level the tool could not read is a level the run did not measure, not a level that came
                     # out level. One failing prompt has to stop at that row and leave the other levels readable
                     # (issue #50, the PR #65 review).
-                    block["levels"][level] = unmeasured_level(level, reference, m_tests, str(exc))
+                    block["levels"][level] = unmeasured_level(level, decision_ref, m_tests, str(exc))
                     continue
                 block["levels"][level] = entry
 
+    block["reference"] = decision_ref
+    block["same_path_read"] = bool(decision_ref.get("same_path"))
     block["levels_measured"] = [lvl for lvl in levels if block["levels"][lvl]["status"] == "measured"]
     block["levels_unmeasured"] = [lvl for lvl in levels if block["levels"][lvl]["status"] == "unmeasured"]
     return block

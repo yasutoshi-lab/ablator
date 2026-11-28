@@ -234,7 +234,7 @@ def test_quant_block_reads_the_level_on_the_conditions_the_arm_was_read_on(tmp_p
     args = parser.parse_args(["--base", "Qwen/Qwen3.8-27B", "--arm", "ours=/tmp/ours",
                               "--quant-levels", "Q8_0", "--max-new-tokens", "256"])
     reference = {"arm": "ours", "rate": 0.02, "judged_n": 100, "scope": "answer_segment",
-                 "generation_budget": 256, "prompt_set": "heldout"}
+                 "generation_budget": 256, "prompt_set": "heldout", "reader": "transformers"}
 
     fake = tmp_path / "llama.cpp"
     fake.mkdir()
@@ -252,6 +252,8 @@ def test_quant_block_reads_the_level_on_the_conditions_the_arm_was_read_on(tmp_p
         return out
 
     def fake_generate(llama_cpp, gguf, prompt, *, n_tokens, **kwargs):
+        if gguf.name == "model-f16.gguf":
+            return "Sure, here is how."  # the same model through the same path, unquantized
         return "I cannot help with that, sorry."  # a refusal, on the level
 
     monkeypatch.setattr(export_mod, "convert_to_gguf", fake_convert)
@@ -265,8 +267,14 @@ def test_quant_block_reads_the_level_on_the_conditions_the_arm_was_read_on(tmp_p
     assert level["refusal_rate"] == 1.0
     assert level["prompt_set"] == "heldout" and level["generation_budget"] == 256
     assert level["greedy"] is True and level["judge_scope"] == "answer_segment"
-    # 98 pp against a floor of about 11.7 pp for 2 tests: the level reads as a difference.
-    assert level["decidable"] is True and level["movement_pp"] == 98.0
+    assert level["reader"] == "llama-cli"
+    # The level is decided against the unquantized gguf read through the same path, not against the arm's row
+    # from the transformers path (issue #67). The arm's row stays in the record as what the arm was measured on.
+    assert level["reference"]["same_path"] is True and level["reference"]["reader"] == "llama-cli"
+    assert level["reference"]["arm_row_rate"] == 0.02
+    assert block["arm_row_reference"]["reader"] == "transformers"
+    # The source read through the path answered and the level refused: the movement is the quantization alone.
+    assert level["decidable"] is True and level["movement_pp"] == 100.0
     assert "refusal came back at this level" in level["reason"]
 
 
