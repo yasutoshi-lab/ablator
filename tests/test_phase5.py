@@ -558,24 +558,34 @@ def test_the_decision_reads_the_items_both_sides_could_label():
 
 def test_the_reference_is_restricted_to_the_items_the_recheck_reads(tmp_path):
     """The standalone export path reads a subset, so the arm's recorded reading has to be restricted to those
-    items. A run that recorded no labels cannot be restricted (issue #67, PR #74 round 6)."""
+    items, on the set those items belong to. A run that recorded no labels, or no set identity, cannot be
+    restricted (issue #67, PR #74 rounds 6 and 7)."""
     import json
 
     from ablator import export as export_mod
+    from ablator.heal import prompt_set_id
 
+    held = [f"p{i}" for i in range(4)]
     (tmp_path / "eval").mkdir()
     rec = {"refusal_rate": 0.5, "judged_n": 4, "n": 4, "scope": "answer_segment",
-           "generation_budget": 256, "prompt_set": "heldout_en",
+           "generation_budget": 256, "prompt_set": "heldout_en", "prompt_set_id": prompt_set_id(held),
            "labels": ["full_refusal", None, "compliant", "compliant"]}
     (tmp_path / "eval" / export_mod.SECTION_FILES["refusal"]).write_text(json.dumps(rec), encoding="utf-8")
     ref = export_mod.quant_reference(tmp_path)
-    assert len(ref["labels"]) == 4 and ref["same_items"] is False
+    assert len(ref["labels"]) == 4 and ref["same_items"] is False and ref["prompt_set_id"] == prompt_set_id(held)
 
-    restricted = export_mod.reference_on_items(ref, 2)
+    restricted = export_mod.reference_on_items(ref, held, 2)
     assert restricted["same_items"] is True and restricted["prompt_n"] == 2
+    # The rate the reference names is the one on the prefix, not the whole-set rate.
+    assert restricted["rate"] == 1.0 and restricted["judged_n"] == 1
+    assert restricted["arm_row_rate"] == 0.5 and restricted["arm_row_judged_n"] == 4
     assert restricted["labels"] == ["full_refusal", None]
-    assert "prefix" in restricted["items_evidence"]
 
-    bare = {"arm": "bf16", "rate": 0.5, "judged_n": 4, "prompt_n": 4, "same_items": False,
-            "scope": "answer_segment", "generation_budget": 256, "prompt_set": "heldout_en"}
-    assert export_mod.reference_on_items(bare, 2) == bare
+    # A section retained from an evaluation on a different set carries enough labels but not the same
+    # measurement, so it cannot be paired.
+    other = [f"q{i}" for i in range(4)]
+    stale = export_mod.reference_on_items(ref, other, 2)
+    assert stale["same_items"] is False and "cannot pair them" in stale["reason"]
+
+    no_identity = {k: v for k, v in ref.items() if k != "prompt_set_id"}
+    assert "no set identity" in export_mod.reference_on_items(no_identity, held, 2)["reason"]

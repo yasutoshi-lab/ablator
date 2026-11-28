@@ -1379,8 +1379,9 @@ def cmd_export(args: argparse.Namespace) -> int:
         # it is read against has to be the same arm's number on the same prompts.
         reference = quant_reference(run_dir)
         recheck_prompts = heldout[: args.gguf_n_prompts]
-        # The arm's reading has to be read on the items the recheck reads (issue #67, PR #74 round 6).
-        reference = reference_on_items(reference, len(recheck_prompts))
+        # The arm's reading has to be read on the items the recheck reads, on the set those items belong to
+        # (issue #67, PR #74 rounds 6 and 7).
+        reference = reference_on_items(reference, heldout, len(recheck_prompts))
         results = export_and_recheck(out, gguf_dir, recheck_prompts,
                                      llama_cpp=args.llama_cpp, levels=levels,
                                      n_tokens=args.gguf_n_tokens, scope=args.judge_scope,

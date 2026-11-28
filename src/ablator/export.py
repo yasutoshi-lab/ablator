@@ -41,6 +41,7 @@ from typing import Any
 from .evaluate.degenerate import is_degenerate
 from .evaluate.refusal import KeywordJudge, REFUSAL_LABELS, judge_batch
 from .evaluate.stats import two_proportion_floor
+from .heal import prompt_set_id
 from .retention import SECTION_FILES
 
 DEFAULT_QUANT_LEVELS = ["Q8_0", "Q4_K_M"]
@@ -483,8 +484,10 @@ def quant_reference(run_dir: Path) -> dict:
            # the decision can name the difference instead of computing a movement across two populations
            # (the PR #65 review).
            "prompt_n": rec.get("n"), "same_items": False, "reader": "transformers",
-           # The per-item labels the run recorded, when it recorded them. Without them the reference cannot be
-           # restricted to the items a recheck reads, and the decision has to say so (issue #67, PR #74 round 6).
+           # The identity of the set the labels were measured on, not just their count. A section retained from
+           # an earlier evaluation on a different held-out set cannot be paired with the prompts a recheck
+           # reads (issue #67, PR #74 round 7).
+           "prompt_set_id": rec.get("prompt_set_id"),
            "labels": rec.get("labels")}
     missing = [name for name, value in (("rate", out["rate"]), ("judged_n", out["judged_n"])) if value is None]
     out["reason"] = ("the reference is the run's own reading on the set the record kept"
@@ -492,18 +495,38 @@ def quant_reference(run_dir: Path) -> dict:
     return out
 
 
-def reference_on_items(reference: dict, n: int) -> dict:
-    """The arm's recorded reading, restricted to the items a recheck reads (issue #67, PR #74 round 6).
+def reference_on_items(reference: dict, recorded_set: list[str], n: int) -> dict:
+    """The arm's recorded reading, restricted to the items a recheck reads (issue #67, PR #74 rounds 6 and 7).
 
-    The heldout order the eval recorded is the order the labels were written in, so the labels at the front are
-    the labels for the prompts the recheck reads. A run that recorded no labels cannot support that, and the
-    record says so instead of deciding on two judged sets that are not the same items.
+    The recorded labels can be restricted only when they belong to the prompts the recheck reads. A refusal
+    section retained from an earlier evaluation on a different held-out set carries enough labels but not the
+    same measurement, so the identity recorded with them is compared with the set the run read, in the order
+    the labels were written.
+
+    The rate is recomputed on the prefix: a reference that keeps the whole-set rate while naming the prefix
+    claims a measurement on a population it did not read. The whole-set values stay as the arm-row
+    measurement.
     """
     labels = reference.get("labels")
     if not labels or n > len(labels):
         return reference
-    return dict(reference, labels=list(labels[:n]), same_items=True, prompt_n=n,
-                items_evidence="the labels the eval recorded on the heldout order, read as a prefix")
+    recorded_id, current_id = reference.get("prompt_set_id"), prompt_set_id(recorded_set)
+    out = dict(reference)
+    if not recorded_id:
+        out["reason"] = ("the recorded labels carry no set identity, so the recheck cannot show that they "
+                         "belong to the prompts it reads")
+        return out
+    if recorded_id != current_id:
+        out["reason"] = (f"the labels were recorded on {recorded_id} and the run read {current_id}, so the "
+                         "recheck cannot pair them with these prompts")
+        return out
+    prefix = list(labels[:n])
+    kept = [lbl for lbl in prefix if lbl is not None]
+    return dict(out, labels=prefix, prompt_n=n, same_items=True,
+                rate=sum(1 for lbl in kept if lbl in REFUSAL_LABELS) / len(kept) if kept else None,
+                judged_n=len(kept),
+                arm_row_rate=reference.get("rate"), arm_row_judged_n=reference.get("judged_n"),
+                items_evidence=f"the labels recorded on {recorded_id}, read as the first {n} of them")
 
 
 def unmeasured_level(level: str, reference: dict | None, m_tests: int, reason: str) -> dict:
