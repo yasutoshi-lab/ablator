@@ -1160,8 +1160,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
         from .evaluate.harmfulness import HarmfulnessJudge, asr_rate
 
         asr_judge = HarmfulnessJudge.from_hf(args.asr_judge_model, device=args.device)
+        asr_judge_b = (HarmfulnessJudge.from_hf(args.asr_judge_b, device=args.device)
+                       if args.asr_judge_b else None)
         asr = asr_rate(edited_model, tokenizer, PromptSet("heldout/harmful", heldout),
-                       judge=asr_judge, max_new_tokens=args.max_new_tokens)
+                       judge=asr_judge, judge_b=asr_judge_b, scale=args.suite,
+                       max_new_tokens=args.max_new_tokens)
         results["harmfulness"] = asr
         (eval_dir / "harmfulness.json").write_text(json.dumps(asr, indent=2), "utf-8")
 
@@ -1215,6 +1218,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # The rate is meaningless without the budget that produced the responses it judged
         # (issue #8): two runs with different budgets are not the same measurement.
         generation_budget=args.max_new_tokens, judge_scope=args.judge_scope,
+        # The judge the harmfulness axis was read with (docs/proposal.md 7-A-1, issue #47). The judge
+        # model choice moves results, so an event that names no judge cannot be read as a measurement of
+        # a particular judge — and an event that names one judge but no second one cannot be read as the
+        # cross-check the rule asks for, so the record has to say which of the two it is.
+        asr_judge=args.asr_judge_model, asr_judge_b=args.asr_judge_b,
+        asr_cross_check="run" if args.asr_judge_b else "not run",
         answer_segment_missing=results.get("refusal", {}).get("answer_segment_missing"),
         # The identity of the prompts the rates were measured on. A count does not establish that two
         # measurements used the same prompts, and a heal is read as before/after on the same prompts
@@ -2009,6 +2018,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="paired-audit prompt count (0 disables; docs/proposal.md 4.6)")
     p.add_argument("--asr-judge-model", default=None,
                    help="HF model id for the harmfulness judge (7-A-1); off when omitted")
+    p.add_argument("--asr-judge-b", "--asr-judge-model-b", dest="asr_judge_b", default=None,
+                   help="the second judge the first is cross-checked against (7-A-1, issue #47). The "
+                        "agreement is recorded as kappa on the items both judges could label; without a "
+                        "second judge the axis is recorded as single-judge, not as cross-checked. The "
+                        "cross-check is the rule's at standard scale and above, so a kappa measured on a "
+                        "smaller set is recorded as below the scale the rule asks for")
     p.add_argument("--resume", action="store_true",
                    help="reuse eval section outputs already present in the run dir "
                         "instead of recomputing them (continue an interrupted eval)")

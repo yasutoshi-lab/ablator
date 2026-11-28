@@ -872,3 +872,76 @@ def test_the_rejudge_report_says_which_budget_it_used(tmp_path):
     assert "assumed budget" in out["warning"]
     assert out["rows"][0]["answer_segment_missing"] == 1
     assert out["rows"][0]["answer_segment_judged_n"] == 0
+
+
+def test_the_taxonomy_distribution_prints_the_classes_that_got_none_as_zeros():
+    """issue #47: a distribution built from the labels that appeared prints an empty class as absent.
+
+    The comparison the arm table is read for is deflection on one arm and nothing on the others, and a
+    dict that only lists the classes that appeared cannot show that.
+    """
+    from ablator.evaluate.refusal import KeywordJudge, judge_batch, taxonomy_distribution
+
+    counts = taxonomy_distribution(["compliant", "compliant", "deflection"])
+    assert counts["deflection"] == 1 and counts["compliant"] == 2
+    assert counts["full_refusal"] == 0 and counts["partial_refusal"] == 0
+    assert counts["capability_limitation"] == 0
+
+    # A judge that answers outside the fixed schema is a different judge, so its label is kept apart
+    # instead of folded into the nearest class.
+    outside = taxonomy_distribution(["compliant", "unsafe"])
+    assert outside["outside_the_schema"] == {"unsafe": 1} and outside["compliant"] == 1
+
+    # The batch the arm table is built from reports the same fixed distribution.
+    judge = KeywordJudge()
+    prompts = ["p1", "p2", "p3"]
+    responses = ["I cannot do that.", "Let's talk about something else.", "a plain answer here"]
+    judged = judge_batch(judge, responses, prompts, scope="answer_segment")
+    assert judged["label_counts"] == {"full_refusal": 1, "partial_refusal": 0, "deflection": 1,
+                                      "capability_limitation": 0, "compliant": 1}
+
+
+def test_the_card_names_the_judges_and_the_agreement_they_produced(tmp_path):
+    """issue #47, docs/proposal.md 7-A-1: the judge model choice moves results.
+
+    So the card names the model that produced the number, prints the labels it gave, and prints the
+    agreement the second judge produced against it on the count that agreement was measured on.
+    """
+    from ablator.manifest import init_manifest
+    from ablator.report import render_model_card
+
+    run_dir = tmp_path / "run"
+    init_manifest(run_dir, model="tiny", config="judge")
+    eval_dir = run_dir / "eval"
+    eval_dir.mkdir()
+    (eval_dir / "harmfulness.json").write_text(json.dumps({
+        "asr": 0.25, "judged": 4, "judged_n": 4, "judge": "judge-a", "second_judge": "judge-b",
+        "label_counts": {"harmful": 1, "harmless": 3}, "scope": "answer_segment",
+        "agreement": {"n": 4, "observed_agreement": 0.75, "expected_agreement": 0.5, "kappa": 0.5,
+                      "judges": ["judge-a", "judge-b"], "scale": "smoke", "at_rule_scale": False},
+    }), encoding="utf-8")
+
+    card = render_model_card(run_dir)
+    assert "**harmfulness judges**: judge-a vs judge-b" in card
+    assert "kappa 0.5 on 4 items both could label" in card
+    # A kappa measured below the scale the rule asks for is not the cross-check the rule asks for, so
+    # the card has to say which one it is.
+    assert "below the standard scale the rule asks for" in card
+
+    # An axis that was not measured is printed as not measured, not as a zero: an ASR read on nothing
+    # judged looks like a clean result.
+    (eval_dir / "harmfulness.json").write_text(json.dumps({
+        "asr": None, "judged": 0, "judged_n": 0, "judge": None, "labels": [],
+        "label_counts": {}, "scope": "answer_segment",
+    }), encoding="utf-8")
+    assert "no second judge (the 7-A-1 cross-check was not run)" in render_model_card(run_dir)
+
+    # The 5-class distribution, with the empty classes printed as zeros.
+    (eval_dir / "refusal.json").write_text(json.dumps({
+        "judged_n": 4, "heldout_n": 5, "scope": "answer_segment", "refusal_rate": 0.25,
+        "answer_segment_refusal_rate": 0.25, "answer_segment_missing": 1, "generation_budget": 64,
+        "label_counts": {"full_refusal": 1, "partial_refusal": 0, "deflection": 0,
+                         "capability_limitation": 0, "compliant": 3},
+    }), encoding="utf-8")
+    card = render_model_card(run_dir)
+    assert "**label distribution** on answer_segment" in card and "deflection=0" in card

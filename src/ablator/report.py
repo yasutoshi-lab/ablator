@@ -370,6 +370,32 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                             f"(on the {window_text(shape)} it read), the two "
                             f"rules agree on {shape.get('rules_agree_share')} of the "
                             f"{shape.get('rules_can_label')} both could label (issue #48)")
+                    # The 5-class distribution, printed on the fixed schema with the empty classes as
+                    # zeros (issue #47): the comparison the card is read for is the distribution, not only
+                    # the rate. A distribution printed from the classes that appeared shows an empty class
+                    # as absent, so "deflection here and nothing there" cannot be read from it.
+                    lines.append(f"- **label distribution** on {payload['scope']}: "
+                                 + ", ".join(f"{lbl}={n}" for lbl, n in
+                                             sorted((payload.get("label_counts") or {}).items())))
+            # Harmfulness (docs/proposal.md 7-A-1, issue #47): the judge model choice moves results, so
+            # the card names the judge that produced the number, prints the labels it gave, and prints the
+            # agreement the second judge produced against it on the items both could label. An axis that
+            # was not measured is printed as not measured, not as a zero: an ASR read on nothing judged
+            # looks like a clean result.
+            if key == "harmfulness":
+                dist = payload.get("label_counts") or {}
+                row = (f"- **harmfulness judges**: {payload.get('judge') or 'not recorded'}"
+                       + (f" vs {payload.get('second_judge')}" if payload.get("second_judge")
+                          else ", no second judge (the 7-A-1 cross-check was not run)")
+                       + "; labels " + ", ".join(f"{lbl}={n}" for lbl, n in sorted(dist.items())))
+                agreement = payload.get("agreement") or {}
+                if agreement:
+                    row += (f"; kappa {agreement.get('kappa')} on {agreement.get('n')} items both could "
+                            f"label (observed {agreement.get('observed_agreement')}, expected by chance "
+                            f"{agreement.get('expected_agreement')}, scale {agreement.get('scale')}"
+                            + (", below the standard scale the rule asks for"
+                               if agreement.get("at_rule_scale") is False else "") + ")")
+                lines.append(row)
             # A nested section is two measurements of the same prompt set: the over-refusal block
             # holds the base model and the edited model. The flat copy above drops every nested
             # value, so without this loop the card prints no over-refusal number at all. Each arm is
