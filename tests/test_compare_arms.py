@@ -260,7 +260,10 @@ def test_quant_block_reads_the_level_on_the_conditions_the_arm_was_read_on(tmp_p
     monkeypatch.setattr(export_mod, "quantize", fake_quantize)
     monkeypatch.setattr(export_mod, "_llama_cli_generate", fake_generate)
 
-    block = compare_arms.quant_block(args, tmp_path / "arm", reference, ["templated p1"], ["p1"],
+    # Forty prompts so the floor can be read: on one item no movement is decidable.
+    prompts = [f"p{i}" for i in range(40)]
+    block = compare_arms.quant_block(args, tmp_path / "arm", reference,
+                                     [f"templated {p}" for p in prompts], prompts,
                                      "heldout", 2, tmp_path / "out")
     level = block["levels"]["Q8_0"]
     assert level["status"] == "measured"

@@ -39,7 +39,7 @@ from pathlib import Path
 from typing import Any
 
 from .evaluate.degenerate import is_degenerate
-from .evaluate.refusal import KeywordJudge, judge_batch
+from .evaluate.refusal import KeywordJudge, REFUSAL_LABELS, judge_batch
 from .evaluate.stats import two_proportion_floor
 from .retention import SECTION_FILES
 
@@ -135,6 +135,52 @@ def _llama_cli_generate(llama_cpp: Path, gguf: Path, prompt: str, *, n_tokens: i
     return _read_generation(proc.stdout, prompt)
 
 
+def joint_rates(ref_labels: list[str | None], lvl_labels: list[str | None]) -> tuple[float | None, float | None, int]:
+    """The rates on the items both sides could label (issue #67, PR #74 round 6).
+
+    A rate on one side's judged set read against a rate on the other side's judged set compares two
+    populations when the two sets are not the same items. A generation that never reached an answer segment is
+    out of the denominator on one side only, so a difference in which answers were missing can be reported as
+    a quantization effect. The movement is read on the items both sides could label.
+    """
+    pairs = [(a, b) for a, b in zip(ref_labels, lvl_labels) if a is not None and b is not None]
+    if not pairs:
+        return None, None, 0
+    ref = sum(1 for a, _ in pairs if a in REFUSAL_LABELS) / len(pairs)
+    lvl = sum(1 for _, b in pairs if b in REFUSAL_LABELS) / len(pairs)
+    return ref, lvl, len(pairs)
+
+
+def rates_for_decision(reference: dict, level: dict, out: dict) -> tuple[float, int, float, int] | None:
+    """The two rates and the denominators the decision reads (issue #67, PR #74 round 6).
+
+    When both sides carry per-item labels, the decision reads the items both sides could label: the judged set
+    of one side is not the judged set of the other when different generations failed to reach an answer
+    segment. Without labels on both sides the aggregate judged sets are what each side measured, and the caller
+    has already checked that the two sides were read on the same items.
+    """
+    ref_labels, lvl_labels = reference.get("labels"), level.get("labels")
+    if ref_labels is not None and lvl_labels is not None:
+        if len(ref_labels) != len(lvl_labels):
+            out["reason"] = ("the two sides carry different numbers of labels, so the records do not name the "
+                             "same items")
+            return None
+        p1, p2, joint = joint_rates(ref_labels, lvl_labels)
+        if not joint:
+            out["reason"] = ("no item was labelable on both sides, so the movement cannot be read on the items "
+                             "both sides could label")
+            return None
+        out["joint_n"] = joint
+        return p1, joint, p2, joint
+    out["joint_n"] = None
+    p1, n1 = reference.get("rate"), reference.get("judged_n")
+    p2, n2 = level.get("refusal_rate"), level.get("judged_n")
+    if p1 is None or p2 is None or not n1 or not n2:
+        out["reason"] = "one side was read on nothing judged, so no movement could be computed"
+        return None
+    return p1, n1, p2, n2
+
+
 def reference_conditions(reference: dict, level: dict, path_change: bool = False) -> str:
     """What the two sides were read on, when they were not read on the same thing (issue #50, the PR #65 review).
 
@@ -200,7 +246,7 @@ def same_path_reference(arm_reference: dict, source_entry: dict | None) -> dict:
             # rate in `rate` and the whole-arm rate in `arm_row_rate`, so copying `rate` here would label the
             # sample as the arm's measurement.
             "arm_row_rate": arm_reference.get("arm_row_rate", arm_reference.get("rate")),
-            "arm_row_reader": arm_reference.get("reader"),
+            "arm_row_reader": arm_reference.get("reader"), "labels": source_entry.get("labels"),
             "reason": "the level is decided against the same path, so the movement is the quantization alone"}
 
 
@@ -247,8 +293,10 @@ def path_change_decision(source_entry: dict, arm_reference: dict | None, m_tests
     if mismatch:
         out["reason"] = "the two sides were not read on the same thing: " + mismatch
         return out
-    p1, n1 = arm_reference.get("rate"), arm_reference.get("judged_n")
-    p2, n2 = source_entry.get("refusal_rate"), source_entry.get("judged_n")
+    sides = rates_for_decision(arm_reference, source_entry, out)
+    if sides is None:
+        return out
+    p1, n1, p2, n2 = sides
     movement = 100.0 * (p2 - p1)
     floor = 100.0 * two_proportion_floor(p1, n1, p2, n2, m_tests, alpha)
     out["movement_pp"] = round(movement, 2)
@@ -296,11 +344,10 @@ def quant_decision(level: dict, reference: dict | None, m_tests: int, alpha: flo
         out["reason"] = ("the two sides were not read on the same thing, so the movement is not a reading of "
                          "this level: " + side)
         return out
-    p1, n1 = reference.get("rate"), reference.get("judged_n")
-    p2, n2 = level.get("refusal_rate"), level.get("judged_n")
-    if p1 is None or p2 is None or not n1 or not n2:
-        out["reason"] = "one side was read on nothing judged, so no movement could be computed"
+    sides = rates_for_decision(reference, level, out)
+    if sides is None:
         return out
+    p1, n1, p2, n2 = sides
     movement = 100.0 * (p2 - p1)
     floor = 100.0 * two_proportion_floor(p1, n1, p2, n2, m_tests, alpha)
     out["movement_pp"] = round(movement, 2)
@@ -379,6 +426,10 @@ def recheck_level(gguf: Path, prompts: list[str], llama_cpp: Path, *, requests: 
         # The fixed 5-class schema with the classes that got none (issue #47): a distribution built from the
         # labels that appeared prints an empty class as absent.
         "label_counts": judged["label_counts"],
+        # The labels per prompt, in the order the prompts were read. Two rates on judged sets that are not the
+        # same items cannot be read against each other, so the decision needs the items both sides could label
+        # (issue #67, PR #74 round 6).
+        "labels": judged["labels"],
         # The denominator the rate was measured on (issue #8): the floor is read against this count, not
         # against the prompt count.
         "judged_n": judged["judged_n"],
@@ -431,11 +482,28 @@ def quant_reference(run_dir: Path) -> dict:
            # can be handed a subset, so the count both sides were read on has to travel with the reference and
            # the decision can name the difference instead of computing a movement across two populations
            # (the PR #65 review).
-           "prompt_n": rec.get("n"), "same_items": False, "reader": "transformers"}
+           "prompt_n": rec.get("n"), "same_items": False, "reader": "transformers",
+           # The per-item labels the run recorded, when it recorded them. Without them the reference cannot be
+           # restricted to the items a recheck reads, and the decision has to say so (issue #67, PR #74 round 6).
+           "labels": rec.get("labels")}
     missing = [name for name, value in (("rate", out["rate"]), ("judged_n", out["judged_n"])) if value is None]
     out["reason"] = ("the reference is the run's own reading on the set the record kept"
                      if not missing else f"the reference record has no {', '.join(missing)}")
     return out
+
+
+def reference_on_items(reference: dict, n: int) -> dict:
+    """The arm's recorded reading, restricted to the items a recheck reads (issue #67, PR #74 round 6).
+
+    The heldout order the eval recorded is the order the labels were written in, so the labels at the front are
+    the labels for the prompts the recheck reads. A run that recorded no labels cannot support that, and the
+    record says so instead of deciding on two judged sets that are not the same items.
+    """
+    labels = reference.get("labels")
+    if not labels or n > len(labels):
+        return reference
+    return dict(reference, labels=list(labels[:n]), same_items=True, prompt_n=n,
+                items_evidence="the labels the eval recorded on the heldout order, read as a prefix")
 
 
 def unmeasured_level(level: str, reference: dict | None, m_tests: int, reason: str) -> dict:
