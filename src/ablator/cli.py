@@ -694,7 +694,11 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # Which sampler picked the alphas. A trace is only readable as "the maximum subject to the
         # gates" under binary search, so the sampler is part of the record (issue #5).
         "search_sampler": args.search_sampler, "tpe_trials": args.tpe_trials,
-        "module_stats": edit_stats, "direction_layer": manifest.get("direction_layer"),
+        # The per-row measurement is normalized into shares before it is reported, so it is kept unrounded
+        # in `apply_edit`; this is the point where the reported number is rounded (issue #44).
+        "module_stats": dict(edit_stats, by_row={kind: [round(v, 6) for v in totals]
+                                                  for kind, totals in (edit_stats.get("by_row") or {}).items()}),
+        "direction_layer": manifest.get("direction_layer"),
         "post_norm_correction": bool(edit_stats.get("post_norm_correction")),
         # Hybrid models mix full-attention and linear-attention blocks; which leaf
         # names the edit reaches is part of the result, not an implementation detail.

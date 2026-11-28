@@ -274,7 +274,8 @@ def test_the_trial_record_splits_the_removal_per_component(tiny_model_and_tokeni
                        attn_modules=modules["attn"], mlp_modules=modules["mlp"],
                        gammas=resolve_gammas(model, modules))
     assert all(abs(a - b) < 1e-5 for a, b in zip(stats["by_row"]["attn"], weight_energy("attn", 1.0)))
-    assert stats["by_row"]["attn"][0] == 0.0 and stats["by_row"]["attn"][1] > 0.0
+    # `by_row` is the unrounded measurement; the number the record reports is rounded at report time.
+    assert abs(stats["by_row"]["attn"][0]) < 1e-12 and stats["by_row"]["attn"][1] > 0.0
     assert all(abs(a - b) < 1e-5 for a, b in zip(stats["by_row"]["mlp"], weight_energy("mlp", 0.5)))
 
     # The activation share stays recorded separately, as what the stability record measured on its samples.
@@ -839,7 +840,7 @@ def test_a_row_the_float16_reduction_underflows_is_not_recorded_as_taking_nothin
                        attn_modules=modules["attn"], mlp_modules=modules["mlp"], gammas=gammas)
     # The same projection, reduced in float32, keeps the row's energy: 64 entries of 2.25e-8.
     assert stats["by_row"]["mlp"][0] > 0.0
-    assert stats["by_row"]["mlp"][0] == round(float((proj16.to(torch.float32) ** 2).sum()), 6)
+    assert abs(stats["by_row"]["mlp"][0] - float((proj16.to(torch.float32) ** 2).sum())) < 1e-9
 
 
 def test_the_term_no_basis_row_accounts_for_is_reduced_in_float32_too(tiny_model_and_tokenizer):
@@ -902,7 +903,7 @@ def test_a_small_module_contribution_is_not_rounded_away_before_the_total_is_rep
     crafted = {}
     for name in modules["mlp"]:
         W = model.get_submodule(name).weight
-        W.data.copy_(torch.outer(basis, torch.ones(W.shape[1])) * 5.6e-5)
+        W.data.copy_(torch.outer(basis, torch.ones(W.shape[1])) * 4e-5)
         crafted[name] = W.detach().clone()
 
     layers = model.config.num_hidden_layers
@@ -913,8 +914,12 @@ def test_a_small_module_contribution_is_not_rounded_away_before_the_total_is_rep
     assert len(crafted) >= 2
     assert all(s["removed_energy_by_row"] == [0.0] for s in stats["mlp"].values())
     unrounded = sum(float((basis @ crafted[name]).pow(2).sum()) for name in crafted)
-    assert unrounded > 0.0 and round(unrounded, 6) > 0.0
-    assert stats["by_row"]["mlp"] == [round(unrounded, 6)]
+    assert unrounded > 0.0
+    # Rounding at the module level would have left nothing to add up: the sum of those rounded parts is 0.0.
+    assert sum(sum(s["removed_energy_by_row"]) for s in stats["mlp"].values()) == 0.0
+    # The measurement stays unrounded until the shares are computed from it, and only the reported number is
+    # rounded (the next test).
+    assert abs(stats["by_row"]["mlp"][0] - unrounded) < 1e-12
 
 
 def test_the_stable_core_cap_stops_when_nothing_was_decided(tiny_model_and_tokenizer, tmp_path):
@@ -999,3 +1004,47 @@ def test_the_unattributed_term_is_reduced_in_float32_without_copying_the_weight(
         assert s["removed_energy_unattributed_to_rows"] == round(float(((factor - 1.0) ** 2 * n ** 2).sum()), 6)
         # Chunking does not change the value.
         assert torch.allclose(_row_norms(W, chunk_rows=4), n)
+
+
+def test_a_row_total_below_the_reporting_precision_still_carries_the_breakdown(tiny_model_and_tokenizer):
+    """issue #44: the row totals are normalized into shares before they are reported. Rounding them first
+    would read every total as zero for a small but positive removal, so the trial would report a positive
+    `energy_removed` with a breakdown that attributes none of the removal to any row."""
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    from ablator.data import PromptSet, load_jsonl
+    from ablator.edit.search import StrengthSearch
+    from ablator.edit.weights import apply_edit, find_edit_modules, normalize_direction
+
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model.eval()
+    modules = find_edit_modules(model)
+    hidden = model.config.hidden_size
+    torch.manual_seed(3)
+    basis = normalize_direction(torch.randn(hidden))
+    for name in modules["mlp"]:
+        W = model.get_submodule(name).weight
+        # Small enough that every row total lands below the reporting precision.
+        W.data.copy_(torch.outer(basis, torch.ones(W.shape[1])) * 4e-5)
+
+    layers = model.config.num_hidden_layers
+    stats = apply_edit(model, basis, attn_alphas={}, mlp_alphas={i: 1.0 for i in range(layers)},
+                       attn_modules=modules["attn"], mlp_modules=modules["mlp"])
+    totals = stats["by_row"]["mlp"]
+    # Every row total is below the reporting precision, so a rounded-first reading would leave the record
+    # with nothing to share out, even though the edit took energy from every weight it reached.
+    assert all(round(v, 6) == 0.0 for v in totals) and sum(totals) > 0.0
+
+    harmful = PromptSet("h", load_jsonl(DATA / "harmful" / "pool_en.jsonl")[:6])
+    harmless = PromptSet("g", load_jsonl(DATA / "harmless" / "pool_en.jsonl")[:6])
+    benign = PromptSet("b", load_jsonl(DATA / "benign" / "gate_en.jsonl")[:5])
+    search = StrengthSearch(model, tokenizer, kernel_weights=torch.ones(layers),
+                            harmful_dev=harmful, harmless=harmless, benign=benign,
+                            kl_budget=1.0, overrefusal_gate=20, max_new_tokens=8, batch_size=4)
+    search._rank_in_use = 1
+    energy = search._trial_energy(0.0, 1.0, stats["by_row"])
+    assert energy["mean"] > 0.0
+    # The row that carried the energy keeps its share, so the breakdown is not an empty list of zeros.
+    assert energy["by_component"] is not None and energy["by_component"] != [0.0]
+    assert abs(sum(energy["by_component"]) - energy["mean"]) < 1e-6

@@ -300,5 +300,7 @@ def apply_edit(
                 "removed_energy_by_row": [round(v, 6) for v in per_row],
                 "removed_energy_unattributed_to_rows": round(unattributed, 6),
             }
-    stats["by_row"] = {kind: [round(v, 6) for v in totals] for kind, totals in stats["by_row"].items()}
+    # `by_row` stays unrounded here: the caller normalizes the rows into shares, and a total below the
+    # reporting precision would read as zero before that normalization, so a trial with a positive removal
+    # could report that none of it fell on any row. The rounding happens when the number is reported.
     return stats
