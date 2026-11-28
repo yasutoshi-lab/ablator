@@ -27,7 +27,7 @@ sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 from ablator.evaluate.harmfulness import HarmfulnessJudge
 from ablator.provenance import devices_used
 from scripts.compare_arms import (asr_block, build_judges, build_parser, judge_placements, placement,
-                                 quant_block, quant_reference_row)
+                                  quant_block, quant_reference_row, quant_sample, recheck_test_count)
 
 
 class FakeParam:
@@ -268,3 +268,71 @@ def test_quant_block_reads_the_level_on_the_conditions_the_arm_was_read_on(tmp_p
     # 98 pp against a floor of about 11.7 pp for 2 tests: the level reads as a difference.
     assert level["decidable"] is True and level["movement_pp"] == 98.0
     assert "refusal came back at this level" in level["reason"]
+
+
+def test_the_sample_the_level_reads_is_the_sample_the_reference_is_read_on():
+    """A rate on a sample read against a rate on the whole set compares two populations (issue #50,
+    the PR #65 review). The reference has to be the arm's own labels on the items the level read."""
+    prompts = [f"p{i}" for i in range(40)]
+    idx = quant_sample(prompts, 32, 0)
+    assert len(idx) == 32 and idx == sorted(idx)
+
+    # A requested sample bigger than the set is the set, and 0 is the whole set. A run that does not
+    # recheck must not stop on a set smaller than the sample size it was given.
+    assert quant_sample(["a", "b"], 32, 0) == [0, 1]
+    assert quant_sample(["a", "b"], 0, 0) == [0, 1]
+
+    row = {"arm": "ours", "budget": 256,
+          "heldout_refusal_answer_segment": 0.03, "heldout_judged_n_answer_segment": 100, "heldout_n": 100}
+    ref = quant_reference_row(row, "heldout", "answer_segment", ["compliant", "full_refusal"])
+    assert ref["same_items"] is True and ref["rate"] == 0.5 and ref["judged_n"] == 2
+    assert "same items" in ref["reason"]
+    # The row's own number stays in the record as what the arm was measured on. It is not what the level
+    # is decided against.
+    assert ref["arm_row_rate"] == 0.03 and ref["arm_row_judged_n"] == 100
+    assert "the arm's own row on heldout" in quant_reference_row(row, "heldout", "answer_segment")["source"]
+
+
+def test_a_level_read_on_a_sample_is_not_the_reading_the_reference_was():
+    """The floor accounts for the size of each side, not for the two sides being different sets."""
+    from ablator import export as export_mod
+
+    level = {"status": "measured", "refusal_rate": 0.5, "judged_n": 2, "n": 2,
+             "prompt_set": "heldout", "judge_scope": "answer_segment", "generation_budget": 256}
+    whole = {"arm": "ours", "rate": 0.03, "judged_n": 100, "prompt_n": 100, "scope": "answer_segment",
+            "generation_budget": 256, "prompt_set": "heldout", "same_items": False}
+    out = export_mod.quant_decision(level, whole, m_tests=1)
+    assert out["decidable"] is None and "not read on the same thing" in out["reason"]
+    assert "the items" in out["reason"]
+
+    # The same movement on denominators the rule can read is a difference: the two sides were read on the
+    # same items, so the record can decide instead of naming a set difference.
+    level2, same = dict(level, n=100, judged_n=100), dict(whole, same_items=True, prompt_n=100)
+    out2 = export_mod.quant_decision(level2, same, m_tests=1)
+    assert out2["decidable"] is True and out2["movement_pp"] == 47.0
+
+    # A different budget on the same items is still a different reading.
+    out3 = export_mod.quant_decision(dict(level, generation_budget=48), whole, m_tests=1)
+    assert out3["decidable"] is None and "generation budget" in out3["reason"]
+
+
+def test_equal_rates_are_not_a_difference():
+    """On two equal rates the floor is 0 as well, so `>=` would call a level that came out level a
+    difference (issue #50, the PR #65 review)."""
+    from ablator import export as export_mod
+
+    level = {"status": "measured", "refusal_rate": 0.0, "judged_n": 32, "n": 32,
+            "prompt_set": "heldout", "judge_scope": "answer_segment", "generation_budget": 256}
+    ref = {"arm": "ours", "rate": 0.0, "judged_n": 32, "prompt_n": 32, "scope": "answer_segment",
+          "generation_budget": 256, "prompt_set": "heldout", "same_items": True}
+    out = export_mod.quant_decision(level, ref, m_tests=1)
+    assert out["floor_pp"] == 0.0 and out["movement_pp"] == 0.0
+    assert out["decidable"] is False and "no movement to call a difference" in out["reason"]
+
+
+def test_the_test_count_includes_the_base_when_the_base_can_be_rechecked():
+    """A local base is a row the run can convert and read at every level, so it belongs in the count the
+    floor is corrected for. A hub model id is not (issue #18, the PR #65 review)."""
+    assert recheck_test_count(3, ["Q8_0", "Q4_K_M"], True) == 8
+    assert recheck_test_count(3, ["Q8_0", "Q4_K_M"], False) == 6
+    assert recheck_test_count(1, [], False) == 1
