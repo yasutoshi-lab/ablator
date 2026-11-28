@@ -7,6 +7,9 @@ is reported with the floor next to it so it cannot be read as a difference.
 Benchmark deltas carry a bootstrap CI on the paired per-item scores (issue #12), so a
 delta is never reported as a bare number.
 
+A gate read on a mean of per-item scores carries the SE of that mean (issue #46): the record has
+to say how wide the limit is in the units the measurement can resolve, not only what it is.
+
 The Bonferroni threshold is the decision rule for a run that makes m tests
 (`scripts/paired_compare.py` uses it, and `extract/select.py` uses the 2 SE floor for
 the layer choice, issue #19).
@@ -75,6 +78,21 @@ def two_proportion_floor(p1: float, n1: int, p2: float, n2: int, m_tests: int,
         return 0.0
     z = NormalDist().inv_cdf(1 - alpha / 2 / max(m_tests, 1))
     return z * math.sqrt(max(p1 * (1 - p1), 0.0) / n1 + max(p2 * (1 - p2), 0.0) / n2)
+
+
+def mean_se(values: list[float]) -> float:
+    """The standard error of the mean of per-item values (issue #46).
+
+    A capability gate is a budget on a mean, so what it can decide is read against the SE of that
+    mean. A gate of 0.06 against a reference SE of 0.02 is three SEs; a gate several SEs wide is a
+    limit no measured strength can reach, and a run whose every trial sits inside one SE of the
+    reference is not a gate that could have fired. A gate recorded as a bare number carries no scale.
+    """
+    n = len(values)
+    if n < 2:
+        return 0.0
+    mean = sum(values) / n
+    return math.sqrt(sum((v - mean) ** 2 for v in values) / (n * (n - 1)))
 
 
 def bootstrap_ci(values: list[float], seed: int, n_resamples: int = 2000,

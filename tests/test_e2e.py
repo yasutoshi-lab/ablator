@@ -507,6 +507,16 @@ def test_two_edit_calls_keep_their_own_gates(tiny_model_and_tokenizer, mini_data
     # arm's own (issue #13 needs both to read the decision back).
     assert gated["capability_reference_nll"] is not None
     assert any(t.get("capability_nll") is not None for t in gated["search_trace"])
+    # The scale the capability gate was read against, and whether it changed the choice (issue #46).
+    # Read without them, an arm whose trials could never fail the gate looks like an arm that made a
+    # decision on it. The ungated arm has no such reading, so the fields stay null.
+    assert gated["capability_reference_se"] is not None
+    assert gated["capability_gate_over_reference_se"] == round(
+        0.02 / gated["capability_reference_se"], 6)
+    assert gated["capability_gate_excluded_candidates"] is not None
+    assert gated["capability_gate_binding"] is not None
+    assert any(t.get("capability_margin") is not None for t in gated["search_trace"])
+    assert edit_record(manifest, "ungated")["capability_gate_binding"] is None
     assert criteria(manifest, "gate")["refusal_rate"] == 0.10
     assert criteria(manifest, "gate")["first_token_kl"] == 0.3
     assert edit_record(manifest, "ungated")["capability_gate"] is None

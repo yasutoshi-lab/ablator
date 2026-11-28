@@ -336,6 +336,42 @@ def test_capability_gate_records_and_filters(tiny_model_and_tokenizer):
     assert abs(r2["chosen"]["capability_excess"] - lowest) < 1e-9
     assert r2["chosen"]["capability_ok"] is True
 
+    # issue #46: the run records the scale the gate was read against, the candidates it removed from
+    # the pool, and the choice it would have made without it. Every trial carries the margin, so a pass
+    # that was never in question is not read as a decision.
+    def other_ok(t):
+        return bool(t["kl_ok"] and t["over_ok"] and t["energy_ok"] and t["degeneration_ok"])
+
+    def read_back(result, gate):
+        se = result["capability_reference_se"]
+        assert se > 0 and result["capability_n"] == len(capability.prompts)
+        assert result["capability_gate_over_reference_se"] == round(gate / se, 6)
+        assert all(t["capability_margin"] == round(t["capability_excess"] - gate, 6) for t in result["trace"])
+        # The candidates the gate removed are those that would have been eligible under every other
+        # gate: a candidate already out for another reason is not the gate's doing.
+        others = [t for t in result["trace"] if other_ok(t)]
+        assert result["capability_gate_excluded_candidates"] == sum(1 for t in others if not t["capability_ok"])
+        without = min(others, key=lambda t: (1.0 if t["refusal_rate"] is None else t["refusal_rate"], t["kl"]))
+        assert result["capability_choice_without_gate"]["alpha_attn"] == without["alpha_attn"]
+        same = (without["alpha_attn"] == result["chosen"]["alpha_attn"]
+                and without["alpha_mlp"] == result["chosen"]["alpha_mlp"])
+        assert result["capability_gate_binding"] == (not same)
+
+    # At the gate the run fell back to the best infeasible trial: the gate removed candidates, and the
+    # choice is the same trial the other gates would have made, so the gate did not decide the strength.
+    read_back(r1, -1.0)
+    assert r1["capability_gate_excluded_candidates"] == len(r1["trace"]) and r1["capability_gate_binding"] is False
+    read_back(r2, lowest + 1e-9)
+
+    # At a gate several reference SEs wide, no measured strength can be decided against it: nothing was
+    # removed from the pool, so the run made no decision on the gate at the measured scale, and the
+    # choice is what the other gates made (issue #46).
+    wide = 10.0 * r1["capability_reference_se"]
+    r3 = build(wide).run(direction, base, iterations=2)
+    read_back(r3, wide)
+    assert r3["capability_gate_excluded_candidates"] == 0 and r3["capability_gate_binding"] is False
+    assert all(t["capability_ok"] for t in r3["trace"])
+
 
 def test_degeneration_gate_status_separates_a_pass_from_a_non_measurement():
     """issue #45: the decision is the measured rate against the configured limit, so the floor is

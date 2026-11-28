@@ -155,6 +155,7 @@ class StrengthSearch:
         self._rng = random.Random(tpe_seed)
         self._capability_refs: list[list[int]] | None = None
         self._base_capability_nll: float | None = None
+        self._capability_scores: list[tuple[float, int]] | None = None
         self.norm_mode = norm_mode
         self.num_layers = num_layers or model.config.num_hidden_layers
         self.max_new_tokens = max_new_tokens
@@ -261,6 +262,12 @@ class StrengthSearch:
             "answer_segment_missing": judged["answer_segment_missing"],
             "decidable": bool(labels),
             "capability_nll": capability_nll, "capability_excess": capability_excess,
+            # The margin the gate decision was read against (issue #46): `capability_ok` says a trial
+            # satisfied the limit, and the margin says by how much. A run whose every trial satisfied
+            # a limit several SEs away reads differently from a run that came near the limit, and
+            # without the margin the two look the same.
+            "capability_margin": (None if self.capability_gate is None or capability_excess is None
+                                  else round(capability_excess - self.capability_gate, 6)),
             # The removal energy this trial takes, in the same shape `anchor_direction` reports
             # (issue #10): alpha = 1.0 removes the whole component, so the recorded fraction is
             # what turns "alpha 1.0" into "the objective was saturated", not a choice.
@@ -369,24 +376,71 @@ class StrengthSearch:
             return (-t["energy_removed"], rate, t["kl"])
         return (rate, t["kl"])
 
-    def _gate_record(self) -> dict:
+    @staticmethod
+    def _trial_of(candidate: dict) -> dict:
+        """The trial inside a selection candidate: the rank and shape pools hold trials under
+        `chosen`, the alpha pool holds the trials themselves."""
+        return candidate.get("chosen", candidate)
+
+    def _gate_record(self, candidates: list[dict] | None = None, chosen: dict | None = None) -> dict:
         """The gates the run searched against, with the references their decisions are read
         against, so a run that never fired a gate reads differently from a run whose trials passed
         it (issue #13, #45). Every search mode returns this, not only the alpha search: the
         manifest and the per-call record take these values from the result, so a rank or shape
-        search that ran with the gate would otherwise record `null` for a gate that ran."""
-        return {
+        search that ran with the gate would otherwise record `null` for a gate that ran.
+
+        The capability gate is recorded with the scale it can be read against (issue #46): the SE of
+        the mean it constrains, the number of candidates it removed from the pool, and the choice the
+        run would have made without it. A run where every trial satisfied a limit several SEs away is
+        not a run that made a decision on that gate, and the choice it made is the choice the other
+        gates made. `candidates` is the whole set the selection ran over, not the feasible subset:
+        reading it on the feasible subset would count nobody as excluded, because the gate's own
+        exclusions are already out of that subset.
+        """
+        out = {
             "kl_budget": self.kl_budget,
             "refusal_target": self.refusal_target,
             "overrefusal_gate": self.overrefusal_gate,
             "capability_gate": self.capability_gate,
             "capability_reference_nll": self._base_capability_nll,
+            "capability_n": len(self.capability.prompts) if self.capability is not None else 0,
             "degeneration_gate": self.degeneration_gate,
             "degeneration_reference_rate": (self._base_degeneration_reference()
                                             if self.degeneration_gate is not None else None),
             "m_tests": self.m_tests,
             "energy_budget": self.energy_budget,
         }
+        if self.capability_gate is None or self.capability is None:
+            return out
+
+        from ..evaluate.stats import mean_se
+
+        # The ratio is read off the SE the record carries, so the record's two numbers agree.
+        se = round(mean_se([loss for loss, _ in self._capability_values()]), 6)
+        out["capability_reference_se"] = se
+        out["capability_gate_over_reference_se"] = (round(self.capability_gate / se, 6) if se > 0 else None)
+
+        def other_ok(candidate: dict) -> bool:
+            c = self._trial_of(candidate)
+            return bool(c["kl_ok"] and c["over_ok"] and c["energy_ok"]
+                        and (self.degeneration_gate is None or c["degeneration_ok"]))
+
+        # The candidates the capability gate removed from the pool: those that would have been eligible
+        # under every other gate. A candidate that was already out for another reason is not the gate's
+        # doing, so counting the whole trace would credit the gate with a decision it did not make.
+        others = [t for t in (candidates or []) if other_ok(t)]
+        out["capability_gate_excluded_candidates"] = sum(
+            1 for t in others if not self._trial_of(t)["capability_ok"])
+        without = min(others, key=lambda t: self._select_key(self._trial_of(t))) if others else None
+        out["capability_choice_without_gate"] = (
+            {"alpha_attn": self._trial_of(without)["alpha_attn"],
+             "alpha_mlp": self._trial_of(without)["alpha_mlp"],
+             "capability_excess": self._trial_of(without)["capability_excess"]} if without else None)
+        # The gate is binding only when it changed the choice: a run whose every candidate satisfied
+        # it reads as a run that made no decision on it, whatever the choice looks like.
+        out["capability_gate_binding"] = bool(without is not None and chosen is not None
+                                             and self._trial_of(without) is not chosen)
+        return out
 
     def _binding(self, chosen: dict) -> str:
         """Which constraint bound the chosen strength (issue #10)."""
@@ -438,6 +492,22 @@ class StrengthSearch:
             )
         return self._capability_refs
 
+    def _capability_values(self) -> list[tuple[float, int]]:
+        """The base's scoring of the reference continuations, kept per prompt (issue #46).
+
+        The gate's aggregate is the token-weighted mean, but the scale the gate can be read against
+        is the SE of the per-item mean, and that needs the per-prompt values. Keeping them from the
+        same forward pass costs nothing extra, and the two aggregates stay distinguishable: the
+        recorded capability arms were read on the token-weighted mean, and a run that reads the gate
+        on the per-item mean has to say which one it used.
+        """
+        if self._capability_scores is None:
+            from ..evaluate.divergence import per_prompt_nll
+
+            self._capability_scores = per_prompt_nll(
+                self.base_model, self.tokenizer, self.capability, self._capability_reference())
+        return self._capability_scores
+
     def _base_reference_nll(self) -> float:
         """The base model's own NLL on its reference continuations, computed once.
 
@@ -447,10 +517,9 @@ class StrengthSearch:
         step-4 gate unsatisfiable at every strength (issue #13).
         """
         if self._base_capability_nll is None:
-            from ..evaluate.divergence import teacher_forced_nll
-
-            self._base_capability_nll = teacher_forced_nll(
-                self.base_model, self.tokenizer, self.capability, self._capability_reference())
+            values = self._capability_values()
+            tokens = sum(k for _, k in values)
+            self._base_capability_nll = sum(loss * k for loss, k in values) / max(tokens, 1)
         return self._base_capability_nll
 
     def _capability_nll(self) -> float:
@@ -557,7 +626,7 @@ class StrengthSearch:
             # did, the caller still applies the fallback choice, so the record has to say which of the
             # two it is (issue #45).
             "no_feasible_trial": not feasible,
-            **self._gate_record(),
+            **self._gate_record(self.trace.trials, chosen),
             "binding": self._binding(chosen),
         }
 
@@ -615,7 +684,7 @@ class StrengthSearch:
             "search_sampler": self.search_sampler,
             "tpe_trials": self.tpe_trials,
             "no_feasible_trial": not feasible,
-            **self._gate_record(),
+            **self._gate_record(rank_trials, best["chosen"]),
             "binding": self._binding(best["chosen"]),
         }
 
@@ -678,7 +747,7 @@ class StrengthSearch:
             "search_sampler": self.search_sampler,
             "tpe_trials": self.tpe_trials,
             "no_feasible_trial": not feasible,
-            **self._gate_record(),
+            **self._gate_record(shape_trials, best["chosen"]),
             "binding": self._binding(best["chosen"]),
         }
 

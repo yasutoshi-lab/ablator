@@ -86,6 +86,19 @@ def test_ladder_row_keeps_the_gate_decision_apart_from_the_movement():
     assert lo.operating_point(nogate)["picked"] == 1.0
     assert lo.operating_point(nogate)["readings"] == ["degeneration"]
 
+    # The record has to say whether the capability gate changed the choice or only agreed with the
+    # reading that had already decided it (issue #46): here the strongest row that passes the rate is
+    # the one the capability reading excludes, so the pick comes from the gate.
+    cap_only = [{"alpha": 2.0, "decidable": True, "status": "passed",
+                 "capability": {"gate": 0.06, "decidable": True, "status": "failed",
+                                "movement_decidable": True}},
+                {"alpha": 1.0, "decidable": True, "status": "passed",
+                 "capability": {"gate": 0.06, "decidable": True, "status": "passed",
+                                "movement_decidable": True}}]
+    picked = lo.operating_point(cap_only)
+    assert picked["picked"] == 1.0 and picked["without_capability_gate"] == 2.0
+    assert picked["binding"] is True
+
 
 def test_capability_movement_is_decided_on_the_paired_items():
     """issue #45, #12: the capability reading is decided on the paired per-item differences, not on
@@ -240,7 +253,14 @@ def test_ladder_records_the_capability_reading_on_the_same_items(tiny_model_and_
     record = json.loads(out.read_text(encoding="utf-8"))
     assert record["capability"]["n"] == 4 and record["capability"]["gate"] == 0.06
     assert record["operating_point"]["readings"] == ["capability", "degeneration"]
+    # The scale the gate was read against (issue #46): the gate is a budget on a mean of four per-item
+    # scores, so the record carries the SE of that mean and how many SEs the gate is wide. The tiny
+    # fixture's items are not all equal, so the SE is not zero and the ratio is computable.
+    se = record["capability"]["reference_se"]
+    assert se is not None and se > 0
+    assert record["capability"]["gate_over_reference_se"] == round(0.06 / se, 6)
     rows = record["rows"]
+    assert all(r["capability"]["margin"] == round(r["capability"]["excess"] - 0.06, 6) for r in rows)
     # The base row is scored against its own items: the difference is exactly 0, so no movement is
     # decidable — but the interval lies under the gate, so the row passes that reading. Requiring a
     # detectable change would drop the base row, and with it every quiet strength.
@@ -265,6 +285,11 @@ def test_ladder_records_the_capability_reading_on_the_same_items(tiny_model_and_
     reasons = record["operating_point"]["reasons"]
     assert set(reasons) == {"1.0", "2.0"}
     assert all("degeneration" in broke for broke in reasons.values())
+    # The capability gate agreed with the choice here rather than changed it: the row the curve picks
+    # is the row the degeneration reading already decided, so the record says the gate was not
+    # binding on this run (issue #46).
+    assert record["operating_point"]["without_capability_gate"] == 0.0
+    assert record["operating_point"]["binding"] is False
 
 
 def test_ladder_refuses_a_strength_it_would_not_apply(tmp_path):

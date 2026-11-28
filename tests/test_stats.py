@@ -10,9 +10,11 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import math
+
 from ablator.config import reporting
 from ablator.evaluate.capability import compare
-from ablator.evaluate.stats import bootstrap_ci
+from ablator.evaluate.stats import bootstrap_ci, mean_se
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -143,3 +145,21 @@ def test_model_card_prints_the_delta_with_the_rule_that_produced_it(tmp_path):
     from ablator.report import summarize
     summary = summarize(run_dir)
     assert summary["metrics"]["capability"]["deltas"]["gsm8k"]["n_pairs"] == 6
+
+
+def test_mean_se_is_the_scale_a_gate_on_a_mean_is_read_against():
+    """issue #46: a capability gate is a budget on a mean of per-item scores, so what it can decide is
+    read against the SE of that mean. A gate several SEs wide is a limit the measurement cannot reach,
+    and fewer than two values has no SE at all — it is not a scale of zero."""
+    values = [1.0, 2.0, 3.0]
+    assert abs(mean_se(values) - math.sqrt(1.0 / 3)) < 1e-9
+
+    # An unspread set has no SE: the gate cannot be read as a decision against it.
+    assert mean_se([2.0] * 5) == 0.0
+    assert mean_se([2.0]) == 0.0
+    assert mean_se([]) == 0.0
+
+    # The SE shrinks as the measured items grow: the same spread over twenty items is a decision the
+    # gate could reach, and over five it is not.
+    spread = [0.0, 1.0] * 10
+    assert mean_se(spread) < mean_se([0.0, 1.0] * 5)
