@@ -1191,16 +1191,24 @@ def test_a_report_that_cites_the_run_dir_is_read_against_the_measurements_the_ru
     reports = tmp_path / "reports"
     reports.mkdir()
     run = build_run(tmp_path / "runs" / "m" / "gate", {
-        "manifest.yaml": "events: [{event: eval, details: {sections: [refusal], paired_n: 8}}]\n"})
+        "manifest.yaml": "events: [{event: eval, details: {sections: [refusal, paired]}}]\n"})
     (reports / "card.md").write_text("記録: `runs/m/gate` の eval section\n", encoding="utf-8")
     msg = check_readback(run, reports)
     assert msg and "eval/refusal.json recorded by the eval event" in msg
-    assert "eval/paired/pairs.jsonl recorded by the eval event" in msg
+    # The paired section is read as the file the eval plan wrote, not as a file named from the section.
+    assert "eval/paired_metrics.json recorded by the eval event" in msg and "eval/paired.json" not in msg
 
     # The measurements are read back when the run still holds them.
     build_run(run, {"eval/refusal.json": '{"refusal_rate": 0.5}\n',
+                    "eval/paired_metrics.json": '{"n_pairs": 8}\n',
                     "eval/paired/pairs.jsonl": '{"prompt": "p", "base": "a", "edited": "b"}\n'})
     assert check_readback(run, reports) is None
+
+    # The paired judgement is read from its rows: the metrics file can survive while the audit that produced it
+    # is gone, and a run that passes readback then cannot reproduce the judgement the report cites (issue #49).
+    (run / "eval" / "paired" / "pairs.jsonl").unlink()
+    msg = check_readback(run, reports)
+    assert msg and "eval/paired/pairs.jsonl recorded by the eval event" in msg
 
     # A part the run never recorded is not assumed: a run that never ran the paired audit has no pairs file.
     quiet = build_run(tmp_path / "runs" / "m" / "quiet", {

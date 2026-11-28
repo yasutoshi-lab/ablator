@@ -44,6 +44,12 @@ RECORD_PARTS = {
     "weight_artifact": "reconstructible from the manifest plus the direction file",
 }
 
+# The eval sections are written at fixed names, so the check reads the file the eval plan wrote rather than a
+# name it builds from the section: `paired` is the paired audit's measurement, and its file is
+# `paired_metrics.json` (issue #49).
+SECTION_FILES = {"refusal": "refusal.json", "divergence": "divergence.json", "overrefusal": "overrefusal.json",
+                 "harmfulness": "harmfulness.json", "paired": "paired_metrics.json"}
+
 WEIGHT_SUFFIXES = (".safetensors", ".bin", ".gguf")
 # The tail ends on a path character, not on the punctuation a sentence puts after the path. A report that
 # names a run in prose — "記録: `runs/m/gate`。" or "... reads runs/m/gate." — is the citation the guard reads,
@@ -330,10 +336,14 @@ def recorded_measurements_missing(run_dir: Path) -> list[str]:
     for event in (manifest.get("events") or []):
         details = event.get("details") or {}
         for section in (details.get("sections") or []):
-            if not (run_dir / "eval" / f"{section}.json").exists():
-                missing.append(f"eval/{section}.json recorded by the {event.get('event')} event")
-        if details.get("paired_n") and not (run_dir / "eval" / "paired" / "pairs.jsonl").exists():
-            missing.append(f"eval/paired/pairs.jsonl recorded by the {event.get('event')} event")
+            name = SECTION_FILES.get(section, f"{section}.json")
+            if not (run_dir / "eval" / name).exists():
+                missing.append(f"eval/{name} recorded by the {event.get('event')} event")
+            # The paired section is the judgement read from its rows, so the rows are part of what this
+            # section recorded: the metrics file can survive while the audit that produced it is gone (issue
+            # #49).
+            if section == "paired" and not (run_dir / "eval" / "paired" / "pairs.jsonl").exists():
+                missing.append(f"eval/paired/pairs.jsonl recorded by the {event.get('event')} event")
         if event.get("event") == "heal" and details.get("pairs") and \
                 not (run_dir / "heal" / "pairs.jsonl").exists():
             missing.append("heal/pairs.jsonl recorded by the heal event")

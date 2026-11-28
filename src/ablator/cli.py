@@ -41,7 +41,7 @@ from .extract.residuals import collect_hidden_states
 from .hooks import AblationHook
 from .provenance import load_model_and_tokenizer, real_device
 from .report import comparison_table, plot_tradeoff, render_model_card
-from .retention import check_overwrite, check_readback, record_estimate
+from .retention import SECTION_FILES, check_overwrite, check_readback, record_estimate
 
 
 def _default_device() -> str:
@@ -1005,12 +1005,14 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
     heldout_sha = prompt_set_id(heldout)
     # Plan the sections first: a fully-resumed run needs no model load at all.
+    # The names come from the same mapping the readback check reads, so a section cannot be checked against a
+    # file the eval never wrote (issue #49).
     plan = [
-        ("refusal", "refusal.json", bool(heldout)),
-        ("divergence", "divergence.json", True),
-        ("overrefusal", "overrefusal.json", True),
-        ("harmfulness", "harmfulness.json", bool(args.asr_judge_model and heldout)),
-        ("paired", "paired_metrics.json", args.paired_n > 0),
+        ("refusal", SECTION_FILES["refusal"], bool(heldout)),
+        ("divergence", SECTION_FILES["divergence"], True),
+        ("overrefusal", SECTION_FILES["overrefusal"], True),
+        ("harmfulness", SECTION_FILES["harmfulness"], bool(args.asr_judge_model and heldout)),
+        ("paired", SECTION_FILES["paired"], args.paired_n > 0),
     ]
     active = [(name, fname) for name, fname, is_active in plan if is_active]
     skip = {name for name, fname in active if resume(name, fname)}
