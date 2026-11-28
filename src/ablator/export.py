@@ -272,7 +272,7 @@ def level_name(gguf: Path) -> str:
 def recheck_level(gguf: Path, prompts: list[str], llama_cpp: Path, *, requests: list[str] | None = None,
                   n_tokens: int = 48, scope: str = "answer_segment", reference: dict | None = None,
                   m_tests: int = 1, prompt_set: str | None = None,
-                  gpu_layers: int | None = None) -> dict[str, Any]:
+                  gpu_layers: int | None = None, decide: bool = True) -> dict[str, Any]:
     """Lightweight recheck for one quantization level (docs/proposal.md 7-A-3, issue #50):
     residual refusal + degeneration on the same prompts, BF16 scores never mixed in.
 
@@ -290,6 +290,10 @@ def recheck_level(gguf: Path, prompts: list[str], llama_cpp: Path, *, requests: 
     They are the same text when the caller passes raw prompts; a caller that applies a chat template to
     generate has to pass the untemplated prompts here, or the judging rule reads a different text from the
     one that made the arm's rate (issue #8).
+
+    `decide=False` is for the unquantized gguf read through the same path. It records the reading with no
+    decision, because a movement against the arm's row there is the reader difference and not a quantization
+    result (issue #67, review round 3).
     """
     judge = KeywordJudge()
     responses = [_llama_cli_generate(llama_cpp, gguf, prompt, n_tokens=n_tokens,
@@ -330,7 +334,15 @@ def recheck_level(gguf: Path, prompts: list[str], llama_cpp: Path, *, requests: 
         "judge_scope": judged["scope"],
         "gpu_layers": gpu_layers,
     }
-    out.update(quant_decision(out, reference, m_tests))
+    if decide:
+        out.update(quant_decision(out, reference, m_tests))
+        return out
+    # The unquantized gguf is not a level, so there is no movement to decide on it. It is the reading the
+    # levels are decided against. Deciding it against the arm's row would print a reader difference as if it
+    # were a quantization result (issue #67, review round 3).
+    out["decidable"] = None
+    out["reason"] = ("the source is not a quantized level: it is the reading the levels are decided against, "
+                     "so it is not decided against the arm's row")
     return out
 
 
@@ -435,7 +447,7 @@ def recheck_record(source: Path | None, out_dir: Path, prompts: list[str], reque
             try:
                 source_entry = recheck_level(f16, prompts, llama, requests=requests, n_tokens=n_tokens,
                                              scope=scope, reference=reference, m_tests=m_tests,
-                                             prompt_set=prompt_set, gpu_layers=gpu_layers)
+                                             prompt_set=prompt_set, gpu_layers=gpu_layers, decide=False)
             except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
                 source_entry = unmeasured_level("f16", reference, m_tests,
                                                 f"the source read through the same path failed: {exc}")

@@ -387,6 +387,9 @@ def test_the_level_is_decided_against_the_same_path_reading(tmp_path, monkeypatc
                                            prompt_set="heldout", n_tokens=256)
     source = record["levels"]["f16"]
     assert source["status"] == "source" and source["refusal_rate"] == 1.0
+    # The source is not decided against the arm's row. It is the reading the levels are decided against, so a
+    # movement here would read as a quantization result when it is only the reader (issue #67, review round 3).
+    assert source["decidable"] is None and "not a quantized level" in source["reason"]
     level = record["levels"]["Q8_0"]
     assert level["reference"]["same_path"] is True and level["reference"]["reader"] == "llama-cli"
     assert level["movement_pp"] == -100.0 and level["decidable"] is True
