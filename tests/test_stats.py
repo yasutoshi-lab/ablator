@@ -172,12 +172,18 @@ def test_the_gate_scale_is_read_against_the_aggregate_the_gate_constrains():
     different scales."""
     from ablator.evaluate.stats import mean_se, weighted_mean_se
 
+    # Equal token counts: the token-weighted mean is the plain mean, so the scale has to reduce to
+    # mean_se. A weighting that cannot change an unweighted scale is not the SE of the aggregate.
+    values = [1.0, 3.0, 2.0, 4.0]
+    assert abs(weighted_mean_se([(v, 6) for v in values]) - mean_se(values)) < 1e-9
+
     pairs = [(1.0, 1), (3.0, 3)]
-    # weights 1/4 and 3/4, weighted mean 2.5: sqrt((0.25*-1.5)^2 + (0.75*0.5)^2) / (n-1)
-    assert abs(weighted_mean_se(pairs) - math.sqrt((0.375 ** 2 + 0.375 ** 2) / 1)) < 1e-9
+    # spread about the token-weighted mean (2.5) is 2.5, weights 1/4 and 3/4:
+    # sqrt(2.5 * (1/16 + 9/16)) = 1.25, where the plain mean's SE is sqrt(2.5 / 2) = 1.118
+    assert abs(weighted_mean_se(pairs) - math.sqrt(2.5 * (0.25 ** 2 + 0.75 ** 2))) < 1e-9
     # The unweighted mean is 2.0 and the weighted one is 2.5: the same two items read as two different
     # scales, so the record has to say which one the gate was read against.
-    assert mean_se([1.0, 3.0]) > weighted_mean_se(pairs)
+    assert mean_se([1.0, 3.0]) < weighted_mean_se(pairs)
 
     # An item alone has no spread, and no scored tokens has no mean to read a gate against.
     assert weighted_mean_se([(2.0, 5)]) == 0.0

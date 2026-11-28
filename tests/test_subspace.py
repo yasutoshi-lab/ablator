@@ -377,6 +377,55 @@ def test_capability_gate_records_and_filters(tiny_model_and_tokenizer):
     assert all(t["capability_ok"] for t in r3["trace"])
 
 
+def test_the_capability_counterfactual_uses_the_choice_rule_the_run_used():
+    """issue #46: the choice the run would have made without the capability gate is the choice its
+    own selection rule makes, not a plain minimum. A rank candidate contributes a whole trace, so its
+    contribution is its own best trial read without the gate; a candidate that keeps one trial that
+    passes is not excluded by the gate; and the comparison is on what the record says, not on object
+    identity, because the rank pool holds copies of the trace."""
+    from types import SimpleNamespace
+
+    from ablator.edit.search import StrengthSearch
+
+    s = object.__new__(StrengthSearch)
+    s.capability_gate, s.degeneration_gate, s.energy_budget = 0.06, None, None
+    s.kl_budget, s.refusal_target, s.overrefusal_gate = None, None, None
+    s.capability = SimpleNamespace(prompts=[0])
+    s._base_capability_nll = 0.1
+    s._capability_scores = [(0.1, 4), (0.2, 6)]
+    s.m_tests = 2
+    s.harmful_dev = SimpleNamespace(prompts=[0] * 40)
+    tie = lambda t: (t["rank"], t["chosen"]["kl"])
+
+    def trial(alpha, rate, passes):
+        return {"alpha_attn": alpha, "alpha_mlp": 0.0, "kl": 0.01, "refusal_rate": rate,
+                "judged_n": 40, "kl_ok": True, "over_ok": True, "energy_ok": True,
+                "degeneration_ok": True, "capability_ok": passes,
+                "capability_excess": round(rate - 0.06, 6)}
+
+    # Rank 1's best trial without the gate fails it, but another of its trials passes: the candidate
+    # was never removed from the pool, only that trial was. Rank 2 has one trial that passes, and the
+    # 0.01 gap between them is inside the corrected floor, so the counterfactual falls back to the
+    # rank tie-break and lands on rank 1 — where a plain minimum would have kept rank 2.
+    rank1 = {"rank": 1, "chosen": dict(trial(0.50, 0.45, True)),
+             "trials": [dict(trial(0.40, 0.42, False)), dict(trial(0.50, 0.45, True))]}
+    rank2 = {"rank": 2, "chosen": dict(trial(0.30, 0.41, True)),
+            "trials": [dict(trial(0.30, 0.41, True))]}
+    rec = s._gate_record([rank1, rank2], rank2, tie)
+    assert rec["capability_gate_excluded_candidates"] == 0
+    assert rec["capability_choice_without_gate"]["rank"] == 1
+    assert rec["capability_choice_without_gate"]["alpha_attn"] == 0.40
+    assert rec["capability_gate_binding"] is True
+
+    # When the counterfactual reaches the candidate the run already chose, the choice is the same one
+    # even though the rank pool holds copies of the trace: the gate changed nothing here.
+    only = {"rank": 1, "chosen": dict(trial(0.40, 0.42, True)), "trials": [dict(trial(0.40, 0.42, True))]}
+    rec = s._gate_record([only], only, tie)
+    assert rec["capability_gate_excluded_candidates"] == 0
+    assert rec["capability_choice_without_gate"]["rank"] == 1
+    assert rec["capability_gate_binding"] is False
+
+
 def test_degeneration_gate_status_separates_a_pass_from_a_non_measurement():
     """issue #45: the decision is the measured rate against the configured limit, so the floor is
     the one for that comparison. `not measured`, `not decidable` and `failed` stay apart, and the

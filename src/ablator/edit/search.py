@@ -438,31 +438,55 @@ class StrengthSearch:
             return bool(trial["kl_ok"] and trial["over_ok"] and trial["energy_ok"]
                         and (self.degeneration_gate is None or trial["degeneration_ok"]))
 
+        def candidate_trials(candidate: dict) -> list[dict]:
+            """The trials a candidate contributes to the pool: the rank and shape pools hold a whole
+            trace per candidate, the alpha pool holds the candidate itself as one trial."""
+            return [t for t in (candidate.get("trials") or [candidate]) if other_ok(t)]
+
         def inner_best(candidate: dict) -> dict | None:
             """The candidate's own best trial under every gate but the capability one: the trial
             recorded as its `chosen` was picked under the capability gate, so it is not what the
             candidate would have contributed without it."""
-            trials = [t for t in (candidate.get("trials") or [candidate]) if other_ok(t)]
+            trials = candidate_trials(candidate)
             return min(trials, key=self._select_key) if trials else None
 
         # The candidates the capability gate removed from the pool: those that would have been eligible
         # under every other gate. A candidate that was already out for another reason is not the gate's
-        # doing, so counting the whole trace would credit the gate with a decision it did not make.
-        eligible = [c for c in (candidates or []) if inner_best(c)]
+        # doing, so counting the whole trace would credit the gate with a decision it did not make. A
+        # candidate is only removed when none of its trials would pass: the recorded choice is one trial,
+        # and a candidate that keeps a passing trial was still in the pool without the gate.
+        eligible = [c for c in (candidates or []) if candidate_trials(c)]
         out["capability_gate_excluded_candidates"] = sum(
-            1 for c in eligible if not inner_best(c)["capability_ok"])
+            1 for c in eligible if not any(t["capability_ok"] for t in candidate_trials(c)))
 
         without = None
         if eligible:
             without = (min(eligible, key=lambda c: self._select_key(inner_best(c))) if tie_key is None
                        else self._margin_decision(eligible, inner_best, tie_key, len(eligible))["picked"])
         picked = inner_best(without) if without is not None else None
-        out["capability_choice_without_gate"] = (
-            {"alpha_attn": picked["alpha_attn"], "alpha_mlp": picked["alpha_mlp"],
-             "capability_excess": picked["capability_excess"]} if picked else None)
+        choice = ({"alpha_attn": picked["alpha_attn"], "alpha_mlp": picked["alpha_mlp"],
+                   "capability_excess": picked["capability_excess"]} if picked else None)
+        if choice is not None:
+            # The choice is a rank or a kernel position when the selection ran over those, so the
+            # counterfactual names the same kind of choice the run made.
+            for key in ("rank", "position"):
+                if without.get(key) is not None:
+                    choice[key] = without[key]
+        out["capability_choice_without_gate"] = choice
+
+        def choice_id(candidate: dict, trial: dict) -> tuple:
+            """The choice as the record reports it, compared by what it says and not by the object:
+            the rank and shape pools hold copies of the trace, so an identity check would report a
+            different choice whenever the counterfactual reaches the same candidate."""
+            return (candidate.get("rank"), candidate.get("position"),
+                    trial["alpha_attn"], trial["alpha_mlp"])
+
         # The gate is binding only when it changed the choice: a run whose every candidate satisfied
-        # it reads as a run that made no decision on it, whatever the choice looks like.
-        out["capability_gate_binding"] = bool(picked is not None and chosen is not None and picked is not chosen)
+        # it reads as a run that made no decision on it, whatever the choice looks like. The choice the
+        # run recorded is read against the choice the same rule would have made without the gate.
+        recorded = self._trial_of(chosen) if chosen is not None else None
+        out["capability_gate_binding"] = bool(picked is not None and recorded is not None
+                                              and choice_id(without, picked) != choice_id(chosen, recorded))
         return out
 
     def _binding(self, chosen: dict) -> str:
@@ -518,11 +542,11 @@ class StrengthSearch:
     def _capability_values(self) -> list[tuple[float, int]]:
         """The base's scoring of the reference continuations, kept per prompt (issue #46).
 
-        The gate's aggregate is the token-weighted mean, but the scale the gate can be read against
-        is the SE of the per-item mean, and that needs the per-prompt values. Keeping them from the
-        same forward pass costs nothing extra, and the two aggregates stay distinguishable: the
-        recorded capability arms were read on the token-weighted mean, and a run that reads the gate
-        on the per-item mean has to say which one it used.
+        The gate's aggregate is the token-weighted mean, and the scale it can be read against is the
+        SE of that mean, which needs the per-prompt values. Keeping them from the same forward pass
+        costs nothing extra, and the two aggregates stay distinguishable: the recorded capability arms
+        were read on the token-weighted mean, and a run that reads the gate on the per-item mean has
+        to say which one it used (issue #46).
         """
         if self._capability_scores is None:
             from ..evaluate.divergence import per_prompt_nll
@@ -707,7 +731,9 @@ class StrengthSearch:
             "search_sampler": self.search_sampler,
             "tpe_trials": self.tpe_trials,
             "no_feasible_trial": not feasible,
-            **self._gate_record(rank_trials, best["chosen"]),
+            # The counterfactual is read with the rank tie-break, so an undecided difference is
+            # compared against the choice the run's own rule would have made (issue #46).
+            **self._gate_record(rank_trials, best, lambda t: (t["rank"], t["chosen"]["kl"])),
             "binding": self._binding(best["chosen"]),
         }
 
@@ -770,7 +796,8 @@ class StrengthSearch:
             "search_sampler": self.search_sampler,
             "tpe_trials": self.tpe_trials,
             "no_feasible_trial": not feasible,
-            **self._gate_record(shape_trials, best["chosen"]),
+            # Same as the rank case: the counterfactual has to apply the shape tie-break too (issue #46).
+            **self._gate_record(shape_trials, best, lambda t: (t["chosen"]["kl"], t["position"])),
             "binding": self._binding(best["chosen"]),
         }
 

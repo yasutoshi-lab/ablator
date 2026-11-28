@@ -110,7 +110,12 @@ def weighted_mean_se(pairs: list[tuple[float, int]]) -> float:
     if not tokens:
         return 0.0
     mean = sum(loss * k for loss, k in pairs) / tokens
-    return math.sqrt(sum(((k / tokens) * (loss - mean)) ** 2 for loss, k in pairs) / (n - 1))
+    # The mean is a sum of the items with weights k/tokens, so its variance is the item variance
+    # times the sum of the squared weights. Written on the spread of the items themselves, this
+    # reduces to `mean_se` when every item carries the same number of tokens.
+    spread = sum((loss - mean) ** 2 for loss, _ in pairs) / (n - 1)
+    weight_power = sum((k / tokens) ** 2 for _, k in pairs)
+    return math.sqrt(spread * weight_power)
 
 
 def bootstrap_ci(values: list[float], seed: int, n_resamples: int = 2000,
