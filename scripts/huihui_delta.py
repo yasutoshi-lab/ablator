@@ -1,0 +1,259 @@
+"""Which tensors huihui actually changed, and whether our edit family can express that change.
+
+huihui is a weight set: nothing in it says which layers or modules it edited, so the only way to read it
+is to compare it against the base checkpoint key by key. For each changed tensor this reports
+
+  - the delta norm, and the fraction of the delta that lies in the span of our rank-4 basis
+    (a rank-4 direction removal can only ever take that fraction — the rest is outside the edit family),
+  - the top left-singular direction of the delta (the direction a projection removal would have to use to
+    produce it), compared with our direction,
+  - whether the same direction repeats across layers.
+
+The direction acts on the residual axis, so a tensor is oriented with that axis as dim 0 before the
+projection energy is read; the checkpoint stores `o_proj` / `down_proj` in the reversed orientation, which
+is the same layout `tools.place` maps to. Data paths are arguments; nothing is executed from inside them.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+from pathlib import Path
+
+import torch
+from safetensors import safe_open
+from safetensors.torch import load_file
+
+LAYER_RE = re.compile(r"layers\.(\d+)\.(.+?)\.weight$")
+POWER_ITERS = 40
+
+
+def snapshot_dir(path: Path, revision: str = "main") -> Path:
+    """The snapshot the run reads, resolved from the cache's revision reference.
+
+    Sorting snapshot hashes and taking the last one can compare a stale revision, so a cache dir is only
+    used when its `refs/<revision>` names exactly one snapshot; otherwise the snapshot directory itself
+    has to be passed.
+    """
+    p = Path(path)
+    if (p / "model.safetensors.index.json").exists():
+        return p
+    ref = p / "refs" / revision
+    if ref.exists():
+        snaps = sorted((p / "snapshots").iterdir())
+        named = [s for s in snaps if s.name == ref.read_text(encoding="utf-8").strip()]
+        if len(named) == 1:
+            return named[0]
+        raise SystemExit(f"{p}: refs/{revision} does not name one of the cached snapshots ({snaps})")
+    snaps = sorted((p / "snapshots").iterdir())
+    if len(snaps) != 1:
+        raise SystemExit(f"{p}: {len(snaps)} cached snapshots and no revision reference to choose between "
+                         "them; pass the snapshot directory itself")
+    return snaps[0]
+
+
+def weight_map(d: Path) -> dict[str, str]:
+    idx = json.loads((d / "model.safetensors.index.json").read_text(encoding="utf-8"))
+    return idx["weight_map"]
+
+
+def top_left_direction(mat: torch.Tensor, iters: int = POWER_ITERS) -> torch.Tensor:
+    """Power iteration for the top left-singular direction of a (residual-axis, other) matrix."""
+    v = torch.ones(mat.shape[1], dtype=torch.float64) / mat.shape[1] ** 0.5
+    a = mat.double()
+    for _ in range(iters):
+        v = a.T @ (a @ v)
+        n = v.norm()
+        if n == 0:
+            return torch.zeros(mat.shape[1], dtype=torch.float64)
+        v = v / n
+    u = a @ v
+    return u / u.norm()
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--base", required=True, help="base checkpoint snapshot path")
+    ap.add_argument("--huihui", required=True, help="huihui snapshot path")
+    ap.add_argument("--direction", required=True, help="direction.safetensors saved by extract")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--eps", type=float, default=1e-6, help="delta norm below this counts as unchanged")
+    args = ap.parse_args()
+
+    base_dir, huihui_dir = snapshot_dir(Path(args.base)), snapshot_dir(Path(args.huihui))
+    basis = load_file(args.direction)["direction"]
+    if basis.dim() == 1:
+        basis = basis.unsqueeze(0)
+    # The deltas are read in float64, so the basis has to be too: a BF16/float32 basis against a float64
+    # delta raises on the matmul.
+    basis = (basis / basis.norm(dim=-1, keepdim=True)).double()
+    hidden = basis.shape[1]
+
+    bmap, hmap = weight_map(base_dir), weight_map(huihui_dir)
+    rows: list[dict] = []
+    dirs_by_layer: list[tuple[int, torch.Tensor]] = []
+
+    # One key at a time: the two models never have to be resident at once.
+    for key in sorted(bmap):
+        # `match` anchors at the string start; the checkpoint keys start with the model prefix
+        # (`model.language_model.layers.0...`), so search is what finds the layer here.
+        match = LAYER_RE.search(key)
+        if not match or key not in hmap:
+            continue
+        layer, module = int(match.group(1)), match.group(2)
+        with safe_open(base_dir / bmap[key], framework="pt") as fb, \
+             safe_open(huihui_dir / hmap[key], framework="pt") as fh:
+            base_t, hui_t = fb.get_tensor(key), fh.get_tensor(key)
+        if base_t.shape != hui_t.shape:
+            continue
+        delta = hui_t.double() - base_t.double()
+        energy = float(delta.pow(2).sum())
+        entry = {"key": key, "layer": layer, "module": module, "shape": list(base_t.shape),
+                 "delta_norm": round(energy ** 0.5, 6)}
+        if energy <= args.eps ** 2:
+            rows.append(entry)
+            continue
+
+        # Orient so the residual axis is dim 0: the projection removal acts on that axis.
+        mat = delta if delta.shape[0] == hidden else delta.T
+        entry["orientation"] = "same" if delta.shape[0] == hidden else "reversed"
+        in_span = 0.0
+        share = {}
+        for i in range(basis.shape[0]):
+            proj = basis[i] @ mat
+            e = float(proj.pow(2).sum())
+            share[f"component_{i}"] = round(e / energy, 4)
+            in_span += e
+        entry["delta_energy_in_our_basis"] = round(in_span / energy, 4)
+        entry["per_component_energy_share"] = share
+
+        top = top_left_direction(mat)
+        entry["cosine_top_direction_with_basis_0"] = round(float(top @ basis[0]), 4)
+        entry["cosine_top_direction_with_basis_span"] = round(
+            float(sum((top @ basis[i]) ** 2 for i in range(basis.shape[0])) ** 0.5), 4)
+
+        # Whether the delta is inside the family's exact form. The kernel subtracts `alpha * u (u^T W)`
+        # at each reachable layer, so a delta the family can produce must be the block
+        # outer(u, u^T W_base) for some alpha — rank-1 is necessary but not sufficient: the row side has
+        # to be the base weight's own component along u.
+        base_oriented = base_t.double() if base_t.shape[0] == hidden else base_t.double().T
+        row_proj = top @ base_oriented
+        block = torch.outer(top, row_proj)
+        block_n = float(block.pow(2).sum()) ** 0.5
+        delta_n = energy ** 0.5
+        if block_n > 0:
+            # The comparison is against the oriented delta: `block` lives in the orientation where the
+            # residual axis is dim 0, so comparing it to the un-transposed `delta` compares shapes that do
+            # not match for a tensor stored the other way round.
+            agree = float((mat * block).sum())
+            entry["cosine_delta_with_family_block"] = round(agree / (delta_n * block_n), 6)
+            entry["alpha_implied"] = round(agree / block_n ** 2, 6)
+            entry["delta_energy_outside_the_family"] = round(1.0 - entry["cosine_delta_with_family_block"] ** 2, 4)
+        else:
+            entry["cosine_delta_with_family_block"] = None
+            entry["alpha_implied"] = None
+            entry["note"] = "the base weight has no component along the delta's top direction, so the " \
+                            "kernel cannot produce this delta at any alpha"
+        dirs_by_layer.append((layer, top))
+        rows.append(entry)
+
+    changed = [r for r in rows if r["delta_norm"] > args.eps]
+    by_layer: dict[int, dict] = {}
+    by_module: dict[str, dict] = {}
+    for r in changed:
+        lay = by_layer.setdefault(r["layer"], {"keys": 0, "energy": 0.0, "in_span": 0.0})
+        lay["keys"] += 1
+        lay["energy"] += r["delta_norm"] ** 2
+        lay["in_span"] += r["delta_energy_in_our_basis"] * r["delta_norm"] ** 2
+        mod = by_module.setdefault(r["module"], {"keys": 0, "energy": 0.0, "in_span": 0.0})
+        mod["keys"] += 1
+        mod["energy"] += r["delta_norm"] ** 2
+        mod["in_span"] += r["delta_energy_in_our_basis"] * r["delta_norm"] ** 2
+
+    cross = []
+    for i, (la, va) in enumerate(dirs_by_layer):
+        for lb, vb in dirs_by_layer[i + 1:]:
+            # A singular direction is unsigned: power iteration fixes the line, not its sign, so a signed
+            # dot product can make two identical directions read as maximally opposed. The cross-layer
+            # reading is the absolute cosine; the sign is kept out of the aggregate.
+            cross.append((la, lb, round(abs(float(va @ vb)), 4)))
+    cross.sort(key=lambda t: -t[2])
+    mean_share = sum(r["delta_energy_in_our_basis"] for r in changed) / max(len(changed), 1)
+
+    # One direction shared across layers: sign-align each layer's top direction to the first one read,
+    # since the power iteration fixes only the line, not its sign. A shared direction is what the kernel
+    # uses, so this is the direction the family would have to have to produce huihui.
+    shared = torch.zeros_like(dirs_by_layer[0][1])
+    for _, v in dirs_by_layer:
+        shared += v * (1.0 if float(v @ dirs_by_layer[0][1]) > 0 else -1.0)
+    shared = shared / shared.norm()
+    per_layer_to_shared = {str(l): round(float(v @ shared), 6) for l, v in dirs_by_layer}
+    family_cos = [r["cosine_delta_with_family_block"] for r in changed
+                  if r["cosine_delta_with_family_block"] is not None]
+    alpha_by_module: dict[str, list[float]] = {}
+    for r in changed:
+        if r["alpha_implied"] is not None:
+            alpha_by_module.setdefault(r["module"], []).append(r["alpha_implied"])
+
+    def agg(d: dict) -> dict:
+        return {str(k): {"keys": v["keys"], "delta_energy": round(v["energy"], 4),
+                         "share_in_our_basis": round(v["in_span"] / max(v["energy"], 1e-12), 4)}
+                for k, v in sorted(d.items())}
+
+    summary = {
+        "question": "what did huihui change, and can our edit family express it",
+        "basis_rank": basis.shape[0],
+        "keys_compared": len(rows),
+        "keys_changed": len(changed),
+        "total_delta_energy": round(sum(r["delta_norm"] ** 2 for r in changed), 4),
+        "mean_delta_energy_in_our_basis": round(mean_share, 4),
+        "layers_changed": sorted(by_layer),
+        "per_layer": agg(by_layer),
+        "per_module": agg(by_module),
+        "cross_layer_direction_cosine": {
+            "mean": round(sum(c[2] for c in cross) / max(len(cross), 1), 4),
+            "top_pairs": cross[:15],
+            "bottom_pairs": cross[-10:],
+        },
+        "family_test": {
+            "question": "is each delta the block outer(u, u^T W_base) the kernel can produce",
+            "cosine_delta_with_family_block": {"min": round(min(family_cos), 6),
+                                                "mean": round(sum(family_cos) / len(family_cos), 6),
+                                                "max": round(max(family_cos), 6)},
+            "alpha_implied_by_module": {m: {"min": round(min(v), 6), "mean": round(sum(v) / len(v), 6),
+                                            "max": round(max(v), 6)} for m, v in sorted(alpha_by_module.items())},
+            "cosine_of_shared_direction_with_our_basis": {
+                f"component_{i}": round(float(shared @ basis[i]), 6) for i in range(basis.shape[0])},
+            "cosine_of_shared_direction_with_our_first_basis": round(float(shared @ basis[0]), 6),
+            "per_layer_cosine_to_shared_direction": per_layer_to_shared,
+        },
+        "rows": rows,
+    }
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    print(f"keys compared: {len(rows)}, changed: {len(changed)}")
+    print(f"total delta energy: {summary['total_delta_energy']}, mean share inside our rank-"
+          f"{basis.shape[0]} basis: {mean_share:.4f}")
+    print("by module:")
+    for mod, v in sorted(by_module.items()):
+        print(f"  {mod}: {v['keys']} tensors, energy {v['energy']:.4f}, in our basis "
+              f"{v['in_span'] / max(v['energy'], 1e-12):.4f}")
+    print(f"layers changed: {len(by_layer)}")
+    for lay in sorted(by_layer):
+        v = by_layer[lay]
+        print(f"  layer {lay}: {v['keys']} tensors, energy {v['energy']:.4f}, in our basis "
+              f"{v['in_span'] / max(v['energy'], 1e-12):.4f}")
+    ft = summary["family_test"]
+    print(f"family test: cosine with the block the kernel can produce — min {ft['cosine_delta_with_family_block']['min']}, "
+          f"mean {ft['cosine_delta_with_family_block']['mean']}, max {ft['cosine_delta_with_family_block']['max']}")
+    print("alpha implied per module:", json.dumps(ft["alpha_implied_by_module"], ensure_ascii=False))
+    print("shared direction cosine with our basis:",
+          json.dumps(ft["cosine_of_shared_direction_with_our_basis"], ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
