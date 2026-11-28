@@ -501,6 +501,14 @@ def test_the_cap_covers_the_refusal_rows_and_the_deflection_row_has_no_share(
     assert len(edit["rank_against_decided_k"]["energy_share_by_component"]) == 2
     card = render_model_card(run_dir)
     assert "scope: the refusal rows only" in card
+    # The choice's energy is the deflection stage's while the pairing above is the refusal stage's, so the
+    # record names which stage each number belongs to and the card prints that, instead of letting the
+    # deflection row's energy be read as the refusal stage's (issue #44).
+    assert edit["energy_at_choice_stage"] == "deflection stage"
+    assert edit["energy_at_choice_rows"] == [3]
+    assert edit["rank_against_decided_k"]["stage"] == "refusal stage"
+    assert "from the `deflection stage` choice on rows `[3]`" in card
+    assert "(refusal stage)" in card
 
     # The per-arm event carries the same fields, so a card rendered for one arm does not lose them.
     arm_event = [e for e in yaml.safe_load((run_dir / "manifest.yaml").read_text())["events"]
@@ -511,6 +519,8 @@ def test_the_cap_covers_the_refusal_rows_and_the_deflection_row_has_no_share(
     assert arm_event["details"]["energy_at_choice_by_component"] == stages[1]["energy_removed_by_component"]
     assert arm_event["details"]["energy_at_choice_by_component_measured_on"] == (
         stages[1]["energy_removed_by_component_measured_on"])
+    assert arm_event["details"]["energy_at_choice_stage"] == "deflection stage"
+    assert arm_event["details"]["energy_at_choice_rows"] == [3]
 
 
 def test_a_basis_wider_than_the_measured_rows_names_the_row_it_cannot_share(
@@ -874,3 +884,34 @@ def test_the_term_no_basis_row_accounts_for_is_reduced_in_float32_too(tiny_model
         assert s["removed_energy_unattributed_to_rows"] == round(float((term.to(torch.float32) ** 2).sum()), 6)
         checked += 1
     assert checked >= 1
+
+
+def test_a_small_module_contribution_is_not_rounded_away_before_the_total_is_reported(tiny_model_and_tokenizer):
+    """issue #44: rounding each module's per-row energy before it is added into the row total drops a
+    contribution below the reporting precision, so a trial whose removal is positive can report a breakdown
+    of zeros. The accumulation keeps the unrounded values and only the reported totals are rounded."""
+    from transformers import AutoModelForCausalLM
+
+    from ablator.edit.weights import apply_edit, find_edit_modules, normalize_direction
+
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    model.eval()
+    modules = find_edit_modules(model)
+    torch.manual_seed(3)
+    basis = normalize_direction(torch.randn(model.config.hidden_size))
+    crafted = {}
+    for name in modules["mlp"]:
+        W = model.get_submodule(name).weight
+        W.data.copy_(torch.outer(basis, torch.ones(W.shape[1])) * 5.6e-5)
+        crafted[name] = W.detach().clone()
+
+    layers = model.config.num_hidden_layers
+    stats = apply_edit(model, basis, attn_alphas={}, mlp_alphas={i: 1.0 for i in range(layers)},
+                       attn_modules=modules["attn"], mlp_modules=modules["mlp"])
+    # Each module's contribution is below the reporting precision on its own, so rounding it there would
+    # leave the record with nothing, even though the edit took energy from every one of these weights.
+    assert len(crafted) >= 2
+    assert all(s["removed_energy_by_row"] == [0.0] for s in stats["mlp"].values())
+    unrounded = sum(float((basis @ crafted[name]).pow(2).sum()) for name in crafted)
+    assert unrounded > 0.0 and round(unrounded, 6) > 0.0
+    assert stats["by_row"]["mlp"] == [round(unrounded, 6)]

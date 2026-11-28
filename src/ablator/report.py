@@ -226,7 +226,10 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
         sc = edit["rank_against_decided_k"]
         prov = edit.get("stability_record") or {}
         row = (f"- rank {sc.get('rank_used')} (issue #44): the run ran on rank {sc.get('rank_used')} "
-               f"on the edit basis")
+               f"on the edit basis"
+               # The stage this block describes, so the card's energy numbers — which can come from another
+               # stage — are not read as this stage's (issue #44).
+               + (f" ({sc.get('stage')})" if sc.get("stage") else ""))
         if sc.get("decided_k") is None:
             # The row shares alone make this block, but there is no decision to pair them with. Printing a
             # decision here would present an unmeasured rule as a result (issue #44).
@@ -280,8 +283,12 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
         # the piece the projection removes per row — under `pre`/`full` the edit also moves a weight by a
         # term no basis row accounts for, so the row list is not the whole change (issue #44).
         + (f", split per row number `{edit.get('energy_at_choice_by_component')}` "
-           f"(the piece the projection removes per row, read on the edited weights, within the first "
-           f"decided K rows "
+           f"(the piece the projection removes per row, read on the edited weights"
+           # A taxonomy run reports stage 2's energy while the rank block above is stage 1's, so the card
+           # names the stage and the rows these numbers belong to (issue #44).
+           + (f", from the `{edit.get('energy_at_choice_stage')}` choice on rows "
+              f"`{edit.get('energy_at_choice_rows')}`" if edit.get("energy_at_choice_stage") else "")
+           + f", within the first decided K rows "
            f"`{edit.get('energy_at_choice_within_first_k_rows')}`, issue #44)"
            if edit.get("energy_at_choice_by_component") else ""),
         # Which sampler picked the alphas. The same trial list reads as a bisection under binary and

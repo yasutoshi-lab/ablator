@@ -259,8 +259,12 @@ def apply_edit(
                 # as zero or infinite, and an infinite value turns into a NaN once the trial normalizes the
                 # shares over the rows.
                 taken = float((left ** 2).sum()) * float((proj.to(torch.float32) ** 2).sum())
-                per_row.append(round(float(alpha) ** 2 * taken, 6))
-                stats["by_row"][kind][j] += per_row[-1]
+                # The value is kept unrounded while the modules of a kind add into the same row: rounding
+                # here would drop a small module's contribution before the total is read, so a trial whose
+                # removal is positive could report a breakdown of zeros.
+                value = float(alpha) ** 2 * taken
+                per_row.append(value)
+                stats["by_row"][kind][j] += value
             # Two terms move the weight and belong to no basis row: the base normalization under `pre`, and
             # the rescale `(1 - factor) * W_base` under `full`. They are recorded apart so the row list is
             # not read as the whole change this call made to the weight.
@@ -275,7 +279,7 @@ def apply_edit(
                 "gamma_corrected": gamma is not None,
                 "fro_before": float(W_orig.norm().item()),
                 "fro_after": float(W_new.norm().item()),
-                "removed_energy_by_row": per_row,
+                "removed_energy_by_row": [round(v, 6) for v in per_row],
                 "removed_energy_unattributed_to_rows": round(unattributed, 6),
             }
     stats["by_row"] = {kind: [round(v, 6) for v in totals] for kind, totals in stats["by_row"].items()}

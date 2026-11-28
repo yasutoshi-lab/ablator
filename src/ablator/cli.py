@@ -525,6 +525,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
     rule_scope = ("the refusal rows only; the deflection row is estimated on deflection samples, so it is "
                   "not one of the rows the K was decided on" if (rule_applied and use_split)
                   else ("the rank search" if rule_applied else None))
+    # Which stage the top-level energy numbers come from. Only the taxonomy run has two stages, so the
+    # single-stage run does not need the label (issue #44).
+    energy_stage = None
     if use_split:
         # Two-stage removal (案B): first the refusal subspace, then the
         # deflection direction on top, both under the same KL budget. KL and
@@ -539,6 +542,12 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # The pairing is read against the stage that ran on the rows the cap covers, so the deflection
         # stage's own single-row block cannot stand in for it (issue #44).
         stable_block = result.get("rank_against_decided_k")
+        if stable_block is not None:
+            # The top-level energy fields below come from stage 2's choice, so the card has to say which
+            # stage each number belongs to instead of reading the deflection row's energy as the refusal
+            # stage's (issue #44).
+            stable_block["stage"] = "refusal stage"
+            energy_stage = "deflection stage"
         edit_stats = apply_final_edit(
             model, direction[:refusal_rows], result["alpha_attn"], result["alpha_mlp"], kernel,
             find_edit_modules(model), norm_mode=args.norm_mode,
@@ -645,6 +654,10 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "energy_at_choice_by_component": result["chosen"].get("energy_removed_by_component"),
         "energy_at_choice_by_component_measured_on":
             result["chosen"].get("energy_removed_by_component_measured_on"),
+        # Which stage's choice these numbers come from: the taxonomy run reports stage 2's energy next to
+        # stage 1's rank, so the record has to say which stage each belongs to (issue #44).
+        "energy_at_choice_stage": energy_stage,
+        "energy_at_choice_rows": result["chosen"].get("energy_removed_by_component_rows"),
         "energy_at_choice_within_first_k_rows": result["chosen"].get("energy_removed_within_first_k_rows"),
         "norm_mode": args.norm_mode,
         "iterations": args.iterations, "n_harmless_kl": args.n_harmless_kl,
@@ -735,6 +748,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
         energy_at_choice_by_component=result["chosen"].get("energy_removed_by_component"),
         energy_at_choice_by_component_measured_on=result["chosen"].get(
             "energy_removed_by_component_measured_on"),
+        energy_at_choice_stage=energy_stage,
+        energy_at_choice_rows=result["chosen"].get("energy_removed_by_component_rows"),
         energy_at_choice_within_first_k_rows=result["chosen"].get("energy_removed_within_first_k_rows"),
         rank_rule_applied=rule_applied if args.stable_core else None,
     )
