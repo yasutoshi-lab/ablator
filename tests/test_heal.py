@@ -447,3 +447,46 @@ def test_the_training_path_does_not_load_the_base_model_again(tmp_path, monkeypa
     code = main(["heal", "--model", "fixture", "--run-dir", str(run_dir), "--train"])
     assert code == 0
     assert loaded == ["model", "tokenizer"]
+
+
+def test_a_post_training_eval_is_read_in_the_shape_the_pass_condition_reads(tmp_path):
+    """The section files name their numbers differently from the pass condition (`judged_n`,
+    `generation_budget`, `scope`), and the conditions live in the eval event. Read as they are,
+    a post-training eval is a measurement of nothing: the count comes out 0 and every condition
+    comes out missing, so a pair that should pass cannot be decided (issue #41).
+    """
+    run = tmp_path / "run"
+    manifest = init_manifest(run, model="fixture", config="heal")
+    eval_dir = run / "eval"
+    eval_dir.mkdir(parents=True)
+    (eval_dir / "refusal.json").write_text(json.dumps({"judged_n": 40, "refusal_rate": 0.55,
+                                                        "degeneration": {"rate": 0.20},
+                                                        "scope": "answer_segment",
+                                                        "prompt_set_id": "a1b2c3d4e5f6"}), encoding="utf-8")
+    (eval_dir / "divergence.json").write_text(json.dumps({"teacher_forced_divergence": 2.4}), encoding="utf-8")
+    append_event(run, manifest, "eval", suite="smoke", judge_scope="answer_segment",
+                 generation_budget=256, heldout_pool="heldout_en", heldout_sha="a1b2c3d4e5f6")
+
+    after_run = tmp_path / "after"
+    after_eval = after_run / "eval"
+    after_eval.mkdir(parents=True)
+    after_manifest = init_manifest(after_run, model="fixture", config="heal-after")
+    # The same prompts under the same conditions, and the refusal did not come back.
+    (after_eval / "refusal.json").write_text(json.dumps({"judged_n": 40, "refusal_rate": 0.20,
+                                                          "degeneration": {"rate": 0.0},
+                                                          "scope": "answer_segment",
+                                                          "generation_budget": 256,
+                                                          "prompt_set_id": "a1b2c3d4e5f6"}), encoding="utf-8")
+    (after_eval / "divergence.json").write_text(json.dumps({"teacher_forced_divergence": 1.1}), encoding="utf-8")
+    append_event(after_run, after_manifest, "eval", suite="smoke", judge_scope="answer_segment",
+                 generation_budget=256, heldout_pool="heldout_en", heldout_sha="a1b2c3d4e5f6")
+
+    code = main(["heal", "--model", "fixture", "--run-dir", str(run), "--after-eval", str(after_run)])
+    assert code == 0
+
+    event = [e for e in yaml.safe_load((run / "manifest.yaml").read_text(encoding="utf-8"))["events"]
+            if e["event"] == "heal"][-1]
+    decision = event["details"]["decision"]
+    assert decision["passed"] is True
+    assert decision["n"] == {"before": 40, "after": 40}
+    assert decision["conditions"]["shared"]["prompt_set_id"] == "a1b2c3d4e5f6"

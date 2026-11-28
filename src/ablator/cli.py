@@ -1027,7 +1027,13 @@ def cmd_heal(args: argparse.Namespace) -> int:
 
     decision = None
     if args.after_eval:
-        after = heal_mod.load_eval(Path(args.after_eval))
+        after_path = Path(args.after_eval)
+        # A post-training eval written into a run carries its conditions in that run's eval event;
+        # the file alone does not, and without them the pass cannot be established as the same
+        # measurement.
+        after_run = after_path if after_path.is_dir() else after_path.parent.parent
+        after_manifest = manifest_mod.load(after_run) if (after_run / manifest_mod.MANIFEST_NAME).exists() else None
+        after = heal_mod.load_eval(after_path, after_manifest)
         decision = heal_mod.heal_pass(before, after, m_tests=args.m_tests,
                                       tfd_threshold=args.tfd_threshold,
                                       degeneration_threshold=args.degeneration_threshold)
@@ -1548,8 +1554,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--batch-size", type=int, default=8)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--after-eval", default=None,
-                   help="the post-training evaluation to read the pass condition against. Without it the "
-                        "pass condition is not decided, only the trigger is")
+                   help="the post-training evaluation to read the pass condition against: a run directory "
+                        "(its eval sections and the conditions its own eval event recorded), or a single "
+                        "saved result. Without it the pass condition is not decided, only the trigger is")
     p.add_argument("--m-tests", type=int, default=1,
                    help="the number of comparisons the heal makes, which sets the corrected floor the "
                         "before/after difference is read against (issue #12)")
