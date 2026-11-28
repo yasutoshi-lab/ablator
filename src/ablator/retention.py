@@ -272,7 +272,7 @@ def cites_run(cited: str, run_dir: Path) -> bool:
     return parts == needle or parts[:len(needle)] == needle
 
 
-ATTEMPT_NAME = "-stopped"
+ATTEMPT_PREFIX = "attempt-"
 ATTEMPT_MARKER = "the attempt that the retention check stopped"
 
 
@@ -284,12 +284,12 @@ def is_stopped_attempt(report: Path) -> bool:
     made the retry of a stopped comparison refuse to rerun the run the attempt itself had written (issue
     #49).
     """
-    # The name alone cannot tell the two apart: a comparison that ran to the end with a tag ending in
-    # `-stopped` writes `cross-<tag>.md` and `cross-<tag>.json`, and a report whose name only happens to
-    # carry the word is a committed report. The writer marks an attempt inside the file — the JSON names the
-    # step the guard refused, the markdown says the committed comparison was not replaced — so the marker in
-    # the content is what decides (issue #49).
-    if ATTEMPT_NAME not in report.name:
+    # The name is read at its start, because a tag can end in the word: a comparison that ran to the end with
+    # tag `stopped` writes `cross-stopped.md`, and an attempt written under a suffix would land on the same
+    # path as that committed comparison and replace it. The attempt is written under its own prefix, and the
+    # writer marks it inside the file — the JSON names the step the guard refused, the markdown says the
+    # committed comparison was not replaced — so the marker in the content is what decides (issue #49).
+    if not report.name.startswith(ATTEMPT_PREFIX):
         return False
     try:
         text = report.read_text(encoding="utf-8", errors="replace")
@@ -318,6 +318,28 @@ def cited_by(run_dir: Path, reports_dir: Path) -> list[str]:
     return hits
 
 
+def recorded_measurements_missing(run_dir: Path) -> list[str]:
+    """The measurements this run recorded but no longer holds.
+
+    A report that cites the run dir cites the run's record as a whole, so the read is judged against what the
+    run said it wrote — the sections its events recorded, the paired audit it saved. A part the run never
+    recorded is not assumed: a run that never ran the harness has no per-item log (issue #49).
+    """
+    manifest = _read_manifest(run_dir) or {}
+    missing = []
+    for event in (manifest.get("events") or []):
+        details = event.get("details") or {}
+        for section in (details.get("sections") or []):
+            if not (run_dir / "eval" / f"{section}.json").exists():
+                missing.append(f"eval/{section}.json recorded by the {event.get('event')} event")
+        if details.get("paired_n") and not (run_dir / "eval" / "paired" / "pairs.jsonl").exists():
+            missing.append(f"eval/paired/pairs.jsonl recorded by the {event.get('event')} event")
+        if event.get("event") == "heal" and details.get("pairs") and \
+                not (run_dir / "heal" / "pairs.jsonl").exists():
+            missing.append("heal/pairs.jsonl recorded by the heal event")
+    return missing
+
+
 def check_readback(run_dir: Path, reports_dir: Path, repo_root: Path | None = None) -> str | None:
     """The sentence a read needs when a record a committed report cites cannot be read back, or None.
 
@@ -340,13 +362,25 @@ def check_readback(run_dir: Path, reports_dir: Path, repo_root: Path | None = No
     # The scan reads the committed reports, not the attempt an earlier comparison left behind: an aborted
     # attempt names the files it wrote, and a file it named that the run did not keep cannot make an otherwise
     # readable committed record refuse to render (issue #49).
-    gone = [f"{report.name}: {cited}" for report in sorted(Path(reports_dir).rglob("*"))
-            if report.is_file() and report.suffix in (".md", ".json", ".txt")
-            and not is_stopped_attempt(report)
-            for cited in cited_paths(report.read_text(encoding="utf-8", errors="replace"), run_dir)
-            if cites_run(cited, run_dir)
-            and not (citation_root(cited, repo_root, run_dir) / cited).exists()
-            and not reconstructible_inputs(cited, citation_root(cited, repo_root, run_dir), run_dir)]
+    gone = []
+    for report in sorted(Path(reports_dir).rglob("*")):
+        if not report.is_file() or report.suffix not in (".md", ".json", ".txt") or is_stopped_attempt(report):
+            continue
+        for cited in cited_paths(report.read_text(encoding="utf-8", errors="replace"), run_dir):
+            if not cites_run(cited, run_dir):
+                continue
+            root = citation_root(cited, repo_root, run_dir)
+            path = root / cited
+            if not path.exists():
+                if not reconstructible_inputs(cited, root, run_dir):
+                    gone.append(f"{report.name}: {cited}")
+                continue
+            # A citation that names the run dir names the run's record as a whole, so the reader needs the
+            # parts the run wrote: a section its event recorded whose file is gone leaves the card rendered
+            # without the measurement the report cites (issue #49).
+            if path.is_dir():
+                gone += [f"{report.name}: {cited} ({missed})"
+                         for missed in recorded_measurements_missing(path)]
     if gone:
         return f"cited record cannot be read back — {'; '.join(gone)} (issue #49)"
     if not (run_dir / "manifest.yaml").exists():
@@ -651,13 +685,15 @@ def generation_cost(run_dir: Path, tokenizer=None, cost_per_million_tokens: floa
         "mean_response_tokens": mean_tokens,
         "generation_budget": sorted(budgets) if len(budgets) > 1 else (sorted(budgets)[0] if budgets else None),
         # A pair record already holds both arms, so its measured total is the cost; a single arm's record is
-        # doubled to its measured mean. The token total is read as a sum only when both arms' token parts were
-        # measured, because half a pair measured in tokens cannot be reported as the whole pair (issue #49).
+        # doubled to its measured mean. With both arms present but one arm's token part not measured, the
+        # token total is left unmeasured: doubling the one arm's mean reports a generation the run never made,
+        # and on arms of different lengths that is not the pair the run cost (issue #49).
         "paired_response_chars": (sum(a["response_chars"] for a in measured) if len(arms_present) > 1 else
                                   (round(n * 2 * mean_chars, 4) if mean_chars is not None else None)),
         "paired_response_tokens": (sum(a["response_tokens"] for a in token_measured)
                                    if len(arms_present) > 1 and len(token_arms) == len(arms_present)
-                                   else (round(n * 2 * mean_tokens, 4) if mean_tokens is not None else None)),
+                                   else (round(n * 2 * mean_tokens, 4)
+                                         if len(arms_present) == 1 and mean_tokens is not None else None)),
     }
     if not measured:
         estimate["note"] = ("no generation record was kept in this run dir, so the paired cost cannot be "

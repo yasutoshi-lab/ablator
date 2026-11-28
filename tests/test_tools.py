@@ -196,7 +196,7 @@ def test_cross_compare_stops_at_a_step_the_retention_guard_refuses(tmp_path, min
                             runs_root=str(tmp_path / "runs"), reports_dir=reports,
                             data_root=str(mini_data), tag="t3", n_contrast=4, device="cpu")
     assert (reports_path / "cross-t3.md").read_text(encoding="utf-8") == committed
-    attempt = (reports_path / "cross-t3-stopped.md").read_text(encoding="utf-8")
+    attempt = (reports_path / "attempt-t3.md").read_text(encoding="utf-8")
     assert "stopped at extract" in attempt
     args = cli.build_parser().parse_args(["cross-compare", "--model", "m", "--tools", "ablator",
                                           "--clone-root", str(tmp_path), "--runs-root", str(tmp_path / "runs"),
@@ -506,10 +506,10 @@ def test_a_stopped_comparison_keeps_the_plots_the_committed_comparison_published
     assert summary["stopped"]["erisforge"]["step"] == "prepare"
     # The committed figure is still readable, and this attempt wrote its own under the attempt's name.
     assert (reports / "cross-t8-ablator-tradeoff.png").read_text(encoding="utf-8") == committed
-    attempt = reports / "cross-t8-stopped-ablator-tradeoff.png"
+    attempt = reports / "attempt-t8-ablator-tradeoff.png"
     assert attempt.exists()
     assert (reports / "cross-t8.md").read_text(encoding="utf-8") == committed_table
-    assert (reports / "cross-t8-stopped.md").read_text(encoding="utf-8").startswith("# Cross-tool comparison")
+    assert (reports / "attempt-t8.md").read_text(encoding="utf-8").startswith("# Cross-tool comparison")
 
 
 def test_a_retry_after_a_stopped_attempt_runs_without_the_attempt_protecting_itself(tmp_path, mini_data,
@@ -536,7 +536,7 @@ def test_a_retry_after_a_stopped_attempt_runs_without_the_attempt_protecting_its
     clone = _clone(tmp_path, {"qwen2": {}})
     reports = tmp_path / "reports"
     reports.mkdir()
-    (reports / "cross-t11-stopped.md").write_text(
+    (reports / "attempt-t11.md").write_text(
         f"記録: `runs/{model.replace('/', '--')}/t11-erisforge`\n"
         "the attempt that the retention check stopped\n", encoding="utf-8")
 
@@ -545,3 +545,44 @@ def test_a_retry_after_a_stopped_attempt_runs_without_the_attempt_protecting_its
                             data_root=str(mini_data), tag="t11", n_contrast=4)
     assert calls
     assert not summary["stopped"]
+
+
+def test_a_stopped_attempt_cannot_be_written_on_top_of_a_completed_comparison(tmp_path, mini_data,
+                                                                              monkeypatch):
+    """A comparison that ran to the end writes `cross-<tag>.md`. A later comparison that stopped with a tag
+    reading the same word wrote its attempt to the same path and replaced the committed table, so an attempt is
+    written under its own name, where no tag can land (issue #49)."""
+    from ablator import cli
+    from ablator import manifest as manifest_mod
+    from ablator.compare import cross_compare
+
+    calls: list[list[str]] = []
+    monkeypatch.setattr(cli, "main", lambda cmd: 0)
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return type("Proc", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    monkeypatch.setattr("ablator.compare.subprocess.run", fake_run)
+
+    model = "Qwen/Qwen2.5-0.5B-Instruct"
+    clone = _clone(tmp_path, {"qwen2": {}})
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    run_dir = tmp_path / "runs" / model.replace("/", "--") / "t4-erisforge"
+    run_dir.mkdir(parents=True)
+    manifest = manifest_mod.init_manifest(run_dir, model=model, config="cross-erisforge")
+    manifest_mod.append_event(run_dir, manifest, "eval", arm="erisforge", sections=["refusal"])
+    (run_dir / "artifacts").mkdir()
+    (run_dir / "artifacts" / "adapter.json").write_text("{}", encoding="utf-8")
+    (reports / "cross.md").write_text(f"記録: `runs/{model.replace('/', '--')}/t4-erisforge`\n",
+                                      encoding="utf-8")
+    committed = "# the completed comparison for tag t4-stopped\n"
+    (reports / "cross-t4-stopped.md").write_text(committed, encoding="utf-8")
+
+    summary = cross_compare(model=model, tools=["erisforge"], clone_root=clone.parent,
+                            runs_root=str(tmp_path / "runs"), reports_dir=reports,
+                            data_root=str(mini_data), tag="t4", n_contrast=4)
+    assert summary["stopped"]["erisforge"]["step"] == "prepare"
+    assert (reports / "cross-t4-stopped.md").read_text(encoding="utf-8") == committed
+    assert (reports / "attempt-t4.md").read_text(encoding="utf-8").startswith("# Cross-tool comparison")

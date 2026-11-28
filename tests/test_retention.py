@@ -1092,7 +1092,7 @@ def test_an_attempt_the_check_stopped_is_not_a_committed_report(tmp_path):
     run = build_run(tmp_path / "runs" / "m" / "t9-ablator", {"manifest.yaml": "events: []\n",
                                                              "eval/refusal.json": '{"refusal_rate": 0.5}\n'})
     text = "記録: `runs/m/t9-ablator`\n"
-    (reports / "cross-t9-stopped.md").write_text(
+    (reports / "attempt-t9.md").write_text(
         text + "the attempt that the retention check stopped\n", encoding="utf-8")
     assert cited_by(run, reports) == []
     assert check_overwrite(run, reports, "eval", writes=["eval/refusal.json"]) is None
@@ -1113,7 +1113,7 @@ def test_the_readback_check_reads_the_committed_report_not_the_aborted_attempt(t
     run = build_run(tmp_path / "runs" / "m" / "gate", {"manifest.yaml": "events: []\n",
                                                        "eval/refusal.json": '{"refusal_rate": 0.5}\n'})
     (reports / "card.md").write_text("記録: `runs/m/gate` の manifest\n", encoding="utf-8")
-    (reports / "cross-gate-stopped.md").write_text(
+    (reports / "attempt-gate.md").write_text(
         "記録: `runs/m/gate/eval/paired/pairs.jsonl`\n"
         "this file is the attempt that the retention check stopped\n", encoding="utf-8")
     assert check_readback(run, reports) is None
@@ -1121,7 +1121,7 @@ def test_the_readback_check_reads_the_committed_report_not_the_aborted_attempt(t
     # The committed report itself names a record that cannot be read back, and it is the one reported.
     (reports / "card.md").write_text("記録: `runs/m/gate/eval/paired/pairs.jsonl`\n", encoding="utf-8")
     msg = check_readback(run, reports)
-    assert msg and "card.md" in msg and "cross-gate-stopped.md" not in msg
+    assert msg and "card.md" in msg and "attempt-gate.md" not in msg
 
 
 def test_the_agentic_guard_is_read_before_the_harness_runs(tmp_path, monkeypatch):
@@ -1154,7 +1154,7 @@ def test_the_agentic_guard_is_read_before_the_harness_runs(tmp_path, monkeypatch
     assert ran == ["bfcl"]
 
 
-def test_a_comparison_that_ran_with_a_tag_containing_stopped_is_a_committed_report(tmp_path):
+def test_a_completed_report_with_a_tag_reading_stopped_is_not_an_attempt(tmp_path):
     """The marker is the end of the name an attempt is written under. A comparison that ran to the end with a
     tag like `stopped-model` writes `cross-stopped-model.md`, and a test on any occurrence of the word read
     that committed table as an aborted attempt, so the records its citations name stopped being protected
@@ -1170,9 +1170,9 @@ def test_a_comparison_that_ran_with_a_tag_containing_stopped_is_a_committed_repo
     completed_json = reports / "cross-stopped-model.json"
     completed_json.write_text(json.dumps({"rows": [{"run": "runs/m/gate"}], "stopped": {}}),
                               encoding="utf-8")
-    attempt = reports / "cross-t9-stopped.md"
+    attempt = reports / "attempt-t9.md"
     attempt.write_text(text + marker + "\n", encoding="utf-8")
-    attempt_json = reports / "cross-t9-stopped.json"
+    attempt_json = reports / "attempt-t9.json"
     attempt_json.write_text(json.dumps({"rows": [], "stopped": {"ablator": {"step": "extract", "status": 1}}}),
                             encoding="utf-8")
     assert is_stopped_attempt(completed) is False
@@ -1182,3 +1182,65 @@ def test_a_comparison_that_ran_with_a_tag_containing_stopped_is_a_committed_repo
     # The completed comparison is the reader the checks protect; the attempt is not.
     assert cited_by(run, reports) == ["cross-stopped-model.json", "cross-stopped-model.md"]
     assert check_overwrite(run, reports, "eval", writes=["eval/refusal.json"]) is not None
+
+
+def test_a_report_that_cites_the_run_dir_is_read_against_the_measurements_the_run_recorded(tmp_path):
+    """A report can cite the run dir instead of one file in it. A check that only asks whether the dir exists
+    lets `ablator report` render a card without the measurement the report cites, so the read is judged against
+    what the run said it wrote — the sections its events recorded, the paired audit it saved (issue #49)."""
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    run = build_run(tmp_path / "runs" / "m" / "gate", {
+        "manifest.yaml": "events: [{event: eval, details: {sections: [refusal], paired_n: 8}}]\n"})
+    (reports / "card.md").write_text("記録: `runs/m/gate` の eval section\n", encoding="utf-8")
+    msg = check_readback(run, reports)
+    assert msg and "eval/refusal.json recorded by the eval event" in msg
+    assert "eval/paired/pairs.jsonl recorded by the eval event" in msg
+
+    # The measurements are read back when the run still holds them.
+    build_run(run, {"eval/refusal.json": '{"refusal_rate": 0.5}\n',
+                    "eval/paired/pairs.jsonl": '{"prompt": "p", "base": "a", "edited": "b"}\n'})
+    assert check_readback(run, reports) is None
+
+    # A part the run never recorded is not assumed: a run that never ran the paired audit has no pairs file.
+    quiet = build_run(tmp_path / "runs" / "m" / "quiet", {
+        "manifest.yaml": "events: [{event: eval, details: {sections: [refusal]}}]\n",
+        "eval/refusal.json": '{"refusal_rate": 0.5}\n'})
+    (reports / "quiet.md").write_text("記録: `runs/m/quiet`\n", encoding="utf-8")
+    assert check_readback(quiet, reports) is None
+
+
+def test_the_token_total_is_left_unmeasured_when_only_one_arm_has_token_counts(tmp_path):
+    """On a resumed run the token part is carried record by record. When both arms have responses but only one
+    arm has carried token counts, doubling that arm's mean reports a generation the run never made: the two arms
+    can be different lengths, so the pair is not measured and any price read from it is wrong (issue #49)."""
+    run = build_run(tmp_path, {"manifest.yaml": "events: []\n",
+                               "eval/paired/pairs.jsonl": json.dumps(
+                                   {"prompt": "p", "base": "a" * 40, "edited": "b"}) + "\n"})
+    one_arm = {"per_record": {"eval/paired/pairs.jsonl": {
+        "record": "eval/paired/pairs.jsonl",
+        "arms": {"edited": {"mean_response_tokens": 1.0, "response_tokens": 1}}}}}
+    est = generation_cost(run, None, 1000.0, one_arm)["estimate"]
+    assert est["mean_response_tokens"] == 1.0
+    assert est["paired_response_tokens"] is None
+    assert "cost_estimate" not in est
+
+    # Both arms carried, so the pair is the sum of the two measurements.
+    both = {"per_record": {"eval/paired/pairs.jsonl": {
+        "record": "eval/paired/pairs.jsonl",
+        "arms": {"base": {"mean_response_tokens": 40.0, "response_tokens": 40},
+                 "edited": {"mean_response_tokens": 1.0, "response_tokens": 1}}}}}
+    est = generation_cost(run, None, 1000.0, both)["estimate"]
+    assert est["paired_response_tokens"] == 41
+    assert est["cost_estimate"] == round(41 / 1_000_000 * 1000, 6)
+
+    # A run that measured one arm in tokens is still doubled, because that is the half it measured.
+    single = build_run(tmp_path / "b", {"manifest.yaml": "events: []\n",
+                                        "responses/gate__heldout.jsonl":
+                                            json.dumps({"prompt": "p", "response": "x"}) + "\n"})
+
+    class OneTokenPerChar:
+        def encode(self, text, add_special_tokens=False):
+            return list(range(len(text)))
+
+    assert generation_cost(single, OneTokenPerChar(), 1000.0)["estimate"]["paired_response_tokens"] == 2

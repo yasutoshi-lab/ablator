@@ -23,7 +23,7 @@ from typing import Any
 from . import manifest as manifest_mod
 from .data import load_jsonl, sample, split_contrast_and_eval
 from .evaluate.refusal import rate_of
-from .retention import check_overwrite
+from .retention import ATTEMPT_PREFIX, check_overwrite
 
 
 def write_json_pool(prompts: list[str], path: Path) -> Path:
@@ -368,7 +368,7 @@ def cross_compare(
     # replace the committed comparison it was protecting, so the attempt is written under its own name. The
     # figures are named with the same stem: a comparison that stopped after one tool ran would otherwise
     # overwrite the plot the committed comparison published, while keeping its table (issue #49).
-    stem = f"cross-{tag}-stopped" if stopped else f"cross-{tag}"
+    stem = f"{ATTEMPT_PREFIX}{tag}" if stopped else f"cross-{tag}"
     rows = []
     for tool in tools:
         if tool in stopped:
