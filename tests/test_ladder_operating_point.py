@@ -8,6 +8,7 @@ difference, so the operating point is chosen from the decidable rows only.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -103,6 +104,11 @@ def test_ladder_records_the_floor_and_the_denominators_per_strength(tiny_model_a
     # name one, and both numbers recorded so the record says which was used (issue #12).
     assert record["m_tests"] == 3 and record["m_tests_requested"] is None
     assert record["post_norm_gains_applied"] is False and record["base_resolution"] == "the path as given"
+    # The inputs the curve is identified by: the direction file and its content hash, and the budget
+    # the rates were measured under (issue #8, #45).
+    assert record["direction"]["sha256"] == hashlib.sha256(direction.read_bytes()).hexdigest()
+    assert record["direction"]["rank"] == 1
+    assert record["budget"] == 8 and record["batch_size"] == 16
     for r in rows:
         assert r["n"] == 400 and r["judged_n_answer_segment"] == 399 and r["answer_segment_missing"] == 1
         assert r["floor"] is not None
