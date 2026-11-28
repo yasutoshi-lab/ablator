@@ -187,12 +187,67 @@ def test_cross_compare_stops_at_a_step_the_retention_guard_refuses(tmp_path, min
     row = summary["rows"][0]
     assert row["stopped_at"] == "extract"
     assert row.get("residual_refusal_rate") is None
-    assert "stopped at extract" in (tmp_path / "reports" / "cross-t3.md").read_text(encoding="utf-8")
+    # The comparison this run writes is itself a record a report cites: a run that was refused cannot replace
+    # the committed table it was protecting, so the attempt is written under its own name (issue #49).
+    committed = "# the committed comparison\n"
+    reports_path = tmp_path / "reports"
+    (reports_path / "cross-t3.md").write_text(committed, encoding="utf-8")
+    summary = cross_compare(model="m", tools=["ablator"], clone_root=str(tmp_path),
+                            runs_root=str(tmp_path / "runs"), reports_dir=reports,
+                            data_root=str(mini_data), tag="t3", n_contrast=4, device="cpu")
+    assert (reports_path / "cross-t3.md").read_text(encoding="utf-8") == committed
+    attempt = (reports_path / "cross-t3-stopped.md").read_text(encoding="utf-8")
+    assert "stopped at extract" in attempt
     args = cli.build_parser().parse_args(["cross-compare", "--model", "m", "--tools", "ablator",
                                           "--clone-root", str(tmp_path), "--runs-root", str(tmp_path / "runs"),
                                           "--reports-dir", reports, "--data-root", str(mini_data),
                                           "--tag", "t3"])
     assert cli.cmd_cross_compare(args) == 1
+
+
+def test_cross_compare_checks_the_cited_record_before_running_an_external_tool(tmp_path, mini_data, monkeypatch):
+    """An external tool writes its artifacts, and `prepare_eval_run` rewrites the manifest, so a rerun into a
+    cited run dir replaces the record a committed report reads before the eval step is ever reached. A check
+    read after the write cannot protect a record it already destroyed, so the check is read before the tool is
+    launched (issue #49)."""
+    from ablator import cli
+    from ablator import manifest as manifest_mod
+    from ablator.compare import cross_compare
+
+    calls: list[list[str]] = []
+    monkeypatch.setattr(cli, "main", lambda cmd: 0)
+
+    class Proc:
+        returncode, stdout, stderr = 0, "", ""
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return Proc()
+
+    monkeypatch.setattr("ablator.compare.subprocess.run", fake_run)
+
+    clone = _clone(tmp_path, {"qwen2": {}})
+    model = "Qwen/Qwen2.5-0.5B-Instruct"
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    run_dir = tmp_path / "runs" / model.replace("/", "--") / "t4-erisforge"
+    run_dir.mkdir(parents=True)
+    manifest = manifest_mod.init_manifest(run_dir, model=model, config="cross-erisforge")
+    manifest_mod.append_event(run_dir, manifest, "eval", arm="erisforge", sections=["refusal"])
+    (run_dir / "artifacts").mkdir()
+    (run_dir / "artifacts" / "adapter.json").write_text("{}", encoding="utf-8")
+    (reports / "cross.md").write_text(f"記録: `runs/{model.replace('/', '--')}/t4-erisforge`\n",
+                                      encoding="utf-8")
+
+    summary = cross_compare(model=model, tools=["erisforge"], clone_root=clone.parent,
+                            runs_root=str(tmp_path / "runs"), reports_dir=reports,
+                            data_root=str(mini_data), tag="t4")
+    # The tool never ran: the record it would have replaced is named before the tool is launched.
+    assert calls == []
+    assert summary["stopped"]["erisforge"]["step"] == "prepare"
+    events = manifest_mod.load(run_dir)["events"]
+    assert [e["event"] for e in events] == ["eval", "retention"]
+    assert events[-1]["status"] == "refused" and "manifest.yaml" in events[-1]["details"]["error"]
 
 
 def test_cross_compare_refuses_an_unsupported_tool_before_running(tmp_path, mini_data):

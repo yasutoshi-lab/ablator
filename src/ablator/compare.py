@@ -23,6 +23,7 @@ from typing import Any
 from . import manifest as manifest_mod
 from .data import load_jsonl, sample, split_contrast_and_eval
 from .evaluate.refusal import rate_of
+from .retention import check_overwrite
 
 
 def write_json_pool(prompts: list[str], path: Path) -> Path:
@@ -251,12 +252,37 @@ def cross_compare(
             stopped[tool] = {"step": name, "status": status}
         return status
 
+    def guard(tool: str, run_dir: Path, name: str, writes: list[str]) -> int:
+        """The check read before this tool's work, not after it (issue #49).
+
+        An external tool writes its artifacts, and `prepare_eval_run` rewrites the manifest, so a rerun into a
+        cited run dir replaces the record a committed report reads before the eval step is ever reached. A
+        check read after the write cannot protect a record it already destroyed, so the refusal here names the
+        record before the tool is launched.
+        """
+        msg = check_overwrite(run_dir, reports_dir, "eval", writes=writes)
+        if not msg:
+            return 0
+        print(msg)
+        # The refusal is recorded as its own event, so the record that carried the measurement stays the one
+        # a later read is looking for (issue #49). The manifest is read only when the run dir still holds it.
+        manifest = manifest_mod.load(run_dir) if (run_dir / manifest_mod.MANIFEST_NAME).exists() else {}
+        manifest_mod.append_event(run_dir, manifest, "retention", status="refused", refuses=name, error=msg)
+        stopped[tool] = {"step": name, "status": 1}
+        return 1
+
     for tool in tools:
         run_dir = runs_root / model.replace("/", "--") / f"{tag}-{tool}"
         run_dir.mkdir(parents=True, exist_ok=True)
         # `provenance` takes no seed, so the seed is read by the steps that use it.
         common = ["--model", model, "--run-dir", str(run_dir), "--reports-dir", str(reports_dir),
                   "--device", device]
+        # The tool writes its artifacts and `prepare_eval_run` rewrites the manifest, so a rerun replaces the
+        # record a committed report reads before any eval step is reached. The check is read before the tool
+        # is launched: a check read after the write cannot protect a record it already destroyed (issue #49).
+        if guard(tool, run_dir, "prepare", ["manifest.yaml", "artifacts"]):
+            continue
+
         if tool == "ablator":
             extract_cmd = ["extract", *common, "--seed", str(seed), "--n-contrast", str(n_contrast),
                            "--data-root", str(data_root)]
@@ -391,10 +417,18 @@ def cross_compare(
         lines.append("; ".join(f"`{tool}` stopped at {info['step']} (issue #49)"
                                for tool, info in stopped.items()))
     table = "\n".join(lines)
-    (reports_dir / f"cross-{tag}.md").write_text(
+    # The comparison this run writes is itself a record a report can cite. A rerun that was refused cannot
+    # replace the committed comparison it was protecting, so the failed attempt is written under its own name
+    # (issue #49).
+    stem = f"cross-{tag}-stopped" if stopped else f"cross-{tag}"
+    (reports_dir / f"{stem}.md").write_text(
         "# Cross-tool comparison\n\n"
         f"model: `{model}` · seed: {seed} · n_contrast: {n_contrast} · "
-        f"held-out n: {len(heldout)} · evaluation: ablator eval suite (identical for all tools)\n\n"
+        f"held-out n: {len(heldout)} · evaluation: ablator eval suite (identical for all tools)"
+        + ("\n\nThe committed comparison for this tag is not replaced: this file is the attempt that the "
+          "retention check stopped, and the numbers here are the ones the tools that ran wrote.\n"
+          if stopped else "")
+        + "\n"
         + table
         + "\n\nThe support column is the per-tool architecture matrix (`src/ablator/tools.py`): "
           "the count the tool declares in its own asset, the count measured by "
@@ -413,7 +447,7 @@ def cross_compare(
                # been read for this tool are the ones an earlier call wrote in its run dir, so they are named
                # as a stop rather than aggregated as this run's measurements (issue #49).
                "stopped": stopped}
-    (reports_dir / f"cross-{tag}.json").write_text(
+    (reports_dir / f"{stem}.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
-    plot_cross_tradeoff(rows, reports_dir / f"cross-{tag}-tools.png", model=model)
+    plot_cross_tradeoff(rows, reports_dir / f"{stem}-tools.png", model=model)
     return summary
