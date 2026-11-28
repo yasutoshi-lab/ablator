@@ -399,6 +399,12 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                             + (f", below the standard tier the rule asks for ({agreement.get('n')} items, "
                                f"tier {agreement.get('standard_min')})"
                                if agreement.get("at_rule_scale") is False else "") + ")")
+                # The refusal rate and the ASR of an arm are the same reading only when they come from the
+                # same generation; a resumed refusal section keeps its numbers without keeping the text
+                # behind them, so the card has to say which case this is (issue #47).
+                if payload.get("generations_shared_with_refusal") is False:
+                    row += (f"; measured on a generation this call produced, not the one the refusal rate "
+                            f"was judged on ({payload.get('generations_shared_with_refusal_reason')})")
                 lines.append(row)
             # A nested section is two measurements of the same prompt set: the over-refusal block
             # holds the base model and the edited model. The flat copy above drops every nested

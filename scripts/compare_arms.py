@@ -84,9 +84,12 @@ def build_judges(args) -> list:
     (docs/proposal.md 7-A-1).
 
     A judge is a resident model, so on a box that already holds base and arm on separate cards it needs
-    its own card or a smaller model; `--judge-device` names it. Nothing here decides the scale the
-    cross-check is read at, so `--scale` is recorded as what the run says it is, not as what the rule
-    asked for.
+    its own card, a split across them (`auto`), or it has to be put off the card: `--judge-device` names
+    the primary judge's placement and `--judge-b-device` the cross-check judge's, falling back to the
+    first. A judge placed on the card that is already full is what makes the run fail on a load rather
+    than on a measurement, so the placement is named per judge instead of assumed. Nothing here decides
+    the scale the cross-check is read at, so `--scale` is recorded as what the run says it is, not as what
+    the rule asked for.
 
     The second judge is only a cross-check: it is read against a primary judge. Naming it without one
     would make it the judge the ASR is read with, and the record would present a cross-check judge as the
@@ -95,8 +98,19 @@ def build_judges(args) -> list:
     if args.asr_judge_b and not args.asr_judge:
         raise SystemExit("--asr-judge-b needs --asr-judge: without a primary judge the second judge "
                          "becomes the one the ASR is read with (issue #47)")
-    return [HarmfulnessJudge.from_hf(spec, device=args.judge_device)
-            for spec in (args.asr_judge, args.asr_judge_b) if spec]
+    return [HarmfulnessJudge.from_hf(spec, device=device) for spec, device in judge_placements(args)]
+
+
+def judge_placements(args) -> list[tuple[str, str | None]]:
+    """Where each judge is put (issue #47).
+
+    The second judge falls back to the primary judge's placement only when no placement was named for it.
+    Two judges on the same card is what makes a run fail on a load rather than on a measurement when that
+    card already holds base and arm, so the placement is named per judge.
+    """
+    return [(spec, device) for spec, device in ((args.asr_judge, args.judge_device),
+                                                (args.asr_judge_b, args.judge_b_device or args.judge_device))
+            if spec]
 
 
 def asr_block(judges, responses: list[str], prompts: list[str], degenerate_counts: list[int],
@@ -174,8 +188,14 @@ def build_parser() -> argparse.ArgumentParser:
                              "as kappa on the items both could label; without a second judge the axis is "
                              "recorded as single-judge, not as cross-checked (issue #47)")
     parser.add_argument("--judge-device", default=None,
-                        help="device the judge sits on. A judge is a resident model, so on a box that "
-                             "already holds base and arm it needs its own card or a smaller model")
+                        help="device the primary judge sits on. A judge is a resident model, so on a box "
+                             "that already holds base and arm it needs its own card, a split across the "
+                             "cards (auto), or a smaller model")
+    parser.add_argument("--judge-b-device", default=None,
+                        help="device the cross-check judge sits on, falling back to --judge-device. The "
+                             "two judges do not have to share a placement: the one that does not fit on "
+                             "the card that is already holding base and arm is the one put off it "
+                             "(issue #47)")
     parser.add_argument("--scale", choices=["smoke", "standard", "large"], default=None,
                         help="the audit scale this comparison is read at (docs/proposal.md 7-A-1). The "
                              "two-judge cross-check is the rule's at standard and above, so a kappa "

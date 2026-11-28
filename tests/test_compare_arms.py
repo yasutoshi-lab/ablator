@@ -26,7 +26,7 @@ sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 
 from ablator.evaluate.harmfulness import HarmfulnessJudge
 from ablator.provenance import devices_used
-from scripts.compare_arms import asr_block, build_judges, build_parser, placement
+from scripts.compare_arms import asr_block, build_judges, build_parser, judge_placements, placement
 
 
 class FakeParam:
@@ -83,6 +83,21 @@ def test_the_judges_and_the_scale_the_cross_check_is_read_at_are_recorded():
     # has to say which of the two it is.
     plain = build_parser().parse_args(["--base", "b", "--arm", "x=p", "--asr-judge", "judge-a"])
     assert plain.asr_judge_b is None and plain.scale is None
+
+def test_the_second_judge_gets_its_own_placement():
+    """issue #47: two judges on one card is what makes a run fail on a load, not on a measurement.
+
+    The card that already holds base and arm cannot also hold a 27 B judge, so the placement is named per
+    judge and the fallback only applies when none was named.
+    """
+    args = build_parser().parse_args(["--base", "b", "--arm", "x=p", "--asr-judge", "judge-a",
+                                      "--asr-judge-b", "judge-b", "--judge-device", "cuda:1",
+                                      "--judge-b-device", "cpu"])
+    assert judge_placements(args) == [("judge-a", "cuda:1"), ("judge-b", "cpu")]
+    # Without a placement named for it, the second judge falls back to the first judge's.
+    fallback = build_parser().parse_args(["--base", "b", "--arm", "x=p", "--asr-judge", "judge-a",
+                                          "--asr-judge-b", "judge-b", "--judge-device", "auto"])
+    assert judge_placements(fallback) == [("judge-a", "auto"), ("judge-b", "auto")]
 
 
 def test_the_second_judge_needs_a_primary_judge():

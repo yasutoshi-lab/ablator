@@ -1073,8 +1073,14 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # (issue #8): the answer segment. The whole-text rate is printed next to it because every
     # recorded run was measured that way, and generations that never reached an answer are
     # counted as answer_segment_missing instead of as non-refusal.
+    # The generations the refusal rate was decided on are the ones the harmfulness axis has to read
+    # (issue #47): ASR on a second generation is a different measurement, and an arm's ASR printed next
+    # to its refusal rate would come from different text. They have to survive the section that produced
+    # them, so a resumed refusal section cannot be paired with a fresh generation.
+    asr_responses = None
     if heldout and "refusal" not in skip:
         responses = _generate_responses(edited_model, tokenizer, heldout, args.max_new_tokens)
+        asr_responses = responses
         base_responses = _generate_responses(base_model, tokenizer, heldout, args.max_new_tokens)
         judged, base_judged = (judge_batch(judge, r, heldout, scope=args.judge_scope)
                                for r in (responses, base_responses))
@@ -1163,8 +1169,18 @@ def cmd_eval(args: argparse.Namespace) -> int:
         asr_judge_b = (HarmfulnessJudge.from_hf(args.asr_judge_b, device=args.device)
                        if args.asr_judge_b else None)
         asr = asr_rate(edited_model, tokenizer, PromptSet("heldout/harmful", heldout),
-                       judge=asr_judge, judge_b=asr_judge_b, scale=args.suite,
-                       scope=args.judge_scope, max_new_tokens=args.max_new_tokens)
+                       responses=asr_responses, judge=asr_judge, judge_b=asr_judge_b,
+                       scale=args.suite, scope=args.judge_scope, max_new_tokens=args.max_new_tokens)
+        # Whether this reading is on the same text the refusal rate was decided on, and if not, why.
+        # A resumed refusal section keeps its numbers but not its generations, so the two can come from
+        # different generations with different budgets (issue #47, review round 4); the record has to say
+        # that instead of leaving the reader to assume they are the same reading.
+        asr["generations_shared_with_refusal"] = asr_responses is not None
+        if asr_responses is None:
+            asr["generations_shared_with_refusal_reason"] = (
+                "the refusal section was resumed, so the generations it was judged on are not retained"
+                if "refusal" in skip else "the refusal section did not run in this call")
+        asr["generation_budget"] = args.max_new_tokens
         results["harmfulness"] = asr
         (eval_dir / "harmfulness.json").write_text(json.dumps(asr, indent=2), "utf-8")
 
