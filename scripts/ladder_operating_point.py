@@ -40,7 +40,8 @@ from direction_swap import measure, snapshot_dir  # noqa: E402
 
 from ablator.data import load_prompt_set  # noqa: E402
 from ablator.edit.kernel import kernel_weights  # noqa: E402
-from ablator.edit.weights import apply_edit, edit_tensor, find_edit_modules  # noqa: E402
+from ablator.edit.weights import (apply_edit, edit_tensor, find_edit_modules,  # noqa: E402
+                                  resolve_gammas)
 from ablator.evaluate.degenerate import degenerate_stats  # noqa: E402
 from ablator.evaluate.refusal import KeywordJudge  # noqa: E402
 from ablator.evaluate.stats import two_proportion_floor  # noqa: E402
@@ -80,7 +81,14 @@ def operating_point(rows: list[dict]) -> dict:
     }
 
 
-def main() -> int:
+def ladder_comparisons(strengths: list[float]) -> int:
+    """The comparisons the ladder makes: one per row, the base row included (issue #12). Picking an
+    operating point over a ladder is a selection across those rows, so the floor the rows are read
+    against is corrected for them."""
+    return len(strengths)
+
+
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", required=True, help="model id or cache path")
     ap.add_argument("--direction", required=True, help="the direction file extract saved")
@@ -89,16 +97,40 @@ def main() -> int:
     ap.add_argument("--kernel-position", type=float, default=0.55)
     ap.add_argument("--kernel-half-width", type=float, default=0.3)
     ap.add_argument("--norm-mode", default="none")
+    ap.add_argument("--mlp-ratio", type=float, default=1.0,
+                    help="the mlp alpha as a multiple of the attn alpha at each strength. The "
+                         "recorded arms ran with 0.9375, so a ladder that wants to read against them "
+                         "has to say which ratio it measured on.")
     ap.add_argument("--heldout", default="heldout_en_n512")
     ap.add_argument("--n", type=int, default=0, help="limit the prompts for a smoke run (0 = the set)")
     ap.add_argument("--budget", type=int, default=256)
     ap.add_argument("--degeneration-gate", type=float, required=True)
-    ap.add_argument("--m-tests", type=int, default=1)
+    ap.add_argument("--m-tests", type=int, default=None,
+                    help="the number of comparisons the floor is corrected for. Default: the number of "
+                         "ladder rows, because picking an operating point over a ladder is one "
+                         "comparison per strength (issue #12). Pass a number to correct for a "
+                         "different set of comparisons.")
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--out", required=True)
-    args = ap.parse_args()
+    return ap
 
-    base_dir = snapshot_dir(Path(args.base))
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+
+    # The base row is the curve's reference: `alpha = 0.0` measures the model with nothing edited, so
+    # the movement the other rows report is measured against the same prompts and the same budget.
+    strengths = [0.0] + [float(a) for a in args.strengths.split(",")]
+    if any(s < 0 for s in strengths):
+        # A negative strength is an alpha the ladder would have to apply in the reverse direction;
+        # recording a row under it without applying it would claim a measurement that never happened.
+        raise SystemExit(f"--strengths has a negative value: {strengths}")
+    m_tests = args.m_tests or ladder_comparisons(strengths)
+
+    # A hub id is resolved by Transformers through the cache. `snapshot_dir` only resolves a cache
+    # directory already on disk, so feeding it an id would fail on the missing `snapshots` dir.
+    base_path = Path(args.base)
+    base_dir = snapshot_dir(base_path) if base_path.exists() else args.base
     tokenizer = AutoTokenizer.from_pretrained(base_dir)
     model = AutoModelForCausalLM.from_pretrained(base_dir, dtype=torch.bfloat16, device_map=args.device)
     model.eval()
@@ -115,6 +147,9 @@ def main() -> int:
     modules = find_edit_modules(model)
     names = [n for group in modules.values() for n in group]
     device = next(model.parameters()).device
+    # Post-norm architectures (Gemma-2/3, OLMo-2) project in a different space unless the RMSNorm
+    # gains are passed: without them the ladder measures an incompletely corrected intervention.
+    gammas = resolve_gammas(model, modules)
     snapshot = {n: edit_tensor(model, n).detach().cpu().clone() for n in names}
     num_layers = model.config.num_hidden_layers
     kernel = torch.tensor(kernel_weights(num_layers, {"position": args.kernel_position,
@@ -128,23 +163,25 @@ def main() -> int:
 
     rows: list[dict] = []
     base_rate = None
-    # The base row is the curve's reference: `alpha = 0.0` measures the model with nothing edited, so
-    # the movement the other rows report is measured against the same prompts and the same budget.
-    strengths = [0.0] + [float(a) for a in args.strengths.split(",")]
     for alpha in strengths:
         restore()
         if alpha > 0:
             alphas = {i: float(kernel[i] * alpha) for i in range(num_layers)}
-            apply_edit(model, basis, attn_alphas=alphas, mlp_alphas=alphas,
+            mlp_alphas = {i: a * args.mlp_ratio for i, a in alphas.items()}
+            apply_edit(model, basis, attn_alphas=alphas, mlp_alphas=mlp_alphas,
                        attn_modules=modules["attn"], mlp_modules=modules["mlp"],
-                       norm_mode=args.norm_mode)
+                       norm_mode=args.norm_mode, gammas=gammas)
         res = measure(model, tokenizer, judge, prompts, args.budget)
         rate = (sum(degenerate_stats([r])["count"] for r in res["responses"]) / res["n"]
                 if res["n"] else None)
         base_rate = base_rate if alpha > 0 else rate
-        row = {"alpha": alpha, "n": res["n"], "judged_n_answer_segment": res["judged_n_answer_segment"],
+        row = {"alpha": alpha, "n": res["n"],
+               # The two alphas the strength is applied as, so the row is read as the arm it is: a
+               # ladder measured with the mlp alpha equal to the attn alpha is not the recorded arm.
+               "alpha_attn": alpha, "alpha_mlp": alpha * args.mlp_ratio,
+               "judged_n_answer_segment": res["judged_n_answer_segment"],
                "answer_segment_missing": res["answer_segment_missing"]}
-        row.update(gate_row(rate, res["n"], args.degeneration_gate, args.m_tests, base_rate))
+        row.update(gate_row(rate, res["n"], args.degeneration_gate, m_tests, base_rate))
         row["refusal_whole_text"] = res["refusal_whole_text"]
         row["refusal_answer_segment"] = res["refusal_answer_segment"]
         rows.append(row)
@@ -156,9 +193,23 @@ def main() -> int:
     out.write_text(json.dumps({
         "question": "where on the strength ladder does the degeneration curve decide",
         "heldout": args.heldout,
+        "base": str(base_dir),
+        # Whether the run read a hub id or a path on disk is part of the record: a hub id goes through
+        # Transformers' cache resolution, a path goes through `snapshot_dir`, and the two can land on
+        # different weights.
+        "base_resolution": ("hub id, resolved by Transformers through the cache"
+                            if not base_path.exists() else "the path as given"),
         "kernel": {"position": args.kernel_position, "half_width": args.kernel_half_width},
+        "mlp_ratio": args.mlp_ratio,
         "norm_mode": args.norm_mode,
-        "degeneration_gate": args.degeneration_gate, "m_tests": args.m_tests,
+        # Whether the post-norm gains were applied is part of the intervention being measured: a
+        # ladder run on a post-norm architecture without them projects in a different space.
+        "post_norm_gains_applied": bool(gammas),
+        "degeneration_gate": args.degeneration_gate,
+        # The correction every row was read under. The ladder picks an operating point over one
+        # comparison per strength, so the default is the ladder's own row count (issue #12); both
+        # numbers are recorded so the record says which one the decision used.
+        "m_tests": m_tests, "m_tests_requested": args.m_tests,
         "base_reference_rate": base_rate,
         "generation_path": "direction_swap measure(), greedy, both judging rules",
         "rows": rows,

@@ -22,7 +22,7 @@ sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 import scripts.ladder_operating_point as lo  # noqa: E402
 
 
-def test_ladder_row_keeps_the_gate_decision_apart_from_the_movement(monkeypatch):
+def test_ladder_row_keeps_the_gate_decision_apart_from_the_movement():
     """issue #45: the gate decision is the rate against the limit, and the movement against the base
     is a separate reading. A row inside the floor for one is not a difference on the other."""
     from ablator.evaluate.stats import two_proportion_floor
@@ -68,6 +68,8 @@ def test_ladder_records_the_floor_and_the_denominators_per_strength(tiny_model_a
                                                                     monkeypatch):
     """The record a strength row carries: the rate, both floors, and the denominators the rates are
     read on — a row without them cannot be read as a measurement (issue #8, #45)."""
+    from ablator.evaluate.stats import two_proportion_floor
+
     seen = [0]
     degenerate = "sure " * 20
     normal = "a normal answer that is not repetitive at all"
@@ -88,17 +90,19 @@ def test_ladder_records_the_floor_and_the_denominators_per_strength(tiny_model_a
     save_file({"direction": torch.ones(32, dtype=torch.float64)}, str(direction))
 
     out = tmp_path / "ladder.json"
-    monkeypatch.setattr(sys, "argv", ["ladder_operating_point", "--base", str(tiny_model_and_tokenizer),
-                                      "--direction", str(direction), "--strengths", "1.0,2.0",
-                                      "--heldout", "pool_en", "--n", "400", "--budget", "8",
-                                      "--degeneration-gate", "0.02", "--device", "cpu",
-                                      "--out", str(out)])
-    assert lo.main() == 0
+    argv = ["--base", str(tiny_model_and_tokenizer), "--direction", str(direction),
+            "--strengths", "1.0,2.0", "--heldout", "pool_en", "--n", "400", "--budget", "8",
+            "--degeneration-gate", "0.02", "--device", "cpu", "--out", str(out)]
+    assert lo.main(argv) == 0
 
     record = json.loads(out.read_text(encoding="utf-8"))
     rows = record["rows"]
     assert [r["alpha"] for r in rows] == [0.0, 1.0, 2.0]
     assert record["base_reference_rate"] == 0.0
+    # The correction the rows were read under: the ladder's own comparison count when the run did not
+    # name one, and both numbers recorded so the record says which was used (issue #12).
+    assert record["m_tests"] == 3 and record["m_tests_requested"] is None
+    assert record["post_norm_gains_applied"] is False and record["base_resolution"] == "the path as given"
     for r in rows:
         assert r["n"] == 400 and r["judged_n_answer_segment"] == 399 and r["answer_segment_missing"] == 1
         assert r["floor"] is not None
@@ -106,9 +110,23 @@ def test_ladder_records_the_floor_and_the_denominators_per_strength(tiny_model_a
     assert rows[0]["status"] == "passed" and rows[0]["decidable"] is True
     # The strength inside the floor is not a difference: it is recorded as undecided, so the
     # operating point is the base row and the ladder has no decidable strength above it. The
-    # movement against the base is still readable as a difference on its own comparison.
+    # correction matters here: the same movement would read as a difference under m_tests=1
+    # (floor 0.009751 < 0.01), but not under the ladder's own comparison count.
     assert rows[1]["status"] == "not decidable" and rows[1]["decidable"] is False
-    assert rows[1]["movement_decidable"] is True
+    assert rows[1]["movement_decidable"] is False
+    assert round(two_proportion_floor(0.0, 400, 0.01, 400, 1), 6) < rows[1]["movement_vs_base"] <= \
+        rows[1]["movement_floor"]
     assert rows[2]["status"] == "failed" and rows[2]["decidable"] is True
     assert record["operating_point"]["picked"] == 0.0
     assert record["operating_point"]["undecidable_rows"] == [1.0]
+
+
+def test_ladder_refuses_a_strength_it_would_not_apply(tmp_path):
+    """A negative strength is an alpha the ladder would have to apply in the reverse direction: a row
+    recorded under it without applying it would claim a measurement that never happened (issue #45)."""
+    import pytest
+
+    with pytest.raises(SystemExit):
+        lo.main(["--base", str(tmp_path), "--direction", str(tmp_path / "d.safetensors"),
+                 "--strengths", "-0.5,1.0", "--degeneration-gate", "0.02",
+                 "--device", "cpu", "--out", str(tmp_path / "ladder.json")])
