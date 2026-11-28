@@ -1496,8 +1496,11 @@ def cmd_capability(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
     # The per-item logs the paired test reads are written under this run dir, so a rerun here replaces the
-    # record a committed report cites. Same check as the eval and edit paths (issue #49).
-    guard = _retention_guard(args, run_dir, "capability", write_dir="eval/capability")
+    # record a committed report cites. The summary is a record of its own, so it is named as a write apart
+    # from the logs: a run that kept the summary and lost its logs still has the record the report reads
+    # (issue #49). Same check as the eval and edit paths.
+    guard = _retention_guard(args, run_dir, "capability",
+                             writes=["eval/capability/capability.json"], write_dir="eval/capability")
     if guard:
         return _refuse(args, run_dir, manifest, "capability", guard)
     eval_dir = run_dir / "eval" / "capability"

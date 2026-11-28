@@ -372,13 +372,15 @@ def check_overwrite(run_dir: Path, reports_dir: Path, event: str, arm: str | Non
                            " written under no arm name"))
     elif writes and held:
         # The event is the record that carries the numbers the report read. A section file can be reclaimed
-        # while the event survives, so recomputing a section the event recorded writes a measurement that is
-        # not the one the report read. A section the event never recorded is being added to the record, so
+        # while the event survives, so recomputing a section an eval event recorded writes a measurement that
+        # is not the one the report read. A section no eval event recorded is being added to the record, so
         # nothing the report read is replaced — that is the run completed later with a judge it did not have
-        # (issue #49). When the caller names no sections, every write is read as the recorded measurement.
-        recorded_sections = (events[-1].get("details") or {}).get("sections") if events else None
+        # (issue #49). The history is read across the run's eval events: a fully resumed call records no
+        # section, so reading only the last event would let a later recomputation replace an earlier
+        # measurement. When the caller names no sections, every write is read as the recorded measurement.
+        recorded_sections = {s for e in events for s in ((e.get("details") or {}).get("sections") or [])}
         candidates = list(sections) if sections else list(writes or [])
-        hits = candidates if recorded_sections is None else [c for c in candidates if c in recorded_sections]
+        hits = candidates if not recorded_sections else [c for c in candidates if c in recorded_sections]
         if hits:
             arm_of_record = held[0]["arm"]
             replaced.append(f"the recorded {event} measurement"

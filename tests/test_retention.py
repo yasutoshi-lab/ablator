@@ -142,6 +142,39 @@ def test_a_recomputed_section_replaces_the_record_the_report_read_even_when_its_
                            sections=["harmfulness"]) is None
     assert "for section refusal" in check_overwrite(named, reports, "eval", "gate",
                                                     writes=["eval/refusal.json"], sections=["refusal"])
+    # The sections a run recorded stay protected across its eval history: a fully resumed call records no
+    # section, so reading only the last event would let a later recomputation replace the earlier measurement.
+    history = build_run(tmp_path / "runs" / "m" / "history", {"manifest.yaml": "events: []\n"})
+    history_manifest = manifest_mod.load(history)
+    manifest_mod.append_event(history, history_manifest, "eval", arm="gate", sections=["refusal"])
+    manifest_mod.append_event(history, history_manifest, "eval", arm="gate", sections=[])
+    (reports / "history.md").write_text("記録: `runs/m/history`\n", encoding="utf-8")
+    assert "for section refusal" in check_overwrite(history, reports, "eval", "gate",
+                                                     writes=["eval/refusal.json"], sections=["refusal"])
+    assert check_overwrite(history, reports, "eval", "gate", writes=["eval/harmfulness.json"],
+                           sections=["harmfulness"]) is None
+
+
+def test_the_capability_summary_is_guarded_apart_from_its_logs(tmp_path):
+    """A run can keep the summary and lose the logs, so the summary has to be protected on its own."""
+    from ablator import cli
+
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    run = build_run(tmp_path / "runs" / "m" / "gate", {"manifest.yaml": "events: []\n",
+                                                        "eval/capability/capability.json": "{}"})
+    (reports / "card.md").write_text("記録: `runs/m/gate`\n", encoding="utf-8")
+    args = cli.build_parser().parse_args(["capability", "--model", "m", "--run-dir", str(run),
+                                          "--reports-dir", str(reports)])
+    guard = cli._retention_guard(args, run, "capability",
+                                 writes=["eval/capability/capability.json"], write_dir="eval/capability")
+    assert guard and "eval/capability/capability.json" in guard
+    # With nothing recorded yet, the call writes the record instead of replacing it.
+    fresh = build_run(tmp_path / "runs" / "m" / "freshcap", {"manifest.yaml": "events: []\n"})
+    (reports / "freshcap.md").write_text("記録: `runs/m/freshcap`\n", encoding="utf-8")
+    assert cli._retention_guard(args, fresh, "capability",
+                                writes=["eval/capability/capability.json"],
+                                write_dir="eval/capability") is None
     # A run that recorded nothing yet is not read as broken: the call writes the record instead of replacing
     # it, and the measurement the report read is still the one on disk.
     first = build_run(tmp_path / "runs" / "m" / "fresh", {"manifest.yaml": "events: []\n"})
