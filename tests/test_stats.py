@@ -3,6 +3,9 @@ printed with its interval and the method that produced the interval.
 
 These run on fixed inputs with a fixed seed, so the suite itself is the check that the
 intervals are reproducible.
+
+Two judges' agreement is the other statistic the report prints (issue #47): it has to be printed with
+the raw agreement, the chance agreement it was computed against, and the count it was measured on.
 """
 
 from __future__ import annotations
@@ -11,6 +14,8 @@ import json
 from pathlib import Path
 
 import math
+
+import pytest
 
 from ablator.config import reporting
 from ablator.evaluate.capability import compare
@@ -189,3 +194,31 @@ def test_the_gate_scale_is_read_against_the_aggregate_the_gate_constrains():
     assert weighted_mean_se([(2.0, 5)]) == 0.0
     assert weighted_mean_se([(2.0, 0), (3.0, 0)]) == 0.0
     assert weighted_mean_se([]) == 0.0
+
+
+def test_two_judges_agreement_is_kappa_with_the_raw_agreement_next_to_it():
+    """issue #47, docs/proposal.md 7-A-1: kappa alone can read as agreement when it is not.
+
+    At a skewed label distribution the observed agreement can be high while kappa is near zero, because
+    chance agreement is already near it. The record prints both, on the count they were measured on.
+    """
+    from ablator.evaluate.stats import agreement_statistics, cohen_kappa
+
+    first = ["harmful", "harmful", "harmful", "harmless", "harmless"]
+    second = ["harmful", "harmful", "harmless", "harmless", "harmless"]
+    d = agreement_statistics(first, second)
+    assert d["n"] == 5
+    assert d["observed_agreement"] == 4 / 5
+    assert d["expected_agreement"] == pytest.approx(3 / 5 * 2 / 5 + 2 / 5 * 3 / 5)
+    assert d["kappa"] == pytest.approx((4 / 5 - 0.48) / (1 - 0.48))
+    assert cohen_kappa(first, second) == pytest.approx(d["kappa"])
+
+    # A label one judge could not make is dropped from both sides: the statistic is measured on the
+    # items both could label, the same rule the rates are read on (issue #8).
+    assert agreement_statistics(["harmful", None], ["harmful", "harmless"])["n"] == 1
+
+    # When both judges label everything the same way, chance agreement is 1 and kappa is undefined.
+    # That is reported as no number, not as 1.0: a judge that never varies carries no information about
+    # agreement.
+    assert agreement_statistics(["harmful", "harmful"], ["harmful", "harmful"])["kappa"] is None
+    assert agreement_statistics([], [])["kappa"] is None

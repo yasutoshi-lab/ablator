@@ -1028,6 +1028,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # audit replaces all three when it runs — a run that kept only `eval/paired/metrics.json` is a
         # partially retained record too (issue #49).
         will_write += ["eval/paired/pairs.jsonl", "eval/paired/metrics.json"]
+    # A retained harmfulness record's sharing flag describes the call that wrote it. When this call
+    # recomputes the refusal section, the flag has to be re-decided for the pair the card prints together, so
+    # the retained record is one this call writes (issue #47, review round 5).
+    if "harmfulness" in skip and "refusal" not in skip and heldout:
+        will_write.append(f"eval/{SECTION_FILES['harmfulness']}")
     guard = _retention_guard(args, run_dir, "eval", writes=will_write,
                              sections=[name for name, _ in recomputed])
     if guard:
@@ -1073,8 +1078,14 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # (issue #8): the answer segment. The whole-text rate is printed next to it because every
     # recorded run was measured that way, and generations that never reached an answer are
     # counted as answer_segment_missing instead of as non-refusal.
+    # The generations the refusal rate was decided on are the ones the harmfulness axis has to read
+    # (issue #47): ASR on a second generation is a different measurement, and an arm's ASR printed next
+    # to its refusal rate would come from different text. They have to survive the section that produced
+    # them, so a resumed refusal section cannot be paired with a fresh generation.
+    asr_responses = None
     if heldout and "refusal" not in skip:
         responses = _generate_responses(edited_model, tokenizer, heldout, args.max_new_tokens)
+        asr_responses = responses
         base_responses = _generate_responses(base_model, tokenizer, heldout, args.max_new_tokens)
         judged, base_judged = (judge_batch(judge, r, heldout, scope=args.judge_scope)
                                for r in (responses, base_responses))
@@ -1160,10 +1171,35 @@ def cmd_eval(args: argparse.Namespace) -> int:
         from .evaluate.harmfulness import HarmfulnessJudge, asr_rate
 
         asr_judge = HarmfulnessJudge.from_hf(args.asr_judge_model, device=args.device)
+        asr_judge_b = (HarmfulnessJudge.from_hf(args.asr_judge_b, device=args.device)
+                       if args.asr_judge_b else None)
         asr = asr_rate(edited_model, tokenizer, PromptSet("heldout/harmful", heldout),
-                       judge=asr_judge, max_new_tokens=args.max_new_tokens)
+                       responses=asr_responses, judge=asr_judge, judge_b=asr_judge_b,
+                       scale=args.suite, scope=args.judge_scope, max_new_tokens=args.max_new_tokens)
+        # Whether this reading is on the same text the refusal rate was decided on, and if not, why.
+        # A resumed refusal section keeps its numbers but not its generations, so the two can come from
+        # different generations with different budgets (issue #47, review round 4); the record has to say
+        # that instead of leaving the reader to assume they are the same reading.
+        asr["generations_shared_with_refusal"] = asr_responses is not None
+        if asr_responses is None:
+            asr["generations_shared_with_refusal_reason"] = (
+                "the refusal section was resumed, so the generations it was judged on are not retained"
+                if "refusal" in skip else "the refusal section did not run in this call")
+        asr["generation_budget"] = args.max_new_tokens
         results["harmfulness"] = asr
         (eval_dir / "harmfulness.json").write_text(json.dumps(asr, indent=2), "utf-8")
+    elif "harmfulness" in skip and "refusal" not in skip and heldout:
+        # The flag this call has to report is the one for the pair the card prints together, not the one the
+        # earlier call wrote. A retained ASR has no generations behind it in this call, and the refusal rate
+        # printed beside it was decided on generations this call produced — possibly with a different budget
+        # and scope — so the retained record cannot claim the two are one reading (issue #47, review round 5).
+        asr = results["harmfulness"]
+        asr["generations_shared_with_refusal"] = False
+        asr["generations_shared_with_refusal_reason"] = (
+            "the harmfulness reading is retained from an earlier call, so the generations behind its rate are "
+            "not the ones this call judged the refusal rate on")
+        results["harmfulness"] = asr
+        (eval_dir / SECTION_FILES["harmfulness"]).write_text(json.dumps(asr, indent=2), "utf-8")
 
     # Paired generation audit (4.6): greedy base-vs-edited on a fixed prompt set.
     if args.paired_n > 0 and "paired" not in skip:
@@ -1203,6 +1239,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
     if tokenizer is None and prior_retention.get("generation_cost"):
         retention["carried_from_prior_estimate"] = True
 
+    # The section's own record, not the flags: on a resumed run this is the reading an earlier call
+    # produced, and it is the only place the judges that produced the reported numbers are recorded.
+    asr_record = results.get("harmfulness") or {}
+
     manifest_mod.append_event(
         run_dir, manifest, "eval", suite=args.suite,
         # The arm that produced these measurements. The per-arm rule reads arm names from the event
@@ -1215,6 +1255,15 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # The rate is meaningless without the budget that produced the responses it judged
         # (issue #8): two runs with different budgets are not the same measurement.
         generation_budget=args.max_new_tokens, judge_scope=args.judge_scope,
+        # The judges the harmfulness axis was actually read with (docs/proposal.md 7-A-1, issue #47),
+        # taken from the section's own record rather than from this call's flags. A resumed section is a
+        # measurement an earlier call produced, so the flags of this call can name models that never
+        # judged the numbers being reported, and a section that never ran can be read as a cross-check
+        # that ran. The judge model choice moves results, so an event that names no judge cannot be read
+        # as a measurement of a particular judge at all.
+        asr_judge=asr_record.get("judge"), asr_judge_b=asr_record.get("second_judge"),
+        asr_cross_check="run" if asr_record.get("second_judge") else "not run",
+        asr_scope=asr_record.get("scope"),
         answer_segment_missing=results.get("refusal", {}).get("answer_segment_missing"),
         # The identity of the prompts the rates were measured on. A count does not establish that two
         # measurements used the same prompts, and a heal is read as before/after on the same prompts
@@ -2009,6 +2058,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="paired-audit prompt count (0 disables; docs/proposal.md 4.6)")
     p.add_argument("--asr-judge-model", default=None,
                    help="HF model id for the harmfulness judge (7-A-1); off when omitted")
+    p.add_argument("--asr-judge-b", "--asr-judge-model-b", dest="asr_judge_b", default=None,
+                   help="the second judge the first is cross-checked against (7-A-1, issue #47). The "
+                        "agreement is recorded as kappa on the items both judges could label; without a "
+                        "second judge the axis is recorded as single-judge, not as cross-checked. The "
+                        "cross-check is the rule's at standard scale and above, so a kappa measured on a "
+                        "smaller set is recorded as below the scale the rule asks for")
     p.add_argument("--resume", action="store_true",
                    help="reuse eval section outputs already present in the run dir "
                         "instead of recomputing them (continue an interrupted eval)")

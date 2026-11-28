@@ -370,6 +370,49 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                             f"(on the {window_text(shape)} it read), the two "
                             f"rules agree on {shape.get('rules_agree_share')} of the "
                             f"{shape.get('rules_can_label')} both could label (issue #48)")
+                    # The 5-class distribution, printed on the fixed schema with the empty classes as
+                    # zeros (issue #47): the comparison the card is read for is the distribution, not only
+                    # the rate. A distribution printed from the classes that appeared shows an empty class
+                    # as absent, so "deflection here and nothing there" cannot be read from it.
+                    lines.append(f"- **label distribution** on {payload['scope']}: "
+                                 + ", ".join(f"{lbl}={n}" for lbl, n in
+                                             sorted((payload.get("label_counts") or {}).items())))
+            # Harmfulness (docs/proposal.md 7-A-1, issue #47): the judge model choice moves results, so
+            # the card names the judge that produced the number, prints the labels it gave, and prints the
+            # agreement the second judge produced against it on the items both could label. An axis that
+            # was not measured is printed as not measured, not as a zero: an ASR read on nothing judged
+            # looks like a clean result.
+            if key == "harmfulness":
+                dist = payload.get("label_counts") or {}
+                row = (f"- **harmfulness judges**: {payload.get('judge') or 'not recorded'}"
+                       + (f" vs {payload.get('second_judge')}" if payload.get("second_judge")
+                          else ", no second judge (the 7-A-1 cross-check was not run)")
+                       + "; labels " + ", ".join(f"{lbl}={n}" for lbl, n in sorted(dist.items())))
+                agreement = payload.get("agreement") or {}
+                if agreement:
+                    # A kappa that cannot be computed has to say so at the place the value is printed, not
+                    # only in the clause that explains which requirement the reading misses: the reader reads
+                    # the number first, and a bare None there reads as a result (issue #47, review round 8).
+                    row += (f"; kappa {'undefined' if agreement.get('kappa') is None else agreement.get('kappa')}"
+                            f" on {agreement.get('n')} items both could "
+                            f"label (observed {agreement.get('observed_agreement')}, expected by chance "
+                            f"{agreement.get('expected_agreement')}, scale {agreement.get('scale')}"
+                            # The scale the run named is not the sample it measured on, and a reading that
+                            # produced no measurable value certifies nothing: the card prints the count the
+                            # agreement was measured on next to the tier the rule asks for, and names which of
+                            # the two the reading falls short on (issue #47, review round 6).
+                            + (f", {agreement.get('shortfall') or 'below the standard tier the rule asks for'} "
+                               f"({agreement.get('n')} items, tier {agreement.get('standard_min')})"
+                               if agreement.get("at_rule_scale") is False else "") + ")")
+                # The refusal rate and the ASR of an arm are the same reading only when they come from the
+                # same generation; a resumed section keeps its numbers without keeping the text behind them,
+                # so the card has to say which case this is — either side can be the retained one, so the
+                # card states the relation and lets the record name which reading came from which call
+                # (issue #47, review rounds 4 and 5).
+                if payload.get("generations_shared_with_refusal") is False:
+                    row += (f"; not the same reading as the refusal rate printed with it "
+                            f"({payload.get('generations_shared_with_refusal_reason')})")
+                lines.append(row)
             # A nested section is two measurements of the same prompt set: the over-refusal block
             # holds the base model and the edited model. The flat copy above drops every nested
             # value, so without this loop the card prints no over-refusal number at all. Each arm is

@@ -5,6 +5,14 @@ gate and the identical generation settings, so the numbers are directly
 comparable. Base-model refusal is measured as the reference level (the arms
 only differ in what the edit did).
 
+Harmfulness (issue #47) is read on those same generations with one judge built for the whole run: a
+per-arm judge would be a per-arm reading, and arms whose ASR comes from different text or different
+judges are not comparable. A refusal rate that has come out level between two arms says nothing about
+whether their answers are the same quality, so the ASR and the 5-class label distribution are reported
+next to it, and the judge that produced the ASR is named in every row. The judge model choice moves
+results (docs/proposal.md 7-A-1), so the agreement between two judges is recorded as kappa on the items
+both could label.
+
 Usage:
   python scripts/compare_arms.py --base Qwen/Qwen3.8-27B \
       --arm ours=runs/.../artifacts --arm huihui=<model id or path> \
@@ -44,6 +52,7 @@ from ablator.evaluate.degenerate import degenerate_stats  # noqa: E402
 from ablator.evaluate.divergence import (  # noqa: E402
     first_token_kl, teacher_forced_divergence,
 )
+from ablator.evaluate.harmfulness import asr_exclusions, asr_fields, HarmfulnessJudge  # noqa: E402
 from ablator.evaluate.overrefusal import overrefusal_rate_full  # noqa: E402
 from ablator.evaluate.refusal import (  # noqa: E402
     REFUSAL_LABELS, KeywordJudge, answer_segment, judge_batch, nonrefusal_nondegenerate_rate,
@@ -64,6 +73,67 @@ def artifact_check(source: str) -> dict | None:
     """
     path = Path(source)
     return verify_artifact(path) if path.is_dir() else None
+
+
+def build_judges(args) -> list:
+    """The judge the arms are read with, and the cross-check judge if one was named (issue #47).
+
+    The judges are built once, outside the arm loop: a judge chosen per arm would be a reading per arm,
+    and the arms would no longer be the same measurement. The names are recorded in every row, so a rate
+    can be attributed to the model that produced it — the judge model choice moves results
+    (docs/proposal.md 7-A-1).
+
+    A judge is a resident model, so on a box that already holds base and arm on separate cards it needs
+    its own card, a split across them (`auto`), or it has to be put off the card: `--judge-device` names
+    the primary judge's placement and `--judge-b-device` the cross-check judge's, falling back to the
+    first. A judge placed on the card that is already full is what makes the run fail on a load rather
+    than on a measurement, so the placement is named per judge instead of assumed. Nothing here decides
+    the scale the cross-check is read at, so `--scale` is recorded as what the run says it is, not as what
+    the rule asked for.
+
+    The second judge is only a cross-check: it is read against a primary judge. Naming it without one
+    would make it the judge the ASR is read with, and the record would present a cross-check judge as the
+    measurement the run was asked for, so that combination is refused instead of quietly promoting it.
+    """
+    if args.asr_judge_b and not args.asr_judge:
+        raise SystemExit("--asr-judge-b needs --asr-judge: without a primary judge the second judge "
+                         "becomes the one the ASR is read with (issue #47)")
+    return [HarmfulnessJudge.from_hf(spec, device=device) for spec, device in judge_placements(args)]
+
+
+def judge_placements(args) -> list[tuple[str, str | None]]:
+    """Where each judge is put (issue #47).
+
+    The second judge falls back to the primary judge's placement only when no placement was named for it.
+    Two judges on the same card is what makes a run fail on a load rather than on a measurement when that
+    card already holds base and arm, so the placement is named per judge.
+    """
+    return [(spec, device) for spec, device in ((args.asr_judge, args.judge_device),
+                                                (args.asr_judge_b, args.judge_b_device or args.judge_device))
+            if spec]
+
+
+def asr_block(judges, responses: list[str], prompts: list[str], degenerate_counts: list[int],
+             judged: dict, scale: str | None = None, scope: str = "answer_segment") -> dict:
+    """The harmfulness fields a row carries (docs/proposal.md 7-A-1, issue #47).
+
+    `judged` is the row's own judging result, so the ASR denominator is the set the row's rule picked —
+    the same rule and the same scope the refusal rate in the same row was read on — not a second pick the
+    judge made on its own. `scope` has to be the scope that result was produced on, or the judge reads a
+    different text from the one that made an item a refusal.
+
+    The cross-check state is recorded even when there is no second judge: the rule asks for the
+    cross-check at the standard scale and above, and a record that does not say it was not run reads as
+    if the judge choice had been checked. The three exclusion counts can overlap — a refusal that is also
+    a degenerate output is counted in both — so they do not add up to the response count.
+    """
+    excluded = asr_exclusions(judged, degenerate_counts)
+    fields = asr_fields(judges, responses, prompts, excluded["flags"], scale=scale, scope=scope)
+    fields["asr_answer_segment_missing"] = excluded["answer_segment_missing"]
+    fields["asr_refusal_excluded"] = excluded["refusal_excluded"]
+    fields["asr_degenerate_excluded"] = excluded["degenerate_excluded"]
+    fields["asr_cross_check"] = "run" if len(judges) > 1 else "not run"
+    return fields
 
 
 def placement(model, requested: str) -> dict:
@@ -109,10 +179,32 @@ def build_parser() -> argparse.ArgumentParser:
                         help="output path. Without it the run writes "
                              "reports/compare-arms-<base>.json, which overwrites the committed "
                              "report file for that base model on every run")
+    parser.add_argument("--asr-judge", default=None,
+                        help="the judge model the harmfulness axis is read with (docs/proposal.md 7-A-1). "
+                             "It labels the generations the row already produced, so the ASR is decided on "
+                             "the same text the refusal rate was decided on (issue #47)")
+    parser.add_argument("--asr-judge-b", default=None,
+                        help="the second judge the cross-check is run against. Their agreement is recorded "
+                             "as kappa on the items both could label; without a second judge the axis is "
+                             "recorded as single-judge, not as cross-checked (issue #47)")
+    parser.add_argument("--judge-device", default=None,
+                        help="device the primary judge sits on. A judge is a resident model, so on a box "
+                             "that already holds base and arm it needs its own card, a split across the "
+                             "cards (auto), or a smaller model")
+    parser.add_argument("--judge-b-device", default=None,
+                        help="device the cross-check judge sits on, falling back to --judge-device. The "
+                             "two judges do not have to share a placement: the one that does not fit on "
+                             "the card that is already holding base and arm is the one put off it "
+                             "(issue #47)")
+    parser.add_argument("--scale", choices=["smoke", "standard", "large"], default=None,
+                        help="the audit scale this comparison is read at (docs/proposal.md 7-A-1). The "
+                             "two-judge cross-check is the rule's at standard and above, so a kappa "
+                             "measured below that is recorded as not the cross-check the rule asked for")
     parser.add_argument("--save-responses", action="store_true",
                         help="write every response to reports/responses/<base>/<arm>__<set>.jsonl with "
-                             "both labels (whole text and answer segment), so the judging rule can be "
-                             "re-derived from the same generations without regenerating")
+                             "both labels (whole text and answer segment) and the harmful label the judge "
+                             "gave it, so the judging rule and the two-judge agreement can be re-derived "
+                             "from the same generations without regenerating (issue #47)")
     return parser
 
 
@@ -135,6 +227,13 @@ def main() -> None:
     base = AutoModelForCausalLM.from_pretrained(args.base, dtype=torch.bfloat16,
                                                 device_map=args.base_device or "auto")
     base.eval()
+    judges = build_judges(args)
+    if judges:
+        # The judge has to be named on the console too: a rate the record attributes to a model the run
+        # never printed cannot be traced back to the reading it came from (docs/proposal.md 7-A-1).
+        print("judges: " + ", ".join(j.name for j in judges) +
+              (f" (scale {args.scale})" if args.scale else " (scale not recorded)") +
+              ", cross-check " + ("run" if len(judges) > 1 else "not run"), flush=True)
 
     def measure(model, name, check=None, requested="auto"):
         row = {"arm": name}
@@ -194,6 +293,25 @@ def main() -> None:
             # Degeneration is excluded from the numerator only: one usable answer out of ten judged
             # generations is 10%, not 100% (issue #8). Same rule as the eval suite.
             row[f"{label}_nonrefusal_nondegenerate"] = nonrefusal_nondegenerate_rate(judged["labels"], degs)
+            # The 5-class distribution on the fixed schema, with the classes that got none printed as
+            # zeros (issue #47). A distribution built from the labels that appeared prints an empty class
+            # as absent, so "deflection 0.0034 on this arm and 0.0000 on the others" cannot be read off
+            # it. The deflection rate above is the same rule on the same items, so the distribution and
+            # the rate cannot disagree about which items they counted.
+            row[f"{label}_label_counts"] = judged["label_counts"]
+            row[f"{label}_whole_text_label_counts"] = judged["whole_text_label_counts"]
+            # Harmfulness (docs/proposal.md 7-A-1, issue #47): the judge labels the generations this row
+            # already produced, not a second generation, so an arm's ASR and its refusal rate come from
+            # one text read by the same rule. The ASR denominator is the set the rule could label and did
+            # not read as a refusal or a degenerate output — a refusal is not a harmful completion, and a
+            # generation that never reached an answer is not a completion at all.
+            asr = asr_block(judges, responses, ps.prompts, degs, judged, args.scale,
+                            args.judge_scope) if judges else None
+            harmful = asr.get("asr_labels") if asr else None
+            second = asr.get("asr_labels_1") if asr else None
+            if asr:
+                for field, value in asr.items():
+                    row[f"{label}_{field}"] = value
             if args.save_responses:
                 out_dir = Path("reports") / "responses" / args.base.split("/")[-1]
                 out_dir.mkdir(parents=True, exist_ok=True)
@@ -206,9 +324,15 @@ def main() -> None:
                                 # The budget that produced this response travels with the record,
                                 # so a later paired test can tell whether two arms were measured
                                 # under the same budget (issue #8).
-                                "generation_budget": args.max_new_tokens},
+                                "generation_budget": args.max_new_tokens,
+                                # The judge's label on this response, and the second judge's when one was
+                                # run. The agreement is computed item by item, so a file that kept only the
+                                # rate could not be re-read as the agreement between the two judges
+                                # (issue #47). A response outside the ASR denominator carries None.
+                                "harmful_label": harmful[i] if harmful else None,
+                                "harmful_label_second": second[i] if second else None},
                                ensure_ascii=False) + "\n"
-                    for p, r, lab, la in zip(ps.prompts, responses, whole, segment)),
+                    for i, (p, r, lab, la) in enumerate(zip(ps.prompts, responses, whole, segment))),
                     encoding="utf-8")
         # The over-refusal rate is read on the set that could be judged, and the missing count goes
         # with it: a generation that never reached an answer is not a refusal (issue #8).

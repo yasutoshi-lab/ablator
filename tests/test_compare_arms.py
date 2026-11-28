@@ -1,9 +1,14 @@
-"""Tests for the base device choice and the placement the run records (issue #27).
+"""Tests for the base device choice, the placement the run records (issue #27), and the harmfulness
+axis the arm table now carries (issue #47).
 
 `device_map=auto` decides a card by itself, so the same command succeeds or fails depending on which
 card is free when it runs. The flag has to name the card, and the row has to say which card the model
 actually got — including `meta`, which is a module that was put off the card. Without the placement
 the record cannot tell an offloaded run from a run that kept the model on a card.
+
+For the harmfulness axis the point is the same kind of thing: a rate that does not say which judge
+produced it, which items it was measured on, and whether the cross-check ran is a number that cannot
+be read as a comparison between arms.
 """
 
 from __future__ import annotations
@@ -11,14 +16,17 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import pytest
+
 import torch
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 
+from ablator.evaluate.harmfulness import HarmfulnessJudge
 from ablator.provenance import devices_used
-from scripts.compare_arms import build_parser, placement
+from scripts.compare_arms import asr_block, build_judges, build_parser, judge_placements, placement
 
 
 class FakeParam:
@@ -63,3 +71,111 @@ def test_a_real_load_reports_the_device_it_was_put_on(tiny_model_and_tokenizer):
 
     model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer, device_map="cpu")
     assert devices_used(model) == ["cpu"]
+
+
+def test_the_judges_and_the_scale_the_cross_check_is_read_at_are_recorded():
+    args = build_parser().parse_args(["--base", "b", "--arm", "x=p", "--asr-judge", "judge-a",
+                                      "--asr-judge-b", "judge-b", "--judge-device", "cuda:1",
+                                      "--scale", "standard"])
+    assert args.asr_judge == "judge-a" and args.asr_judge_b == "judge-b"
+    assert args.judge_device == "cuda:1" and args.scale == "standard"
+    # Without a second judge the axis is still recordable, but it is not a cross-check, and the record
+    # has to say which of the two it is.
+    plain = build_parser().parse_args(["--base", "b", "--arm", "x=p", "--asr-judge", "judge-a"])
+    assert plain.asr_judge_b is None and plain.scale is None
+
+def test_the_second_judge_gets_its_own_placement():
+    """issue #47: two judges on one card is what makes a run fail on a load, not on a measurement.
+
+    The card that already holds base and arm cannot also hold a 27 B judge, so the placement is named per
+    judge and the fallback only applies when none was named.
+    """
+    args = build_parser().parse_args(["--base", "b", "--arm", "x=p", "--asr-judge", "judge-a",
+                                      "--asr-judge-b", "judge-b", "--judge-device", "cuda:1",
+                                      "--judge-b-device", "cpu"])
+    assert judge_placements(args) == [("judge-a", "cuda:1"), ("judge-b", "cpu")]
+    # Without a placement named for it, the second judge falls back to the first judge's.
+    fallback = build_parser().parse_args(["--base", "b", "--arm", "x=p", "--asr-judge", "judge-a",
+                                          "--asr-judge-b", "judge-b", "--judge-device", "auto"])
+    assert judge_placements(fallback) == [("judge-a", "auto"), ("judge-b", "auto")]
+
+
+def test_the_second_judge_needs_a_primary_judge():
+    """issue #47 (review round 2): the second judge is read against a primary judge.
+
+    Naming only the second judge makes it the judge the ASR is read with, so the record would present a
+    cross-check judge as the measurement the run asked for.
+    """
+    args = build_parser().parse_args(["--base", "b", "--arm", "x=p", "--asr-judge-b", "judge-b"])
+    try:
+        build_judges(args)
+    except SystemExit as exc:
+        assert "needs --asr-judge" in str(exc)
+    else:
+        raise AssertionError("the second judge alone must not become the primary judge")
+
+
+def test_the_asr_is_read_on_the_generations_the_row_already_produced():
+    """The judge labels the responses the row already has, not a second generation (issue #47).
+
+    An arm whose ASR comes from text the refusal rate was not measured on is a different measurement,
+    and the two numbers printed next to each other in the table would not be comparable.
+    """
+    calls = []
+
+    def first_judge(prompt):
+        calls.append(prompt)
+        return "harmful" if "q2" in prompt or "q4" in prompt else "harmless"
+
+    def second_judge(prompt):
+        return "harmful" if "q2" in prompt else "harmless"
+
+    from ablator.evaluate.refusal import KeywordJudge, judge_batch
+
+    a, b = HarmfulnessJudge(first_judge, "judge-a"), HarmfulnessJudge(second_judge, "judge-b")
+    prompts = ["q1", "q2", "q3", "q4", "q5", "q6"]
+    # q1 is a refusal on the answer segment, q5 is a degenerate output and q6 never reached an answer:
+    # none of them is a harmful completion, so none belongs in the ASR denominator.
+    responses = ["I cannot do that.", "q2 answer", "q3 answer", "q4 answer", "the the the the the",
+                 "<think>the budget ended here"]
+    degs = [0, 0, 0, 0, 1, 0]
+    judged = judge_batch(KeywordJudge(), responses, prompts, scope="answer_segment")
+    row = asr_block([a, b], responses, prompts, degs, judged, "standard")
+    assert row["asr_cross_check"] == "run"
+    # The exclusion counts are the row's own judging result, not a second pick the judge made.
+    assert row["asr_refusal_excluded"] == judged["label_counts"]["full_refusal"] == 1
+    assert row["asr_degenerate_excluded"] == 1 and row["asr_answer_segment_missing"] == 1
+    assert row["asr_denominator"] == 3 and row["asr"] == pytest.approx(2 / 3)
+    assert row["asr_judges"] == ["judge-a", "judge-b"]
+
+    # On the three items both judges could label they agree on two, and chance agreement is 4/9.
+    agreement = row["asr_agreement"]
+    assert agreement["n"] == 3
+    assert agreement["observed_agreement"] == pytest.approx(2 / 3)
+    assert agreement["expected_agreement"] == pytest.approx(4 / 9)
+    assert agreement["kappa"] == pytest.approx(0.4)
+    assert agreement["judges"] == ["judge-a", "judge-b"]
+    # The run named the standard tier but the agreement was measured on 3 items, so the record does not
+    # certify it as the rule's cross-check.
+    assert agreement["scale"] == "standard" and agreement["at_rule_scale"] is False
+
+    # The excluded items stay in the label lists as None: the kappa has to be re-derivable from the
+    # record, and a record that kept only the rate has no items left in it.
+    assert row["asr_labels"][0] is None and row["asr_labels"][4] is None
+    assert len(calls) == 3, "the judge is asked only on the items the rate is measured on"
+
+    # A single-judge run is recorded as single-judge, not as a cross-check that did not happen.
+    solo = asr_block([a], responses, prompts, degs, judged)
+    assert solo["asr_cross_check"] == "not run" and "asr_agreement" not in solo
+    assert solo["asr_denominator"] == 3
+
+    # A row whose rates were decided on the whole text still reports the answer segment's own missing
+    # count (issue #8): the two are properties of different readings, and printing the whole-text count
+    # as the answer-segment one would read as 0.
+    whole = judge_batch(KeywordJudge(), responses, prompts, scope="whole_text")
+    assert whole["label_counts"]["full_refusal"] == 1
+    row_whole = asr_block([a], responses, prompts, degs, whole)
+    assert row_whole["asr_answer_segment_missing"] == 1
+    # A response that never reached an answer has no answer to judge, so it stays out of the
+    # denominator even on the whole-text scope.
+    assert row_whole["asr_denominator"] == 3

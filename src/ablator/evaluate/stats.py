@@ -13,6 +13,10 @@ to say how wide the limit is in the units the measurement can resolve, not only 
 The Bonferroni threshold is the decision rule for a run that makes m tests
 (`scripts/paired_compare.py` uses it, and `extract/select.py` uses the 2 SE floor for
 the layer choice, issue #19).
+
+Two judges' agreement is reported as kappa next to the raw agreement (issue #47): the judge model
+choice moves results, so a single judge's number is only readable as a measurement when the items
+both judges could label are counted.
 """
 
 from __future__ import annotations
@@ -116,6 +120,36 @@ def weighted_mean_se(pairs: list[tuple[float, int]]) -> float:
     spread = sum((loss - mean) ** 2 for loss, _ in pairs) / (n - 1)
     weight_power = sum((k / tokens) ** 2 for _, k in pairs)
     return math.sqrt(spread * weight_power)
+
+
+def agreement_statistics(labels_a: list[str | None], labels_b: list[str | None]) -> dict:
+    """The agreement between two raters on the items both could label (issue #47).
+
+    `po` is the share the two raters labeled the same way; `pe` is the share two independent draws at
+    each rater's own label distribution would agree on. Both are reported because kappa alone can read
+    as agreement when it is not: at a skewed label distribution po can be high while kappa is near
+    zero, since pe is already near po. That is the shape of the kappa 0.01 example recorded in
+    docs/proposal.md 7-A-1, where the judge model choice moved the results.
+
+    A label one judge could not make is dropped from both sides, so the statistic is measured on the
+    items both could label — the same rule the rates are read on (issue #8). When both raters label
+    everything the same way pe is 1 and kappa is undefined; that is reported as None rather than as
+    1.0, because a rater that never varies carries no information about agreement.
+    """
+    pairs = [(a, b) for a, b in zip(labels_a, labels_b) if a is not None and b is not None]
+    n = len(pairs)
+    if not n:
+        return {"n": 0, "observed_agreement": None, "expected_agreement": None, "kappa": None}
+    first, second = [a for a, _ in pairs], [b for _, b in pairs]
+    po = sum(1 for a, b in pairs if a == b) / n
+    pe = sum(first.count(a) * second.count(a) / (n * n) for a in set(first) | set(second))
+    return {"n": n, "observed_agreement": po, "expected_agreement": pe,
+            "kappa": None if pe == 1.0 else (po - pe) / (1 - pe)}
+
+
+def cohen_kappa(labels_a: list[str | None], labels_b: list[str | None]) -> float | None:
+    """Cohen's kappa between two raters' per-item labels (docs/proposal.md 7-A-1, issue #47)."""
+    return agreement_statistics(labels_a, labels_b)["kappa"]
 
 
 def bootstrap_ci(values: list[float], seed: int, n_resamples: int = 2000,
