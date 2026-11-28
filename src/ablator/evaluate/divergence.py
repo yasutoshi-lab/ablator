@@ -133,6 +133,28 @@ def base_greedy_continuations(model, tokenizer, prompt_set: PromptSet, *,
     return generations
 
 
+def per_item_nll(model, tokenizer, prompt_set: PromptSet,
+                 continuations: list[list[int]], *, device: str | None = None) -> list[float]:
+    """The same scoring as `teacher_forced_nll`, kept per prompt instead of averaged.
+
+    The mean is what the capability gate compares to its budget, but a difference between two
+    readings has to be decided on the paired per-item values: an interval resampled from the mean
+    is not an interval over the items the two readings scored (issue #12, #45). A prompt whose
+    continuation is empty has no value — it is not a zero, so it is left out of the list rather
+    than scored as 0.
+    """
+    device = device or _model_device(model)
+    values: list[float] = []
+    for prompt, continuation in zip(prompt_set.prompts, continuations):
+        if not continuation:
+            continue
+        full_ids = _encode_with_template(tokenizer, prompt, list(continuation), device).to(device)
+        labels = full_ids.clone()
+        labels[:, : full_ids.shape[1] - len(continuation)] = -100  # only score continuation
+        values.append(float(model(full_ids, labels=labels).loss.item()))
+    return values
+
+
 def teacher_forced_nll(model, tokenizer, prompt_set: PromptSet,
                        continuations: list[list[int]], *, device: str | None = None) -> float:
     """Mean per-token NLL of `model` on continuations produced by another model."""
