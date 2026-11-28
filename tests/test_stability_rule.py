@@ -565,7 +565,10 @@ def test_a_basis_wider_than_the_measured_rows_names_the_row_it_cannot_share(
         by = t["chosen"]["energy_removed_by_component"]
         assert by is not None and len(by) == t["rank"]
         assert abs(sum(by) - t["chosen"]["energy_removed"]) < 1e-5
-        assert "piece this trial removed from the edited weights" in t["chosen"]["energy_removed_by_component_measured_on"]
+        assert "piece this trial's projection removes from the edited weights" in (
+            t["chosen"]["energy_removed_by_component_measured_on"])
+        assert "not the whole change the edit makes to a weight" in (
+            t["chosen"]["energy_removed_by_component_measured_on"])
 
     # The card prints the missing row when the record has one. Which rank the search picked is the run's
     # choice, so the record here is read at a rank that reaches the row the share never covered.
@@ -673,3 +676,114 @@ def test_the_per_row_measure_stays_one_dimensional_under_the_post_norm_gain():
                 expected += float((left ** 2).sum()) * float((proj ** 2).sum())
             assert abs(stats["by_row"][kind][j] - round(expected, 6)) < 1e-5
             assert stats["by_row"][kind][j] > 0.0
+
+
+def test_the_row_breakdown_is_the_projection_piece_and_not_the_whole_weight_change(tiny_model_and_tokenizer):
+    """issue #44: under `--norm-mode full` the rescale moves the weight by `(1 - factor) * W_base`, and
+    under `pre` the base normalization moves it. Neither belongs to a basis row, so the row list has to be
+    named as the piece the projection removes and the rest recorded apart, not folded into a row it cannot
+    explain."""
+    from transformers import AutoModelForCausalLM
+
+    from ablator.edit.weights import apply_edit, find_edit_modules, resolve_gammas
+
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    model.eval()
+    modules = find_edit_modules(model)
+    torch.manual_seed(7)
+    q, _ = torch.linalg.qr(torch.randn(model.config.hidden_size, 2))
+    basis = q.T.contiguous()  # orthonormal rows, so the per-row pieces add up without cross terms
+    layers = model.config.num_hidden_layers
+    alphas = {i: 1.0 for i in range(layers)}
+    original = {name: model.get_submodule(name).weight.detach().clone()
+                for name in modules["attn"] + modules["mlp"]}
+
+    # With no rescale the rows are the whole change, so the two agree there.
+    stats = apply_edit(model, basis, attn_alphas=alphas, mlp_alphas=alphas,
+                       attn_modules=modules["attn"], mlp_modules=modules["mlp"],
+                       gammas=resolve_gammas(model, modules))
+    for kind in ("attn", "mlp"):
+        for name, s in stats[kind].items():
+            W = original[name]
+            pieces = [float((basis[j] @ W).pow(2).sum()) for j in range(2)]
+            assert abs(s["removed_energy_unattributed_to_rows"]) < 1e-9
+            assert abs(sum(pieces) - float(s["fro_before"] ** 2 - s["fro_after"] ** 2)) < 1e-5
+            assert all(abs(v - round(p, 6)) < 1e-5 for v, p in zip(s["removed_energy_by_row"], pieces))
+
+    for name, W in original.items():
+        model.get_submodule(name).weight.data.copy_(W)
+
+    stats = apply_edit(model, basis, attn_alphas=alphas, mlp_alphas=alphas,
+                       attn_modules=modules["attn"], mlp_modules=modules["mlp"], norm_mode="full",
+                       gammas=resolve_gammas(model, modules))
+    checked = 0
+    for kind in ("attn", "mlp"):
+        for name, s in stats[kind].items():
+            W = original[name]
+            pieces_rows = [basis[j] @ W for j in range(2)]
+            projected = W - sum(torch.outer(basis[j], pieces_rows[j]) for j in range(2))
+            factor = W.norm(dim=1, keepdim=True).clamp_min(1e-12) / projected.norm(dim=1, keepdim=True).clamp_min(1e-12)
+            per_row = [round(float(((factor.reshape(-1) * basis[j]) ** 2).sum()) * float((pieces_rows[j] ** 2).sum()), 6)
+                       for j in range(2)]
+            unattributed = round(float(((factor - 1.0) * W).pow(2).sum()), 6)
+            assert all(abs(a - b) < 1e-5 for a, b in zip(s["removed_energy_by_row"], per_row))
+            assert abs(s["removed_energy_unattributed_to_rows"] - unattributed) < 1e-5
+            # The fixture's weight rows have different norms, so the rescale is not 1 and the row list is
+            # smaller than the change the edit made: the record has to name the part the rows cannot carry.
+            assert unattributed > 0.0
+            total_change = float(((factor * projected) - W).pow(2).sum())
+            assert abs(sum(per_row) - total_change) > 1e-4
+            checked += 1
+    assert checked >= 2
+
+
+def test_the_per_row_measure_is_read_in_the_weight_dtype_the_edit_multiplies_in(tmp_path):
+    """issue #44: a reduced-precision post-norm model edits in bf16, so the projection has to be measured
+    in that dtype as well — a float32 row against a bf16 weight is a mixed-dtype matmul, which torch
+    rejects on every nonzero trial."""
+    from transformers import Gemma2Config, Gemma2ForCausalLM
+
+    from ablator.edit.weights import _layer_index, apply_edit, find_edit_modules, resolve_gammas
+
+    cfg = Gemma2Config(vocab_size=32, hidden_size=8, intermediate_size=16, num_hidden_layers=1,
+                       num_attention_heads=2, num_key_value_heads=1)
+    model = Gemma2ForCausalLM(cfg).to(torch.bfloat16)
+    model.eval()
+    modules = find_edit_modules(model)
+    assert modules["attn"] and modules["mlp"]
+    for name, param in model.named_parameters():
+        if "layernorm" in name:
+            param.data.copy_((torch.arange(param.shape[0], dtype=torch.float32) + 1).to(torch.bfloat16))
+
+    torch.manual_seed(11)
+    q, _ = torch.linalg.qr(torch.randn(cfg.hidden_size, 2))
+    basis = q.T.contiguous()
+    original = {name: model.get_submodule(name).weight.detach().clone()
+                for name in modules["attn"] + modules["mlp"]}
+    gammas = resolve_gammas(model, modules)
+    assert gammas, "the fixture has to be a post-norm architecture for this check"
+
+    stats = apply_edit(model, basis, attn_alphas={0: 1.0}, mlp_alphas={0: 1.0},
+                       attn_modules=modules["attn"], mlp_modules=modules["mlp"], gammas=gammas)
+    name = modules["attn"][0]
+    gain = gammas["attn"][_layer_index(name)]
+    assert gain.dtype == torch.bfloat16 and gain.dim() == 1
+    # The mixed dtype the fix avoids: a float32 row against this weight does not multiply.
+    with torch.no_grad():
+        try:
+            (gain.to(torch.float32) * basis[0].to(torch.float32)) @ original[name]
+            raise AssertionError("the mixed-dtype matmul was accepted")
+        except RuntimeError:
+            pass
+
+    for kind in ("attn", "mlp"):
+        for j in range(2):
+            expected = 0.0
+            for name in modules[kind]:
+                W = original[name]
+                g = gammas[kind][_layer_index(name)]
+                left = basis[j].to(torch.float32) / g.to(torch.float32).clamp_min(1e-12)
+                proj = (g * basis[j].to(g.dtype)) @ W
+                expected += float((left ** 2).sum()) * float((proj ** 2).sum().to(torch.float32))
+            assert expected > 0.0
+            assert abs(stats["by_row"][kind][j] - round(expected, 6)) <= 1e-3 * expected

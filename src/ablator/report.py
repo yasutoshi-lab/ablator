@@ -276,9 +276,12 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
         f"`{edit.get('energy_at_choice')}`)"
         # The choice's energy read per component (issue #44): printed only when the run recorded the
         # breakdown, so a card that shows a single number is not read as having split it. The breakdown is
-        # read on the edited weights, which is a different object from the activation share above.
+        # read on the edited weights, which is a different object from the activation share above, and it is
+        # the piece the projection removes per row — under `pre`/`full` the edit also moves a weight by a
+        # term no basis row accounts for, so the row list is not the whole change (issue #44).
         + (f", split per row number `{edit.get('energy_at_choice_by_component')}` "
-           f"(read on the edited weights, within the first decided K rows "
+           f"(the piece the projection removes per row, read on the edited weights, within the first "
+           f"decided K rows "
            f"`{edit.get('energy_at_choice_within_first_k_rows')}`, issue #44)"
            if edit.get("energy_at_choice_by_component") else ""),
         # Which sampler picked the alphas. The same trial list reads as a bisection under binary and

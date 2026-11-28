@@ -359,8 +359,9 @@ class StrengthSearch:
                         for kind, energy in measured.items()}
             out["by_component"] = [round(sum(vals[j] for vals in per_kind.values()) / len(per_kind), 6)
                                    for j in range(self._rank_in_use)]
-            out["by_component_measured_on"] = ("the piece this trial removed from the edited weights per "
-                                               "row, summed over the modules the kernel reaches — not the "
+            out["by_component_measured_on"] = ("the piece this trial's projection removes from the edited "
+                                               "weights per row, summed over the modules the kernel reaches — "
+                                               "not the whole change the edit makes to a weight, and not the "
                                                "share of the samples the basis was built from")
             # The run may have been given a slice of the stored basis, so the row numbers the split is read
             # on are the stored ones, not the positions inside the slice (issue #44).

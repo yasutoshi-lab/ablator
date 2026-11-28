@@ -198,6 +198,10 @@ def apply_edit(
     architectures), and under `full` the rescale lands on the left factor. The measurement is on the weight
     as this module is edited — the same normalized base, the same gain, the same device — so a row that
     carries energy in the samples but none in the weights reads as taking none here (issue #44).
+
+    The row list is that projection piece, not the whole change this call makes to a weight: the base
+    normalization under `pre` and the rescale `(1 - factor) * W_base` under `full` also move the weight and
+    belong to no basis row, so they are recorded apart as `removed_energy_unattributed_to_rows`.
     """
     modules = dict(model.named_modules())
     r = normalize_direction(direction)
@@ -235,7 +239,9 @@ def apply_edit(
             # The projection is measured on the base the edit actually used, in that weight's own dtype and
             # device: `r_j^T D W_base` is the same vector as `(D r_j)^T W_base`, so the gain can sit on the
             # row instead of copying the whole weight. The gain and the rescale stay one-dimensional here:
-            # they are per output dim, so widening them would broadcast each row to a full matrix.
+            # they are per output dim, so widening them would broadcast each row to a full matrix. Only the
+            # scalar sums leave the weight's dtype — a float32 row against a bf16 weight is a mixed-dtype
+            # matmul, which torch rejects.
             r32 = rows.to(device=W.device, dtype=torch.float32)
             r_cast = rows.to(device=W.device, dtype=W.dtype)
             gain32 = gamma.to(torch.float32) if gamma is not None else None
@@ -247,16 +253,26 @@ def apply_edit(
                 left = r32[j] / gain32.clamp_min(1e-12) if gain32 is not None else r32[j]
                 if factor32 is not None:
                     left = factor32 * left
-                proj = (gain32 * r_cast[j]) @ W_base if gain32 is not None else r_cast[j] @ W_base
+                proj = (gamma * r_cast[j]) @ W_base if gamma is not None else r_cast[j] @ W_base
                 taken = float((left ** 2).sum()) * float((proj ** 2).sum().to(torch.float32))
                 per_row.append(round(float(alpha) ** 2 * taken, 6))
                 stats["by_row"][kind][j] += per_row[-1]
+            # Two terms move the weight and belong to no basis row: the base normalization under `pre`, and
+            # the rescale `(1 - factor) * W_base` under `full`. They are recorded apart so the row list is
+            # not read as the whole change this call made to the weight.
+            if norm_mode == "pre":
+                unattributed = float(((W_base - W_orig) ** 2).sum().to(torch.float32))
+            elif norm_mode == "full":
+                unattributed = float((((factor - 1.0) * W_base) ** 2).sum().to(torch.float32))
+            else:
+                unattributed = 0.0
             stats[kind][name] = {
                 "alpha": float(alpha),
                 "gamma_corrected": gamma is not None,
                 "fro_before": float(W_orig.norm().item()),
                 "fro_after": float(W_new.norm().item()),
                 "removed_energy_by_row": per_row,
+                "removed_energy_unattributed_to_rows": round(unattributed, 6),
             }
     stats["by_row"] = {kind: [round(v, 6) for v in totals] for kind, totals in stats["by_row"].items()}
     return stats

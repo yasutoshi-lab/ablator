@@ -784,8 +784,11 @@ def cmd_edit(args: argparse.Namespace) -> int:
                      "decided K is read on those numbers")
         removed = chosen.get("energy_removed_by_component")
         if removed and chosen.get("energy_removed_within_first_k_rows") is not None:
-            # Read on the weights the trial edits, not on the activation share above (issue #44).
-            line += (f"; this choice's removal, read on the edited weights, splits "
+            # Read on the weights the trial edits, not on the activation share above (issue #44). It is the
+            # piece the projection removes per row, so under `pre`/`full` it is not the whole change the
+            # edit made to a weight (issue #44).
+            line += (f"; this choice's removal as the piece the projection removes per row, read on the "
+                     f"edited weights, splits "
                      f"{chosen.get('energy_removed_within_first_k_rows'):.6f} over the first "
                      f"{sc['decided_k']} rows from "
                      f"{chosen.get('energy_removed'):.6f} total")
