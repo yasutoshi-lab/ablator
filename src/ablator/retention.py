@@ -45,7 +45,13 @@ RECORD_PARTS = {
 }
 
 WEIGHT_SUFFIXES = (".safetensors", ".bin", ".gguf")
-CITE_TAIL = r"/[^\s`'\)\]\",]+"
+# The tail ends on a path character, not on the punctuation a sentence puts after the path. A report that
+# names a run in prose — "記録: `runs/m/gate`。" or "... reads runs/m/gate." — is the citation the guard reads,
+# and a tail that swallowed the period named a path no record has, so the guard read no citation and let the
+# write replace the record that report depends on (issue #49). The reports this package writes end in
+# full-width sentence marks, so both scripts are read as prose. A path's own periods are inside the tail, so
+# a file name is never cut by this rule.
+CITE_TAIL = r"/[^\s`'\)\]\",]*[^\s`'\)\]\",.,;:!?。、！？]"
 CITE_PATTERN = re.compile(r"(?:runs|reports)" + CITE_TAIL)
 
 
@@ -514,14 +520,19 @@ def generation_cost(run_dir: Path, tokenizer=None, cost_per_million_tokens: floa
         if not rows:
             if malformed:
                 record = str(path.relative_to(run_dir))
-                records[path.name] = {"record": record, "kind": kind, "n_prompts": 0, "arms": {},
-                                      "malformed_records": malformed}
+                records[record] = {"record": record, "kind": kind, "n_prompts": 0, "arms": {},
+                                   "malformed_records": malformed}
                 prompt_sets[record] = set()
             continue
         fields = [f for f in ("response", "base", "edited") if f in rows[0]]
         if not fields:
             continue
         prompts = {r.get("prompt") for r in rows}
+        # The record is keyed by the path the run wrote, not by the file name. Two generation records can hold
+        # the same name in different dirs — the audit `eval` wrote, and the one a resumed call wrote under it —
+        # and keying by name keeps only the last, so the prompt count and the paired cost omit the generations
+        # the dropped record holds, and that record is not in the block a resumed run carries forward (issue
+        # #49).
         entry = {"record": str(path.relative_to(run_dir)), "kind": kind,
                  "n_prompts": len(prompts), "arms": {}}
         if malformed:
@@ -563,7 +574,7 @@ def generation_cost(run_dir: Path, tokenizer=None, cost_per_million_tokens: floa
                 if budget is not None:
                     budgets.add(int(budget))
                     entry["generation_budget"] = int(budget)
-        records[path.name] = entry
+        records[entry["record"]] = entry
 
     # The paired cost is read from the pair record itself. A run dir can hold both the paired audit and the
     # per-arm labels `compare_arms.py --save-responses` wrote, and counting the two as one pair charges the

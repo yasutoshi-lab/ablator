@@ -515,7 +515,7 @@ def test_the_paired_cost_is_read_from_the_pair_record_not_from_every_response_fi
     # Both records are still reported, so the reader can see which one the estimate was read from.
     records = generation_cost(run)["per_record"]
     assert {r["kind"] for r in records.values()} == {"judge_output", "response_labels"}
-    assert records["gate__heldout.jsonl"]["n_prompts"] == 2
+    assert records["responses/gate__heldout.jsonl"]["n_prompts"] == 2
 
 
 def test_the_token_count_is_measured_when_a_tokenizer_is_given(tmp_path, tiny_model_and_tokenizer):
@@ -529,7 +529,7 @@ def test_the_token_count_is_measured_when_a_tokenizer_is_given(tmp_path, tiny_mo
     tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
     cost = generation_cost(run, tokenizer, cost_per_million_tokens=1000.0)
     tokens = len(tokenizer.encode("the quick brown fox", add_special_tokens=False))
-    assert cost["per_record"]["ours__heldout.jsonl"]["arms"]["ours"]["response_tokens"] == tokens
+    assert cost["per_record"]["responses/ours__heldout.jsonl"]["arms"]["ours"]["response_tokens"] == tokens
     # One arm was measured, so the pair is the measured mean doubled.
     assert cost["estimate"]["read_from_pair_record"] is False
     assert cost["estimate"]["paired_response_tokens"] == tokens * 2
@@ -550,7 +550,7 @@ def test_the_response_tokens_are_the_response_text_not_the_specials_the_tokenize
                                    {"prompt": "p", "response": "a bb", "generation_budget": 64}) + "\n"})
     cost = generation_cost(run, AddsSpecials())
     # Two response tokens, not three with the special the tokenizer adds on its own.
-    assert cost["per_record"]["gate__heldout.jsonl"]["arms"]["gate"]["response_tokens"] == 2
+    assert cost["per_record"]["responses/gate__heldout.jsonl"]["arms"]["gate"]["response_tokens"] == 2
     assert cost["estimate"]["mean_response_tokens"] == 2.0
     assert cost["estimate"]["paired_response_tokens"] == 4
 
@@ -615,14 +615,14 @@ def test_a_half_written_record_is_named_not_read_as_an_error(tmp_path):
                                    json.dumps({"prompt": "p", "response": "ok", "generation_budget": 64}) + "\n"
                                    + '{"prompt": "q", "response": "cut off\n'})
     cost = generation_cost(run)
-    entry = cost["per_record"]["gate__heldout.jsonl"]
+    entry = cost["per_record"]["responses/gate__heldout.jsonl"]
     assert entry["malformed_records"] == 1
     assert entry["arms"]["gate"]["n_responses"] == 1
     assert cost["estimate"]["n_prompts"] == 1
     # A record whose every line is malformed is still named, so the run's record says what it kept.
     only = build_run(tmp_path / "b", {"manifest.yaml": "events: []\n",
                                       "eval/paired/pairs.jsonl": '{"prompt": "p", "response": "cut\n'})
-    assert generation_cost(only)["per_record"]["pairs.jsonl"]["malformed_records"] == 1
+    assert generation_cost(only)["per_record"]["eval/paired/pairs.jsonl"]["malformed_records"] == 1
     # An unreadable pair record cannot be the measurement when the run kept a readable one: the pair record is
     # preferred only when it holds responses, so the estimate is read from the labels (issue #49).
     both = build_run(tmp_path / "c", {"manifest.yaml": "events: []\n",
@@ -646,7 +646,7 @@ def test_the_paired_audit_s_budget_is_read_from_the_metrics_file_next_to_the_pai
     })
     cost = generation_cost(run)
     assert cost["estimate"]["generation_budget"] == 128
-    assert cost["per_record"]["pairs.jsonl"]["generation_budget"] == 128
+    assert cost["per_record"]["eval/paired/pairs.jsonl"]["generation_budget"] == 128
 
 
 def test_two_label_files_holding_the_same_prompts_are_one_pair_not_two_runs_of_it(tmp_path):
@@ -683,7 +683,7 @@ def test_the_token_part_is_carried_record_by_record_when_no_tokenizer_is_in_hand
         "record": "eval/paired/pairs.jsonl",
         "arms": {"base": {"mean_response_tokens": 1.0, "response_tokens": 1},
                  "edited": {"mean_response_tokens": 2.0, "response_tokens": 2}}}}}
-    entry = generation_cost(run, None, 1000.0, prior)["per_record"]["pairs.jsonl"]
+    entry = generation_cost(run, None, 1000.0, prior)["per_record"]["eval/paired/pairs.jsonl"]
     assert entry["carried_from_prior_estimate"] is True
     assert entry["arms"]["base"]["mean_response_tokens"] == 1.0
     est = generation_cost(run, None, 1000.0, prior)["estimate"]
@@ -969,3 +969,46 @@ def test_the_sweep_carries_the_cited_overwrite_to_the_steps_it_runs(tmp_path, mo
     assert cli.cmd_sweep(args) == 0
     assert [c[0] for c in steps] == ["extract", "edit", "eval", "extract", "edit", "eval"]
     assert all("--overwrite-cited" in c and str(reports) in c for c in steps)
+
+
+def test_a_citation_ending_in_sentence_punctuation_is_still_a_citation(tmp_path):
+    """A report names a run in prose, and the sentence puts punctuation the path does not have. A tail that read
+    it as part of the path named a path no record holds, so the guard saw no citation and let the write replace
+    the record that report reads (issue #49)."""
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    run = build_run(tmp_path / "runs" / "m" / "gate", {"manifest.yaml": "events: []\n",
+                                                       "eval/refusal.json": '{"refusal_rate": 0.5}\n'})
+    text = "記録: `runs/m/gate`。この run を読む。\n"
+    (reports / "note.md").write_text(text, encoding="utf-8")
+    assert cited_paths(text, run) == ["runs/m/gate"]
+    assert cites_run("runs/m/gate", run)
+    assert check_overwrite(run, reports, "eval", writes=["eval/refusal.json"]) is not None
+
+    # A path's own periods are inside the tail, so the rule cannot cut a file name.
+    named = "記録: `runs/m/gate/eval/refusal.json`.\n"
+    assert cited_paths(named, run) == ["runs/m/gate/eval/refusal.json"]
+
+
+def test_records_with_the_same_name_in_different_dirs_are_both_counted(tmp_path):
+    """Two generation records can hold the same file name in different dirs: the audit `eval` wrote, and the one
+    a resumed call wrote under it. Keying the block by file name keeps only the last, so the prompt count and
+    the paired cost omit the generations the dropped record holds, and that record is not in the block a
+    resumed run carries forward (issue #49)."""
+    run = build_run(tmp_path, {"manifest.yaml": "events: []\n",
+                               "eval/paired/pairs.jsonl": "".join(
+                                   json.dumps({"prompt": f"p{i}", "base": "a", "edited": "bb"}) + "\n"
+                                   for i in range(2)),
+                               "eval/paired/resumed/pairs.jsonl":
+                                   json.dumps({"prompt": "q", "base": "c", "edited": "ddd"}) + "\n"})
+    cost = generation_cost(run)
+    assert sorted(cost["per_record"]) == ["eval/paired/pairs.jsonl", "eval/paired/resumed/pairs.jsonl"]
+    # Both records are read, so the estimate covers the prompts both hold.
+    assert cost["estimate"]["n_prompts"] == 3
+    assert cost["estimate"]["paired_response_chars"] == (2 + 4) + (1 + 3)
+
+    prior = {"per_record": {"eval/paired/resumed/pairs.jsonl": {
+        "record": "eval/paired/resumed/pairs.jsonl",
+        "arms": {"edited": {"mean_response_tokens": 3.0, "response_tokens": 3}}}}}
+    carried = generation_cost(run, None, None, prior)["per_record"]["eval/paired/resumed/pairs.jsonl"]
+    assert carried["arms"]["edited"]["response_tokens"] == 3
