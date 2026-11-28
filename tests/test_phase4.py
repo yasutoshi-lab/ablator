@@ -347,3 +347,20 @@ def test_the_asr_is_read_on_the_generation_the_refusal_section_judged(tiny_model
     assert "resumed" in asr["generations_shared_with_refusal_reason"]
     event = [e for e in load_manifest(run_dir)["events"] if e["event"] == "eval"][-1]["details"]
     assert "refusal" in event["resumed_sections"]
+
+    # The other direction, where the retained side is the harmfulness reading: the flag that record carries
+    # describes the call that wrote it, and this call puts that number next to a refusal rate it decided on
+    # its own generations, so the flag has to be re-decided for the pair the card prints together
+    # (issue #47, review round 5).
+    (run_dir / "eval" / "refusal.json").unlink()
+    assert main(["eval", *common, "--resume", "--asr-judge-model", model_dir]) == 0
+    asr = json.loads((run_dir / "eval" / "harmfulness.json").read_text(encoding="utf-8"))
+    assert asr["generations_shared_with_refusal"] is False
+    assert "retained from an earlier call" in asr["generations_shared_with_refusal_reason"]
+    event = [e for e in load_manifest(run_dir)["events"] if e["event"] == "eval"][-1]["details"]
+    assert "harmfulness" in event["resumed_sections"] and "refusal" not in event["resumed_sections"]
+    # A fully resumed run decides nothing, so it writes nothing: the flag stays what the last call that
+    # decided the pair recorded, and that call had already recorded it as not shared.
+    assert main(["eval", *common, "--resume", "--asr-judge-model", model_dir]) == 0
+    asr = json.loads((run_dir / "eval" / "harmfulness.json").read_text(encoding="utf-8"))
+    assert asr["generations_shared_with_refusal"] is False

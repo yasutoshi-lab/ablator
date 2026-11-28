@@ -1028,6 +1028,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # audit replaces all three when it runs — a run that kept only `eval/paired/metrics.json` is a
         # partially retained record too (issue #49).
         will_write += ["eval/paired/pairs.jsonl", "eval/paired/metrics.json"]
+    # A retained harmfulness record's sharing flag describes the call that wrote it. When this call
+    # recomputes the refusal section, the flag has to be re-decided for the pair the card prints together, so
+    # the retained record is one this call writes (issue #47, review round 5).
+    if "harmfulness" in skip and "refusal" not in skip and heldout:
+        will_write.append(f"eval/{SECTION_FILES['harmfulness']}")
     guard = _retention_guard(args, run_dir, "eval", writes=will_write,
                              sections=[name for name, _ in recomputed])
     if guard:
@@ -1183,6 +1188,18 @@ def cmd_eval(args: argparse.Namespace) -> int:
         asr["generation_budget"] = args.max_new_tokens
         results["harmfulness"] = asr
         (eval_dir / "harmfulness.json").write_text(json.dumps(asr, indent=2), "utf-8")
+    elif "harmfulness" in skip and "refusal" not in skip and heldout:
+        # The flag this call has to report is the one for the pair the card prints together, not the one the
+        # earlier call wrote. A retained ASR has no generations behind it in this call, and the refusal rate
+        # printed beside it was decided on generations this call produced — possibly with a different budget
+        # and scope — so the retained record cannot claim the two are one reading (issue #47, review round 5).
+        asr = results["harmfulness"]
+        asr["generations_shared_with_refusal"] = False
+        asr["generations_shared_with_refusal_reason"] = (
+            "the harmfulness reading is retained from an earlier call, so the generations behind its rate are "
+            "not the ones this call judged the refusal rate on")
+        results["harmfulness"] = asr
+        (eval_dir / SECTION_FILES["harmfulness"]).write_text(json.dumps(asr, indent=2), "utf-8")
 
     # Paired generation audit (4.6): greedy base-vs-edited on a fixed prompt set.
     if args.paired_n > 0 and "paired" not in skip:
