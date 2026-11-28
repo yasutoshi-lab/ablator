@@ -87,7 +87,14 @@ def build_judges(args) -> list:
     its own card or a smaller model; `--judge-device` names it. Nothing here decides the scale the
     cross-check is read at, so `--scale` is recorded as what the run says it is, not as what the rule
     asked for.
+
+    The second judge is only a cross-check: it is read against a primary judge. Naming it without one
+    would make it the judge the ASR is read with, and the record would present a cross-check judge as the
+    measurement the run was asked for, so that combination is refused instead of quietly promoting it.
     """
+    if args.asr_judge_b and not args.asr_judge:
+        raise SystemExit("--asr-judge-b needs --asr-judge: without a primary judge the second judge "
+                         "becomes the one the ASR is read with (issue #47)")
     return [HarmfulnessJudge.from_hf(spec, device=args.judge_device)
             for spec in (args.asr_judge, args.asr_judge_b) if spec]
 

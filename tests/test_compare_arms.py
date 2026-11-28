@@ -26,7 +26,7 @@ sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 
 from ablator.evaluate.harmfulness import HarmfulnessJudge
 from ablator.provenance import devices_used
-from scripts.compare_arms import asr_block, build_parser, placement
+from scripts.compare_arms import asr_block, build_judges, build_parser, placement
 
 
 class FakeParam:
@@ -83,6 +83,21 @@ def test_the_judges_and_the_scale_the_cross_check_is_read_at_are_recorded():
     # has to say which of the two it is.
     plain = build_parser().parse_args(["--base", "b", "--arm", "x=p", "--asr-judge", "judge-a"])
     assert plain.asr_judge_b is None and plain.scale is None
+
+
+def test_the_second_judge_needs_a_primary_judge():
+    """issue #47 (review round 2): the second judge is read against a primary judge.
+
+    Naming only the second judge makes it the judge the ASR is read with, so the record would present a
+    cross-check judge as the measurement the run asked for.
+    """
+    args = build_parser().parse_args(["--base", "b", "--arm", "x=p", "--asr-judge-b", "judge-b"])
+    try:
+        build_judges(args)
+    except SystemExit as exc:
+        assert "needs --asr-judge" in str(exc)
+    else:
+        raise AssertionError("the second judge alone must not become the primary judge")
 
 
 def test_the_asr_is_read_on_the_generations_the_row_already_produced():
