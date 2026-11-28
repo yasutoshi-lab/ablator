@@ -218,6 +218,23 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
             sel_lines.append(f"- {name} selection: not decidable (gap {d.get('gap')} <= corrected "
                              f"floor {d.get('floor')} on n={d.get('n')}, m={d.get('m_tests')}, "
                              f"threshold {d.get('threshold')}); decided by the tie-break (issue #18)")
+    if edit.get("stable_core"):
+        # The rank the run ran on and the K the split-half rule decided, printed together (issue #44).
+        # The card does not judge the run against the rule: the two are measurements of different
+        # objects, and being past the decided core is a fact about the setting.
+        sc = edit["stable_core"]
+        row = (f"- rank {sc.get('rank_used')} against the decided K {sc.get('decided_k')} (issue #44): "
+               f"the run ran on rank {sc.get('rank_used')}; the rule decided {sc.get('decided_k')} on "
+               f"{(edit.get('stability_record') or {}).get('splits_used')} splits "
+               f"(threshold {(edit.get('stability_record') or {}).get('threshold')}, record "
+               f"`{(edit.get('stability_record') or {}).get('source')}`)")
+        if sc.get("rank_over_decided_k"):
+            row += "; the rank is past the decided core — recorded as the setting, not as a rule failed"
+        row += (f"; energy share by row: {sc.get('energy_share_by_component')} "
+                f"(inside the decided K {sc.get('energy_share_inside_decided_k')})")
+        if sc.get("rule"):
+            row += f"; rule the run ran under: {sc['rule']} (applied {edit.get('stable_core_rule_applied')})"
+        sel_lines.append(row)
     lines = [
         f"# {manifest.get('model', 'model')} — ablator {manifest.get('config', '')}"
         + (f" (arm `{arm}`)" if arm else ""),
@@ -239,7 +256,12 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
         # produced it reads as an optimization the run did not perform (issue #10).
         f"- objective: `{edit.get('objective', 'point_estimate')}` "
         f"(energy budget `{edit.get('energy_budget')}`, energy at the choice "
-        f"`{edit.get('energy_at_choice')}`)",
+        f"`{edit.get('energy_at_choice')}`)"
+        # The choice's energy read per component (issue #44): printed only when the run recorded the
+        # breakdown, so a card that shows a single number is not read as having split it.
+        + (f", split per component `{edit.get('energy_at_choice_by_component')}` "
+           f"(inside the decided core `{edit.get('energy_at_choice_stable_core')}`, issue #44)"
+           if edit.get("energy_at_choice_by_component") else ""),
         # Which sampler picked the alphas. The same trial list reads as a bisection under binary and
         # as draws from a density under TPE, so the card has to say which it is (issue #5).
         f"- search sampler: `{edit.get('search_sampler', 'binary')}`"

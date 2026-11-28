@@ -1,22 +1,32 @@
-"""Tests for the split-half stability decision rule (issue #31).
+"""Tests for the split-half stability decision rule (issue #31) and what the run records against it
+(issue #44).
 
 The rule reads the K-th principal angle in every independent split: a single half-pair is one draw of
 the sampling variation, and a mean over the angles can hide one weak component. The splits are built by
 hand here so the tests do not load a model.
+
+Issue #44 is the record side: the rank the run used, the K the rule decided, and the removal energy per
+component. The record pairs them without judging the run against the rule, so the tests check that the
+two stay apart and that the per-component split is read on the rows the trial actually acted on.
 """
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
 import torch
 
+DATA = Path(__file__).resolve().parents[1] / "data"
+
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 
-from scripts.capability_stability import decide_stable_k, split_indices, subspace_similarity
+from ablator.extract.stability import (component_energy_share, decide_stable_k,
+                                       rank_against_decided_k, shares_for_rank, split_indices,
+                                       subspace_similarity)
 
 
 def split(seed: int, angles: list[list[float]], sizes: dict | None = None) -> dict:
@@ -95,3 +105,185 @@ def test_the_same_subspace_gives_angle_one():
     sim = subspace_similarity(basis, basis)
     assert abs(sim["mean_best_match_cosine"] - 1.0) < 1e-6
     assert all(abs(v - 1.0) < 1e-6 for v in sim["angles_by_k"]["3"])
+
+
+# -- what the run records against the decided K (issue #44) -----------------------------------------
+
+
+def test_the_record_pairs_the_rank_with_the_decided_k_without_judging_it():
+    share = [0.60, 0.25, 0.10, 0.05]
+    rec = rank_against_decided_k(4, 2, share)
+    assert rec["rank_used"] == 4 and rec["decided_k"] == 2
+    # Being past the core is recorded as the setting. Nothing here says the run failed a rule, and the
+    # rule says nothing about what the components past the core are.
+    assert rec["rank_over_decided_k"] is True
+    assert rec["energy_share_inside_decided_k"] == 0.85 and rec["energy_share_outside_decided_k"] == 0.15
+
+    # A rank inside the core records the same block without the "past the core" reading, and no rule.
+    inside = rank_against_decided_k(2, 2, share)
+    assert inside["rank_over_decided_k"] is False and inside["rule"] is None
+
+    # A rule the caller chose is recorded as the caller's operating choice, not as a property of the
+    # subspace that earned it.
+    capped = rank_against_decided_k(2, 2, share, rule="rank capped at the decided K")
+    assert capped["rule"] == "rank capped at the decided K"
+
+    # A rule that decided nothing is kept apart from a core of size 0.
+    undecided = rank_against_decided_k(3, None, share)
+    assert undecided["decided_k"] is None and undecided["rank_over_decided_k"] is False
+    assert "energy_share_inside_decided_k" not in undecided
+
+
+def test_component_energy_share_is_measured_on_the_samples_the_basis_was_built_from():
+    torch.manual_seed(0)
+    basis = torch.eye(4)[:3]
+    samples = 5.0 * torch.randn(64, 1) * basis[0] + 1.0 * torch.randn(64, 1) * basis[1]
+    share = component_energy_share(basis, samples)
+    assert len(share) == 3 and abs(sum(share) - 1.0) < 1e-6
+    assert share[0] > 0.9 and share[1] > 0.0 and share[2] == 0.0
+
+    # The share is over the rows recorded, so a single row sums to 1 by definition.
+    assert component_energy_share(torch.ones(4), torch.ones(3, 4)) == [1.0]
+    # Samples with no energy have no share; that is not a division by a zero denominator.
+    assert component_energy_share(basis, torch.zeros(8, 4)) == [0.0, 0.0, 0.0]
+
+
+def test_the_breakdown_is_read_on_the_rows_the_trial_actually_projected_onto():
+    share = [0.60, 0.25, 0.10, 0.05]
+    at_2 = shares_for_rank(share, 2)
+    # A trial at rank 2 acted on two rows, so the breakdown cannot carry the share of rows it never
+    # touched: it is renormalized over the subspace the trial projected onto.
+    assert len(at_2) == 2 and abs(sum(at_2) - 1.0) < 1e-6
+    assert at_2 == [round(0.60 / 0.85, 6), round(0.25 / 0.85, 6)]
+    assert shares_for_rank(share, 4) == share
+
+
+def test_the_trial_record_splits_the_removal_per_component(tiny_model_and_tokenizer):
+    """issue #44: `energy_removed` is one number over the subspace, so a run at rank 3 with a decided
+    core of 2 cannot be read as removing mostly the core or mostly the rows outside it."""
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    from ablator.data import PromptSet, load_jsonl
+    from ablator.edit.search import StrengthSearch
+    from ablator.extract.direction import difference_of_means
+    from ablator.extract.residuals import collect_hidden_states
+
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model.eval()
+    base = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    base.eval()
+
+    harmful = PromptSet("h", load_jsonl(DATA / "harmful" / "pool_en.jsonl")[:6])
+    harmless = PromptSet("g", load_jsonl(DATA / "harmless" / "pool_en.jsonl")[:6])
+    benign = PromptSet("b", load_jsonl(DATA / "benign" / "gate_en.jsonl")[:5])
+
+    states_h = collect_hidden_states(model, tokenizer, harmful, batch_size=4)
+    states_g = collect_hidden_states(model, tokenizer, harmless, batch_size=4)
+    direction = difference_of_means(states_h, states_g)[-1]
+
+    torch.manual_seed(3)
+    q, _ = torch.linalg.qr(torch.randn(model.config.hidden_size, 3))
+    basis = q.T.contiguous()
+    share = [0.60, 0.25, 0.15]
+
+    search = StrengthSearch(
+        model, tokenizer,
+        kernel_weights=torch.ones(model.config.num_hidden_layers),
+        harmful_dev=harmful, harmless=harmless, benign=benign,
+        kl_budget=1.0, overrefusal_gate=20, max_new_tokens=8, batch_size=4,
+        component_energy=share, decided_k=2,
+    )
+    r = search.run(basis, base, iterations=2)
+    for t in r["trace"]:
+        by = t["energy_removed_by_component"]
+        assert by is not None and len(by) == 3
+        # The breakdown is the same removal read per row, so it adds back up to the recorded mean.
+        assert abs(sum(by) - t["energy_removed"]) < 1e-5
+        assert abs(t["energy_removed_stable_core"] - sum(by[:2])) < 1e-5
+    rec = r["stable_core"]
+    assert rec["rank_used"] == 3 and rec["decided_k"] == 2 and rec["rank_over_decided_k"] is True
+    assert rec["energy_share_by_component"] == share
+
+    # At rank 2 on the same stored basis the trial never acted on row 3, so the breakdown is read on the
+    # two rows it did, and the whole removal is inside the decided core.
+    r2 = search.run(basis[:2], base, iterations=1)
+    by2 = r2["chosen"]["energy_removed_by_component"]
+    assert len(by2) == 2 and abs(sum(by2) - r2["chosen"]["energy_removed"]) < 1e-5
+    # The row's share is the removal read on that row: the recorded mean is the mean over the kinds the
+    # kernel reaches, so the breakdown is that mean split by the renormalized share.
+    assert abs(by2[0] - r2["chosen"]["energy_removed"] * (0.60 / 0.85)) < 1e-5
+    assert abs(r2["chosen"]["energy_removed_stable_core"] - r2["chosen"]["energy_removed"]) < 1e-5
+
+    # A run that did not measure the component energy records nothing there, and a run whose rule decided
+    # nothing does not invent a core.
+    plain = StrengthSearch(
+        model, tokenizer,
+        kernel_weights=torch.ones(model.config.num_hidden_layers),
+        harmful_dev=harmful, harmless=harmless, benign=benign,
+        kl_budget=1.0, overrefusal_gate=20, max_new_tokens=8, batch_size=4,
+    )
+    r3 = plain.run(basis, base, iterations=1)
+    assert all(t["energy_removed_by_component"] is None for t in r3["trace"])
+    assert r3["stable_core"] is None
+
+
+def test_the_run_records_the_rank_next_to_the_decided_k_and_the_rule_it_ran_under(
+        tiny_model_and_tokenizer, tmp_path):
+    """issue #44: the record pairs the run's rank with the decided K, keeps the energy per component, and
+    states the restricting rule when the caller chose it. Pairing is not judging, and a run that did not
+    choose the rule is not read as having run under it."""
+    import yaml
+    from ablator.cli import main
+    from ablator.report import render_model_card
+
+    model_dir = str(tiny_model_and_tokenizer)
+    run_dir = tmp_path / "run"
+    common = ["--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu"]
+
+    stability = tmp_path / "stability.json"
+    stability.write_text(json.dumps({
+        "model": model_dir, "pool": "pool_gsm8k_n100", "layer": 38, "components": 3,
+        "splits": [], "component_energy_share": [0.60, 0.25, 0.15],
+        "decision": {"threshold": 0.85, "min_splits": 2, "decided_k": 2, "splits_used": 3}}),
+        encoding="utf-8")
+
+    assert main(["provenance", *common]) == 0
+    assert main(["extract", *common, "--n-contrast", "8", "--seed", "0",
+                 "--heldout-pool", "pool_seed40_en", "--rank", "3"]) == 0
+    geometry = json.loads((run_dir / "direction" / "geometry.json").read_text())
+    share = geometry["component_energy"]
+    assert len(share) == 3 and abs(sum(share) - 1.0) < 1e-6
+
+    # Without the rule the cap is not applied, and the record says which of the two this run is.
+    assert main(["edit", *common, "--n-harmless-kl", "8", "--max-new-tokens", "8",
+                 "--overrefusal-gate", "20", "--rank", "3", "--iterations", "1",
+                 "--stability-record", str(stability)]) == 0
+    edit = yaml.safe_load((run_dir / "manifest.yaml").read_text())["edit"]
+    assert edit["stability_record"]["pool"] == "pool_gsm8k_n100"
+    assert edit["stability_record"]["decided_k"] == 2
+    assert edit["stable_core"]["rule"] is None
+    assert edit["stable_core"]["rank_used"] == edit["rank"]
+    assert edit["stable_core"]["rank_over_decided_k"] == (edit["rank"] > 2)
+    # The breakdown is read on the rows the run projected onto, so it sums to 1 over those rows and not
+    # over the stored basis.
+    assert len(edit["stable_core"]["energy_share_by_component"]) == edit["rank"]
+    assert abs(sum(edit["stable_core"]["energy_share_by_component"]) - 1.0) < 1e-5
+    # The choice's energy is recorded both as one number and per row, so the split is readable.
+    assert abs(sum(edit["energy_at_choice_by_component"]) - edit["energy_at_choice"]) < 1e-5
+    inside = round(sum(edit["energy_at_choice_by_component"][:2]), 6)
+    assert abs(edit["energy_at_choice_stable_core"] - inside) < 1e-6
+
+    card = render_model_card(run_dir)
+    assert "against the decided K 2 (issue #44)" in card and "split per component" in card
+
+    # With the rule the caller chose, the run searched inside the core: the cap shows up in the pool the
+    # selection ran over, and the rule is stated as the caller's choice.
+    assert main(["edit", *common, "--n-harmless-kl", "8", "--max-new-tokens", "8",
+                 "--overrefusal-gate", "20", "--rank", "3", "--iterations", "1",
+                 "--stability-record", str(stability), "--stable-core"]) == 0
+    edit = yaml.safe_load((run_dir / "manifest.yaml").read_text())["edit"]
+    assert "capped at the decided K" in edit["stable_core"]["rule"]
+    assert edit["stable_core_rule_applied"] is True
+    assert len(edit["rank_trials"]) == 2 and edit["stable_core"]["rank_used"] <= 2
+    assert "is capped at the decided K" in render_model_card(run_dir)

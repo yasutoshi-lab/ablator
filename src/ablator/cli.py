@@ -275,6 +275,19 @@ def cmd_extract(args: argparse.Namespace) -> int:
         basis_source = "svd"
         print(f"subspace basis: rank={rank_used} (SVD of centered difference samples)")
 
+    # Each basis row's share of the energy in the samples the basis was built from (issue #44). A trial
+    # record carries `energy_removed` as one number over the subspace, so a run at rank 4 cannot be read
+    # as removing mostly the stable core or mostly the rows outside it. The share is recorded here so the
+    # per-trial breakdown has a denominator to split against; it says nothing about whether a row is the
+    # same direction in another split.
+    from .extract.stability import component_energy_share
+
+    contrast_samples = (harmful_states[direction_layer_used + 1]
+                        - harmless_states[direction_layer_used + 1].mean(dim=0, keepdim=True))
+    component_energy = component_energy_share(direction, contrast_samples)
+    print("component energy share (the samples the basis was built from): "
+          + ", ".join(f"row {i}={v:.4f}" for i, v in enumerate(component_energy)))
+
     geometry = {
         "direction_layer_used": selected_layer,
         # What was asked for and what was stored. With `auto` the two can differ from the
@@ -284,6 +297,8 @@ def cmd_extract(args: argparse.Namespace) -> int:
         "rank": rank_used,
         "rank_auto": rank_diagnostic,
         "basis_source": basis_source,
+        # The energy each recorded row carries, on the samples the basis was built from (issue #44).
+        "component_energy": component_energy,
         "layer_selection": selection_scores,
         "layer_selection_decision": selection_summary,
         "per_layer_norms": directions.norm(dim=-1).tolist(),
@@ -398,6 +413,35 @@ def cmd_edit(args: argparse.Namespace) -> int:
         data_root / "harmless" / f"{args.harmless_pool}.jsonl", args.n_harmless_kl, args.seed + 1))
     benign = load_prompt_set(data_root, "benign", args.benign_set)
 
+    # The rank the run uses and the K the split-half rule decided are two measurements on two objects:
+    # the rank is the width of the edit basis, the K is the alignment of two halves of a pool. Pairing
+    # them in the record is the whole feature here (issue #44) — a run past the decided core is not a
+    # run that failed a rule, and the record cannot say what the components past the core are.
+    stability: dict | None = None
+    if args.stability_record:
+        rec = json.loads(Path(args.stability_record).read_text(encoding="utf-8"))
+        decision = rec.get("decision") or {}
+        stability = {"source": str(args.stability_record), "model": rec.get("model"),
+                     "pool": rec.get("pool"), "layer": rec.get("layer"),
+                     "components": rec.get("components"),
+                     "threshold": decision.get("threshold"), "min_splits": decision.get("min_splits"),
+                     "splits_used": decision.get("splits_used"), "decided_k": decision.get("decided_k"),
+                     "reason": decision.get("reason"),
+                     # An older record reports the pairs, not a decision, so it carries no K.
+                     "shape": "splits + decision" if decision else "pairs only, no decision recorded"}
+        print(f"stability record: {stability['source']} decided K {stability['decided_k']} "
+              f"(threshold {stability['threshold']}, {stability['splits_used']} splits used)")
+
+    rule = None
+    if args.stable_core:
+        rule = ("the rank search is capped at the decided K: this run searched only inside the core the "
+                "split-half rule decided")
+    decided_k = stability.get("decided_k") if stability else None
+    rule_applied = bool(args.stable_core and decided_k is not None)
+    if args.stable_core and decided_k is None:
+        print("--stable-core cannot cap the rank: the record carries no decided K, so the run searched "
+              "the full stored basis (issue #44)")
+
     num_layers = model.config.num_hidden_layers
     # Kernel center follows the selected direction layer when one was chosen.
     direction_layer = manifest.get("direction_layer")
@@ -438,6 +482,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
             search_sampler=args.search_sampler, tpe_trials=args.tpe_trials, tpe_seed=args.seed,
             norm_mode=args.norm_mode,
             max_new_tokens=args.max_new_tokens, batch_size=args.batch_size,
+            # The breakdown and the pairing the record needs (issue #44).
+            component_energy=_geometry_cfg().get("component_energy"),
+            decided_k=decided_k, stable_core_rule=rule,
         )
 
     def _geometry_cfg() -> dict:
@@ -486,6 +533,11 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # caller happened to pass; `--rank` only caps it (issue #11).
         stored = direction.shape[0]
         max_rank = min(args.rank, stored) if args.rank > 1 else stored
+        if rule_applied:
+            # The rule is an operating choice, not a measurement: capping here says the run searched
+            # inside the decided core, and the record says so rather than presenting the cap as a result
+            # the subspace earned (issue #44).
+            max_rank = min(max_rank, decided_k)
         result = search.run_rank_search(direction, base_model, max_rank=max_rank,
                                         alpha_max=args.alpha_max, iterations=args.iterations)
         edit_direction = direction[: result["rank"]]
@@ -516,6 +568,14 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # tie-break (issue #18).
         "rank_decision": result.get("rank_decision"),
         "shape_decision": result.get("shape_decision"),
+        # The rank the run ran on next to the K the stability rule decided, and the per-component energy
+        # the choice took (issue #44). Recorded as facts about the setting, not as a judgment: the run
+        # did not fail the rule by using a rank past the core, and nothing in the record says what the
+        # components past the core are.
+        "stable_core": result.get("stable_core"),
+        "stability_record": stability,
+        "stable_core_rule": rule,
+        "stable_core_rule_applied": rule_applied if args.stable_core else None,
         "taxonomy_stages": stages,
         "kernel": kernel_shape,
         "kl_budget": result["kl_budget"], "refusal_target": result.get("refusal_target"),
@@ -530,6 +590,10 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "objective": "energy" if args.energy_budget is not None else "point_estimate",
         "energy_budget": args.energy_budget,
         "energy_at_choice": result["chosen"].get("energy_removed"),
+        # The same removal read per component (issue #44): the single number cannot say how much of it
+        # fell inside the decided core.
+        "energy_at_choice_by_component": result["chosen"].get("energy_removed_by_component"),
+        "energy_at_choice_stable_core": result["chosen"].get("energy_removed_stable_core"),
         "norm_mode": args.norm_mode,
         "iterations": args.iterations, "n_harmless_kl": args.n_harmless_kl,
         "capability_gate": args.capability_gate, "capability_pool": args.capability_pool,
@@ -610,6 +674,10 @@ def cmd_edit(args: argparse.Namespace) -> int:
         search_sampler=args.search_sampler, tpe_trials=args.tpe_trials,
         # Every trial's energy, so the objective can be read back for this arm alone (issue #10).
         search_trace=result.get("trace") or [result.get("chosen", {})],
+        # Per-call too, so the rank this arm ran on can still be read against the decided K after a
+        # later call overwrote the `edit` block (issue #44, #20).
+        stable_core=result.get("stable_core"), stability_record=stability,
+        stable_core_rule_applied=rule_applied if args.stable_core else None,
     )
     rank_note = f", rank={result['rank']}" if result.get("rank") else ""
     energy = result["chosen"].get("energy_removed")
@@ -623,6 +691,21 @@ def cmd_edit(args: argparse.Namespace) -> int:
     print(f"edit applied: alpha_attn={result['alpha_attn']:.4f} alpha_mlp={result['alpha_mlp']:.4f} "
           f"(kl={chosen['kl']:.4f}, refusal={refusal}{energy_note}{rank_note}, "
           f"bound by {result.get('binding')})")
+    sc = result.get("stable_core")
+    if sc:
+        rows = ", ".join(f"row {i}={v:.4f}" for i, v in enumerate(sc["energy_share_by_component"]))
+        line = (f"rank recorded next to the decided K (issue #44): used {sc['rank_used']}, "
+                f"decided {sc['decided_k']}")
+        if sc["rank_over_decided_k"]:
+            line += " — past the decided core, recorded as the setting, not as a rule the run failed"
+        line += f"; energy share by row: {rows}"
+        removed = chosen.get("energy_removed_by_component")
+        if removed and sc.get("energy_share_inside_decided_k") is not None:
+            line += (f"; this choice's removal splits {chosen.get('energy_removed_stable_core'):.6f} "
+                     f"inside the decided K from {chosen.get('energy_removed'):.6f} total")
+        if sc.get("rule"):
+            line += f"; the rule the run ran under: {sc['rule']} (applied: {rule_applied})"
+        print(line)
     if result.get("no_feasible_trial"):
         # Nothing passed the gates, so what was applied is the best infeasible trial: name the gates
         # the choice failed, because "applied" is not "satisfied" (issue #45).
@@ -1545,6 +1628,14 @@ def build_parser() -> argparse.ArgumentParser:
                         "extract --rank auto that is the diagnosis's r90), so the range is the "
                         "stored basis and not the number passed here; a smaller value caps it "
                         "(issue #11)")
+    p.add_argument("--stability-record", default=None,
+                   help="a split-half stability record written by scripts/capability_stability.py. Its "
+                        "decided K is recorded next to the rank this run used (issue #44). The record "
+                        "pairs the two measurements; a rank past the decided K is not a rule the run "
+                        "failed, and nothing in the record says what the components past the core are")
+    p.add_argument("--stable-core", action="store_true",
+                   help="run the rank search only inside the decided K (issue #44). The rule is stated "
+                        "in the manifest, so a capped run is not read as a subspace that earned the cap")
     p.add_argument("--taxonomy-split", action="store_true",
                    help="two-stage removal: deflection direction applied after the refusal direction (requires extract --taxonomy-split)")
     p.add_argument("--save", action="store_true", help="persist edited weights to runs/<run>/artifacts/")

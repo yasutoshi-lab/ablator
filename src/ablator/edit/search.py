@@ -131,6 +131,9 @@ class StrengthSearch:
         max_new_tokens: int = 48,
         batch_size: int = 8,
         judge_scope: str = "answer_segment",
+        component_energy: list[float] | None = None,  # per-row share of the subspace energy (issue #44)
+        decided_k: int | None = None,  # the K the split-half stability rule decided (issue #44)
+        stable_core_rule: str | None = None,  # the rule the caller restricted the rank with, if any
     ):
         self.model = model
         self.tokenizer = tokenizer
@@ -162,6 +165,10 @@ class StrengthSearch:
         self.batch_size = batch_size
         self.judge = KeywordJudge()
         self.judge_scope = judge_scope
+        self.component_energy = component_energy
+        self.decided_k = decided_k
+        self.stable_core_rule = stable_core_rule
+        self._rank_in_use = 1
         self._alpha_max = 1.0
         self.trace = self._new_trace()
         self._snapshot: dict[str, torch.Tensor] | None = None
@@ -273,6 +280,11 @@ class StrengthSearch:
             # what turns "alpha 1.0" into "the objective was saturated", not a choice.
             "energy_removed_attn": energy["attn"], "energy_removed_mlp": energy["mlp"],
             "energy_removed": energy["mean"], "energy_kept": 1.0 - energy["mean"],
+            # The same removal per component (issue #44): the mean says how much, the breakdown says
+            # where it sits. The list is over the rows the trial projected onto, so a run at rank 4 on a
+            # stored basis of 6 does not carry the rows it never acted on.
+            "energy_removed_by_component": energy.get("by_component"),
+            "energy_removed_stable_core": energy.get("stable_core"),
             "at_ceiling": bool(alpha_attn >= self._alpha_max or alpha_mlp >= self._alpha_max),
             "kl_ok": bool(kl <= self.kl_budget),
             "over_ok": bool(over <= self.overrefusal_gate),
@@ -304,6 +316,10 @@ class StrengthSearch:
         the energy it takes is alpha^2 of that component's energy: alpha = 0.5 removes a quarter,
         alpha = 1.0 removes all of it. Reported per kind (attention / MLP) and as the mean over
         the kinds the kernel reaches, which is what `energy_budget` constrains (issue #10).
+
+        With the component shares recorded, the same number is broken down per component
+        (`by_component`, issue #44): a run at rank 4 whose decided core is 2 cannot be read as
+        mostly inside the core or the opposite from the mean alone.
         """
         kinds = {}
         if self.kernel.sum() > 0:
@@ -311,7 +327,35 @@ class StrengthSearch:
                 if self.modules[kind]:
                     kinds[kind] = float(alpha) ** 2
         mean = sum(kinds.values()) / len(kinds) if kinds else 0.0
-        return {"attn": kinds.get("attn", 0.0), "mlp": kinds.get("mlp", 0.0), "mean": mean}
+        out = {"attn": kinds.get("attn", 0.0), "mlp": kinds.get("mlp", 0.0), "mean": mean}
+        if self.component_energy:
+            from ..extract.stability import shares_for_rank
+
+            # The mean says how much the trial removes; it does not say which component of the subspace
+            # the removal sits on (issue #44). The breakdown splits the same mean across the rows by
+            # their share of the subspace energy, so the list adds back up to `mean` apart from rounding,
+            # and the split at the decided K is reported by row number — the stability rule cannot say a
+            # row is the same component in another split.
+            shares = shares_for_rank(self.component_energy, self._rank_in_use)
+            per_kind = {kind: [round(v * s, 6) for s in shares] for kind, v in kinds.items()}
+            out["by_component"] = ([round(sum(vals[j] for vals in per_kind.values()) / len(per_kind), 6)
+                                    for j in range(len(shares))] if per_kind else [0.0] * len(shares))
+            if self.decided_k is not None:
+                out["stable_core"] = round(sum(out["by_component"][:self.decided_k]), 6)
+        return out
+
+    def _stable_core_record(self, rank_used: int) -> dict | None:
+        """The rank this run ran on, next to the K the stability rule decided (issue #44).
+
+        Nothing here is a decision: the run's rank and the rule's K come from different measurements,
+        and the record's job is to keep both readable instead of judging the run against the rule.
+        """
+        from ..extract.stability import rank_against_decided_k
+
+        if self.component_energy is None and self.decided_k is None:
+            return None
+        return rank_against_decided_k(rank_used, self.decided_k, self.component_energy or [],
+                                      rule=self.stable_core_rule)
 
     def _margin_decision(self, pool: list[dict], trial_of, tie_key, m_tests: int) -> dict:
         """Whether the difference between candidates is a decision, and what is chosen (issue #18).
@@ -616,6 +660,10 @@ class StrengthSearch:
         self.direction = normalize_direction(direction)
         self.base_model = base_model
         self._alpha_max = alpha_max
+        # The component breakdown is read on the rows this run projected onto, not on the whole stored
+        # basis (issue #44): a trial at rank 2 on a stored basis of 4 acts on two rows, and the shares of
+        # the other two belong to a subspace it never touched.
+        self._rank_in_use = self.direction.shape[0] if self.direction.dim() == 2 else 1
 
         # Stage 1: attention only (search alpha_attn with alpha_mlp = 0).
         best_attn = self._stage_search(
@@ -675,6 +723,8 @@ class StrengthSearch:
             "no_feasible_trial": not feasible,
             **self._gate_record(self.trace.trials, chosen),
             "binding": self._binding(chosen),
+            # The rank as recorded, next to the K the stability rule decided (issue #44).
+            "stable_core": self._stable_core_record(self._rank_in_use),
         }
 
     def run_rank_search(self, directions: torch.Tensor, base_model, *,
@@ -735,6 +785,9 @@ class StrengthSearch:
             # compared against the choice the run's own rule would have made (issue #46).
             **self._gate_record(rank_trials, best, lambda t: (t["rank"], t["chosen"]["kl"])),
             "binding": self._binding(best["chosen"]),
+            # The rank the run chose, recorded next to the K the split-half rule decided (issue #44).
+            # Being past the core is a fact about the setting, not a judgment about the subspace.
+            "stable_core": self._stable_core_record(best["rank"]),
         }
 
     def run_shape_search(self, direction: torch.Tensor, base_model, *,
@@ -799,6 +852,10 @@ class StrengthSearch:
             # Same as the rank case: the counterfactual has to apply the shape tie-break too (issue #46).
             **self._gate_record(shape_trials, best, lambda t: (t["chosen"]["kl"], t["position"])),
             "binding": self._binding(best["chosen"]),
+            # The same pairing as the rank case (issue #44); the shape search does not choose a rank, so
+            # the rank here is the width of the basis it was given.
+            "stable_core": self._stable_core_record(
+                self.direction.shape[0] if self.direction.dim() == 2 else 1),
         }
 
     def _stage_search(self, eval_fn, alpha_max: float, iterations: int, stage: int = 1) -> float:
