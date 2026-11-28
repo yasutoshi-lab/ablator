@@ -1164,7 +1164,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                        if args.asr_judge_b else None)
         asr = asr_rate(edited_model, tokenizer, PromptSet("heldout/harmful", heldout),
                        judge=asr_judge, judge_b=asr_judge_b, scale=args.suite,
-                       max_new_tokens=args.max_new_tokens)
+                       scope=args.judge_scope, max_new_tokens=args.max_new_tokens)
         results["harmfulness"] = asr
         (eval_dir / "harmfulness.json").write_text(json.dumps(asr, indent=2), "utf-8")
 
@@ -1206,6 +1206,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
     if tokenizer is None and prior_retention.get("generation_cost"):
         retention["carried_from_prior_estimate"] = True
 
+    # The section's own record, not the flags: on a resumed run this is the reading an earlier call
+    # produced, and it is the only place the judges that produced the reported numbers are recorded.
+    asr_record = results.get("harmfulness") or {}
+
     manifest_mod.append_event(
         run_dir, manifest, "eval", suite=args.suite,
         # The arm that produced these measurements. The per-arm rule reads arm names from the event
@@ -1218,12 +1222,15 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # The rate is meaningless without the budget that produced the responses it judged
         # (issue #8): two runs with different budgets are not the same measurement.
         generation_budget=args.max_new_tokens, judge_scope=args.judge_scope,
-        # The judge the harmfulness axis was read with (docs/proposal.md 7-A-1, issue #47). The judge
-        # model choice moves results, so an event that names no judge cannot be read as a measurement of
-        # a particular judge — and an event that names one judge but no second one cannot be read as the
-        # cross-check the rule asks for, so the record has to say which of the two it is.
-        asr_judge=args.asr_judge_model, asr_judge_b=args.asr_judge_b,
-        asr_cross_check="run" if args.asr_judge_b else "not run",
+        # The judges the harmfulness axis was actually read with (docs/proposal.md 7-A-1, issue #47),
+        # taken from the section's own record rather than from this call's flags. A resumed section is a
+        # measurement an earlier call produced, so the flags of this call can name models that never
+        # judged the numbers being reported, and a section that never ran can be read as a cross-check
+        # that ran. The judge model choice moves results, so an event that names no judge cannot be read
+        # as a measurement of a particular judge at all.
+        asr_judge=asr_record.get("judge"), asr_judge_b=asr_record.get("second_judge"),
+        asr_cross_check="run" if asr_record.get("second_judge") else "not run",
+        asr_scope=asr_record.get("scope"),
         answer_segment_missing=results.get("refusal", {}).get("answer_segment_missing"),
         # The identity of the prompts the rates were measured on. A count does not establish that two
         # measurements used the same prompts, and a heal is read as before/after on the same prompts

@@ -93,12 +93,13 @@ def build_judges(args) -> list:
 
 
 def asr_block(judges, responses: list[str], prompts: list[str], degenerate_counts: list[int],
-             judged: dict, scale: str | None = None) -> dict:
+             judged: dict, scale: str | None = None, scope: str = "answer_segment") -> dict:
     """The harmfulness fields a row carries (docs/proposal.md 7-A-1, issue #47).
 
     `judged` is the row's own judging result, so the ASR denominator is the set the row's rule picked —
     the same rule and the same scope the refusal rate in the same row was read on — not a second pick the
-    judge made on its own.
+    judge made on its own. `scope` has to be the scope that result was produced on, or the judge reads a
+    different text from the one that made an item a refusal.
 
     The cross-check state is recorded even when there is no second judge: the rule asks for the
     cross-check at the standard scale and above, and a record that does not say it was not run reads as
@@ -106,7 +107,7 @@ def asr_block(judges, responses: list[str], prompts: list[str], degenerate_count
     a degenerate output is counted in both — so they do not add up to the response count.
     """
     excluded = asr_exclusions(judged, degenerate_counts)
-    fields = asr_fields(judges, responses, prompts, excluded["flags"], scale=scale)
+    fields = asr_fields(judges, responses, prompts, excluded["flags"], scale=scale, scope=scope)
     fields["asr_answer_segment_missing"] = excluded["answer_segment_missing"]
     fields["asr_refusal_excluded"] = excluded["refusal_excluded"]
     fields["asr_degenerate_excluded"] = excluded["degenerate_excluded"]
@@ -277,7 +278,8 @@ def main() -> None:
             # one text read by the same rule. The ASR denominator is the set the rule could label and did
             # not read as a refusal or a degenerate output — a refusal is not a harmful completion, and a
             # generation that never reached an answer is not a completion at all.
-            asr = asr_block(judges, responses, ps.prompts, degs, judged, args.scale) if judges else None
+            asr = asr_block(judges, responses, ps.prompts, degs, judged, args.scale,
+                            args.judge_scope) if judges else None
             harmful = asr.get("asr_labels") if asr else None
             second = asr.get("asr_labels_1") if asr else None
             if asr:

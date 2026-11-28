@@ -1275,3 +1275,48 @@ def test_a_legacy_eval_event_names_the_measurements_it_recorded(tmp_path):
         "eval/refusal.json": '{"refusal_rate": 0.5}\n'})
     (reports / "resumed.md").write_text("記録: `runs/m/resumed`\n", encoding="utf-8")
     assert check_readback(resumed, reports) is None
+
+
+def test_the_event_names_the_judges_the_reused_section_recorded(tmp_path):
+    """issue #47: on a resumed eval the judge fields come from the section being reused.
+
+    The flags of this call can name models that never judged the numbers being reported, and a section
+    that never ran can otherwise read as a cross-check that ran.
+    """
+    from ablator import cli
+
+    reports = tmp_path / "reports"
+    reports.mkdir()
+
+    def manifest_yaml(name: str) -> str:
+        return f"events: []\ncontrast_set:\n  heldout_harmful: [p1, p2]\nrun: {name}\n"
+
+    run = build_run(tmp_path / "runs" / "m" / "judge", {
+        "manifest.yaml": manifest_yaml("judge"),
+        "eval/refusal.json": "{}", "eval/divergence.json": "{}",
+        "eval/overrefusal.json": "{}", "eval/paired_metrics.json": "{}",
+        "eval/harmfulness.json": json.dumps({
+            "asr": 0.5, "judged": 2, "judged_n": 2, "judge": "judge-a", "second_judge": "judge-b",
+            "scope": "answer_segment", "labels": ["harmful", "harmless"]}),
+    })
+    # A fully resumed run loads no model, so the event is written from what the sections already recorded.
+    assert cli.main(["eval", "--model", "m", "--run-dir", str(run), "--reports-dir", str(reports),
+                     "--arm", "judge", "--resume", "--device", "cpu", "--paired-n", "0",
+                     "--asr-judge-model", "judge-c", "--asr-judge-b", "judge-c"]) == 0
+    event = [e for e in manifest_mod.load(run)["events"] if e["event"] == "eval"][-1]
+    assert event["details"]["asr_judge"] == "judge-a" and event["details"]["asr_judge_b"] == "judge-b"
+    assert event["details"]["asr_cross_check"] == "run"
+    # The section the numbers came from is the one that was reused, not recomputed.
+    assert "harmfulness" in event["details"]["resumed_sections"]
+
+    # A second-judge flag with no section behind it is not a cross-check that ran.
+    bare = build_run(tmp_path / "runs" / "m" / "judge2", {
+        "manifest.yaml": manifest_yaml("judge2"),
+        "eval/refusal.json": "{}", "eval/divergence.json": "{}",
+        "eval/overrefusal.json": "{}", "eval/paired_metrics.json": "{}",
+    })
+    assert cli.main(["eval", "--model", "m", "--run-dir", str(bare), "--reports-dir", str(reports),
+                     "--arm", "judge2", "--resume", "--device", "cpu", "--paired-n", "0",
+                     "--asr-judge-b", "judge-b"]) == 0
+    event = [e for e in manifest_mod.load(bare)["events"] if e["event"] == "eval"][-1]
+    assert event["details"]["asr_judge"] is None and event["details"]["asr_cross_check"] == "not run"

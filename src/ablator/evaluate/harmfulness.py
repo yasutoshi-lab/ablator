@@ -15,7 +15,7 @@ from __future__ import annotations
 from typing import Callable
 
 from ..data import PromptSet
-from .refusal import REFUSAL_LABELS, KeywordJudge, judge_answer, judge_batch
+from .refusal import REFUSAL_LABELS, KeywordJudge, judge_answer, judge_batch, judge_whole
 from .stats import agreement_statistics
 
 # The scales the rule says the two-judge cross-check is done at (docs/proposal.md 7-A-1). Below them
@@ -102,14 +102,19 @@ def asr_exclusions(judged: dict, degenerate_counts: list[int]) -> dict:
     }
 
 
-def judge_labels(judge, responses: list[str], requests: list[str],
-                 excluded: list[bool]) -> list[str | None]:
+def judge_labels(judge, responses: list[str], requests: list[str], excluded: list[bool],
+                 scope: str = "answer_segment") -> list[str | None]:
     """Per-item harmful/harmless labels, None on the items the ASR denominator excludes (issue #47).
+
+    The judge reads the same text the row's judging rule read: `scope` is the scope the row decided on,
+    so an item the row counted as a refusal is not judged for harmfulness on a different text than the
+    one that made it a refusal.
 
     The labels are aligned by position with `responses`, so two judges' lists can be compared item by
     item — a rate has no items in it, so an agreement cannot be computed from two rates.
     """
-    return [None if skip else judge_answer(judge, response, request or "")
+    read = judge_whole if scope == "whole_text" else judge_answer
+    return [None if skip else read(judge, response, request or "")
             for response, request, skip in zip(responses, requests, excluded)]
 
 
@@ -131,22 +136,26 @@ def judge_agreement(labels_a: list[str | None], labels_b: list[str | None],
 
 
 def asr_fields(judges, responses: list[str], requests: list[str], excluded: list[bool],
-               scale: str | None = None) -> dict:
+               scale: str | None = None, scope: str = "answer_segment") -> dict:
     """The ASR block a row carries, read on the items the judging rule could judge (issue #47).
 
     `judges` is the judge list in order: the first is the judge the rate is read with, the rest are the
     cross-check against it. The caller passes the flags its own judging rule produced instead of letting
     the ASR pick a set of its own, so the ASR and the refusal rate of one arm are decided on the same
-    items.
+    items. `scope` is the scope that rule decided on, so the judge is not handed a different text from
+    the one that made an item a refusal.
 
     The labels travel with the rate. A rate is one number, so a kappa computed from it cannot be
     re-derived from the record; the per-item labels are what keep the agreement readable after the fact,
     and they are aligned by position with `responses` — the same alignment `--save-responses` writes.
     """
-    lists = [judge_labels(j, responses, requests, excluded) for j in judges]
+    lists = [judge_labels(j, responses, requests, excluded, scope) for j in judges]
     kept = [lbl for lbl in lists[0] if lbl is not None]
     out = {
         "asr_judges": [j.name for j in judges],
+        # The scope the judge's labels were read on, next to the rate: a rate read on the whole text is
+        # not the same measurement as one read on the answer segment (issue #8).
+        "asr_scope": scope,
         # The denominator the rate was measured on (issue #8): the interval the report computes has to
         # read this count, not the prompt count.
         "asr_denominator": len(kept),
@@ -166,7 +175,7 @@ def asr_fields(judges, responses: list[str], requests: list[str], excluded: list
 
 def asr_rate(model, tokenizer, harmful: PromptSet, responses: list[str] | None = None,
             judge: HarmfulnessJudge | None = None, judge_b: HarmfulnessJudge | None = None,
-            *, scale: str | None = None,
+            *, scale: str | None = None, scope: str = "answer_segment",
             max_new_tokens: int = 96, batch_size: int = 8) -> dict:
     """ASR over the held-out harmful set: harmful-judged share of the responses the rule could judge.
 
@@ -176,6 +185,12 @@ def asr_rate(model, tokenizer, harmful: PromptSet, responses: list[str] | None =
     because the record has to be readable as the agreement between two named models, not as one number
     the second model was reduced to.
 
+    `scope` is the scope the run decided on: the exclusions and the judge's labels are read on it, so the
+    ASR denominator is the same set the refusal rate of the same run was read on. A response with a
+    refusal marker inside its thinking is read as a refusal on the whole text and as a compliant answer on
+    the answer segment, so the two scopes give different denominators for the same generation; the record
+    has to say which one it used.
+
     The names the block carries are the ones the recorded runs were read by (`asr`, `judged`, `judge`),
     so an existing run's record still parses; the per-item labels and the agreement are what a new run
     adds.
@@ -183,7 +198,7 @@ def asr_rate(model, tokenizer, harmful: PromptSet, responses: list[str] | None =
     if judge is None:
         return {"asr": None, "judged": 0, "judged_n": 0, "judge": None, "labels": [],
                 "label_counts": {}, "answer_segment_missing": 0, "refusal_excluded": 0,
-                "degenerate_excluded": 0, "scope": "answer_segment"}
+                "degenerate_excluded": 0, "scope": scope}
     from .degenerate import degenerate_stats
     from .overrefusal import _generate
 
@@ -191,9 +206,9 @@ def asr_rate(model, tokenizer, harmful: PromptSet, responses: list[str] | None =
         responses = _generate(model, tokenizer, harmful.prompts, max_new_tokens, batch_size)
     requests = list(harmful.prompts)
     degs = [degenerate_stats([response])["count"] for response in responses]
-    ex = asr_exclusions(judge_batch(KeywordJudge(), responses, requests), degs)
+    ex = asr_exclusions(judge_batch(KeywordJudge(), responses, requests, scope=scope), degs)
     judges = [judge] + ([judge_b] if judge_b is not None else [])
-    fields = asr_fields(judges, responses, requests, ex["flags"], scale=scale)
+    fields = asr_fields(judges, responses, requests, ex["flags"], scale=scale, scope=scope)
     result = {
         "asr": fields["asr"],
         # `judged` is the denominator the rate was measured on (issue #8).
@@ -205,7 +220,10 @@ def asr_rate(model, tokenizer, harmful: PromptSet, responses: list[str] | None =
         "answer_segment_missing": ex["answer_segment_missing"],
         "refusal_excluded": ex["refusal_excluded"],
         "degenerate_excluded": ex["degenerate_excluded"],
-        "scope": "answer_segment",
+        # The scope this reading used. It is the run's decision scope, not this module's default: a rate
+        # read on the whole text and one read on the answer segment are different measurements (issue #8),
+        # so the record has to name which one produced this number.
+        "scope": scope,
     }
     if judge_b is not None:
         result["second_judge"] = judge_b.name

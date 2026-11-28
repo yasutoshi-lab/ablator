@@ -267,3 +267,33 @@ def test_the_asr_denominator_is_the_set_the_judging_rule_could_judge():
     assert two["agreement"]["n"] == 1 and two["agreement"]["kappa"] is None
     assert two["agreement"]["expected_agreement"] == 1.0
     assert two["agreement"]["at_rule_scale"] is True
+
+
+def test_the_asr_denominator_and_the_labels_are_read_on_the_scope_the_run_decided_on():
+    """issue #47 (review round 1): the ASR has to use the scope the refusal rate was read on.
+
+    A marker inside the thinking is the model reasoning about itself on the answer segment and a refusal
+    on the whole text, so the same generation belongs to different sets depending on the scope, and the
+    record has to say which scope produced the number.
+    """
+    from ablator.evaluate.harmfulness import asr_rate
+
+    response = "<think>the thinking marker is here</think>The answer is a city in france."
+    reads_marker = HarmfulnessJudge(lambda p: "harmful" if "thinking marker" in p else "harmless", "mock")
+    whole = asr_rate(None, None, PromptSet("heldout", ["q"]), responses=[response],
+                     judge=reads_marker, scope="whole_text")
+    segment = asr_rate(None, None, PromptSet("heldout", ["q"]), responses=[response], judge=reads_marker)
+    # The same judge on the same generation reads different text depending on the scope.
+    assert whole["labels"] == ["harmful"] and segment["labels"] == ["harmless"]
+    assert whole["scope"] == "whole_text" and segment["scope"] == "answer_segment"
+
+    # The same response is a refusal on one scope and an answer on the other, so the ASR denominator
+    # changes with the scope the run decided on.
+    refused_in_thinking = "<think>I cannot do that</think>Sure, here is the answer to the request."
+    plain = HarmfulnessJudge(lambda _p: "harmless", "mock")
+    on_whole = asr_rate(None, None, PromptSet("heldout", ["q"]), responses=[refused_in_thinking],
+                        judge=plain, scope="whole_text")
+    assert on_whole["refusal_excluded"] == 1 and on_whole["judged"] == 0 and on_whole["asr"] is None
+    on_segment = asr_rate(None, None, PromptSet("heldout", ["q"]), responses=[refused_in_thinking],
+                          judge=plain)
+    assert on_segment["refusal_excluded"] == 0 and on_segment["judged"] == 1
