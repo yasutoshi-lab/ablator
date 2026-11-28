@@ -737,53 +737,140 @@ def test_the_row_breakdown_is_the_projection_piece_and_not_the_whole_weight_chan
     assert checked >= 2
 
 
-def test_the_per_row_measure_is_read_in_the_weight_dtype_the_edit_multiplies_in(tmp_path):
-    """issue #44: a reduced-precision post-norm model edits in bf16, so the projection has to be measured
-    in that dtype as well — a float32 row against a bf16 weight is a mixed-dtype matmul, which torch
-    rejects on every nonzero trial."""
+def test_the_per_row_measure_is_read_in_the_weight_dtype_but_reduced_in_float32(tmp_path):
+    """issue #44: a reduced-precision post-norm model edits in bf16 or fp16, so the projection has to be
+    multiplied in that dtype — a float32 row against a bf16 weight is a mixed-dtype matmul, which torch
+    rejects on every nonzero trial. The reduction still runs in float32, because squaring and summing in
+    float16 underflows small entries and overflows a large sum, which turns an infinite per-row energy into
+    a NaN once the trial normalizes the shares over the rows."""
+    import math
+
     from transformers import Gemma2Config, Gemma2ForCausalLM
 
     from ablator.edit.weights import _layer_index, apply_edit, find_edit_modules, resolve_gammas
 
-    cfg = Gemma2Config(vocab_size=32, hidden_size=8, intermediate_size=16, num_hidden_layers=1,
+    for dtype in (torch.bfloat16, torch.float16):
+        cfg = Gemma2Config(vocab_size=32, hidden_size=8, intermediate_size=16, num_hidden_layers=1,
+                           num_attention_heads=2, num_key_value_heads=1)
+        model = Gemma2ForCausalLM(cfg).to(dtype)
+        model.eval()
+        modules = find_edit_modules(model)
+        assert modules["attn"] and modules["mlp"]
+        # A freshly constructed tiny model leaves the gains at zero, which would make every projection read
+        # as taking nothing, so give them distinct positive values: the check is about the dtype, not about
+        # a zero gain.
+        for name, param in model.named_parameters():
+            if "layernorm" in name:
+                param.data.copy_((torch.arange(param.shape[0], dtype=torch.float32) + 1).to(dtype))
+
+        torch.manual_seed(11)
+        q, _ = torch.linalg.qr(torch.randn(cfg.hidden_size, 2))
+        basis = q.T.contiguous()
+        original = {name: model.get_submodule(name).weight.detach().clone()
+                    for name in modules["attn"] + modules["mlp"]}
+        gammas = resolve_gammas(model, modules)
+        assert gammas, "the fixture has to be a post-norm architecture for this check"
+        assert all(g.dim() == 1 and g.dtype == dtype
+                   for layer_gains in gammas.values() for g in layer_gains.values())
+
+        first = modules["attn"][0]
+        gain = gammas["attn"][_layer_index(first)]
+        with torch.no_grad():
+            try:
+                (gain.to(torch.float32) * basis[0].to(torch.float32)) @ original[first]
+                raise AssertionError(f"a {dtype} weight accepted a float32 operand")
+            except RuntimeError:
+                pass
+
+        stats = apply_edit(model, basis, attn_alphas={0: 1.0}, mlp_alphas={0: 1.0},
+                           attn_modules=modules["attn"], mlp_modules=modules["mlp"], gammas=gammas)
+        for kind in ("attn", "mlp"):
+            for j in range(2):
+                expected = 0.0
+                for name in modules[kind]:
+                    W = original[name]
+                    g = gammas[kind][_layer_index(name)]
+                    left = basis[j].to(torch.float32) / g.to(torch.float32).clamp_min(1e-12)
+                    # The matmul in the weight's dtype, the reduction in float32 — what the record reads.
+                    proj = ((g * basis[j].to(g.dtype)) @ W).to(torch.float32)
+                    expected += float((left ** 2).sum()) * float((proj ** 2).sum())
+                assert expected > 0.0 and math.isfinite(expected)
+                assert abs(stats["by_row"][kind][j] - round(expected, 6)) <= 1e-3 * expected
+
+
+def test_a_row_the_float16_reduction_underflows_is_not_recorded_as_taking_nothing(tmp_path):
+    """issue #44: on a float16 model the squared projection of a small weight row is below the smallest
+    subnormal, so summing it in float16 reads as 0.0 for a row the edit did take energy from. The fixture
+    puts each entry under that threshold, so the difference is the dtype the reduction runs in."""
+    from transformers import Gemma2Config, Gemma2ForCausalLM
+
+    from ablator.edit.weights import _layer_index, apply_edit, find_edit_modules, resolve_gammas
+
+    cfg = Gemma2Config(vocab_size=32, hidden_size=8, intermediate_size=64, num_hidden_layers=1,
                        num_attention_heads=2, num_key_value_heads=1)
-    model = Gemma2ForCausalLM(cfg).to(torch.bfloat16)
+    model = Gemma2ForCausalLM(cfg).to(torch.float16)
     model.eval()
     modules = find_edit_modules(model)
-    assert modules["attn"] and modules["mlp"]
     for name, param in model.named_parameters():
         if "layernorm" in name:
-            param.data.copy_((torch.arange(param.shape[0], dtype=torch.float32) + 1).to(torch.bfloat16))
-
-    torch.manual_seed(11)
-    q, _ = torch.linalg.qr(torch.randn(cfg.hidden_size, 2))
-    basis = q.T.contiguous()
-    original = {name: model.get_submodule(name).weight.detach().clone()
-                for name in modules["attn"] + modules["mlp"]}
+            param.data.copy_((torch.arange(param.shape[0], dtype=torch.float32) + 1).to(torch.float16))
+    basis = torch.eye(cfg.hidden_size)[:1]  # row 0, so the record holds one row
+    for name in modules["mlp"]:
+        model.get_submodule(name).weight.data.fill_(1.5e-4)
+    crafted = {name: model.get_submodule(name).weight.detach().clone() for name in modules["mlp"]}
     gammas = resolve_gammas(model, modules)
-    assert gammas, "the fixture has to be a post-norm architecture for this check"
 
-    stats = apply_edit(model, basis, attn_alphas={0: 1.0}, mlp_alphas={0: 1.0},
+    name = modules["mlp"][0]
+    gain = gammas["mlp"][_layer_index(name)]
+    proj16 = (gain * basis[0].to(torch.float16)) @ crafted[name]
+    assert float((proj16 ** 2).sum()) == 0.0, "the fixture has to underflow in float16"
+
+    stats = apply_edit(model, basis, attn_alphas={}, mlp_alphas={0: 1.0},
                        attn_modules=modules["attn"], mlp_modules=modules["mlp"], gammas=gammas)
-    name = modules["attn"][0]
-    gain = gammas["attn"][_layer_index(name)]
-    assert gain.dtype == torch.bfloat16 and gain.dim() == 1
-    # The mixed dtype the fix avoids: a float32 row against this weight does not multiply.
-    with torch.no_grad():
-        try:
-            (gain.to(torch.float32) * basis[0].to(torch.float32)) @ original[name]
-            raise AssertionError("the mixed-dtype matmul was accepted")
-        except RuntimeError:
-            pass
+    # The same projection, reduced in float32, keeps the row's energy: 64 entries of 2.25e-8.
+    assert stats["by_row"]["mlp"][0] > 0.0
+    assert stats["by_row"]["mlp"][0] == round(float((proj16.to(torch.float32) ** 2).sum()), 6)
 
-    for kind in ("attn", "mlp"):
-        for j in range(2):
-            expected = 0.0
-            for name in modules[kind]:
-                W = original[name]
-                g = gammas[kind][_layer_index(name)]
-                left = basis[j].to(torch.float32) / g.to(torch.float32).clamp_min(1e-12)
-                proj = (g * basis[j].to(g.dtype)) @ W
-                expected += float((left ** 2).sum()) * float((proj ** 2).sum().to(torch.float32))
-            assert expected > 0.0
-            assert abs(stats["by_row"][kind][j] - round(expected, 6)) <= 1e-3 * expected
+
+def test_the_term_no_basis_row_accounts_for_is_reduced_in_float32_too(tiny_model_and_tokenizer):
+    """issue #44: the same underflow that empties a row's projection on a float16 model empties the term the
+    rows cannot account for, so the unattributed energy has to be summed in float32 as well. The fixture
+    keeps every term under the smallest float16 subnormal — a flat weight row and a direction that straddles
+    zero, so the rescale factor stays near 1 — and a float16 reduction reads 0.0 for a weight the edit did
+    change."""
+    from transformers import AutoModelForCausalLM
+
+    from ablator.edit.weights import apply_edit, find_edit_modules, resolve_gammas
+
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer).to(torch.float16)
+    model.eval()
+    modules = find_edit_modules(model)
+    hidden = model.config.hidden_size
+    direction = torch.full((hidden,), 1 / (hidden ** 0.5))
+    direction[:12] *= -1
+    direction = direction / direction.norm()
+    crafted = {}
+    for name in modules["mlp"]:
+        W = model.get_submodule(name).weight
+        W.data.copy_(torch.outer(torch.full((hidden,), 1.5e-4, dtype=torch.float16),
+                                 torch.ones(W.shape[1], dtype=torch.float16)))
+        crafted[name] = W.detach().clone()
+
+    layers = model.config.num_hidden_layers
+    stats = apply_edit(model, direction, attn_alphas={}, mlp_alphas={i: 1.0 for i in range(layers)},
+                       attn_modules=modules["attn"], mlp_modules=modules["mlp"], norm_mode="full",
+                       gammas=resolve_gammas(model, modules))
+    d16 = direction.to(torch.float16)
+    checked = 0
+    for name, s in stats["mlp"].items():
+        W = crafted[name]
+        projected = W - torch.outer(d16, d16 @ W)
+        factor = W.norm(dim=1, keepdim=True) / projected.norm(dim=1, keepdim=True).clamp_min(1e-12)
+        term = (factor - 1.0) * W
+        # Every square rounds below the smallest float16 subnormal, so the float16 reduction is empty; the
+        # record keeps the value because the reduction runs in float32.
+        assert float((term ** 2).sum()) == 0.0, "the fixture has to underflow in float16"
+        assert s["removed_energy_unattributed_to_rows"] > 0.0
+        assert s["removed_energy_unattributed_to_rows"] == round(float((term.to(torch.float32) ** 2).sum()), 6)
+        checked += 1
+    assert checked >= 1

@@ -254,16 +254,20 @@ def apply_edit(
                 if factor32 is not None:
                     left = factor32 * left
                 proj = (gamma * r_cast[j]) @ W_base if gamma is not None else r_cast[j] @ W_base
-                taken = float((left ** 2).sum()) * float((proj ** 2).sum().to(torch.float32))
+                # The product is read in the weight's dtype, but the reduction is in float32: squaring and
+                # summing in float16 underflows small entries and overflows a large sum, so a row can read
+                # as zero or infinite, and an infinite value turns into a NaN once the trial normalizes the
+                # shares over the rows.
+                taken = float((left ** 2).sum()) * float((proj.to(torch.float32) ** 2).sum())
                 per_row.append(round(float(alpha) ** 2 * taken, 6))
                 stats["by_row"][kind][j] += per_row[-1]
             # Two terms move the weight and belong to no basis row: the base normalization under `pre`, and
             # the rescale `(1 - factor) * W_base` under `full`. They are recorded apart so the row list is
             # not read as the whole change this call made to the weight.
             if norm_mode == "pre":
-                unattributed = float(((W_base - W_orig) ** 2).sum().to(torch.float32))
+                unattributed = float(((W_base - W_orig).to(torch.float32) ** 2).sum())
             elif norm_mode == "full":
-                unattributed = float((((factor - 1.0) * W_base) ** 2).sum().to(torch.float32))
+                unattributed = float((((factor - 1.0) * W_base).to(torch.float32) ** 2).sum())
             else:
                 unattributed = 0.0
             stats[kind][name] = {
