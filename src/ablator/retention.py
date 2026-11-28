@@ -330,7 +330,7 @@ def changes(existing: Any, value: Any) -> bool:
 
 def check_overwrite(run_dir: Path, reports_dir: Path, event: str, arm: str | None = None,
                     writes: list[str] | None = None, write_dir: str | None = None,
-                    fields: dict[str, Any] | None = None) -> str | None:
+                    fields: dict[str, Any] | None = None, sections: list[str] | None = None) -> str | None:
     """The sentence a write needs when it would replace a record a committed report cites, or None.
 
     The check is read before the write, and it is only about what this call replaces. A call that writes
@@ -346,8 +346,10 @@ def check_overwrite(run_dir: Path, reports_dir: Path, event: str, arm: str | Non
       record when this event already wrote one, or when the value this call writes is different. A dict is
       compared on the parts the guard can know before the run — the identity of the set, not the items the
       run computes;
-    - a recorded measurement this call recomputes. The event carries the numbers the report read, so a
-      section whose file was reclaimed is still replaced when the call recomputes it (issue #49);
+    - a recorded measurement this call recomputes (`sections`, the ones this call computes). The event
+      carries the numbers the report read, so a section whose file was reclaimed is still replaced when the
+      call recomputes a section the event recorded; a section the event never recorded is being added to the
+      record, so nothing the report read is replaced (issue #49);
     - a record file that already exists where this call writes.
 
     A write into a dir nothing cites is not judged: there is no reader to protect.
@@ -360,6 +362,7 @@ def check_overwrite(run_dir: Path, reports_dir: Path, event: str, arm: str | Non
         return None
     manifest = _read_manifest(run_dir) or {}
     replaced = []
+    events = [e for e in (manifest.get("events") or []) if e.get("event") == event]
     held = [r for r in records_recorded(run_dir) if r["event"] == event]
     # An empty block is still the block the card reads, so the check is on the key, not on its contents.
     if event in manifest:
@@ -369,13 +372,20 @@ def check_overwrite(run_dir: Path, reports_dir: Path, event: str, arm: str | Non
                            " written under no arm name"))
     elif writes and held:
         # The event is the record that carries the numbers the report read. A section file can be reclaimed
-        # while the event survives, so recomputing the section writes a measurement that is not the one the
-        # report read, and the record it reads is replaced even with no file on disk (issue #49).
-        arm_of_record = held[0]["arm"]
-        replaced.append(f"the recorded {event} measurement"
-                        + (f" written for arm {arm_of_record}" if arm_of_record else
-                           " written under no arm name"))
-    recorded = bool(held) or any(e.get("event") == event for e in (manifest.get("events") or []))
+        # while the event survives, so recomputing a section the event recorded writes a measurement that is
+        # not the one the report read. A section the event never recorded is being added to the record, so
+        # nothing the report read is replaced — that is the run completed later with a judge it did not have
+        # (issue #49). When the caller names no sections, every write is read as the recorded measurement.
+        recorded_sections = (events[-1].get("details") or {}).get("sections") if events else None
+        candidates = list(sections) if sections else list(writes or [])
+        hits = candidates if recorded_sections is None else [c for c in candidates if c in recorded_sections]
+        if hits:
+            arm_of_record = held[0]["arm"]
+            replaced.append(f"the recorded {event} measurement"
+                            + (f" written for arm {arm_of_record}" if arm_of_record else
+                               " written under no arm name")
+                            + f" for section {', '.join(sorted(hits))}")
+    recorded = bool(held) or bool(events)
     for field, value in (fields or {}).items():
         existing = manifest.get(field)
         if existing is None:

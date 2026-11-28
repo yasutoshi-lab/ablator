@@ -430,7 +430,7 @@ def _reported_stats(stats: dict) -> dict:
 
 def _retention_guard(args: argparse.Namespace, run_dir: Path, event: str,
                      writes: list[str] | None = None, write_dir: str | None = None,
-                     fields: dict | None = None) -> str | None:
+                     fields: dict | None = None, sections: list[str] | None = None) -> str | None:
     """The sentence a write needs when it would replace a record a committed report cites (issue #49).
 
     A run dir nobody cites has no reader to protect, so the guard is only read for a cited one. When the
@@ -439,12 +439,13 @@ def _retention_guard(args: argparse.Namespace, run_dir: Path, event: str,
     of record paths this call would write, so a run that is being completed section by section — or a
     section a resumed run reads instead of recomputes — is not refused for a record it does not touch.
     `fields` is the list of manifest fields the call rewrites, which are records even when the run's files
-    are gone.
+    are gone. `sections` is the list of sections this call computes, so a run completed later with a judge
+    it did not have adds a record instead of replacing the measurement an earlier event wrote (issue #49).
     """
     if args.overwrite_cited:
         return None
     return check_overwrite(run_dir, Path(args.reports_dir), event, getattr(args, "arm", None),
-                           writes, write_dir, fields)
+                           writes, write_dir, fields, sections)
 
 
 def _refuse(args: argparse.Namespace, run_dir: Path, manifest: dict, event: str, guard: str) -> int:
@@ -1010,13 +1011,15 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # records that report reads. A resumed section is read instead of written, so only the sections this
     # call recomputes can replace a cited record — and the paired pairs are written whenever the paired
     # audit runs, even when its metrics file was already on disk (issue #49).
-    will_write = [f"eval/{fname}" for name, fname in active if name not in skip]
+    recomputed = [(name, fname) for name, fname in active if name not in skip]
+    will_write = [f"eval/{fname}" for name, fname in recomputed]
     if args.paired_n > 0 and "paired" not in skip:
         # `paired.save()` writes the pair rows and its own metrics file alongside the section record, so the
         # audit replaces all three when it runs — a run that kept only `eval/paired/metrics.json` is a
         # partially retained record too (issue #49).
         will_write += ["eval/paired/pairs.jsonl", "eval/paired/metrics.json"]
-    guard = _retention_guard(args, run_dir, "eval", writes=will_write)
+    guard = _retention_guard(args, run_dir, "eval", writes=will_write,
+                             sections=[name for name, _ in recomputed])
     if guard:
         return _refuse(args, run_dir, manifest, "eval", guard)
 
@@ -1215,6 +1218,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
         heldout_sha=measured_on,
         prompt_set_stale="refusal" in skip and measured_on != heldout_sha,
         resumed_sections=sorted(resumed),
+        # The sections this call computed. A later call reads this to tell a recomputation from an addition:
+        # the measurement this event wrote is replaced only when a section recorded here is recomputed, and
+        # a section that was not measured before is added to the record (issue #49).
+        sections=sorted(name for name, _ in recomputed),
         # What this run's record can still be read back from, and what it cost (issue #49). The disk part
         # is measured on the disk, and the generation part is read from the label records the run kept,
         # so the run's cost is readable as the bytes its judgement needs apart from the bytes its weights

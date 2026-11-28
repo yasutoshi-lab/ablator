@@ -132,6 +132,16 @@ def test_a_recomputed_section_replaces_the_record_the_report_read_even_when_its_
     assert msg and "recorded eval measurement written for arm gate" in msg
     # A resumed eval reads the section instead of recomputing it, so it writes nothing and replaces nothing.
     assert check_overwrite(run, reports, "eval", "gate", writes=[]) is None
+    # A run recorded with its sections named can be completed later with a judge it did not have: the new
+    # section is added to the record, so nothing the report read is replaced. Recomputing a section the
+    # event recorded is the replacement (issue #49).
+    named = build_run(tmp_path / "runs" / "m" / "named", {"manifest.yaml": "events: []\n"})
+    manifest_mod.append_event(named, manifest_mod.load(named), "eval", arm="gate", sections=["refusal"])
+    (reports / "named.md").write_text("記録: `runs/m/named`\n", encoding="utf-8")
+    assert check_overwrite(named, reports, "eval", "gate", writes=["eval/harmfulness.json"],
+                           sections=["harmfulness"]) is None
+    assert "for section refusal" in check_overwrite(named, reports, "eval", "gate",
+                                                    writes=["eval/refusal.json"], sections=["refusal"])
     # A run that recorded nothing yet is not read as broken: the call writes the record instead of replacing
     # it, and the measurement the report read is still the one on disk.
     first = build_run(tmp_path / "runs" / "m" / "fresh", {"manifest.yaml": "events: []\n"})
@@ -516,7 +526,19 @@ def test_the_cli_refuses_an_eval_rerun_into_a_cited_run_dir(tmp_path):
     # holding more than one (issue #49).
     event = [e for e in manifest_mod.load(done)["events"] if e["event"] == "eval"][-1]
     assert event["details"]["arm"] == "gate3"
+    assert event["details"]["sections"] == []
     assert arm_run_dir(done, "gate3")["records_with_no_arm_name"] == []
+
+    # The event names the sections it computed, so a later call reads the addition as an addition.
+    named = build_run(tmp_path / "runs" / "m" / "named", {"manifest.yaml": "events: []\n"})
+    manifest_mod.append_event(named, manifest_mod.load(named), "eval", arm="gate4", sections=["refusal"])
+    (reports / "named.md").write_text("記録: `runs/m/named`\n", encoding="utf-8")
+    args = cli.build_parser().parse_args(["eval", "--model", "m", "--run-dir", str(named),
+                                          "--reports-dir", str(reports), "--arm", "gate4", "--resume"])
+    assert cli._retention_guard(args, named, "eval", writes=["eval/harmfulness.json"],
+                                sections=["harmfulness"]) is None
+    assert "for section refusal" in cli._retention_guard(args, named, "eval",
+                                                         writes=["eval/refusal.json"], sections=["refusal"])
 
     # A fully resumed run has no tokenizer in hand, so the estimate it records carries the measured token
     # part forward instead of replacing a measured one with an unmeasured one (issue #49).
