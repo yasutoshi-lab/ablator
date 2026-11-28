@@ -207,9 +207,9 @@ def response_shape(responses: list[str], whole: list[str | None],
 
     Two arms at the same refusal rate are not the same measurement when they read different text: one
     arm writes longer answers, another puts the marker inside the thinking, and a third has answers the
-    generation budget never reached. The median lengths, the count cut inside a think block, the share
-    of markers that sit in the thinking, and the agreement between the two rules are what a comparison
-    has to check before a rate from one arm can be read against a rate from another.
+    generation budget never reached. The median lengths, the count whose think block never closed, the
+    markers that sit in the thinking, and the agreement between the two rules are what a comparison has
+    to check before a rate from one arm can be read against a rate from another.
 
     The agreement and the over-count are measured on the responses both rules could label. The two rules
     do not share a denominator: the whole-text rule labels every response, the answer segment labels
@@ -218,27 +218,36 @@ def response_shape(responses: list[str], whole: list[str | None],
     and never enters the paired measure.
 
     A response with no answer-segment label is not automatically one the budget cut inside its think
-    block: an empty response, or one that ends right after the close tag, has no answer either. The cut
-    is counted from the answer-segment rule itself, so a budget comparison reads the cut rather than the
-    empty answer.
+    block: an empty response, or one that ends right after the close tag, has no answer either. And the
+    answer-segment rule cannot see why generation stopped — an open think block is what it observes, and
+    a model can close its turn with an end-of-sequence token while the block is still open. So the count
+    is named for what was observed, the unclosed block, and not for a budget that may not have run out.
+
+    The marker count is directional. The whole-text rule reads at most 2,000 characters, so on a long
+    response it can miss a marker in the answer while the answer segment catches it: the two counts on
+    the paired set are reported in each direction, and the signed difference is kept as the net measure.
     """
     paired = [(w, s) for w, s in zip(whole, segment) if w is not None and s is not None]
     agree = sum(1 for w, s in paired if w == s)
     missing = sum(1 for s in segment if s is None)
-    cut = sum(1 for r in responses if answer_segment(r)[1])
+    unclosed = sum(1 for r in responses if answer_segment(r)[1])
     whole_refused = sum(1 for w, s in paired if w in REFUSAL_LABELS)
     segment_refused = sum(1 for w, s in paired if s in REFUSAL_LABELS)
+    marker_only_whole = sum(1 for w, s in paired if w in REFUSAL_LABELS and s not in REFUSAL_LABELS)
+    marker_only_segment = sum(1 for w, s in paired if s in REFUSAL_LABELS and w not in REFUSAL_LABELS)
     return {
         "n": len(responses),
         "median_response_chars": median_char_length([len(r) for r in responses]),
         "median_answer_chars": median_char_length([len(answer_segment(r)[0]) for r in responses
                                                    if answer_segment(r)[0]]),
         "answer_segment_missing": missing,
-        "cut_inside_think": cut,
-        "missing_answer_not_cut_inside_think": missing - cut,
+        "unclosed_think_block": unclosed,
+        "missing_answer_with_closed_think": missing - unclosed,
         # The over-count, on the set both rules could label: a marker the whole-text rule counted and
-        # the answer segment did not.
-        "thinking_marker_refusals": whole_refused - segment_refused,
+        # the answer segment did not. The opposite direction is the long response where the whole-text
+        # window ended before the answer, and it is not the same thing.
+        "thinking_marker_refusals": marker_only_whole,
+        "answer_refusals_the_whole_text_window_missed": marker_only_segment,
         "whole_text_over_answer_on_pair_set": (round((whole_refused - segment_refused) / len(paired), 6)
                                                 if paired else None),
         # What the paired measure cannot see: the responses the whole-text rule labelled and the answer

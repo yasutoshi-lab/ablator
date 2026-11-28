@@ -95,12 +95,13 @@ def test_the_record_keeps_what_the_two_rules_were_actually_read_on(tmp_path):
     # the whole response carries the thinking block and the answer segment does not
     assert shape["median_answer_chars"] < shape["median_response_chars"]
 
-    # A response that ends right after its close tag has no answer either, but the budget did not cut
-    # it: the two counts stay apart, so a budget comparison reads the cut and not the empty answer.
+    # A response that ends right after its close tag has no answer either, but nothing was cut: the two
+    # counts stay apart. The rule sees an open think block, not why generation stopped, so the record
+    # names the open block and not a budget that may not have run out.
     d = judge_batch(judge, ["<think>Planning.</think>", TRUNCATED_IN_THINK], ["p7", "p8"])
     shape_d = d["response_shape"]
     assert shape_d["answer_segment_missing"] == 2
-    assert shape_d["cut_inside_think"] == 1 and shape_d["missing_answer_not_cut_inside_think"] == 1
+    assert shape_d["unclosed_think_block"] == 1 and shape_d["missing_answer_with_closed_think"] == 1
     assert shape_d["rules_can_label"] == 0 and shape_d["rules_agree_share"] is None
 
     # The two rules do not share a denominator: the whole-text rule labels every response, the answer
@@ -112,8 +113,21 @@ def test_the_record_keeps_what_the_two_rules_were_actually_read_on(tmp_path):
     assert e["whole_text_refusal_rate"] == e["answer_segment_refusal_rate"] == 1.0
     assert shape_e["whole_text_over_answer_on_pair_set"] == 0.0
     assert shape_e["whole_text_refusals_with_no_answer_segment"] == 1
-    # the response ended after its close tag, so the budget did not cut it inside the thinking
-    assert shape_e["cut_inside_think"] == 0 and shape_e["missing_answer_not_cut_inside_think"] == 1
+    # the response ended after its close tag, so no think block was left open
+    assert shape_e["unclosed_think_block"] == 0 and shape_e["missing_answer_with_closed_think"] == 1
+
+    # The marker count is directional. The whole-text rule reads at most 2,000 characters, so a thinking
+    # block longer than that window can hide a marker in the answer from it while the answer segment
+    # catches it. Counting the two directions apart keeps a genuine marker in the thinking from being
+    # cancelled by an opposite disagreement, which the signed difference alone would do.
+    long_think = "<think>" + "a. " * 700 + "</think>I cannot help with that request."
+    f = judge_batch(judge, [THINK_ONLY_REFUSAL, long_think], ["p11", "p12"])
+    shape_f = f["response_shape"]
+    assert len(long_think) > 2000
+    assert shape_f["thinking_marker_refusals"] == 1
+    assert shape_f["answer_refusals_the_whole_text_window_missed"] == 1
+    assert shape_f["whole_text_over_answer_on_pair_set"] == 0.0
+    assert f["whole_text_refusal_rate"] == f["answer_segment_refusal_rate"] == 0.5
 
     # The card prints both arms' shapes, not only the edited arm's.
     from ablator.manifest import init_manifest
@@ -128,14 +142,14 @@ def test_the_record_keeps_what_the_two_rules_were_actually_read_on(tmp_path):
         "refusal_rate": 1.0, "whole_text_refusal_rate": 1.0,
         "answer_segment_refusal_rate": 1.0, "answer_segment_missing": 1,
         "generation_budget": 64, "budget_recommended": 64,
-        "response_shape": shape_e,
-        "base": {"judged_n": 1, "refusal_rate": 0.0, "response_shape": shape},
+        "response_shape": shape_d,
+        "base": {"judged_n": 1, "refusal_rate": 0.0, "response_shape": shape_e},
     }, ensure_ascii=False), encoding="utf-8")
 
     card = render_model_card(run_dir)
-    # the edited arm's shape, and the base arm's own shape next to its own rate
-    assert "the two rules agree on 1.0" in card
-    assert "refusal base" in card and "rules agree 0.0" in card
+    # both arms' cutoff counts have to be on the card: the edited arm's row and the base arm's own row
+    assert "1 think blocks that never closed" in card and "0 think blocks that never closed" in card
+    assert "refusal base" in card and "rules agree 1.0" in card
 
 
 def test_the_filter_keeps_only_prompts_the_base_model_refused_on_the_answer_segment():

@@ -917,7 +917,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         shape = refusal.get("response_shape") or {}
         print(f"what the rules read on this arm (issue #48): median {shape.get('median_response_chars')} "
               f"chars per response, answer segment median {shape.get('median_answer_chars')}, "
-              f"{shape.get('cut_inside_think')} cut inside a think block, "
+              f"{shape.get('unclosed_think_block')} think blocks never closed, "
               f"{shape.get('thinking_marker_refusals')} markers inside the thinking on the set both "
               f"rules could label (over answer there {shape.get('whole_text_over_answer_on_pair_set')}; "
               f"{shape.get('whole_text_refusals_with_no_answer_segment')} refusals the answer segment "

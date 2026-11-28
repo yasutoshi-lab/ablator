@@ -300,6 +300,7 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                         lines.append(
                             f"- **what the rules read**: median {shape.get('median_response_chars')} chars "
                             f"per response, {shape.get('median_answer_chars')} on the answer segment, "
+                            f"{shape.get('unclosed_think_block')} think blocks that never closed, "
                             f"{shape.get('thinking_marker_refusals')} markers inside the thinking, the two "
                             f"rules agree on {shape.get('rules_agree_share')} of the "
                             f"{shape.get('rules_can_label')} both could label (issue #48)")
@@ -333,7 +334,8 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                     # sides of that, not just the edited one (issue #48).
                     parts.append(f"read on median {arm_shape.get('median_response_chars')} chars "
                                  f"({arm_shape.get('median_answer_chars')} on the answer segment), "
-                                 f"{arm_shape.get('cut_inside_think')} cut inside a think block, "
+                                 f"{arm_shape.get('unclosed_think_block')} think blocks that never "
+                                 f"closed, "
                                  f"{arm_shape.get('thinking_marker_refusals')} markers inside the "
                                  f"thinking, rules agree {arm_shape.get('rules_agree_share')}")
                 lines.append(", ".join(parts))

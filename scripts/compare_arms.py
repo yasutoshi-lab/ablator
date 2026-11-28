@@ -182,7 +182,7 @@ def main() -> None:
             # two rules are what make that readable from the record (issue #48).
             shape = judged["response_shape"]
             row[f"{label}_response_shape"] = shape
-            row[f"{label}_cut_inside_think"] = shape["cut_inside_think"]
+            row[f"{label}_unclosed_think_block"] = shape["unclosed_think_block"]
             # The over-count is read on the set both rules could label: the two rates do not share a
             # denominator, so subtracting them would mix the scope difference with that.
             row[f"{label}_whole_text_over_answer_on_pair_set"] = shape["whole_text_over_answer_on_pair_set"]
