@@ -948,7 +948,11 @@ def test_the_card_names_the_judges_and_the_agreement_they_produced(tmp_path):
                       "at_rule_scale": False,
                       "shortfall": "undefined on the items both judges could label"},
     }), encoding="utf-8")
-    assert "undefined on the items both judges could label (1000 items, tier 1000)" in render_model_card(run_dir)
+    card_line = [line for line in render_model_card(run_dir).splitlines() if "**harmfulness judges**" in line][0]
+    # The value is printed where the reader reads it, so an agreement that cannot be computed has to say so
+    # there and not only in the clause naming the requirement it misses (issue #47, review round 8).
+    assert "kappa undefined on 1000 items both could label" in card_line
+    assert "undefined on the items both judges could label (1000 items, tier 1000)" in card_line
 
     # Either side of the pair can be the retained reading, so the card states the relation between the two
     # numbers instead of assuming which call produced which (issue #47, review round 5).

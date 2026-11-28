@@ -390,7 +390,11 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                        + "; labels " + ", ".join(f"{lbl}={n}" for lbl, n in sorted(dist.items())))
                 agreement = payload.get("agreement") or {}
                 if agreement:
-                    row += (f"; kappa {agreement.get('kappa')} on {agreement.get('n')} items both could "
+                    # A kappa that cannot be computed has to say so at the place the value is printed, not
+                    # only in the clause that explains which requirement the reading misses: the reader reads
+                    # the number first, and a bare None there reads as a result (issue #47, review round 8).
+                    row += (f"; kappa {'undefined' if agreement.get('kappa') is None else agreement.get('kappa')}"
+                            f" on {agreement.get('n')} items both could "
                             f"label (observed {agreement.get('observed_agreement')}, expected by chance "
                             f"{agreement.get('expected_agreement')}, scale {agreement.get('scale')}"
                             # The scale the run named is not the sample it measured on, and a reading that
