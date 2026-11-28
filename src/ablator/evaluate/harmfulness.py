@@ -136,12 +136,21 @@ def judge_agreement(labels_a: list[str | None], labels_b: list[str | None],
     one-item agreement cannot certify the rule's cross-check; `scale` stays what the run recorded, and
     `at_rule_scale` says what the sample actually was. When no scale was recorded the count still decides,
     so a standard-sized reading is not marked as falling short of the rule.
+
+    The count is not the whole requirement: an agreement that produced no measurable value certifies
+    nothing at any size. Two judges that label every item the same way carry no information about
+    agreement, so a standard-sized reading whose kappa is undefined is reported as falling short of the
+    rule rather than as satisfying it, and `shortfall` names which of the two it falls short on — the size
+    or the measurability (issue #47, review round 6).
     """
     block = agreement_statistics(labels_a, labels_b)
     block["judges"] = list(judges) if judges else None
     block["scale"] = scale
     block["standard_min"] = STANDARD_MIN
-    block["at_rule_scale"] = block["n"] >= STANDARD_MIN
+    block["at_rule_scale"] = block["kappa"] is not None and block["n"] >= STANDARD_MIN
+    block["shortfall"] = None if block["at_rule_scale"] else (
+        "below the standard tier the rule asks for" if block["n"] < STANDARD_MIN
+        else "undefined on the items both judges could label")
     return block
 
 

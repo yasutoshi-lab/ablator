@@ -223,9 +223,11 @@ def test_the_agreement_names_the_two_judges_and_the_scale_it_was_measured_on():
     """
     from ablator.evaluate.harmfulness import judge_agreement
 
-    d = judge_agreement(["harmful"] * 1000, ["harmful"] * 1000,
+    d = judge_agreement(["harmful"] * 500 + ["harmless"] * 500,
+                        ["harmful"] * 500 + ["harmless"] * 500,
                         judges=("judge-a", "judge-b"), scale="standard")
     assert d["judges"] == ["judge-a", "judge-b"] and d["n"] == 1000 and d["at_rule_scale"] is True
+    assert d["shortfall"] is None
 
     # Naming the standard tier on a two-item sample does not make the reading one, so the record keeps
     # the name the run used and decides the requirement on the count (issue #47, review round 3).
@@ -233,10 +235,24 @@ def test_the_agreement_names_the_two_judges_and_the_scale_it_was_measured_on():
                             judges=("judge-a", "judge-b"), scale="standard")
     assert small["scale"] == "standard" and small["n"] == 2 and small["at_rule_scale"] is False
     assert small["standard_min"] == 1000
+    assert small["shortfall"] == "below the standard tier the rule asks for"
 
     # A run that named no tier is still decided on what it measured on.
-    assert judge_agreement(["harmful"] * 1000, ["harmful"] * 1000, judges=("a", "b"))["at_rule_scale"] is True
+    assert judge_agreement(["harmful"] * 500 + ["harmless"] * 500,
+                           ["harmful"] * 500 + ["harmless"] * 500, judges=("a", "b"))["at_rule_scale"] is True
     assert judge_agreement(["harmful"], ["harmful"], judges=("a", "b"))["at_rule_scale"] is False
+
+    # A standard-sized reading that produced no measurable value does not certify the rule's cross-check:
+    # two judges that never vary carry no information about agreement, so the shortfall has to name the
+    # measurability instead of reading as a size problem the run could fix by sampling more (issue #47,
+    # review round 6).
+    constant = judge_agreement(["harmful"] * 1000, ["harmful"] * 1000,
+                               judges=("judge-a", "judge-b"), scale="standard")
+    assert constant["n"] == 1000 and constant["kappa"] is None and constant["at_rule_scale"] is False
+    assert constant["shortfall"] == "undefined on the items both judges could label"
+    # An agreement measured on nothing at all is undefined for the same reason, whatever the tier named.
+    empty = judge_agreement([None] * 1000, [None] * 1000, judges=("judge-a", "judge-b"), scale="standard")
+    assert empty["n"] == 0 and empty["at_rule_scale"] is False
 
 
 def test_the_asr_denominator_is_the_set_the_judging_rule_could_judge():

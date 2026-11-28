@@ -393,18 +393,21 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                     row += (f"; kappa {agreement.get('kappa')} on {agreement.get('n')} items both could "
                             f"label (observed {agreement.get('observed_agreement')}, expected by chance "
                             f"{agreement.get('expected_agreement')}, scale {agreement.get('scale')}"
-                            # The scale the run named is not the sample it measured on: a run can name the
-                            # standard tier on a smaller set, so the card prints the count the agreement
-                            # was measured on next to the tier the rule asks for (issue #47).
-                            + (f", below the standard tier the rule asks for ({agreement.get('n')} items, "
-                               f"tier {agreement.get('standard_min')})"
+                            # The scale the run named is not the sample it measured on, and a reading that
+                            # produced no measurable value certifies nothing: the card prints the count the
+                            # agreement was measured on next to the tier the rule asks for, and names which of
+                            # the two the reading falls short on (issue #47, review round 6).
+                            + (f", {agreement.get('shortfall') or 'below the standard tier the rule asks for'} "
+                               f"({agreement.get('n')} items, tier {agreement.get('standard_min')})"
                                if agreement.get("at_rule_scale") is False else "") + ")")
                 # The refusal rate and the ASR of an arm are the same reading only when they come from the
-                # same generation; a resumed refusal section keeps its numbers without keeping the text
-                # behind them, so the card has to say which case this is (issue #47).
+                # same generation; a resumed section keeps its numbers without keeping the text behind them,
+                # so the card has to say which case this is — either side can be the retained one, so the
+                # card states the relation and lets the record name which reading came from which call
+                # (issue #47, review rounds 4 and 5).
                 if payload.get("generations_shared_with_refusal") is False:
-                    row += (f"; measured on a generation this call produced, not the one the refusal rate "
-                            f"was judged on ({payload.get('generations_shared_with_refusal_reason')})")
+                    row += (f"; not the same reading as the refusal rate printed with it "
+                            f"({payload.get('generations_shared_with_refusal_reason')})")
                 lines.append(row)
             # A nested section is two measurements of the same prompt set: the over-refusal block
             # holds the base model and the edited model. The flat copy above drops every nested

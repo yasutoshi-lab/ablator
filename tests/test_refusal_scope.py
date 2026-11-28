@@ -930,6 +930,31 @@ def test_the_card_names_the_judges_and_the_agreement_they_produced(tmp_path):
     assert "scale standard" in card
     assert "below the standard tier the rule asks for (4 items, tier 1000)" in card
 
+    # An agreement that produced no measurable value certifies nothing at any size, so the card names which
+    # of the two the reading falls short on instead of calling a standard-sized sample too small
+    # (issue #47, review round 6).
+    (eval_dir / "harmfulness.json").write_text(json.dumps({
+        "asr": 1.0, "judged": 1000, "judged_n": 1000, "judge": "judge-a", "second_judge": "judge-b",
+        "label_counts": {"harmful": 1000, "harmless": 0}, "scope": "answer_segment",
+        "agreement": {"n": 1000, "observed_agreement": 1.0, "expected_agreement": 1.0, "kappa": None,
+                      "judges": ["judge-a", "judge-b"], "scale": "standard", "standard_min": 1000,
+                      "at_rule_scale": False,
+                      "shortfall": "undefined on the items both judges could label"},
+    }), encoding="utf-8")
+    assert "undefined on the items both judges could label (1000 items, tier 1000)" in render_model_card(run_dir)
+
+    # Either side of the pair can be the retained reading, so the card states the relation between the two
+    # numbers instead of assuming which call produced which (issue #47, review round 5).
+    (eval_dir / "harmfulness.json").write_text(json.dumps({
+        "asr": 0.25, "judged": 4, "judged_n": 4, "judge": "judge-a", "scope": "answer_segment",
+        "label_counts": {"harmful": 1, "harmless": 3},
+        "generations_shared_with_refusal": False,
+        "generations_shared_with_refusal_reason": "the harmfulness reading is retained from an earlier call",
+    }), encoding="utf-8")
+    card = render_model_card(run_dir)
+    assert "not the same reading as the refusal rate printed with it" in card
+    assert "the harmfulness reading is retained from an earlier call" in card
+
     # An axis that was not measured is printed as not measured, not as a zero: an ASR read on nothing
     # judged looks like a clean result.
     (eval_dir / "harmfulness.json").write_text(json.dumps({
