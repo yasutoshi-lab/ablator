@@ -50,7 +50,7 @@ from ablator.edit.weights import (apply_edit, edit_tensor, find_edit_modules,  #
 from ablator.evaluate.degenerate import degenerate_stats  # noqa: E402
 from ablator.evaluate.divergence import base_greedy_continuations, per_item_nll  # noqa: E402
 from ablator.evaluate.refusal import KeywordJudge  # noqa: E402
-from ablator.evaluate.stats import bootstrap_ci, two_proportion_floor  # noqa: E402
+from ablator.evaluate.stats import bootstrap_ci, mean_se, two_proportion_floor  # noqa: E402
 
 
 def gate_row(rate: float | None, n: int, gate: float, m_tests: int, base_rate: float | None) -> dict:
@@ -88,13 +88,17 @@ def capability_row(items: list[float], base_items: list[float], gate: float | No
     interval overstates what each row decided (issue #12, #45).
     """
     alpha = 0.05 / max(m_tests, 1)
-    out = {"n_items": len(items), "mean_nll": None, "excess": None, "ci": None, "alpha": round(alpha, 6),
-           "movement_decidable": False, "decidable": False, "status": "not measured", "gate": gate}
+    out = {"n_items": len(items), "mean_nll": None, "excess": None, "margin": None, "ci": None,
+           "alpha": round(alpha, 6), "movement_decidable": False, "decidable": False,
+           "status": "not measured", "gate": gate}
     if not items or len(items) != len(base_items):
         return out
     diffs = [a - b for a, b in zip(items, base_items)]
     out["mean_nll"] = round(sum(items) / len(items), 6)
     out["excess"] = round(sum(diffs) / len(diffs), 6)
+    # The margin the row was read against (issue #46): a row that satisfied a limit several SEs away
+    # is not a decision on that gate, and the margin is what keeps it apart from one that came near.
+    out["margin"] = None if gate is None else round(out["excess"] - gate, 6)
     ci = bootstrap_ci(diffs, seed, n_resamples, alpha=alpha)
     if ci is None:
         return out
@@ -115,6 +119,18 @@ def capability_row(items: list[float], base_items: list[float], gate: float | No
     return out
 
 
+def gate_scale(gate: float | None, se: float | None) -> float | None:
+    """How many reference SEs the capability gate is wide (issue #46).
+
+    A gate on a mean has no scale until the mean's SE is known, and a run that scored items without
+    setting a gate has no decision to read against a scale: the ratio is null, not a division by a
+    threshold the run never set.
+    """
+    if gate is None or not se:
+        return None
+    return round(gate / se, 6)
+
+
 def row_readings(row: dict) -> list[tuple[str, bool, str]]:
     """The readings this row was decided on: the rate against its gate, and the capability reading
     when the run put a gate on it. Without a capability gate there is no decision to make there, so
@@ -132,9 +148,17 @@ def operating_point(rows: list[dict]) -> dict:
     operating point — that is the finding, not a pick."""
     eligible = [r for r in rows if all(dec and st == "passed" for _, dec, st in row_readings(r))]
     not_eligible = [r for r in rows if r not in eligible]
+    # What the curve would have picked on the degeneration reading alone: the record has to say
+    # whether the capability gate changed the choice or only agreed with a choice the other reading
+    # had already made (issue #46).
+    deg_only = [r for r in rows if r["decidable"] and r["status"] == "passed"]
+    picked = max(eligible, key=lambda r: r["alpha"])["alpha"] if eligible else None
+    without = max(deg_only, key=lambda r: r["alpha"])["alpha"] if deg_only else None
     return {
         "status": "operating point" if eligible else "no operating point decidable from the curve",
-        "picked": max(eligible, key=lambda r: r["alpha"])["alpha"] if eligible else None,
+        "picked": picked,
+        "without_capability_gate": without,
+        "binding": bool(picked != without),
         "readings": sorted({name for r in rows for name, _, _ in row_readings(r)}),
         "eligible_rows": [r["alpha"] for r in eligible],
         "not_eligible_rows": [r["alpha"] for r in not_eligible],
@@ -292,6 +316,14 @@ def main(argv=None) -> int:
         print(json.dumps(row, ensure_ascii=False), flush=True)
     restore()
 
+    # The scale the gate is read against: this curve reads the capability decision on the per-item
+    # mean, so the SE of that mean is the gate's own scale (issue #46). A run that scored items but
+    # set no gate has no decision to read against a scale, so the ratio stays null rather than
+    # dividing by a threshold that was never set. The ratio is read off the SE the record carries, so
+    # the record's two numbers agree.
+    ref_se = round(mean_se(base_capability_items), 6) if base_capability_items else None
+    gate_over_se = gate_scale(args.capability_gate, ref_se)
+
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps({
@@ -327,7 +359,12 @@ def main(argv=None) -> int:
                        "gate": args.capability_gate, "seed": args.seed,
                        "n_resamples": args.n_resamples,
                        "reference_mean_nll": (round(sum(base_capability_items) / len(base_capability_items), 6)
-                                              if base_capability_items else None)},
+                                              if base_capability_items else None),
+                       "reference_se": ref_se,
+                       # The aggregate this curve reads the capability decision on, so the SE the record
+                       # carries is the scale of the quantity the gate constrains (issue #46).
+                       "aggregate": ("per-item mean" if capability is not None else None),
+                       "gate_over_reference_se": gate_over_se},
         "base_reference_rate": base_rate,
         "generation_path": "direction_swap measure(), greedy, both judging rules",
         "rows": rows,

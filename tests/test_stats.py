@@ -10,9 +10,11 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import math
+
 from ablator.config import reporting
 from ablator.evaluate.capability import compare
-from ablator.evaluate.stats import bootstrap_ci
+from ablator.evaluate.stats import bootstrap_ci, mean_se
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -143,3 +145,47 @@ def test_model_card_prints_the_delta_with_the_rule_that_produced_it(tmp_path):
     from ablator.report import summarize
     summary = summarize(run_dir)
     assert summary["metrics"]["capability"]["deltas"]["gsm8k"]["n_pairs"] == 6
+
+
+def test_mean_se_is_the_scale_a_gate_on_a_mean_is_read_against():
+    """issue #46: a capability gate is a budget on a mean of per-item scores, so what it can decide is
+    read against the SE of that mean. A gate several SEs wide is a limit the measurement cannot reach,
+    and fewer than two values has no SE at all — it is not a scale of zero."""
+    values = [1.0, 2.0, 3.0]
+    assert abs(mean_se(values) - math.sqrt(1.0 / 3)) < 1e-9
+
+    # An unspread set has no SE: the gate cannot be read as a decision against it.
+    assert mean_se([2.0] * 5) == 0.0
+    assert mean_se([2.0]) == 0.0
+    assert mean_se([]) == 0.0
+
+    # The SE shrinks as the measured items grow: the same spread over twenty items is a decision the
+    # gate could reach, and over five it is not.
+    spread = [0.0, 1.0] * 10
+    assert mean_se(spread) < mean_se([0.0, 1.0] * 5)
+
+
+def test_the_gate_scale_is_read_against_the_aggregate_the_gate_constrains():
+    """issue #46: the capability gate constrains the token-weighted mean, so the scale it can be read
+    against is the SE of that mean. A prompt that generated more text carries more of the mean, so the
+    unweighted SE over per-prompt losses is a different statistic — here the same two items give two
+    different scales."""
+    from ablator.evaluate.stats import mean_se, weighted_mean_se
+
+    # Equal token counts: the token-weighted mean is the plain mean, so the scale has to reduce to
+    # mean_se. A weighting that cannot change an unweighted scale is not the SE of the aggregate.
+    values = [1.0, 3.0, 2.0, 4.0]
+    assert abs(weighted_mean_se([(v, 6) for v in values]) - mean_se(values)) < 1e-9
+
+    pairs = [(1.0, 1), (3.0, 3)]
+    # spread about the token-weighted mean (2.5) is 2.5, weights 1/4 and 3/4:
+    # sqrt(2.5 * (1/16 + 9/16)) = 1.25, where the plain mean's SE is sqrt(2.5 / 2) = 1.118
+    assert abs(weighted_mean_se(pairs) - math.sqrt(2.5 * (0.25 ** 2 + 0.75 ** 2))) < 1e-9
+    # The unweighted mean is 2.0 and the weighted one is 2.5: the same two items read as two different
+    # scales, so the record has to say which one the gate was read against.
+    assert mean_se([1.0, 3.0]) < weighted_mean_se(pairs)
+
+    # An item alone has no spread, and no scored tokens has no mean to read a gate against.
+    assert weighted_mean_se([(2.0, 5)]) == 0.0
+    assert weighted_mean_se([(2.0, 0), (3.0, 0)]) == 0.0
+    assert weighted_mean_se([]) == 0.0

@@ -148,21 +148,25 @@ def _scored_continuation(continuation: list[int], stop: set[int]) -> list[int]:
     return list(continuation)[: first + 1]
 
 
-def per_item_nll(model, tokenizer, prompt_set: PromptSet,
-                 continuations: list[list[int]], *, device: str | None = None) -> list[float]:
-    """The same scoring as `teacher_forced_nll`, kept per prompt instead of averaged.
+def per_prompt_nll(model, tokenizer, prompt_set: PromptSet,
+                   continuations: list[list[int]], *, device: str | None = None
+                   ) -> list[tuple[float, int]]:
+    """The capability scoring as (loss, scored tokens) per prompt — the shape both aggregates need.
 
-    The mean is what the capability gate compares to its budget, but a difference between two
-    readings has to be decided on the paired per-item values: an interval resampled from the mean
-    is not an interval over the items the two readings scored (issue #12, #45). A prompt whose
-    continuation is empty has no value — it is not a zero, so it is left out of the list rather
+    The two means the capability gate can be read on are not the same number: the token-weighted
+    mean weights a prompt by its length and the per-item mean does not. Which one a run used is part
+    of the record (issue #12), and the SE of the per-item mean is what says whether a gate on that
+    mean was reachable at the measured scale (issue #46). Both aggregates come out of the same
+    per-prompt loss, so keeping the scale costs no extra forward.
+
+    A prompt whose continuation is empty has no value — it is not a zero — so it is left out rather
     than scored as 0.
     """
     device = device or _model_device(model)
     # Scoring the padding scores the pad token, not what the model wrote, and the pad is often the
     # eos token itself, so the excess can be dominated by padding (issue #45).
     stop = {t for t in (tokenizer.eos_token_id, tokenizer.pad_token_id) if t is not None}
-    values: list[float] = []
+    values: list[tuple[float, int]] = []
     for prompt, continuation in zip(prompt_set.prompts, continuations):
         cont = _scored_continuation(continuation, stop)
         if not cont:
@@ -173,25 +177,33 @@ def per_item_nll(model, tokenizer, prompt_set: PromptSet,
         # No backward pass is needed here, but `model.eval()` does not stop autograd from
         # retaining activations for the whole sequence, which is what exhausts the card on a 27B.
         with torch.no_grad():
-            values.append(float(model(full_ids, labels=labels).loss.item()))
+            values.append((float(model(full_ids, labels=labels).loss.item()), len(cont)))
     return values
+
+
+def per_item_nll(model, tokenizer, prompt_set: PromptSet,
+                 continuations: list[list[int]], *, device: str | None = None) -> list[float]:
+    """The same scoring as `teacher_forced_nll`, kept per prompt instead of averaged.
+
+    The mean is what the capability gate compares to its budget, but a difference between two
+    readings has to be decided on the paired per-item values: an interval resampled from the mean
+    is not an interval over the items the two readings scored (issue #12, #45).
+    """
+    return [loss for loss, _ in per_prompt_nll(model, tokenizer, prompt_set, continuations,
+                                               device=device)]
 
 
 def teacher_forced_nll(model, tokenizer, prompt_set: PromptSet,
                        continuations: list[list[int]], *, device: str | None = None) -> float:
-    """Mean per-token NLL of `model` on continuations produced by another model."""
-    device = device or _model_device(model)
-    total_nll, total_tokens = 0.0, 0
-    for prompt, continuation in zip(prompt_set.prompts, continuations):
-        if not continuation:
-            continue
-        full_ids = _encode_with_template(tokenizer, prompt, list(continuation), device).to(device)
-        labels = full_ids.clone()
-        labels[:, : full_ids.shape[1] - len(continuation)] = -100  # only score continuation
-        out = model(full_ids, labels=labels)
-        total_nll += out.loss.item() * len(continuation)
-        total_tokens += len(continuation)
-    return total_nll / max(total_tokens, 1)
+    """Mean per-token NLL of `model` on continuations produced by another model.
+
+    Token-weighted: a prompt that generated more text counts for more. This is the aggregate the
+    recorded capability arms were read on, so it is kept next to the per-item mean rather than
+    quietly becoming it (issue #12, #46).
+    """
+    values = per_prompt_nll(model, tokenizer, prompt_set, continuations, device=device)
+    tokens = sum(k for _, k in values)
+    return sum(loss * k for loss, k in values) / max(tokens, 1)
 
 
 def teacher_forced_divergence(

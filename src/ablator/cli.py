@@ -544,6 +544,14 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # The reference the gate's `capability_excess` is measured against. Without it the
         # per-trial NLL cannot be read back as a decision (issue #13).
         "capability_reference_nll": result.get("capability_reference_nll"),
+        # The scale the capability gate was read against, and whether it changed the choice (issue
+        # #46): a run where every trial satisfied a limit several reference SEs wide made no decision
+        # on that gate, so the record has to say so rather than showing a pass.
+        "capability_reference_se": result.get("capability_reference_se"),
+        "capability_gate_over_reference_se": result.get("capability_gate_over_reference_se"),
+        "capability_gate_excluded_candidates": result.get("capability_gate_excluded_candidates"),
+        "capability_gate_binding": result.get("capability_gate_binding"),
+        "capability_choice_without_gate": result.get("capability_choice_without_gate"),
         "search_trace": result.get("trace", [result.get("chosen", {})]),
         "shape_trials": result.get("shape_trials"),
         "non_monotonic": result.get("non_monotonic", False),
@@ -574,6 +582,13 @@ def cmd_edit(args: argparse.Namespace) -> int:
         capability_gate=args.capability_gate, capability_pool=args.capability_pool,
         capability_n=args.capability_n,
         capability_reference_nll=result.get("capability_reference_nll"),
+        # Per-call too, so the gate's scale and whether it changed the choice can be read back for
+        # this arm even when a later call overwrote the `edit` block (issue #46, #20).
+        capability_reference_se=result.get("capability_reference_se"),
+        capability_gate_over_reference_se=result.get("capability_gate_over_reference_se"),
+        capability_gate_excluded_candidates=result.get("capability_gate_excluded_candidates"),
+        capability_gate_binding=result.get("capability_gate_binding"),
+        capability_choice_without_gate=result.get("capability_choice_without_gate"),
         # Per-call, so the gate decision can be read back for this arm even when a later call
         # overwrote the `edit` block (issue #20, #45).
         degeneration_gate=args.degeneration_gate, m_tests=args.m_tests,
@@ -616,6 +631,18 @@ def cmd_edit(args: argparse.Namespace) -> int:
                                           ("degeneration", chosen.get("degeneration_ok"))) if not ok]
         print("no trial passed the gates: the applied edit is the best infeasible trial, not a "
               f"choice that satisfied them (violated: {', '.join(violated) or 'none'}) (issue #45)")
+    if result.get("capability_gate") is not None:
+        # The capability gate is a budget on a mean, so its width has to be read in the units the
+        # measurement can resolve: at n items the gate is this many reference SEs. A run where every
+        # trial satisfied a limit several SEs wide made no decision on that gate, and saying so is
+        # what keeps it apart from a run that came near the limit (issue #46).
+        print(f"capability gate (read on {result.get('capability_gate_aggregate')}): "
+              f"{result['capability_gate']} nats/token is "
+              f"{result.get('capability_gate_over_reference_se')} reference SEs at "
+              f"n={result.get('capability_n')} (reference SE {result.get('capability_reference_se')}); "
+              f"the choice's margin is {chosen.get('capability_margin')} nats/token, "
+              f"{result.get('capability_gate_excluded_candidates')} candidate(s) failed the gate, so "
+              f"the choice {'would have been different without the gate' if result.get('capability_gate_binding') else 'is what the other gates made anyway'} (issue #46)")
     if result.get("search_sampler") == "tpe":
         # The trace is not a bisection, so the choice reads as draws from a density rather than as the
         # maximum the search reached (issue #5).

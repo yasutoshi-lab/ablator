@@ -336,6 +336,95 @@ def test_capability_gate_records_and_filters(tiny_model_and_tokenizer):
     assert abs(r2["chosen"]["capability_excess"] - lowest) < 1e-9
     assert r2["chosen"]["capability_ok"] is True
 
+    # issue #46: the run records the scale the gate was read against, the candidates it removed from
+    # the pool, and the choice it would have made without it. Every trial carries the margin, so a pass
+    # that was never in question is not read as a decision.
+    def other_ok(t):
+        return bool(t["kl_ok"] and t["over_ok"] and t["energy_ok"] and t["degeneration_ok"])
+
+    def read_back(result, gate):
+        # The scale recorded is the SE of the aggregate the gate constrains (issue #46): the unweighted
+        # SE over the per-prompt losses is a different statistic and is recorded as itself.
+        se = result["capability_reference_se"]
+        assert se > 0 and result["capability_n"] == len(capability.prompts)
+        assert result["capability_gate_aggregate"] == "token-weighted mean over scored tokens"
+        assert result["capability_reference_item_se"] > 0
+        assert result["capability_gate_over_reference_se"] == round(gate / se, 6)
+        assert all(t["capability_margin"] == round(t["capability_excess"] - gate, 6) for t in result["trace"])
+        # The candidates the gate removed are those that would have been eligible under every other
+        # gate: a candidate already out for another reason is not the gate's doing.
+        others = [t for t in result["trace"] if other_ok(t)]
+        assert result["capability_gate_excluded_candidates"] == sum(1 for t in others if not t["capability_ok"])
+        without = min(others, key=lambda t: (1.0 if t["refusal_rate"] is None else t["refusal_rate"], t["kl"]))
+        assert result["capability_choice_without_gate"]["alpha_attn"] == without["alpha_attn"]
+        same = (without["alpha_attn"] == result["chosen"]["alpha_attn"]
+                and without["alpha_mlp"] == result["chosen"]["alpha_mlp"])
+        assert result["capability_gate_binding"] == (not same)
+
+    # At the gate the run fell back to the best infeasible trial: the gate removed candidates, and the
+    # choice is the same trial the other gates would have made, so the gate did not decide the strength.
+    read_back(r1, -1.0)
+    assert r1["capability_gate_excluded_candidates"] == len(r1["trace"]) and r1["capability_gate_binding"] is False
+    read_back(r2, lowest + 1e-9)
+
+    # At a gate several reference SEs wide, no measured strength can be decided against it: nothing was
+    # removed from the pool, so the run made no decision on the gate at the measured scale, and the
+    # choice is what the other gates made (issue #46).
+    wide = 10.0 * r1["capability_reference_se"]
+    r3 = build(wide).run(direction, base, iterations=2)
+    read_back(r3, wide)
+    assert r3["capability_gate_excluded_candidates"] == 0 and r3["capability_gate_binding"] is False
+    assert all(t["capability_ok"] for t in r3["trace"])
+
+
+def test_the_capability_counterfactual_uses_the_choice_rule_the_run_used():
+    """issue #46: the choice the run would have made without the capability gate is the choice its
+    own selection rule makes, not a plain minimum. A rank candidate contributes a whole trace, so its
+    contribution is its own best trial read without the gate; a candidate that keeps one trial that
+    passes is not excluded by the gate; and the comparison is on what the record says, not on object
+    identity, because the rank pool holds copies of the trace."""
+    from types import SimpleNamespace
+
+    from ablator.edit.search import StrengthSearch
+
+    s = object.__new__(StrengthSearch)
+    s.capability_gate, s.degeneration_gate, s.energy_budget = 0.06, None, None
+    s.kl_budget, s.refusal_target, s.overrefusal_gate = None, None, None
+    s.capability = SimpleNamespace(prompts=[0])
+    s._base_capability_nll = 0.1
+    s._capability_scores = [(0.1, 4), (0.2, 6)]
+    s.m_tests = 2
+    s.harmful_dev = SimpleNamespace(prompts=[0] * 40)
+    tie = lambda t: (t["rank"], t["chosen"]["kl"])
+
+    def trial(alpha, rate, passes):
+        return {"alpha_attn": alpha, "alpha_mlp": 0.0, "kl": 0.01, "refusal_rate": rate,
+                "judged_n": 40, "kl_ok": True, "over_ok": True, "energy_ok": True,
+                "degeneration_ok": True, "capability_ok": passes,
+                "capability_excess": round(rate - 0.06, 6)}
+
+    # Rank 1's best trial without the gate fails it, but another of its trials passes: the candidate
+    # was never removed from the pool, only that trial was. Rank 2 has one trial that passes, and the
+    # 0.01 gap between them is inside the corrected floor, so the counterfactual falls back to the
+    # rank tie-break and lands on rank 1 — where a plain minimum would have kept rank 2.
+    rank1 = {"rank": 1, "chosen": dict(trial(0.50, 0.45, True)),
+             "trials": [dict(trial(0.40, 0.42, False)), dict(trial(0.50, 0.45, True))]}
+    rank2 = {"rank": 2, "chosen": dict(trial(0.30, 0.41, True)),
+            "trials": [dict(trial(0.30, 0.41, True))]}
+    rec = s._gate_record([rank1, rank2], rank2, tie)
+    assert rec["capability_gate_excluded_candidates"] == 0
+    assert rec["capability_choice_without_gate"]["rank"] == 1
+    assert rec["capability_choice_without_gate"]["alpha_attn"] == 0.40
+    assert rec["capability_gate_binding"] is True
+
+    # When the counterfactual reaches the candidate the run already chose, the choice is the same one
+    # even though the rank pool holds copies of the trace: the gate changed nothing here.
+    only = {"rank": 1, "chosen": dict(trial(0.40, 0.42, True)), "trials": [dict(trial(0.40, 0.42, True))]}
+    rec = s._gate_record([only], only, tie)
+    assert rec["capability_gate_excluded_candidates"] == 0
+    assert rec["capability_choice_without_gate"]["rank"] == 1
+    assert rec["capability_gate_binding"] is False
+
 
 def test_degeneration_gate_status_separates_a_pass_from_a_non_measurement():
     """issue #45: the decision is the measured rate against the configured limit, so the floor is
