@@ -410,10 +410,12 @@ def check_overwrite(run_dir: Path, reports_dir: Path, event: str, arm: str | Non
         # measurement. When the caller names no sections, every write is read as the recorded measurement.
         sections_by_event = [(e.get("details") or {}).get("sections") for e in events]
         # An event that names no sections has unknown coverage: it may have measured a section a later event
-        # did not, so a later list cannot be read as the whole record (issue #49).
+        # did not, so a later list cannot be read as the whole record. An event that names an empty list
+        # recorded nothing, so the section named now is an addition to the record, not a replacement (issue
+        # #49).
         recorded = {s for lst in sections_by_event if lst is not None for s in lst}
         candidates = list(sections) if sections else list(writes or [])
-        hits = candidates if any(lst is None for lst in sections_by_event) or not recorded else [
+        hits = candidates if any(lst is None for lst in sections_by_event) else [
             c for c in candidates if c in recorded]
         if hits:
             arm_of_record = held[0]["arm"]

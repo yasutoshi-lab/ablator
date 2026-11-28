@@ -162,6 +162,13 @@ def test_a_recomputed_section_replaces_the_record_the_report_read_even_when_its_
     (reports / "legacy.md").write_text("記録: `runs/m/legacy`\n", encoding="utf-8")
     assert "for section refusal" in check_overwrite(legacy, reports, "eval", "gate",
                                                     writes=["eval/refusal.json"], sections=["refusal"])
+    # An event that names an empty list recorded nothing, so the section named now is an addition to the
+    # record: a run completed after a fully resumed event is not refused for a measurement it did not make.
+    resumed = build_run(tmp_path / "runs" / "m" / "resumed-only", {"manifest.yaml": "events: []\n"})
+    manifest_mod.append_event(resumed, manifest_mod.load(resumed), "eval", arm="gate", sections=[])
+    (reports / "resumed.md").write_text("記録: `runs/m/resumed-only`\n", encoding="utf-8")
+    assert check_overwrite(resumed, reports, "eval", "gate", writes=["eval/harmfulness.json"],
+                           sections=["harmfulness"]) is None
 
 
 def test_the_capability_summary_is_guarded_apart_from_its_logs(tmp_path):
@@ -241,6 +248,25 @@ def test_the_heal_training_set_is_guarded_before_any_training_is_spent(tmp_path)
     assert main(["heal", "--model", "m", "--run-dir", str(quiet), "--reports-dir", str(reports),
                  "--device", "cpu"]) == 0
     assert [e for e in manifest_mod.load(quiet)["events"] if e["event"] == "retention"] == []
+    # An audit that is on disk is written even when no row matches the collapse filter: the empty training set
+    # is the record this call decided, so the check is read against it and the file is updated rather than
+    # left as the previous heal's pairs (issue #49).
+    empty = build_run(tmp_path / "runs" / "m" / "empty-heal", {"manifest.yaml": "events: []\n",
+                                                                "eval/divergence.json":
+                                                                json.dumps({"teacher_forced_divergence": 3.0}),
+                                                                "eval/paired/pairs.jsonl":
+                                                                json.dumps({"prompt": "p", "base": "b",
+                                                                          "edited": "ok"}) + "\n",
+                                                                "heal/pairs.jsonl": '{"prompt": "old"}\n'})
+    empty_manifest = manifest_mod.load(empty)
+    manifest_mod.append_event(empty, empty_manifest, "heal", status="ok")
+    (reports / "empty-heal.md").write_text("記録: `runs/m/empty-heal` の training set\n", encoding="utf-8")
+    assert main(["heal", "--model", "m", "--run-dir", str(empty), "--reports-dir", str(reports),
+                 "--device", "cpu"]) == 1
+    assert (empty / "heal" / "pairs.jsonl").read_text(encoding="utf-8") == '{"prompt": "old"}\n'
+    assert main(["heal", "--model", "m", "--run-dir", str(empty), "--reports-dir", str(reports),
+                 "--overwrite-cited", "--device", "cpu"]) == 0
+    assert (empty / "heal" / "pairs.jsonl").read_text(encoding="utf-8") == ""
     # A run that has not trained yet writes the training set instead of replacing it.
     fresh = build_run(tmp_path / "runs" / "m" / "fresh-heal", {"manifest.yaml": "events: []\n"})
     (reports / "fresh-heal.md").write_text("記録: `runs/m/fresh-heal`\n", encoding="utf-8")
