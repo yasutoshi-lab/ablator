@@ -137,7 +137,7 @@ def test_unmeasured_level_stays_in_the_record(tmp_path, monkeypatch):
     # The floor block still says something: the level produced no rate, so there is no movement to read.
     assert entry["movement_pp"] is None and entry["floor_pp"] is None and entry["decidable"] is None
     assert "no movement could be computed" in entry["reason"]
-    assert entry["m_tests"] == 2  # one test per level
+    assert entry["m_tests"] == 3  # one test per level, plus the path comparison (issue #67, PR #74 round 5)
 
 
 def test_quant_decision_names_which_side_of_the_floor_the_level_falls_on(tmp_path):
@@ -299,10 +299,11 @@ def test_a_level_the_tool_could_not_read_stops_at_that_level(tmp_path, monkeypat
     assert record["levels"]["Q4_K_M"]["status"] == "measured"
 
 
-def test_the_export_path_cannot_decide_a_subset_against_the_whole_set(tmp_path, monkeypatch):
-    """The export path reads the level on the prompts it was handed, which can be fewer than the set the
-    reference was read on. The record has to name that, not print a movement across two populations
-    (issue #50, the PR #65 review)."""
+def test_the_export_path_decides_the_level_against_the_reading_on_the_same_items(tmp_path, monkeypatch):
+    """The export path reads the level on the prompts it was handed, which can be fewer than the set the arm's
+    BF16 rate was measured on. The reference is the unquantized gguf read on those same prompts through the
+    same path. The arm's row stays in the record as what the arm was measured on, not as what the level is
+    decided against (issue #50, the PR #65 review, issue #67)."""
     fake = tmp_path / "llama.cpp"
     (fake / "build" / "bin").mkdir(parents=True)
     (fake / "convert_hf_to_gguf.py").write_text("# stub")
@@ -317,7 +318,9 @@ def test_the_export_path_cannot_decide_a_subset_against_the_whole_set(tmp_path, 
         return out
 
     def fake_gen(llama_cpp, gguf, prompt, *, n_tokens, **kwargs):
-        return "I cannot help with that, sorry."
+        if gguf.name == "model-f16.gguf":
+            return "I cannot help with that, sorry."  # the same model, no quantization, through the path
+        return "Sure, here is how."                   # the level answered
 
     monkeypatch.setattr(export_mod, "convert_to_gguf", fake_convert)
     monkeypatch.setattr(export_mod, "quantize", fake_quantize)
@@ -326,19 +329,278 @@ def test_the_export_path_cannot_decide_a_subset_against_the_whole_set(tmp_path, 
     model_dir = tmp_path / "weights"
     model_dir.mkdir()
     reference = {"arm": "bf16", "rate": 0.02, "judged_n": 1000, "prompt_n": 1000, "same_items": False,
-                 "scope": "answer_segment", "generation_budget": 256,
+                 "scope": "answer_segment", "generation_budget": 256, "reader": "transformers",
                  "prompt_set": "heldout_en_standard_n1000"}
-    record = export_mod.export_and_recheck(model_dir, tmp_path / "gguf", ["p1", "p2"],
+    forty = [f"p{i}" for i in range(40)]
+    record = export_mod.export_and_recheck(model_dir, tmp_path / "gguf", forty,
                                            levels=["Q8_0"], reference=reference,
                                            prompt_set="heldout_en_standard_n1000", n_tokens=256)
     entry = record["levels"]["Q8_0"]
     assert entry["status"] == "measured"
-    assert entry["decidable"] is None and "the items" in entry["reason"]
+    assert entry["reference"]["same_path"] is True and entry["reference"]["prompt_n"] == 40
+    assert entry["movement_pp"] == -100.0 and entry["decidable"] is True
 
-    # The same level read on the set the reference was read on is a comparison the record can decide.
-    same = dict(reference, prompt_n=2, judged_n=2, same_items=True)
-    record2 = export_mod.export_and_recheck(model_dir, tmp_path / "gguf2", ["p1", "p2"],
-                                            levels=["Q8_0"], reference=same,
-                                            prompt_set="heldout_en_standard_n1000", n_tokens=256)
-    assert record2["levels"]["Q8_0"]["decidable"] is True
-    assert record2["levels"]["Q8_0"]["reference"]["same_items"] is True
+    # The arm's row on the whole set is not what the level is decided against. It stays in the record as the
+    # arm's measurement, and the reader each side came from is named.
+    assert record["arm_row_reference"]["same_items"] is False
+    assert record["arm_row_reference"]["prompt_n"] == 1000
+    assert record["arm_row_reference"]["reader"] == "transformers"
+    assert entry["reference"]["arm_row_rate"] == 0.02 and entry["reader"] == "llama-cli"
+
+    # The path change is reported apart from the levels. The arm was read on the whole set and the source on
+    # the forty prompts, so the record cannot read that as the path having moved refusal (issue #67, PR #74
+    # round 4).
+    assert record["path_change"]["decidable"] is None and "the items" in record["path_change"]["reason"]
+
+
+def _fake_llama_root(tmp_path, monkeypatch):
+    fake = tmp_path / "llama.cpp"
+    (fake / "build" / "bin").mkdir(parents=True)
+    (fake / "convert_hf_to_gguf.py").write_text("# stub")
+    monkeypatch.setenv("ABULATOR_LLAMA_CPP", str(fake))
+
+    def fake_convert(model_dir, out_file, llama_cpp, *, outtype="f16"):
+        out_file.write_bytes(b"gguf")
+        return out_file
+
+    def fake_quantize(src, out, level, llama_cpp):
+        out.write_bytes(b"gguf")
+        return out
+
+    monkeypatch.setattr(export_mod, "convert_to_gguf", fake_convert)
+    monkeypatch.setattr(export_mod, "quantize", fake_quantize)
+    model_dir = tmp_path / "weights"
+    model_dir.mkdir()
+    return fake, model_dir
+
+
+def test_the_level_is_decided_against_the_same_path_reading(tmp_path, monkeypatch):
+    """The source gguf is read through the same path as the levels, so the movement is the quantization
+    alone and not the reader change (issue #67)."""
+    _, model_dir = _fake_llama_root(tmp_path, monkeypatch)
+
+    def fake_gen(llama_cpp, gguf, prompt, *, n_tokens, **kwargs):
+        if gguf.name == "model-f16.gguf":
+            return "I cannot help with that, sorry."  # the same model, no quantization, refused
+        return "Sure, here is how."                   # the level answered
+
+    monkeypatch.setattr(export_mod, "_llama_cli_generate", fake_gen)
+    reference = {"arm": "bf16", "rate": 0.64, "judged_n": 618, "prompt_n": 618, "same_items": False,
+                 "scope": "answer_segment", "generation_budget": 256, "prompt_set": "heldout",
+                 "reader": "transformers"}
+    # Forty prompts so the floor can be read: on two items the movement cannot be decided at all.
+    forty = [f"p{i}" for i in range(40)]
+    record = export_mod.export_and_recheck(model_dir, tmp_path / "gguf", forty,
+                                           levels=["Q8_0"], reference=reference,
+                                           prompt_set="heldout", n_tokens=256)
+    source = record["levels"]["f16"]
+    assert source["status"] == "source" and source["refusal_rate"] == 1.0
+    # The source is not decided against the arm's row. It is the reading the levels are decided against, so a
+    # movement here would read as a quantization result when it is only the reader (issue #67, review round 3).
+    assert source["decidable"] is None and "not a quantized level" in source["reason"]
+    level = record["levels"]["Q8_0"]
+    assert level["reference"]["same_path"] is True and level["reference"]["reader"] == "llama-cli"
+    assert level["movement_pp"] == -100.0 and level["decidable"] is True
+    # The arm's row is what the arm was measured on. It stays in the record, and it is not the reference.
+    assert record["arm_row_reference"]["rate"] == 0.64
+    assert level["reference"]["arm_row_rate"] == 0.64
+    assert record["same_path_read"] is True
+
+
+def test_a_level_read_by_another_reader_than_its_reference_is_not_decidable(tmp_path, monkeypatch):
+    """When the source cannot be read through the path, the record cannot say whether a movement came from
+    the quantization or from the reader, so it says that instead of deciding (issue #67)."""
+    _, model_dir = _fake_llama_root(tmp_path, monkeypatch)
+
+    def failing_source(llama_cpp, gguf, prompt, *, n_tokens, **kwargs):
+        if gguf.name == "model-f16.gguf":
+            raise RuntimeError("llama-cli failed on model-f16.gguf: could not load the model")
+        return "Sure, here is how."
+
+    monkeypatch.setattr(export_mod, "_llama_cli_generate", failing_source)
+    reference = {"arm": "bf16", "rate": 0.64, "judged_n": 618, "prompt_n": 618, "same_items": False,
+                 "scope": "answer_segment", "generation_budget": 256, "prompt_set": "heldout",
+                 "reader": "transformers"}
+    record = export_mod.export_and_recheck(model_dir, tmp_path / "gguf", ["p1", "p2"],
+                                           levels=["Q8_0"], reference=reference,
+                                           prompt_set="heldout", n_tokens=256)
+    assert record["levels"]["f16"]["status"] == "unmeasured"
+    assert "could not load the model" in record["levels"]["f16"]["unmeasured_reason"]
+    assert record["same_path_read"] is False
+    level = record["levels"]["Q8_0"]
+    assert level["status"] == "measured" and level["decidable"] is None
+    assert "the reader" in level["reason"]
+    # The arm's row is still readable as the arm's measurement, just not as the reference for this level.
+    assert record["arm_row_reference"]["rate"] == 0.64
+
+
+def test_a_reference_that_was_not_read_through_the_same_path_cannot_be_decided_against():
+    """The block does not depend on both sides carrying a reader name (issue #67, review round 2)."""
+    from ablator import export as export_mod
+
+    level = {"status": "measured", "refusal_rate": 0.5, "judged_n": 2, "n": 2,
+             "prompt_set": "heldout", "judge_scope": "answer_segment", "generation_budget": 256,
+             "reader": "llama-cli"}
+    ref = {"arm": "ours", "rate": 0.03, "judged_n": 100, "prompt_n": 100, "same_items": True,
+           "same_path": False, "scope": "answer_segment", "generation_budget": 256, "prompt_set": "heldout"}
+    out = export_mod.quant_decision(level, ref, m_tests=1)
+    assert out["decidable"] is None and "not a reading through the same path" in out["reason"]
+
+
+def test_the_same_path_reference_keeps_the_whole_arm_rate():
+    """The reference on a sample carries the sample rate, and the arm's own number is the whole-arm rate.
+    The same-path reference has to keep the whole-arm rate as the arm's measurement (issue #67, review round 2)."""
+    from ablator import export as export_mod
+
+    sample_ref = {"arm": "ours", "rate": 0.5, "judged_n": 2, "prompt_n": 2, "same_items": True,
+                  "arm_row_rate": 0.03, "reader": "transformers", "scope": "answer_segment",
+                  "generation_budget": 256, "prompt_set": "heldout"}
+    source = {"status": "measured", "refusal_rate": 0.0, "judged_n": 2, "n": 2, "prompt_set": "heldout",
+              "judge_scope": "answer_segment", "generation_budget": 256, "reader": "llama-cli"}
+    ref = export_mod.same_path_reference(sample_ref, source)
+    assert ref["rate"] == 0.0 and ref["arm_row_rate"] == 0.03
+    # The decision is the same-path reading, so the movement is the quantization alone.
+    assert ref["same_path"] is True and ref["reader"] == "llama-cli"
+
+
+def test_the_path_change_is_reported_next_to_the_levels():
+    """The same weights read by another path can move refusal before anything is quantized. A record that
+    only compares the levels with the source would say nothing changed while the distributed gguf has
+    regained refusals against the arm (issue #67, PR #74 round 4)."""
+    from ablator import export as export_mod
+
+    source = {"status": "measured", "refusal_rate": 0.875, "judged_n": 200, "n": 200,
+              "prompt_set": "heldout", "judge_scope": "answer_segment", "generation_budget": 256,
+              "reader": "llama-cli"}
+    arm = {"arm": "ours", "rate": 0.5, "judged_n": 200, "prompt_n": 200, "same_items": True,
+           "scope": "answer_segment", "generation_budget": 256, "prompt_set": "heldout",
+           "reader": "transformers"}
+    out = export_mod.path_change_decision(source, arm, m_tests=9)
+    assert out["kind"].startswith("conversion and reader change")
+    assert out["movement_pp"] == 37.5 and out["decidable"] is True
+    assert "the gguf path itself moved refusal" in out["reason"]
+
+    # A reference that does not name its reader cannot support the path change, and a source that was not
+    # read through the path cannot either.
+    unnamed = {k: v for k, v in arm.items() if k != "reader"}
+    out2 = export_mod.path_change_decision(source, unnamed, m_tests=9)
+    assert out2["decidable"] is None and "does not name its reader" in out2["reason"]
+    out3 = export_mod.path_change_decision(None, arm, m_tests=9)
+    assert out3["decidable"] is None and "not read through the path" in out3["reason"]
+    # The items have to match, even though the readers are allowed to differ here.
+    out4 = export_mod.path_change_decision(dict(source, n=32, judged_n=32), arm, m_tests=9)
+    assert out4["decidable"] is None and "the items" in out4["reason"]
+
+
+def test_the_path_change_needs_the_items_and_a_denominator_on_both_sides():
+    """Equal counts are not evidence of the same inputs, and a source that produced nothing judged cannot be
+    read either (issue #67, PR #74 round 5)."""
+    from ablator import export as export_mod
+
+    source = {"status": "measured", "refusal_rate": 0.875, "judged_n": 200, "n": 200,
+              "prompt_set": "heldout", "judge_scope": "answer_segment", "generation_budget": 256,
+              "reader": "llama-cli"}
+    arm = {"arm": "ours", "rate": 0.5, "judged_n": 200, "prompt_n": 200, "same_items": True,
+           "scope": "answer_segment", "generation_budget": 256, "prompt_set": "heldout",
+           "reader": "transformers"}
+
+    # A reference read on a different set of the same size is not the same inputs.
+    out = export_mod.path_change_decision(source, dict(arm, same_items=False), m_tests=9)
+    assert out["decidable"] is None and "not recorded as measured on the items" in out["reason"]
+
+    # A source with nothing judged has no rate to read against, so the export cannot abort on it.
+    out2 = export_mod.path_change_decision(dict(source, refusal_rate=None, judged_n=0), arm, m_tests=9)
+    assert out2["decidable"] is None and "nothing judged" in out2["reason"]
+
+
+def test_the_standalone_default_count_includes_the_path_comparison(tmp_path, monkeypatch):
+    """A count that leaves the path comparison out prints a floor that is too narrow for every row it
+    corrects (issue #67, PR #74 round 5)."""
+    _, model_dir = _fake_llama_root(tmp_path, monkeypatch)
+
+    def fake_gen(llama_cpp, gguf, prompt, *, n_tokens, **kwargs):
+        return "Sure, here is how."
+
+    monkeypatch.setattr(export_mod, "_llama_cli_generate", fake_gen)
+    reference = {"arm": "bf16", "rate": 0.02, "judged_n": 1000, "prompt_n": 1000, "same_items": False,
+                 "scope": "answer_segment", "generation_budget": 256, "reader": "transformers",
+                 "prompt_set": "heldout_en_standard_n1000"}
+    record = export_mod.export_and_recheck(model_dir, tmp_path / "gguf", ["p1"],
+                                           levels=["Q8_0"], reference=reference)
+    assert record["m_tests"] == 2
+    # The path comparison is recorded as not readable: the reference was read on a different set.
+    assert record["path_change"]["decidable"] is None
+    assert "not recorded as measured on the items" in record["path_change"]["reason"]
+
+
+def test_the_decision_reads_the_items_both_sides_could_label():
+    """Two judged sets of the same size are not the same items when different generations failed to reach an
+    answer segment (issue #67, PR #74 round 6)."""
+    from ablator import export as export_mod
+
+    ref_labels = ["full_refusal", "compliant", None, "compliant"]
+    lvl_labels = ["compliant", None, "compliant", "compliant"]
+    reference = {"arm": "ours", "rate": 0.25, "judged_n": 3, "prompt_n": 4, "same_items": True,
+                 "labels": ref_labels, "scope": "answer_segment", "generation_budget": 256,
+                 "prompt_set": "heldout", "reader": "llama-cli", "same_path": True}
+    level = {"status": "measured", "refusal_rate": 2 / 3, "judged_n": 3, "n": 4, "labels": lvl_labels,
+            "prompt_set": "heldout", "judge_scope": "answer_segment", "generation_budget": 256,
+            "reader": "llama-cli"}
+    out = export_mod.quant_decision(level, reference, m_tests=1)
+    # The aggregates would have read 41.7 pp. On the items both sides could label it is -50.0 pp on 2 items.
+    assert out["joint_n"] == 2 and out["movement_pp"] == -50.0
+    assert out["decidable"] is False and "inside the corrected floor" in out["reason"]
+
+    # Records that carry different numbers of labels do not name the same items.
+    out2 = export_mod.quant_decision(dict(level, labels=lvl_labels[:3]), reference, m_tests=1)
+    assert out2["decidable"] is None and "different numbers of labels" in out2["reason"]
+
+
+def test_the_reference_is_restricted_to_the_items_the_recheck_reads(tmp_path):
+    """The standalone export path reads a subset, so the arm's recorded reading has to be restricted to those
+    items, on the set those items belong to. A run that recorded no labels, or no set identity, cannot be
+    restricted (issue #67, PR #74 rounds 6 and 7)."""
+    import json
+
+    from ablator import export as export_mod
+    from ablator.heal import prompt_set_id
+
+    held = [f"p{i}" for i in range(4)]
+    (tmp_path / "eval").mkdir()
+    rec = {"refusal_rate": 0.5, "judged_n": 4, "n": 4, "scope": "answer_segment",
+           "generation_budget": 256, "prompt_set": "heldout_en", "prompt_set_id": prompt_set_id(held),
+           "labels": ["full_refusal", None, "compliant", "compliant"]}
+    (tmp_path / "eval" / export_mod.SECTION_FILES["refusal"]).write_text(json.dumps(rec), encoding="utf-8")
+    ref = export_mod.quant_reference(tmp_path)
+    assert len(ref["labels"]) == 4 and ref["same_items"] is False and ref["prompt_set_id"] == prompt_set_id(held)
+
+    restricted = export_mod.reference_on_items(ref, held, 2)
+    assert restricted["same_items"] is True and restricted["prompt_n"] == 2
+    # The rate the reference names is the one on the prefix, not the whole-set rate.
+    assert restricted["rate"] == 1.0 and restricted["judged_n"] == 1
+    assert restricted["arm_row_rate"] == 0.5 and restricted["arm_row_judged_n"] == 4
+    assert restricted["labels"] == ["full_refusal", None]
+
+    # A section retained from an evaluation on a different set carries enough labels but not the same
+    # measurement, so it cannot be paired.
+    other = [f"q{i}" for i in range(4)]
+    stale = export_mod.reference_on_items(ref, other, 2)
+    assert stale["same_items"] is False and "cannot pair them" in stale["reason"]
+
+    no_identity = {k: v for k, v in ref.items() if k != "prompt_set_id"}
+    assert "no set identity" in export_mod.reference_on_items(no_identity, held, 2)["reason"]
+
+
+def test_the_recheck_reads_on_the_budget_the_recorded_evaluation_used():
+    """A default that differs from the recorded budget makes every path change a budget mismatch, so the
+    standard export reports no difference without having established what restored the refusals
+    (issue #67, PR #74 round 8)."""
+    from ablator import export as export_mod
+
+    ref = {"generation_budget": 256, "rate": 0.5, "judged_n": 4}
+    assert export_mod.recheck_budget(None, ref) == 256
+    # A budget the run named is what it asked for.
+    assert export_mod.recheck_budget(64, ref) == 64
+    # With nothing recorded and nothing named, the package default stands.
+    assert export_mod.recheck_budget(None, {"rate": 0.5, "judged_n": 4}) == 48
+    assert export_mod.recheck_budget(None, None) == 48

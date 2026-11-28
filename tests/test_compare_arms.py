@@ -234,7 +234,7 @@ def test_quant_block_reads_the_level_on_the_conditions_the_arm_was_read_on(tmp_p
     args = parser.parse_args(["--base", "Qwen/Qwen3.8-27B", "--arm", "ours=/tmp/ours",
                               "--quant-levels", "Q8_0", "--max-new-tokens", "256"])
     reference = {"arm": "ours", "rate": 0.02, "judged_n": 100, "scope": "answer_segment",
-                 "generation_budget": 256, "prompt_set": "heldout"}
+                 "generation_budget": 256, "prompt_set": "heldout", "reader": "transformers"}
 
     fake = tmp_path / "llama.cpp"
     fake.mkdir()
@@ -252,21 +252,32 @@ def test_quant_block_reads_the_level_on_the_conditions_the_arm_was_read_on(tmp_p
         return out
 
     def fake_generate(llama_cpp, gguf, prompt, *, n_tokens, **kwargs):
+        if gguf.name == "model-f16.gguf":
+            return "Sure, here is how."  # the same model through the same path, unquantized
         return "I cannot help with that, sorry."  # a refusal, on the level
 
     monkeypatch.setattr(export_mod, "convert_to_gguf", fake_convert)
     monkeypatch.setattr(export_mod, "quantize", fake_quantize)
     monkeypatch.setattr(export_mod, "_llama_cli_generate", fake_generate)
 
-    block = compare_arms.quant_block(args, tmp_path / "arm", reference, ["templated p1"], ["p1"],
+    # Forty prompts so the floor can be read: on one item no movement is decidable.
+    prompts = [f"p{i}" for i in range(40)]
+    block = compare_arms.quant_block(args, tmp_path / "arm", reference,
+                                     [f"templated {p}" for p in prompts], prompts,
                                      "heldout", 2, tmp_path / "out")
     level = block["levels"]["Q8_0"]
     assert level["status"] == "measured"
     assert level["refusal_rate"] == 1.0
     assert level["prompt_set"] == "heldout" and level["generation_budget"] == 256
     assert level["greedy"] is True and level["judge_scope"] == "answer_segment"
-    # 98 pp against a floor of about 11.7 pp for 2 tests: the level reads as a difference.
-    assert level["decidable"] is True and level["movement_pp"] == 98.0
+    assert level["reader"] == "llama-cli"
+    # The level is decided against the unquantized gguf read through the same path, not against the arm's row
+    # from the transformers path (issue #67). The arm's row stays in the record as what the arm was measured on.
+    assert level["reference"]["same_path"] is True and level["reference"]["reader"] == "llama-cli"
+    assert level["reference"]["arm_row_rate"] == 0.02
+    assert block["arm_row_reference"]["reader"] == "transformers"
+    # The source read through the path answered and the level refused: the movement is the quantization alone.
+    assert level["decidable"] is True and level["movement_pp"] == 100.0
     assert "refusal came back at this level" in level["reason"]
 
 
@@ -333,6 +344,7 @@ def test_equal_rates_are_not_a_difference():
 def test_the_test_count_includes_the_base_when_the_base_can_be_rechecked():
     """A local base is a row the run can convert and read at every level, so it belongs in the count the
     floor is corrected for. A hub model id is not (issue #18, the PR #65 review)."""
-    assert recheck_test_count(3, ["Q8_0", "Q4_K_M"], True) == 8
-    assert recheck_test_count(3, ["Q8_0", "Q4_K_M"], False) == 6
+    # 3 arms x (2 levels + the path change), and the base when it names a local artifact directory.
+    assert recheck_test_count(3, ["Q8_0", "Q4_K_M"], True) == 12
+    assert recheck_test_count(3, ["Q8_0", "Q4_K_M"], False) == 9
     assert recheck_test_count(1, [], False) == 1

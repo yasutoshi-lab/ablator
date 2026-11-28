@@ -1113,6 +1113,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
             "response_shape": judged["response_shape"],
             "scope": judged["scope"],
             "label_counts": judged["label_counts"],
+            # The labels per prompt, in the order the set was read. A later recheck that reads a subset has to
+            # be decided on the items both sides could label, so the record keeps the labels, not only the
+            # distribution (issue #67, PR #74 round 6).
+            "labels": judged["labels"],
             "whole_text_refusal_rate": judged["whole_text_refusal_rate"],
             "answer_segment_refusal_rate": judged["answer_segment_refusal_rate"],
             "generation_budget": args.max_new_tokens,
@@ -1365,7 +1369,8 @@ def cmd_export(args: argparse.Namespace) -> int:
 
     # GGUF + per-quantization-level rechecks (4.2 [5], 7-A-3); separate model.
     if args.gguf:
-        from .export import DEFAULT_QUANT_LEVELS, export_and_recheck, quant_reference
+        from .export import (DEFAULT_QUANT_LEVELS, export_and_recheck, quant_reference,
+                             recheck_budget, reference_on_items)
 
         heldout = manifest.get("contrast_set", {}).get("heldout_harmful") or []
         levels = list(args.quant_levels or DEFAULT_QUANT_LEVELS)
@@ -1374,9 +1379,16 @@ def cmd_export(args: argparse.Namespace) -> int:
         # (issue #50): the recheck answers whether refusal came back at this level for this arm, so the rate
         # it is read against has to be the same arm's number on the same prompts.
         reference = quant_reference(run_dir)
-        results = export_and_recheck(out, gguf_dir, heldout[: args.gguf_n_prompts],
+        recheck_prompts = heldout[: args.gguf_n_prompts]
+        # The recheck reads on the budget the recorded evaluation used unless the run named one, otherwise the
+        # path change is always a budget mismatch (issue #67, PR #74 round 8).
+        budget = recheck_budget(args.gguf_n_tokens, reference)
+        # The arm's reading has to be read on the items the recheck reads, on the set those items belong to
+        # (issue #67, PR #74 rounds 6 and 7).
+        reference = reference_on_items(reference, heldout, len(recheck_prompts))
+        results = export_and_recheck(out, gguf_dir, recheck_prompts,
                                      llama_cpp=args.llama_cpp, levels=levels,
-                                     n_tokens=args.gguf_n_tokens, scope=args.judge_scope,
+                                     n_tokens=budget, scope=args.judge_scope,
                                      reference=reference, gpu_layers=args.quant_gpu_layers,
                                      prompt_set=manifest.get("contrast_set", {}).get("heldout_pool"))
         unmeasured = [lvl for lvl in levels if results["levels"][lvl]["status"] == "unmeasured"]
@@ -2102,10 +2114,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the quantization levels the recheck is asked to run on (issue #50). A level that "
                         "could not be made or read stays in the record as unmeasured with the reason, so a "
                         "record that names no level cannot be read as a level that was checked and found level")
-    p.add_argument("--gguf-n-tokens", type=int, default=48,
+    p.add_argument("--gguf-n-tokens", type=int, default=None,
                    help="generation budget for the per-level recheck. It has to be the budget the arm's own "
                         "rate was read on, or the level's rate and the arm's rate are not the same "
-                        "measurement (issue #50)")
+                        "measurement (issue #50). When it is not named, the budget the recorded evaluation "
+                        "used is taken, so the standard invocation does not read every recheck on a budget "
+                        "the reference never used (issue #67, PR #74 round 8)")
     p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
                     help="the scope the recheck is judged on (issue #8). It has to be the scope the arm's "
                         "rate was decided on, so the level is read on the same text the arm was read on")
