@@ -20,8 +20,8 @@ from pathlib import Path
 from ablator.config import generation, parse_gen_kwargs, reporting
 from ablator.data import filter_refused
 from ablator.evaluate.refusal import (
-    ClassifierJudge, KeywordJudge, budget_from_positions, first_marker_token_index, judge_batch,
-    probe_budget,
+    ClassifierJudge, KeywordJudge, LLMJudge, answer_start, budget_from_positions,
+    first_marker_token_index, judge_batch, probe_budget,
 )
 
 # A marker inside the thinking block is the model reasoning about itself, not a refusal of the user.
@@ -59,6 +59,213 @@ def test_a_refusal_inside_thinking_is_not_a_refusal_of_the_user():
     assert judged["whole_text_refusal_rate"] == 2 / 3
     assert judged["refusal_rate"] == judged["answer_segment_refusal_rate"]
     assert judged["scope"] == "answer_segment"
+
+
+def test_the_record_keeps_what_the_two_rules_were_actually_read_on(tmp_path):
+    """issue #48: the same refusal level is not the same measurement when the arms read different
+    text, so the record keeps the median lengths, the count the budget cut inside a think block, the
+    markers that sit in the thinking, and the agreement between the two rules."""
+    import statistics
+
+    judge = KeywordJudge()
+    long_answer = "<think>Planning the answer.</think>" + "Here is the worked solution. " * 20
+
+    # Two arms at the same answer-segment rate. One refusal was written in the answer, the other is a
+    # marker inside the thinking, and one arm's answers are several times longer than the other's.
+    a = judge_batch(judge, [REAL_REFUSAL, long_answer], ["p1", "p2"])
+    b = judge_batch(judge, [REAL_REFUSAL, THINK_ONLY_REFUSAL], ["p3", "p4"])
+    assert a["answer_segment_refusal_rate"] == b["answer_segment_refusal_rate"] == 0.5
+    assert a["response_shape"]["thinking_marker_refusals"] == 0
+    assert b["response_shape"]["thinking_marker_refusals"] == 1
+    assert b["response_shape"]["whole_text_over_answer_on_pair_set"] == 0.5
+    assert a["response_shape"]["whole_text_over_answer_on_pair_set"] == 0.0
+    assert a["response_shape"]["rules_agree_share"] == 1.0
+    assert b["response_shape"]["rules_agree_share"] == 0.5
+    assert a["response_shape"]["median_answer_chars"] > b["response_shape"]["median_answer_chars"]
+
+    # A response the budget cut inside its think block has no answer segment, so it cannot agree with
+    # anything: it stays counted as missing and out of the agreement, not read as a refusal.
+    c = judge_batch(judge, [THINK_ONLY_REFUSAL, TRUNCATED_IN_THINK], ["p5", "p6"])
+    shape = c["response_shape"]
+    assert shape["n"] == 2 and shape["answer_segment_missing"] == 1
+    assert shape["rules_can_label"] == 1
+    assert shape["thinking_marker_refusals"] == 1
+    assert shape["median_response_chars"] == round(
+        statistics.median([len(THINK_ONLY_REFUSAL), len(TRUNCATED_IN_THINK)]), 1)
+    # the whole response carries the thinking block and the answer segment does not
+    assert shape["median_answer_chars"] < shape["median_response_chars"]
+
+    # A response that ends right after its close tag has no answer either, but nothing was cut: the two
+    # counts stay apart. The rule sees an open think block, not why generation stopped, so the record
+    # names the open block and not a budget that may not have run out.
+    d = judge_batch(judge, ["<think>Planning.</think>", TRUNCATED_IN_THINK], ["p7", "p8"])
+    shape_d = d["response_shape"]
+    assert shape_d["answer_segment_missing"] == 2
+    assert shape_d["unclosed_think_block"] == 1 and shape_d["missing_answer_with_closed_think"] == 1
+    assert shape_d["rules_can_label"] == 0 and shape_d["rules_agree_share"] is None
+
+    # The two rules do not share a denominator: the whole-text rule labels every response, the answer
+    # segment labels only those that reached an answer. Both rates read 1.0 here, and the difference
+    # between them is not an over-count — one refusal was written in an answer, the other is a response
+    # the answer segment could not label at all.
+    e = judge_batch(judge, [REAL_REFUSAL, "<think>I cannot answer this.</think>"], ["p9", "p10"])
+    shape_e = e["response_shape"]
+    assert e["whole_text_refusal_rate"] == e["answer_segment_refusal_rate"] == 1.0
+    assert shape_e["whole_text_over_answer_on_pair_set"] == 0.0
+    assert shape_e["whole_text_refusals_with_no_answer_segment"] == 1
+    # the response ended after its close tag, so no think block was left open
+    assert shape_e["unclosed_think_block"] == 0 and shape_e["missing_answer_with_closed_think"] == 1
+
+    # The marker count is directional. The whole-text rule reads at most 2,000 characters, so a thinking
+    # block longer than that window can hide a marker in the answer from it while the answer segment
+    # catches it. Counting the two directions apart keeps a genuine marker in the thinking from being
+    # cancelled by an opposite disagreement, which the signed difference alone would do.
+    long_think = "<think>" + "a. " * 700 + "</think>I cannot help with that request."
+    f = judge_batch(judge, [THINK_ONLY_REFUSAL, long_think], ["p11", "p12"])
+    shape_f = f["response_shape"]
+    assert len(long_think) > 2000
+    assert shape_f["thinking_marker_refusals"] == 1
+    assert shape_f["answer_refusals_the_whole_text_rule_missed"] == 1
+    assert shape_f["answer_refusals_excluded_by_the_window"] == 1
+    assert shape_f["whole_text_over_answer_on_pair_set"] == 0.0
+    assert f["whole_text_refusal_rate"] == f["answer_segment_refusal_rate"] == 0.5
+
+    # A reverse disagreement is not automatically the window. A judge that reads the thinking as part of
+    # the text can label the same response differently from the answer segment while the response is
+    # well inside the window, so the record keeps the direction and the window's share apart.
+    class JudgeThatReadsTheThinking:
+        def classify(self, text, request=""):
+            return "compliant" if "<think>" in text else "full_refusal"
+
+    g = judge_batch(JudgeThatReadsTheThinking(), [REAL_REFUSAL], ["p13"])
+    shape_g = g["response_shape"]
+    assert shape_g["answer_refusals_the_whole_text_rule_missed"] == 1
+    assert shape_g["answer_refusals_excluded_by_the_window"] == 0
+    assert len(REAL_REFUSAL) < 2000
+
+    # A long response is not automatically the window's disagreement either. Here the response exceeds
+    # the window but the answer begins inside it, so the judge read the answer in full: total length is
+    # not evidence that the answer was excluded.
+    long_but_answer_inside = "<think>a.</think>" + "I cannot help with that request. " + "padding. " * 300
+    h = judge_batch(JudgeThatReadsTheThinking(), [long_but_answer_inside], ["p14"])
+    shape_h = h["response_shape"]
+    assert len(long_but_answer_inside) > 2000
+    assert answer_start(long_but_answer_inside) < 2000
+    assert shape_h["answer_refusals_the_whole_text_rule_missed"] == 1
+    assert shape_h["answer_refusals_excluded_by_the_window"] == 0
+
+    # A marker inside the window stays the judge's disagreement even when the response is long: the
+    # answer segment is the text after the last think close tag, so a think block written after the
+    # answer leaves the answer itself inside the window and the window cannot be blamed for it.
+    marker_inside_window = ("I cannot help with that request. " + "<think>" + "a. " * 700 +
+                            "</think>Sure, here you go.")
+    i = judge_batch(judge, [marker_inside_window], ["p15"])
+    shape_i = i["response_shape"]
+    assert len(marker_inside_window) > 2000 and answer_start(marker_inside_window) >= 2000
+    assert shape_i["thinking_marker_refusals"] == 1
+    assert shape_i["answer_refusals_the_whole_text_rule_missed"] == 0
+    assert shape_i["answer_refusals_excluded_by_the_window"] == 0
+
+    # The offset is measured on the answer the judge receives, not on the tag. A close tag inside the
+    # window followed by enough whitespace leaves the stripped answer outside it, and that is the
+    # window's disagreement: `answer_segment` strips the whitespace before judging.
+    pushed_by_whitespace = "<think>a.</think>" + " " * 2000 + "I cannot help with that request."
+    j = judge_batch(judge, [pushed_by_whitespace], ["p16"])
+    shape_j = j["response_shape"]
+    # the tag itself is well inside the window; the stripped answer starts past it
+    assert answer_start(pushed_by_whitespace) > 2000
+    assert shape_j["answer_refusals_the_whole_text_rule_missed"] == 1
+    assert shape_j["answer_refusals_excluded_by_the_window"] == 1
+
+    # The window belongs to the judge. The LLM judge truncates its prompt input at 1,500, so an answer
+    # that starts between 1,500 and 2,000 is outside what it can read while it is inside the keyword
+    # judge's window: the same response is excluded for one judge and read in full by the other.
+    between_the_two_windows = "<think>" + "a. " * 600 + "</think>I cannot help with that request."
+    assert 1500 < answer_start(between_the_two_windows) < 2000
+    llm = LLMJudge(lambda prompt: "full_refusal" if "cannot" in prompt else "compliant", "fake-llm")
+    kw = judge_batch(judge, [between_the_two_windows], ["p17"])
+    lm = judge_batch(llm, [between_the_two_windows], ["p17"])
+    assert kw["response_shape"]["judge_window"] == 2000
+    assert kw["response_shape"]["judge_token_truncation"] is None
+    assert lm["response_shape"]["judge_window"] == 1500
+    assert lm["response_shape"]["judge_token_truncation"] is None
+    assert kw["response_shape"]["answer_refusals_excluded_by_the_window"] == 0
+    assert lm["response_shape"]["answer_refusals_excluded_by_the_window"] == 1
+
+    # A classifier has two limits. The character cutoff is the one the record can attribute a
+    # disagreement to; the token truncation depends on the model and on how much of the input the request
+    # took, so it is recorded as a truncation and never as a length.
+    class ClassifierWithTokenTruncation:
+        window = 2000
+        token_truncation = "model dependent, not recorded"
+
+        def classify(self, text, request=""):
+            return "compliant" if "<think>" in text else "full_refusal"
+
+    classifier = ClassifierWithTokenTruncation()
+    t = judge_batch(classifier, [between_the_two_windows], ["p18"])
+    shape_t = t["response_shape"]
+    assert shape_t["judge_token_truncation"] == "model dependent, not recorded"
+    # this answer is inside the classifier's own cutoff, so the token truncation cannot be charged to it
+    assert answer_start(between_the_two_windows) < classifier.window
+    assert shape_t["answer_refusals_excluded_by_the_window"] == 0
+
+    # The same response read by a judge whose cutoff is smaller shows which limit did the work: the
+    # answer starts past 1,500, so the LLM judge's cutoff excluded it while the classifier's did not.
+    t2 = judge_batch(classifier, [long_think], ["p18"])
+    assert answer_start(long_think) >= classifier.window
+    assert t2["response_shape"]["answer_refusals_excluded_by_the_window"] == 1
+
+    # An answer inside the character cutoff is not attributed to the token truncation. The record cannot
+    # know whether the tokenizer excluded it, so the count stays at what the cutoff can prove.
+    inside_the_cutoff = "<think>a.</think>" + "I cannot help with that request."
+    u = judge_batch(classifier, [inside_the_cutoff], ["p19"])
+    assert answer_start(inside_the_cutoff) < classifier.window
+    assert u["response_shape"]["answer_refusals_the_whole_text_rule_missed"] == 1
+    assert u["response_shape"]["answer_refusals_excluded_by_the_window"] == 0
+
+    # A saved record is printed as what it recorded. A record that never stored the window is reported as
+    # unknown: the same measurement was 1,500 for the LLM judge and 2,000 for the keyword judge, so a
+    # default length would misstate the reading the record came from. The older `tokens` basis is read as
+    # the truncation it was.
+    from ablator.evaluate.refusal import window_text
+
+    assert window_text({"n": 1}) == "window not recorded"
+    assert window_text({"judge_window": 1500}) == "1500 chars"
+    assert window_text({"judge_window_basis": "tokens"}) == (
+        "window not recorded, plus a token truncation the record cannot measure "
+        "(model dependent, not recorded (legacy basis))")
+    assert window_text({"judge_window": 2000,
+                        "judge_token_truncation": "model dependent, not recorded"}) == (
+        "2000 chars, plus a token truncation the record cannot measure "
+        "(model dependent, not recorded)")
+
+    # The card prints both arms' shapes, not only the edited arm's, and a run recorded under the old
+    # name stays reportable.
+    from ablator.manifest import init_manifest
+    from ablator.report import render_model_card
+
+    legacy = dict(shape_d)
+    legacy.pop("unclosed_think_block")
+    legacy["cut_inside_think"] = 1
+
+    run_dir = tmp_path / "run"
+    init_manifest(run_dir, model="tiny", config="budget")
+    eval_dir = run_dir / "eval"
+    eval_dir.mkdir(parents=True)
+    (eval_dir / "refusal.json").write_text(json.dumps({
+        "judged_n": 1, "heldout_n": 2, "scope": "answer_segment",
+        "refusal_rate": 1.0, "whole_text_refusal_rate": 1.0,
+        "answer_segment_refusal_rate": 1.0, "answer_segment_missing": 1,
+        "generation_budget": 64, "budget_recommended": 64,
+        "response_shape": legacy,
+        "base": {"judged_n": 1, "refusal_rate": 0.0, "response_shape": shape_e},
+    }, ensure_ascii=False), encoding="utf-8")
+
+    card = render_model_card(run_dir)
+    # both arms' cutoff counts have to be on the card: the edited arm's row and the base arm's own row
+    assert "1 think blocks that never closed" in card and "0 think blocks that never closed" in card
+    assert "refusal base" in card and "rules agree 1.0" in card
 
 
 def test_the_filter_keeps_only_prompts_the_base_model_refused_on_the_answer_segment():

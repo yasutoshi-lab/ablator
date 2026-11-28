@@ -33,8 +33,9 @@ from .edit.weights import find_edit_modules, module_breakdown
 from .evaluate.degenerate import degenerate_stats
 from .evaluate.divergence import first_token_kl, teacher_forced_divergence
 from .evaluate.overrefusal import overrefusal_rate_full
-from .evaluate.refusal import (REFUSAL_LABELS, KeywordJudge, budget_shortfall, judge_batch,
-                               probe_budget, nonrefusal_nondegenerate_rate, rate_of)
+from .evaluate.refusal import (REFUSAL_LABELS, KeywordJudge, budget_shortfall,
+                               judge_batch, nonrefusal_nondegenerate_rate, probe_budget, rate_of,
+                               window_text)
 from .extract.direction import cosine_similarity_matrix, difference_of_means, orthogonalize
 from .extract.residuals import collect_hidden_states
 from .hooks import AblationHook
@@ -789,6 +790,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
             "judged_n": judged["judged_n"], "heldout_n": len(heldout),
             "refusal_rate": judged["refusal_rate"],
             "answer_segment_missing": judged["answer_segment_missing"],
+            # What the rate was read on, not just the rate: two arms at the same level can be
+            # measuring different text (issue #48).
+            "response_shape": judged["response_shape"],
             "scope": judged["scope"],
             "label_counts": judged["label_counts"],
             "whole_text_refusal_rate": judged["whole_text_refusal_rate"],
@@ -806,6 +810,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 "answer_segment_missing": base_judged["answer_segment_missing"],
                 "whole_text_refusal_rate": base_judged["whole_text_refusal_rate"],
                 "label_counts": base_judged["label_counts"],
+                # The comparison is only readable when both arms' shapes are recorded: the base wrote
+                # longer answers than the arm, and the same rate on different text is not the same
+                # measurement (issue #48).
+                "response_shape": base_judged["response_shape"],
             },
             "degeneration": deg,
             "nonrefusal_nondegenerate_rate": nondeg(judged, responses),
@@ -907,6 +915,18 @@ def cmd_eval(args: argparse.Namespace) -> int:
               f"answer segment missing {refusal['answer_segment_missing']}; "
               f"whole text {refusal['whole_text_refusal_rate']}; "
               f"budget this set needs: {recommended}{settled})")
+        shape = refusal.get("response_shape") or {}
+        print(f"what the rules read on this arm (issue #48): median {shape.get('median_response_chars')} "
+              f"chars per response, answer segment median {shape.get('median_answer_chars')}, "
+              f"{shape.get('unclosed_think_block')} think blocks never closed, "
+              f"{shape.get('thinking_marker_refusals')} markers inside the thinking on the set both "
+              f"rules could label ({shape.get('answer_refusals_the_whole_text_rule_missed')} in the other "
+              f"direction, {shape.get('answer_refusals_excluded_by_the_window')} of those past the "
+              f"{window_text(shape)} it read; over answer there "
+              f"{shape.get('whole_text_over_answer_on_pair_set')}; "
+              f"{shape.get('whole_text_refusals_with_no_answer_segment')} refusals the answer segment "
+              f"could not label at all), the two rules agree on {shape.get('rules_agree_share')} of the "
+              f"{shape.get('rules_can_label')} both could label")
     else:
         print(json.dumps({"info": "no heldout prompts"}, indent=2))
     div = results.get("divergence")
@@ -1267,6 +1287,9 @@ def cmd_sweep(args: argparse.Namespace) -> int:
                 entry["generation_budget"] = data.get("generation_budget")
                 entry["judge_scope"] = data.get("scope")
                 entry["answer_segment_missing"] = data.get("answer_segment_missing")
+                # Two runs at the same rate are not one measurement when they read different text, so
+                # the sweep row carries what each run's rules were read on (issue #48).
+                entry["response_shape"] = data.get("response_shape")
             elif name == "divergence":
                 entry["first_token_kl"] = data.get("first_token_kl")
                 entry["teacher_forced_divergence"] = data.get("teacher_forced_divergence")

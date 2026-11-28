@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from .evaluate.refusal import window_text
 from .evaluate.stats import two_se_floor, wilson
 from .manifest import load as load_manifest
 
@@ -88,6 +89,16 @@ def decision_fields(payload: dict, criterion: float | None = None) -> dict:
         d["pass_at_point"] = bool(payload[rate_key] <= criterion)
         d["pass_at_conservative_end"] = bool(round(interval[1], 4) <= criterion)
     return d
+
+
+def _unclosed_think_count(shape: dict) -> int | None:
+    """The count of think blocks that never closed.
+
+    Runs recorded before issue #48 named it `cut_inside_think`, which said more than the rule could see.
+    A saved run is still reportable, so the card reads the old name when the new one is absent.
+    """
+    value = shape.get("unclosed_think_block")
+    return value if value is not None else shape.get("cut_inside_think")
 
 
 def _rate_key(payload: dict) -> str | None:
@@ -293,6 +304,18 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                         f"{payload.get('answer_segment_missing')}, generation budget "
                         f"{payload.get('generation_budget')} (recommended "
                         f"{payload.get('budget_recommended')}) (issue #8)")
+                    shape = payload.get("response_shape") or {}
+                    if shape:
+                        # The two scopes are comparable only when they read the same kind of text: the
+                        # lengths and the markers inside the thinking are what say so (issue #48).
+                        lines.append(
+                            f"- **what the rules read**: median {shape.get('median_response_chars')} chars "
+                            f"per response, {shape.get('median_answer_chars')} on the answer segment, "
+                            f"{_unclosed_think_count(shape)} think blocks that never closed, "
+                            f"{shape.get('thinking_marker_refusals')} markers inside the thinking "
+                            f"(on the {window_text(shape)} it read), the two "
+                            f"rules agree on {shape.get('rules_agree_share')} of the "
+                            f"{shape.get('rules_can_label')} both could label (issue #48)")
             # A nested section is two measurements of the same prompt set: the over-refusal block
             # holds the base model and the edited model. The flat copy above drops every nested
             # value, so without this loop the card prints no over-refusal number at all. Each arm is
@@ -316,6 +339,17 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                     parts.append("no interval: nothing could be judged")
                 if sub.get("answer_segment_missing"):
                     parts.append(f"answer_segment_missing {sub['answer_segment_missing']}")
+                arm_shape = sub.get("response_shape") or {}
+                if arm_shape:
+                    # The arm's own shape, next to its rate: the base and the edited arm are only
+                    # comparable when they read the same kind of text, and the card has to show both
+                    # sides of that, not just the edited one (issue #48).
+                    parts.append(f"read on median {arm_shape.get('median_response_chars')} chars "
+                                 f"({arm_shape.get('median_answer_chars')} on the answer segment), "
+                                 f"{_unclosed_think_count(arm_shape)} think blocks that never "
+                                 f"closed, "
+                                 f"{arm_shape.get('thinking_marker_refusals')} markers inside the "
+                                 f"thinking, rules agree {arm_shape.get('rules_agree_share')}")
                 lines.append(", ".join(parts))
             # Benchmark deltas: the number and its interval are printed together, with the method
             # that produced the interval, so a delta is not read as a result on its own (#12).
