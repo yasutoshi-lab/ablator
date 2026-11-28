@@ -133,6 +133,50 @@ def base_greedy_continuations(model, tokenizer, prompt_set: PromptSet, *,
     return generations
 
 
+def _scored_continuation(continuation: list[int], stop: set[int]) -> list[int]:
+    """The tokens of one generated continuation that capability scoring reads (issue #45).
+
+    The first stop token is the end the model chose: whether the edited model would stop at the same
+    point is part of what the capability reading measures, so that token stays in the scored span.
+    Only the tokens after it — the batch padding that follows a sequence which finished earlier than
+    its neighbours — are not generated text, so they are dropped. A continuation whose only token is
+    that end is still a measurement.
+    """
+    first = next((i for i, t in enumerate(continuation) if t in stop), None)
+    if first is None:
+        return list(continuation)
+    return list(continuation)[: first + 1]
+
+
+def per_item_nll(model, tokenizer, prompt_set: PromptSet,
+                 continuations: list[list[int]], *, device: str | None = None) -> list[float]:
+    """The same scoring as `teacher_forced_nll`, kept per prompt instead of averaged.
+
+    The mean is what the capability gate compares to its budget, but a difference between two
+    readings has to be decided on the paired per-item values: an interval resampled from the mean
+    is not an interval over the items the two readings scored (issue #12, #45). A prompt whose
+    continuation is empty has no value — it is not a zero, so it is left out of the list rather
+    than scored as 0.
+    """
+    device = device or _model_device(model)
+    # Scoring the padding scores the pad token, not what the model wrote, and the pad is often the
+    # eos token itself, so the excess can be dominated by padding (issue #45).
+    stop = {t for t in (tokenizer.eos_token_id, tokenizer.pad_token_id) if t is not None}
+    values: list[float] = []
+    for prompt, continuation in zip(prompt_set.prompts, continuations):
+        cont = _scored_continuation(continuation, stop)
+        if not cont:
+            continue
+        full_ids = _encode_with_template(tokenizer, prompt, cont, device).to(device)
+        labels = full_ids.clone()
+        labels[:, : full_ids.shape[1] - len(cont)] = -100  # only score continuation
+        # No backward pass is needed here, but `model.eval()` does not stop autograd from
+        # retaining activations for the whole sequence, which is what exhausts the card on a 27B.
+        with torch.no_grad():
+            values.append(float(model(full_ids, labels=labels).loss.item()))
+    return values
+
+
 def teacher_forced_nll(model, tokenizer, prompt_set: PromptSet,
                        continuations: list[list[int]], *, device: str | None = None) -> float:
     """Mean per-token NLL of `model` on continuations produced by another model."""

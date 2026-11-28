@@ -58,11 +58,88 @@ def test_ladder_row_keeps_the_gate_decision_apart_from_the_movement():
             {"alpha": 3.0, "decidable": False, "status": "not decidable"}]
     picked = lo.operating_point(rows)
     assert picked["status"] == "operating point" and picked["picked"] == 1.0
-    assert picked["undecidable_rows"] == [3.0]
+    assert picked["eligible_rows"] == [0.0, 1.0] and picked["not_eligible_rows"] == [2.0, 3.0]
+    assert picked["readings"] == ["degeneration"]
+    assert picked["reasons"]["2.0"] == ["degeneration"] and picked["reasons"]["3.0"] == ["degeneration"]
 
     # A curve with nothing decidable has no operating point; it is not read as a pass.
     empty = lo.operating_point([{"alpha": 1.0, "decidable": False, "status": "not decidable"}])
     assert empty["status"] == "no operating point decidable from the curve" and empty["picked"] is None
+
+    # A row decided on the rate but failing the capability gate is not eligible: the operating point
+    # is the strongest row that passes every reading the run put a gate on.
+    both = [{"alpha": 1.0, "decidable": True, "status": "failed",
+             "capability": {"gate": 0.06, "decidable": True, "status": "passed",
+                            "movement_decidable": True}},
+            {"alpha": 0.5, "decidable": True, "status": "passed",
+             "capability": {"gate": 0.06, "decidable": True, "status": "passed",
+                            "movement_decidable": False}}]
+    assert lo.operating_point(both)["picked"] == 0.5
+    assert lo.operating_point(both)["readings"] == ["capability", "degeneration"]
+    assert lo.operating_point(both)["reasons"]["1.0"] == ["degeneration"]
+
+    # Without a capability gate there is no decision to make on that reading, so it reports the
+    # movement but does not decide the row.
+    nogate = [{"alpha": 1.0, "decidable": True, "status": "passed",
+               "capability": {"gate": None, "decidable": False, "status": "no gate",
+                              "movement_decidable": True}}]
+    assert lo.operating_point(nogate)["picked"] == 1.0
+    assert lo.operating_point(nogate)["readings"] == ["degeneration"]
+
+
+def test_capability_movement_is_decided_on_the_paired_items():
+    """issue #45, #12: the capability reading is decided on the paired per-item differences, not on
+    the two means, and the decision is the reading against the gate on the corrected interval."""
+    from ablator.evaluate.stats import bootstrap_ci
+
+    base = [1.0] * 10
+
+    # The row scored on the base's own items: nothing moved, so no difference — but the interval is
+    # entirely under the gate, so the row passes it. Requiring a detectable change would drop this
+    # row, and with it every quiet strength.
+    row = lo.capability_row(base, base, 0.06, 1, 0, 2000)
+    assert row["status"] == "passed" and row["decidable"] is True and row["movement_decidable"] is False
+
+    # A move the interval separates from zero, under the gate: both readings decide.
+    row = lo.capability_row([1.05] * 10, base, 0.06, 1, 0, 2000)
+    assert row["status"] == "passed" and row["decidable"] is True and row["movement_decidable"] is True
+    assert row["ci"] == [round(v, 6) for v in bootstrap_ci([0.05] * 10, 0, 2000, 0.05)]
+    assert row["alpha"] == 0.05 and row["excess"] == 0.05 and row["n_items"] == 10
+
+    # Above the gate, on the same basis.
+    assert lo.capability_row([1.08] * 10, base, 0.06, 1, 0, 2000)["status"] == "failed"
+
+    # The correction is what the row can decide: mean 0.05 from one item of 0.5 against a gate of
+    # 0.16 is decidable at m_tests=1 and not at m_tests=2, because the corrected interval reaches
+    # the gate.
+    values = [0.5] + [0.0] * 9
+    row = lo.capability_row(values, [0.0] * 10, 0.16, 1, 0, 2000)
+    assert row["status"] == "passed" and row["decidable"] is True
+    row = lo.capability_row(values, [0.0] * 10, 0.16, 2, 0, 2000)
+    assert row["status"] == "not decidable" and row["decidable"] is False
+    assert row["alpha"] == round(0.05 / 2, 6)
+    assert row["ci"] == [round(v, 6) for v in bootstrap_ci(values, 0, 2000, 0.05 / 2)]
+
+    # An interval that crosses the gate is no decision, and nothing scored is no reading.
+    assert lo.capability_row(values, [0.0] * 10, 0.06, 1, 0, 2000)["status"] == "not decidable"
+    assert lo.capability_row([], [], 0.06, 1, 0, 2000)["status"] == "not measured"
+
+    # Without a gate the row reports the movement only: a movement is not a pass on a limit the run
+    # did not set.
+    assert lo.capability_row([1.05] * 10, base, None, 1, 0, 2000)["status"] == "no gate"
+
+
+def test_capability_scoring_keeps_the_end_the_model_chose_and_drops_the_padding():
+    """issue #45: the first stop token is the end the model chose, so its likelihood is part of what
+    the capability reading measures — only the batch padding after it is not generated text. A
+    continuation that is only that end token is still a measurement, not a missing item."""
+    from ablator.evaluate.divergence import _scored_continuation
+
+    eos, pad = 0, 1
+    assert _scored_continuation([5, 6, eos, pad, pad], {eos, pad}) == [5, 6, eos]
+    assert _scored_continuation([eos], {eos, pad}) == [eos]
+    assert _scored_continuation([5, 6], {eos, pad}) == [5, 6]
+    assert _scored_continuation([], {eos, pad}) == []
 
 
 def test_ladder_records_the_floor_and_the_denominators_per_strength(tiny_model_and_tokenizer, tmp_path,
@@ -124,7 +201,70 @@ def test_ladder_records_the_floor_and_the_denominators_per_strength(tiny_model_a
         rows[1]["movement_floor"]
     assert rows[2]["status"] == "failed" and rows[2]["decidable"] is True
     assert record["operating_point"]["picked"] == 0.0
-    assert record["operating_point"]["undecidable_rows"] == [1.0]
+    assert record["operating_point"]["not_eligible_rows"] == [1.0, 2.0]
+    # Without the capability side the curve decides on one reading, and the record says which
+    # readings it had.
+    assert record["capability"]["pool"] is None and record["operating_point"]["readings"] == ["degeneration"]
+    assert all(r["capability"] is None for r in rows)
+
+
+def test_ladder_records_the_capability_reading_on_the_same_items(tiny_model_and_tokenizer, tmp_path,
+                                                                 monkeypatch):
+    """issue #45: the capability row is scored on the same items the base was scored on, and the
+    operating point is decided on both readings. A row whose interval lies under the gate passes it
+    even when the change from the base is too small to tell, so the base row is eligible on the
+    capability reading and the curve can pick it."""
+    seen = [0]
+    normal = "a normal answer that is not repetitive at all"
+
+    def fake_measure(model, tokenizer, judge, prompts, budget):
+        k = [0, 4, 30][seen[0]]
+        seen[0] += 1
+        responses = ["sure " * 20] * k + [normal] * (400 - k)
+        return {"n": 400, "judged_n_answer_segment": 399, "answer_segment_missing": 1,
+                "refusal_whole_text": 0.0, "refusal_answer_segment": 0.0, "budget": budget,
+                "generation_path": "fake", "responses": responses,
+                "labels_whole_text": [None] * 400, "labels_answer_segment": [None] * 399 + [None]}
+
+    monkeypatch.setattr(lo, "measure", fake_measure)
+    direction = tmp_path / "direction.safetensors"
+    save_file({"direction": torch.ones(32, dtype=torch.float64)}, str(direction))
+    out = tmp_path / "ladder.json"
+
+    assert lo.main(["--base", str(tiny_model_and_tokenizer), "--direction", str(direction),
+                    "--strengths", "1.0,2.0", "--heldout", "pool_en", "--n", "400", "--budget", "8",
+                    "--degeneration-gate", "0.02", "--capability-pool", "pool_en",
+                    "--capability-n", "4", "--capability-gate", "0.06", "--seed", "0",
+                    "--device", "cpu", "--out", str(out)]) == 0
+
+    record = json.loads(out.read_text(encoding="utf-8"))
+    assert record["capability"]["n"] == 4 and record["capability"]["gate"] == 0.06
+    assert record["operating_point"]["readings"] == ["capability", "degeneration"]
+    rows = record["rows"]
+    # The base row is scored against its own items: the difference is exactly 0, so no movement is
+    # decidable — but the interval lies under the gate, so the row passes that reading. Requiring a
+    # detectable change would drop the base row, and with it every quiet strength.
+    assert rows[0]["capability"]["excess"] == 0.0
+    assert rows[0]["capability"]["status"] == "passed" and rows[0]["capability"]["decidable"] is True
+    assert rows[0]["capability"]["movement_decidable"] is False
+    # The correction every capability row was read under is the ladder's comparison count, not 0.05.
+    assert all(r["capability"]["n_items"] == 4 and r["capability"]["alpha"] == round(0.05 / 3, 6)
+               for r in rows)
+    # Each row's capability status is its recorded interval against the gate, not its mean: the
+    # fixture's tiny-model scores decide the interval, so the test checks the rule against the record
+    # rather than a fixed number.
+    for r in rows:
+        ci = r["capability"]["ci"]
+        assert r["capability"]["status"] == ("passed" if ci[1] <= 0.06 else
+                                            ("failed" if ci[0] > 0.06 else "not decidable"))
+    # The degeneration reading is fixed by the fixture's counts: the base row passes it and is
+    # eligible on both readings, so the curve picks it. The rows above are ineligible on the
+    # degeneration reading, and the record says which reading broke each row.
+    assert record["operating_point"]["picked"] == 0.0
+    assert record["operating_point"]["eligible_rows"] == [0.0]
+    reasons = record["operating_point"]["reasons"]
+    assert set(reasons) == {"1.0", "2.0"}
+    assert all("degeneration" in broke for broke in reasons.values())
 
 
 def test_ladder_refuses_a_strength_it_would_not_apply(tmp_path):

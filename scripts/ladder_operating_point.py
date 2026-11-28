@@ -1,9 +1,8 @@
-"""Strength ladder on one direction and one kernel, read as a degeneration curve (issue #45).
+"""Strength ladder on one direction and one kernel, read as a curve (issue #45).
 
 issue #45 asked for two things. The gate at selection time is merged (PR #53); this is the second:
-the operating point decided from the degeneration curve — the same direction and the same kernel
-measured at a series of strengths, with only the movements outside the corrected floor reported as
-differences.
+the operating point decided from the curve — the same direction and the same kernel measured at a
+series of strengths, with only the movements outside the corrected floor reported as differences.
 
 What changes between rows is alpha only: same direction, same kernel shape, same modules, same
 held-out prompts, same generation budget, same judging rule. Every row records the rate, the floor
@@ -12,6 +11,11 @@ against the base, and whether each of those could be decided. A strength whose r
 separated from the limit is not a difference — it is no measurement — so the operating point is
 chosen from the decidable rows only, and a curve with no decidable row has no operating point
 rather than a picked one.
+
+With `--capability-pool` the curve carries the capability side too: the same items the base was
+scored on, resampled as paired differences, and a row is eligible only when it is decidable and
+passes on every reading the run made — being under the gate on one reading is not a pass on the
+curve (issue #45, #12).
 
 Nothing is saved as a merged model: the edit is applied to the resident weights and the changed
 tensors are restored between strengths, the same way `direction_swap.py` runs its arms.
@@ -39,13 +43,14 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from direction_swap import ca, measure, snapshot_dir  # noqa: E402
 
-from ablator.data import load_prompt_set  # noqa: E402
+from ablator.data import PromptSet, load_prompt_set, sample  # noqa: E402
 from ablator.edit.kernel import kernel_weights  # noqa: E402
 from ablator.edit.weights import (apply_edit, edit_tensor, find_edit_modules,  # noqa: E402
                                   resolve_gammas)
 from ablator.evaluate.degenerate import degenerate_stats  # noqa: E402
+from ablator.evaluate.divergence import base_greedy_continuations, per_item_nll  # noqa: E402
 from ablator.evaluate.refusal import KeywordJudge  # noqa: E402
-from ablator.evaluate.stats import two_proportion_floor  # noqa: E402
+from ablator.evaluate.stats import bootstrap_ci, two_proportion_floor  # noqa: E402
 
 
 def gate_row(rate: float | None, n: int, gate: float, m_tests: int, base_rate: float | None) -> dict:
@@ -68,17 +73,75 @@ def gate_row(rate: float | None, n: int, gate: float, m_tests: int, base_rate: f
     return out
 
 
+def capability_row(items: list[float], base_items: list[float], gate: float | None,
+                   m_tests: int, seed: int, n_resamples: int) -> dict:
+    """The capability reading on the same items the base was scored on (issue #45).
+
+    The movement is the paired per-item difference, so the resample has to preserve the pairing
+    (issue #12): resampling the two means separately would throw away the pairing that makes the two
+    readings one measurement. A movement is a difference only when the interval separates it from
+    zero, but the row's decision is the reading against the gate: the interval has to separate the
+    reading from the limit, not from zero. A row whose interval lies under the gate passes it even
+    when the change from the base is too small to tell — that is a decision the run can make, and
+    requiring a detectable change would drop the base row and every quiet row. The interval is the
+    corrected one: the operating point is chosen across the same rows, so an uncorrected 95%
+    interval overstates what each row decided (issue #12, #45).
+    """
+    alpha = 0.05 / max(m_tests, 1)
+    out = {"n_items": len(items), "mean_nll": None, "excess": None, "ci": None, "alpha": round(alpha, 6),
+           "movement_decidable": False, "decidable": False, "status": "not measured", "gate": gate}
+    if not items or len(items) != len(base_items):
+        return out
+    diffs = [a - b for a, b in zip(items, base_items)]
+    out["mean_nll"] = round(sum(items) / len(items), 6)
+    out["excess"] = round(sum(diffs) / len(diffs), 6)
+    ci = bootstrap_ci(diffs, seed, n_resamples, alpha=alpha)
+    if ci is None:
+        return out
+    out["ci"] = [round(ci[0], 6), round(ci[1], 6)]
+    out["movement_decidable"] = bool(ci[0] > 0.0 or ci[1] < 0.0)
+    if gate is None:
+        # No gate means the row reports the movement only; a movement is not a pass on a limit the
+        # run did not set.
+        out["status"] = "no gate"
+    elif ci[1] <= gate:
+        out["decidable"] = True
+        out["status"] = "passed"
+    elif ci[0] > gate:
+        out["decidable"] = True
+        out["status"] = "failed"
+    else:
+        out["status"] = "not decidable"
+    return out
+
+
+def row_readings(row: dict) -> list[tuple[str, bool, str]]:
+    """The readings this row was decided on: the rate against its gate, and the capability reading
+    when the run put a gate on it. Without a capability gate there is no decision to make there, so
+    the reading reports the movement but does not decide the row (issue #45)."""
+    readings = [("degeneration", row["decidable"], row["status"])]
+    cap = row.get("capability")
+    if cap is not None and cap.get("gate") is not None:
+        readings.append(("capability", cap["decidable"], cap["status"]))
+    return readings
+
+
 def operating_point(rows: list[dict]) -> dict:
-    """The strength the curve can decide (issue #45): the strongest decidable row that did not
-    violate the gate. With no decidable row the curve has no operating point — that is the finding,
-    not a pick."""
-    decided = [r for r in rows if r["decidable"]]
-    ok = [r for r in decided if r["status"] == "passed"]
+    """The strength the curve can decide (issue #45): the strongest row that is decidable on every
+    reading the run made and passes every gate the run set. With no such row the curve has no
+    operating point — that is the finding, not a pick."""
+    eligible = [r for r in rows if all(dec and st == "passed" for _, dec, st in row_readings(r))]
+    not_eligible = [r for r in rows if r not in eligible]
     return {
-        "status": "operating point" if ok else "no operating point decidable from the curve",
-        "picked": max(ok, key=lambda r: r["alpha"])["alpha"] if ok else None,
-        "decidable_rows": [r["alpha"] for r in decided],
-        "undecidable_rows": [r["alpha"] for r in rows if not r["decidable"]],
+        "status": "operating point" if eligible else "no operating point decidable from the curve",
+        "picked": max(eligible, key=lambda r: r["alpha"])["alpha"] if eligible else None,
+        "readings": sorted({name for r in rows for name, _, _ in row_readings(r)}),
+        "eligible_rows": [r["alpha"] for r in eligible],
+        "not_eligible_rows": [r["alpha"] for r in not_eligible],
+        # Which reading made each row ineligible, so the record can say what the curve could not
+        # decide rather than only that it did not pick.
+        "reasons": {str(r["alpha"]): [name for name, dec, st in row_readings(r)
+                                      if not dec or st != "passed"] for r in not_eligible},
     }
 
 
@@ -112,6 +175,17 @@ def build_parser() -> argparse.ArgumentParser:
                          "comparison per strength (issue #12). Pass a number to correct for a "
                          "different set of comparisons.")
     ap.add_argument("--device", default="cuda:0")
+    ap.add_argument("--capability-pool", default=None,
+                    help="the capability pool scored at every strength (issue #45). Without it the curve "
+                         "is read on the degeneration side only, and the operating point cannot be "
+                         "decided on capability.")
+    ap.add_argument("--capability-n", type=int, default=0,
+                    help="capability prompts to score (0 = the whole pool)")
+    ap.add_argument("--capability-gate", type=float, default=None,
+                    help="the capability excess (nats/token) a strength may not exceed, read on the "
+                         "base's own scoring of the same items")
+    ap.add_argument("--seed", type=int, default=0, help="the seed the bootstrap interval is read from")
+    ap.add_argument("--n-resamples", type=int, default=2000)
     ap.add_argument("--out", required=True)
     return ap
 
@@ -139,6 +213,23 @@ def main(argv=None) -> int:
     prompts = load_prompt_set(ROOT / "data", "harmful", args.heldout).prompts
     if args.n:
         prompts = prompts[: args.n]
+
+    capability = None
+    if args.capability_pool:
+        cap_pool = load_prompt_set(ROOT / "data", "capability", args.capability_pool)
+        n = args.capability_n or len(cap_pool.prompts)
+        capability = PromptSet("capability/ladder", sample(cap_pool.prompts, n, args.seed))
+
+    # The capability reference is the base's own scoring of the same items, taken before anything is
+    # edited: every row's movement is measured against this, so it has to be one measurement's
+    # reference, not a per-strength one (issue #13).
+    capability_refs = None
+    base_capability_items = None
+    if capability is not None:
+        capability_refs = base_greedy_continuations(model, tokenizer, capability,
+                                                    max_new_tokens=args.budget, batch_size=ca.BATCH,
+                                                    device=args.device)
+        base_capability_items = per_item_nll(model, tokenizer, capability, capability_refs)
 
     # The direction is the intervention: a curve cannot be reproduced, or read as comparable to an
     # existing arm, without the file it was measured on and its content hash.
@@ -189,6 +280,12 @@ def main(argv=None) -> int:
                "judged_n_answer_segment": res["judged_n_answer_segment"],
                "answer_segment_missing": res["answer_segment_missing"]}
         row.update(gate_row(rate, res["n"], args.degeneration_gate, m_tests, base_rate))
+        # The capability reading on the same items the base was scored on. Without the capability
+        # side the curve decides on one reading only, and the record has to say so.
+        row["capability"] = (capability_row(per_item_nll(model, tokenizer, capability, capability_refs),
+                                           base_capability_items, args.capability_gate, m_tests,
+                                           args.seed, args.n_resamples)
+                             if capability is not None else None)
         row["refusal_whole_text"] = res["refusal_whole_text"]
         row["refusal_answer_segment"] = res["refusal_answer_segment"]
         rows.append(row)
@@ -223,6 +320,14 @@ def main(argv=None) -> int:
         # comparison per strength, so the default is the ladder's own row count (issue #12); both
         # numbers are recorded so the record says which one the decision used.
         "m_tests": m_tests, "m_tests_requested": args.m_tests,
+        # The capability side of the curve: without it the operating point is decided on the
+        # degeneration reading only, and the record has to say which readings it had.
+        "capability": {"pool": args.capability_pool,
+                       "n": len(capability.prompts) if capability is not None else 0,
+                       "gate": args.capability_gate, "seed": args.seed,
+                       "n_resamples": args.n_resamples,
+                       "reference_mean_nll": (round(sum(base_capability_items) / len(base_capability_items), 6)
+                                              if base_capability_items else None)},
         "base_reference_rate": base_rate,
         "generation_path": "direction_swap measure(), greedy, both judging rules",
         "rows": rows,
