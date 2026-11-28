@@ -425,3 +425,39 @@ def test_place_inverts_the_view_the_tool_read_in_that_order():
     key2, layout2 = source_of(down.mT, {"model.layers.0.mlp.down_proj.weight": down})
     assert layout2 == "reversed"
     assert torch.allclose(place(down.mT, layout2, down.shape), down)
+
+
+def test_cross_compare_stops_at_the_provenance_step_instead_of_rewriting_the_block(tmp_path, mini_data, monkeypatch):
+    """The ablator branch is not read at the prepare step, so its first nested call is `provenance`, which
+    writes the manifest block a report reads to say which revision the run was measured on. A comparison that
+    reads its guard after that step reports a stop on a record it had already overwritten, so the step's own
+    check is read before the write and the comparison stops there with the block the report cites still
+    readable (issue #49)."""
+    from ablator import cli
+    from ablator import manifest as manifest_mod
+    from ablator.compare import cross_compare
+
+    # The verification would reach the network; the check is read before it, so the protected run is judged
+    # without a fetch and without a write.
+    monkeypatch.setattr("ablator.provenance.verify", lambda *a, **k: {"revision": "def",
+                                                                      "has_chat_template": False})
+
+    model = "Qwen/Qwen2.5-0.5B-Instruct"
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    run_dir = tmp_path / "runs" / model.replace("/", "--") / "t7-ablator"
+    run_dir.mkdir(parents=True)
+    manifest = manifest_mod.init_manifest(run_dir, model=model, config="cross-ablator")
+    manifest_mod.update(manifest, provenance={"revision": "abc"})
+    manifest_mod.append_event(run_dir, manifest, "provenance", revision="abc")
+    (reports / "cross.md").write_text(f"記録: `runs/{model.replace('/', '--')}/t7-ablator`\n",
+                                      encoding="utf-8")
+
+    summary = cross_compare(model=model, tools=["ablator"], clone_root=tmp_path,
+                            runs_root=str(tmp_path / "runs"), reports_dir=reports,
+                            data_root=str(mini_data), tag="t7", n_contrast=4, device="cpu")
+    assert summary["stopped"]["ablator"]["step"] == "provenance"
+    assert manifest_mod.load(run_dir)["provenance"]["revision"] == "abc"
+    events = manifest_mod.load(run_dir)["events"]
+    assert [e["event"] for e in events] == ["provenance", "retention"]
+    assert events[-1]["details"]["refuses"] == "provenance"

@@ -912,3 +912,60 @@ def test_a_sweep_stops_at_a_step_the_guard_refuses(tmp_path, capsys):
     assert "would replace a cited record" in out.out
     # The sweep stopped, so seed 1 was not run and the stale rate on disk was not read as a measurement.
     assert "seed 1" not in out.out
+
+
+def test_provenance_refuses_to_replace_the_revision_block_a_report_reads(tmp_path, monkeypatch):
+    """`provenance` writes the manifest block a report reads to say which revision the run was measured on, so
+    a second call into a cited run replaces it. The check has to be read before the write: the comparison that
+    runs this step before reading its own guard has already overwritten the block, and a refusal read
+    afterwards names a stop on a record this call corrupted. The first provenance into a cited run records the
+    block instead of replacing it, so a first comparison still runs (issue #49)."""
+    from ablator import cli
+
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    run = build_run(tmp_path / "runs" / "m" / "gate", {
+        "manifest.yaml": "provenance:\n  revision: abc\nevents: [{event: provenance, details: {}}]\n"})
+    (reports / "card.md").write_text("記録: `runs/m/gate` の manifest\n", encoding="utf-8")
+
+    # The check is read before the verification, so a protected run is judged without reaching the network.
+    monkeypatch.setattr("ablator.provenance.verify", lambda *a, **k: {"revision": "def"})
+    assert cli.main(["provenance", "--model", "m", "--run-dir", str(run),
+                     "--reports-dir", str(reports)]) == 1
+    after = manifest_mod.load(run)
+    assert after["provenance"]["revision"] == "abc"
+    assert [e["event"] for e in after["events"]] == ["provenance", "retention"]
+
+    fresh = build_run(tmp_path / "runs" / "m" / "init", {"manifest.yaml": "events: []\n"})
+    (reports / "init.md").write_text("記録: `runs/m/init`\n", encoding="utf-8")
+    assert cli.main(["provenance", "--model", "m", "--run-dir", str(fresh),
+                     "--reports-dir", str(reports)]) == 0
+    wrote = manifest_mod.load(fresh)
+    assert wrote["provenance"]["revision"] == "def"
+    assert [e["event"] for e in wrote["events"]] == ["provenance"]
+
+
+def test_the_sweep_carries_the_cited_overwrite_to_the_steps_it_runs(tmp_path, monkeypatch):
+    """Once the sweep's own report cites its seed dirs, a rerun in place is refused at the first step. The
+    steps are separate calls, so a caller who said the record may be replaced has to be able to say it for
+    them; without the choice travelling, the sweep has no supported way to rerun a sweep it cited (issue #49)."""
+    from ablator import cli
+
+    steps: list[list[str]] = []
+    monkeypatch.setattr(cli, "main", lambda cmd: steps.append(cmd) or 0)
+    monkeypatch.setattr("ablator.report.plot_seed_variation", lambda *a, **k: None)
+
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    build_run(tmp_path / "runs" / "m" / "sweep-seed0", {"manifest.yaml": "seed: 0\nevents: []\n"})
+    build_run(tmp_path / "runs" / "m" / "sweep-seed1", {"manifest.yaml": "seed: 1\nevents: []\n"})
+    (reports / "sweep.md").write_text("記録: `runs/m/sweep-seed0`\n", encoding="utf-8")
+
+    args = cli.build_parser().parse_args(["sweep", "--model", "m", "--seeds", "0,1",
+                                          "--runs-root", str(tmp_path / "runs"),
+                                          "--reports-dir", str(reports), "--device", "cpu",
+                                          "--overwrite-cited"])
+    assert args.overwrite_cited is True
+    assert cli.cmd_sweep(args) == 0
+    assert [c[0] for c in steps] == ["extract", "edit", "eval", "extract", "edit", "eval"]
+    assert all("--overwrite-cited" in c and str(reports) in c for c in steps)

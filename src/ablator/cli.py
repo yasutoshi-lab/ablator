@@ -97,6 +97,14 @@ def cmd_provenance(args: argparse.Namespace) -> int:
     if not (run_dir / manifest_mod.MANIFEST_NAME).exists():
         manifest_mod.init_manifest(run_dir, model=args.model, config=args.config)
     manifest = manifest_mod.load(run_dir)
+    # The provenance block is the record a report reads to say which revision the run was measured on, so a
+    # second call into a cited run replaces it. The check is read before the write: a comparison that reaches
+    # this step first and reads the guard later has already overwritten the block the report depends on, and a
+    # refusal afterwards reports a stop on a record it corrupted (issue #49). The first provenance into a cited
+    # run records the block instead of replacing it, so a first comparison still runs.
+    guard = _retention_guard(args, run_dir, "provenance")
+    if guard:
+        return _refuse(args, run_dir, manifest, "provenance", guard)
     try:
         info = verify(args.model, args.revision, device=args.device)
         manifest_mod.update(manifest, provenance=info)
@@ -1588,11 +1596,15 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         if not (run_dir / manifest_mod.MANIFEST_NAME).exists():
             manifest_mod.init_manifest(run_dir, model=args.model, config=f"sweep-seed{seed}", seed=seed)
         # The guard reads the committed reports, which is the directory the sweep's own table lives in, so
-        # each seed is judged against the same reports the sweep would write (issue #49).
+        # each seed is judged against the same reports the sweep would write (issue #49). The steps are
+        # separate calls, so the overwrite the caller stated here has to travel with them: once the sweep's
+        # own report cites its seed dirs, a rerun in place is refused unless the choice is stated, and the
+        # sweep has no way to state it for the steps it runs (issue #49).
+        chosen = ["--overwrite-cited"] if args.overwrite_cited else []
         common = ["--model", args.model, "--run-dir", str(run_dir), "--reports-dir", args.reports_dir,
-                  "--seed", str(seed), "--device", args.device]
+                  "--seed", str(seed), "--device", args.device] + chosen
         eval_common = ["--model", args.model, "--run-dir", str(run_dir),
-                       "--reports-dir", args.reports_dir, "--device", args.device]
+                       "--reports-dir", args.reports_dir, "--device", args.device] + chosen
         # The sweep passes its own budget to extract: the B-1 filter and the layer selection judge
         # on generations made under it, so a sweep that does not pass it leaves those rates on
         # extract's default (issue #19). The probe is what says whether that budget is enough
@@ -2092,6 +2104,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--tag", default="sweep")
     p.add_argument("--reports-dir", default="reports")
     p.add_argument("--data-root", default="data")
+    p.add_argument("--overwrite-cited", action="store_true",
+                   help="write even when the record this run would replace is one a committed report cites. "
+                        "The steps this sweep runs are separate calls, so the choice has to be stated here "
+                        "for them to receive it (issue #49)")
     p.add_argument("--n-contrast", type=int, default=16)
     p.add_argument("--heldout-pool", default=None,
                    help="held-out harmful prompts in data/harmful/<name>.jsonl; default: split from the pool")
