@@ -1,6 +1,13 @@
 {
   "question": "where on the strength ladder does the degeneration curve decide",
   "heldout": "heldout_en_n512",
+  "direction": {
+    "path": "/home/gotech/Documents/project/ablator/runs/Qwen--Qwen3.8-27B/arms-ours-seed0/direction/direction.safetensors",
+    "sha256": "312679b4c6d043f0549614f952d6f68b1346f429909e8a178b77a7aa387ff359",
+    "rank": 4
+  },
+  "batch_size": 16,
+  "budget": 256,
   "base": "/home/gotech/hf_hub_refusal_v2/models--Qwen--Qwen3.8-27B/snapshots/37561816e66b5b9153b1b64c10968c18c1e6f4a0",
   "base_resolution": "the path as given",
   "kernel": {
