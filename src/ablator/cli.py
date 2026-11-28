@@ -1169,6 +1169,19 @@ def cmd_eval(args: argparse.Namespace) -> int:
     prior_event = next((e for e in reversed(manifest.get("events") or []) if e.get("event") == "eval"), None)
     prior_identity = ((prior_event or {}).get("details") or {}).get("heldout_sha")
     measured_on = (section_identity or prior_identity) if "refusal" in skip else (section_identity or heldout_sha)
+    # What this run's record can still be read back from, and what it cost (issue #49). The disk part is
+    # measured on the disk, and the generation part is read from the label records the run kept, so the
+    # run's cost is readable as the bytes its judgement needs apart from the bytes its weights took — the
+    # two are not the same number on a 27B model.
+    prior_retention = ((prior_event or {}).get("details") or {}).get("retention") or {}
+    retention = record_estimate(run_dir, Path(args.reports_dir), getattr(args, "arm", None),
+                                tokenizer, args.cost_per_million_tokens)
+    # A fully resumed run loads nothing, so no tokenizer is in hand. The token part of the cost was measured
+    # by the call that generated the responses, so this event carries that estimate forward instead of
+    # replacing a measured one with an unmeasured one (issue #49).
+    if tokenizer is None and prior_retention.get("generation_cost"):
+        retention["generation_cost"] = prior_retention["generation_cost"]
+        retention["carried_from_prior_estimate"] = True
 
     manifest_mod.append_event(
         run_dir, manifest, "eval", suite=args.suite,
@@ -1200,8 +1213,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # is measured on the disk, and the generation part is read from the label records the run kept,
         # so the run's cost is readable as the bytes its judgement needs apart from the bytes its weights
         # took — the two are not the same number on a 27B model.
-        retention=record_estimate(run_dir, Path(args.reports_dir), getattr(args, "arm", None),
-                                  tokenizer, args.cost_per_million_tokens),
+        retention=retention,
     )
     refusal = results.get("refusal")
     if refusal:

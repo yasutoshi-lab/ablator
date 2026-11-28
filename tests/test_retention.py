@@ -377,6 +377,19 @@ def test_the_cost_is_read_from_the_pair_record_the_eval_writes(tmp_path):
     assert "note" in generation_cost(empty)["estimate"]
 
 
+def test_the_paired_audit_s_budget_is_read_from_the_metrics_file_next_to_the_pairs(tmp_path):
+    """`pairs.jsonl` carries no budget: the conditions the audit generated under are in the metrics file the
+    same dir holds, so the cost record is attributed to the settings that produced it (issue #49, #8)."""
+    run = build_run(tmp_path, {
+        "manifest.yaml": "events: []\n",
+        "eval/paired/pairs.jsonl": json.dumps({"prompt": "p", "base": "a", "edited": "b"}) + "\n",
+        "eval/paired/metrics.json": json.dumps({"generation": {"mode": "greedy", "max_new_tokens": 128}}),
+    })
+    cost = generation_cost(run)
+    assert cost["estimate"]["generation_budget"] == 128
+    assert cost["per_record"]["pairs.jsonl"]["generation_budget"] == 128
+
+
 def test_two_label_files_holding_the_same_prompts_are_one_pair_not_two_runs_of_it(tmp_path):
     """`compare_arms.py --save-responses` writes one label file per arm over the same prompts. Counting each
     file's prompts and doubling the count again charges the run twice for a generation it made once."""
@@ -447,6 +460,17 @@ def test_the_cli_refuses_an_eval_rerun_into_a_cited_run_dir(tmp_path):
     event = [e for e in manifest_mod.load(done)["events"] if e["event"] == "eval"][-1]
     assert event["details"]["arm"] == "gate3"
     assert arm_run_dir(done, "gate3")["records_with_no_arm_name"] == []
+
+    # A fully resumed run has no tokenizer in hand, so the estimate it records carries the measured token
+    # part forward instead of replacing a measured one with an unmeasured one (issue #49).
+    prior = {"n_prompts": 2, "mean_response_tokens": 5.5, "paired_response_tokens": 11}
+    manifest_mod.append_event(done, manifest_mod.load(done), "eval", arm="gate3",
+                              retention={"generation_cost": prior})
+    assert main(["eval", "--model", "m", "--run-dir", str(done), "--reports-dir", str(reports),
+                 "--arm", "gate3", "--resume", "--device", "cpu"]) == 0
+    event = [e for e in manifest_mod.load(done)["events"] if e["event"] == "eval"][-1]
+    assert event["details"]["retention"]["generation_cost"] == prior
+    assert event["details"]["retention"]["carried_from_prior_estimate"] is True
 
     # A run that kept only the paired audit's own metrics file is a partially retained record: `paired.save`
     # writes it again when the audit runs, so the plan names it as a write.
@@ -540,6 +564,11 @@ def test_the_cli_report_names_a_cited_record_it_cannot_read_back(tmp_path):
     (reports / "bare.md").write_text("記録: `runs/m/bare`\n", encoding="utf-8")
     msg = main(["report", "--from-run", str(bare), "--reports-dir", str(reports)])
     assert msg == 1
+    # A deleted run dir is the whole record, so the check names the dir before anything else is read.
+    gone = tmp_path / "runs" / "m" / "gone"
+    (reports / "gone.md").write_text("記録: `runs/m/gone`\n", encoding="utf-8")
+    assert "is gone" in check_readback(gone, reports)
+    assert main(["report", "--from-run", str(gone), "--reports-dir", str(reports)]) == 1
     # A run dir no report cites has no reader to protect, so the check is not read for it.
     assert check_readback(run, tmp_path / "empty") is None
 

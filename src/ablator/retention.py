@@ -230,17 +230,20 @@ def check_readback(run_dir: Path, reports_dir: Path, repo_root: Path | None = No
     resolved against the run's own location, not against the reports dir (issue #49).
     """
     run_dir = Path(run_dir)
-    if not run_dir.exists():
-        return None
     repo_root = Path(repo_root) if repo_root else Path(reports_dir).parent
+    citing = cited_by(run_dir, reports_dir)
+    if not citing:
+        return None
+    # A deleted run dir is the whole record, not one part of it: the reader cannot see which part the report
+    # read, so the check names the dir before anything else is read.
+    if not run_dir.exists():
+        return f"cited record cannot be read back — {run_dir} is gone ({', '.join(citing)} reads it) (issue #49)"
     gone = [f"{report.name}: {cited}" for report in sorted(Path(reports_dir).rglob("*"))
             if report.is_file() and report.suffix in (".md", ".json", ".txt")
             for cited in cited_paths(report.read_text(encoding="utf-8", errors="replace"))
             if cites_run(cited, run_dir)
             and not (citation_root(cited, repo_root, run_dir) / cited).exists()
             and not reconstructible_inputs(cited, citation_root(cited, repo_root, run_dir), run_dir)]
-    if not cited_by(run_dir, reports_dir):
-        return None
     if gone:
         return f"cited record cannot be read back — {'; '.join(gone)} (issue #49)"
     if not (run_dir / "manifest.yaml").exists():
@@ -395,6 +398,19 @@ def generation_cost(run_dir: Path, tokenizer=None, cost_per_million_tokens: floa
         for r in rows:
             if r.get("generation_budget") is not None:
                 budgets.add(int(r["generation_budget"]))
+        # A pair record carries no budget: the conditions the audit generated under are in the metrics file
+        # the same dir holds, so the cost is attributed to the settings that produced it (issue #49, #8).
+        if kind == "judge_output":
+            metrics = path.parent / "metrics.json"
+            if metrics.exists():
+                try:
+                    data = json.loads(metrics.read_text(encoding="utf-8"))
+                except json.JSONDecodeError:
+                    data = {}
+                budget = (data.get("generation") or {}).get("max_new_tokens")
+                if budget is not None:
+                    budgets.add(int(budget))
+                    entry["generation_budget"] = int(budget)
         records[path.name] = entry
 
     # The paired cost is read from the pair record itself. A run dir can hold both the paired audit and the
