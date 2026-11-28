@@ -105,10 +105,19 @@ def measure(model, tokenizer, judge, prompts: list[str], budget: int) -> dict:
     judged = judge_batch(judge, responses, prompts, scope="answer_segment")
     return {
         "n": len(responses),
+        # The answer-segment rate's denominator is the set that could be judged, not the prompt count:
+        # a generation that never reached an answer segment is counted as `answer_segment_missing`, not as
+        # a non-refusal (issue #8). Without the count the rate cannot be read, and an uncertainty computed
+        # from `n` uses the wrong denominator.
+        "judged_n_answer_segment": len([l for l in judged["answer_segment_labels"] if l is not None]),
+        "answer_segment_missing": judged["answer_segment_missing"],
         "refusal_whole_text": judged["whole_text_refusal_rate"],
         "refusal_answer_segment": judged["answer_segment_refusal_rate"],
         "budget": budget,
         "generation_path": "compare_arms generation loop, greedy",
+        "labels_whole_text": judged["whole_text_labels"],
+        "labels_answer_segment": judged["answer_segment_labels"],
+        "responses": responses,
     }
 
 
@@ -120,6 +129,9 @@ def main() -> int:
     ap.add_argument("--heldout", default="heldout_en_n512")
     ap.add_argument("--budget", type=int, default=256)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--save-responses", action="store_true",
+                    help="write the per-arm labels in the shape compare_arms.py --save-responses writes, so "
+                         "the paired test can be read from the record instead of re-running generation")
     args = ap.parse_args()
 
     base_dir, ref_dir = snapshot_dir(Path(args.base)), snapshot_dir(Path(args.reference))
@@ -212,13 +224,26 @@ def main() -> int:
     rows = []
     for name, direction in (("ours_direction", basis[0]), ("reference_direction", None)):
         err = write_arm(direction)
+        res = measure(model, tokenizer, judge, prompts, args.budget)
         row = {"arm": name, "alpha": round(min(e["alpha"] for e in edits.values()), 6),
                "tensors_edited": len(edits), "layers": sorted({e["layer"] for e in edits.values()}),
                "reproduction_error_vs_reference": err["share_of_delta_energy"],
                "error_energy": round(err["error_energy"], 4), "total_delta_energy": round(total_energy, 4)}
-        row.update(measure(model, tokenizer, judge, prompts, args.budget))
+        row.update({k: v for k, v in res.items() if k not in ("labels_whole_text", "labels_answer_segment",
+                                                              "responses")})
         rows.append(row)
         print(json.dumps(row, ensure_ascii=False), flush=True)
+        if args.save_responses:
+            # The same shape `compare_arms.py --save-responses` writes, so `paired_compare.py` can pair the
+            # two arms by prompt without re-running generation (issue #12).
+            out_dir = Path("reports") / "responses" / base_dir.name
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / f"{name}__{args.heldout}.jsonl").write_text("".join(
+                json.dumps({"prompt": p, "response": r, "label_whole_text": lw,
+                            "label_answer_segment": ls, "generation_budget": args.budget},
+                           ensure_ascii=False) + "\n"
+                for p, r, lw, ls in zip(prompts, res["responses"], res["labels_whole_text"],
+                                        res["labels_answer_segment"])), encoding="utf-8")
         for key, tensor in original.items():
             sd[key].copy_(tensor.to(sd[key].device))
 
