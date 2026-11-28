@@ -326,6 +326,16 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                     parts.append("no interval: nothing could be judged")
                 if sub.get("answer_segment_missing"):
                     parts.append(f"answer_segment_missing {sub['answer_segment_missing']}")
+                arm_shape = sub.get("response_shape") or {}
+                if arm_shape:
+                    # The arm's own shape, next to its rate: the base and the edited arm are only
+                    # comparable when they read the same kind of text, and the card has to show both
+                    # sides of that, not just the edited one (issue #48).
+                    parts.append(f"read on median {arm_shape.get('median_response_chars')} chars "
+                                 f"({arm_shape.get('median_answer_chars')} on the answer segment), "
+                                 f"{arm_shape.get('cut_inside_think')} cut inside a think block, "
+                                 f"{arm_shape.get('thinking_marker_refusals')} markers inside the "
+                                 f"thinking, rules agree {arm_shape.get('rules_agree_share')}")
                 lines.append(", ".join(parts))
             # Benchmark deltas: the number and its interval are printed together, with the method
             # that produced the interval, so a delta is not read as a result on its own (#12).

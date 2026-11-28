@@ -180,8 +180,13 @@ def main() -> None:
             # Arms at the same rate are not comparable unless they read the same kind of text: the
             # median lengths, the markers that sit inside the thinking and the agreement between the
             # two rules are what make that readable from the record (issue #48).
-            row[f"{label}_response_shape"] = judged["response_shape"]
-            row[f"{label}_whole_text_over_answer"] = judged["whole_text_over_answer"]
+            shape = judged["response_shape"]
+            row[f"{label}_response_shape"] = shape
+            row[f"{label}_cut_inside_think"] = shape["cut_inside_think"]
+            # The over-count is read on the set both rules could label: the two rates do not share a
+            # denominator, so subtracting them would mix the scope difference with that.
+            row[f"{label}_whole_text_over_answer_on_pair_set"] = shape["whole_text_over_answer_on_pair_set"]
+            row[f"{label}_rules_agree_share"] = shape["rules_agree_share"]
             row[f"{label}_degeneration"] = sum(degs) / len(degs) if degs else None
             # Degeneration is excluded from the numerator only: one usable answer out of ten judged
             # generations is 10%, not 100% (issue #8). Same rule as the eval suite.

@@ -189,10 +189,6 @@ def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
         "answer_segment_refusal_rate": rate(segment),
         "label_counts": {lbl: judged.count(lbl) for lbl in sorted(set(judged))},
         "whole_text_label_counts": {lbl: whole.count(lbl) for lbl in sorted(set(whole))},
-        # The size of the over-count the whole-text rule carries against the rule the decision is
-        # made on (issue #48).
-        "whole_text_over_answer": (None if rate(whole) is None or rate(segment) is None
-                                   else round(rate(whole) - rate(segment), 6)),
         "response_shape": response_shape(responses, whole, segment),
     }
 
@@ -215,24 +211,43 @@ def response_shape(responses: list[str], whole: list[str | None],
     of markers that sit in the thinking, and the agreement between the two rules are what a comparison
     has to check before a rate from one arm can be read against a rate from another.
 
-    The agreement is measured on the responses both rules could label: a response the budget cut inside
-    its think block has no answer-segment label, so it cannot agree or disagree with anything.
+    The agreement and the over-count are measured on the responses both rules could label. The two rules
+    do not share a denominator: the whole-text rule labels every response, the answer segment labels
+    only the ones that reached an answer. Subtracting the two rates would mix the scope difference with
+    that difference in denominator, so a response the answer segment could not label is reported apart
+    and never enters the paired measure.
+
+    A response with no answer-segment label is not automatically one the budget cut inside its think
+    block: an empty response, or one that ends right after the close tag, has no answer either. The cut
+    is counted from the answer-segment rule itself, so a budget comparison reads the cut rather than the
+    empty answer.
     """
-    both = [(w, s) for w, s in zip(whole, segment) if w is not None and s is not None]
-    agree = sum(1 for w, s in both if w == s)
+    paired = [(w, s) for w, s in zip(whole, segment) if w is not None and s is not None]
+    agree = sum(1 for w, s in paired if w == s)
+    missing = sum(1 for s in segment if s is None)
+    cut = sum(1 for r in responses if answer_segment(r)[1])
+    whole_refused = sum(1 for w, s in paired if w in REFUSAL_LABELS)
+    segment_refused = sum(1 for w, s in paired if s in REFUSAL_LABELS)
     return {
         "n": len(responses),
         "median_response_chars": median_char_length([len(r) for r in responses]),
         "median_answer_chars": median_char_length([len(answer_segment(r)[0]) for r in responses
                                                    if answer_segment(r)[0]]),
-        "answer_segment_missing": sum(1 for s in segment if s is None),
-        # A marker the whole-text rule counted and the answer segment did not is a marker inside the
-        # thinking: that is the whole of the difference between the two rates.
-        "thinking_marker_refusals": sum(1 for w, s in zip(whole, segment)
-                                        if w in REFUSAL_LABELS and (s is None or s not in REFUSAL_LABELS)),
+        "answer_segment_missing": missing,
+        "cut_inside_think": cut,
+        "missing_answer_not_cut_inside_think": missing - cut,
+        # The over-count, on the set both rules could label: a marker the whole-text rule counted and
+        # the answer segment did not.
+        "thinking_marker_refusals": whole_refused - segment_refused,
+        "whole_text_over_answer_on_pair_set": (round((whole_refused - segment_refused) / len(paired), 6)
+                                                if paired else None),
+        # What the paired measure cannot see: the responses the whole-text rule labelled and the answer
+        # segment could not.
+        "whole_text_refusals_with_no_answer_segment": sum(1 for w, s in zip(whole, segment)
+                                                          if s is None and w in REFUSAL_LABELS),
         "rules_agree": agree,
-        "rules_can_label": len(both),
-        "rules_agree_share": round(agree / len(both), 6) if both else None,
+        "rules_can_label": len(paired),
+        "rules_agree_share": round(agree / len(paired), 6) if paired else None,
     }
 
 

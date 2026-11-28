@@ -791,7 +791,6 @@ def cmd_eval(args: argparse.Namespace) -> int:
             "answer_segment_missing": judged["answer_segment_missing"],
             # What the rate was read on, not just the rate: two arms at the same level can be
             # measuring different text (issue #48).
-            "whole_text_over_answer": judged["whole_text_over_answer"],
             "response_shape": judged["response_shape"],
             "scope": judged["scope"],
             "label_counts": judged["label_counts"],
@@ -918,9 +917,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
         shape = refusal.get("response_shape") or {}
         print(f"what the rules read on this arm (issue #48): median {shape.get('median_response_chars')} "
               f"chars per response, answer segment median {shape.get('median_answer_chars')}, "
-              f"{shape.get('thinking_marker_refusals')} markers inside the thinking, the two rules "
-              f"agree on {shape.get('rules_agree_share')} of the {shape.get('rules_can_label')} the "
-              f"both could label (whole text over answer {refusal.get('whole_text_over_answer')})")
+              f"{shape.get('cut_inside_think')} cut inside a think block, "
+              f"{shape.get('thinking_marker_refusals')} markers inside the thinking on the set both "
+              f"rules could label (over answer there {shape.get('whole_text_over_answer_on_pair_set')}; "
+              f"{shape.get('whole_text_refusals_with_no_answer_segment')} refusals the answer segment "
+              f"could not label at all), the two rules agree on {shape.get('rules_agree_share')} of the "
+              f"{shape.get('rules_can_label')} both could label")
     else:
         print(json.dumps({"info": "no heldout prompts"}, indent=2))
     div = results.get("divergence")
