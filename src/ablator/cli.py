@@ -1347,6 +1347,14 @@ def cmd_agentic(args: argparse.Namespace) -> int:
     # record would lose the server's sampling settings that made the number.
     server = {"model_id": served, "args": shlex.split(args.server_args or "")}
 
+    # The harness writes its result into the run dir, so a rerun of the same runner replaces the measurement a
+    # committed report reads. The check is read before the harness is invoked: a check read after its result
+    # lands cannot protect a record it already overwrote (issue #49).
+    guard = _retention_guard(args, run_dir, "agentic",
+                             writes=[f"agentic/agentic_{args.runner}.json"])
+    if guard:
+        return _refuse(args, run_dir, manifest, "agentic", guard)
+
     try:
         result = run_agentic(args.runner, args.endpoint, run_dir / "agentic",
                              tasks=tasks, extra_args=shlex.split(args.harness_args or ""))

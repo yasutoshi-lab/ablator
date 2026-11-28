@@ -280,7 +280,10 @@ def is_stopped_attempt(report: Path) -> bool:
     made the retry of a stopped comparison refuse to rerun the run the attempt itself had written (issue
     #49).
     """
-    return "-stopped" in report.name
+    # The marker is the end of the name the attempt is written under, not any occurrence of the word: a
+    # comparison that ran to the end with a tag like `stopped-model` writes `cross-stopped-model.md`, and
+    # reading that as an aborted attempt made its citations stop protecting the records they cite (issue #49).
+    return report.stem.endswith("-stopped")
 
 
 def cited_by(run_dir: Path, reports_dir: Path) -> list[str]:

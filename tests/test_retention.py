@@ -19,7 +19,8 @@ sys.path.insert(0, str(PROJECT_ROOT))
 from ablator import manifest as manifest_mod
 from ablator.retention import (RECORD_PARTS, arm_run_dir, check_cited, check_overwrite,
                                check_readback, cited_by, cited_paths, cites_run, generation_cost,
-                               in_repo, inventory, record_estimate, record_part, records_recorded)
+                               in_repo, inventory, is_stopped_attempt, record_estimate, record_part,
+                               records_recorded)
 
 
 def build_run(run_dir: Path, files: dict[str, str]) -> Path:
@@ -1119,3 +1120,50 @@ def test_the_readback_check_reads_the_committed_report_not_the_aborted_attempt(t
     (reports / "card.md").write_text("記録: `runs/m/gate/eval/paired/pairs.jsonl`\n", encoding="utf-8")
     msg = check_readback(run, reports)
     assert msg and "card.md" in msg and "cross-gate-stopped.md" not in msg
+
+
+def test_the_agentic_guard_is_read_before_the_harness_runs(tmp_path, monkeypatch):
+    """The agentic measurement is the file an external harness writes, so a rerun of the same runner replaces
+    the record a committed report reads. `agentic` took `--reports-dir` and `--overwrite-cited` but never read
+    them: the harness ran first, so the check could only name a record it had already overwritten (issue
+    #49)."""
+    from ablator import cli
+
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    run = build_run(tmp_path / "runs" / "m" / "gate", {"manifest.yaml": "events: []\n",
+                                                       "agentic/agentic_bfcl.json": '{"runner": "bfcl"}\n'})
+    (reports / "card.md").write_text("記録: `runs/m/gate` の agentic 結果\n", encoding="utf-8")
+
+    ran: list[str] = []
+    monkeypatch.setattr("ablator.evaluate.capability.run_agentic",
+                        lambda runner, endpoint, out_dir, **k: ran.append(runner) or {"tasks": 0})
+    assert cli.main(["agentic", "--model", "m", "--run-dir", str(run),
+                     "--reports-dir", str(reports), "--runner", "bfcl"]) == 1
+    assert ran == []
+    assert [e["event"] for e in manifest_mod.load(run)["events"]] == ["retention"]
+    assert (run / "agentic" / "agentic_bfcl.json").read_text(encoding="utf-8") == '{"runner": "bfcl"}\n'
+
+    # The first agentic result into a cited run is recorded instead of replaced, so the harness is invoked.
+    fresh = build_run(tmp_path / "runs" / "m" / "first", {"manifest.yaml": "events: []\n"})
+    (reports / "first.md").write_text("記録: `runs/m/first`\n", encoding="utf-8")
+    assert cli.main(["agentic", "--model", "m", "--run-dir", str(fresh),
+                     "--reports-dir", str(reports), "--runner", "bfcl"]) == 0
+    assert ran == ["bfcl"]
+
+
+def test_a_comparison_that_ran_with_a_tag_containing_stopped_is_a_committed_report(tmp_path):
+    """The marker is the end of the name an attempt is written under. A comparison that ran to the end with a
+    tag like `stopped-model` writes `cross-stopped-model.md`, and a test on any occurrence of the word read
+    that committed table as an aborted attempt, so the records its citations name stopped being protected
+    (issue #49)."""
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    run = build_run(tmp_path / "runs" / "m" / "gate", {"manifest.yaml": "events: []\n",
+                                                       "eval/refusal.json": '{"refusal_rate": 0.5}\n'})
+    text = "記録: `runs/m/gate`\n"
+    (reports / "cross-stopped-model.md").write_text(text, encoding="utf-8")
+    assert is_stopped_attempt(Path("cross-stopped-model.md")) is False
+    assert is_stopped_attempt(Path("cross-t9-stopped.md")) is True
+    assert cited_by(run, reports) == ["cross-stopped-model.md"]
+    assert check_overwrite(run, reports, "eval", writes=["eval/refusal.json"]) is not None
