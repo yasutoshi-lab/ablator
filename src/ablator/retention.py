@@ -53,16 +53,16 @@ def run_root_names(run_dir: Path | None = None, cited_first: str | None = None) 
     """The names a citation's first component can be: the run layout's root, as the run dir names it.
 
     A sweep can point `--runs-root` at another directory, and its summary records the paths under that
-    name, so a citation beginning with it names the same record as one beginning with `runs/`. A model id
-    can hold a `/`, so the layout is not a fixed depth: the name is read both from the run dir's first
-    component and from the depth the layout assumes (issue #49).
+    name, so a citation beginning with it names the same record as one beginning with `runs/`. The layout is
+    not read at a fixed depth because a model id can hold a `/`: `custom/Qwen/model/sweep-seed0` has the root
+    at no fixed distance from the run name, so every component the run dir's own path holds is a candidate
+    root name. A pattern that only read the first component, or the component at the depth the default
+    layout assumes, missed the path the sweep wrote and let a later sweep overwrite the cited record (issue
+    #49).
     """
     names = {"runs"}
     parts = Path(run_dir).parts if run_dir is not None else ()
-    if parts:
-        names.add(parts[0])
-        if len(parts) >= 3:
-            names.add(parts[-3])
+    names.update(parts)
     if cited_first:
         names.add(cited_first)
     return names
@@ -258,11 +258,10 @@ def cites_run(cited: str, run_dir: Path) -> bool:
     # layout is not read at a fixed depth (issue #49).
     if n <= len(run_parts) and tuple(run_parts[-n:]) == parts:
         return True
-    # A run root name that the run dir's own path holds can be aligned to; a citation whose first component
-    # is a root the run dir does not hold (a `reports/` card, or another machine's run root) cannot be, so
-    # it is read at the depth the layout assumes (issue #49).
-    root = run_root_names(run_dir)
-    needle = (run_parts[run_parts.index(parts[0]):] if parts[0] in root and parts[0] in run_parts
+    # A citation whose first component is a component the run dir's own path holds is the same record read
+    # from that root; one that names a root the run dir does not hold (a `reports/` card, or another
+    # machine's run root) cannot be aligned, so it is read at the depth the layout assumes (issue #49).
+    needle = (run_parts[run_parts.index(parts[0]):] if parts[0] in run_parts
               else run_parts[max(len(run_parts) - 3, 0):])
     return parts == needle or parts[:len(needle)] == needle
 
@@ -567,8 +566,11 @@ def generation_cost(run_dir: Path, tokenizer=None, cost_per_million_tokens: floa
     # The paired cost is read from the pair record itself. A run dir can hold both the paired audit and the
     # per-arm labels `compare_arms.py --save-responses` wrote, and counting the two as one pair charges the
     # label responses to an audit that never generated them (issue #49).
-    pair_records = [e for e in records.values() if e["kind"] == "judge_output"]
-    source = pair_records or [e for e in records.values() if e["kind"] == "response_labels"]
+    # A pair record is the source when it holds responses: a `pairs.jsonl` the interrupted audit left with
+    # nothing readable in it cannot be read as the run's measurement, and the label records the run kept are
+    # the measurement that is (issue #49).
+    pair_records = [e for e in records.values() if e["kind"] == "judge_output" and e["arms"]]
+    source = pair_records or [e for e in records.values() if e["kind"] == "response_labels" and e["arms"]]
     measured = [a for e in source for a in e["arms"].values()]
     token_measured = [a for a in measured if "mean_response_tokens" in a]
     # `n` is the distinct prompts the source covers: two per-arm label files holding the same prompts are

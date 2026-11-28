@@ -195,14 +195,23 @@ def test_the_heal_training_set_is_guarded_before_any_training_is_spent(tmp_path)
     """The pairs a heal was asked to fix and the adapter it trained are written at fixed names under the run
     dir, so a rerun replaces them, and neither is rebuilt from the manifest plus the direction file. The
     retention options reach `heal` through the common args, but a command that never reads the check still
-    lets a report lose the training record it cites, so the check is read before the pairs file is written
-    and before training starts (issue #49)."""
+    lets a report lose the training record it cites, so the check is read against the writes the trigger
+    plans, before the pairs file is written and before training starts. A heal that writes nothing — a run
+    that did not trigger, or a call that only decides — replaces no record, so it is not refused (issue #49).
+    """
     from ablator import cli
     from ablator.cli import main
 
     reports = tmp_path / "reports"
     reports.mkdir()
+    # The trigger decides whether this call writes: a run that crossed the divergence threshold writes the
+    # training set, so a rerun replaces the record the report reads.
     run = build_run(tmp_path / "runs" / "m" / "gate-heal", {"manifest.yaml": "events: []\n",
+                                                             "eval/divergence.json":
+                                                             json.dumps({"teacher_forced_divergence": 3.0}),
+                                                             "eval/paired/pairs.jsonl":
+                                                             json.dumps({"prompt": "p", "base": "b",
+                                                                       "edited": "e"}) + "\n",
                                                              "heal/pairs.jsonl": '{"prompt": "p"}\n',
                                                              "heal/adapter/adapter_model.safetensors": "x"})
     manifest = manifest_mod.load(run)
@@ -217,10 +226,21 @@ def test_the_heal_training_set_is_guarded_before_any_training_is_spent(tmp_path)
     assert guard and "heal/pairs.jsonl" in guard
     # The refusal is recorded before the pairs file is written: nothing was trained on a cited record.
     assert main(["heal", "--model", "m", "--run-dir", str(run), "--reports-dir", str(reports),
-                 "--device", "cpu"]) == 1
+                 "--all-pairs", "--device", "cpu"]) == 1
     event = manifest_mod.load(run)["events"][-1]
     assert event["event"] == "retention" and event["details"]["refuses"] == "heal"
     assert "heal/pairs.jsonl" in event["details"]["error"]
+    # A heal that writes nothing replaces nothing: a run whose trigger did not fire writes no training set,
+    # so the post-training decision is read without opting into an overwrite that would not happen (issue
+    # #49).
+    quiet = build_run(tmp_path / "runs" / "m" / "quiet-heal", {"manifest.yaml": "events: []\n",
+                                                                "heal/pairs.jsonl": '{"prompt": "p"}\n'})
+    quiet_manifest = manifest_mod.load(quiet)
+    manifest_mod.append_event(quiet, quiet_manifest, "heal", status="ok")
+    (reports / "quiet-heal.md").write_text("記録: `runs/m/quiet-heal` の training set\n", encoding="utf-8")
+    assert main(["heal", "--model", "m", "--run-dir", str(quiet), "--reports-dir", str(reports),
+                 "--device", "cpu"]) == 0
+    assert [e for e in manifest_mod.load(quiet)["events"] if e["event"] == "retention"] == []
     # A run that has not trained yet writes the training set instead of replacing it.
     fresh = build_run(tmp_path / "runs" / "m" / "fresh-heal", {"manifest.yaml": "events: []\n"})
     (reports / "fresh-heal.md").write_text("記録: `runs/m/fresh-heal`\n", encoding="utf-8")
@@ -252,6 +272,16 @@ def test_a_citation_under_a_custom_run_root_names_the_same_record(tmp_path):
     assert cited_by(deep, reports) == ["deep.md"]
     assert check_readback(deep, reports) is None
     assert check_overwrite(deep, reports, "eval", "gate", writes=["eval/refusal.json"]) is not None
+    # The root name is not at a fixed distance from the run name: a model id can hold more than one `/`, so
+    # a pattern that read the layout at the depth the default layout assumes missed the path the sweep wrote.
+    deeper = build_run(tmp_path / "custom" / "Qwen" / "model" / "sweep-seed0", {"manifest.yaml": "events: []\n",
+                                                                                "eval/refusal.json": "{}"})
+    (reports / "deeper.md").write_text("記録: `custom/Qwen/model/sweep-seed0` の eval section\n", encoding="utf-8")
+    assert cited_paths("記録: `custom/Qwen/model/sweep-seed0` の eval section\n", deeper) == [
+        "custom/Qwen/model/sweep-seed0"]
+    assert cites_run("custom/Qwen/model/sweep-seed0", deeper)
+    assert check_cited(reports / "deeper.md", tmp_path, deeper) is None
+    assert check_overwrite(deeper, reports, "eval", "gate", writes=["eval/refusal.json"]) is not None
 
 
 def test_a_card_path_is_not_read_as_a_citation_of_a_run_dir(tmp_path):
@@ -567,6 +597,17 @@ def test_a_half_written_record_is_named_not_read_as_an_error(tmp_path):
     only = build_run(tmp_path / "b", {"manifest.yaml": "events: []\n",
                                       "eval/paired/pairs.jsonl": '{"prompt": "p", "response": "cut\n'})
     assert generation_cost(only)["per_record"]["pairs.jsonl"]["malformed_records"] == 1
+    # An unreadable pair record cannot be the measurement when the run kept a readable one: the pair record is
+    # preferred only when it holds responses, so the estimate is read from the labels (issue #49).
+    both = build_run(tmp_path / "c", {"manifest.yaml": "events: []\n",
+                                      "eval/paired/pairs.jsonl": '{"prompt": "p", "response": "cut\n',
+                                      "responses/gate__heldout.jsonl":
+                                          json.dumps({"prompt": "p", "response": "ok",
+                                                      "generation_budget": 64}) + "\n"})
+    est = generation_cost(both)["estimate"]
+    assert est["read_from_pair_record"] is False
+    assert est["n_prompts"] == 1
+    assert est["paired_response_chars"] == 4
 
 
 def test_the_paired_audit_s_budget_is_read_from_the_metrics_file_next_to_the_pairs(tmp_path):

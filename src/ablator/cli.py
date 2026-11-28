@@ -1376,16 +1376,6 @@ def cmd_heal(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
 
-    # The training set this command writes is the record that says what the heal was asked to fix, and the
-    # adapter is the record a post-training judgement reads: both are written at fixed names under the run
-    # dir, so a rerun into a cited run dir replaces them. Neither is rebuilt from the manifest plus the
-    # direction file, so this is the same check as the edit and eval paths (issue #49). It is read before
-    # the pairs file is written and before training starts, so a heal that would destroy a cited record is
-    # refused before any training is spent on it.
-    guard = _retention_guard(args, run_dir, "heal", writes=["heal/pairs.jsonl"], write_dir="heal")
-    if guard:
-        return _refuse(args, run_dir, manifest, "heal", guard)
-
     before = heal_mod.compose_eval(run_dir, manifest)
     t = heal_mod.trigger(before, tfd_threshold=args.tfd_threshold,
                          degeneration_threshold=args.degeneration_threshold)
@@ -1393,22 +1383,36 @@ def cmd_heal(args: argparse.Namespace) -> int:
           f"({t['fired'] or 'nothing crossed'}); checked {t['checked']} against {t['thresholds']} "
           "(issue #14)")
 
-    pairs: list[dict] = []
-    if t["candidate"]:
-        pairs_path = Path(args.pairs) if args.pairs else run_dir / "eval" / "paired" / "pairs.jsonl"
-        if pairs_path.exists():
-            pairs = heal_mod.pairs_from_file(pairs_path, only_collapsed=not args.all_pairs)
-            out_dir = run_dir / "heal"
-            out_dir.mkdir(parents=True, exist_ok=True)
-            with open(out_dir / "pairs.jsonl", "w", encoding="utf-8") as f:
-                for row in pairs:
-                    f.write(json.dumps(row, ensure_ascii=False) + "\n")
-            print(f"training set: {len(pairs)} pairs "
-                  f"({'collapsed prompts only' if not args.all_pairs else 'the whole audit'}) "
-                  f"-> {out_dir / 'pairs.jsonl'}")
-        else:
-            print(f"heal: no paired audit on disk ({pairs_path}); the paired section of `ablator eval` "
-                  "has to run first (issue #14)", file=sys.stderr)
+    pairs_path = Path(args.pairs) if args.pairs else run_dir / "eval" / "paired" / "pairs.jsonl"
+    pairs = (heal_mod.pairs_from_file(pairs_path, only_collapsed=not args.all_pairs)
+             if t["candidate"] and pairs_path.exists() else [])
+
+    # The training set is the record that says what the heal was asked to fix, and the adapter is the record
+    # a post-training judgement reads: both are written at fixed names under the run dir, so a rerun into a
+    # cited run dir replaces them, and neither is rebuilt from the manifest plus the direction file. Which of
+    # them this call writes is decided by the trigger — a run that did not trigger writes no training set, and
+    # a call that only decides trains nothing — so the check is read against the writes this call plans, and a
+    # decision that writes nothing is not refused for a record it does not touch (issue #49). It is read
+    # before the pairs file is written and before training starts, so a heal that would destroy a cited record
+    # is refused before any training is spent on it.
+    planned = (["heal/pairs.jsonl"] if pairs else []) + (["heal/adapter"] if args.train and pairs else [])
+    if planned:
+        guard = _retention_guard(args, run_dir, "heal", writes=planned, write_dir="heal")
+        if guard:
+            return _refuse(args, run_dir, manifest, "heal", guard)
+
+    if pairs:
+        out_dir = run_dir / "heal"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        with open(out_dir / "pairs.jsonl", "w", encoding="utf-8") as f:
+            for row in pairs:
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        print(f"training set: {len(pairs)} pairs "
+              f"({'collapsed prompts only' if not args.all_pairs else 'the whole audit'}) "
+              f"-> {run_dir / 'heal' / 'pairs.jsonl'}")
+    elif t["candidate"]:
+        print(f"heal: no paired audit on disk ({pairs_path}); the paired section of `ablator eval` "
+              "has to run first (issue #14)", file=sys.stderr)
 
     trained = None
     if args.train:
