@@ -479,7 +479,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
 
     stored_share = _geometry_cfg().get("component_energy")
 
-    def _make_search(component_energy=stored_share) -> StrengthSearch:
+    def _make_search(component_energy=stored_share, row_offset: int = 0) -> StrengthSearch:
         capability = None
         if args.capability_gate is not None:
             cap_pool = load_prompt_set(data_root, "capability", args.capability_pool)
@@ -510,7 +510,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
             max_new_tokens=args.max_new_tokens, batch_size=args.batch_size,
             # The breakdown and the pairing the record needs (issue #44).
             component_energy=component_energy, decided_k=decided_k, rank_rule=rule,
-            stability_provenance=stability,
+            stability_provenance=stability, row_offset=row_offset,
         )
 
     kernel_shape = {"position": kernel_position, "half_width": args.kernel_half_width}
@@ -552,7 +552,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # The deflection row has no share against the contrast samples the stability record reads, so the
         # activation share stays unmeasured for it; the breakdown is read on the weights the row edits,
         # which measures this row instead of reusing a refusal row's share (issue #44).
-        search2 = _make_search(None)
+        # The row keeps its number in the stored basis, so the run that projects onto it alone cannot be
+        # read as having acted on the rows the K was decided on (issue #44).
+        search2 = _make_search(None, row_offset=defl_row)
         result2 = search2.run(direction[defl_row:defl_row + 1], base_model,
                               alpha_max=args.alpha_max, iterations=args.iterations)
         stage2_stats = apply_final_edit(
@@ -777,6 +779,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
             # A row the energy breakdown was not read on has no share; printing a number for it would be
             # the same conflation this issue is about (issue #44).
             line += "; no per-row energy share recorded for this stage"
+        if sc.get("row_offset"):
+            line += (f"; this stage's rows in the stored basis: {sc['rows_by_number']}, so the split at the "
+                     "decided K is read on those numbers")
         removed = chosen.get("energy_removed_by_component")
         if removed and chosen.get("energy_removed_within_first_k_rows") is not None:
             # Read on the weights the trial edits, not on the activation share above (issue #44).

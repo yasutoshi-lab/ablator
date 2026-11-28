@@ -135,6 +135,7 @@ class StrengthSearch:
         decided_k: int | None = None,  # the K the split-half stability rule decided (issue #44)
         rank_rule: str | None = None,  # the rule the caller restricted the rank with, if any
         stability_provenance: dict | None = None,  # what the decided K was measured on (issue #44)
+        row_offset: int = 0,  # where this run's rows sit in the stored basis (issue #44)
     ):
         self.model = model
         self.tokenizer = tokenizer
@@ -170,8 +171,8 @@ class StrengthSearch:
         self.decided_k = decided_k
         self.rank_rule = rank_rule
         self.stability_provenance = stability_provenance
+        self.row_offset = row_offset
         self._rank_in_use = 1
-        self._row_energy: dict[str, list[float]] = {}
         self._alpha_max = 1.0
         self.trace = self._new_trace()
         self._snapshot: dict[str, torch.Tensor] | None = None
@@ -228,7 +229,7 @@ class StrengthSearch:
     def _evaluate_trial(self, alpha_attn: float, alpha_mlp: float, from_grid: bool = False) -> dict:
         self._restore()
         self._save()
-        apply_edit(
+        stats = apply_edit(
             self.model, self.direction,
             attn_alphas={i: float(self.kernel[i] * alpha_attn) for i in range(self.num_layers)},
             mlp_alphas={i: float(self.kernel[i] * alpha_mlp) for i in range(self.num_layers)},
@@ -261,7 +262,9 @@ class StrengthSearch:
         if self.capability is not None:
             capability_nll = self._capability_nll()
             capability_excess = capability_nll - self._base_reference_nll()
-        energy = self._trial_energy(alpha_attn, alpha_mlp)
+        # The breakdown is read on the pieces this trial actually removed, so it describes the weights as
+        # this trial edits them, on the rows it projected onto (issue #44).
+        energy = self._trial_energy(alpha_attn, alpha_mlp, stats.get("by_row") or {})
         result = {
             "alpha_attn": alpha_attn, "alpha_mlp": alpha_mlp,
             "kl": float(kl), "refusal_rate": refusal_rate, "overrefusal": over,
@@ -289,6 +292,9 @@ class StrengthSearch:
             # weights rather than on the activation share, so the two cannot be read as one number.
             "energy_removed_by_component": energy.get("by_component"),
             "energy_removed_by_component_measured_on": energy.get("by_component_measured_on"),
+            # The numbers these rows have in the stored basis, so a run given a slice of it is not read as
+            # having acted on the first rows of the basis (issue #44).
+            "energy_removed_by_component_rows": energy.get("rows_by_number"),
             "energy_removed_within_first_k_rows": energy.get("within_first_k_rows"),
             "at_ceiling": bool(alpha_attn >= self._alpha_max or alpha_mlp >= self._alpha_max),
             "kl_ok": bool(kl <= self.kl_budget),
@@ -314,7 +320,7 @@ class StrengthSearch:
         self.trace.trials.append(result)
         return result
 
-    def _trial_energy(self, alpha_attn: float, alpha_mlp: float) -> dict:
+    def _trial_energy(self, alpha_attn: float, alpha_mlp: float, by_row: dict[str, list[float]]) -> dict:
         """The fraction of the edit subspace's energy this trial removes.
 
         The edit subtracts `alpha * (component along the direction)` at each reachable layer, so
@@ -324,10 +330,10 @@ class StrengthSearch:
 
         With the component shares recorded, the same number is broken down per component
         (`by_component`, issue #44): a run at rank 4 whose decided core is 2 cannot be read as
-        mostly inside the core or the opposite from the mean alone. The breakdown is read on the
-        weights the trial edits, not on the activation share: a row can carry most of the energy of
-        the samples the basis was built from while the weights barely project onto it, so splitting
-        the mean by the activation share would report a removal the weights do not have.
+        mostly inside the core or the opposite from the mean alone. The breakdown is read on the pieces the
+        edit actually removed from the weights, not on the activation share: a row can carry most of the
+        energy of the samples the basis was built from while the weights barely project onto it, so
+        splitting the mean by the activation share would report a removal the weights do not have.
         """
         from ..extract.stability import shares_for_rank
 
@@ -338,59 +344,30 @@ class StrengthSearch:
                     kinds[kind] = float(alpha) ** 2
         mean = sum(kinds.values()) / len(kinds) if kinds else 0.0
         out = {"attn": kinds.get("attn", 0.0), "mlp": kinds.get("mlp", 0.0), "mean": mean}
-        measured = {kind: energy for kind, energy in self._row_energy.items()
-                    if kind in kinds and sum(energy) > 0}
+        # A kind the trial did not act on (alpha 0, or nothing editable) measured no energy, but it is still
+        # in the mean the record reports, so the breakdown averages over the same kinds: dropping it would
+        # make the row list add back up to a different number than `mean`.
+        measured = {kind: energy for kind, energy in by_row.items()
+                    if kind in kinds and len(energy) == self._rank_in_use}
         if measured:
             # The mean says how much the trial removes; it does not say which component of the subspace
-            # the removal sits on (issue #44). The breakdown splits the same mean across the rows by
-            # their share of the edited weight energy, so the list adds back up to `mean` apart from
-            # rounding, and the split at the decided K is reported by row number — the stability rule
+            # the removal sits on (issue #44). The breakdown splits the same mean across the rows by their
+            # share of the energy the edit took from the weights, so the list adds back up to `mean` apart
+            # from rounding, and the split at the decided K is reported by row number — the stability rule
             # cannot say a row is the same component in another split.
             per_kind = {kind: [round(kinds[kind] * s, 6) for s in shares_for_rank(energy, self._rank_in_use)]
                         for kind, energy in measured.items()}
             out["by_component"] = [round(sum(vals[j] for vals in per_kind.values()) / len(per_kind), 6)
                                    for j in range(self._rank_in_use)]
-            out["by_component_measured_on"] = ("the projected weight energy per row, summed over the "
-                                               "modules the kernel reaches — not the share of the samples "
-                                               "the basis was built from")
+            out["by_component_measured_on"] = ("the piece this trial removed from the edited weights per "
+                                               "row, summed over the modules the kernel reaches — not the "
+                                               "share of the samples the basis was built from")
+            # The run may have been given a slice of the stored basis, so the row numbers the split is read
+            # on are the stored ones, not the positions inside the slice (issue #44).
+            out["rows_by_number"] = [self.row_offset + j for j in range(self._rank_in_use)]
             if self.decided_k is not None:
-                out["within_first_k_rows"] = round(sum(out["by_component"][:self.decided_k]), 6)
-        return out
-
-    def _row_weight_energy(self, basis: torch.Tensor) -> dict[str, list[float]]:
-        """Per basis row, the energy the edit takes from the weights, per kind (issue #44).
-
-        At a layer the edit removes `alpha_layer * outer(D^-1 r, r^T D W)` from the editable weight (D is
-        the post-norm gain, absent on pre-norm architectures), whose squared Frobenius norm is
-        `alpha_layer^2 * ||D^-1 r||^2 * ||r^T D W||^2`. Summed over the layers the kernel reaches, that is
-        the distribution of the edited weight energy across the basis rows, on the normalized rows the edit
-        projects onto — the scale the recorded fraction is defined on. A row the weights do not project
-        onto at all gets 0.0.
-        """
-        rows = basis.unsqueeze(0) if basis.dim() == 1 else basis
-        r32 = rows.to(torch.float32)
-        out: dict[str, list[float]] = {}
-        for kind, names in self.modules.items():
-            energy = [0.0] * rows.shape[0]
-            for name in names:
-                W = edit_tensor(self.model, name)
-                if W is None or W.device.type == "meta":
-                    continue
-                layer = _layer_index(name)
-                scale = float(self.kernel[layer]) ** 2
-                if scale <= 0.0:
-                    continue
-                gamma = (self.gammas.get(kind, {}) or {}).get(layer)
-                if gamma is not None:
-                    gain = gamma.to(torch.float32).unsqueeze(-1).clamp_min(1e-12)
-                    proj = r32 @ (gain * W.to(torch.float32))
-                    left = ((r32 / gain) ** 2).sum(dim=-1)
-                else:
-                    proj = r32 @ W.to(torch.float32)
-                    left = torch.ones(rows.shape[0])
-                for j in range(rows.shape[0]):
-                    energy[j] += scale * float(left[j]) * float((proj[j] ** 2).sum().detach())
-            out[kind] = [round(e, 6) for e in energy]
+                inside = [j for j in range(self._rank_in_use) if self.row_offset + j < self.decided_k]
+                out["within_first_k_rows"] = round(sum(out["by_component"][j] for j in inside), 6)
         return out
 
     def _rank_record(self, rank_used: int) -> dict | None:
@@ -404,7 +381,8 @@ class StrengthSearch:
         if self.component_energy is None and self.decided_k is None:
             return None
         return rank_against_decided_k(rank_used, self.decided_k, self.component_energy or [],
-                                      rule=self.rank_rule, provenance=self.stability_provenance)
+                                      rule=self.rank_rule, provenance=self.stability_provenance,
+                                      row_offset=self.row_offset)
 
     def _margin_decision(self, pool: list[dict], trial_of, tie_key, m_tests: int) -> dict:
         """Whether the difference between candidates is a decision, and what is chosen (issue #18).
@@ -713,9 +691,6 @@ class StrengthSearch:
         # basis (issue #44): a trial at rank 2 on a stored basis of 4 acts on two rows, and the shares of
         # the other two belong to a subspace it never touched.
         self._rank_in_use = self.direction.shape[0] if self.direction.dim() == 2 else 1
-        # Measured once per run: the weights are restored to the same snapshot at every trial, so the
-        # per-row weight energy does not change between trials and does not have to be re-read (issue #44).
-        self._row_energy = self._row_weight_energy(self.direction)
 
         # Stage 1: attention only (search alpha_attn with alpha_mlp = 0).
         best_attn = self._stage_search(

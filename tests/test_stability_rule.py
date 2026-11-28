@@ -164,7 +164,9 @@ def test_the_breakdown_is_read_on_the_rows_the_trial_actually_projected_onto():
     assert len(at_2) == 2 and abs(sum(at_2) - 1.0) < 1e-6
     assert at_2 == [round(0.60 / 0.85, 6), round(0.25 / 0.85, 6)]
     assert shares_for_rank(share, 4) == share
-    assert unmeasured_rows(share, 4) == []
+    assert unmeasured_rows(share, [0, 1, 2, 3]) == []
+    # A share measured on three rows does not cover a run that projected onto the fourth.
+    assert unmeasured_rows([0.60, 0.25, 0.10], [3]) == [3]
 
 
 def test_a_row_the_share_was_never_measured_is_not_given_a_share():
@@ -197,6 +199,7 @@ def test_the_trial_record_splits_the_removal_per_component(tiny_model_and_tokeni
 
     from ablator.data import PromptSet, load_jsonl
     from ablator.edit.search import StrengthSearch
+    from ablator.edit.weights import apply_edit, find_edit_modules, resolve_gammas
     from ablator.extract.direction import difference_of_means
     from ablator.extract.residuals import collect_hidden_states
 
@@ -219,6 +222,26 @@ def test_the_trial_record_splits_the_removal_per_component(tiny_model_and_tokeni
     basis = q.T.contiguous()
     share = [0.60, 0.25, 0.15]
 
+    modules = find_edit_modules(model)
+    # Craft the editable weights so basis row 0 carries no projected weight energy: every row of every
+    # editable weight points along `along`, which is orthogonal to row 0. The activation share the caller
+    # passes puts most of the energy on that row, so a breakdown read on the weights cannot agree with it.
+    along = (basis[1] + basis[2]) / (basis[1] + basis[2]).norm()
+    crafted = {}
+    for name in modules["attn"] + modules["mlp"]:
+        W = model.get_submodule(name).weight
+        W.data = torch.outer(along, torch.ones(W.shape[1]))
+        crafted[name] = W.detach().clone()
+
+    def weight_energy(kind: str, alpha: float) -> list[float]:
+        """The piece the projection removes per row: alpha^2 * ||r_j||^2 * ||r_j @ W||^2, summed per kind."""
+        total = [0.0] * 3
+        for name in modules[kind]:
+            W = crafted[name]
+            for j in range(3):
+                total[j] += alpha ** 2 * float((basis[j] ** 2).sum()) * float((basis[j] @ W).pow(2).sum())
+        return [round(v, 6) for v in total]
+
     search = StrengthSearch(
         model, tokenizer,
         kernel_weights=torch.ones(model.config.num_hidden_layers),
@@ -227,40 +250,50 @@ def test_the_trial_record_splits_the_removal_per_component(tiny_model_and_tokeni
         component_energy=share, decided_k=2,
     )
     r = search.run(basis, base, iterations=2)
-    weight = search._row_weight_energy(basis)
-    total = {kind: sum(v) for kind, v in weight.items()}
-    assert total and all(v > 0 for v in total.values())
-
     for t in r["trace"]:
         by = t["energy_removed_by_component"]
         assert by is not None and len(by) == 3
-        # The breakdown is the same removal read per row, so it adds back up to the recorded mean.
+        # The breakdown is the removal read per row on the weights, so it adds back up to the recorded mean.
         assert abs(sum(by) - t["energy_removed"]) < 1e-5
         assert abs(t["energy_removed_within_first_k_rows"] - sum(by[:2])) < 1e-5
-        # Each row's part is that row's share of the edited weight energy, so the breakdown is not the
-        # activation share the caller passed: the two measure different objects (issue #44).
-        expected = [round(sum(t["energy_removed_" + kind] * weight[kind][j] / total[kind]
-                              for kind in weight) / len(weight), 6) for j in range(3)]
+        # Row 0 takes nothing from the weights, so its part is 0.0 even though the caller's share put 0.60
+        # there: the two numbers measure different objects and the record says which is which (issue #44).
+        assert abs(by[0]) < 1e-6 and abs(by[1] - by[2]) < 1e-5
+        assert "weights" in t["energy_removed_by_component_measured_on"]
+        assert t["energy_removed_by_component_rows"] == [0, 1, 2]
+        # The row list is that row's share of the energy the edit took from the weights, so it is the same
+        # removal the record reports, read per row.
+        expected = [round(sum(t["energy_removed_" + kind] * shares_for_rank(weight_energy(kind, 1.0), 3)[j]
+                              for kind in ("attn", "mlp")) / 2, 6) for j in range(3)]
         assert all(abs(a - b) < 1e-5 for a, b in zip(by, expected))
-        assert "projected weight energy" in t["energy_removed_by_component_measured_on"]
 
-    # The activation share stays recorded separately, as what the stability record measured on its
-    # samples, so a reader cannot merge it with the weight-side breakdown above.
+    # Reading the same weights directly gives the same per-row energy, on the row basis the edit uses.
+    layers = model.config.num_hidden_layers
+    stats = apply_edit(model, basis, attn_alphas={i: 1.0 for i in range(layers)},
+                       mlp_alphas={i: 0.5 for i in range(layers)},
+                       attn_modules=modules["attn"], mlp_modules=modules["mlp"],
+                       gammas=resolve_gammas(model, modules))
+    assert all(abs(a - b) < 1e-5 for a, b in zip(stats["by_row"]["attn"], weight_energy("attn", 1.0)))
+    assert stats["by_row"]["attn"][0] == 0.0 and stats["by_row"]["attn"][1] > 0.0
+    assert all(abs(a - b) < 1e-5 for a, b in zip(stats["by_row"]["mlp"], weight_energy("mlp", 0.5)))
+
+    # The activation share stays recorded separately, as what the stability record measured on its samples.
     rec = r["rank_against_decided_k"]
     assert rec["rank_used"] == 3 and rec["decided_k"] == 2 and rec["rank_over_decided_k"] is True
     assert rec["energy_share_by_component"] == share
     assert "samples the edit basis was built from" in rec["energy_share_measured_on"]
-    assert shares_for_rank(weight["attn"], 3) != share
 
     # At rank 2 on the same stored basis the trial never acted on row 3, so the breakdown is read on the
     # two rows it did, and the whole removal is inside the decided core.
+    # The trace is per run call, so the second run is read on its own trials.
+    search.trace = search._new_trace()
     r2 = search.run(basis[:2], base, iterations=1)
     chosen = r2["chosen"]
     by2 = chosen["energy_removed_by_component"]
     assert len(by2) == 2 and abs(sum(by2) - chosen["energy_removed"]) < 1e-5
-    assert all(abs(a - b) < 1e-5 for a, b in zip(
-        by2, [round(sum(chosen["energy_removed_" + kind] * shares_for_rank(weight[kind], 2)[j]
-                        for kind in weight) / len(weight), 6) for j in range(2)]))
+    # Of the two rows this trial projected onto, only row 1 takes anything from the weights, so the whole
+    # removal reads on it.
+    assert abs(by2[0]) < 1e-6 and abs(by2[1] - chosen["energy_removed"]) < 1e-5
     assert abs(chosen["energy_removed_within_first_k_rows"] - chosen["energy_removed"]) < 1e-5
 
     # A run that was not given the activation share still measures the breakdown on the weights it edits;
@@ -274,6 +307,44 @@ def test_the_trial_record_splits_the_removal_per_component(tiny_model_and_tokeni
     r3 = plain.run(basis, base, iterations=1)
     assert all(t["energy_removed_by_component"] is not None for t in r3["trace"])
     assert r3["rank_against_decided_k"] is None
+
+
+def test_the_breakdown_is_read_on_the_weights_as_the_norm_mode_edits_them(tiny_model_and_tokenizer):
+    """issue #44: `--norm-mode pre` projects the row-normalized weights, so the per-row removal has to be
+    read on those weights, not on the stored ones: rows with different norms put different amounts of the
+    removal on different basis rows."""
+    from transformers import AutoModelForCausalLM
+
+    from ablator.edit.weights import apply_edit, find_edit_modules, resolve_gammas
+
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    model.eval()
+    modules = find_edit_modules(model)
+    torch.manual_seed(7)
+    basis = torch.eye(model.config.hidden_size)[:2]
+    original = {}
+    for name in modules["attn"] + modules["mlp"]:
+        W = model.get_submodule(name).weight
+        original[name] = W.detach().clone()
+
+    layers = model.config.num_hidden_layers
+    stats = apply_edit(model, basis, attn_alphas={i: 1.0 for i in range(layers)},
+                       mlp_alphas={i: 1.0 for i in range(layers)},
+                       attn_modules=modules["attn"], mlp_modules=modules["mlp"], norm_mode="pre",
+                       gammas=resolve_gammas(model, modules))
+    # On the row-normalized weights the two basis rows do not carry the same energy, so the breakdown is
+    # not the same as it would be on the stored weights.
+    normalized = {name: W / W.norm(dim=1, keepdim=True) for name, W in original.items()}
+    plain = {name: W for name, W in original.items()}
+    def expected(kind, weights):
+        return [round(sum(float((basis[j] @ weights[name]).pow(2).sum()) for name in modules[kind]), 6)
+                for j in range(2)]
+    def close(a, b):
+        return all(abs(x - y) < 1e-5 for x, y in zip(a, b))
+
+    for kind in ("attn", "mlp"):
+        assert close(stats["by_row"][kind], expected(kind, normalized))
+        assert not close(stats["by_row"][kind], expected(kind, plain))
 
 
 def test_the_run_records_the_rank_next_to_the_decided_k_and_the_rule_it_ran_under(
@@ -419,7 +490,10 @@ def test_the_cap_covers_the_refusal_rows_and_the_deflection_row_has_no_share(
     # to the mean the trial recorded (alpha^2 over the kinds the kernel reaches).
     mean_at_stage1 = (stages[1]["alpha_attn"] ** 2 + stages[1]["alpha_mlp"] ** 2) / 2
     assert abs(sum(by1) - mean_at_stage1) < 1e-5
-    assert "projected weight energy" in stages[1]["energy_removed_by_component_measured_on"]
+    assert "weights" in stages[1]["energy_removed_by_component_measured_on"]
+    # The deflection stage keeps the row's number in the stored basis, so its removal is not read as inside
+    # the first K rows the rule decided on.
+    assert edit["energy_at_choice_within_first_k_rows"] == 0.0
     assert "refusal rows only" in edit["rank_rule_scope"]
     assert edit["rank_rule_applied"] is True
     # The pairing is the refusal stage's, not the deflection stage's single row.
@@ -491,7 +565,7 @@ def test_a_basis_wider_than_the_measured_rows_names_the_row_it_cannot_share(
         by = t["chosen"]["energy_removed_by_component"]
         assert by is not None and len(by) == t["rank"]
         assert abs(sum(by) - t["chosen"]["energy_removed"]) < 1e-5
-        assert "projected weight energy" in t["chosen"]["energy_removed_by_component_measured_on"]
+        assert "piece this trial removed from the edited weights" in t["chosen"]["energy_removed_by_component_measured_on"]
 
     # The card prints the missing row when the record has one. Which rank the search picked is the run's
     # choice, so the record here is read at a rank that reaches the row the share never covered.

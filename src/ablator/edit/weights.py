@@ -191,12 +191,20 @@ def apply_edit(
     gammas: per-sublayer post-norm gains (see resolve_gammas); None entries or
     None overall mean no correction.
 
-    Returns per-module stats for the manifest.
+    Returns per-module stats for the manifest. `by_row` sums, per basis row and per kind, the energy this
+    call actually takes from the weights: the piece the projection removes is
+    `alpha * outer(D^-1 r_j, r_j^T D W_base)`, whose squared Frobenius norm is
+    `alpha^2 * ||D^-1 r_j||^2 * ||r_j^T D W_base||^2` (D is the post-norm gain, absent on pre-norm
+    architectures), and under `full` the rescale lands on the left factor. The measurement is on the weight
+    as this module is edited — the same normalized base, the same gain, the same device — so a row that
+    carries energy in the samples but none in the weights reads as taking none here (issue #44).
     """
     modules = dict(model.named_modules())
-    stats: dict = {"attn": {}, "mlp": {}, "norm_mode": norm_mode,
-                   "post_norm_correction": bool(gammas)}
     r = normalize_direction(direction)
+    rows = r if r.dim() == 2 else r.unsqueeze(0)
+    stats: dict = {"attn": {}, "mlp": {}, "norm_mode": norm_mode,
+                   "post_norm_correction": bool(gammas),
+                   "by_row": {"attn": [0.0] * rows.shape[0], "mlp": [0.0] * rows.shape[0]}}
     gammas = gammas or {}
 
     for kind, names, alphas in (
@@ -216,16 +224,37 @@ def apply_edit(
             W_orig = W.detach().clone()
             W_base = W_orig / W_orig.norm(dim=1, keepdim=True).clamp_min(1e-12) if norm_mode == "pre" else W_orig
             W_new = project_out_rows(W_base, r_device, alpha, gamma)
+            factor = None
             if norm_mode == "full":
                 orig_norms = W_orig.norm(dim=1, keepdim=True).clamp_min(1e-12)
                 new_norms = W_new.norm(dim=1, keepdim=True).clamp_min(1e-12)
-                W_new = W_new * (orig_norms / new_norms)
+                factor = orig_norms / new_norms
+                W_new = W_new * factor
             with torch.no_grad():
                 W.copy_(W_new.to(W.dtype))
+            # The projection is measured on the base the edit actually used, in that weight's own dtype and
+            # device: `r_j^T D W_base` is the same vector as `(D r_j)^T W_base`, so the gain can sit on the
+            # row instead of copying the whole weight.
+            r32 = rows.to(torch.float32)
+            r_cast = rows.to(device=W.device, dtype=W.dtype)
+            gain32 = gamma.to(torch.float32).unsqueeze(-1).clamp_min(1e-12) if gamma is not None else None
+            gain_cast = gamma.unsqueeze(-1) if gamma is not None else None
+            factor32 = factor.to(torch.float32) if factor is not None else None
+            per_row = []
+            for j in range(rows.shape[0]):
+                left = r32[j] / gain32 if gain32 is not None else r32[j]
+                if factor32 is not None:
+                    left = factor32 * left
+                proj = (gain_cast * r_cast[j]) @ W_base if gain_cast is not None else r_cast[j] @ W_base
+                taken = float((left ** 2).sum()) * float((proj ** 2).sum().to(torch.float32))
+                per_row.append(round(float(alpha) ** 2 * taken, 6))
+                stats["by_row"][kind][j] += per_row[-1]
             stats[kind][name] = {
                 "alpha": float(alpha),
                 "gamma_corrected": gamma is not None,
                 "fro_before": float(W_orig.norm().item()),
                 "fro_after": float(W_new.norm().item()),
+                "removed_energy_by_row": per_row,
             }
+    stats["by_row"] = {kind: [round(v, 6) for v in totals] for kind, totals in stats["by_row"].items()}
     return stats

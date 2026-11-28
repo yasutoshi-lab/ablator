@@ -142,18 +142,19 @@ def shares_for_rank(share: list[float], rank: int) -> list[float]:
     return [round(v / total, 6) for v in part]
 
 
-def unmeasured_rows(share: list[float], rank: int) -> list[int]:
+def unmeasured_rows(share: list[float], row_numbers: list[int]) -> list[int]:
     """The rows the run projected onto that the share was never measured on (issue #44).
 
     A row estimated on a different sample set — the taxonomy split's deflection row — has no share
     against the contrast samples the breakdown is read on. Listing it keeps the record from reading the
     measured rows as the whole removal.
     """
-    return list(range(len(share), rank))
+    return [n for n in row_numbers if n >= len(share)]
 
 
 def rank_against_decided_k(rank_used: int, decided_k: int | None, share: list[float],
-                           rule: str | None = None, provenance: dict | None = None) -> dict:
+                           rule: str | None = None, provenance: dict | None = None,
+                           row_offset: int = 0) -> dict:
     """The run's rank next to the K the stability rule decided (issue #44).
 
     The record keeps the two apart, because they are measurements of different objects: `rank_used` is
@@ -162,12 +163,18 @@ def rank_against_decided_k(rank_used: int, decided_k: int | None, share: list[fl
     the rank is past that K is recorded as a fact about the setting, not as a judgment: nothing here can
     say the first K rows of the edit basis are the components the rule measured, and the split-half rule
     does not keep a component's number the same across splits. The energy split is therefore reported by
-    row number.
+    row number, and `row_offset` says where this run's rows sit in the stored basis: a run given a slice
+    from the end of the basis cannot be read as having acted on the rows the K was decided on.
     """
-    missing = unmeasured_rows(share, rank_used)
+    # The run's rows are identified by their number in the stored basis: a run given a slice from the end
+    # of the basis acted on those rows, not on the first rows of the basis.
+    numbers = [row_offset + j for j in range(rank_used)]
+    missing = unmeasured_rows(share, numbers)
     # A row the share was not measured on is not a zero-share row: renormalizing only the measured rows
     # would hand the whole removal to them, so the list stays as measured and says what is missing.
-    rank_share = [round(v, 6) for v in share[:rank_used]] if missing else shares_for_rank(share, rank_used)
+    by_number = [share[n] if n < len(share) else None for n in numbers]
+    rank_share = ([round(v, 6) for v in by_number if v is not None] if missing
+                  else [round(v, 6) for v in shares_for_rank(by_number, len(by_number))])
     out = {
         "rank_used": rank_used,
         "decided_k": decided_k,
@@ -175,6 +182,9 @@ def rank_against_decided_k(rank_used: int, decided_k: int | None, share: list[fl
         "rule": rule,
         "energy_share_by_component": rank_share,
         "energy_share_unmeasured_rows": missing or None,
+        # Where this run's rows sit in the stored basis, so the row numbers the split is read on are fixed.
+        "row_offset": row_offset,
+        "rows_by_number": numbers,
         # What each number in this block was measured on, so a reader cannot merge them into one.
         "rank_measured_on": "the edit basis this run projected onto",
         "decided_k_measured_on": "the split-half splits of the pool the stability record names",
@@ -183,9 +193,13 @@ def rank_against_decided_k(rank_used: int, decided_k: int | None, share: list[fl
     }
     if decided_k is not None:
         # Rows by number, not the components the rule compared: the row list is the edit basis's, and the
-        # K came from the anchor pool's subspace.
-        out["energy_share_within_first_k_rows"] = round(sum(rank_share[:decided_k]), 6)
-        out["energy_share_beyond_first_k_rows"] = round(sum(rank_share[decided_k:]), 6)
+        # K came from the anchor pool's subspace. A run that projected onto a slice of the basis counts
+        # against those numbers, so a row past the decided K is not put inside it.
+        inside = [n for n in numbers if n < decided_k]
+        out["energy_share_within_first_k_rows"] = round(
+            sum(v for n, v in zip(numbers, by_number) if n in inside and v is not None), 6)
+        out["energy_share_beyond_first_k_rows"] = round(
+            sum(v for n, v in zip(numbers, by_number) if n not in inside and v is not None), 6)
     out["note"] = ("the rank is recorded next to the decided K as a fact about the setting. The K was "
                    "decided on the pool the stability record names, and the rows listed here are the "
                    "edit basis's rows by number; the rule does not say a row is the same component in "

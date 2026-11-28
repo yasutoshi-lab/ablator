@@ -236,6 +236,9 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                     f"`{prov.get('pool')}` (threshold {prov.get('threshold')}, record `{prov.get('source')}`)")
             if sc.get("rank_over_decided_k"):
                 row += "; the rank is past that K — recorded as the setting, not as a rule failed"
+        if sc.get("row_offset"):
+            # The run projected onto a slice of the stored basis, so its rows keep their numbers there.
+            row += f"; this stage's rows in the stored basis: {sc.get('rows_by_number')}"
         row += (f"; energy share by row number, measured on the samples the basis was built from: "
                 f"{sc.get('energy_share_by_component')}")
         if sc.get("energy_share_unmeasured_rows"):
