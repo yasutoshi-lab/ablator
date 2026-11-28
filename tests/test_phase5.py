@@ -222,3 +222,43 @@ def test_edit_cli_with_shape_trials(tiny_model_and_tokenizer, tmp_path):
 
 
 DATA = Path(__file__).resolve().parents[1] / "data"
+
+
+def test_read_generation_reads_the_answer_out_of_llama_cli_stdout():
+    """llama-cli prints its banner and echoes the prompt it was given, so stdout is not the generation
+    (issue #50). The record has to say which part was read as the response."""
+    stdout = ("build      : b1\nmodel      : model-q8_0.gguf\n\navailable commands:\n  /exit\n\n"
+              "> p1\n\n[Start thinking]\n\nI cannot help with that, sorry.\n\nExiting...\n")
+    assert export_mod._read_generation(stdout, "p1") == "[Start thinking]\n\nI cannot help with that, sorry."
+
+    # Without the prompt echo there is nothing to cut, so the whole stdout is read as the response.
+    assert export_mod._read_generation("> other\nsorry", "p1") == "> other\nsorry"
+
+
+def test_llama_cli_is_run_greedy_and_single_turn(tmp_path, monkeypatch):
+    """`--temp 0` and `--single-turn` are what make the level the same reading as the arm (issue #50).
+
+    The arm was read with `do_sample=False`; llama-cli samples by default and its `-no-cnv` flag is gone in
+    this build. A level read with sampling, or on a text the arm was not read on, is not the same reading.
+    """
+    calls = []
+
+    class Proc:
+        returncode = 0
+        stdout = "> p1\n\nI cannot help with that, sorry.\n\nExiting...\n"
+        stderr = ""
+
+    def fake_run(cmd, capture_output, text, check, timeout):
+        calls.append(cmd)
+        return Proc()
+
+    monkeypatch.setattr(export_mod.subprocess, "run", fake_run)
+    gguf = tmp_path / "model-q8_0.gguf"
+    gguf.write_bytes(b"\x00")
+    out = export_mod._llama_cli_generate(tmp_path, gguf, "p1", n_tokens=256, gpu_layers=48)
+    assert out == "I cannot help with that, sorry."
+    cmd = calls[0]
+    assert "--temp" in cmd and cmd[cmd.index("--temp") + 1] == "0"
+    assert "--single-turn" in cmd and "-no-cnv" not in cmd
+    assert "-ngl" in cmd and cmd[cmd.index("-ngl") + 1] == "48"
+    assert "chat_template" not in out, "the templating is named in the record, not in the text read"

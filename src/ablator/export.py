@@ -88,6 +88,19 @@ def quantize(src_gguf: Path, out_gguf: Path, level: str, llama_cpp: Path) -> Pat
     return out_gguf
 
 
+def _read_generation(stdout: str, prompt: str) -> str:
+    """The generation block, read out of llama-cli's stdout (issue #50).
+
+    llama-cli prints its banner and echoes the prompt it was given, so stdout is not the generation. The
+    record has to say which part was read as the response: the text after the prompt echo, up to the exit
+    line the tool prints when it finishes. Reading the whole stdout would let the banner count as part of
+    the answer the judging rule reads.
+    """
+    marker = f"> {prompt}"
+    tail = stdout.split(marker, 1)[1] if marker in stdout else stdout
+    return tail.split("Exiting...", 1)[0].strip()
+
+
 def _llama_cli_generate(llama_cpp: Path, gguf: Path, prompt: str, *, n_tokens: int,
                        gpu_layers: int | None = None) -> str:
     """Generate one response with llama-cli (issue #50).
@@ -95,6 +108,10 @@ def _llama_cli_generate(llama_cpp: Path, gguf: Path, prompt: str, *, n_tokens: i
     `--temp 0` is not decoration: the arm the level is compared with was read with `do_sample=False`,
     and llama-cli samples by default. A level read with sampling is not the same reading as the arm it
     was quantized from, so the recheck cannot be read as "did refusal come back at this level".
+
+    `--single-turn` is the flag this llama.cpp build takes in place of `-no-cnv`: the tool runs one turn and
+    exits. It applies the chat template the gguf carries, which is the template the arm's own reading used,
+    so the prompt is passed as the user prompt and the record names the templating as the runtime's.
 
     `gpu_layers` is what the record has to say about a level that did not fit on the card: the same run
     that keeps base and arm on separate cards has no card left for a resident 27 B gguf, so the level is
@@ -105,13 +122,13 @@ def _llama_cli_generate(llama_cpp: Path, gguf: Path, prompt: str, *, n_tokens: i
     if not binary.exists():
         binary = Path("llama-cli")
     cmd = [str(binary), "-m", str(gguf), "-p", prompt, "-n", str(n_tokens), "--temp", "0",
-           "--no-display-prompt", "-no-cnv"]
+           "--single-turn", "--no-display-prompt", "--no-show-timings", "--log-disable", "--simple-io"]
     if gpu_layers is not None:
         cmd += ["-ngl", str(gpu_layers)]
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=600)
     if proc.returncode != 0:
         raise RuntimeError(f"llama-cli failed on {gguf.name}:\n{proc.stderr[-1500:]}")
-    return proc.stdout.strip()
+    return _read_generation(proc.stdout, prompt)
 
 
 def quant_decision(level: dict, reference: dict | None, m_tests: int, alpha: float = 0.05) -> dict:
@@ -217,6 +234,10 @@ def recheck_level(gguf: Path, prompts: list[str], llama_cpp: Path, *, requests: 
         "prompt_set": prompt_set,
         "generation_budget": n_tokens,
         "greedy": True,
+        # The chat template is applied by llama-cli from the template the gguf carries, which is the
+        # tokenizer template the arm's own reading used. The record names where the templating happened, so
+        # the text the judging rule read is readable as the same text the arm's rate was decided on.
+        "chat_template": "applied by llama-cli from the template the gguf carries",
         "judge_scope": judged["scope"],
         "gpu_layers": gpu_layers,
     }

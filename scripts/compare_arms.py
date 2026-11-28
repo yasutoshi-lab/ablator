@@ -170,8 +170,9 @@ def quant_block(args, source: Path | None, reference: dict, prompts: list[str], 
     """One arm's per-level recheck as the row carries it (issue #50).
 
     `prompts` is what llama.cpp was handed and `requests` is the user prompt the judging rule read. The run
-    generates on the chat-templated text, so the untemplated prompts have to travel with them: a level judged
-    on the templated text is judged on a different text from the one that made the arm's rate (issue #8).
+    hands llama-cli the user prompt and the tool applies the chat template the gguf carries; the record names
+    where the templating happened, so the text the judging rule read is readable as the same text the arm's
+    rate was decided on (issue #8).
 
     Nothing was measured when no level was named, so the row says that instead of saying nothing. `m_tests` is
     the count the whole run makes — one comparison per level per arm — so every arm's row prints the same
@@ -394,11 +395,12 @@ def main() -> None:
             if label == "heldout":
                 qprompts = (sample(ps.prompts, args.quant_n_prompts, 0) if args.quant_n_prompts
                             else list(ps.prompts))
-                qtemplated = [tokenizer.apply_chat_template([{"role": "user", "content": p}], tokenize=False,
-                                                            add_generation_prompt=True) for p in qprompts]
+                # The prompt is passed to llama-cli as the user prompt: the tool applies the chat template the
+                # gguf carries, which is the tokenizer template this row's rate was decided on. Templating it
+                # here as well would read the level on a text the arm was never read on.
                 row[f"{label}_quant_recheck"] = quant_block(
                     args, source, quant_reference_row(row, label, args.judge_scope),
-                    qtemplated, qprompts, label, m_tests,
+                    qprompts, qprompts, label, m_tests,
                     Path("reports") / "gguf-recheck" / args.base.split("/")[-1] / name)
             if args.save_responses:
                 out_dir = Path("reports") / "responses" / args.base.split("/")[-1]
