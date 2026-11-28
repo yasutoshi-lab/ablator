@@ -119,6 +119,44 @@ def test_a_citation_to_a_longer_run_name_is_not_a_citation_of_its_prefix(tmp_pat
     assert cites_run("runs/m/arms-ours-seed0-a40_kl07", short) is False
 
 
+def test_a_recomputed_section_replaces_the_record_the_report_read_even_when_its_file_is_gone(tmp_path):
+    """The event carries the numbers the report read. A section file can be reclaimed while the event
+    survives, so recomputing the section writes a measurement that is not the one the report read."""
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    run = build_run(tmp_path / "runs" / "m" / "gate", {"manifest.yaml": "events: []\n"})
+    manifest = manifest_mod.load(run)
+    manifest_mod.append_event(run, manifest, "eval", arm="gate", generation_budget=64)
+    (reports / "compare-arms.md").write_text("記録: `runs/m/gate` の manifest\n", encoding="utf-8")
+    msg = check_overwrite(run, reports, "eval", "gate", writes=["eval/refusal.json"])
+    assert msg and "recorded eval measurement written for arm gate" in msg
+    # A resumed eval reads the section instead of recomputing it, so it writes nothing and replaces nothing.
+    assert check_overwrite(run, reports, "eval", "gate", writes=[]) is None
+    # A run that recorded nothing yet is not read as broken: the call writes the record instead of replacing
+    # it, and the measurement the report read is still the one on disk.
+    first = build_run(tmp_path / "runs" / "m" / "fresh", {"manifest.yaml": "events: []\n"})
+    (reports / "fresh.md").write_text("記録: `runs/m/fresh`\n", encoding="utf-8")
+    assert check_overwrite(first, reports, "eval", "gate", writes=["eval/refusal.json"]) is None
+
+
+def test_a_citation_under_a_custom_run_root_names_the_same_record(tmp_path):
+    """A sweep can point `--runs-root` at another directory, and its summary records the paths under that
+    name. A pattern that required the literal `runs/` prefix would not read those as citations, so a later
+    sweep could overwrite the cited records without the guard refusing it."""
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    run = build_run(tmp_path / "myruns" / "m" / "sweep-seed0", {"manifest.yaml": "events: []\n",
+                                                                 "eval/refusal.json": "{}"})
+    (reports / "sweep.md").write_text("記録: `myruns/m/sweep-seed0` の eval section\n", encoding="utf-8")
+    assert cited_paths("記録: `myruns/m/sweep-seed0` の eval section\n", run) == ["myruns/m/sweep-seed0"]
+    assert cites_run("myruns/m/sweep-seed0", run)
+    assert check_readback(run, reports) is None
+    assert check_cited(reports / "sweep.md", tmp_path, run) is None
+    assert check_overwrite(run, reports, "eval", "gate", writes=["eval/refusal.json"]) is not None
+    # The default layout is still read without a run dir to name it.
+    assert cited_paths("記録: `runs/m/gate`\n") == ["runs/m/gate"]
+
+
 def test_a_citation_inside_json_is_not_read_with_its_delimiter(tmp_path):
     """A machine-written card cites its record as a JSON string. Reading the closing quote or the comma as
     part of the path turns a record that is on disk into one that is missing."""

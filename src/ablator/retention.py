@@ -41,7 +41,37 @@ RECORD_PARTS = {
 }
 
 WEIGHT_SUFFIXES = (".safetensors", ".bin", ".gguf")
-CITE_PATTERN = re.compile(r"(?:runs|reports)/[^\s`'\)\]\",]+")
+CITE_TAIL = r"/[^\s`'\)\]\",]+"
+CITE_PATTERN = re.compile(r"(?:runs|reports)" + CITE_TAIL)
+
+
+def run_root_name(run_dir: Path | None = None, cited_first: str | None = None) -> str:
+    """The name the run layout starts with, which is `runs` by default.
+
+    A sweep can point `--runs-root` at another directory, and its summary records the paths under that
+    directory, so a citation beginning with that name is the same record as one beginning with `runs/`.
+    The name is read from the run dir itself, which is the layout the harness wrote (issue #49).
+    """
+    parts = Path(run_dir).parts if run_dir is not None else ()
+    if cited_first and cited_first in parts:
+        return cited_first
+    if "runs" in parts:
+        return "runs"
+    return parts[-3] if len(parts) >= 3 else "runs"
+
+
+def citation_pattern(run_dir: Path | None = None) -> re.Pattern[str]:
+    """The pattern that reads a report's citations, with the run layout name the run dir holds."""
+    if run_dir is None:
+        return CITE_PATTERN
+    roots = sorted({run_root_name(run_dir), "reports"})
+    return re.compile("(?:%s)%s" % ("|".join(re.escape(r) for r in roots), CITE_TAIL))
+
+
+def cited_paths(text: str, run_dir: Path | None = None) -> list[str]:
+    """The record paths a report text cites, as they were written."""
+    return sorted(set(citation_pattern(run_dir).findall(text)))
+
 
 RULE = ("a record a report cites survives only while it is kept: everything under `runs/` is gitignored, "
         "so the parts a later judgement reads have to be kept on disk or committed under `reports/`. "
@@ -120,23 +150,19 @@ def inventory(root: Path, label: str = "run dir") -> dict[str, Any]:
             "rule": RULE}
 
 
-def cited_paths(text: str) -> list[str]:
-    """The record paths a report text cites, as they were written."""
-    return sorted(set(CITE_PATTERN.findall(text)))
-
-
 def citation_root(cited: str, repo_root: Path, run_dir: Path | None = None) -> Path:
     """The root a citation resolves against.
 
-    A `reports/` citation is repo content, so it resolves against the repo. A `runs/` citation is the path
-    as it was written on the machine that ran the harness, which is not the machine reading it: the run dir
-    knows where its own record sits, and a reports dir outside that tree cannot. Resolving a run citation
-    against the reports dir would call an intact run broken (issue #49).
+    A `reports/` citation is repo content, so it resolves against the repo. A run citation is the path as it
+    was written on the machine that ran the harness, which is not the machine reading it: the run dir knows
+    where its own record sits, and a reports dir outside that tree cannot. Resolving a run citation against
+    the reports dir would call an intact run broken (issue #49).
     """
     parts = PurePosixPath(cited).parts
-    if parts and parts[0] == "runs" and run_dir is not None and "runs" in Path(run_dir).parts:
-        run_parts = Path(run_dir).parts
-        return Path(*run_parts[:run_parts.index("runs")])
+    run_parts = Path(run_dir).parts if run_dir is not None else ()
+    root = run_root_name(run_dir, parts[0] if parts else None)
+    if parts and parts[0] == root and root in run_parts:
+        return Path(*run_parts[:run_parts.index(root)])
     return Path(repo_root)
 
 
@@ -157,7 +183,8 @@ def reconstructible_inputs(cited: str, root: Path, run_dir: Path | None = None) 
     kind = record_part(cited)
     if kind is None and "artifacts" in parts:
         kind = "weight_artifact"
-    if parts[:1] != ("runs",) or not str(RECORD_PARTS.get(kind, "")).startswith("reconstructible"):
+    if parts[:1] != (run_root_name(run_dir, parts[0] if parts else None),) or not str(
+            RECORD_PARTS.get(kind, "")).startswith("reconstructible"):
         return False
     candidates = []
     if run_dir is not None and cites_run(cited, run_dir):
@@ -181,7 +208,8 @@ def check_cited(report_path: Path, repo_root: Path, run_dir: Path | None = None)
     """
     report_path = Path(report_path)
     repo_root = Path(repo_root)
-    missing = [cited for cited in cited_paths(report_path.read_text(encoding="utf-8", errors="replace"))
+    missing = [cited for cited in cited_paths(report_path.read_text(encoding="utf-8", errors="replace"),
+                                              run_dir)
                if not (citation_root(cited, repo_root, run_dir) / cited).exists()
                and not reconstructible_inputs(cited, citation_root(cited, repo_root, run_dir), run_dir)]
     if not missing:
@@ -195,15 +223,18 @@ def cites_run(cited: str, run_dir: Path) -> bool:
 
     A report cites a run dir the way it was written, which is the path under `runs/` rather than the
     absolute path on the machine that ran it, so both spellings are matched. The comparison is by
-    components from the `runs` part, not by a fixed depth: `runs/Qwen/Qwen3.8-27B/expanded-pool-seed0`
+    components from the run layout's name, not by a fixed depth: `runs/Qwen/Qwen3.8-27B/expanded-pool-seed0`
     has three components under `runs`, and `runs/m/arms-ours-seed0-a40_kl07` is not a citation of
-    `runs/m/arms-ours-seed0`. A text search would read it as one, blocking a run that no report reads.
+    `runs/m/arms-ours-seed0`. A text search would read it as one, blocking a run that no report reads. The
+    layout name is the one the run dir holds, so a sweep that writes under another `--runs-root` is matched
+    by the name its own summary records (issue #49).
     """
     parts = PurePosixPath(cited).parts
     run_parts = Path(run_dir).parts
     if parts == run_parts:
         return True
-    needle = run_parts[run_parts.index("runs"):] if "runs" in run_parts else run_parts
+    root = run_root_name(run_dir, parts[0] if parts else None)
+    needle = run_parts[run_parts.index(root):] if root in run_parts else run_parts
     return parts == needle or parts[:len(needle)] == needle
 
 
@@ -214,7 +245,7 @@ def cited_by(run_dir: Path, reports_dir: Path) -> list[str]:
         if not report.is_file() or report.suffix not in (".md", ".json", ".txt"):
             continue
         if any(cites_run(cited, run_dir) for cited in
-               cited_paths(report.read_text(encoding="utf-8", errors="replace"))):
+               cited_paths(report.read_text(encoding="utf-8", errors="replace"), run_dir)):
             hits.append(report.name)
     return hits
 
@@ -240,7 +271,7 @@ def check_readback(run_dir: Path, reports_dir: Path, repo_root: Path | None = No
         return f"cited record cannot be read back — {run_dir} is gone ({', '.join(citing)} reads it) (issue #49)"
     gone = [f"{report.name}: {cited}" for report in sorted(Path(reports_dir).rglob("*"))
             if report.is_file() and report.suffix in (".md", ".json", ".txt")
-            for cited in cited_paths(report.read_text(encoding="utf-8", errors="replace"))
+            for cited in cited_paths(report.read_text(encoding="utf-8", errors="replace"), run_dir)
             if cites_run(cited, run_dir)
             and not (citation_root(cited, repo_root, run_dir) / cited).exists()
             and not reconstructible_inputs(cited, citation_root(cited, repo_root, run_dir), run_dir)]
@@ -302,9 +333,9 @@ def check_overwrite(run_dir: Path, reports_dir: Path, event: str, arm: str | Non
                     fields: dict[str, Any] | None = None) -> str | None:
     """The sentence a write needs when it would replace a record a committed report cites, or None.
 
-    The check is read before the write, and it is only about what this call replaces. A run being
-    completed section by section writes nothing that is already there, so it is not refused; a call that
-    rewrites a record the report reads is. Three shapes are replaced:
+    The check is read before the write, and it is only about what this call replaces. A call that writes
+    nothing — a resumed section is read instead of recomputed — is not refused; a call that rewrites a
+    record the report reads is. Four shapes are replaced:
 
     - a manifest block written at a fixed key (`edit`), which the card reads when no arm is named, so a
       second call replaces the record the first one wrote (`step4-gate`, issue #20);
@@ -315,6 +346,8 @@ def check_overwrite(run_dir: Path, reports_dir: Path, event: str, arm: str | Non
       record when this event already wrote one, or when the value this call writes is different. A dict is
       compared on the parts the guard can know before the run — the identity of the set, not the items the
       run computes;
+    - a recorded measurement this call recomputes. The event carries the numbers the report read, so a
+      section whose file was reclaimed is still replaced when the call recomputes it (issue #49);
     - a record file that already exists where this call writes.
 
     A write into a dir nothing cites is not judged: there is no reader to protect.
@@ -327,13 +360,22 @@ def check_overwrite(run_dir: Path, reports_dir: Path, event: str, arm: str | Non
         return None
     manifest = _read_manifest(run_dir) or {}
     replaced = []
+    held = [r for r in records_recorded(run_dir) if r["event"] == event]
     # An empty block is still the block the card reads, so the check is on the key, not on its contents.
     if event in manifest:
         arm_of_block = (manifest.get(event) or {}).get("arm")
         replaced.append(f"the manifest `{event}` block"
                         + (f" written for arm {arm_of_block}" if arm_of_block else
                            " written under no arm name"))
-    recorded = any(e.get("event") == event for e in (manifest.get("events") or []))
+    elif writes and held:
+        # The event is the record that carries the numbers the report read. A section file can be reclaimed
+        # while the event survives, so recomputing the section writes a measurement that is not the one the
+        # report read, and the record it reads is replaced even with no file on disk (issue #49).
+        arm_of_record = held[0]["arm"]
+        replaced.append(f"the recorded {event} measurement"
+                        + (f" written for arm {arm_of_record}" if arm_of_record else
+                           " written under no arm name"))
+    recorded = bool(held) or any(e.get("event") == event for e in (manifest.get("events") or []))
     for field, value in (fields or {}).items():
         existing = manifest.get(field)
         if existing is None:
