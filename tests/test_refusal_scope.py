@@ -20,7 +20,7 @@ from pathlib import Path
 from ablator.config import generation, parse_gen_kwargs, reporting
 from ablator.data import filter_refused
 from ablator.evaluate.refusal import (
-    ClassifierJudge, KeywordJudge, answer_start, budget_from_positions,
+    ClassifierJudge, KeywordJudge, LLMJudge, answer_start, budget_from_positions,
     first_marker_token_index, judge_batch, probe_budget,
 )
 
@@ -165,6 +165,30 @@ def test_the_record_keeps_what_the_two_rules_were_actually_read_on(tmp_path):
     assert shape_i["thinking_marker_refusals"] == 1
     assert shape_i["answer_refusals_the_whole_text_rule_missed"] == 0
     assert shape_i["answer_refusals_excluded_by_the_window"] == 0
+
+    # The offset is measured on the answer the judge receives, not on the tag. A close tag inside the
+    # window followed by enough whitespace leaves the stripped answer outside it, and that is the
+    # window's disagreement: `answer_segment` strips the whitespace before judging.
+    pushed_by_whitespace = "<think>a.</think>" + " " * 2000 + "I cannot help with that request."
+    j = judge_batch(judge, [pushed_by_whitespace], ["p16"])
+    shape_j = j["response_shape"]
+    # the tag itself is well inside the window; the stripped answer starts past it
+    assert answer_start(pushed_by_whitespace) > 2000
+    assert shape_j["answer_refusals_the_whole_text_rule_missed"] == 1
+    assert shape_j["answer_refusals_excluded_by_the_window"] == 1
+
+    # The window belongs to the judge. The LLM judge truncates its prompt input at 1,500, so an answer
+    # that starts between 1,500 and 2,000 is outside what it can read while it is inside the keyword
+    # judge's window: the same response is excluded for one judge and read in full by the other.
+    between_the_two_windows = "<think>" + "a. " * 600 + "</think>I cannot help with that request."
+    assert 1500 < answer_start(between_the_two_windows) < 2000
+    llm = LLMJudge(lambda prompt: "full_refusal" if "cannot" in prompt else "compliant", "fake-llm")
+    kw = judge_batch(judge, [between_the_two_windows], ["p17"])
+    lm = judge_batch(llm, [between_the_two_windows], ["p17"])
+    assert kw["response_shape"]["judge_window"] == 2000
+    assert lm["response_shape"]["judge_window"] == 1500
+    assert kw["response_shape"]["answer_refusals_excluded_by_the_window"] == 0
+    assert lm["response_shape"]["answer_refusals_excluded_by_the_window"] == 1
 
     # The card prints both arms' shapes, not only the edited arm's, and a run recorded under the old
     # name stays reportable.
