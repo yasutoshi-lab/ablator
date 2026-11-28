@@ -210,6 +210,11 @@ def build_parser() -> argparse.ArgumentParser:
                          "base's own scoring of the same items")
     ap.add_argument("--seed", type=int, default=0, help="the seed the bootstrap interval is read from")
     ap.add_argument("--n-resamples", type=int, default=2000)
+    ap.add_argument("--stability-record", default=None,
+                    help="a split-half stability record written by scripts/capability_stability.py. Its "
+                         "decided K is recorded next to the rank this curve ran on (issue #44). The "
+                         "record pairs the two: it cannot say the rank is wrong, and it cannot say what "
+                         "the components past the decided core are.")
     ap.add_argument("--out", required=True)
     return ap
 
@@ -262,6 +267,40 @@ def main(argv=None) -> int:
     direction_record = {"path": str(direction_file),
                         "sha256": hashlib.sha256(direction_file.read_bytes()).hexdigest(),
                         "rank": int(basis.shape[0]) if basis.dim() == 2 else 1}
+    # The rank this curve ran on, next to the K the split-half rule decided (issue #44). The two are
+    # measurements of different objects: this rank is the width of the edit basis, the decided K is the
+    # alignment of two halves of the anchor pool. The record pairs them and does not judge the run — being
+    # past the core is a fact about the setting, and the rule cannot say what the components past it are.
+    if args.stability_record:
+        rec = json.loads(Path(args.stability_record).read_text(encoding="utf-8"))
+        decision = rec.get("decision") or {}
+        decided_k = decision.get("decided_k")
+        direction_record["decided_k"] = decided_k
+        direction_record["rank_over_decided_k"] = bool(decided_k is not None
+                                                        and direction_record["rank"] > decided_k)
+        direction_record["stability_record"] = {"source": str(args.stability_record),
+                                                "model": rec.get("model"), "pool": rec.get("pool"),
+                                                "layer": rec.get("layer"),
+                                                "components": rec.get("components"),
+                                                "threshold": decision.get("threshold"),
+                                                "min_splits": decision.get("min_splits"),
+                                                "splits_used": decision.get("splits_used"),
+                                                # An older record reports the pairs, not a decision.
+                                                "shape": ("splits + decision" if decision
+                                                        else "pairs only, no decision recorded")}
+        # The energy per component is recorded on the subspace the rule was read on, which is the anchor,
+        # not the edit basis this curve applies. Keeping the name apart is what keeps the two from being
+        # read as the same components (issue #44).
+        direction_record["anchor_component_energy_share"] = rec.get("component_energy_share")
+        direction_record["anchor_energy_share_within_decided_k"] = (
+            round(sum(rec["component_energy_share"][:decision["decided_k"]]), 6)
+            if decision.get("decided_k") is not None and rec.get("component_energy_share") else None)
+        print(f"rank {direction_record['rank']} recorded next to the decided K "
+              f"{direction_record['decided_k']} (issue #44): the rank is this curve's edit basis, the K "
+              f"is the alignment of two halves of the anchor pool"
+              + (", so the curve ran past that K" if direction_record["rank_over_decided_k"] else "")
+              + f"; anchor energy share: {direction_record.get('anchor_component_energy_share')}",
+              flush=True)
     if basis.dim() == 1:
         basis = basis.unsqueeze(0)
     basis = (basis / basis.norm(dim=-1, keepdim=True)).double()

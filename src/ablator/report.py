@@ -218,6 +218,43 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
             sel_lines.append(f"- {name} selection: not decidable (gap {d.get('gap')} <= corrected "
                              f"floor {d.get('floor')} on n={d.get('n')}, m={d.get('m_tests')}, "
                              f"threshold {d.get('threshold')}); decided by the tie-break (issue #18)")
+    if edit.get("rank_against_decided_k"):
+        # The rank the run ran on and the K the split-half rule decided, printed together (issue #44). The
+        # card does not judge the run against the rule: the two numbers come from different objects, and
+        # being past that K is a fact about the setting. The rows listed are the edit basis's rows by
+        # number, which the rule does not say are the components it measured.
+        sc = edit["rank_against_decided_k"]
+        prov = edit.get("stability_record") or {}
+        row = (f"- rank {sc.get('rank_used')} (issue #44): the run ran on rank {sc.get('rank_used')} "
+               f"on the edit basis"
+               # The stage this block describes, so the card's energy numbers — which can come from another
+               # stage — are not read as this stage's (issue #44).
+               + (f" ({sc.get('stage')})" if sc.get("stage") else ""))
+        if sc.get("decided_k") is None:
+            # The row shares alone make this block, but there is no decision to pair them with. Printing a
+            # decision here would present an unmeasured rule as a result (issue #44).
+            row += f"; no decision to pair them with ({prov.get('reason') or 'no stability record was read'})"
+        else:
+            row += (f"; the rule decided {sc.get('decided_k')} on {prov.get('splits_used')} splits of "
+                    f"`{prov.get('pool')}` (threshold {prov.get('threshold')}, record `{prov.get('source')}`)")
+            if sc.get("rank_over_decided_k"):
+                row += "; the rank is past that K — recorded as the setting, not as a rule failed"
+        if sc.get("row_offset"):
+            # The run projected onto a slice of the stored basis, so its rows keep their numbers there.
+            row += f"; this stage's rows in the stored basis: {sc.get('rows_by_number')}"
+        row += (f"; energy share by row number, measured on the samples the basis was built from: "
+                f"{sc.get('energy_share_by_component')}")
+        if sc.get("energy_share_unmeasured_rows"):
+            # A row in the basis that the share was never measured on. Renormalizing the measured rows
+            # would read as the whole removal falling on them (issue #44).
+            row += f"; rows {sc.get('energy_share_unmeasured_rows')} were not measured there"
+        if sc.get("decided_k") is not None:
+            row += f" (within the first {sc.get('decided_k')} rows " \
+                   f"{sc.get('energy_share_within_first_k_rows')})"
+        if sc.get("rule"):
+            row += f"; rule the run ran under: {sc['rule']} (applied {edit.get('rank_rule_applied')}, "
+            row += f"scope: {edit.get('rank_rule_scope')})"
+        sel_lines.append(row)
     lines = [
         f"# {manifest.get('model', 'model')} — ablator {manifest.get('config', '')}"
         + (f" (arm `{arm}`)" if arm else ""),
@@ -239,7 +276,24 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
         # produced it reads as an optimization the run did not perform (issue #10).
         f"- objective: `{edit.get('objective', 'point_estimate')}` "
         f"(energy budget `{edit.get('energy_budget')}`, energy at the choice "
-        f"`{edit.get('energy_at_choice')}`)",
+        f"`{edit.get('energy_at_choice')}`)"
+        # The choice's energy read per component (issue #44): printed only when the run recorded the
+        # breakdown, so a card that shows a single number is not read as having split it. The breakdown is
+        # read on the edited weights, which is a different object from the activation share above, and it is
+        # the piece the projection removes per row — under `pre`/`full` the edit also moves a weight by a
+        # term no basis row accounts for, so the row list is not the whole change (issue #44).
+        + (f", split per row number `{edit.get('energy_at_choice_by_component')}` "
+           f"(the piece the projection removes per row, read on the edited weights"
+           # A taxonomy run reports stage 2's energy while the rank block above is stage 1's, so the card
+           # names the stage and the rows these numbers belong to (issue #44).
+           + (f", from the `{edit.get('energy_at_choice_stage')}` choice on rows "
+              f"`{edit.get('energy_at_choice_rows')}`" if edit.get("energy_at_choice_stage") else "")
+           + f", within the first decided K rows "
+           f"`{edit.get('energy_at_choice_within_first_k_rows')}`, issue #44)"
+           # Which parts of the removal the breakdown cannot place, so a partial list is read as partial.
+           + (f" — {edit.get('energy_at_choice_by_component_note')}"
+              if edit.get("energy_at_choice_by_component_note") else "")
+           if edit.get("energy_at_choice_by_component") else ""),
         # Which sampler picked the alphas. The same trial list reads as a bisection under binary and
         # as draws from a density under TPE, so the card has to say which it is (issue #5).
         f"- search sampler: `{edit.get('search_sampler', 'binary')}`"

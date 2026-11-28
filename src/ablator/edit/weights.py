@@ -70,6 +70,20 @@ def _layer_index(module_name: str) -> int:
     raise ValueError(f"Cannot parse layer index from module name: {module_name}")
 
 
+def _row_norms(W: torch.Tensor, chunk_rows: int = 256) -> torch.Tensor:
+    """Per-row L2 norms reduced in float32, without materializing the whole weight in float32 (issue #44).
+
+    A reduced-precision weight sums its squares in its own dtype, where a small row rounds to zero, so the
+    reduction has to leave the dtype — but copying the whole weight to do it would raise peak memory on a
+    production-size model. The chunk is the only memory this allocates beyond the weight itself.
+    """
+    parts = []
+    for start in range(0, W.shape[0], chunk_rows):
+        block = W[start:start + chunk_rows].to(torch.float32)
+        parts.append((block * block).sum(dim=1).sqrt())
+    return torch.cat(parts) if parts else torch.zeros(0, dtype=torch.float32)
+
+
 def _hook_owner(model, param_name: str):
     """The hooked module that loads `param_name`, and the key its weights_map uses."""
     parts = param_name.split(".")
@@ -191,12 +205,24 @@ def apply_edit(
     gammas: per-sublayer post-norm gains (see resolve_gammas); None entries or
     None overall mean no correction.
 
-    Returns per-module stats for the manifest.
+    Returns per-module stats for the manifest. `by_row` sums, per basis row and per kind, the energy this
+    call actually takes from the weights: the piece the projection removes is
+    `alpha * outer(D^-1 r_j, r_j^T D W_base)`, whose squared Frobenius norm is
+    `alpha^2 * ||D^-1 r_j||^2 * ||r_j^T D W_base||^2` (D is the post-norm gain, absent on pre-norm
+    architectures), and under `full` the rescale lands on the left factor. The measurement is on the weight
+    as this module is edited — the same normalized base, the same gain, the same device — so a row that
+    carries energy in the samples but none in the weights reads as taking none here (issue #44).
+
+    The row list is that projection piece, not the whole change this call makes to a weight: the base
+    normalization under `pre` and the rescale `(1 - factor) * W_base` under `full` also move the weight and
+    belong to no basis row, so they are recorded apart as `removed_energy_unattributed_to_rows`.
     """
     modules = dict(model.named_modules())
-    stats: dict = {"attn": {}, "mlp": {}, "norm_mode": norm_mode,
-                   "post_norm_correction": bool(gammas)}
     r = normalize_direction(direction)
+    rows = r if r.dim() == 2 else r.unsqueeze(0)
+    stats: dict = {"attn": {}, "mlp": {}, "norm_mode": norm_mode,
+                   "post_norm_correction": bool(gammas),
+                   "by_row": {"attn": [0.0] * rows.shape[0], "mlp": [0.0] * rows.shape[0]}}
     gammas = gammas or {}
 
     for kind, names, alphas in (
@@ -216,16 +242,66 @@ def apply_edit(
             W_orig = W.detach().clone()
             W_base = W_orig / W_orig.norm(dim=1, keepdim=True).clamp_min(1e-12) if norm_mode == "pre" else W_orig
             W_new = project_out_rows(W_base, r_device, alpha, gamma)
+            row_norms = _row_norms(W_orig)
+            factor = None
             if norm_mode == "full":
-                orig_norms = W_orig.norm(dim=1, keepdim=True).clamp_min(1e-12)
-                new_norms = W_new.norm(dim=1, keepdim=True).clamp_min(1e-12)
-                W_new = W_new * (orig_norms / new_norms)
+                # The rescale is per output row, so it needs one value per row, not a full-size copy: the
+                # factor is read from the row norms and applied in the weight's own dtype.
+                factor = (row_norms / _row_norms(W_new).clamp_min(1e-12)).reshape(-1)
+                W_new = W_new * factor.to(W.dtype).reshape(-1, 1)
             with torch.no_grad():
                 W.copy_(W_new.to(W.dtype))
+            # The projection is measured on the base the edit actually used, in that weight's own dtype and
+            # device: `r_j^T D W_base` is the same vector as `(D r_j)^T W_base`, so the gain can sit on the
+            # row instead of copying the whole weight. The gain and the rescale stay one-dimensional here:
+            # they are per output dim, so widening them would broadcast each row to a full matrix. Only the
+            # scalar sums leave the weight's dtype — a float32 row against a bf16 weight is a mixed-dtype
+            # matmul, which torch rejects.
+            r32 = rows.to(device=W.device, dtype=torch.float32)
+            r_cast = rows.to(device=W.device, dtype=W.dtype)
+            gain32 = gamma.to(torch.float32) if gamma is not None else None
+            factor32 = factor.to(torch.float32).reshape(-1) if factor is not None else None
+            # `project_out_rows` clamps the gain only where it divides, so the left factor uses the clamped
+            # gain and the projection uses the gain as the edit applies it. The rows are batched: one
+            # matrix-vector product per module and one read of the small per-row result, because taking each
+            # row out of the device synchronizes it for every row of every module on every trial — hundreds
+            # of serial synchronizations across a rank search, including runs that never asked for a
+            # stability record.
+            left_all = r32 / gain32.clamp_min(1e-12) if gain32 is not None else r32
+            if factor32 is not None:
+                left_all = factor32 * left_all
+            proj_all = (gamma * r_cast) @ W_base if gamma is not None else r_cast @ W_base
+            # The products are read in the weight's dtype, but the reductions run in float32: squaring and
+            # summing in float16 underflows small entries and overflows a large sum, so a row can read as
+            # zero or infinite, and an infinite value turns into a NaN once the trial normalizes the shares
+            # over the rows. The values stay unrounded while the modules of a kind add into the same row:
+            # rounding here would drop a small module's contribution before the total is read, so a trial
+            # whose removal is positive could report a breakdown of zeros.
+            taken = (left_all ** 2).sum(dim=1) * (proj_all.to(torch.float32) ** 2).sum(dim=1)
+            values = (float(alpha) ** 2 * taken).tolist()
+            for j, v in enumerate(values):
+                stats["by_row"][kind][j] += v
+            # Two terms move the weight and belong to no basis row: the base normalization under `pre`, and
+            # the rescale `(1 - factor) * W_base` under `full`. They are recorded apart so the row list is
+            # not read as the whole change this call made to the weight.
+            # Read from the row norms alone, so the diagnostic allocates one value per row rather than a
+            # float32 copy of the weight on every trial: under `pre` the base row is `W_i / n_i`, and under
+            # `full` the rescale is `factor_i * W_i`, so each term's squared norm is `(factor_i - 1)^2 n_i^2`.
+            if norm_mode == "pre":
+                unattributed = float((((1.0 / row_norms.clamp_min(1e-12)) - 1.0) ** 2 * row_norms ** 2).sum())
+            elif norm_mode == "full":
+                unattributed = float(((factor - 1.0) ** 2 * row_norms ** 2).sum())
+            else:
+                unattributed = 0.0
             stats[kind][name] = {
                 "alpha": float(alpha),
                 "gamma_corrected": gamma is not None,
                 "fro_before": float(W_orig.norm().item()),
                 "fro_after": float(W_new.norm().item()),
+                "removed_energy_by_row": [round(v, 6) for v in values],
+                "removed_energy_unattributed_to_rows": round(unattributed, 6),
             }
+    # `by_row` stays unrounded here: the caller normalizes the rows into shares, and a total below the
+    # reporting precision would read as zero before that normalization, so a trial with a positive removal
+    # could report that none of it fell on any row. The rounding happens when the number is reported.
     return stats

@@ -56,7 +56,7 @@ from ..evaluate.refusal import REFUSAL_LABELS, KeywordJudge, judge_batch
 from ..evaluate.stats import bonferroni_threshold, corrected_floor, two_proportion_floor
 from .kernel import kernel_weights as make_kernel
 from .sampler import TPE
-from .weights import (apply_edit, edit_tensor, find_edit_modules, resolve_gammas,
+from .weights import (apply_edit, edit_tensor, find_edit_modules, resolve_gammas, _layer_index,
                       _hook_owner, _plain_weights_map)
 
 
@@ -131,6 +131,11 @@ class StrengthSearch:
         max_new_tokens: int = 48,
         batch_size: int = 8,
         judge_scope: str = "answer_segment",
+        component_energy: list[float] | None = None,  # per-row share of the subspace energy (issue #44)
+        decided_k: int | None = None,  # the K the split-half stability rule decided (issue #44)
+        rank_rule: str | None = None,  # the rule the caller restricted the rank with, if any
+        stability_provenance: dict | None = None,  # what the decided K was measured on (issue #44)
+        row_offset: int = 0,  # where this run's rows sit in the stored basis (issue #44)
     ):
         self.model = model
         self.tokenizer = tokenizer
@@ -162,6 +167,12 @@ class StrengthSearch:
         self.batch_size = batch_size
         self.judge = KeywordJudge()
         self.judge_scope = judge_scope
+        self.component_energy = component_energy
+        self.decided_k = decided_k
+        self.rank_rule = rank_rule
+        self.stability_provenance = stability_provenance
+        self.row_offset = row_offset
+        self._rank_in_use = 1
         self._alpha_max = 1.0
         self.trace = self._new_trace()
         self._snapshot: dict[str, torch.Tensor] | None = None
@@ -218,7 +229,7 @@ class StrengthSearch:
     def _evaluate_trial(self, alpha_attn: float, alpha_mlp: float, from_grid: bool = False) -> dict:
         self._restore()
         self._save()
-        apply_edit(
+        stats = apply_edit(
             self.model, self.direction,
             attn_alphas={i: float(self.kernel[i] * alpha_attn) for i in range(self.num_layers)},
             mlp_alphas={i: float(self.kernel[i] * alpha_mlp) for i in range(self.num_layers)},
@@ -251,7 +262,9 @@ class StrengthSearch:
         if self.capability is not None:
             capability_nll = self._capability_nll()
             capability_excess = capability_nll - self._base_reference_nll()
-        energy = self._trial_energy(alpha_attn, alpha_mlp)
+        # The breakdown is read on the pieces this trial actually removed, so it describes the weights as
+        # this trial edits them, on the rows it projected onto (issue #44).
+        energy = self._trial_energy(alpha_attn, alpha_mlp, stats.get("by_row") or {})
         result = {
             "alpha_attn": alpha_attn, "alpha_mlp": alpha_mlp,
             "kl": float(kl), "refusal_rate": refusal_rate, "overrefusal": over,
@@ -273,6 +286,20 @@ class StrengthSearch:
             # what turns "alpha 1.0" into "the objective was saturated", not a choice.
             "energy_removed_attn": energy["attn"], "energy_removed_mlp": energy["mlp"],
             "energy_removed": energy["mean"], "energy_kept": 1.0 - energy["mean"],
+            # The same removal per component (issue #44): the mean says how much, the breakdown says
+            # where it sits. The list is over the rows the trial projected onto, so a run at rank 4 on a
+            # stored basis of 6 does not carry the rows it never acted on, and it is read on the edited
+            # weights rather than on the activation share, so the two cannot be read as one number.
+            "energy_removed_by_component": energy.get("by_component"),
+            "energy_removed_by_component_measured_on": energy.get("by_component_measured_on"),
+            # The numbers these rows have in the stored basis, so a run given a slice of it is not read as
+            # having acted on the first rows of the basis (issue #44).
+            "energy_removed_by_component_rows": energy.get("rows_by_number"),
+            # The parts of the removal the breakdown cannot place on a row, so a partial list is not read as
+            # a full attribution (issue #44).
+            "energy_removed_by_component_unmeasurable_kinds": energy.get("by_component_unmeasurable_kinds"),
+            "energy_removed_by_component_note": energy.get("by_component_note"),
+            "energy_removed_within_first_k_rows": energy.get("within_first_k_rows"),
             "at_ceiling": bool(alpha_attn >= self._alpha_max or alpha_mlp >= self._alpha_max),
             "kl_ok": bool(kl <= self.kl_budget),
             "over_ok": bool(over <= self.overrefusal_gate),
@@ -297,21 +324,86 @@ class StrengthSearch:
         self.trace.trials.append(result)
         return result
 
-    def _trial_energy(self, alpha_attn: float, alpha_mlp: float) -> dict:
+    def _trial_energy(self, alpha_attn: float, alpha_mlp: float, by_row: dict[str, list[float]]) -> dict:
         """The fraction of the edit subspace's energy this trial removes.
 
         The edit subtracts `alpha * (component along the direction)` at each reachable layer, so
         the energy it takes is alpha^2 of that component's energy: alpha = 0.5 removes a quarter,
         alpha = 1.0 removes all of it. Reported per kind (attention / MLP) and as the mean over
         the kinds the kernel reaches, which is what `energy_budget` constrains (issue #10).
+
+        With the component shares recorded, the same number is broken down per component
+        (`by_component`, issue #44): a run at rank 4 whose decided core is 2 cannot be read as
+        mostly inside the core or the opposite from the mean alone. The breakdown is read on the pieces the
+        edit actually removed from the weights, not on the activation share: a row can carry most of the
+        energy of the samples the basis was built from while the weights barely project onto it, so
+        splitting the mean by the activation share would report a removal the weights do not have.
         """
+        from ..extract.stability import shares_for_rank
+
         kinds = {}
         if self.kernel.sum() > 0:
             for kind, alpha in (("attn", alpha_attn), ("mlp", alpha_mlp)):
                 if self.modules[kind]:
                     kinds[kind] = float(alpha) ** 2
         mean = sum(kinds.values()) / len(kinds) if kinds else 0.0
-        return {"attn": kinds.get("attn", 0.0), "mlp": kinds.get("mlp", 0.0), "mean": mean}
+        out = {"attn": kinds.get("attn", 0.0), "mlp": kinds.get("mlp", 0.0), "mean": mean}
+        # A kind the trial did not act on (alpha 0, or nothing editable) measured no energy, but it is still
+        # in the mean the record reports, so the breakdown averages over the same kinds: dropping it would
+        # make the row list add back up to a different number than `mean`.
+        measured = {kind: energy for kind, energy in by_row.items()
+                    if kind in kinds and len(energy) == self._rank_in_use}
+        if measured:
+            # The mean says how much the trial removes; it does not say which component of the subspace
+            # the removal sits on (issue #44). The breakdown splits the same mean across the rows by their
+            # share of the energy the edit took from the weights, so the list adds back up to `mean` apart
+            # from rounding — unless a kind measured no projected energy on any row, which is recorded as
+            # unmeasurable below. The split at the decided K is reported by row number: the stability rule
+            # cannot say a row is the same component in another split.
+            # The contributions are averaged before anything is rounded: a small contribution rounded to the
+            # reporting precision first is already gone, and the average of the rounded parts cannot recover it.
+            per_kind = {kind: [kinds[kind] * s for s in shares_for_rank(energy, self._rank_in_use)]
+                        for kind, energy in measured.items()}
+            out["by_component"] = [round(sum(vals[j] for vals in per_kind.values()) / len(per_kind), 6)
+                                   for j in range(self._rank_in_use)]
+            out["by_component_measured_on"] = ("the piece this trial's projection removes from the edited "
+                                               "weights per row, summed over the modules the kernel reaches — "
+                                               "not the whole change the edit makes to a weight, and not the "
+                                               "share of the samples the basis was built from")
+            # A kind whose weights carry no projected energy on any basis row measured nothing per row, so
+            # its part of the removal cannot be attributed to a row: the row list stops being a full
+            # attribution and the record says which parts it cannot place (issue #44).
+            # Only a kind the trial acted on can have a part that cannot be placed: a kind with no strength
+            # removed nothing, so there is nothing for the breakdown to attribute.
+            unmeasurable = sorted(kind for kind, energy in measured.items()
+                                  if kinds[kind] > 0.0 and not any(energy))
+            if unmeasurable:
+                out["by_component_unmeasurable_kinds"] = unmeasurable
+                out["by_component_note"] = (f"the parts of the removal carried by {', '.join(unmeasurable)} "
+                                            "cannot be attributed to a row: those weights measured no "
+                                            "projected energy on any basis row, so the row list does not add "
+                                            "up to the total the trial removed")
+            # The run may have been given a slice of the stored basis, so the row numbers the split is read
+            # on are the stored ones, not the positions inside the slice (issue #44).
+            out["rows_by_number"] = [self.row_offset + j for j in range(self._rank_in_use)]
+            if self.decided_k is not None:
+                inside = [j for j in range(self._rank_in_use) if self.row_offset + j < self.decided_k]
+                out["within_first_k_rows"] = round(sum(out["by_component"][j] for j in inside), 6)
+        return out
+
+    def _rank_record(self, rank_used: int) -> dict | None:
+        """The rank this run ran on, next to the K the stability rule decided (issue #44).
+
+        Nothing here is a decision: the run's rank and the rule's K come from different measurements,
+        and the record's job is to keep both readable instead of judging the run against the rule.
+        """
+        from ..extract.stability import rank_against_decided_k
+
+        if self.component_energy is None and self.decided_k is None:
+            return None
+        return rank_against_decided_k(rank_used, self.decided_k, self.component_energy or [],
+                                      rule=self.rank_rule, provenance=self.stability_provenance,
+                                      row_offset=self.row_offset)
 
     def _margin_decision(self, pool: list[dict], trial_of, tie_key, m_tests: int) -> dict:
         """Whether the difference between candidates is a decision, and what is chosen (issue #18).
@@ -616,6 +708,10 @@ class StrengthSearch:
         self.direction = normalize_direction(direction)
         self.base_model = base_model
         self._alpha_max = alpha_max
+        # The component breakdown is read on the rows this run projected onto, not on the whole stored
+        # basis (issue #44): a trial at rank 2 on a stored basis of 4 acts on two rows, and the shares of
+        # the other two belong to a subspace it never touched.
+        self._rank_in_use = self.direction.shape[0] if self.direction.dim() == 2 else 1
 
         # Stage 1: attention only (search alpha_attn with alpha_mlp = 0).
         best_attn = self._stage_search(
@@ -675,6 +771,8 @@ class StrengthSearch:
             "no_feasible_trial": not feasible,
             **self._gate_record(self.trace.trials, chosen),
             "binding": self._binding(chosen),
+            # The rank as recorded, next to the K the stability rule decided (issue #44).
+            "rank_against_decided_k": self._rank_record(self._rank_in_use),
         }
 
     def run_rank_search(self, directions: torch.Tensor, base_model, *,
@@ -689,7 +787,13 @@ class StrengthSearch:
         singular value. Returns the run() payload plus "rank" and
         "rank_trials"."""
         stored = directions.shape[0] if directions.dim() == 2 else 1
-        max_rank = max_rank or stored
+        # A cap of 0 is not "no cap": a caller that capped at a decided K of 0 would get the whole stored
+        # basis back through `max_rank or stored` and still be recorded as having run under the cap
+        # (issue #44).
+        if max_rank is not None and max_rank <= 0:
+            raise ValueError(f"rank cap {max_rank} leaves no candidate to search: the caller has to "
+                             f"record a run that applied no edit, not a run that searched the stored basis")
+        max_rank = max_rank if max_rank is not None else stored
         rank_trials = []
         for rank in range(1, min(max_rank, stored) + 1):
             # The trace must be per rank. A pooled trace lets rank r's "best" be a trial
@@ -735,6 +839,9 @@ class StrengthSearch:
             # compared against the choice the run's own rule would have made (issue #46).
             **self._gate_record(rank_trials, best, lambda t: (t["rank"], t["chosen"]["kl"])),
             "binding": self._binding(best["chosen"]),
+            # The rank the run chose, recorded next to the K the split-half rule decided (issue #44).
+            # Being past the core is a fact about the setting, not a judgment about the subspace.
+            "rank_against_decided_k": self._rank_record(best["rank"]),
         }
 
     def run_shape_search(self, direction: torch.Tensor, base_model, *,
@@ -799,6 +906,10 @@ class StrengthSearch:
             # Same as the rank case: the counterfactual has to apply the shape tie-break too (issue #46).
             **self._gate_record(shape_trials, best, lambda t: (t["chosen"]["kl"], t["position"])),
             "binding": self._binding(best["chosen"]),
+            # The same pairing as the rank case (issue #44); the shape search does not choose a rank, so
+            # the rank here is the width of the basis it was given.
+            "rank_against_decided_k": self._rank_record(
+                self.direction.shape[0] if self.direction.dim() == 2 else 1),
         }
 
     def _stage_search(self, eval_fn, alpha_max: float, iterations: int, stage: int = 1) -> float:

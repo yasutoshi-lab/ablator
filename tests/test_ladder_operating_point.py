@@ -329,3 +329,53 @@ def test_ladder_refuses_a_strength_it_would_not_apply(tmp_path):
         lo.main(["--base", str(tmp_path), "--direction", str(tmp_path / "d.safetensors"),
                  "--strengths", "-0.5,1.0", "--degeneration-gate", "0.02",
                  "--device", "cpu", "--out", str(tmp_path / "ladder.json")])
+
+
+def test_the_ladder_records_the_rank_next_to_the_decided_k(tiny_model_and_tokenizer, tmp_path,
+                                                            monkeypatch):
+    """issue #44: the rank the curve ran on and the K the split-half rule decided are recorded together,
+    as facts about the setting. Being past the core is not a rule the run failed, and the component share
+    the stability record carries is the anchor subspace's, not the edit basis this curve applies."""
+
+    def fake_measure(model, tokenizer, judge, prompts, budget):
+        return {"n": 5, "judged_n_answer_segment": 5, "answer_segment_missing": 0,
+                "refusal_whole_text": 0.0, "refusal_answer_segment": 0.0, "budget": budget,
+                "generation_path": "fake", "responses": ["a normal answer"] * 5,
+                "labels_whole_text": [False] * 5, "labels_answer_segment": [False] * 5}
+
+    monkeypatch.setattr(lo, "measure", fake_measure)
+    base_common = ["--base", str(tiny_model_and_tokenizer), "--heldout", "pool_en", "--n", "5",
+                   "--budget", "8", "--degeneration-gate", "0.02", "--device", "cpu"]
+
+    direction = tmp_path / "direction.safetensors"
+    save_file({"direction": torch.ones(3, 32, dtype=torch.float64)}, str(direction))
+    stability = tmp_path / "stability.json"
+    stability.write_text(json.dumps({"model": "m", "pool": "pool_gsm8k_n100", "layer": 38,
+                                     "components": 3, "component_energy_share": [0.6, 0.25, 0.15],
+                                     "decision": {"threshold": 0.85, "min_splits": 2, "decided_k": 2,
+                                                  "splits_used": 3}}), encoding="utf-8")
+
+    out = tmp_path / "ladder.json"
+    assert lo.main(base_common + ["--strengths", "1.0", "--direction", str(direction),
+                                  "--stability-record", str(stability), "--out", str(out)]) == 0
+    d = json.loads(out.read_text(encoding="utf-8"))["direction"]
+    assert d["rank"] == 3 and d["decided_k"] == 2 and d["rank_over_decided_k"] is True
+    # The pairing keeps the measurement it came from, so the record does not read as one number.
+    assert d["stability_record"]["pool"] == "pool_gsm8k_n100"
+    assert d["stability_record"]["threshold"] == 0.85 and d["stability_record"]["splits_used"] == 3
+    # Named as the anchor's share: the rule measures the anchor's subspace, and the curve applies the
+    # edit basis, whose components are not the ones the rule compared.
+    assert d["anchor_component_energy_share"] == [0.6, 0.25, 0.15]
+    assert d["anchor_energy_share_within_decided_k"] == 0.85
+
+    # A record that carries no decision is recorded as such: the rank cannot be called past a core the
+    # rule never decided.
+    legacy = tmp_path / "legacy.json"
+    legacy.write_text(json.dumps({"model": "m", "pool": "p", "layer": 38, "components": 3,
+                                  "pairs": {"half_a_vs_half_b": {}}}), encoding="utf-8")
+    out2 = tmp_path / "ladder2.json"
+    assert lo.main(base_common + ["--strengths", "1.0", "--direction", str(direction),
+                                  "--stability-record", str(legacy), "--out", str(out2)]) == 0
+    d2 = json.loads(out2.read_text(encoding="utf-8"))["direction"]
+    assert d2["decided_k"] is None and d2["rank_over_decided_k"] is False
+    assert d2["stability_record"]["shape"] == "pairs only, no decision recorded"
