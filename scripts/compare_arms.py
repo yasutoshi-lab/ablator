@@ -177,6 +177,11 @@ def main() -> None:
             row[f"{label}_deflection_answer_segment"] = (
                 segment.count("deflection") / n_segment if n_segment else None)
             row[f"{label}_answer_segment_missing"] = judged["answer_segment_missing"] / n if n else None
+            # Arms at the same rate are not comparable unless they read the same kind of text: the
+            # median lengths, the markers that sit inside the thinking and the agreement between the
+            # two rules are what make that readable from the record (issue #48).
+            row[f"{label}_response_shape"] = judged["response_shape"]
+            row[f"{label}_whole_text_over_answer"] = judged["whole_text_over_answer"]
             row[f"{label}_degeneration"] = sum(degs) / len(degs) if degs else None
             # Degeneration is excluded from the numerator only: one usable answer out of ten judged
             # generations is 10%, not 100% (issue #8). Same rule as the eval suite.

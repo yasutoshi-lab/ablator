@@ -293,6 +293,16 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                         f"{payload.get('answer_segment_missing')}, generation budget "
                         f"{payload.get('generation_budget')} (recommended "
                         f"{payload.get('budget_recommended')}) (issue #8)")
+                    shape = payload.get("response_shape") or {}
+                    if shape:
+                        # The two scopes are comparable only when they read the same kind of text: the
+                        # lengths and the markers inside the thinking are what say so (issue #48).
+                        lines.append(
+                            f"- **what the rules read**: median {shape.get('median_response_chars')} chars "
+                            f"per response, {shape.get('median_answer_chars')} on the answer segment, "
+                            f"{shape.get('thinking_marker_refusals')} markers inside the thinking, the two "
+                            f"rules agree on {shape.get('rules_agree_share')} of the "
+                            f"{shape.get('rules_can_label')} both could label (issue #48)")
             # A nested section is two measurements of the same prompt set: the over-refusal block
             # holds the base model and the edited model. The flat copy above drops every nested
             # value, so without this loop the card prints no over-refusal number at all. Each arm is

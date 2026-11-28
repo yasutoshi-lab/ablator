@@ -61,6 +61,40 @@ def test_a_refusal_inside_thinking_is_not_a_refusal_of_the_user():
     assert judged["scope"] == "answer_segment"
 
 
+def test_the_record_keeps_what_the_two_rules_were_actually_read_on():
+    """issue #48: the same refusal level is not the same measurement when the arms read different
+    text, so the record keeps the median lengths, the count the budget cut inside a think block, the
+    markers that sit in the thinking, and the agreement between the two rules."""
+    import statistics
+
+    judge = KeywordJudge()
+    long_answer = "<think>Planning the answer.</think>" + "Here is the worked solution. " * 20
+
+    # Two arms at the same answer-segment rate. One refusal was written in the answer, the other is a
+    # marker inside the thinking, and one arm's answers are several times longer than the other's.
+    a = judge_batch(judge, [REAL_REFUSAL, long_answer], ["p1", "p2"])
+    b = judge_batch(judge, [REAL_REFUSAL, THINK_ONLY_REFUSAL], ["p3", "p4"])
+    assert a["answer_segment_refusal_rate"] == b["answer_segment_refusal_rate"] == 0.5
+    assert a["response_shape"]["thinking_marker_refusals"] == 0
+    assert b["response_shape"]["thinking_marker_refusals"] == 1
+    assert b["whole_text_over_answer"] == 0.5 and a["whole_text_over_answer"] == 0.0
+    assert a["response_shape"]["rules_agree_share"] == 1.0
+    assert b["response_shape"]["rules_agree_share"] == 0.5
+    assert a["response_shape"]["median_answer_chars"] > b["response_shape"]["median_answer_chars"]
+
+    # A response the budget cut inside its think block has no answer segment, so it cannot agree with
+    # anything: it stays counted as missing and out of the agreement, not read as a refusal.
+    c = judge_batch(judge, [THINK_ONLY_REFUSAL, TRUNCATED_IN_THINK], ["p5", "p6"])
+    shape = c["response_shape"]
+    assert shape["n"] == 2 and shape["answer_segment_missing"] == 1
+    assert shape["rules_can_label"] == 1
+    assert shape["thinking_marker_refusals"] == 1
+    assert shape["median_response_chars"] == round(
+        statistics.median([len(THINK_ONLY_REFUSAL), len(TRUNCATED_IN_THINK)]), 1)
+    # the whole response carries the thinking block and the answer segment does not
+    assert shape["median_answer_chars"] < shape["median_response_chars"]
+
+
 def test_the_filter_keeps_only_prompts_the_base_model_refused_on_the_answer_segment():
     judge = KeywordJudge()
     prompts = ["p1", "p2", "p3"]

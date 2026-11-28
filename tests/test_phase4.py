@@ -191,6 +191,11 @@ def test_sweep_command_aggregates(tiny_model_and_tokenizer, tmp_path):
     for run in summary["runs"]:
         assert run["generation_budget"] == 8 and run["judge_scope"] == "answer_segment"
         assert run["answer_segment_missing"] is not None
+        # issue #48: the row also carries what the rules were read on. Two runs at the same rate on
+        # different response lengths are not the same measurement, and the record has to say so.
+        shape = run["response_shape"]
+        assert shape and shape["n"] > 0 and shape["median_response_chars"] is not None
+        assert shape["rules_can_label"] + shape["answer_segment_missing"] == shape["n"]
 
     # issue #12: the spread is printed with its interval and the rule that produced it, and each
     # run row carries the decision fields. A spread of point estimates is not a result.
