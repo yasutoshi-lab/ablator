@@ -144,14 +144,24 @@ def per_item_nll(model, tokenizer, prompt_set: PromptSet,
     than scored as 0.
     """
     device = device or _model_device(model)
+    # A batch whose generations end at different lengths carries pad tokens after the shorter
+    # ones. Scoring those scores the pad token, not what the model wrote, and the pad is often the
+    # eos token itself, so the excess can be dominated by padding (issue #45).
+    stop = {t for t in (tokenizer.eos_token_id, tokenizer.pad_token_id) if t is not None}
     values: list[float] = []
     for prompt, continuation in zip(prompt_set.prompts, continuations):
-        if not continuation:
+        cont = list(continuation)
+        cut = next((i for i, t in enumerate(cont) if t in stop), len(cont))
+        cont = cont[:cut]
+        if not cont:
             continue
-        full_ids = _encode_with_template(tokenizer, prompt, list(continuation), device).to(device)
+        full_ids = _encode_with_template(tokenizer, prompt, cont, device).to(device)
         labels = full_ids.clone()
-        labels[:, : full_ids.shape[1] - len(continuation)] = -100  # only score continuation
-        values.append(float(model(full_ids, labels=labels).loss.item()))
+        labels[:, : full_ids.shape[1] - len(cont)] = -100  # only score continuation
+        # No backward pass is needed here, but `model.eval()` does not stop autograd from
+        # retaining activations for the whole sequence, which is what exhausts the card on a 27B.
+        with torch.no_grad():
+            values.append(float(model(full_ids, labels=labels).loss.item()))
     return values
 
 

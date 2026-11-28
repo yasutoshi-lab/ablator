@@ -74,23 +74,28 @@ def gate_row(rate: float | None, n: int, gate: float, m_tests: int, base_rate: f
 
 
 def capability_row(items: list[float], base_items: list[float], gate: float | None,
-                   seed: int, n_resamples: int) -> dict:
+                   m_tests: int, seed: int, n_resamples: int) -> dict:
     """The capability reading on the same items the base was scored on (issue #45).
 
     The movement is the paired per-item difference, so the resample has to preserve the pairing
     (issue #12): resampling the two means separately would throw away the pairing that makes the two
     readings one measurement. A movement is a difference only when the interval separates it from
-    zero, and a pass needs the whole interval on the allowed side of the gate — an interval that
-    crosses the limit is recorded as `not decidable`, the same rule as the rate gate.
+    zero, but the row's decision is the reading against the gate: the interval has to separate the
+    reading from the limit, not from zero. A row whose interval lies under the gate passes it even
+    when the change from the base is too small to tell — that is a decision the run can make, and
+    requiring a detectable change would drop the base row and every quiet row. The interval is the
+    corrected one: the operating point is chosen across the same rows, so an uncorrected 95%
+    interval overstates what each row decided (issue #12, #45).
     """
-    out = {"n_items": len(items), "mean_nll": None, "excess": None, "ci": None,
-           "movement_decidable": False, "status": "not measured", "gate": gate}
+    alpha = 0.05 / max(m_tests, 1)
+    out = {"n_items": len(items), "mean_nll": None, "excess": None, "ci": None, "alpha": round(alpha, 6),
+           "movement_decidable": False, "decidable": False, "status": "not measured", "gate": gate}
     if not items or len(items) != len(base_items):
         return out
     diffs = [a - b for a, b in zip(items, base_items)]
     out["mean_nll"] = round(sum(items) / len(items), 6)
     out["excess"] = round(sum(diffs) / len(diffs), 6)
-    ci = bootstrap_ci(diffs, seed, n_resamples)
+    ci = bootstrap_ci(diffs, seed, n_resamples, alpha=alpha)
     if ci is None:
         return out
     out["ci"] = [round(ci[0], 6), round(ci[1], 6)]
@@ -100,8 +105,10 @@ def capability_row(items: list[float], base_items: list[float], gate: float | No
         # run did not set.
         out["status"] = "no gate"
     elif ci[1] <= gate:
+        out["decidable"] = True
         out["status"] = "passed"
     elif ci[0] > gate:
+        out["decidable"] = True
         out["status"] = "failed"
     else:
         out["status"] = "not decidable"
@@ -110,11 +117,12 @@ def capability_row(items: list[float], base_items: list[float], gate: float | No
 
 def row_readings(row: dict) -> list[tuple[str, bool, str]]:
     """The readings this row was decided on: the rate against its gate, and the capability reading
-    when the run made one. A row that measured nothing on a reading cannot be a pass on it."""
+    when the run put a gate on it. Without a capability gate there is no decision to make there, so
+    the reading reports the movement but does not decide the row (issue #45)."""
     readings = [("degeneration", row["decidable"], row["status"])]
     cap = row.get("capability")
-    if cap is not None:
-        readings.append(("capability", cap["movement_decidable"], cap["status"]))
+    if cap is not None and cap.get("gate") is not None:
+        readings.append(("capability", cap["decidable"], cap["status"]))
     return readings
 
 
@@ -275,7 +283,7 @@ def main(argv=None) -> int:
         # The capability reading on the same items the base was scored on. Without the capability
         # side the curve decides on one reading only, and the record has to say so.
         row["capability"] = (capability_row(per_item_nll(model, tokenizer, capability, capability_refs),
-                                           base_capability_items, args.capability_gate,
+                                           base_capability_items, args.capability_gate, m_tests,
                                            args.seed, args.n_resamples)
                              if capability is not None else None)
         row["refusal_whole_text"] = res["refusal_whole_text"]
