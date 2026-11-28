@@ -597,9 +597,14 @@ def generation_cost(run_dir: Path, tokenizer=None, cost_per_million_tokens: floa
     # a single measured arm is doubled to its measured mean (issue #49).
     prompts = set().union(*(prompt_sets[e["record"]] for e in source)) if source else set()
     n = len(prompts)
-    mean_chars = round(sum(a["mean_response_chars"] for a in measured) / len(measured), 4) if measured else None
-    mean_tokens = round(sum(a["mean_response_tokens"] for a in token_measured) / len(token_measured), 4) \
-        if token_measured else None
+    # The mean is read per response, not per record. A run can hold records of unequal size for one arm, and
+    # averaging the per-record means gives each record the weight of a response, so a small record is read as
+    # if it held as many generations as a large one, and the paired total — with any price attached to it —
+    # is overstated or understated (issue #49).
+    mean_chars = round(sum(a["response_chars"] for a in measured) / sum(a["n_responses"] for a in measured), 4) \
+        if measured else None
+    mean_tokens = round(sum(a["response_tokens"] for a in token_measured)
+                        / sum(a["n_responses"] for a in token_measured), 4) if token_measured else None
     estimate = {
         "n_prompts": n,
         "arms_recorded": len(arms_present) or None,

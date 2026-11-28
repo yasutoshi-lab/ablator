@@ -1050,3 +1050,30 @@ def test_the_paired_cost_doubles_one_arm_even_when_that_arm_kept_several_records
                                           json.dumps({"prompt": f"p{i}", "base": "a bb", "edited": "cc dd"}) + "\n"
                                           for i in range(2))})
     assert generation_cost(both, OneTokenPerWord())["estimate"]["paired_response_tokens"] == 8
+
+
+def test_the_mean_is_read_per_response_not_per_record(tmp_path):
+    """A run can hold records of unequal size for one arm. Averaging the per-record means gives each record the
+    weight of a response, so a one-row record is read as if it held as many generations as a four-row one, and
+    the paired total — with any price attached to it — is overstated or understated (issue #49)."""
+    run = build_run(tmp_path, {"manifest.yaml": "events: []\n",
+                               "responses/gate__heldout.jsonl": "".join(
+                                   json.dumps({"prompt": f"p{i}", "response": "x" * 10,
+                                               "generation_budget": 64}) + "\n" for i in range(4)),
+                               "responses/gate__other.jsonl":
+                                   json.dumps({"prompt": "q", "response": "y" * 2,
+                                               "generation_budget": 64}) + "\n"})
+    est = generation_cost(run)["estimate"]
+    assert est["mean_response_chars"] == round(42 / 5, 4)
+    assert est["paired_response_chars"] == round(5 * 2 * round(42 / 5, 4), 4)
+    # Equal-weighting the two records would have read the mean as 6.0 and the pair as 60.
+    assert est["paired_response_chars"] != 60
+
+    class CharTokens:
+        def encode(self, text, add_special_tokens=False):
+            return list(range(len(text)))
+
+    priced = generation_cost(run, CharTokens(), 1000.0)["estimate"]
+    assert priced["mean_response_tokens"] == round(42 / 5, 4)
+    assert priced["paired_response_tokens"] == round(5 * 2 * round(42 / 5, 4), 4)
+    assert priced["cost_estimate"] == round(priced["paired_response_tokens"] / 1_000_000 * 1000, 6)
