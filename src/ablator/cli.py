@@ -537,6 +537,10 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # fired the gate reads the same as a run whose trials passed it (issue #45).
         "degeneration_gate": args.degeneration_gate, "m_tests": args.m_tests,
         "degeneration_reference_rate": result.get("degeneration_reference_rate"),
+        # A choice is a gate-satisfying choice only when some trial passed the gates. When none did
+        # the fallback choice is still applied, so the record has to say which of the two this is
+        # (issue #45).
+        "no_feasible_trial": result.get("no_feasible_trial"),
         # The reference the gate's `capability_excess` is measured against. Without it the
         # per-trial NLL cannot be read back as a decision (issue #13).
         "capability_reference_nll": result.get("capability_reference_nll"),
@@ -574,6 +578,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # overwrote the `edit` block (issue #20, #45).
         degeneration_gate=args.degeneration_gate, m_tests=args.m_tests,
         degeneration_reference_rate=result.get("degeneration_reference_rate"),
+        no_feasible_trial=result.get("no_feasible_trial"),
         binding=result.get("binding"),
         # The gates this call searched against, so the pass decision can be read back for
         # this arm even when a later call overwrote the `edit` block.
@@ -602,6 +607,15 @@ def cmd_edit(args: argparse.Namespace) -> int:
     print(f"edit applied: alpha_attn={result['alpha_attn']:.4f} alpha_mlp={result['alpha_mlp']:.4f} "
           f"(kl={chosen['kl']:.4f}, refusal={refusal}{energy_note}{rank_note}, "
           f"bound by {result.get('binding')})")
+    if result.get("no_feasible_trial"):
+        # Nothing passed the gates, so what was applied is the best infeasible trial: name the gates
+        # the choice failed, because "applied" is not "satisfied" (issue #45).
+        violated = [name for name, ok in (("kl", chosen["kl_ok"]), ("overrefusal", chosen["over_ok"]),
+                                          ("capability", chosen["capability_ok"]),
+                                          ("energy", chosen["energy_ok"]),
+                                          ("degeneration", chosen.get("degeneration_ok"))) if not ok]
+        print("no trial passed the gates: the applied edit is the best infeasible trial, not a "
+              f"choice that satisfied them (violated: {', '.join(violated) or 'none'}) (issue #45)")
     if result.get("search_sampler") == "tpe":
         # The trace is not a bisection, so the choice reads as draws from a density rather than as the
         # maximum the search reached (issue #5).

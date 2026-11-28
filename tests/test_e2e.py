@@ -515,6 +515,13 @@ def test_two_edit_calls_keep_their_own_gates(tiny_model_and_tokenizer, mini_data
     assert gated["degeneration_gate"] == 0.0 and gated["m_tests"] == 2
     assert gated["degeneration_reference_rate"] is not None
     assert any(t.get("degeneration_status") is not None for t in gated["search_trace"])
+    # The applied arm is the fallback choice, not a choice that satisfied the gate: on this dev set
+    # no trial was decidable, so the record has to say which one it is (issue #45).
+    assert gated["no_feasible_trial"] is True
+    # With the gate at 0.0 a pass is unreachable, so every trial here is a measured violation or a
+    # rate that was never decidable.
+    assert all(t.get("degeneration_status") in ("not decidable", "failed")
+               for t in gated["search_trace"])
     assert edit_record(manifest, "ungated")["degeneration_gate"] is None
 
     card = render_model_card(run_dir, arm="gate")
