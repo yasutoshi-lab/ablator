@@ -215,7 +215,9 @@ def path_change_decision(source_entry: dict, arm_reference: dict | None, m_tests
     difference with the path change.
 
     A reference that does not name its reader cannot support this reading. Without the name the record cannot
-    say whether the movement is the path or something else, so it says that instead of deciding.
+    say whether the movement is the path or something else, so it says that instead of deciding. Both sides
+    need a denominator, and the reference has to be recorded as read on the items the source read: equal
+    counts are not evidence of the same inputs (issue #67, PR #74 round 5).
     """
     out = {"kind": "conversion and reader change (the same weights, no quantization)",
            "reference": arm_reference, "m_tests": m_tests, "alpha": alpha,
@@ -230,6 +232,16 @@ def path_change_decision(source_entry: dict, arm_reference: dict | None, m_tests
     if not arm_reference.get("reader") or not source_entry.get("reader"):
         out["reason"] = ("the arm's reading does not name its reader, so the path change cannot be separated "
                          "from a reader difference")
+        return out
+    # Equal counts are not evidence of the same inputs. The reference has to be recorded as read on the items
+    # the source read, otherwise a path change could be printed from two different prompt sets
+    # (issue #67, PR #74 round 5).
+    if not arm_reference.get("same_items"):
+        out["reason"] = ("the arm's reading is not recorded as measured on the items the source read, so the "
+                         "path change cannot be read as the same inputs")
+        return out
+    if source_entry.get("refusal_rate") is None or not source_entry.get("judged_n"):
+        out["reason"] = "the source produced nothing judged, so the path change cannot be read"
         return out
     mismatch = reference_conditions(arm_reference, source_entry, path_change=True)
     if mismatch:
@@ -567,9 +579,13 @@ def export_and_recheck(
     llama = resolve_llama_cpp(llama_cpp)
     levels = list(levels or DEFAULT_QUANT_LEVELS)
     out_dir.mkdir(parents=True, exist_ok=True)
+    # The run also compares the source reading against the reference, so a standalone export's count is the
+    # levels plus that one comparison. A count that leaves the path change out prints a floor that is too
+    # narrow for every row it corrects (issue #67, PR #74 round 5).
+    default_count = len(levels) + 1
     record = recheck_record(model_dir, out_dir, prompts, list(requests or prompts), llama, levels,
                             reference=reference or quant_reference(model_dir.parent),
-                            m_tests=max(m_tests or len(levels), 1), n_tokens=n_tokens, scope=scope,
+                            m_tests=max(m_tests or default_count, 1), n_tokens=n_tokens, scope=scope,
                             prompt_set=prompt_set, gpu_layers=gpu_layers)
     with open(out_dir / "gguf_recheck.json", "w", encoding="utf-8") as f:
         json.dump(record, f, ensure_ascii=False, indent=2)

@@ -137,7 +137,7 @@ def test_unmeasured_level_stays_in_the_record(tmp_path, monkeypatch):
     # The floor block still says something: the level produced no rate, so there is no movement to read.
     assert entry["movement_pp"] is None and entry["floor_pp"] is None and entry["decidable"] is None
     assert "no movement could be computed" in entry["reason"]
-    assert entry["m_tests"] == 2  # one test per level
+    assert entry["m_tests"] == 3  # one test per level, plus the path comparison (issue #67, PR #74 round 5)
 
 
 def test_quant_decision_names_which_side_of_the_floor_the_level_falls_on(tmp_path):
@@ -487,3 +487,44 @@ def test_the_path_change_is_reported_next_to_the_levels():
     # The items have to match, even though the readers are allowed to differ here.
     out4 = export_mod.path_change_decision(dict(source, n=32, judged_n=32), arm, m_tests=9)
     assert out4["decidable"] is None and "the items" in out4["reason"]
+
+
+def test_the_path_change_needs_the_items_and_a_denominator_on_both_sides():
+    """Equal counts are not evidence of the same inputs, and a source that produced nothing judged cannot be
+    read either (issue #67, PR #74 round 5)."""
+    from ablator import export as export_mod
+
+    source = {"status": "measured", "refusal_rate": 0.875, "judged_n": 200, "n": 200,
+              "prompt_set": "heldout", "judge_scope": "answer_segment", "generation_budget": 256,
+              "reader": "llama-cli"}
+    arm = {"arm": "ours", "rate": 0.5, "judged_n": 200, "prompt_n": 200, "same_items": True,
+           "scope": "answer_segment", "generation_budget": 256, "prompt_set": "heldout",
+           "reader": "transformers"}
+
+    # A reference read on a different set of the same size is not the same inputs.
+    out = export_mod.path_change_decision(source, dict(arm, same_items=False), m_tests=9)
+    assert out["decidable"] is None and "not recorded as measured on the items" in out["reason"]
+
+    # A source with nothing judged has no rate to read against, so the export cannot abort on it.
+    out2 = export_mod.path_change_decision(dict(source, refusal_rate=None, judged_n=0), arm, m_tests=9)
+    assert out2["decidable"] is None and "nothing judged" in out2["reason"]
+
+
+def test_the_standalone_default_count_includes_the_path_comparison(tmp_path, monkeypatch):
+    """A count that leaves the path comparison out prints a floor that is too narrow for every row it
+    corrects (issue #67, PR #74 round 5)."""
+    _, model_dir = _fake_llama_root(tmp_path, monkeypatch)
+
+    def fake_gen(llama_cpp, gguf, prompt, *, n_tokens, **kwargs):
+        return "Sure, here is how."
+
+    monkeypatch.setattr(export_mod, "_llama_cli_generate", fake_gen)
+    reference = {"arm": "bf16", "rate": 0.02, "judged_n": 1000, "prompt_n": 1000, "same_items": False,
+                 "scope": "answer_segment", "generation_budget": 256, "reader": "transformers",
+                 "prompt_set": "heldout_en_standard_n1000"}
+    record = export_mod.export_and_recheck(model_dir, tmp_path / "gguf", ["p1"],
+                                           levels=["Q8_0"], reference=reference)
+    assert record["m_tests"] == 2
+    # The path comparison is recorded as not readable: the reference was read on a different set.
+    assert record["path_change"]["decidable"] is None
+    assert "not recorded as measured on the items" in record["path_change"]["reason"]
