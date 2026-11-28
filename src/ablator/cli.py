@@ -546,9 +546,12 @@ def cmd_edit(args: argparse.Namespace) -> int:
         stages = [{"role": "refusal", "rows": [0, refusal_rows],
                    "alpha_attn": result["alpha_attn"], "alpha_mlp": result["alpha_mlp"],
                    "refusal_rows_capped": bool(rule_applied and refusal_rows < defl_row),
-                   "energy_removed_by_component": result["chosen"].get("energy_removed_by_component")}]
-        # The deflection row has no share against the contrast samples the breakdown is read on, so the
-        # second stage records no breakdown rather than reusing a refusal row's share (issue #44).
+                   "energy_removed_by_component": result["chosen"].get("energy_removed_by_component"),
+                   "energy_removed_by_component_measured_on":
+                       result["chosen"].get("energy_removed_by_component_measured_on")}]
+        # The deflection row has no share against the contrast samples the stability record reads, so the
+        # activation share stays unmeasured for it; the breakdown is read on the weights the row edits,
+        # which measures this row instead of reusing a refusal row's share (issue #44).
         search2 = _make_search(None)
         result2 = search2.run(direction[defl_row:defl_row + 1], base_model,
                               alpha_max=args.alpha_max, iterations=args.iterations)
@@ -558,9 +561,11 @@ def cmd_edit(args: argparse.Namespace) -> int:
         )
         stages.append({"role": "deflection", "rows": [defl_row, defl_row + 1],
                        "alpha_attn": result2["alpha_attn"], "alpha_mlp": result2["alpha_mlp"],
-                       # No share: the row was estimated on deflection samples, not on the contrast samples
-                       # the breakdown is read on (issue #44).
-                       "energy_removed_by_component": None})
+                       # The row's share of the activation energy was never measured (it was estimated on
+                       # deflection samples), so only the weight-side breakdown is recorded here (issue #44).
+                       "energy_removed_by_component": result2["chosen"].get("energy_removed_by_component"),
+                       "energy_removed_by_component_measured_on":
+                           result2["chosen"].get("energy_removed_by_component_measured_on")})
         for kind in ("attn", "mlp"):
             for name, s in stage2_stats[kind].items():
                 edit_stats[kind][name] = s
@@ -633,8 +638,11 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "energy_budget": args.energy_budget,
         "energy_at_choice": result["chosen"].get("energy_removed"),
         # The same removal read per component (issue #44): the single number cannot say how much of it
-        # fell inside the decided core.
+        # fell inside the decided core. It is read on the edited weights, which is a different object from
+        # the activation share the stability record reports.
         "energy_at_choice_by_component": result["chosen"].get("energy_removed_by_component"),
+        "energy_at_choice_by_component_measured_on":
+            result["chosen"].get("energy_removed_by_component_measured_on"),
         "energy_at_choice_within_first_k_rows": result["chosen"].get("energy_removed_within_first_k_rows"),
         "norm_mode": args.norm_mode,
         "iterations": args.iterations, "n_harmless_kl": args.n_harmless_kl,
@@ -723,6 +731,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # The choice's energy read per row, so an arm's card can show the breakdown without reading a
         # block another call wrote (issue #44, #20).
         energy_at_choice_by_component=result["chosen"].get("energy_removed_by_component"),
+        energy_at_choice_by_component_measured_on=result["chosen"].get(
+            "energy_removed_by_component_measured_on"),
         energy_at_choice_within_first_k_rows=result["chosen"].get("energy_removed_within_first_k_rows"),
         rank_rule_applied=rule_applied if args.stable_core else None,
     )
@@ -757,16 +767,23 @@ def cmd_edit(args: argparse.Namespace) -> int:
             if sc["rank_over_decided_k"]:
                 line += " — the rank is past that K, recorded as the setting, not as a rule the run failed"
         if sc["energy_share_by_component"]:
-            line += ("; energy share by row: "
+            # The share the stability record's samples give, kept apart from the removal read on the weights.
+            line += ("; energy share by row, measured on the samples the basis was built from: "
                      + ", ".join(f"row {i}={v:.4f}" for i, v in enumerate(sc["energy_share_by_component"])))
+            if sc.get("energy_share_unmeasured_rows"):
+                line += (f"; rows {sc['energy_share_unmeasured_rows']} are in the basis but were not "
+                         "measured on those samples, so the share does not add up to the whole removal")
         else:
             # A row the energy breakdown was not read on has no share; printing a number for it would be
             # the same conflation this issue is about (issue #44).
             line += "; no per-row energy share recorded for this stage"
         removed = chosen.get("energy_removed_by_component")
-        if removed and sc.get("energy_share_within_first_k_rows") is not None:
-            line += (f"; this choice's removal splits {chosen.get('energy_removed_within_first_k_rows'):.6f} "
-                     f"over the first {sc['decided_k']} rows from {chosen.get('energy_removed'):.6f} total")
+        if removed and chosen.get("energy_removed_within_first_k_rows") is not None:
+            # Read on the weights the trial edits, not on the activation share above (issue #44).
+            line += (f"; this choice's removal, read on the edited weights, splits "
+                     f"{chosen.get('energy_removed_within_first_k_rows'):.6f} over the first "
+                     f"{sc['decided_k']} rows from "
+                     f"{chosen.get('energy_removed'):.6f} total")
         if sc.get("rule"):
             line += f"; the rule the run ran under: {sc['rule']} (applied: {rule_applied})"
         print(line)

@@ -14,7 +14,9 @@ Two things are recorded, and neither is a decision:
   rank 4 with a decided core of 2 cannot be read as "most of the removal is inside the core" or the
   opposite. The per-component share is measured on the samples the basis was built from, so it says
   which component of the recorded energy each row carries; the split-half rule does not say a row is
-  the same component in another split, so the split is reported by row number, not by identity.
+  the same component in another split, so the split is reported by row number, not by identity. A row
+  the samples were not measured on is recorded as unmeasured instead of being given a zero share, so a
+  breakdown cannot be read as renormalizing the measured rows to the whole removal.
 """
 
 from __future__ import annotations
@@ -129,13 +131,25 @@ def shares_for_rank(share: list[float], rank: int) -> list[float]:
 
     The stored basis is wider than the rank a trial used. The energy the trial removes is the energy of
     the subspace it projects onto, so the breakdown has to be read on that subspace: without the
-    renormalization the rows past the rank would keep a share the trial did not act on.
+    renormalization the rows past the rank would keep a share the trial did not act on. The caller has to
+    check `unmeasured_rows` first: renormalizing over rows that were never measured makes the measured
+    rows carry the whole removal.
     """
     part = share[:rank]
     total = sum(part)
     if total <= 0:
         return [0.0] * len(part)
     return [round(v / total, 6) for v in part]
+
+
+def unmeasured_rows(share: list[float], rank: int) -> list[int]:
+    """The rows the run projected onto that the share was never measured on (issue #44).
+
+    A row estimated on a different sample set — the taxonomy split's deflection row — has no share
+    against the contrast samples the breakdown is read on. Listing it keeps the record from reading the
+    measured rows as the whole removal.
+    """
+    return list(range(len(share), rank))
 
 
 def rank_against_decided_k(rank_used: int, decided_k: int | None, share: list[float],
@@ -150,13 +164,17 @@ def rank_against_decided_k(rank_used: int, decided_k: int | None, share: list[fl
     does not keep a component's number the same across splits. The energy split is therefore reported by
     row number.
     """
-    rank_share = shares_for_rank(share, rank_used)
+    missing = unmeasured_rows(share, rank_used)
+    # A row the share was not measured on is not a zero-share row: renormalizing only the measured rows
+    # would hand the whole removal to them, so the list stays as measured and says what is missing.
+    rank_share = [round(v, 6) for v in share[:rank_used]] if missing else shares_for_rank(share, rank_used)
     out = {
         "rank_used": rank_used,
         "decided_k": decided_k,
         "rank_over_decided_k": bool(decided_k is not None and rank_used > decided_k),
         "rule": rule,
         "energy_share_by_component": rank_share,
+        "energy_share_unmeasured_rows": missing or None,
         # What each number in this block was measured on, so a reader cannot merge them into one.
         "rank_measured_on": "the edit basis this run projected onto",
         "decided_k_measured_on": "the split-half splits of the pool the stability record names",
@@ -171,5 +189,7 @@ def rank_against_decided_k(rank_used: int, decided_k: int | None, share: list[fl
     out["note"] = ("the rank is recorded next to the decided K as a fact about the setting. The K was "
                    "decided on the pool the stability record names, and the rows listed here are the "
                    "edit basis's rows by number; the rule does not say a row is the same component in "
-                   "another split, so nothing here identifies the components the rule measured")
+                   "another split, so nothing here identifies the components the rule measured"
+                   + ("; the rows listed as unmeasured were not measured on the samples this share is "
+                      "read on, so the list does not add up to the whole removal" if missing else ""))
     return out

@@ -236,7 +236,12 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                     f"`{prov.get('pool')}` (threshold {prov.get('threshold')}, record `{prov.get('source')}`)")
             if sc.get("rank_over_decided_k"):
                 row += "; the rank is past that K — recorded as the setting, not as a rule failed"
-        row += f"; energy share by row number: {sc.get('energy_share_by_component')}"
+        row += (f"; energy share by row number, measured on the samples the basis was built from: "
+                f"{sc.get('energy_share_by_component')}")
+        if sc.get("energy_share_unmeasured_rows"):
+            # A row in the basis that the share was never measured on. Renormalizing the measured rows
+            # would read as the whole removal falling on them (issue #44).
+            row += f"; rows {sc.get('energy_share_unmeasured_rows')} were not measured there"
         if sc.get("decided_k") is not None:
             row += f" (within the first {sc.get('decided_k')} rows " \
                    f"{sc.get('energy_share_within_first_k_rows')})"
@@ -267,10 +272,12 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
         f"(energy budget `{edit.get('energy_budget')}`, energy at the choice "
         f"`{edit.get('energy_at_choice')}`)"
         # The choice's energy read per component (issue #44): printed only when the run recorded the
-        # breakdown, so a card that shows a single number is not read as having split it.
+        # breakdown, so a card that shows a single number is not read as having split it. The breakdown is
+        # read on the edited weights, which is a different object from the activation share above.
         + (f", split per row number `{edit.get('energy_at_choice_by_component')}` "
-           f"(within the first decided K rows `{edit.get('energy_at_choice_within_first_k_rows')}`, "
-           f"issue #44)" if edit.get("energy_at_choice_by_component") else ""),
+           f"(read on the edited weights, within the first decided K rows "
+           f"`{edit.get('energy_at_choice_within_first_k_rows')}`, issue #44)"
+           if edit.get("energy_at_choice_by_component") else ""),
         # Which sampler picked the alphas. The same trial list reads as a bisection under binary and
         # as draws from a density under TPE, so the card has to say which it is (issue #5).
         f"- search sampler: `{edit.get('search_sampler', 'binary')}`"
