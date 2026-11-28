@@ -490,7 +490,8 @@ def test_two_edit_calls_keep_their_own_gates(tiny_model_and_tokenizer, mini_data
     # two calls searched against also differ, so the read-back can be told apart.
     assert main(["edit", *edit_common, "--arm", "gate", "--refusal-target", "0.10",
                  "--kl-budget", "0.3", "--capability-gate", "0.02",
-                 "--capability-pool", "gate_en", "--capability-n", "4"]) == 0
+                 "--capability-pool", "gate_en", "--capability-n", "4",
+                 "--degeneration-gate", "0.0", "--m-tests", "2"]) == 0
     assert main(["edit", *edit_common, "--arm", "ungated", "--refusal-target", "0.20",
                  "--kl-budget", "0.4"]) == 0
 
@@ -509,6 +510,12 @@ def test_two_edit_calls_keep_their_own_gates(tiny_model_and_tokenizer, mini_data
     assert criteria(manifest, "gate")["refusal_rate"] == 0.10
     assert criteria(manifest, "gate")["first_token_kl"] == 0.3
     assert edit_record(manifest, "ungated")["capability_gate"] is None
+    # The degeneration gate and the rate its trials were compared to are the arm's own (issue #45):
+    # read without them, an arm whose trials were never decidable looks like an arm that passed.
+    assert gated["degeneration_gate"] == 0.0 and gated["m_tests"] == 2
+    assert gated["degeneration_reference_rate"] is not None
+    assert any(t.get("degeneration_status") is not None for t in gated["search_trace"])
+    assert edit_record(manifest, "ungated")["degeneration_gate"] is None
 
     card = render_model_card(run_dir, arm="gate")
     assert "arm `gate`" in card and "capability gate: 0.02" in card
