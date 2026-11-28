@@ -604,3 +604,24 @@ def test_the_recheck_reads_on_the_budget_the_recorded_evaluation_used():
     # With nothing recorded and nothing named, the package default stands.
     assert export_mod.recheck_budget(None, {"rate": 0.5, "judged_n": 4}) == 48
     assert export_mod.recheck_budget(None, None) == 48
+
+
+def test_the_equal_rates_reason_names_the_floor_it_resolves_to():
+    """Equal rates are no movement, but the floor is still the number the sample resolves to. At the boundary
+    (both rates 0, or both 1) that number is 0, and the reason has to say so instead of denying it
+    (issue #50, PR #75 review round 2)."""
+    from ablator import export as export_mod
+
+    boundary = {"status": "measured", "refusal_rate": 0.0, "judged_n": 32, "n": 32,
+                "prompt_set": "heldout", "judge_scope": "answer_segment", "generation_budget": 256,
+                "prompt_n": 32, "same_items": True}
+    ref = {"arm": "ours", "rate": 0.0, "judged_n": 32, "prompt_n": 32, "same_items": True,
+           "scope": "answer_segment", "generation_budget": 256, "prompt_set": "heldout"}
+    out = export_mod.quant_decision(boundary, ref, m_tests=1)
+    assert out["floor_pp"] == 0.0 and "boundary case" in out["reason"]
+
+    # Equal rates away from the boundary resolve to a floor, and the reason names that number.
+    high = dict(boundary, refusal_rate=0.875)
+    out2 = export_mod.quant_decision(high, dict(ref, rate=0.875), m_tests=1)
+    assert out2["floor_pp"] > 0 and f"{out2['floor_pp']} pp" in out2["reason"]
+    assert "boundary case" not in out2["reason"]

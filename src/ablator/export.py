@@ -330,8 +330,8 @@ def quant_decision(level: dict, reference: dict | None, m_tests: int, alpha: flo
 
     The two sides also have to be the same reading. A level read on a sample of a set, on another scope or
     on another budget is not the measurement the reference is (`reference_conditions`). A movement of exactly
-    0 is recorded as no movement, not as a difference. The floor says what the sample can resolve, so the
-    record does not claim the floor was 0 when the two observed rates came out equal.
+    0 is recorded as no movement, not as a difference, and the reason names the floor the sample resolves to,
+    including the boundary case where two equal rates give a floor of 0 (issue #50, PR #75 review).
     """
     out = {"reference": reference, "m_tests": m_tests, "alpha": alpha,
            "movement_pp": None, "floor_pp": None, "decidable": None}
@@ -356,9 +356,11 @@ def quant_decision(level: dict, reference: dict | None, m_tests: int, alpha: flo
     out["floor_pp"] = round(floor, 2)
     if movement == 0:
         out["decidable"] = False
-        out["reason"] = ("the observed rates came out equal on the items both sides could read, so there is no "
-                         "movement to call a difference. The floor is what the sample can resolve, so the "
-                         "record does not say the floor was 0.")
+        boundary = (", which is the boundary case where two equal rates give a floor of 0"
+                    if not floor else "")
+        out["reason"] = (f"the observed rates came out equal on the items both sides could read, so there is "
+                         f"no movement to call a difference. The floor the sample resolves to is "
+                         f"{round(floor, 2)} pp{boundary}.")
         return out
     out["decidable"] = abs(movement) >= floor
     if out["decidable"]:
