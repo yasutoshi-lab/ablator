@@ -510,3 +510,37 @@ def test_a_stopped_comparison_keeps_the_plots_the_committed_comparison_published
     assert attempt.exists()
     assert (reports / "cross-t8.md").read_text(encoding="utf-8") == committed_table
     assert (reports / "cross-t8-stopped.md").read_text(encoding="utf-8").startswith("# Cross-tool comparison")
+
+
+def test_a_retry_after_a_stopped_attempt_runs_without_the_attempt_protecting_itself(tmp_path, mini_data,
+                                                                                    monkeypatch):
+    """The attempt a stopped comparison wrote names the run the tool that ran produced. A retry reads the
+    reports dir for citations before it writes, so if the attempt counted as a committed report the retry
+    would be refused by the file that recorded the aborted attempt (issue #49)."""
+    from ablator import cli
+    from ablator.compare import cross_compare
+
+    calls: list[list[str]] = []
+    monkeypatch.setattr(cli, "main", lambda cmd: 0)
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        out = Path(cmd[cmd.index("--out") + 1])
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "adapter.json").write_text("{}", encoding="utf-8")
+        return type("Proc", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    monkeypatch.setattr("ablator.compare.subprocess.run", fake_run)
+
+    model = "Qwen/Qwen2.5-0.5B-Instruct"
+    clone = _clone(tmp_path, {"qwen2": {}})
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    (reports / "cross-t11-stopped.md").write_text(
+        f"記録: `runs/{model.replace('/', '--')}/t11-erisforge`\n", encoding="utf-8")
+
+    summary = cross_compare(model=model, tools=["erisforge"], clone_root=clone.parent,
+                            runs_root=str(tmp_path / "runs"), reports_dir=reports,
+                            data_root=str(mini_data), tag="t11", n_contrast=4)
+    assert calls
+    assert not summary["stopped"]

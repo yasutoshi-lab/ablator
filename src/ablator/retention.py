@@ -272,11 +272,24 @@ def cites_run(cited: str, run_dir: Path) -> bool:
     return parts == needle or parts[:len(needle)] == needle
 
 
+def is_stopped_attempt(report: Path) -> bool:
+    """The file a comparison wrote when the guard stopped it, rather than a committed report.
+
+    The numbers such a file carries are the partial result of an aborted attempt, and the attempt itself is
+    what a retry regenerates, so it is not the reader the checks protect. Reading it as a committed report
+    made the retry of a stopped comparison refuse to rerun the run the attempt itself had written (issue
+    #49).
+    """
+    return "-stopped" in report.name
+
+
 def cited_by(run_dir: Path, reports_dir: Path) -> list[str]:
-    """The report files that cite this run dir, by name."""
+    """The committed report files that cite this run dir, by name."""
     hits = []
     for report in sorted(Path(reports_dir).rglob("*")):
         if not report.is_file() or report.suffix not in (".md", ".json", ".txt"):
+            continue
+        if is_stopped_attempt(report):
             continue
         if any(cites_run(cited, run_dir) for cited in
                cited_paths(report.read_text(encoding="utf-8", errors="replace"), run_dir)):

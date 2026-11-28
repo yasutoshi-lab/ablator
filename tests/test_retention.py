@@ -1077,3 +1077,26 @@ def test_the_mean_is_read_per_response_not_per_record(tmp_path):
     assert priced["mean_response_tokens"] == round(42 / 5, 4)
     assert priced["paired_response_tokens"] == round(5 * 2 * round(42 / 5, 4), 4)
     assert priced["cost_estimate"] == round(priced["paired_response_tokens"] / 1_000_000 * 1000, 6)
+
+
+def test_an_attempt_the_check_stopped_is_not_a_committed_report(tmp_path):
+    """A stopped comparison writes its attempt under its own name, and that attempt records the run the tools
+    that ran wrote. Reading the attempt as a committed report made a retry of the same comparison refuse to
+    rerun a run that no committed report ever referenced: the aborted attempt was protecting its own partial
+    results (issue #49)."""
+    from ablator import cli
+
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    run = build_run(tmp_path / "runs" / "m" / "t9-ablator", {"manifest.yaml": "events: []\n",
+                                                             "eval/refusal.json": '{"refusal_rate": 0.5}\n'})
+    text = "記録: `runs/m/t9-ablator`\n"
+    (reports / "cross-t9-stopped.md").write_text(text, encoding="utf-8")
+    assert cited_by(run, reports) == []
+    assert check_overwrite(run, reports, "eval", writes=["eval/refusal.json"]) is None
+    assert check_readback(run, reports) is None
+
+    # A committed report that cites the same run is still the reader the checks protect.
+    (reports / "cross-t9.md").write_text(text, encoding="utf-8")
+    assert cited_by(run, reports) == ["cross-t9.md"]
+    assert check_overwrite(run, reports, "eval", writes=["eval/refusal.json"]) is not None
