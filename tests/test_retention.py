@@ -441,6 +441,12 @@ def test_the_cli_refuses_an_eval_rerun_into_a_cited_run_dir(tmp_path):
     (reports / "gate3.md").write_text("記録: `runs/m/gate3`\n", encoding="utf-8")
     assert main(["eval", "--model", "m", "--run-dir", str(done), "--reports-dir", str(reports),
                  "--arm", "gate3", "--resume", "--device", "cpu"]) == 0
+    # The eval event names the arm it measured. `records_recorded` reads arm names from the event details,
+    # so an eval that names no arm cannot be read apart from the named one, and a single-arm run reads as
+    # holding more than one (issue #49).
+    event = [e for e in manifest_mod.load(done)["events"] if e["event"] == "eval"][-1]
+    assert event["details"]["arm"] == "gate3"
+    assert arm_run_dir(done, "gate3")["records_with_no_arm_name"] == []
 
     # A run that kept only the paired audit's own metrics file is a partially retained record: `paired.save`
     # writes it again when the audit runs, so the plan names it as a write.
@@ -528,5 +534,32 @@ def test_the_cli_report_names_a_cited_record_it_cannot_read_back(tmp_path):
         "記録: `runs/m/gate` の per-item ログ `runs/m/gate/eval/capability/samples_gsm8k_0.jsonl`\n",
         encoding="utf-8")
     assert main(["report", "--from-run", str(run), "--reports-dir", str(reports)]) == 1
+    # A run dir that survived with its manifest removed is the case the check names, so the check is read
+    # before the manifest is loaded: loading first raises before the check is reached.
+    bare = build_run(tmp_path / "runs" / "m" / "bare", {"eval/refusal.json": "{}"})
+    (reports / "bare.md").write_text("記録: `runs/m/bare`\n", encoding="utf-8")
+    msg = main(["report", "--from-run", str(bare), "--reports-dir", str(reports)])
+    assert msg == 1
     # A run dir no report cites has no reader to protect, so the check is not read for it.
     assert check_readback(run, tmp_path / "empty") is None
+
+
+def test_a_sweep_stops_at_a_step_the_guard_refuses(tmp_path, capsys):
+    """A refused step did not run, so what is still in the seed's run dir is what an earlier call wrote.
+    Aggregating it would publish stale measurements under this sweep's parameters."""
+    from ablator.cli import main
+
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    build_run(tmp_path / "runs" / "m" / "sweep-seed0", {
+        "manifest.yaml": "seed: 0\ndirection_layer: 16\ncontrast_set:\n  heldout_harmful: [p1]\nevents: []\n"})
+    build_run(tmp_path / "runs" / "m" / "sweep-seed1", {"manifest.yaml": "events: []\n",
+                                                         "eval/refusal.json": '{"refusal_rate": 0.5}\n'})
+    (reports / "sweep.md").write_text("記録: `runs/m/sweep-seed0`\n", encoding="utf-8")
+    assert main(["sweep", "--model", "m", "--seeds", "0,1", "--runs-root", str(tmp_path / "runs"),
+                 "--reports-dir", str(reports), "--device", "cpu"]) == 1
+    out = capsys.readouterr()
+    assert "stopped at extract" in out.err
+    assert "would replace a cited record" in out.out
+    # The sweep stopped, so seed 1 was not run and the stale rate on disk was not read as a measurement.
+    assert "seed 1" not in out.out

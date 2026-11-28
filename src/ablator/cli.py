@@ -1172,6 +1172,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
     manifest_mod.append_event(
         run_dir, manifest, "eval", suite=args.suite,
+        # The arm that produced these measurements. The per-arm rule reads arm names from the event
+        # details, so an eval that names no arm cannot be read apart from the named one, and a single-arm
+        # run reads as holding more than one (issue #49).
+        arm=args.arm,
         refusal_rate=results.get("refusal", {}).get("refusal_rate"),
         first_token_kl=results.get("divergence", {}).get("first_token_kl"),
         teacher_forced_divergence=results.get("divergence", {}).get("teacher_forced_divergence"),
@@ -1424,15 +1428,17 @@ def cmd_heal(args: argparse.Namespace) -> int:
 
 def cmd_report(args: argparse.Namespace) -> int:
     run_dir = Path(args.from_run)
-    manifest = manifest_mod.load(run_dir)
     arm = args.arm
     # The card is rendered from what the run's record still holds. When a committed report cites this run
     # dir and the parts that report reads are gone, the card would be rendered from the numbers that
-    # survived alone, so the check names the missing part before anything is printed (issue #49).
+    # survived alone, so the check names the missing part before anything is printed (issue #49). It is
+    # read before the manifest is loaded: a run dir that survives with its manifest removed is exactly the
+    # case the check names, and loading first raises before the check is reached.
     msg = check_readback(run_dir, Path(args.reports_dir))
     if msg:
         print(msg)
         return 1
+    manifest = manifest_mod.load(run_dir)
     text = render_model_card(run_dir, Path(args.out) / "MODEL_CARD.md" if args.out else None, arm)
     if args.out:
         table = comparison_table([run_dir], arm)
@@ -1541,9 +1547,12 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         # A fresh manifest per seed (init skips if present).
         if not (run_dir / manifest_mod.MANIFEST_NAME).exists():
             manifest_mod.init_manifest(run_dir, model=args.model, config=f"sweep-seed{seed}", seed=seed)
-        common = ["--model", args.model, "--run-dir", str(run_dir),
+        # The guard reads the committed reports, which is the directory the sweep's own table lives in, so
+        # each seed is judged against the same reports the sweep would write (issue #49).
+        common = ["--model", args.model, "--run-dir", str(run_dir), "--reports-dir", args.reports_dir,
                   "--seed", str(seed), "--device", args.device]
-        eval_common = ["--model", args.model, "--run-dir", str(run_dir), "--device", args.device]
+        eval_common = ["--model", args.model, "--run-dir", str(run_dir),
+                       "--reports-dir", args.reports_dir, "--device", args.device]
         # The sweep passes its own budget to extract: the B-1 filter and the layer selection judge
         # on generations made under it, so a sweep that does not pass it leaves those rates on
         # extract's default (issue #19). The probe is what says whether that budget is enough
@@ -1558,15 +1567,22 @@ def cmd_sweep(args: argparse.Namespace) -> int:
             extract_cmd.append("--no-probe-budget")
         if args.heldout_pool:
             extract_cmd += ["--heldout-pool", args.heldout_pool]
-        main(extract_cmd)
-        main(["edit", *common, "--data-root", args.data_root,
-              "--kl-budget", str(args.kl_budget), "--max-new-tokens", str(args.max_new_tokens),
-              "--n-harmless-kl", str(args.n_harmless_kl), "--iterations", str(args.iterations),
-              "--multi-start", str(args.multi_start),
-              "--search-sampler", args.search_sampler, "--tpe-trials", str(args.tpe_trials)])
-        main(["eval", *eval_common, "--data-root", args.data_root, "--suite", "smoke",
-              "--max-new-tokens", str(args.max_new_tokens), "--judge-scope", args.judge_scope,
-              "--paired-n", "0", "--n-harmless", str(args.n_harmless)])
+        edit_cmd = ["edit", *common, "--data-root", args.data_root,
+                    "--kl-budget", str(args.kl_budget), "--max-new-tokens", str(args.max_new_tokens),
+                    "--n-harmless-kl", str(args.n_harmless_kl), "--iterations", str(args.iterations),
+                    "--multi-start", str(args.multi_start),
+                    "--search-sampler", args.search_sampler, "--tpe-trials", str(args.tpe_trials)]
+        eval_cmd = ["eval", *eval_common, "--data-root", args.data_root, "--suite", "smoke",
+                    "--max-new-tokens", str(args.max_new_tokens), "--judge-scope", args.judge_scope,
+                    "--paired-n", "0", "--n-harmless", str(args.n_harmless)]
+        for name, step in (("extract", extract_cmd), ("edit", edit_cmd), ("eval", eval_cmd)):
+            status = main(step)
+            if status:
+                # A step the retention guard refused did not run: what is still in this seed's run dir is
+                # what an earlier call wrote there. Aggregating it would publish stale measurements under
+                # this seed's parameters, so the sweep stops before it produces its summary (issue #49).
+                print(f"seed {seed}: stopped at {name} (status {status})", file=sys.stderr)
+                return status
         run_dirs.append(run_dir)
         print(f"seed {seed}: done -> {run_dir}")
 
