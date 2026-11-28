@@ -147,6 +147,10 @@ def reference_conditions(reference: dict, level: dict) -> str:
     not the same reading rather than printing a movement that mixes them (issue #67).
     """
     parts = []
+    # A reference that was not read through the same path cannot be read against a level, whether or not the
+    # record carries the reader names. The block does not depend on both sides having a reader field.
+    if reference.get("same_path") is False:
+        parts.append("the reference is not a reading through the same path")
     ref_reader, lvl_reader = reference.get("reader"), level.get("reader")
     if ref_reader and lvl_reader and ref_reader != lvl_reader:
         parts.append(f"the reader ({ref_reader} against {lvl_reader})")
@@ -189,7 +193,11 @@ def same_path_reference(arm_reference: dict, source_entry: dict | None) -> dict:
             "scope": source_entry.get("judge_scope"),
             "generation_budget": source_entry.get("generation_budget"),
             "prompt_set": source_entry.get("prompt_set"), "reader": source_entry.get("reader"),
-            "arm_row_rate": arm_reference.get("rate"), "arm_row_reader": arm_reference.get("reader"),
+            # The arm's row rate is the whole-arm rate. A reference computed on a sample carries the sample
+            # rate in `rate` and the whole-arm rate in `arm_row_rate`, so copying `rate` here would label the
+            # sample as the arm's measurement.
+            "arm_row_rate": arm_reference.get("arm_row_rate", arm_reference.get("rate")),
+            "arm_row_reader": arm_reference.get("reader"),
             "reason": "the level is decided against the same path, so the movement is the quantization alone"}
 
 

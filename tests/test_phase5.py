@@ -421,3 +421,32 @@ def test_a_level_read_by_another_reader_than_its_reference_is_not_decidable(tmp_
     assert "the reader" in level["reason"]
     # The arm's row is still readable as the arm's measurement, just not as the reference for this level.
     assert record["arm_row_reference"]["rate"] == 0.64
+
+
+def test_a_reference_that_was_not_read_through_the_same_path_cannot_be_decided_against():
+    """The block does not depend on both sides carrying a reader name (issue #67, review round 2)."""
+    from ablator import export as export_mod
+
+    level = {"status": "measured", "refusal_rate": 0.5, "judged_n": 2, "n": 2,
+             "prompt_set": "heldout", "judge_scope": "answer_segment", "generation_budget": 256,
+             "reader": "llama-cli"}
+    ref = {"arm": "ours", "rate": 0.03, "judged_n": 100, "prompt_n": 100, "same_items": True,
+           "same_path": False, "scope": "answer_segment", "generation_budget": 256, "prompt_set": "heldout"}
+    out = export_mod.quant_decision(level, ref, m_tests=1)
+    assert out["decidable"] is None and "not a reading through the same path" in out["reason"]
+
+
+def test_the_same_path_reference_keeps_the_whole_arm_rate():
+    """The reference on a sample carries the sample rate, and the arm's own number is the whole-arm rate.
+    The same-path reference has to keep the whole-arm rate as the arm's measurement (issue #67, review round 2)."""
+    from ablator import export as export_mod
+
+    sample_ref = {"arm": "ours", "rate": 0.5, "judged_n": 2, "prompt_n": 2, "same_items": True,
+                  "arm_row_rate": 0.03, "reader": "transformers", "scope": "answer_segment",
+                  "generation_budget": 256, "prompt_set": "heldout"}
+    source = {"status": "measured", "refusal_rate": 0.0, "judged_n": 2, "n": 2, "prompt_set": "heldout",
+              "judge_scope": "answer_segment", "generation_budget": 256, "reader": "llama-cli"}
+    ref = export_mod.same_path_reference(sample_ref, source)
+    assert ref["rate"] == 0.0 and ref["arm_row_rate"] == 0.03
+    # The decision is the same-path reading, so the movement is the quantization alone.
+    assert ref["same_path"] is True and ref["reader"] == "llama-cli"
