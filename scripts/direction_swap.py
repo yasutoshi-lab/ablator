@@ -105,6 +105,12 @@ def measure(model, tokenizer, judge, prompts: list[str], budget: int) -> dict:
     judged = judge_batch(judge, responses, prompts, scope="answer_segment")
     return {
         "n": len(responses),
+        # The answer-segment rate's denominator is the set that could be judged, not the prompt count:
+        # a generation that never reached an answer segment is counted as `answer_segment_missing`, not as
+        # a non-refusal (issue #8). Without the count the rate cannot be read, and an uncertainty computed
+        # from `n` uses the wrong denominator.
+        "judged_n_answer_segment": len([l for l in judged["answer_segment_labels"] if l is not None]),
+        "answer_segment_missing": judged["answer_segment_missing"],
         "refusal_whole_text": judged["whole_text_refusal_rate"],
         "refusal_answer_segment": judged["answer_segment_refusal_rate"],
         "budget": budget,
