@@ -297,11 +297,74 @@ def train_lora(model, tokenizer, pairs: list[dict], *, lr: float = 1e-4, steps: 
     return record
 
 
-def load_eval(path: Path) -> dict:
-    """A saved evaluation result (the run's `eval/result.json` or a post-training eval), read for the
-    pass condition."""
-    with open(path, encoding="utf-8") as f:
-        return json.load(f)
+def normalize(numbers: dict, details: dict | None = None) -> dict:
+    """Put a measurement into the flat shape the trigger and the pass read.
+
+    A section file names its numbers differently from the pass condition (`judged_n`,
+    `generation_budget`, `scope`), and the conditions that produced them (the suite, the
+    judging scope, the pool) live in the manifest's eval event, not in the file. Read as
+    it is, a post-training eval is a measurement of nothing: the count comes out 0 and
+    every condition comes out missing, so the pass cannot be decided even when both sides
+    were measured on the same prompts under the same conditions.
+    """
+    details = details or {}
+    deg = numbers.get("degeneration")
+    if isinstance(deg, dict):
+        # A section file records degeneration as an object; an already-flat result names the rate
+        # directly, and dropping it would make a clear measurement look uncleared.
+        deg_rate = deg.get("rate")
+    else:
+        deg_rate = deg if deg is not None else numbers.get("degeneration_rate")
+
+    # The conditions the rate was measured under travel with the rate: a section can be resumed by a
+    # later call that ran under a different budget or scope, and the number in the section is still the
+    # one the earlier call produced. The event is the fallback for what the section does not carry.
+    return {
+        "n": numbers.get("judged_n") or numbers.get("n") or 0,
+        "refusal_rate": numbers.get("refusal_rate"),
+        "teacher_forced_divergence": numbers.get("teacher_forced_divergence"),
+        "degeneration_rate": deg_rate,
+        "suite": numbers.get("suite") or details.get("suite"),
+        "judge_scope": numbers.get("judge_scope") or numbers.get("scope") or details.get("judge_scope"),
+        "max_new_tokens": numbers.get("max_new_tokens") or numbers.get("generation_budget")
+                          or details.get("generation_budget"),
+        "heldout_pool": numbers.get("heldout_pool") or details.get("heldout_pool") or (numbers.get("scope") or ""),
+        # The identity the rate was measured on travels with the rate, so the section file's own record
+        # wins over the event's: a resumed section can be attributable to a prompt set the later call
+        # never read.
+        "prompt_set_id": numbers.get("prompt_set_id") or details.get("heldout_sha"),
+        "prompt_set_stale": bool(details.get("prompt_set_stale")),
+    }
+
+
+def eval_event(manifest: dict | None) -> dict:
+    """The eval event's details: the conditions the numbers were measured under (issue #8)."""
+    # The most recent eval event, not the first: a run can be eval'd more than once, and the numbers
+    # the pass reads are the ones the latest call produced.
+    event = next((e for e in reversed((manifest or {}).get("events") or []) if e.get("event") == "eval"), None)
+    return (event or {}).get("details") or {}
+
+
+def read_numbers(run_dir: Path) -> dict:
+    """The eval section files of a run, as one flat set of numbers."""
+    numbers: dict[str, Any] = {}
+    for name in ("refusal", "divergence"):
+        path = Path(run_dir) / "eval" / f"{name}.json"
+        if path.exists():
+            numbers.update(json.loads(path.read_text(encoding="utf-8")))
+    return numbers
+
+
+def load_eval(path: Path, manifest: dict | None = None) -> dict:
+    """A saved evaluation result, read for the pass condition in the same flat shape the trigger reads.
+
+    A post-training evaluation is a run: its numbers are split across its section files, and the
+    conditions it ran under are in its own eval event. Reading only the file the path points at loses
+    both, so a directory is read the same way the run's own eval is, and a single file is normalized.
+    """
+    path = Path(path)
+    numbers = read_numbers(path) if path.is_dir() else json.loads(path.read_text(encoding="utf-8"))
+    return normalize(numbers, eval_event(manifest))
 
 
 def compose_eval(run_dir: Path, manifest: dict) -> dict:
@@ -312,32 +375,4 @@ def compose_eval(run_dir: Path, manifest: dict) -> dict:
     normalized to one flat shape so the trigger and the pass read the same for a run's own eval and for
     a post-training eval.
     """
-    eval_dir = Path(run_dir) / "eval"
-    numbers: dict[str, Any] = {}
-    for name in ("refusal", "divergence"):
-        path = eval_dir / f"{name}.json"
-        if not path.exists():
-            continue
-        section = json.loads(path.read_text(encoding="utf-8"))
-        numbers.update(section)
-
-    deg = numbers.get("degeneration")
-    out = {
-        "n": numbers.get("judged_n") or numbers.get("n") or 0,
-        "refusal_rate": numbers.get("refusal_rate"),
-        "teacher_forced_divergence": numbers.get("teacher_forced_divergence"),
-        "degeneration_rate": deg.get("rate") if isinstance(deg, dict) else deg,
-    }
-
-    event = next((e for e in reversed(manifest.get("events") or []) if e.get("event") == "eval"), None)
-    details = (event or {}).get("details") or {}
-    out["suite"] = details.get("suite")
-    out["judge_scope"] = details.get("judge_scope")
-    out["max_new_tokens"] = details.get("generation_budget")
-    out["heldout_pool"] = details.get("heldout_pool") or (numbers.get("scope") or "")
-    # The identity the rate was measured on travels with the rate, so the section file's own record wins
-    # over the event's: a resumed section can be attributable to a prompt set the later call never read.
-    out["prompt_set_id"] = numbers.get("prompt_set_id") or details.get("heldout_sha")
-    # When the event says the number came from a reused section, the reader has to see that too.
-    out["prompt_set_stale"] = bool(details.get("prompt_set_stale"))
-    return out
+    return normalize(read_numbers(Path(run_dir)), eval_event(manifest))
