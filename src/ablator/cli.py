@@ -1734,6 +1734,7 @@ def cmd_cross_compare(args: argparse.Namespace) -> int:
         n_contrast=args.n_contrast,
         max_new_tokens=args.max_new_tokens,
         device=args.device,
+        overwrite_cited=args.overwrite_cited,
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     if summary.get("stopped"):
@@ -2146,6 +2147,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--n-contrast", type=int, default=16)
     p.add_argument("--max-new-tokens", type=int, default=32)
     p.add_argument("--device", default=_default_device())
+    p.add_argument("--overwrite-cited", action="store_true",
+                   help="write even when the record this run would replace is one a committed report cites. "
+                        "The choice is the caller's, but it has to be stated for the record to be readable "
+                        "afterwards, and the choice travels to the steps this comparison runs (issue #49)")
     p.set_defaults(fn=cmd_cross_compare, config="cross-compare")
 
     p = sub.add_parser("env", help="print environment info for bug reports")

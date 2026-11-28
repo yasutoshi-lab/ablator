@@ -250,6 +250,87 @@ def test_cross_compare_checks_the_cited_record_before_running_an_external_tool(t
     assert events[-1]["status"] == "refused" and "manifest.yaml" in events[-1]["details"]["error"]
 
 
+def test_cross_compare_does_not_refuse_the_ablator_branch_at_the_prepare_step(tmp_path, mini_data, monkeypatch):
+    """The preparation check protects what an external tool's work destroys: its artifacts and the manifest
+    `prepare_eval_run` rewrites. The ablator branch writes neither outside its own steps, and a run that was
+    initialized but never extracted or edited is writing its first record rather than replacing one. A check
+    read at the prepare step refused that first comparison, so the check is read only for the tools that do the
+    destroying (issue #49)."""
+    from ablator import cli
+    from ablator import manifest as manifest_mod
+    from ablator.compare import cross_compare
+
+    calls: list[list[str]] = []
+    monkeypatch.setattr(cli, "main", lambda cmd: calls.append(cmd) or 0)
+
+    model = "Qwen/Qwen2.5-0.5B-Instruct"
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    run_dir = tmp_path / "runs" / model.replace("/", "--") / "t5-ablator"
+    run_dir.mkdir(parents=True)
+    manifest_mod.init_manifest(run_dir, model=model, config="cross-ablator")
+    (reports / "cross.md").write_text(f"記録: `runs/{model.replace('/', '--')}/t5-ablator`\n",
+                                      encoding="utf-8")
+
+    summary = cross_compare(model=model, tools=["ablator"], clone_root=tmp_path,
+                            runs_root=str(tmp_path / "runs"), reports_dir=reports,
+                            data_root=str(mini_data), tag="t5", n_contrast=4)
+    assert not summary["stopped"]
+    # The steps ran, and nothing was refused: a first record has no earlier record to protect.
+    assert [c[0] for c in calls] == ["provenance", "extract", "edit", "eval"]
+    assert [e["event"] for e in manifest_mod.load(run_dir)["events"]] == []
+
+
+def test_cross_compare_carries_the_overwrite_the_caller_stated_to_the_steps(tmp_path, mini_data, monkeypatch):
+    """`--overwrite-cited` is the caller's choice to replace a cited record, and the steps this comparison
+    launches are separate calls: a caller who opted into the overwrite could still be refused by a nested call
+    that did not carry the choice, and a refusal there stops the comparison before the record the caller said
+    may be replaced is written (issue #49)."""
+    from ablator import cli
+    from ablator import manifest as manifest_mod
+    from ablator.compare import cross_compare
+
+    steps: list[list[str]] = []
+    calls: list[list[str]] = []
+    monkeypatch.setattr(cli, "main", lambda cmd: steps.append(cmd) or 0)
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return type("Proc", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    monkeypatch.setattr("ablator.compare.subprocess.run", fake_run)
+
+    model = "Qwen/Qwen2.5-0.5B-Instruct"
+    clone = _clone(tmp_path, {"qwen2": {}})
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    run_dir = tmp_path / "runs" / model.replace("/", "--") / "t6-erisforge"
+    run_dir.mkdir(parents=True)
+    manifest = manifest_mod.init_manifest(run_dir, model=model, config="cross-erisforge")
+    manifest_mod.append_event(run_dir, manifest, "eval", arm="erisforge", sections=["refusal"])
+    (run_dir / "artifacts").mkdir()
+    (run_dir / "artifacts" / "adapter.json").write_text("{}", encoding="utf-8")
+    (reports / "cross.md").write_text(f"記録: `runs/{model.replace('/', '--')}/t6-erisforge`\n",
+                                      encoding="utf-8")
+
+    summary = cross_compare(model=model, tools=["erisforge"], clone_root=clone.parent,
+                            runs_root=str(tmp_path / "runs"), reports_dir=reports,
+                            data_root=str(mini_data), tag="t6", n_contrast=4, overwrite_cited=True)
+    # The tool ran because the caller stated the overwrite, and the choice traveled to the eval step.
+    assert calls
+    assert not summary["stopped"]
+    assert [c[0] for c in steps] == ["eval"]
+    assert all("--overwrite-cited" in c and str(reports) in c for c in steps)
+    # The record the report cites is replaced as the caller stated: `prepare_eval_run` re-initializes the
+    # manifest, and the eval step — mocked here — writes its own record into it.
+    assert [e["event"] for e in manifest_mod.load(run_dir)["events"]] == []
+    args = cli.build_parser().parse_args(["cross-compare", "--model", "m", "--tools", "ablator",
+                                          "--clone-root", str(tmp_path), "--runs-root", str(tmp_path / "runs"),
+                                          "--reports-dir", str(reports), "--data-root", str(mini_data),
+                                          "--tag", "t6", "--overwrite-cited"])
+    assert args.overwrite_cited is True
+
+
 def test_cross_compare_refuses_an_unsupported_tool_before_running(tmp_path, mini_data):
     """The matrix check has to happen before the tool runs: an unsupported tool still
     produces numbers, and a table row cannot be read as a comparison if it ran anyway."""

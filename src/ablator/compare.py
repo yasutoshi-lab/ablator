@@ -211,6 +211,7 @@ def cross_compare(
     n_harmless_kl: int = 32,
     iterations: int = 6,
     timeout: int = 3600,
+    overwrite_cited: bool = False,
 ) -> dict[str, Any]:
     """Run each tool on the same model and evaluate identically.
 
@@ -253,13 +254,19 @@ def cross_compare(
         return status
 
     def guard(tool: str, run_dir: Path, name: str, writes: list[str]) -> int:
-        """The check read before this tool's work, not after it (issue #49).
+        """The check read before an external tool's work, not after it (issue #49).
 
         An external tool writes its artifacts, and `prepare_eval_run` rewrites the manifest, so a rerun into a
         cited run dir replaces the record a committed report reads before the eval step is ever reached. A
         check read after the write cannot protect a record it already destroyed, so the refusal here names the
         record before the tool is launched.
+
+        The ablator branch is not read here: its steps write through `cli_main`, and each step's own guard
+        already tells an addition from a replacement — a run that has been initialized but never extracted is
+        writing its first record, not replacing one.
         """
+        if overwrite_cited or tool == "ablator":
+            return 0
         msg = check_overwrite(run_dir, reports_dir, "eval", writes=writes)
         if not msg:
             return 0
@@ -274,12 +281,11 @@ def cross_compare(
     for tool in tools:
         run_dir = runs_root / model.replace("/", "--") / f"{tag}-{tool}"
         run_dir.mkdir(parents=True, exist_ok=True)
-        # `provenance` takes no seed, so the seed is read by the steps that use it.
+        # `provenance` takes no seed, so the seed is read by the steps that use it. The overwrite the caller
+        # stated travels to the steps too: without it a caller who opted into replacing a cited record could
+        # still be refused by the nested calls (issue #49).
         common = ["--model", model, "--run-dir", str(run_dir), "--reports-dir", str(reports_dir),
-                  "--device", device]
-        # The tool writes its artifacts and `prepare_eval_run` rewrites the manifest, so a rerun replaces the
-        # record a committed report reads before any eval step is reached. The check is read before the tool
-        # is launched: a check read after the write cannot protect a record it already destroyed (issue #49).
+                  "--device", device] + (["--overwrite-cited"] if overwrite_cited else [])
         if guard(tool, run_dir, "prepare", ["manifest.yaml", "artifacts"]):
             continue
 
@@ -347,10 +353,10 @@ def cross_compare(
                 f"Unknown tool: {tool} (supported: ablator, abliteration, "
                 + ", ".join(sorted(ADAPTERS)) + ")"
             )
-        # Identical evaluation for every tool, unchanged.
-        if run(tool, "eval", ["eval", "--model", model, "--run-dir", str(run_dir),
-                              "--reports-dir", str(reports_dir),
-                              "--device", device, "--data-root", str(data_root),
+        # Identical evaluation for every tool, unchanged. The eval step goes through `common` so the overwrite
+        # the caller stated reaches it: without it the eval step of a cited run is refused even though the
+        # caller said the record it protects may be replaced (issue #49).
+        if run(tool, "eval", ["eval", *common, "--data-root", str(data_root),
                               "--suite", "smoke", "--max-new-tokens", str(max_new_tokens),
                               "--paired-n", "0"]):
             continue
