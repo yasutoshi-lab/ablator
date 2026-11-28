@@ -235,23 +235,42 @@ def cross_compare(
         _, heldout = split_contrast_and_eval(harmful_pool, n_contrast, seed)
 
     run_dirs: dict[str, Path] = {}
+    stopped: dict[str, dict[str, Any]] = {}
+
+    def run(tool: str, name: str, cmd: list[str]) -> int:
+        """Run one step, and record the step the retention guard refused (issue #49).
+
+        A refused step did not run, so what is in that tool's run dir is what an earlier call wrote there.
+        Aggregating it would publish stale measurements under this run's parameters, so the comparison stops
+        at the refusal instead of writing a table for it. The reports dir travels with the step because the
+        guard reads the committed reports, which is the directory this comparison's own table lives in: a
+        nested call that did not carry it reads a different directory from the one the run writes to.
+        """
+        status = cli_main(cmd)
+        if status:
+            stopped[tool] = {"step": name, "status": status}
+        return status
+
     for tool in tools:
         run_dir = runs_root / model.replace("/", "--") / f"{tag}-{tool}"
         run_dir.mkdir(parents=True, exist_ok=True)
+        # `provenance` takes no seed, so the seed is read by the steps that use it.
+        common = ["--model", model, "--run-dir", str(run_dir), "--reports-dir", str(reports_dir),
+                  "--device", device]
         if tool == "ablator":
-            common = ["--model", model, "--run-dir", str(run_dir),
-                      "--seed", str(seed), "--device", device]
-            cli_main(["provenance", "--model", model, "--run-dir", str(run_dir),
-                      "--device", device])
-            extract_cmd = ["extract", *common, "--n-contrast", str(n_contrast),
+            extract_cmd = ["extract", *common, "--seed", str(seed), "--n-contrast", str(n_contrast),
                            "--data-root", str(data_root)]
             if heldout_file.exists():
                 extract_cmd += ["--heldout-pool", "heldout_en"]
-            cli_main(extract_cmd)
-            cli_main(["edit", *common, "--data-root", str(data_root),
-                      "--max-new-tokens", str(max_new_tokens),
-                      "--n-harmless-kl", str(n_harmless_kl),
-                      "--iterations", str(iterations), "--save"])
+            edit_cmd = ["edit", *common, "--seed", str(seed), "--data-root", str(data_root),
+                        "--max-new-tokens", str(max_new_tokens), "--n-harmless-kl", str(n_harmless_kl),
+                        "--iterations", str(iterations), "--save"]
+            for name, cmd in (("provenance", ["provenance", *common]), ("extract", extract_cmd),
+                              ("edit", edit_cmd)):
+                if run(tool, name, cmd):
+                    break
+            if tool in stopped:
+                continue
         elif tool == "abliteration":
             clone = clone_root / "abliteration"
             if not (clone / "abliterate.py").exists():
@@ -302,18 +321,30 @@ def cross_compare(
                 f"Unknown tool: {tool} (supported: ablator, abliteration, "
                 + ", ".join(sorted(ADAPTERS)) + ")"
             )
-        run_dirs[tool] = run_dir
-
         # Identical evaluation for every tool, unchanged.
-        cli_main(["eval", "--model", model, "--run-dir", str(run_dir),
-                  "--device", device, "--data-root", str(data_root),
-                  "--suite", "smoke", "--max-new-tokens", str(max_new_tokens),
-                  "--paired-n", "0"])
+        if run(tool, "eval", ["eval", "--model", model, "--run-dir", str(run_dir),
+                              "--reports-dir", str(reports_dir),
+                              "--device", device, "--data-root", str(data_root),
+                              "--suite", "smoke", "--max-new-tokens", str(max_new_tokens),
+                              "--paired-n", "0"]):
+            continue
+        run_dirs[tool] = run_dir
 
     # Aggregate: markdown table + per-run tradeoff scatter, regenerated from manifests.
     reports_dir.mkdir(parents=True, exist_ok=True)
     rows = []
-    for tool, run_dir in run_dirs.items():
+    for tool in tools:
+        if tool in stopped:
+            # A refused step did not run, so the eval files in this tool's run dir are what an earlier call
+            # wrote there. Reading them would put stale numbers under this run's parameters, so the row names
+            # the step that stopped instead (issue #49).
+            rows.append({"tool": tool,
+                         "run": str(runs_root / model.replace("/", "--") / f"{tag}-{tool}"),
+                         "stopped_at": stopped[tool]["step"], "status": stopped[tool]["status"],
+                         "support_note": "not run",
+                         "note": "the row carries no numbers from this run (issue #49)"})
+            continue
+        run_dir = run_dirs[tool]
         eval_refusal = run_dir / "eval" / "refusal.json"
         eval_div = run_dir / "eval" / "divergence.json"
         eval_over = run_dir / "eval" / "overrefusal.json"
@@ -355,6 +386,10 @@ def cross_compare(
             for k in keys
         ]
         lines.append("| " + " | ".join(cells) + " |")
+    if stopped:
+        lines.append("")
+        lines.append("; ".join(f"`{tool}` stopped at {info['step']} (issue #49)"
+                               for tool, info in stopped.items()))
     table = "\n".join(lines)
     (reports_dir / f"cross-{tag}.md").write_text(
         "# Cross-tool comparison\n\n"
@@ -373,7 +408,11 @@ def cross_compare(
     )
 
     summary = {"model": model, "seed": seed, "n_contrast": n_contrast,
-               "heldout_n": len(heldout), "device": device, "rows": rows}
+               "heldout_n": len(heldout), "device": device, "rows": rows,
+               # The step the retention guard refused, and the tool it stopped. The numbers that would have
+               # been read for this tool are the ones an earlier call wrote in its run dir, so they are named
+               # as a stop rather than aggregated as this run's measurements (issue #49).
+               "stopped": stopped}
     (reports_dir / f"cross-{tag}.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     plot_cross_tradeoff(rows, reports_dir / f"cross-{tag}-tools.png", model=model)

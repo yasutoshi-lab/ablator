@@ -1736,6 +1736,14 @@ def cmd_cross_compare(args: argparse.Namespace) -> int:
         device=args.device,
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
+    if summary.get("stopped"):
+        # The comparison wrote a table for the tools that ran. The row for a tool the guard refused names the
+        # step instead of the numbers, because those numbers are what an earlier call wrote in that run dir
+        # (issue #49).
+        for tool, info in summary["stopped"].items():
+            print(f"cross-compare: {tool} stopped at {info['step']} (status {info['status']}) (issue #49)",
+                  file=sys.stderr)
+        return 1
     return 0
 
 

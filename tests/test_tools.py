@@ -159,6 +159,42 @@ def test_cross_compare_accepts_string_paths(tiny_model_and_tokenizer, mini_data,
     assert summary["rows"][0]["support_note"].endswith("unknown")
 
 
+def test_cross_compare_stops_at_a_step_the_retention_guard_refuses(tmp_path, mini_data, monkeypatch):
+    """The steps `cross_compare` runs go through the retention guard, and a refusal is a status the caller
+    has to read. A comparison that aggregates a tool whose step was refused publishes stale measurements
+    under this run's parameters, and a nested call that does not carry `--reports-dir` reads a different
+    directory from the one the run writes to, so the comparison stops at the refusal and names it (issue
+    #49)."""
+    from ablator import cli
+    from ablator.compare import cross_compare
+
+    calls: list[list[str]] = []
+
+    def fake_main(cmd):
+        calls.append(cmd)
+        return 1 if cmd[0] == "extract" else 0
+
+    monkeypatch.setattr(cli, "main", fake_main)
+    reports = str(tmp_path / "reports")
+    summary = cross_compare(model="m", tools=["ablator"], clone_root=str(tmp_path),
+                            runs_root=str(tmp_path / "runs"), reports_dir=reports,
+                            data_root=str(mini_data), tag="t3", n_contrast=4, device="cpu")
+    assert summary["stopped"]["ablator"] == {"step": "extract", "status": 1}
+    # The comparison stopped at the refusal: the eval step never ran for this tool.
+    assert [c[0] for c in calls] == ["provenance", "extract"]
+    assert all("--reports-dir" in c and reports in c for c in calls)
+    # The row names the stop instead of reading the numbers an earlier call left in the run dir.
+    row = summary["rows"][0]
+    assert row["stopped_at"] == "extract"
+    assert row.get("residual_refusal_rate") is None
+    assert "stopped at extract" in (tmp_path / "reports" / "cross-t3.md").read_text(encoding="utf-8")
+    args = cli.build_parser().parse_args(["cross-compare", "--model", "m", "--tools", "ablator",
+                                          "--clone-root", str(tmp_path), "--runs-root", str(tmp_path / "runs"),
+                                          "--reports-dir", reports, "--data-root", str(mini_data),
+                                          "--tag", "t3"])
+    assert cli.cmd_cross_compare(args) == 1
+
+
 def test_cross_compare_refuses_an_unsupported_tool_before_running(tmp_path, mini_data):
     """The matrix check has to happen before the tool runs: an unsupported tool still
     produces numbers, and a table row cannot be read as a comparison if it ran anyway."""
