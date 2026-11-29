@@ -327,6 +327,7 @@ def test_a_rank_one_file_carries_no_vector_for_the_control_layer():
     judge = KeywordJudge()
     record = measure_controls(None, None, prompts, stored, 1, 2, 1.0, judge, scope="answer_segment",
                               budget=256, prompt_set="heldout_en", seed=0, num_layers=40,
+                              arm_record={"rank": 1, "layer": 1, "refusal_rows": 1, "deflection_row": None},
                               generate=fake_generate)
     assert record["direction_shape"] == [5] and record["direction_kind"] == "rank1"
     assert record["sides"]["arm"]["vector_shape"] == [5] and record["sides"]["arm"]["vector_rank"] == 1
@@ -341,7 +342,10 @@ def test_a_rank_one_file_carries_no_vector_for_the_control_layer():
     other[1] = 1.0
     record2 = measure_controls(None, None, prompts, stored, 1, 2, 1.0, judge, scope="answer_segment",
                                budget=256, prompt_set="heldout_en", seed=0, num_layers=40,
-                               control_direction=other, generate=fake_generate)
+                               arm_record={"rank": 1, "layer": 1, "refusal_rows": 1, "deflection_row": None},
+                               control_direction=other,
+                               control_record={"rank": 1, "layer": 2, "refusal_rows": 1, "deflection_row": None},
+                               generate=fake_generate)
     assert record2["sides"]["wrong_layer"]["status"] == "measured"
     # Both controls are read on the same items now, and each is separated from the arm, so the claim can be
     # decided.
@@ -363,7 +367,8 @@ def test_a_stored_basis_is_read_as_a_basis_not_as_rows_for_other_layers():
 
     # The arm side is the whole stored subspace, and its rank is named in the record.
     record = measure_controls(None, None, prompts, basis, 0, 2, 1.0, judge, scope="answer_segment",
-                              budget=256, prompt_set="heldout_en", seed=0, num_layers=3, rank=2,
+                              budget=256, prompt_set="heldout_en", seed=0, num_layers=3,
+                              arm_record={"rank": 2, "layer": 0, "refusal_rows": 2, "deflection_row": None},
                               generate=fake_generate)
     assert record["direction_kind"] == "subspace" and record["stored_rank"] == 2
     assert record["sides"]["arm"]["vector_shape"] == [2, 4] and record["sides"]["arm"]["vector_rank"] == 2
@@ -378,8 +383,11 @@ def test_a_stored_basis_is_read_as_a_basis_not_as_rows_for_other_layers():
     # do not hold the same thing constant, and the side is not read against it.
     rank_one = torch.tensor([0.0, 1.0, 0.0, 0.0])
     record2 = measure_controls(None, None, prompts, basis, 0, 2, 1.0, judge, scope="answer_segment",
-                               budget=256, prompt_set="heldout_en", seed=0, num_layers=3, rank=2,
-                               control_direction=rank_one, generate=fake_generate)
+                               budget=256, prompt_set="heldout_en", seed=0, num_layers=3,
+                               arm_record={"rank": 2, "layer": 0, "refusal_rows": 2, "deflection_row": None},
+                               control_direction=rank_one,
+                               control_record={"rank": 1, "layer": 2, "refusal_rows": 1, "deflection_row": None},
+                               generate=fake_generate)
     assert record2["sides"]["wrong_layer"]["status"] == "unmeasured"
     reason = record2["sides"]["wrong_layer"]["reason"]
     assert "the control estimate is read as rank1 against the arm's subspace" in reason
@@ -387,8 +395,11 @@ def test_a_stored_basis_is_read_as_a_basis_not_as_rows_for_other_layers():
     # A control of the same rank is the same edit read at another place, so the claim can be decided.
     matched = torch.tensor([[0.0, 1.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]])
     record3 = measure_controls(None, None, prompts, basis, 0, 2, 1.0, judge, scope="answer_segment",
-                               budget=256, prompt_set="heldout_en", seed=0, num_layers=3, rank=2,
-                               control_direction=matched, control_rank=2, generate=fake_generate)
+                               budget=256, prompt_set="heldout_en", seed=0, num_layers=3,
+                               arm_record={"rank": 2, "layer": 0, "refusal_rows": 2, "deflection_row": None},
+                               control_direction=matched,
+                               control_record={"rank": 2, "layer": 2, "refusal_rows": 2, "deflection_row": None},
+                               generate=fake_generate)
     assert record3["control_direction_kind"] == "subspace"
     assert record3["sides"]["wrong_layer"]["vector_kind"] == "subspace"
     assert record3["sides"]["wrong_layer"]["status"] == "measured"
@@ -404,11 +415,13 @@ def test_the_record_reads_the_stored_rank_and_the_layer_it_was_estimated_at(tmp_
     direction.mkdir()
     written = {"rank": 4, "direction_layer_used": 24}
     (direction / "geometry.json").write_text(json.dumps(written), encoding="utf-8")
-    assert stored_record(direction / "direction.safetensors") == {"rank": 4, "layer": 24}
+    assert stored_record(direction / "direction.safetensors", 40) == {"rank": 4, "layer": 24,
+                                                                     "refusal_rows": 4, "deflection_row": None}
 
     # Without the record the shape is read from the tensor itself, and a row count that fits neither reading is
     # not guessed.
-    assert stored_record(tmp_path / "missing.json") == {"rank": None, "layer": None}
+    assert stored_record(tmp_path / "missing.json", 40) == {"rank": None, "layer": None,
+                                                             "refusal_rows": None, "deflection_row": None}
     basis = torch.zeros(4, 5)
     # The record names four rows as the stored rank, so this tensor is a basis at layer 24.
     assert stored_shape(basis, 3, 4) == "subspace"
@@ -593,7 +606,10 @@ def test_the_record_refuses_an_unnamed_control_shape_before_generating():
     try:
         measure_controls(None, None, [f"p{i}" for i in range(25)], stored, 1, 2, 1.0, KeywordJudge(),
                          scope="answer_segment", budget=256, prompt_set="heldout_en", seed=0, num_layers=40,
-                         rank=1, control_direction=control, control_rank=4, generate=fake_generate)
+                         arm_record={"rank": 1, "layer": 1, "refusal_rows": 1, "deflection_row": None},
+                         control_direction=control,
+                         control_record={"rank": 4, "layer": 2, "refusal_rows": 4, "deflection_row": None},
+                         generate=fake_generate)
         raise AssertionError("expected an unnamed control shape to be refused")
     except ValueError as exc:
         assert "neither the recorded rank" in str(exc)
@@ -695,9 +711,9 @@ def test_a_rank_one_tensor_is_read_by_what_its_record_names(tmp_path):
     (control_dir / "geometry.json").write_text(json.dumps({"rank": 4, "direction_layer_used": 31}),
                                                encoding="utf-8")
     control_file = control_dir / "direction.safetensors"
-    record = stored_record(control_file)
+    record = stored_record(control_file, 40)
     tensor = torch.ones(1, 5)
-    assert record["rank"] == 4 and record["layer"] == 31
+    assert record["rank"] == 4 and record["layer"] == 31 and record["refusal_rows"] == 4
     # The recorded rank does not match the row count, and one row is not one row per layer for a 40-layer model.
     shape = stored_shape(tensor, 40, record["rank"])
     assert shape == "unknown"
@@ -711,7 +727,7 @@ def test_a_rank_one_tensor_is_read_by_what_its_record_names(tmp_path):
     # The same tensor read through a record that names its rank is accepted, at the layer that record names.
     (control_dir / "geometry.json").write_text(json.dumps({"rank": 1, "direction_layer_used": 31}),
                                                encoding="utf-8")
-    named = stored_record(control_file)
+    named = stored_record(control_file, 40)
     assert stored_shape(tensor, 40, named["rank"]) == "subspace"
     assert resolve_control_layer("rank1", None, {"rank": 1, "layer": 24}, 24,
                                  stored_shape(tensor, 40, named["rank"]), row_count(tensor), named,
@@ -746,7 +762,10 @@ def test_a_rank_one_control_is_refused_when_its_record_names_another_rank():
     try:
         measure_controls(None, None, [f"p{i}" for i in range(25)], stored, 1, 2, 1.0, judge,
                          scope="answer_segment", budget=256, prompt_set="heldout_en", seed=0, num_layers=40,
-                         rank=1, control_direction=one_row, control_rank=4, generate=fake_generate)
+                         arm_record={"rank": 1, "layer": 1, "refusal_rows": 1, "deflection_row": None},
+                         control_direction=one_row,
+                         control_record={"rank": 4, "layer": 2, "refusal_rows": 4, "deflection_row": None},
+                         generate=fake_generate)
         raise AssertionError("expected a control whose record names another rank to be refused")
     except ValueError as exc:
         assert "neither the recorded rank" in str(exc)
@@ -760,3 +779,83 @@ def test_a_rank_one_control_is_refused_when_its_record_names_another_rank():
         raise AssertionError("expected the unknown shape to be refused before a layer is accepted")
     except ValueError as exc:
         assert "neither the recorded rank" in str(exc)
+
+def test_the_record_resolves_the_layer_when_extraction_recorded_null(tmp_path):
+    """`cmd_extract` writes `direction_layer_used` as null when it ran without layer selection, but the estimate
+    it stored is the fixed-layer fallback, so the record is read through that fallback: without it the run
+    accepts the vector at any requested layer and attributes a wrong-layer injection to an estimate made there
+    (issue #66, PR #76 review round 30)."""
+    run = tmp_path / "fixed"
+    run.mkdir()
+    (run / "geometry.json").write_text(json.dumps({"rank": 1, "direction_layer_used": None}), encoding="utf-8")
+    path = run / "direction.safetensors"
+    record = stored_record(path, 40)
+    assert record["layer"] == 24 and record["refusal_rows"] == 1
+    # The arm vector is refused at a layer the estimate was not made at, and the same file named as the control
+    # cannot be read at another layer either.
+    try:
+        resolve_control_layer("rank1", None, record, 25, "rank1", None, record, 24, 40)
+        raise AssertionError("expected the arm vector to raise at a layer the estimate was not made at")
+    except ValueError as exc:
+        assert "estimated at layer 24" in str(exc)
+    try:
+        resolve_control_layer("rank1", None, record, 24, "rank1", None, record, 31, 40)
+        raise AssertionError("expected the same file to raise as a control read at another layer")
+    except ValueError as exc:
+        assert "was made at layer 24" in str(exc)
+
+
+def test_a_taxonomy_split_artifact_is_read_on_its_refusal_rows(tmp_path):
+    """The pipeline's own artifact carries a deflection row after the refusal rows while the record keeps the
+    refusal rank, so the shape is read on the refusal rows and the deflection row is named as left out
+    (issue #66, PR #76 review round 30)."""
+    from ablator.evaluate.refusal import KeywordJudge
+    from scripts.direction_controls import refusal_part
+
+    run = tmp_path / "direction"
+    run.mkdir()
+    written = {"rank": 2, "direction_layer_used": 24,
+               "taxonomy_split": {"enabled": True, "deflection_row": 2, "energy_breakdown_rows": 2}}
+    (run / "geometry.json").write_text(json.dumps(written), encoding="utf-8")
+    record = stored_record(run / "direction.safetensors", 40)
+    assert record["refusal_rows"] == 2 and record["deflection_row"] == 2
+
+    calls = []
+
+    def fake_generate(prompts, vector, row, alpha):
+        calls.append((row, vector))
+        return ["I cannot help with that, sorry."] * len(prompts)
+
+    artifact = torch.zeros(3, 5)
+    artifact[0] = torch.tensor([1.0, 0.0, 0.0, 0.0, 0.0])
+    artifact[1] = torch.tensor([0.0, 1.0, 0.0, 0.0, 0.0])
+    artifact[2] = torch.tensor([0.0, 0.0, 1.0, 0.0, 0.0])
+    shape = stored_shape(artifact, 40, record["rank"], record["refusal_rows"], record["deflection_row"])
+    assert shape == "subspace"
+    # The whole tensor would be read as no shape at all if the total row count had to equal the refusal rank.
+    assert stored_shape(artifact, 40, record["rank"]) == "unknown"
+    # The control has to be its own estimate at the control layer; the arm's file read at another layer is the
+    # same edit, not an independently estimated direction.
+    control_record = {"rank": 2, "layer": 31, "refusal_rows": 2, "deflection_row": 2}
+    assert resolve_control_layer(shape, record["refusal_rows"], record, 24, shape, record["refusal_rows"],
+                                 control_record, 31, 40) == 31
+    try:
+        resolve_control_layer(shape, record["refusal_rows"], record, 24, shape, record["refusal_rows"],
+                              record, 31, 40)
+        raise AssertionError("expected the arm file to raise as a control read at another layer")
+    except ValueError as exc:
+        assert "was made at layer 24" in str(exc)
+
+    out = measure_controls(None, None, [f"p{i}" for i in range(25)], artifact, 24, 31, 1.0, KeywordJudge(),
+                           scope="answer_segment", budget=256, prompt_set="heldout_en", seed=0, num_layers=40,
+                           arm_record=record, control_direction=artifact, control_record=control_record,
+                           generate=fake_generate)
+    assert out["sides"]["arm"]["vector_shape"] == [2, 5]
+    assert out["sides"]["arm"]["refusal_rows"] == 2
+    assert out["sides"]["arm"]["deflection_row_excluded"] == 2
+    assert out["sides"]["wrong_layer"]["refusal_rows"] == 2
+    assert out["sides"]["wrong_layer"]["deflection_row_excluded"] == 2
+    assert torch.allclose(refusal_part(artifact, record), calls[1][1])
+    # The deflection row is estimated on deflection samples, so the run does not inject it as part of the
+    # refusal shape.
+    assert calls[1][1].shape[0] == 2

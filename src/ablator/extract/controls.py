@@ -92,8 +92,9 @@ def norm_matched_random(row: torch.Tensor, seed: int = 0) -> torch.Tensor:
     return out
 
 
-def stored_shape(direction: torch.Tensor, num_layers: int, rank: int | None = None) -> str:
-    """How a stored direction file has to be read (issue #66, PR #76 review round 8).
+def stored_shape(direction: torch.Tensor, num_layers: int, rank: int | None = None,
+                 refusal_rows: int | None = None, deflection_row: int | None = None) -> str:
+    """How a stored direction file has to be read (issue #66, PR #76 review rounds 8 and 30).
 
     `cmd_extract` writes either the selected layer's rank-1 direction as a one-dimensional vector, or the
     rank-r basis at that layer as a tensor with `rank` rows. A tensor with one row per layer plus the embedding
@@ -105,14 +106,21 @@ def stored_shape(direction: torch.Tensor, num_layers: int, rank: int | None = No
     A single vector is the shape the pipeline stored only when its record names rank 1. A record naming a larger
     rank means the tensor handed to the run is not what that record read, so it is not accepted as `rank1` just
     because it has one row (issue #66, PR #76 review round 29).
+
+    A taxonomy-split artifact carries the deflection row after the refusal rows, while the record keeps the
+    refusal rank. The shape is read on the refusal rows the record names, as the edit path does, so a valid
+    artifact is not classified as `unknown` for having one row more than the refusal rank (issue #66, PR #76
+    review round 30).
     """
     if direction.dim() == 1:
         if rank is not None and rank != 1:
             return "unknown"
         return "rank1"
-    if rank is not None and direction.shape[0] == rank:
+    rows = int(direction.shape[0])
+    named = refusal_rows if refusal_rows is not None else rank
+    if named is not None and (rows == named or (deflection_row is not None and rows == named + 1)):
         return "subspace"
-    if direction.shape[0] == num_layers + 1:
+    if rows == num_layers + 1:
         return "per_layer"
     return "unknown"
 

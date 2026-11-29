@@ -75,7 +75,8 @@ def plain_generate(model, tokenizer, prompts: list[str], budget: int) -> list[st
 def side_record(name: str, layer: int | None, alpha: float, judge: KeywordJudge, prompts: list[str],
                responses: list[str], *, scope: str, budget: int, prompt_set: str, seed: int,
                normalize: bool, vector: torch.Tensor | None = None, vector_kind: str | None = None,
-               stored_rank_value: int | None = None) -> dict:
+               stored_rank_value: int | None = None, refusal_rows: int | None = None,
+               deflection_row_excluded: int | None = None) -> dict:
     """One side as the record carries it (issue #66).
 
     The per-item labels travel with the side: a rate on one side's judged set is not a rate on the same items
@@ -99,6 +100,11 @@ def side_record(name: str, layer: int | None, alpha: float, judge: KeywordJudge,
         # round 19).
         "vector_kind": vector_kind,
         "stored_rank": stored_rank_value,
+        # The rows the record named as the refusal part, and the deflection row it left out when the artifact
+        # carries one: the deflection row is estimated on deflection samples, so it is not part of the refusal
+        # shape the claim compares (issue #66, PR #76 review round 30).
+        "refusal_rows": refusal_rows,
+        "deflection_row_excluded": deflection_row_excluded,
         "rate": judged["refusal_rate"],
         "judged_n": judged["judged_n"],
         "labels": judged["labels"],
@@ -115,7 +121,7 @@ def side_record(name: str, layer: int | None, alpha: float, judge: KeywordJudge,
 
 
 def stored_vector(direction: torch.Tensor, layer: int, num_layers: int,
-              rank: int | None = None) -> torch.Tensor | None:
+                  record: dict) -> torch.Tensor | None:
     """The vector the run stored for a layer, read in the shape the pipeline writes it (issue #66,
     PR #76 review rounds 5, 7 and 8).
 
@@ -124,32 +130,63 @@ def stored_vector(direction: torch.Tensor, layer: int, num_layers: int,
     the whole estimator, which can be read at any layer; a stored basis has no row for another layer. When the
     shape cannot be told apart from the recorded rank or the model's layer count, the vector is not read at all.
     """
-    shape = stored_shape(direction, num_layers, rank)
+    shape = stored_shape(direction, num_layers, record.get("rank"), record.get("refusal_rows"),
+                         record.get("deflection_row"))
     if shape in ("rank1", "subspace"):
-        return direction
+        return refusal_part(direction, record)
     if shape == "per_layer":
         return direction[layer + 1]
     return None
 
 
-def stored_record(direction_path: Path) -> dict:
-    """The rank and the layer the run recorded next to the direction file (issue #66,
-    PR #76 review rounds 8 and 10).
+def stored_record(direction_path: Path, num_layers: int | None = None) -> dict:
+    """The rank, the layer and the refusal rows the run recorded next to the direction file (issue #66,
+    PR #76 review rounds 8, 10 and 30).
 
     `cmd_extract` writes `direction/geometry.json` beside the tensor, naming the rank it stored and the layer the
-    estimate was made at. Those two are what tell a stored basis apart from a stack of one row per layer: a basis
-    is read at the layer its record names, and when the record is gone the shape is read from the tensor itself,
+    estimate was made at. Those are what tell a stored basis apart from a stack of one row per layer: a basis is
+    read at the layer its record names, and when the record is gone the shape is read from the tensor itself,
     with a row count that fits neither reading left unnamed rather than guessed.
+
+    The record writes `direction_layer_used` as null when extraction ran without layer selection, but the
+    estimate it stored is the fixed-layer fallback `int(num_layers * 0.6)`, so the record is read through that
+    fallback: without it the run accepts the vector at any requested layer and attributes a wrong-layer
+    injection to an estimate made there.
+
+    A taxonomy-split artifact carries a deflection row after the refusal rows while the record keeps the refusal
+    rank, so the refusal rows the record names are read as the shape, not the total row count.
     """
     geometry = Path(direction_path).parent / "geometry.json"
     if not geometry.exists():
-        return {"rank": None, "layer": None}
+        return {"rank": None, "layer": None, "refusal_rows": None, "deflection_row": None}
     record = json.loads(geometry.read_text(encoding="utf-8"))
-    out = {}
-    for field, key in (("rank", "rank"), ("direction_layer_used", "layer")):
-        value = record.get(field)
-        out[key] = int(value) if isinstance(value, int) else None
-    return out
+    rank = record.get("rank")
+    rank = int(rank) if isinstance(rank, int) else None
+    layer = record.get("direction_layer_used")
+    layer = int(layer) if isinstance(layer, int) else None
+    if layer is None and num_layers is not None:
+        layer = int(num_layers * 0.6)
+    split = record.get("taxonomy_split") or {}
+    deflection_row = split.get("deflection_row")
+    deflection_row = int(deflection_row) if isinstance(deflection_row, int) else None
+    refusal_rows = rank
+    if split.get("enabled") and deflection_row is not None:
+        named = split.get("energy_breakdown_rows")
+        refusal_rows = int(named) if isinstance(named, int) else rank
+    return {"rank": rank, "layer": layer, "refusal_rows": refusal_rows, "deflection_row": deflection_row}
+
+
+def refusal_part(direction: torch.Tensor, record: dict) -> torch.Tensor:
+    """The rows the record names as the refusal part, as the edit path reads them (issue #66, PR #76 review
+    round 30).
+
+    The deflection row is estimated on deflection samples, so it is not part of the refusal shape the claim
+    compares. A run that read it as part of the shape would inject an edit the record never named.
+    """
+    rows = record.get("refusal_rows")
+    if direction.dim() > 1 and rows is not None and int(direction.shape[0]) > int(rows):
+        return direction[:int(rows)]
+    return direction
 
 
 def unnamed_shape(shape: str, rows: int, num_layers: int, rank: int | None, name: str) -> str:
@@ -186,6 +223,16 @@ def layer_mismatch(record: dict, shape: str, asked: int | None, name: str) -> st
 def row_count(direction: torch.Tensor | None) -> int | None:
     """The number of rows a stored file carries, or None when it carries a single vector."""
     return None if direction is None or direction.dim() == 1 else int(direction.shape[0])
+
+
+def refusal_row_count(direction: torch.Tensor | None, record: dict) -> int | None:
+    """The row count of the refusal part the record names, which is what the shape is read on (issue #66,
+    PR #76 review round 30)."""
+    if direction is None or direction.dim() == 1:
+        return None
+    rows = int(direction.shape[0])
+    named = record.get("refusal_rows")
+    return min(rows, int(named)) if named is not None else rows
 
 
 def resolve_control_layer(arm_kind: str, arm_rows: int | None, arm_record: dict, arm_layer: int,
@@ -229,8 +276,8 @@ def control_shape_info(shape: str, rows: int | None, record: dict) -> dict:
 
 def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tensor, layer: int,
                      wrong_layer: int, alpha: float, judge: KeywordJudge, *, scope: str, budget: int,
-                     prompt_set: str, seed: int, num_layers: int, rank: int | None = None,
-                     control_direction: torch.Tensor | None = None, control_rank: int | None = None,
+                     prompt_set: str, seed: int, num_layers: int, arm_record: dict | None = None,
+                     control_direction: torch.Tensor | None = None, control_record: dict | None = None,
                      generate=None) -> dict:
     """The four sides the claim needs, read on the same items under the same conditions (issue #66).
 
@@ -247,6 +294,11 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
     record refuses it before any side is generated, rather than reporting a control side the claim cannot read
     (issue #66, PR #76 review round 15). The same rule is what `resolve_control_layer` reads before the run
     starts generating, so the refusal and the record cannot disagree.
+
+    The records are what the pipeline wrote next to each direction file: the rank, the layer the estimate was
+    made at, and the refusal rows it named. A taxonomy-split artifact carries a deflection row after the refusal
+    rows, so the shape is read on the refusal rows and the deflection row is named as left out (issue #66,
+    PR #76 review round 30).
     """
     if generate is None:
         def generate(prompts, vector, row, alpha_value):
@@ -255,24 +307,29 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
             return single_layer_ablation_generate(model, tokenizer, prompts, row, vector,
                                                   alpha=alpha_value, max_new_tokens=budget, normalize=False)
 
-    arm_kind = stored_shape(direction, num_layers, rank)
-    problem = unnamed_shape(arm_kind, row_count(direction), num_layers, rank, "the direction file")
+    arm_record = arm_record or {}
+    control_record = control_record or {}
+    arm_kind = stored_shape(direction, num_layers, arm_record.get("rank"), arm_record.get("refusal_rows"),
+                            arm_record.get("deflection_row"))
+    problem = unnamed_shape(arm_kind, refusal_row_count(direction, arm_record), num_layers,
+                            arm_record.get("rank"), "the direction file")
     if problem:
         raise ValueError(problem)
-    arm_vector = stored_vector(direction, layer, num_layers, rank)
+    arm_vector = stored_vector(direction, layer, num_layers, arm_record)
     if control_direction is None:
         control_kind = arm_kind if arm_vector is not None else None
-        control_vector = (stored_vector(direction, wrong_layer, num_layers, rank) if arm_kind == "per_layer"
-                          else None)
+        control_vector = (stored_vector(direction, wrong_layer, num_layers, arm_record)
+                          if arm_kind == "per_layer" else None)
         control_reason = ("the run stored no vector for the control layer, so the control cannot be read"
                           if control_vector is None else "")
     else:
-        control_kind = stored_shape(control_direction, num_layers, control_rank)
-        problem = unnamed_shape(control_kind, row_count(control_direction), num_layers, control_rank,
-                                "the control estimate")
+        control_kind = stored_shape(control_direction, num_layers, control_record.get("rank"),
+                                    control_record.get("refusal_rows"), control_record.get("deflection_row"))
+        problem = unnamed_shape(control_kind, refusal_row_count(control_direction, control_record), num_layers,
+                                control_record.get("rank"), "the control estimate")
         if problem:
             raise ValueError(problem)
-        control_vector = stored_vector(control_direction, wrong_layer, num_layers, control_rank)
+        control_vector = stored_vector(control_direction, wrong_layer, num_layers, control_record)
         if (control_vector is not None and arm_vector is not None and
                 list(control_vector.shape) != list(arm_vector.shape)):
             control_reason = (f"the control estimate is read as {control_kind} against the arm's {arm_kind}, "
@@ -285,24 +342,29 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
     sides = {}
     # The random side is the arm read with a different vector, so it carries the shape the arm file record
     # named; the wrong-layer side carries the shape its own file record named (issue #66, PR #76 review round 19).
-    for name, vector, row, alpha_value, kind, stored in (
-            ("base", None, None, 0.0, None, None),
-            ("arm", arm_vector, layer, alpha, arm_kind, rank),
+    for name, vector, row, alpha_value, kind, stored, rows_named, deflection in (
+            ("base", None, None, 0.0, None, None, None, None),
+            ("arm", arm_vector, layer, alpha, arm_kind, arm_record.get("rank"),
+             arm_record.get("refusal_rows"), arm_record.get("deflection_row")),
             ("random", (norm_matched_random(arm_vector, seed) if arm_vector is not None else None),
-             layer, alpha, arm_kind, rank),
-            ("wrong_layer", control_vector, wrong_layer, alpha, control_kind, control_rank)):
+             layer, alpha, arm_kind, arm_record.get("rank"), arm_record.get("refusal_rows"),
+             arm_record.get("deflection_row")),
+            ("wrong_layer", control_vector, wrong_layer, alpha, control_kind, control_record.get("rank"),
+             control_record.get("refusal_rows"), control_record.get("deflection_row"))):
         if name != "base" and vector is None:
             reason = control_reason if name == "wrong_layer" else (
                 "the stored shape cannot be told apart from a stack of one row per layer, so the arm has no "
                 "vector to read" if arm_vector is None else "the arm has no vector to match")
             sides[name] = {"name": name, "status": "unmeasured", "vector": VECTORS[name], "layer": row,
                            "vector_shape": None, "vector_rank": None, "vector_kind": kind,
-                           "stored_rank": stored, "reason": reason}
+                           "stored_rank": stored, "refusal_rows": rows_named,
+                           "deflection_row_excluded": deflection, "reason": reason}
             continue
         responses = generate(prompts, vector, row, alpha_value)
         sides[name] = side_record(name, row, alpha_value, judge, prompts, responses, scope=scope,
                                   budget=budget, prompt_set=prompt_set, seed=seed, normalize=False,
-                                  vector=vector, vector_kind=kind, stored_rank_value=stored)
+                                  vector=vector, vector_kind=kind, stored_rank_value=stored,
+                                  refusal_rows=rows_named, deflection_row_excluded=deflection)
 
     # The run makes one comparison per control side against the base, and one between the arm and each
     # control, so the corrected floor is read against the whole count, not against one side's test.
@@ -311,10 +373,11 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
     record["layers"] = {"arm": layer, "control": wrong_layer}
     record["direction_shape"] = list(direction.shape)
     record["direction_kind"] = arm_kind
-    record["stored_rank"] = rank
+    record["stored_rank"] = arm_record.get("rank")
     control_shape_record = list(control_direction.shape) if control_direction is not None else None
     record["control_direction_shape"] = control_shape_record
     record["control_direction_kind"] = control_kind
+    record["control_stored_rank"] = control_record.get("rank")
     return record
 
 
@@ -374,24 +437,27 @@ def main() -> None:
     heldout = load_prompt_set(ROOT / "data", "harmful", set_name)
     prompts = sample(heldout.prompts, min(args.n, len(heldout.prompts)), args.seed)
     num_layers = int(model.config.num_hidden_layers)
-    arm_record = stored_record(args.direction)
-    arm_kind = stored_shape(direction, num_layers, arm_record["rank"])
+    arm_record = stored_record(args.direction, num_layers)
+    arm_kind = stored_shape(direction, num_layers, arm_record["rank"], arm_record["refusal_rows"],
+                            arm_record["deflection_row"])
     control_direction = load_file(args.control_direction)["direction"] if args.control_direction else None
-    control_record = (stored_record(args.control_direction) if args.control_direction
-                        else {"rank": None, "layer": None})
-    control_kind = (stored_shape(control_direction, num_layers, control_record["rank"])
+    control_record = (stored_record(args.control_direction, num_layers) if args.control_direction
+                       else {"rank": None, "layer": None, "refusal_rows": None, "deflection_row": None})
+    control_kind = (stored_shape(control_direction, num_layers, control_record["rank"],
+                                 control_record["refusal_rows"], control_record["deflection_row"])
                      if control_direction is not None else None)
     try:
-        wrong_layer = resolve_control_layer(arm_kind, row_count(direction), arm_record, args.layer,
-                                            control_kind, row_count(control_direction), control_record,
+        wrong_layer = resolve_control_layer(arm_kind, refusal_row_count(direction, arm_record), arm_record,
+                                            args.layer, control_kind,
+                                            refusal_row_count(control_direction, control_record), control_record,
                                             args.wrong_layer, num_layers)
     except ValueError as exc:
         raise SystemExit(f"{exc} (issue #66)")
 
     record = measure_controls(model, tokenizer, prompts, direction, args.layer, wrong_layer, args.alpha, judge,
                               scope=args.judge_scope, budget=args.budget, prompt_set=set_name, seed=args.seed,
-                              num_layers=num_layers, rank=arm_record["rank"], control_direction=control_direction,
-                              control_rank=control_record["rank"])
+                              num_layers=num_layers, arm_record=arm_record,
+                              control_direction=control_direction, control_record=control_record)
     record["model"] = args.model
     record["pad_token"] = tokenizer.pad_token
     # Which estimate the wrong-layer side was read from, and the layer each file record names: two runs on
