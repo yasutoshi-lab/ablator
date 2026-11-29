@@ -162,6 +162,10 @@ def run_labels(args, rules: dict) -> None:
         budgets.discard(None)
         row = {
             "scope": scope, "n": len(judged),
+            # The items this row's decision reads on, kept for the noise lookup: with `--scope both` the two
+            # scopes judge different sets, so a row cannot be matched against a record for another scope
+            # (issue #68, PR #80 review round 6).
+            "_names": judged,
             "answer_segment_missing": segment_missing,
             "generation_budget": sorted(budgets) if len(budgets) > 1 else (sorted(budgets)[0] if budgets else None),
             f"{args.a}_refused": sum(1 for k in judged if refused(la[k])),
@@ -193,12 +197,14 @@ def run_labels(args, rules: dict) -> None:
             # PR #80 review round 3). A field the run cannot name is not called compatible.
             noise = null_repeat_record(getattr(args, "noise_record", None), r["scope"],
                                        dict(run_conditions(args, r["generation_budget"], set_name=args.set),
-                                            names=judged))
+                                            names=r.get("_names")))
             r["noise_repeat"] = noise
             decision = difference_decision(r["delta_pp"], r["decidable_after_correction"], noise)
             r["difference_after_correction"] = decision["difference"]
             r["noise_floor_pp"] = decision["noise_floor_pp"]
             r["floor_decided_by"] = decision["reason"]
+            # The names are what the decision read, not a number the table reports.
+            r.pop("_names", None)
         print(json.dumps(r, ensure_ascii=False), flush=True)
     out = Path(args.out) if args.out else Path("reports") / f"paired-labels-{args.a}-{args.b}.json"
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -346,12 +352,15 @@ def main() -> None:
                 cell["noise_floor_pp"] = decision["noise_floor_pp"]
                 cell["floor_decided_by"] = decision["reason"]
 
-    # Strip the per-item maps only after every arm has been compared against them.
+    # Strip the per-item maps and the item names only after every decision has read them.
     for r in rows:
         for task in tasks:
-            r[task].pop("_items", None)
-            r[task].pop("_names", None)
-            r.pop("_dir", None)
+            cell = r.get(task)
+            if isinstance(cell, dict):
+                cell.pop("_items", None)
+                cell.pop("_names", None)
+        r.pop("_dir", None)
+        r.pop("_names", None)
 
     # The base row is first so the arms can be read in the order they were measured.
     rows = [r for r in rows if r["arm"] == "base"] + [r for r in rows if r["arm"] != "base"]

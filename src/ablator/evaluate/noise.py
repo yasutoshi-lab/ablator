@@ -44,16 +44,20 @@ def flags_repeat(key: str, first: list[int | None], second: list[int | None], co
     """Two reads of the same items, and the difference the harness produced between them.
 
     `first` and `second` carry one flag per item, in the same order, with None for an item one read could not
-    read. `conditions` names what the two reads shared, and `pairing` says how the items were matched.
+    read. `conditions` names what the two reads shared, and `pairing` says how the items were matched. The names
+    the record keeps are the items both reads could read, not the whole input.
     """
+    common = [index for index in range(min(len(first), len(second)))
+              if first[index] is not None and second[index] is not None]
+    given = names if names is not None else pairing.get("names")
+    # The record names the items the floor was actually measured on. A label one read could not judge leaves an
+    # item out of the measurement, so naming the whole input would let a later decision read a floor measured on
+    # a subset as if it covered the full sample (issue #68, PR #80 review round 6).
+    used = [given[index] for index in common if index < len(given)] if given is not None else None
     out = {"scope": key, "status": "unmeasured", "n": 0,
           "first_rate": None, "second_rate": None, "disagreements": None,
           "movement_pp": None, "noise_floor_pp": None, "sampling_floor_pp": None,
-          "conditions": conditions, "pairing": dict(pairing, names=names), "reason": ""}
-    common = [index for index in range(min(len(first), len(second)))
-              if first[index] is not None and second[index] is not None]
-    if names is not None:
-        common = [index for index in common if index < len(names)]
+          "conditions": conditions, "pairing": dict(pairing, names=used), "reason": ""}
     if not common:
         out["reason"] = ("no item was readable on both reads, so the harness produced no difference to measure "
                          "on this key")

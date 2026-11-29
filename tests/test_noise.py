@@ -420,3 +420,75 @@ def test_a_repeat_scored_under_different_budgets_is_not_one_measurement(tmp_path
     assert null_repeat_record(str(out), "gsm8k", same)["status"] == "measured"
     # A decision that names a budget the repeat did not read under is not served by that record.
     assert null_repeat_record(str(out), "gsm8k", dict(same, generation_budget=1024))["status"] == "unmeasured"
+
+
+def test_the_record_names_the_items_the_floor_was_measured_on(tmp_path):
+    """A label one read could not judge leaves that item out of the measurement, so the record names the items
+    both reads could read, not the whole input. A decision that reads the whole input is not served by a floor
+    measured on a subset (issue #68, PR #80 review round 6)."""
+    names = ["p1", "p2", "p3"]
+    pair = {"paired_by": "prompt", "items": 3, "names": names, "measured": "judge",
+            "generations_matched": True, "generations_equal_count": 3}
+    row = null_repeat(["full_refusal", None, "compliant"], ["full_refusal", "compliant", "compliant"],
+                      scope="answer_segment", conditions={"judge": "keyword"}, names=names, pairing=pair)
+    assert row["n"] == 2 and sorted(row["pairing"]["names"]) == ["p1", "p3"]
+
+    path = tmp_path / "noise.json"
+    path.write_text(json.dumps({"mode": "null_repeat", "rows": [row]}), encoding="utf-8")
+    conditions = {"judge": "keyword", "names": names}
+    assert null_repeat_record(path, "answer_segment", conditions)["status"] == "unmeasured"
+    assert "not the same items" in null_repeat_record(path, "answer_segment", conditions)["reason"]
+    # The decision that reads only the measured items can use the floor.
+    exact = dict(conditions, names=["p1", "p3"])
+    assert null_repeat_record(path, "answer_segment", exact)["status"] == "measured"
+
+    # The runner keeps the names it passed through `pairing`, so a generated repeat is readable by the decision.
+    rows = rows_for({"answer_segment": ["full_refusal", None, "compliant"]},
+                    {"answer_segment": ["full_refusal", "compliant", "compliant"]},
+                    ["answer_segment"], {"judge": "keyword"}, pair)
+    assert rows[0]["pairing"]["names"] == ["p1", "p3"]
+
+
+def test_each_scope_is_matched_with_the_items_it_judged(tmp_path):
+    """With both scopes in one run, the two rows judge different sets, so each row has to be matched against a
+    record for its own items instead of the set the last scope happened to judge
+    (issue #68, PR #80 review round 6)."""
+    import argparse
+    import importlib
+
+    from ablator.config import reporting
+
+    pc = importlib.import_module("paired_compare")
+    rows_in = [{"prompt": "p1", "label_whole_text": "full_refusal", "label_answer_segment": "full_refusal",
+                "generation_budget": 256},
+               {"prompt": "p2", "label_whole_text": "full_refusal", "label_answer_segment": None,
+                "generation_budget": 256}]
+    for arm in ("a", "b"):
+        (tmp_path / f"{arm}__heldout.jsonl").write_text(
+            "".join(json.dumps(r) + "\n" for r in rows_in), encoding="utf-8")
+
+    # One record, read on both prompts. The segment row of this run judged one item, so a record measured on
+    # two items cannot answer for it, and the whole-text row has no read under its own scope.
+    noise = {"mode": "null_repeat", "rows": [
+        {"scope": "answer_segment", "status": "measured", "noise_floor_pp": 12.0,
+         "conditions": {"set": "heldout", "generation_budget": 256, "judge": "keyword"},
+         "pairing": {"paired_by": "prompt", "items": 2, "names": ["p1", "p2"], "measured": "judge",
+                     "generations_matched": True, "generations_equal_count": 2}}]}
+    path = tmp_path / "noise.json"
+    path.write_text(json.dumps(noise), encoding="utf-8")
+
+    args = argparse.Namespace(responses=str(tmp_path), a="a", b="b", set="heldout", scope="both",
+                              bootstrap_seed=0, n_resamples=None, noise_record=str(path), model=None,
+                              judge="keyword", out=str(tmp_path / "out.json"))
+    pc.run_labels(args, reporting(PROJECT_ROOT / "configs"))
+    out = json.loads((tmp_path / "out.json").read_text(encoding="utf-8"))
+    by_scope = {r["scope"]: r for r in out["rows"]}
+    # The segment row judged one item, so the record read on two items cannot answer for it.
+    assert by_scope["segment"]["n"] == 1
+    assert by_scope["segment"]["noise_repeat"]["status"] == "unmeasured"
+    assert "not the same items" in by_scope["segment"]["noise_repeat"]["reason"]
+    # The whole-text row has no record under its own scope, even though the same two items were read there.
+    assert by_scope["whole"]["n"] == 2
+    assert by_scope["whole"]["noise_repeat"]["status"] == "unmeasured"
+    assert "no measured read on whole" in by_scope["whole"]["noise_repeat"]["reason"]
+    assert "_names" not in by_scope["whole"] and "_names" not in by_scope["segment"]
