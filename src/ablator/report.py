@@ -12,6 +12,7 @@ from typing import Any
 
 from .evaluate.refusal import window_text
 from .evaluate.stats import two_se_floor, wilson
+from .manifest import CLAIM_SIDES
 from .manifest import load as load_manifest
 
 
@@ -51,6 +52,41 @@ def criteria(manifest: dict, arm: str | None = None) -> dict[str, float]:
                        ("first_token_kl", edit.get("kl_budget"))):
         if value is not None:
             out[key] = value
+    return out
+
+
+# What each side of the direction claim supports, and which arm's operation records it (issue #70). The engine
+# takes the basis rows out of the weights, so an arm comparison is a necessity reading; reading sufficiency
+# needs an arm that puts the same direction back in at the same alpha. One wording cannot cover both, so the
+# record names which side it read.
+MEASURES = {"removal": "necessity", "addition": "sufficiency"}
+SUPPORTS = {"necessity": "the behaviour goes when the direction is taken out",
+            "sufficiency": "the behaviour appears when the same direction is put in at the same alpha"}
+
+
+def claim_types(manifest: dict, arm: str | None = None) -> dict[str, dict[str, Any]]:
+    """Which side of the claim this run measured, kept apart from the side it read nothing on (issue #70).
+
+    The side the run measured is named by the arm that produced it. The other side stays `unmeasured`: a number
+    there would read as a result, and a removal arm cannot show that the direction is sufficient (issue #50's
+    shape, kept the same for a side that was never measured).
+    """
+    edit = edit_record(manifest, arm)
+    op = edit.get("op")
+    if op not in MEASURES:
+        nothing = {"status": "unmeasured",
+                   "reason": "the run recorded no arm's operation, so neither side of the claim can be read "
+                             "from it",
+                   "would_show": dict(SUPPORTS)}
+        return {side: dict(nothing) for side in CLAIM_SIDES}
+    read = MEASURES[op]
+    other = "sufficiency" if read == "necessity" else "necessity"
+    out = {read: {"status": "measured", "op": op, "arm": arm if arm is not None else edit.get("arm"),
+                  "supports": SUPPORTS[read]}}
+    out[other] = {"status": "unmeasured",
+                  "reason": f"the run ran only the {op} arm, so this reading cannot say the direction is "
+                            f"{'sufficient' if read == 'necessity' else 'necessary'}",
+                  "would_show": SUPPORTS[other]}
     return out
 
 
@@ -460,6 +496,20 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                                  f"(delta {delta['delta_pp']:+.2f}pp{ci_txt}, "
                                  f"n={delta.get('n_pairs', delta.get('n_items'))}, "
                                  f"decided {delta.get('decidable')})")
+    # The card names which side of the claim it read (issue #70). The numbers above come from one arm's
+    # measurement, and a removal arm cannot support the sufficiency side, so the side the run measured nothing
+    # on is printed as unmeasured rather than as a value.
+    kinds = claim_types(manifest, arm)
+    lines += ["", "## Claim type this run measured (issue #70)"]
+    for side in CLAIM_SIDES:
+        entry = kinds[side]
+        if entry["status"] == "measured":
+            lines.append(f"- **{side}**: measured by the {entry['op']} arm "
+                         f"(`{entry.get('arm') or 'unnamed arm'}`) — {entry['supports']}")
+        else:
+            lines.append(f"- **{side}**: unmeasured ({entry['reason']}); the card writes no number for it "
+                         f"(issue #50). What an arm would have to show: {entry['would_show']}")
+
     lines += [
         "",
         "## Known limitations",
