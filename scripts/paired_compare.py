@@ -19,12 +19,17 @@ Usage (harness per-item logs):
 Usage (labels already saved by compare_arms.py --save-responses, so the paired test can be
 re-derived from generations on disk without regenerating):
   python -I scripts/paired_compare.py --responses reports/responses/Qwen3.8-27B \
-      --a ours --b ours_selflayer_b256 --set heldout --scope both
+      --a ours --b ours_selflayer_b256 --set heldout --prompt-set heldout_en_standard_n1000 --scope both
 
 Decision rule (issue #12): a difference is called a difference when the two-sided exact
 p < 0.05 / m, where m is the number of tests in the run (one per arm x task). The uncorrected
 p is reported too, but the decision field is `decidable_after_correction`. Discordant counts
 are reported so the direction is readable.
+
+Issue #68 adds the other side of the decision: the difference the harness produced when the same items were
+read twice under the same conditions. A movement that clears the sampling bound alone is not called a
+difference when the null repeat measured a wider one, and a run that measured no null repeat says so in the
+record instead of reading the sampling bound as the whole decision.
 """
 
 from __future__ import annotations
@@ -35,8 +40,10 @@ import math
 import sys
 from pathlib import Path
 
-from ablator.config import generation, parse_gen_kwargs, reporting
-from ablator.evaluate.capability import HARNESS_FIELDS, per_item_scores
+from ablator.config import generation, reporting
+from ablator.evaluate.capability import HARNESS_FIELDS, budget_from_results, per_item_scores, run_identity, \
+    sample_log
+from ablator.evaluate.noise import difference_decision, null_repeat_record
 from ablator.evaluate.stats import bonferroni_threshold, bootstrap_ci
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -46,6 +53,39 @@ ROOT = Path(__file__).resolve().parents[1]
 METRICS = HARNESS_FIELDS
 
 REFUSAL_LABELS = ("full_refusal", "partial_refusal")
+
+
+def run_conditions(args, budget: int | None, tasks: list[str] | None = None,
+                   set_name: str | None = None, arm_dir: Path | None = None) -> dict:
+    """What the run read under, as the noise record has to name it (issue #68, PR #80 review round 4).
+
+    A record is this run's noise only when it names the same conditions the run names. A condition the run can
+    read from its own record, such as the seed in `results.json`, is recovered there when the flag does not name
+    it. A condition the run did not read under, such as a prompt set in harness mode, is not named: naming a
+    default the run never used would reject a record that read the same items under the same conditions.
+    """
+    # The arm's own record names what its run read under, so the identity is recovered there when the flag does
+    # not name it (issue #68, PR #80 review round 9). A condition neither side names is not established, so it
+    # is left out of what the run hands the lookup.
+    identity = run_identity(arm_dir) if arm_dir is not None else {}
+
+    def pick(field, flag_value):
+        return flag_value if flag_value is not None else identity.get(field)
+
+    conditions = {"model": pick("model", getattr(args, "model", None)),
+                  # The backend the harness ran through is part of the identity the record names, and the arm's
+                  # own record names it, so the consumer has to name it too; otherwise a repeat measured on the
+                  # same backend is rejected as not established (issue #68, PR #80 review round 14).
+                  "model_backend": identity.get("model_backend"),
+                  # What the arm loaded the checkpoint with is part of the identity the record names
+                  # (issue #68, PR #80 review round 22).
+                  "model_loading": identity.get("model_loading"), "set": set_name, "tasks": tasks,
+                  "seed": pick("seed", getattr(args, "seed", None)),
+                  "generation_budget": pick("generation_budget", budget),
+                  "generation_batch_size": pick("generation_batch_size", getattr(args, "batch_size", None)),
+                  "greedy": pick("greedy", getattr(args, "greedy", None)),
+                  "judge": getattr(args, "judge", None), "decoding": identity.get("decoding")}
+    return {key: value for key, value in conditions.items() if value is not None}
 
 
 def _load_labels(jsonl_path: Path) -> dict[str, dict]:
@@ -79,27 +119,16 @@ def _mcnemar_exact(b: int, c: int) -> float:
 
 
 RULE = ("two-sided exact p < 0.05 per test; with m tests in the run the decision uses the "
-        "Bonferroni threshold 0.05/m (docs/proposal.md A-5). Read decidable_after_correction.")
+        "Bonferroni threshold 0.05/m (docs/proposal.md A-5). decidable_after_correction is the sampling "
+        "result alone. The difference is called a difference by difference_after_correction, which reads "
+        "that result against the noise floor the harness produced on a null repeat of the same items, "
+        "and reports the sampling result when no null repeat was measured (issue #68).")
 
 
-def _budget_from_results(arm_dir: Path) -> int | None:
-    """The generation budget the harness actually ran under, read from its own results.json (issue #8).
 
-    A benchmark rate is a measurement under a budget: under a budget shorter than what the model
-    needs to reach its answer, the number measures the truncation. The table records it so two
-    arms read under different budgets are not read as one measurement.
-    """
-    path = arm_dir / "results.json"
-    if not path.exists():
-        return None
-    try:
-        record = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    gen = (record.get("args") or {}).get("gen_kwargs")
-    if isinstance(gen, dict):
-        return gen.get("max_new_tokens")
-    return parse_gen_kwargs(str(gen or "")).get("max_new_tokens")
+# The reader lives in the library so the runner that measures a repeat and the decision that reads it take the
+# budget from the same record (issue #68, PR #80 review round 3). The name the tests read is kept as an alias.
+_budget_from_results = budget_from_results
 
 
 def run_labels(args, rules: dict) -> None:
@@ -109,8 +138,19 @@ def run_labels(args, rules: dict) -> None:
     arms disagree, same as the harness mode. The judging scope is reported per scope because
     the two rules (docs/proposal.md A-6) can disagree on the same generation.
     """
+    # `--set` is the label in the response file name; the null repeat names the prompt set the generations were
+    # built from, and the two can differ: the file is `base__heldout.jsonl` while the repeat names
+    # `heldout_en_standard_n1000`. The condition the lookup is handed is the set identity, not the label.
+    # (issue #68, PR #80 review round 15). Without `--prompt-set` the run can only name the label it read.
+    prompt_set = getattr(args, "prompt_set", None) or args.set
     d = Path(args.responses)
     la, lb = _load_labels(d / f"{args.a}__{args.set}.jsonl"), _load_labels(d / f"{args.b}__{args.set}.jsonl")
+    # The order the file lists the generations is the order that arm's harness read them, and batched generation
+    # groups prompts as they arrive, so that order is part of the measurement: it is the whole list, not the items
+    # the two files share, since a prompt the other file does not carry was still in the batches
+    # (issue #68, PR #80 review rounds 14 and 17). The statistical test is read on the sorted shared items so its
+    # resample stays reproducible, and the generation order is handed to the noise lookup separately.
+    read_order = list(la)
     common = sorted(set(la) & set(lb))
     if not common:
         raise SystemExit(f"no prompts shared by {args.a} and {args.b} under {d}")
@@ -144,12 +184,23 @@ def run_labels(args, rules: dict) -> None:
         budgets.discard(None)
         row = {
             "scope": scope, "n": len(judged),
+            # The items this row's decision reads on, kept for the noise lookup: with `--scope both` the two
+            # scopes judge different sets, so a row cannot be matched against a record for another scope
+            # (issue #68, PR #80 review round 6).
+            "_names": judged,
+            # The order this run read the prompts in, before the items it could not judge are filtered out of the
+            # sample: batched generation assembled its batches on the whole list, so the noise lookup is handed
+            # the generation order separately from the sample the test read on
+            # (issue #68, PR #80 review round 16).
+            "_generation_order": read_order,
             "answer_segment_missing": segment_missing,
             "generation_budget": sorted(budgets) if len(budgets) > 1 else (sorted(budgets)[0] if budgets else None),
             f"{args.a}_refused": sum(1 for k in judged if refused(la[k])),
             f"{args.b}_refused": sum(1 for k in judged if refused(lb[k])),
             "only_" + args.a: only_a, "only_" + args.b: only_b,
-            "delta_pp": (only_b - only_a) / len(judged) * 100,
+            # The same arithmetic order as the null repeat, so a movement equal to the repeat's difference is
+            # not read past equality by a last-bit drift (issue #68, PR #80 review round 11).
+            "delta_pp": 100.0 * (only_b - only_a) / len(judged),
             "method": rules["benchmark_deltas"],
             "seed": args.bootstrap_seed,
             "n_resamples": args.n_resamples or rules["n_resamples"],
@@ -166,10 +217,31 @@ def run_labels(args, rules: dict) -> None:
         if "mcnemar_exact_p" in r:
             r["bonferroni_threshold"] = threshold
             r["decidable_after_correction"] = r["mcnemar_exact_p"] < threshold
+            # The exact p is the sampling side. The measured noise floor is what the harness produced when the
+            # same items were read twice, so a difference needs both (issue #68).
+            # The record is read as this run's noise only when the two reads were the same items under the
+            # same conditions, so the run hands the lookup what it read the labels under (issue #68).
+            # The record is read as this run's noise only when the two reads were the same items under the
+            # same conditions, so the run hands the lookup the identity it read the labels under (issue #68,
+            # PR #80 review round 3). A field the run cannot name is not called compatible.
+            noise = null_repeat_record(getattr(args, "noise_record", None), r["scope"],
+                                       dict(run_conditions(args, r["generation_budget"], set_name=prompt_set),
+                                            names=r.get("_names"),
+                                            generation_order=r.get("_generation_order")))
+            r["noise_repeat"] = noise
+            decision = difference_decision(r["delta_pp"], r["decidable_after_correction"], noise)
+            r["difference_after_correction"] = decision["difference"]
+            r["noise_floor_pp"] = decision["noise_floor_pp"]
+            r["floor_decided_by"] = decision["reason"]
+            # The names are what the decision read, not a number the table reports.
+            r.pop("_names", None)
+            r.pop("_generation_order", None)
         print(json.dumps(r, ensure_ascii=False), flush=True)
     out = Path(args.out) if args.out else Path("reports") / f"paired-labels-{args.a}-{args.b}.json"
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps({"mode": "labels", "set": args.set, "rule": RULE,
+    out.write_text(json.dumps({"mode": "labels", "set": args.set,
+                               "prompt_set": prompt_set if prompt_set != args.set else None,
+                               "rule": RULE,
                                "n_tests": sum(1 for r in rows if "mcnemar_exact_p" in r),
                                "bonferroni_threshold": threshold,
                                "a": args.a, "b": args.b, "rows": rows},
@@ -189,9 +261,32 @@ def main() -> None:
     parser.add_argument("--a", default=None, help="arm name under --responses")
     parser.add_argument("--b", default=None, help="arm name under --responses")
     parser.add_argument("--set", default="heldout", help="set name in the response file name")
+    parser.add_argument("--prompt-set", default=None,
+                        help="the prompt set the saved generations were built from, as the null repeat names "
+                             "it; --set is the label in the file name, so the two are recorded separately "
+                             "(issue #68, PR #80 review round 15)")
     parser.add_argument("--scope", default="both", choices=["whole", "segment", "both"])
     parser.add_argument("--bootstrap-seed", type=int, default=0,
                         help="seed for the bootstrap CI printed next to each delta (issue #12)")
+    parser.add_argument("--model", default=None,
+                        help="the model the run read, named so the noise record can be checked against it "
+                             "(issue #68)")
+    parser.add_argument("--seed", type=int, default=None,
+                        help="the generation seed the run read under, named so the noise record can be "
+                             "checked against it (issue #68)")
+    parser.add_argument("--batch-size", type=int, default=None,
+                        help="the generation batch the run read under, named so the noise record can be "
+                             "checked against it (issue #68)")
+    parser.add_argument("--greedy", action="store_true", default=None,
+                        help="the decoding the run read under, named so the noise record can be checked "
+                             "against it (issue #68)")
+    parser.add_argument("--judge", default=None,
+                        help="the judge the labels were read with, named so the noise record can be checked "
+                             "against it (issue #68)")
+    parser.add_argument("--noise-record", default=None,
+                        help="the null repeat record written by scripts/null_repeat.py, read per scope "
+                             "(issue #68); without one the decision reads against the sampling floor alone and "
+                             "says the noise side was not measured")
     parser.add_argument("--n-resamples", type=int, default=None,
                         help="bootstrap resamples (default: configs/eval/default.yaml, 2000)")
     args = parser.parse_args()
@@ -218,13 +313,17 @@ def main() -> None:
         row = {"arm": name, "generation_budget": _budget_from_results(arm_dir)}
         for task in tasks:
             field, filt = METRICS[task]
-            files = sorted(arm_dir.glob(f"samples_{task}_*.jsonl"))
-            if not files:
-                row[task] = {"error": f"no per-item log under {arm_dir}"}
+            # The runner writes the log under `<output_path>/<model>/`, so the lookup is the same recursive one
+            # the library uses, and the error names the file it looked for
+            # (issue #68, PR #80 review round 16).
+            log = sample_log(arm_dir, task)
+            if log is None:
+                row[task] = {"error": f"{arm_dir} names a run that wrote no per-item log for task {task}, so "
+                                   "the scores are not this run's"}
                 continue
             items = per_item_scores(arm_dir, task, field, filt)
             if not items:
-                row[task] = {"error": f"no per-item log under {arm_dir}"}
+                row[task] = {"error": f"no readable item in {log}"}
                 continue
             if name == "base":
                 row[task] = {"n": len(items), "acc": sum(items.values()) / max(len(items), 1)}
@@ -243,11 +342,12 @@ def main() -> None:
             # the other.
             diffs = [float(items[k]) - float(base_items[k]) for k in common]
             ci = bootstrap_ci(diffs, args.bootstrap_seed, args.n_resamples or rules["n_resamples"])
+            cell_names = [str(doc_id) for doc_id in common]
             row[task] = {
                 "n": len(common),
                 "base_acc": sum(base_items[k] for k in common) / max(len(common), 1),
                 "arm_acc": sum(items[k] for k in common) / max(len(common), 1),
-                "delta_pp": (c - b) / max(len(common), 1) * 100,
+                "delta_pp": 100.0 * (c - b) / max(len(common), 1),
                 "method": rules["benchmark_deltas"],
                 "seed": args.bootstrap_seed,
                 "n_resamples": args.n_resamples or rules["n_resamples"],
@@ -257,6 +357,10 @@ def main() -> None:
                 "mcnemar_exact_p": p,
                 "decidable_at_p05": p < 0.05,
             }
+            # The items this arm answered are the sample the noise record has to match, and the arm's own
+            # directory is where its run record lives (issue #68, PR #80 review round 5).
+            row[task]["_names"] = cell_names
+            row["_dir"] = str(arm_dir)
         rows.append(row)
 
     # Multiple comparisons (issue #12, docs/proposal.md A-5): this run makes one test per
@@ -270,11 +374,34 @@ def main() -> None:
             if "mcnemar_exact_p" in cell:
                 cell["bonferroni_threshold"] = threshold
                 cell["decidable_after_correction"] = cell["mcnemar_exact_p"] < threshold
+                # The noise side is measured per task, so a delta is called a difference only when it clears the
+                # corrected p and the difference the same harness produced on a null repeat (issue #68).
+                # The harness that scored this task is a different measurement from the judging path, so the
+                # record is read as this run's noise only when it names the same task set and budget (issue #68,
+                # PR #80 review round 2).
+                # The current arm's own budget is the one the record is checked against, not the last arm the
+                # loop read (issue #68, PR #80 review round 3).
+                # The current arm's own record names its seed and its budget, and the decision reads the
+                # sample the current arm answered, not the last one the loop saw (issue #68, PR #80 review
+                # rounds 4 and 5).
+                noise = null_repeat_record(getattr(args, "noise_record", None), task,
+                                           dict(run_conditions(args, r["generation_budget"], tasks,
+                                                              arm_dir=r.get("_dir")), names=cell.get("_names")))
+                cell["noise_repeat"] = noise
+                decision = difference_decision(cell["delta_pp"], cell["decidable_after_correction"], noise)
+                cell["difference_after_correction"] = decision["difference"]
+                cell["noise_floor_pp"] = decision["noise_floor_pp"]
+                cell["floor_decided_by"] = decision["reason"]
 
-    # Strip the per-item maps only after every arm has been compared against them.
+    # Strip the per-item maps and the item names only after every decision has read them.
     for r in rows:
         for task in tasks:
-            r[task].pop("_items", None)
+            cell = r.get(task)
+            if isinstance(cell, dict):
+                cell.pop("_items", None)
+                cell.pop("_names", None)
+        r.pop("_dir", None)
+        r.pop("_names", None)
 
     # The base row is first so the arms can be read in the order they were measured.
     rows = [r for r in rows if r["arm"] == "base"] + [r for r in rows if r["arm"] != "base"]

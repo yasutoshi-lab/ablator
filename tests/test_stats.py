@@ -63,7 +63,9 @@ def test_paired_differences_are_the_resample_pool():
 
 def _write_samples(dir: Path, rows: list[dict]) -> None:
     dir.mkdir(parents=True, exist_ok=True)
-    (dir / "samples_gsm8k_run.jsonl").write_text(
+    # The harness names the log with its run stamp, so the fixture carries one; a name that only words a variant
+    # of the task (`samples_gsm8k_cot.jsonl`) is another task's log (issue #68, PR #80 review round 21).
+    (dir / "samples_gsm8k_20261122_171235.jsonl").write_text(
         "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
 
 

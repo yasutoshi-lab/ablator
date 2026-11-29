@@ -21,6 +21,10 @@ direction until every control is a comparison the sample could decide.
 The floor keeps its uncertainty at the boundary. `two_proportion_floor` reads p(1-p), which is 0 at 0% and
 100%, so a single judged item on each side would be called significant. A Wilson interval at the same
 corrected critical value still has width there, so the floor is the wider of the two.
+
+The floor a movement is read against is the wider of that sampling bound and the difference the harness
+produced on a null repeat of the same items (issue #68). The record names both so a run cannot read one as the
+other, and says which of the two decided the movement.
 """
 
 from __future__ import annotations
@@ -32,6 +36,7 @@ import math
 
 import torch
 
+from ..evaluate.noise import (EQUALITY_TOLERANCE_PP, conditions_mismatch, decision_floor, sample_mismatch)
 from ..evaluate.refusal import REFUSAL_LABELS
 from ..evaluate.stats import two_proportion_floor, wilson
 
@@ -194,16 +199,19 @@ def side_mismatch(base: dict[str, Any], side: dict[str, Any]) -> str:
 
 def equivalent(entry: dict[str, Any], margin_pp: float) -> bool:
     """Whether the sample can show the control's movement is inside the margin (issue #66, PR #76 review
-    round 87).
+    round 87, PR #80 review round 2).
 
-    The floor is the half-width of the interval the record reads the movement against, so the whole interval
-    lies inside the margin only when the movement plus the floor stays inside it. A control whose observed
+    The floor is the half-width of the interval the record reads the movement against, which is the wider of the
+    sampling bound and the difference a null repeat measured on the same items (issue #68). So the whole interval
+    lies inside the margin only when the movement plus that floor stays inside it. A control whose observed
     movement is 0 but whose interval reaches further than the margin is not shown to have no effect, so the
     claim cannot treat it as a no-effect control.
     """
-    if entry.get("movement_pp") is None or entry.get("floor_pp") is None:
+    if entry.get("movement_pp") is None or entry.get("decision_floor_full_pp") is None:
         return False
-    return abs(entry["movement_pp"]) + entry["floor_pp"] <= margin_pp
+    # The decision uses the unrounded movement and the unrounded floor, so a boundary comparison is not moved by
+    # rounding either side of it.
+    return abs(entry.get("movement_full_pp", entry["movement_pp"])) + entry["decision_floor_full_pp"] <= margin_pp
 
 
 def _usable(side: dict[str, Any]) -> bool:
@@ -293,7 +301,8 @@ def check_control_layer(direction_rows: int | None, arm_layer: int, wrong_layer:
 
 
 def _compare(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: float,
-             basis: str | None = None) -> dict[str, Any]:
+             basis: str | None = None, noise: dict[str, Any] | None = None,
+             run: dict[str, Any] | None = None) -> dict[str, Any]:
     """The movement between two sides, read on the items both sides could label (issue #66).
 
     Two rates on their own judged sets are not the same items when different generations failed to reach an
@@ -301,8 +310,9 @@ def _compare(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: f
     only compare what each side measured on its own set, and it says which of the two it did.
     """
     entry = {"left": left.get("name") or "the left side", "right": right.get("name") or "the right side",
-             "joint_n": None, "movement_pp": None, "floor_pp": None, "decidable": None, "basis": None,
-             "underpowered": False}
+             "joint_n": None, "joint_names": None, "movement_pp": None, "floor_pp": None,
+             "noise_floor_pp": None,
+             "decision_floor_pp": None, "decidable": None, "basis": None, "underpowered": False}
     left_labels, right_labels = left.get("labels"), right.get("labels")
     indicators: list[tuple[int, int]] | None = None
     if left_labels is not None and right_labels is not None:
@@ -310,12 +320,18 @@ def _compare(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: f
             entry["reason"] = ("the two sides carry different numbers of labels, so the records do not name "
                                "the same items")
             return entry
-        indicators = [(1 if a in REFUSAL_LABELS else 0, 1 if b in REFUSAL_LABELS else 0)
-                      for a, b in zip(left_labels, right_labels) if a is not None and b is not None]
+        joint = [i for i, (a, b) in enumerate(zip(left_labels, right_labels))
+                 if a is not None and b is not None]
+        indicators = [(1 if left_labels[i] in REFUSAL_LABELS else 0,
+                       1 if right_labels[i] in REFUSAL_LABELS else 0) for i in joint]
         if not indicators:
             entry["reason"] = "no item was labelable on both sides, so the movement cannot be read"
             return entry
         entry["joint_n"] = len(indicators)
+        # The items this comparison reads on, named so the noise record can be checked against them: a floor
+        # measured on a different set is not this comparison's noise (issue #68, PR #80 review round 7).
+        entry["joint_names"] = ([left.get("names")[i] for i in joint] if left.get("names") is not None
+                                and right.get("names") is not None else None)
         entry["basis"] = basis or "the items both sides could label"
         p1 = sum(a for a, _ in indicators) / len(indicators)
         p2 = sum(b for _, b in indicators) / len(indicators)
@@ -329,8 +345,41 @@ def _compare(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: f
 
     movement = 100.0 * (p2 - p1)
     floor = 100.0 * _floor(p1, n1, p2, n2, m_tests, alpha, indicators)
+    entry["movement_full_pp"] = movement
     entry["movement_pp"] = round(movement, 2)
+    # The rounded floor is what the record reports; the decision reads the full precision, so a movement just
+    # under the boundary is not turned into a difference by rounding (issue #68, PR #80 review round 2).
+    entry["floor_full_pp"] = floor
     entry["floor_pp"] = round(floor, 2)
+    # The noise floor belongs to the items the repeat measured and to the harness that measured it, so
+    # compatibility is decided for each comparison, not once for the whole run (issue #68, PR #80 review
+    # round 7). A comparison that reads a subset cannot read a floor measured on the whole set as its own.
+    noise = noise or {"status": "unmeasured", "noise_floor_pp": None}
+    if noise.get("status") == "measured":
+        # The record's own sample is what the record names; the comparison's sample is what it read. When the
+        # lookup deferred the check, this is where the two are compared (issue #68, PR #80 review round 8).
+        # The comparison's sample is the items every side could label, and the order the run read the prompts in
+        # is what the batches were assembled from. A subset can line up with the record while the generation read
+        # a different list, so the two are handed apart (issue #68, PR #80 review round 16).
+        # Each side names the prompts it answered, in the order they were read, so the order the batches were
+        # assembled from is what the side records name; the comparison's sample is the items every side could
+        # label. The two are handed apart (issue #68, PR #80 review round 16).
+        order = right.get("generation_order") or right.get("names") or left.get("names")
+        running = dict(run or {}, names=entry.get("joint_names"), generation_order=order)
+        blocked = conditions_mismatch(noise, run or {}) + sample_mismatch(noise, running)
+        if blocked:
+            noise = {"status": "unmeasured", "noise_floor_pp": None, "reason": ", ".join(blocked)}
+    entry["noise_repeat"] = noise
+    # The movement is read against the wider of the sampling bound and the difference the harness produced on a
+    # null repeat of the same items (issue #68). The two are recorded apart so a run cannot read a wide noise
+    # floor as a wide sampling bound, or the other way round.
+    entry["noise_floor_full_pp"] = noise.get("noise_floor_full_pp", noise.get("noise_floor_pp"))
+    noise_floor = entry["noise_floor_full_pp"]
+    entry["noise_floor_pp"] = round(noise_floor, 2) if noise_floor is not None else None
+    decision, which = decision_floor(floor, noise)
+    entry["decision_floor_full_pp"] = decision
+    entry["decision_floor_pp"] = round(decision, 2) if decision is not None else None
+    entry["floor_decided_by"] = which
     if n1 < MIN_DECIDABLE_N or n2 < MIN_DECIDABLE_N:
         # A comparison the sample cannot decide is not a comparison that found no difference, so the record keeps
         # the two apart (issue #66, PR #76 review round 89).
@@ -339,7 +388,11 @@ def _compare(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: f
         entry["reason"] = (f"the comparison reads {n1} items, below the minimum of {MIN_DECIDABLE_N} the "
                            "record can decide on, so the movement is not called a difference")
         return entry
-    entry["decidable"] = bool(movement) and abs(movement) >= floor
+    # The sampling side decides at its boundary; the noise side has to be exceeded, since a movement equal to
+    # the difference the harness produced on its own is that difference and not a measurement (issue #68,
+    # PR #80 review round 2).
+    entry["decidable"] = bool(movement) and abs(movement) >= floor and (
+            noise.get("status") != "measured" or abs(movement) > noise_floor + EQUALITY_TOLERANCE_PP)
     entry["clears_floor"] = entry["decidable"]
     entry["reason"] = ("the movement clears the corrected floor" if entry["decidable"]
                        else "the movement is inside the corrected floor, so the sample cannot decide it")
@@ -397,7 +450,8 @@ def common_items(sides: dict[str, dict[str, Any]]) -> int | None:
 
 
 def _pair(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: float,
-         basis: str | None = None) -> dict[str, Any]:
+         basis: str | None = None, noise: dict[str, Any] | None = None,
+         run: dict[str, Any] | None = None) -> dict[str, Any]:
     """One comparison as the record carries it, refused first when the two sides were not read on the same
     conditions or do not inject the same representation (issue #66, PR #76 review rounds 36 and 45)."""
     entry = _pair_entry(right, basis)
@@ -406,7 +460,7 @@ def _pair(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: floa
         entry["left"] = left.get("name") or "the left side"
         entry["reason"] = f"not the same reading as the {entry['left']} side: {mismatch}"
         return entry
-    comparison = _compare(left, right, m_tests, alpha, basis)
+    comparison = _compare(left, right, m_tests, alpha, basis, noise, run)
     # `left` names the side the movement was read against, so an arm-versus-base comparison is not reported as
     # arm-versus-arm (issue #66, PR #76 review round 69).
     comparison["name"] = entry["name"]
@@ -425,7 +479,8 @@ def _pair_entry(right: dict[str, Any], basis: str | None) -> dict[str, Any]:
 
 
 def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float = 0.05,
-                  equivalence_pp: float = EQUIVALENCE_MARGIN_PP) -> dict[str, Any]:
+                  equivalence_pp: float = EQUIVALENCE_MARGIN_PP,
+                  noise: dict[str, Any] | None = None, run: dict[str, Any] | None = None) -> dict[str, Any]:
     """What the run can claim about the direction, given the controls it measured (issue #66).
 
     `sides` is `base` plus the arm and the two controls, each carrying the rate, the denominator, the scope,
@@ -445,8 +500,10 @@ def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float =
     round 46). Both readings are recorded: the comparison each pair could make, and the comparison on the items
     every side shares.
     """
+    noise = noise or {"status": "unmeasured", "noise_floor_pp": None}
     out = {"m_tests": m_tests, "alpha": alpha, "equivalence_pp": equivalence_pp, "common_items": None,
-           "against_base": {}, "against_arm": {}, "on_common": {}, "claim": None, "reason": ""}
+           "against_base": {}, "against_arm": {}, "on_common": {}, "claim": None, "reason": "",
+           "noise": noise, "run": run or {}}
     base = sides.get(BASE_SIDE) or {}
     if not _usable(base):
         out["reason"] = "the base side produced no rate, so the claim cannot be decided"
@@ -467,7 +524,8 @@ def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float =
             out["against_base"][name] = {"name": name, "decidable": None,
                                          "reason": "this side was not measured"}
             continue
-        out["against_base"][name] = _pair(dict(base, name=BASE_SIDE), dict(side, name=name), m_tests, alpha)
+        out["against_base"][name] = _pair(dict(base, name=BASE_SIDE), dict(side, name=name), m_tests,
+                                          alpha, noise=noise, run=run)
 
     arm_entry = out["against_base"].get("arm") or {}
     if arm_entry.get("decidable") is None:
@@ -482,7 +540,8 @@ def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float =
         if side is None:
             out["against_arm"][name] = {"name": name, "decidable": None, "reason": "this side was not measured"}
             continue
-        out["against_arm"][name] = _pair(dict(arm_side, name="arm"), dict(side, name=name), m_tests, alpha)
+        out["against_arm"][name] = _pair(dict(arm_side, name="arm"), dict(side, name=name), m_tests,
+                                         alpha, noise=noise, run=run)
 
     unusable = [c["name"] for c in out["against_base"].values() if c.get("movement_pp") is None]
     if unusable:
@@ -510,14 +569,26 @@ def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float =
         return out
 
     basis = "the items every side shares"
-    common = {name: dict(side, labels=[side["labels"][index] for index in shared], judged_n=len(shared),
+    # The names have to be subset with the labels: the shared population is the items every side could label,
+    # not the first as many prompts as that count, and the noise record is matched against those items
+    # (issue #68, PR #80 review round 8).
+    # The shared items are the sample the decision reads on, and the order the side read the whole list in is
+    # what the generation batches were assembled from, so the two are kept apart
+    # (issue #68, PR #80 review round 16).
+    common = {name: dict(side, labels=[side["labels"][index] for index in shared],
+                         names=([side["names"][index] for index in shared] if side.get("names") is not None
+                                else None),
+                         generation_order=side.get("names"),
+                         judged_n=len(shared),
                          rate=sum(1 for label in side["labels"] if label in REFUSAL_LABELS) / len(shared))
               for name, side in sides.items()}
     out["on_common"] = {"against_base": {name: _pair(dict(common[BASE_SIDE], name=BASE_SIDE),
-                                                      dict(common[name], name=name), m_tests, alpha, basis)
+                                                      dict(common[name], name=name), m_tests, alpha, basis,
+                                                      noise, run)
                                          for name in CONTROL_SIDES},
                         "against_arm": {name: _pair(dict(common["arm"], name="arm"),
-                                                    dict(common[name], name=name), m_tests, alpha, basis)
+                                                    dict(common[name], name=name), m_tests, alpha, basis,
+                                                    noise, run)
                                         for name in ("random", "wrong_layer")}}
 
     arm_common = out["on_common"]["against_base"].get("arm") or {}
