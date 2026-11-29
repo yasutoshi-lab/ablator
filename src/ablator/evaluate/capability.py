@@ -211,13 +211,17 @@ def sample_logs(arm_dir: Path, task: str) -> list[Path]:
     shares the prefix is not this task's log.
     """
     def task_part(path: Path) -> str:
-        # The task name ends where the run's part begins, so `samples_gsm8k_cot_20261129_0200` names the task as
-        # `gsm8k_cot` and `samples_gsm8k_<suffix>` names `gsm8k`. A name with no separator after the task is the
-        # task alone.
+        # The task name ends where the run's part begins. `samples_gsm8k_cot_20261129_0200` names the task as
+        # `gsm8k_cot`, and `samples_gsm8k_<run suffix>` names `gsm8k`: a trailing part that is the date stamp or a
+        # numeric run suffix belongs to the run, while a trailing part that words the variant (`cot`) is part of
+        # the task name, so an unstamped `samples_gsm8k_cot.jsonl` is not read as GSM8K's log
+        # (issue #68, PR #80 review rounds 19 and 21).
         parts = path.name.removesuffix(".jsonl").split("_")
-        if len(parts) < 3:
-            return parts[-1]
-        end = next((i for i, part in enumerate(parts) if STAMP_RE.match(part)), len(parts) - 1)
+        if len(parts) < 2:
+            return ""
+        end = next((i for i, part in enumerate(parts) if STAMP_RE.match(part)), None)
+        if end is None:
+            end = len(parts) - 1 if parts[-1].isdigit() else len(parts)
         return "_".join(parts[1:end])
 
     return [p for p in sorted(p for p in Path(arm_dir).rglob("samples_*.jsonl") if p.is_file())

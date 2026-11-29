@@ -1419,3 +1419,24 @@ def test_the_settings_are_read_from_the_layout_the_harness_wrote_them_under(tmp_
     (plain / "samples_gsm8k.jsonl").write_text(
         json.dumps({"doc_id": 0, "exact_match": False, "filter": "flexible-extract"}) + "\n", encoding="utf-8")
     assert sample_log(plain, "gsm8k") == plain / "samples_gsm8k.jsonl"
+
+
+def test_an_unstamped_log_names_the_task_it_scored_whole(tmp_path):
+    """An older harness writes `samples_gsm8k_cot.jsonl` with no run part. Dropping the last component would read
+    that as GSM8K's log and miss the file for the task it names, so the run's part is a date stamp or a numeric
+    suffix, and a word that names the variant stays with the task name (issue #68, PR #80 review round 21)."""
+    from ablator.evaluate.capability import sample_log
+
+    d = tmp_path / "run"
+    d.mkdir()
+    (d / "results.json").write_text(json.dumps({"args": {"model": "hf",
+                                          "gen_kwargs": {"max_new_tokens": 256}}}), encoding="utf-8")
+    (d / "samples_gsm8k_cot.jsonl").write_text(
+        json.dumps({"doc_id": 0, "exact_match": True, "filter": "default"}) + "\n", encoding="utf-8")
+    assert sample_log(d, "gsm8k") is None
+    assert sample_log(d, "gsm8k_cot") == d / "samples_gsm8k_cot.jsonl"
+
+    # A numeric suffix is the run's part, not a word of the task name.
+    (d / "samples_bbh_cot_fewshot_0.jsonl").write_text(
+        json.dumps({"doc_id": 0, "exact_match": True}) + "\n", encoding="utf-8")
+    assert sample_log(d, "bbh_cot_fewshot") == d / "samples_bbh_cot_fewshot_0.jsonl"
