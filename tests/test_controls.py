@@ -681,3 +681,45 @@ def test_the_claim_reads_the_shape_the_file_record_named():
     assert out2["against_arm"]["wrong_layer"]["decidable"] is None
     assert "the shape the file record names" in out2["against_arm"]["wrong_layer"]["reason"]
     assert out2["claim"] is None
+
+def test_a_rank_one_tensor_is_read_by_what_its_record_names(tmp_path):
+    """A tensor with one row is read as the shape its record names: the recorded rank, or one row per layer. A
+    recorded rank that does not match the row count cannot be read as either, so the run refuses it before
+    accepting a control layer for it (issue #66, PR #76 review round 26)."""
+    control_dir = tmp_path / "control"
+    control_dir.mkdir()
+    (control_dir / "geometry.json").write_text(json.dumps({"rank": 4, "direction_layer_used": 31}),
+                                               encoding="utf-8")
+    control_file = control_dir / "direction.safetensors"
+    record = stored_record(control_file)
+    tensor = torch.ones(1, 5)
+    assert record["rank"] == 4 and record["layer"] == 31
+    # The recorded rank does not match the row count, and one row is not one row per layer for a 40-layer model.
+    shape = stored_shape(tensor, 40, record["rank"])
+    assert shape == "unknown"
+    try:
+        resolve_control_layer("rank1", None, {"rank": 1, "layer": 24}, 24, shape, row_count(tensor),
+                              record, 31, 40)
+        raise AssertionError("expected a mismatched recorded rank to be refused before the layer is accepted")
+    except ValueError as exc:
+        assert "neither the recorded rank" in str(exc)
+
+    # The same tensor read through a record that names its rank is accepted, at the layer that record names.
+    (control_dir / "geometry.json").write_text(json.dumps({"rank": 1, "direction_layer_used": 31}),
+                                               encoding="utf-8")
+    named = stored_record(control_file)
+    assert stored_shape(tensor, 40, named["rank"]) == "subspace"
+    assert resolve_control_layer("rank1", None, {"rank": 1, "layer": 24}, 24,
+                                 stored_shape(tensor, 40, named["rank"]), row_count(tensor), named,
+                                 31, 40) == 31
+    # Passing None uses the layer the record names.
+    assert resolve_control_layer("rank1", None, {"rank": 1, "layer": 24}, 24,
+                                 stored_shape(tensor, 40, named["rank"]), row_count(tensor), named,
+                                 None, 40) == 31
+    try:
+        resolve_control_layer("rank1", None, {"rank": 1, "layer": 24}, 24,
+                              stored_shape(tensor, 40, named["rank"]), row_count(tensor), named,
+                              32, 40)
+        raise AssertionError("expected a layer the record does not name to raise")
+    except ValueError as exc:
+        assert "was made at layer 31" in str(exc)
