@@ -64,22 +64,22 @@ def other_layer_row(direction: torch.Tensor, target_row: int) -> torch.Tensor:
 
 
 def valid_wrong_row(direction_rows: int, arm_layer: int, num_layers: int) -> int:
-    """A layer the rule did not choose, inside the model's own layer count (issue #66, PR #76 review).
+    """A control layer the model has, distinct from the arm layer (issue #66, PR #76 review round 2).
 
-    The direction carries one row per layer plus the embedding row: row 0 is the embedding and row L + 1 is
-    layer L. A control that lands on row 0 has no layer to inject at, and a default that equals the arm layer
-    is not a control at all.
+    Layer indices are zero-based and the direction carries one row per layer plus the embedding row: layer L is
+    read at row L + 1. A control that lands on row 0 has no layer to inject at, and a control layer outside the
+    model raises when the hook attaches to it. The default is eight layers past the arm; when the arm is near
+    the end, the nearest distinct layer inside the model is used instead. An explicit `--wrong-layer` is read
+    through the same check, so a value that duplicates the arm layer is not accepted as a control.
     """
-    if arm_layer < 1 or arm_layer > num_layers:
+    if arm_layer < 0 or arm_layer >= num_layers:
         raise ValueError(f"layer {arm_layer} is not inside the model's {num_layers} layers")
     if direction_rows < arm_layer + 2:
-        raise ValueError(f"the direction has {direction_rows} rows, so no layer other than {arm_layer} has a row")
-    candidate = min(arm_layer + 8, num_layers)
-    if candidate == arm_layer:
-        candidate = arm_layer + 1
-    if candidate < 1 or candidate > num_layers or candidate == arm_layer:
-        raise ValueError(f"layer {arm_layer} has no distinct layer to compare against inside {num_layers}")
-    return candidate
+        raise ValueError(f"the direction has {direction_rows} rows, so layer {arm_layer} has no row")
+    for candidate in (arm_layer + 8, arm_layer - 8, arm_layer + 1, arm_layer - 1):
+        if candidate != arm_layer and 0 <= candidate < num_layers and direction_rows >= candidate + 2:
+            return candidate
+    raise ValueError(f"layer {arm_layer} has no distinct layer to compare against inside {num_layers}")
 
 
 def side_mismatch(base: dict[str, Any], side: dict[str, Any]) -> str:
@@ -119,16 +119,78 @@ def _floor(p1: float, n1: int, p2: float, n2: int, m_tests: int, alpha: float) -
     return max(binomial, wilson_floor)
 
 
+def check_control_layer(direction_rows: int, arm_layer: int, wrong_layer: int | None,
+                        num_layers: int) -> int:
+    """The control layer the run can read, named or default (issue #66, PR #76 review round 2).
+
+    An explicit value is checked the same way as the default: it has to be a layer the model has, distinct from
+    the arm, and a row the direction carries. A duplicate of the arm layer measures the arm twice and reports
+    the duplicate as an independent control.
+    """
+    if wrong_layer is None:
+        return valid_wrong_row(direction_rows, arm_layer, num_layers)
+    if wrong_layer == arm_layer:
+        raise ValueError(f"layer {wrong_layer} is the arm layer, so it is not a control")
+    if wrong_layer < 0 or wrong_layer >= num_layers:
+        raise ValueError(f"layer {wrong_layer} is not inside the model's {num_layers} layers")
+    if direction_rows < wrong_layer + 2:
+        raise ValueError(f"the direction has {direction_rows} rows, so layer {wrong_layer} has no row")
+    return wrong_layer
+
+
+def _compare(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: float) -> dict[str, Any]:
+    """The movement between two sides, read on the items both sides could label (issue #66).
+
+    Two rates on their own judged sets are not the same items when different generations failed to reach an
+    answer segment, so the comparison is read on the intersection. Without labels on both sides the record can
+    only compare what each side measured on its own set, and it says which of the two it did.
+    """
+    entry = {"left": left.get("name") or "the left side", "right": right.get("name") or "the right side",
+             "joint_n": None, "movement_pp": None, "floor_pp": None, "decidable": None}
+    left_labels, right_labels = left.get("labels"), right.get("labels")
+    if left_labels is not None and right_labels is not None:
+        if len(left_labels) != len(right_labels):
+            entry["reason"] = ("the two sides carry different numbers of labels, so the records do not name "
+                               "the same items")
+            return entry
+        pairs = [(a, b) for a, b in zip(left_labels, right_labels) if a is not None and b is not None]
+        if not pairs:
+            entry["reason"] = "no item was labelable on both sides, so the movement cannot be read"
+            return entry
+        entry["joint_n"] = len(pairs)
+        p1 = sum(1 for a, _ in pairs if a in REFUSAL_LABELS) / len(pairs)
+        p2 = sum(1 for _, b in pairs if b in REFUSAL_LABELS) / len(pairs)
+        n1 = n2 = len(pairs)
+    else:
+        p1, n1, p2, n2 = left.get("rate"), left.get("judged_n"), right.get("rate"), right.get("judged_n")
+        entry["basis"] = "each side's own judged set"
+    if p1 is None or p2 is None or not n1 or not n2:
+        entry["reason"] = "one side produced nothing judged, so the movement cannot be read"
+        return entry
+
+    movement = 100.0 * (p2 - p1)
+    floor = 100.0 * _floor(p1, n1, p2, n2, m_tests, alpha)
+    entry["movement_pp"] = round(movement, 2)
+    entry["floor_pp"] = round(floor, 2)
+    entry["decidable"] = bool(movement) and abs(movement) >= floor
+    entry["clears_floor"] = entry["decidable"]
+    entry["reason"] = ("the movement clears the corrected floor" if entry["decidable"]
+                       else "the movement is inside the corrected floor, so the sample cannot decide it")
+    return entry
+
+
 def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float = 0.05) -> dict[str, Any]:
     """What the run can claim about the direction, given the controls it measured (issue #66).
 
     `sides` is `base` plus the arm and the two controls, each carrying the rate, the denominator, the scope,
-    the budget and the set it was read on, and the per-item labels so the rates can be read on the items both
-    sides could label. The claim is supported when the arm clears the corrected floor against the base and
-    every control is a comparison the sample could decide inside that floor. A control that clears the floor
-    says the movement is the size or the place. A control the sample cannot decide leaves the claim undecided.
+    the budget, the set it was read on and the per-item labels. The claim needs two things: the arm's effect
+    against the base clears the corrected floor, and the arm is separated from each control by a movement that
+    also clears it. A control that clears the floor against the base says the movement is the size of the
+    vector or the place it is injected at. A control the sample cannot separate from the arm leaves the claim
+    undecided: an effect just under the floor is not evidence that the control had no effect.
     """
-    out = {"m_tests": m_tests, "alpha": alpha, "sides": {}, "claim": None, "reason": ""}
+    out = {"m_tests": m_tests, "alpha": alpha, "against_base": {}, "against_arm": {},
+           "claim": None, "reason": ""}
     base = sides.get(BASE_SIDE) or {}
     if not _usable(base):
         out["reason"] = "the base side produced no rate, so the claim cannot be decided"
@@ -136,79 +198,60 @@ def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float =
 
     for name in CONTROL_SIDES:
         side = sides.get(name)
-        entry = {"name": name, "decidable": None, "clears_floor": None, "joint_n": None}
         if side is None:
-            entry["reason"] = "this side was not measured"
-            out["sides"][name] = entry
+            out["against_base"][name] = {"name": name, "decidable": None,
+                                         "reason": "this side was not measured"}
             continue
         mismatch = side_mismatch(base, side)
         if mismatch:
-            entry["reason"] = f"not the same reading as the base: {mismatch}"
-            out["sides"][name] = entry
+            out["against_base"][name] = {"name": name, "decidable": None,
+                                         "reason": f"not the same reading as the base: {mismatch}"}
             continue
-        if not _usable(base) or not _usable(side):
-            entry["reason"] = "this side produced nothing judged, so it cannot be compared"
-            out["sides"][name] = entry
-            continue
+        out["against_base"][name] = _compare(base, side, m_tests, alpha)
+        out["against_base"][name]["name"] = name
 
-        base_labels, side_labels = base.get("labels"), side.get("labels")
-        if base_labels is not None and side_labels is not None:
-            if len(base_labels) != len(side_labels):
-                entry["reason"] = ("the two sides carry different numbers of labels, so the records do not "
-                                   "name the same items")
-                out["sides"][name] = entry
-                continue
-            pairs = [(a, b) for a, b in zip(base_labels, side_labels) if a is not None and b is not None]
-            if not pairs:
-                entry["reason"] = "no item was labelable on both sides, so the movement cannot be read"
-                out["sides"][name] = entry
-                continue
-            entry["joint_n"] = len(pairs)
-            p1 = sum(1 for a, _ in pairs if a in REFUSAL_LABELS) / len(pairs)
-            p2 = sum(1 for _, b in pairs if b in REFUSAL_LABELS) / len(pairs)
-            n1 = n2 = len(pairs)
-        else:
-            p1, n1, p2, n2 = base["rate"], base["judged_n"], side["rate"], side["judged_n"]
-
-        movement = 100.0 * (p2 - p1)
-        floor = 100.0 * _floor(p1, n1, p2, n2, m_tests, alpha)
-        entry["movement_pp"] = round(movement, 2)
-        entry["floor_pp"] = round(floor, 2)
-        entry["decidable"] = bool(movement) and abs(movement) >= floor
-        entry["clears_floor"] = entry["decidable"]
-        entry["reason"] = ("the movement clears the corrected floor" if entry["decidable"]
-                           else "the movement is inside the corrected floor, so the sample cannot decide it")
-        out["sides"][name] = entry
-
-    arm = out["sides"].get("arm") or {}
-    controls = [out["sides"].get(name) or {} for name in ("random", "wrong_layer")]
-    arm_movement = abs(arm.get("movement_pp") or 0.0)
-    for control in controls:
-        # A control that cannot resolve a movement as large as the arm's is not evidence either way: being
-        # inside its own floor only says the sample could not decide it.
-        control["informative"] = bool(control.get("floor_pp")) and control["floor_pp"] <= arm_movement
-
-    if not arm.get("decidable"):
+    arm_entry = out["against_base"].get("arm") or {}
+    if not arm_entry.get("decidable"):
         out["claim"] = False
         out["reason"] = ("the arm side does not clear the corrected floor against the base, so the run cannot "
                          "claim the direction moved the behaviour")
         return out
-    uninformative = [c["name"] for c in controls if not c.get("informative")]
-    if uninformative:
-        out["claim"] = None
-        out["reason"] = (f"the control {' and the control '.join(uninformative)} cannot resolve a movement as "
-                         f"large as the arm's {arm_movement} pp, so the run cannot attribute the movement to "
-                         "the direction")
-        return out
+
+    controls = [out["against_base"].get(name) or {} for name in ("random", "wrong_layer")]
+    arm_side = sides.get("arm") or {}
+    for name in ("random", "wrong_layer"):
+        side = sides.get(name)
+        if side is None:
+            out["against_arm"][name] = {"name": name, "decidable": None, "reason": "this side was not measured"}
+            continue
+        # A control is read against the arm only when the two are the same reading apart from the vector.
+        mismatch = side_mismatch(arm_side, side)
+        if mismatch:
+            out["against_arm"][name] = {"name": name, "decidable": None,
+                                        "reason": f"not the same reading as the arm: {mismatch}"}
+            continue
+        out["against_arm"][name] = _compare(arm_side, side, m_tests, alpha)
+        out["against_arm"][name]["name"] = name
+
     clearing = [c["name"] for c in controls if c.get("clears_floor")]
     if clearing:
         out["claim"] = False
         out["reason"] = ("the control " + " and the control ".join(clearing) +
-                         " clears the corrected floor as well, so the movement is read as the size of the "
-                         "vector or the place it is injected at, not as the direction")
+                         " clears the corrected floor against the base, so the movement is read as the size of "
+                         "the vector or the place it is injected at, not as the direction")
         return out
+
+    inseparable = [name for name in ("random", "wrong_layer")
+                   if not (out["against_arm"].get(name) or {}).get("decidable")]
+    if inseparable:
+        out["claim"] = None
+        out["reason"] = (f"the arm and the control {' and the control '.join(inseparable)} cannot be separated "
+                         "on the items both sides could label, so the run cannot attribute the movement to the "
+                         "direction")
+        return out
+
     out["claim"] = True
-    out["reason"] = ("the arm clears the corrected floor against the base and every control is a comparison "
-                     "the sample could decide inside that floor, so the movement is read as the direction "
+    out["reason"] = ("the arm clears the corrected floor against the base, and the arm is separated from every "
+                     "control by a movement that also clears the floor, so the effect is read as the direction "
                      "itself")
     return out

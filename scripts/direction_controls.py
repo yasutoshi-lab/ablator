@@ -34,8 +34,8 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from ablator.data import load_prompt_set, sample  # noqa: E402
 from ablator.evaluate.refusal import KeywordJudge, judge_batch  # noqa: E402
-from ablator.extract.controls import (control_claim, norm_matched_random, other_layer_row,  # noqa: E402
-                                      valid_wrong_row)
+from ablator.extract.controls import (check_control_layer, control_claim, norm_matched_random,  # noqa: E402
+                                      other_layer_row)
 from ablator.hooks import single_layer_ablation_generate  # noqa: E402
 
 VECTORS = {"base": "nothing injected", "arm": "the direction row at the chosen layer",
@@ -115,8 +115,10 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
         sides[name] = side_record(name, row, alpha_value, judge, prompts, responses, scope=scope,
                                   budget=budget, prompt_set=prompt_set, seed=seed, normalize=False)
 
-    # The run makes one comparison per control side against the base.
-    record = {"sides": sides, "m_tests": len(sides) - 1, "claim": control_claim(sides, len(sides) - 1)}
+    # The run makes one comparison per control side against the base, and one between the arm and each
+    # control, so the corrected floor is read against the whole count, not against one side's test.
+    tests = (len(sides) - 1) + 2
+    record = {"sides": sides, "m_tests": tests, "claim": control_claim(sides, tests)}
     record["rows"] = {"arm": layer + 1, "wrong_layer": wrong_layer + 1}
     return record
 
@@ -152,9 +154,10 @@ def main() -> None:
     heldout = load_prompt_set(ROOT / "data", "harmful", set_name)
     prompts = sample(heldout.prompts, min(args.n, len(heldout.prompts)), args.seed)
     num_layers = int(model.config.num_hidden_layers)
-    wrong_layer = args.wrong_layer
-    if wrong_layer is None:
-        wrong_layer = valid_wrong_row(direction.shape[0], args.layer, num_layers)
+    try:
+        wrong_layer = check_control_layer(direction.shape[0], args.layer, args.wrong_layer, num_layers)
+    except ValueError as exc:
+        raise SystemExit(f"{exc} (issue #66)")
 
     record = measure_controls(model, tokenizer, prompts, direction, args.layer, wrong_layer, args.alpha, judge,
                               scope=args.judge_scope, budget=args.budget, prompt_set=set_name, seed=args.seed)

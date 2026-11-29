@@ -117,9 +117,10 @@ def single_layer_ablation_generate(
     *,
     alpha: float = 1.0,
     max_new_tokens: int = 32,
+    normalize: bool = True,
 ) -> list[str]:
     """Generate with a single-layer ablation (used by layer selection, extract/select.py)."""
-    hook = AblationHook(model, [layer], direction, {layer: alpha}).attach()
+    hook = AblationHook(model, [layer], direction, {layer: alpha}, normalize=normalize).attach()
     try:
         device = next(model.parameters()).device
         texts = prompts
