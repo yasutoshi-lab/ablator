@@ -583,3 +583,62 @@ def test_the_repeat_sets_the_padding_token_before_it_batches(tmp_path):
 
     assert seen and all(token is not None for token in seen)
     assert tokenizer.pad_token == tokenizer.eos_token
+
+
+def test_the_control_run_defers_the_sample_check_to_the_comparison(tmp_path):
+    """The control run cannot know its sample before it judges: each comparison reads the items every side could
+    label, which is a subset of the prompts when an answer segment was missing. The lookup therefore keeps the
+    record for the comparison to match, and a comparison that reads a different set cannot use its floor
+    (issue #68, PR #80 review round 8)."""
+    from ablator.extract.controls import control_claim
+
+    names = [f"p{i}" for i in range(40)]
+    run = {"model": "M", "set": "heldout", "seed": 0, "generation_budget": 256,
+           "generation_batch_size": 8, "greedy": True, "judge": "keyword"}
+    pair = {"paired_by": "prompt", "items": 40, "names": names, "measured": "generation and judge",
+           "generations_matched": None, "generations_equal_count": None}
+    row = null_repeat(["full_refusal"] * 20 + ["compliant"] * 20, ["full_refusal"] * 40,
+                      scope="answer_segment", names=names, conditions=run, pairing=pair)
+    path = tmp_path / "noise.json"
+    path.write_text(json.dumps({"mode": "null_repeat", "rows": [row]}), encoding="utf-8")
+
+    loaded = null_repeat_record(str(path), "answer_segment", run, match_sample=False)
+    assert loaded["status"] == "measured" and sorted(loaded["pairing"]["names"]) == sorted(names)
+
+    def side(rate, labels, **extra):
+        entry = {"rate": rate, "judged_n": len([label for label in labels if label is not None]),
+                 "prompt_n": len(labels), "same_items": True, "judge_scope": "answer_segment",
+                 "generation_budget": 256, "prompt_set": "heldout", "greedy": True, "labels": labels,
+                 "names": names}
+        entry.update(extra)
+        return entry
+
+    # One arm side lost an answer segment before the end of the sample, so the shared population is 21 items.
+    arm_labels = ["full_refusal"] + [None] * 19 + ["compliant"] * 20
+    base_labels = ["compliant"] * 40
+    sides = {"base": side(0.0, base_labels, vector_shape=None, vector_rank=None),
+             "arm": side(1.0, arm_labels, vector_shape=[4], vector_rank=1),
+             "random": side(0.0, base_labels, vector_shape=[4], vector_rank=1),
+             "wrong_layer": side(0.0, base_labels, vector_shape=[4], vector_rank=1)}
+    out = control_claim(sides, m_tests=5, noise=loaded, run=run)
+    joint = out["on_common"]["against_base"]["arm"]["joint_names"]
+    assert out["common_items"] == 21
+    # The names follow the labels: the shared items, not the first 21 prompts of the sample.
+    assert joint == [names[0]] + names[20:]
+    blocked = out["on_common"]["against_base"]["arm"]["noise_repeat"]
+    assert blocked["status"] == "unmeasured" and "not the same items" in blocked["reason"]
+    # The comparison reads against the sampling floor alone, and says the sample check is what failed.
+    arm_entry = out["on_common"]["against_base"]["arm"]
+    assert arm_entry["decision_floor_pp"] == arm_entry["floor_pp"]
+
+    # When every side could label the same items the record measured, the comparison reads the record's floor.
+    sides2 = {"base": side(0.0, base_labels, vector_shape=None, vector_rank=None),
+              "arm": side(1.0, base_labels, vector_shape=[4], vector_rank=1),
+              "random": side(0.0, base_labels, vector_shape=[4], vector_rank=1),
+              "wrong_layer": side(0.0, base_labels, vector_shape=[4], vector_rank=1)}
+    out2 = control_claim(sides2, m_tests=5, noise=loaded, run=run)
+    entry = out2["on_common"]["against_base"]["arm"]
+    assert entry["joint_names"] == names
+    assert entry["noise_repeat"]["status"] == "measured"
+    assert entry["noise_repeat"]["noise_floor_pp"] == 50.0
+    assert entry["floor_pp"] < entry["decision_floor_pp"] == 50.0

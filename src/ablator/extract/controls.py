@@ -356,6 +356,8 @@ def _compare(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: f
     # round 7). A comparison that reads a subset cannot read a floor measured on the whole set as its own.
     noise = noise or {"status": "unmeasured", "noise_floor_pp": None}
     if noise.get("status") == "measured":
+        # The record's own sample is what the record names; the comparison's sample is what it read. When the
+        # lookup deferred the check, this is where the two are compared (issue #68, PR #80 review round 8).
         running = dict(run or {}, names=entry.get("joint_names"))
         blocked = conditions_mismatch(noise, run or {}) + sample_mismatch(noise, running)
         if blocked:
@@ -560,7 +562,13 @@ def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float =
         return out
 
     basis = "the items every side shares"
-    common = {name: dict(side, labels=[side["labels"][index] for index in shared], judged_n=len(shared),
+    # The names have to be subset with the labels: the shared population is the items every side could label,
+    # not the first as many prompts as that count, and the noise record is matched against those items
+    # (issue #68, PR #80 review round 8).
+    common = {name: dict(side, labels=[side["labels"][index] for index in shared],
+                         names=([side["names"][index] for index in shared] if side.get("names") is not None
+                                else None),
+                         judged_n=len(shared),
                          rate=sum(1 for label in side["labels"] if label in REFUSAL_LABELS) / len(shared))
               for name, side in sides.items()}
     out["on_common"] = {"against_base": {name: _pair(dict(common[BASE_SIDE], name=BASE_SIDE),

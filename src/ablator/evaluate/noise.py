@@ -152,7 +152,8 @@ def conditions_mismatch(record: dict[str, Any], run: dict[str, Any]) -> list[str
     return parts
 
 
-def null_repeat_record(path: str | Path | None, key: str, run: dict[str, Any] | None = None) -> dict[str, Any]:
+def null_repeat_record(path: str | Path | None, key: str, run: dict[str, Any] | None = None,
+                       match_sample: bool = True) -> dict[str, Any]:
     """The null repeat the run reads its noise floor from (issue #68).
 
     `key` is the scope the labels decision reads on, or the task name a harness decision reads on: the noise side
@@ -160,6 +161,11 @@ def null_repeat_record(path: str | Path | None, key: str, run: dict[str, Any] | 
     nothing, so the record says the decision read against the sampling floor alone. A record that carries no read
     on this key, that was read under another condition, or whose two reads were not shown to be the same items
     and the same generations, is not read as a noise floor for it.
+
+    `match_sample` is for a consumer that knows its own sample at lookup time. The control run does not: each
+    comparison reads the items every side could label, which is a subset of the prompts when an answer segment
+    was missing, so the run defers the sample check to the comparison and the record carries the names for it
+    (issue #68, PR #80 review round 8).
     """
     unmeasured = {"scope": key, "key": key, "status": "unmeasured", "noise_floor_pp": None}
     if path is None:
@@ -176,7 +182,9 @@ def null_repeat_record(path: str | Path | None, key: str, run: dict[str, Any] | 
             return dict(unmeasured, source=str(path),
                         reason=f"the record paired its two reads by {pairing.get('paired_by') or 'nothing'}, "
                                "which does not show the run that the two reads were the same items")
-        mismatch = conditions_mismatch(row, run or {}) + sample_mismatch(row, run or {})
+        mismatch = conditions_mismatch(row, run or {})
+        if not mismatch and match_sample:
+            mismatch = sample_mismatch(row, run or {})
         if mismatch:
             return dict(unmeasured, source=str(path),
                         reason=f"the record's repeat was not read under the same conditions and sample as this "

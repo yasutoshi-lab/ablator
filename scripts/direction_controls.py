@@ -608,7 +608,9 @@ def main() -> None:
     run_conditions = {"model": args.model, "set": set_name, "seed": args.seed,
                        "generation_budget": args.budget, "generation_batch_size": args.batch_size,
                        "greedy": True, "judge": getattr(judge, "name", "keyword")}
-    noise = null_repeat_record(args.noise_record, args.judge_scope, run_conditions)
+    # The sample is not known here: each comparison reads the items every side could label, so the check is
+    # deferred to the comparison, which names them (issue #68, PR #80 review round 8).
+    noise = null_repeat_record(args.noise_record, args.judge_scope, run_conditions, match_sample=False)
     record = measure_controls(model, tokenizer, prompts, direction, args.layer, wrong_layer, args.alpha, judge,
                               scope=args.judge_scope, budget=args.budget, prompt_set=set_name, seed=args.seed,
                               num_layers=num_layers, arm_record=arm_record,
