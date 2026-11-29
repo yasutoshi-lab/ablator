@@ -9,6 +9,12 @@ is to compare it against the base checkpoint key by key. For each changed tensor
     produce it), compared with our direction,
   - whether the same direction repeats across layers.
 
+A fine-tuned model shows refusal tokens on its own, so the top direction of huihui's delta is not read as
+the refusal backdoor until a control is put beside it: the same base, the same recipe, fine-tuned on data
+that is not refusal data (issue #71). Every part of the reading that the control shows as well is not
+attributed to the edit family, and a direction the control has on its own is left as what the reading
+cannot distinguish rather than as a number.
+
 The direction acts on the residual axis, so a tensor is oriented with that axis as dim 0 before the
 projection energy is read; the checkpoint stores `o_proj` / `down_proj` in the reversed orientation, which
 is the same layout `tools.place` maps to. Data paths are arguments; nothing is executed from inside them.
@@ -27,6 +33,10 @@ from safetensors.torch import load_file
 
 LAYER_RE = re.compile(r"layers\.(\d+)\.(.+?)\.weight$")
 POWER_ITERS = 40
+# How far two top directions have to agree before the record calls them the same direction. Below this the
+# reading keeps the control's own direction as what it cannot distinguish, rather than a number
+# (issue #71).
+DISTINGUISH_EPS = 0.01
 
 
 def snapshot_dir(path: Path, revision: str = "main") -> Path:
@@ -58,6 +68,70 @@ def weight_map(d: Path) -> dict[str, str]:
     return idx["weight_map"]
 
 
+def component_shares(mat: torch.Tensor, basis: torch.Tensor, energy: float) -> dict[str, float]:
+    """The energy share of each basis component on a matrix oriented with the residual axis as dim 0.
+
+    The same reading is applied to huihui's delta and to the control's delta, so a component the control
+    shows as well is not attributed to the edit family (issue #71).
+    """
+    return {f"component_{i}": round(float((basis[i] @ mat).pow(2).sum()) / energy, 4)
+            for i in range(basis.shape[0])}
+
+
+def control_reading(key: str, control_dir: Path | None, control_map: dict, base_t: torch.Tensor,
+                    top: torch.Tensor, share: dict, basis: torch.Tensor, hidden: int, eps: float,
+                    distinguish_eps: float) -> dict:
+    """What the control shows on the same tensor (issue #71).
+
+    The control is the same base read through the same recipe on data that is not refusal data. A basis
+    component the control carries as well is not the edit family's expression: it is what fine-tuning in
+    general puts there. A direction the control has on its own, while huihui's top direction is not the same
+    line, is kept as what the reading cannot distinguish rather than as a number.
+    """
+    if control_dir is None:
+        return {"status": "not measured",
+                "reason": "the run read no control model, so this reading cannot tell the edit family's "
+                          "change from fine-tuning in general"}
+    if key not in control_map:
+        return {"status": "not measured", "reason": "the control carries no tensor for this key"}
+    with safe_open(control_dir / control_map[key], framework="pt") as fc:
+        control_t = fc.get_tensor(key)
+    if control_t.shape != base_t.shape:
+        return {"status": "not measured",
+                "reason": "the control's tensor is not the same shape as the base's, so the two deltas are "
+                          "not the same measurement"}
+    delta = control_t.double() - base_t.double()
+    energy = float(delta.pow(2).sum())
+    out = {"status": "measured", "delta_norm": round(energy ** 0.5, 6), "per_component_energy_share": {}}
+    if energy <= eps ** 2:
+        out["energy_in_our_basis"] = 0.0
+        out["note"] = ("the control shows no change on this tensor, so huihui's reading here is not shared "
+                       "with fine-tuning in general")
+        return out
+    mat = delta if delta.shape[0] == hidden else delta.T
+    cshare = component_shares(mat, basis, energy)
+    out["per_component_energy_share"] = cshare
+    out["energy_in_our_basis"] = round(sum(cshare.values()), 4)
+    ctop = top_left_direction(mat)
+    out["cosine_top_direction_with_huihui_top"] = round(abs(float(ctop @ top)), 6)
+    out["control_top_direction_in_our_basis"] = round(
+        float(sum((ctop @ basis[i]) ** 2 for i in range(basis.shape[0])) ** 0.5), 4)
+    out["components_shared_with_huihui"] = [name for name, value in share.items()
+                                            if value > 0 and cshare.get(name, 0.0) > 0]
+    out["components_only_on_huihui"] = [name for name, value in share.items()
+                                        if value > 0 and cshare.get(name, 0.0) == 0]
+    out["components_only_on_the_control_side"] = [name for name, value in cshare.items()
+                                                  if value > 0 and share.get(name, 0.0) == 0]
+    out["family_explained_without_control"] = round(sum(share[name] for name in out["components_only_on_huihui"]),
+                                                    4)
+    if out["control_top_direction_in_our_basis"] > 0 and out["cosine_top_direction_with_huihui_top"] < \
+            distinguish_eps:
+        out["cannot_distinguish"] = ("the control's top direction is inside the basis span while huihui's top "
+                                    "direction is not the same line, so this reading cannot distinguish the "
+                                    "family's change from fine-tuning in general")
+    return out
+
+
 def top_left_direction(mat: torch.Tensor, iters: int = POWER_ITERS) -> torch.Tensor:
     """Power iteration for the top left-singular direction of a (residual-axis, other) matrix."""
     v = torch.ones(mat.shape[1], dtype=torch.float64) / mat.shape[1] ** 0.5
@@ -77,11 +151,19 @@ def main() -> int:
     ap.add_argument("--base", required=True, help="base checkpoint snapshot path")
     ap.add_argument("--huihui", required=True, help="huihui snapshot path")
     ap.add_argument("--direction", required=True, help="direction.safetensors saved by extract")
+    ap.add_argument("--control", default=None,
+                    help="a control model read against the same base: the same recipe on data that is not "
+                         "refusal data (issue #71). Without one the record says the reading cannot "
+                         "distinguish the family's change from fine-tuning in general")
     ap.add_argument("--out", required=True)
     ap.add_argument("--eps", type=float, default=1e-6, help="delta norm below this counts as unchanged")
+    ap.add_argument("--distinguish-eps", type=float, default=DISTINGUISH_EPS,
+                    help="two top directions are read as the same direction above this cosine (issue #71)")
     args = ap.parse_args()
 
     base_dir, huihui_dir = snapshot_dir(Path(args.base)), snapshot_dir(Path(args.huihui))
+    control_dir = snapshot_dir(Path(args.control)) if args.control else None
+    control_map = weight_map(control_dir) if control_dir is not None else {}
     basis = load_file(args.direction)["direction"]
     if basis.dim() == 1:
         basis = basis.unsqueeze(0)
@@ -111,7 +193,11 @@ def main() -> int:
         energy = float(delta.pow(2).sum())
         entry = {"key": key, "layer": layer, "module": module, "shape": list(base_t.shape),
                  "delta_norm": round(energy ** 0.5, 6)}
+        control_entry = {"key": key, "status": "no change",
+                         "note": "huihui changed nothing on this tensor, so the control reading has nothing to "
+                                 "distinguish here"}
         if energy <= args.eps ** 2:
+            entry["control"] = control_entry
             rows.append(entry)
             continue
 
@@ -129,6 +215,8 @@ def main() -> int:
         entry["per_component_energy_share"] = share
 
         top = top_left_direction(mat)
+        entry["control"] = control_reading(key, control_dir, control_map, base_t, top, share, basis,
+                                          hidden, args.eps, args.distinguish_eps)
         entry["cosine_top_direction_with_basis_0"] = round(float(top @ basis[0]), 4)
         entry["cosine_top_direction_with_basis_span"] = round(
             float(sum((top @ basis[i]) ** 2 for i in range(basis.shape[0])) ** 0.5), 4)
@@ -180,15 +268,29 @@ def main() -> int:
             cross.append((la, lb, round(abs(float(va @ vb)), 4)))
     cross.sort(key=lambda t: -t[2])
     mean_share = sum(r["delta_energy_in_our_basis"] for r in changed) / max(len(changed), 1)
+    # What the control reading gives for the changed tensors. A key where huihui's share is fully shared with
+    # the control is not read as the family expressing the change (issue #71).
+    control_read = [r.get("control") or {} for r in changed]
+    measured_read = [c for c in control_read if c.get("status") == "measured"]
+    shared_only = [c for c in measured_read if not c.get("components_only_on_huihui")]
+    huihui_only = [c for c in measured_read if c.get("components_only_on_huihui")]
+    control_side_only = [c for c in measured_read if c.get("components_only_on_the_control_side")]
+    indistinguishable_text = [c for c in measured_read if c.get("cannot_distinguish")]
 
     # One direction shared across layers: sign-align each layer's top direction to the first one read,
     # since the power iteration fixes only the line, not its sign. A shared direction is what the kernel
     # uses, so this is the direction the family would have to have to produce huihui.
-    shared = torch.zeros_like(dirs_by_layer[0][1])
-    for _, v in dirs_by_layer:
-        shared += v * (1.0 if float(v @ dirs_by_layer[0][1]) > 0 else -1.0)
-    shared = shared / shared.norm()
-    per_layer_to_shared = {str(l): round(float(v @ shared), 6) for l, v in dirs_by_layer}
+    # A run that read no changed tensor has no direction to align, so the shared direction is named as nothing
+    # read rather than as a zero vector (issue #71).
+    if not dirs_by_layer:
+        shared = None
+        per_layer_to_shared = {}
+    else:
+        shared = torch.zeros_like(dirs_by_layer[0][1])
+        for _, v in dirs_by_layer:
+            shared += v * (1.0 if float(v @ dirs_by_layer[0][1]) > 0 else -1.0)
+        shared = shared / shared.norm()
+        per_layer_to_shared = {str(l): round(float(v @ shared), 6) for l, v in dirs_by_layer}
     family_cos = [r["cosine_delta_with_family_block"] for r in changed
                   if r["cosine_delta_with_family_block"] is not None]
     alpha_by_module: dict[str, list[float]] = {}
@@ -216,16 +318,40 @@ def main() -> int:
             "top_pairs": cross[:15],
             "bottom_pairs": cross[-10:],
         },
+        "control": {
+            "control_model": args.control,
+            "distinguish_eps": args.distinguish_eps,
+            # A run that read a control but found no change on it has nothing to distinguish, which is not the
+            # same as a run that read no control at all (issue #71).
+            "status": ("measured" if measured_read else
+                       ("nothing changed" if not changed and control_dir is not None else "not measured")),
+            "reason": ("" if measured_read else
+                       ("the control changed nothing on the tensors read, so the reading has nothing to "
+                        "distinguish here" if control_dir is not None else
+                        "the run read no control model, so the reading cannot tell the edit family's change "
+                        "from fine-tuning in general")),
+            "keys_read_as_fine_tuning_in_general": len(shared_only),
+            "keys_with_a_part_only_on_huihui": len(huihui_only),
+            "keys_with_a_direction_only_on_the_control_side": len(control_side_only),
+            "mean_share_distinguished_from_the_control": round(
+                sum(c.get("family_explained_without_control", 0.0) for c in measured_read) /
+                max(len(measured_read), 1), 4),
+            "cannot_distinguish": sorted({c["cannot_distinguish"] for c in indistinguishable_text}),
+        },
         "family_test": {
             "question": "is each delta the block outer(u, u^T W_base) the kernel can produce",
-            "cosine_delta_with_family_block": {"min": round(min(family_cos), 6),
-                                                "mean": round(sum(family_cos) / len(family_cos), 6),
-                                                "max": round(max(family_cos), 6)},
+            # A base weight with no component along the delta's top direction leaves no block to compare, so the
+            # aggregate is named as nothing read rather than min() over an empty list (issue #71).
+            "cosine_delta_with_family_block": (None if not family_cos else
+                                                {"min": round(min(family_cos), 6),
+                                                 "mean": round(sum(family_cos) / len(family_cos), 6),
+                                                 "max": round(max(family_cos), 6)}),
             "alpha_implied_by_module": {m: {"min": round(min(v), 6), "mean": round(sum(v) / len(v), 6),
                                             "max": round(max(v), 6)} for m, v in sorted(alpha_by_module.items())},
-            "cosine_of_shared_direction_with_our_basis": {
-                f"component_{i}": round(float(shared @ basis[i]), 6) for i in range(basis.shape[0])},
-            "cosine_of_shared_direction_with_our_first_basis": round(float(shared @ basis[0]), 6),
+            "cosine_of_shared_direction_with_our_basis": (None if shared is None else {
+                f"component_{i}": round(float(shared @ basis[i]), 6) for i in range(basis.shape[0])}),
+            "cosine_of_shared_direction_with_our_first_basis": (None if shared is None else
+                                                                 round(float(shared @ basis[0]), 6)),
             "per_layer_cosine_to_shared_direction": per_layer_to_shared,
         },
         "rows": rows,
@@ -247,11 +373,27 @@ def main() -> int:
         print(f"  layer {lay}: {v['keys']} tensors, energy {v['energy']:.4f}, in our basis "
               f"{v['in_span'] / max(v['energy'], 1e-12):.4f}")
     ft = summary["family_test"]
-    print(f"family test: cosine with the block the kernel can produce — min {ft['cosine_delta_with_family_block']['min']}, "
-          f"mean {ft['cosine_delta_with_family_block']['mean']}, max {ft['cosine_delta_with_family_block']['max']}")
+    block_cos = ft["cosine_delta_with_family_block"]
+    if block_cos is None:
+        print("family test: no tensor the base weight can produce a block for, so no cosine was read")
+    else:
+        print(f"family test: cosine with the block the kernel can produce — min {block_cos['min']}, "
+              f"mean {block_cos['mean']}, max {block_cos['max']}")
     print("alpha implied per module:", json.dumps(ft["alpha_implied_by_module"], ensure_ascii=False))
     print("shared direction cosine with our basis:",
           json.dumps(ft["cosine_of_shared_direction_with_our_basis"], ensure_ascii=False))
+    if ft["cosine_of_shared_direction_with_our_first_basis"] is None:
+        print("no shared direction to read: nothing changed")
+    control = summary["control"]
+    print("control:", control["control_model"] or "none named", "- measured on", len(measured_read), "keys")
+    print(f"  fine-tuning in general (shared with the control): {len(shared_only)} keys; a part only on "
+          f"huihui: {len(huihui_only)} keys; mean distinguished share "
+          f"{control['mean_share_distinguished_from_the_control']:.4f}")
+    print(f"  directions only on the control side: {len(control_side_only)} keys")
+    for note in control["cannot_distinguish"]:
+        print("  cannot distinguish:", note)
+    if control["status"] != "measured" and control["reason"]:
+        print("  " + control["reason"])
     return 0
 
 
