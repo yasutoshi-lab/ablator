@@ -80,7 +80,8 @@ Issue は vLLM のテンプレートと同じ構成の [issue forms](.github/ISS
 
 ## 構成
 
-- `docs/workflow.md` — 実行フローと開発フロー（issue から merge まで）の概要
+- `docs/operation-workflow.md` — 運用フロー（モデルの編集・評価・書き出しの手順）
+- `docs/development-workflow.md` — 開発フロー（issue 起票から merge まで）
 - `docs/proposal.md` — 推奨案（リポジトリ構成・パイプライン・評価プロトコル）
 - `ablation-research/` — 既存ツール・論文の調査記録（参照層・編集しない）
 - `data/` — 対照集合・評価プロンプトの seed（本番は拡充前提）
