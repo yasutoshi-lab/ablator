@@ -23,9 +23,20 @@
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install -e ".[dev,report]"
+
+# 以降のコマンドで使う変数
+MODEL=Qwen/Qwen2.5-0.5B-Instruct
+RUN=runs/$(basename $MODEL)/$(date +%Y%m%d)-default
 ```
 
-モデルの読み込みと編集・評価はすべて BF16 で行う。VRAM が足りない場合も量子化はせず、CPU オフロードで対応する（条件をそろえるため）。
+モデルの読み込みと編集・評価はすべて BF16 で行う。VRAM が足りない場合も量子化はせず、CPU オフロードで対応する（条件をそろえるため）。`--device` の既定は `cuda`（GPU がなければ `cpu`）で、モデル全体を 1 枚に載せる。オフロードするときは各コマンドに `--device auto` を付け、`ABULATOR_MAX_MEMORY` で GPU と CPU に割り当てる上限を指定する。
+
+```bash
+export ABULATOR_MAX_MEMORY='{"0": "20GiB", "cpu": "64GiB"}'
+.venv/bin/ablator eval --model $MODEL --run-dir $RUN --device auto ...
+```
+
+base と編集済みモデルの両方を読み込む `eval` では、編集済み側だけ別のデバイスに置く `--edited-device`（例: `--device cuda:0 --edited-device cuda:1`）も使える。
 
 ### [0] provenance — ベースモデルの確認
 
