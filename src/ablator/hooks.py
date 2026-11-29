@@ -25,12 +25,21 @@ class AblationHook:
     """
 
     def __init__(self, model, layer_indices: list[int], direction: torch.Tensor, alphas: dict[int, float],
-                 gammas: dict[str, dict[int, torch.Tensor | None]] | None = None):
+                 gammas: dict[str, dict[int, torch.Tensor | None]] | None = None,
+                 normalize: bool = True):
+        """`normalize` is the projection path the weight edit takes: the row is used as a unit direction.
+
+        A control that holds the size of the vector constant has to be injected without renormalizing, or the
+        hook makes every control the same size as the direction and the control reads as the same thing as the
+        arm (issue #66). A direction that `difference_of_means` produced is already unit-norm per layer, so the
+        arm and a norm-matched control are read on the same size only when both sides skip the renormalization.
+        """
         self.model = model
         self.layer_indices = layer_indices
         self.direction = direction
         self.alphas = alphas
         self.gammas = gammas or {}
+        self.normalize = normalize
         self._handles: list[torch.nn.modules.module.RemovableHandle] = []
         self._modules: dict[str, torch.nn.Module] = {}
 
@@ -55,9 +64,9 @@ class AblationHook:
         alpha = self.alphas[layer]
         device = next(self.model.parameters()).device
         d = self.direction
-        r = ((d / d.norm().clamp_min(1e-12)) if d.dim() == 1
-             else d / d.norm(dim=-1, keepdim=True).clamp_min(1e-12)
-             ).to(device, torch.float32)
+        if self.normalize:
+            d = (d / d.norm().clamp_min(1e-12)) if d.dim() == 1 else d / d.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+        r = d.to(device, torch.float32)
         g = gamma.to(device, torch.float32) if gamma is not None else None
 
         def project_out(y_eff: torch.Tensor) -> torch.Tensor:
