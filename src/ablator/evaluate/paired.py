@@ -18,6 +18,18 @@ from ..data import PromptSet
 from .degenerate import degenerate_stats
 
 
+def ensure_pad_token(tokenizer):
+    """A tokenizer without a configured padding token raises on a batched call with padding=True (issue #66).
+
+    The EOS fallback that `model.generate` takes is applied after tokenization, so it cannot fix the batching.
+    The padding token has to be set before any read that batches, including a null repeat (issue #68, PR #80
+    review round 7). The record names the token the run fell back to so the two can be told apart.
+    """
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    return tokenizer
+
+
 def _chat(tokenizer, prompt: str) -> str:
     if getattr(tokenizer, "chat_template", None):
         return tokenizer.apply_chat_template(

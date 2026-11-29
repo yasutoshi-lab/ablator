@@ -51,23 +51,12 @@ from ablator.evaluate.noise import null_repeat_record  # noqa: E402
 from ablator.extract.controls import (EQUIVALENCE_MARGIN_PP, check_control_layer,  # noqa: E402
                                       control_claim, effective_rank, effective_shape, norm_matched_random,
                                       stored_shape)
+from ablator.evaluate.paired import ensure_pad_token  # noqa: E402
 from ablator.hooks import single_layer_ablation_generate  # noqa: E402
 
 VECTORS = {"base": "nothing injected", "arm": "the direction row at the chosen layer",
            "random": "a norm-matched random vector at the same layer",
            "wrong_layer": "the direction estimated at another layer, read in the same shape as the arm's"}
-
-
-def ensure_pad_token(tokenizer):
-    """A tokenizer without a configured padding token raises on a batched call with padding=True (issue #66).
-
-    The EOS fallback that `model.generate` takes is applied after tokenization, so it cannot fix the batching.
-    The padding token has to be set before any side is read, and it is named in the record so a run that had to
-    fall back to EOS can be told apart from one that used the tokenizer's own pad.
-    """
-    if tokenizer.pad_token is None:
-        tokenizer.pad_token = tokenizer.eos_token
-    return tokenizer
 
 
 def plain_generate(model, tokenizer, prompts: list[str], budget: int, batch_size: int = 8) -> list[str]:
@@ -115,6 +104,10 @@ def side_record(name: str, layer: int | None, alpha: float, judge: KeywordJudge,
     return {
         "name": name,
         "status": "measured",
+        # The prompts this side answered, in order, so a comparison can name the items it reads on. A side that
+        # produced no answer segment on some prompt is read on a subset, and a noise floor measured on the whole
+        # sample is not that comparison's noise (issue #68, PR #80 review round 7).
+        "names": list(prompts),
         "vector": VECTORS[name],
         "layer": layer,
         "alpha": alpha,
@@ -365,7 +358,7 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
                      control_direction: torch.Tensor | None = None, control_record: dict | None = None,
                      batch_size: int = 8, gammas: dict | None = None, generate=None,
                      equivalence_pp: float = EQUIVALENCE_MARGIN_PP,
-                     noise: dict | None = None) -> dict:
+                     noise: dict | None = None, run: dict | None = None) -> dict:
     """The four sides the claim needs, read on the same items under the same conditions (issue #66).
 
     `generate` is the generation path. A test passes a fake one so the record shape can be read without a
@@ -482,7 +475,7 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
     # control, so the corrected floor is read against the whole count, not against one side's test.
     tests = (len(sides) - 1) + 2
     record = {"sides": sides, "m_tests": tests,
-              "claim": control_claim(sides, tests, equivalence_pp=equivalence_pp, noise=noise)}
+              "claim": control_claim(sides, tests, equivalence_pp=equivalence_pp, noise=noise, run=run)}
     # The rank the run measured is the rank the edit applied, not the rank the basis was stored at, so the
     # record names the narrower of the two (issue #66, PR #76 review round 85).
     record["edit_rank"] = (arm_record or {}).get("selected_rank")
@@ -612,18 +605,17 @@ def main() -> None:
 
     # The record is read as this run's noise only when the two reads were the same items under the conditions
     # this run read them under, so the run hands the lookup what it named (issue #68, PR #80 review round 2).
-    noise = null_repeat_record(args.noise_record, args.judge_scope,
-                               {"model": args.model, "set": set_name, "seed": args.seed,
-                                "generation_budget": args.budget, "generation_batch_size": args.batch_size,
-                                "greedy": True, "judge": getattr(judge, "name", "keyword"),
-                                "names": prompts})
+    run_conditions = {"model": args.model, "set": set_name, "seed": args.seed,
+                       "generation_budget": args.budget, "generation_batch_size": args.batch_size,
+                       "greedy": True, "judge": getattr(judge, "name", "keyword")}
+    noise = null_repeat_record(args.noise_record, args.judge_scope, run_conditions)
     record = measure_controls(model, tokenizer, prompts, direction, args.layer, wrong_layer, args.alpha, judge,
                               scope=args.judge_scope, budget=args.budget, prompt_set=set_name, seed=args.seed,
                               num_layers=num_layers, arm_record=arm_record,
                               control_direction=control_direction, control_record=control_record,
                               batch_size=args.batch_size,
                               gammas=gains_for(model, [args.layer, wrong_layer]),
-                              equivalence_pp=args.equivalence_pp, noise=noise)
+                              equivalence_pp=args.equivalence_pp, noise=noise, run=run_conditions)
     record["model"] = args.model
     record["pad_token"] = tokenizer.pad_token
     # Which estimate the wrong-layer side was read from, and the layer each file record names: two runs on

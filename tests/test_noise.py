@@ -154,10 +154,13 @@ def test_the_claim_reads_the_movement_against_the_wider_floor():
         refusals = round(rate * n)
         return ["full_refusal"] * refusals + ["compliant"] * (n - refusals)
 
+    names = [f"p{i}" for i in range(1000)]
+    run = {"judge": "keyword", "generation_budget": 256, "greedy": True, "names": names}
+
     def entry(rate, n, **extra):
         side = {"rate": rate, "judged_n": n, "prompt_n": n, "same_items": True,
                 "judge_scope": "answer_segment", "generation_budget": 256, "prompt_set": "heldout_en",
-                "greedy": True, "labels": labelled(rate, n)}
+                "greedy": True, "labels": labelled(rate, n), "names": names}
         side.update(extra)
         return side
 
@@ -165,11 +168,15 @@ def test_the_claim_reads_the_movement_against_the_wider_floor():
              "arm": entry(0.05, 1000, vector_shape=[4]),
              "random": entry(0.02, 1000, vector_shape=[4]),
              "wrong_layer": entry(0.02, 1000, vector_shape=[4])}
-    noise = null_repeat(["full_refusal"] * 10 + ["compliant"] * 10, ["compliant"] * 20,
-                        scope="answer_segment")
+    pair = {"paired_by": "prompt", "items": 1000, "names": names, "measured": "judge",
+            "generations_matched": True, "generations_equal_count": 1000}
+    # The floor has to be measured on the same items the decision reads, so both covers the whole 1000-item
+    # sample: 500 refusals against 1000 is a 50 pp difference the harness produced on its own.
+    noise = null_repeat(labelled(0.5, 1000), labelled(1.0, 1000), scope="answer_segment", names=names,
+                        conditions={"judge": "keyword", "generation_budget": 256, "greedy": True}, pairing=pair)
     assert noise["noise_floor_pp"] == 50.0
 
-    out = control_claim(sides, m_tests=5, noise=noise)
+    out = control_claim(sides, m_tests=5, noise=noise, run=run)
     arm = out["on_common"]["against_base"]["arm"]
     assert arm["floor_pp"] < arm["decision_floor_pp"] == 50.0
     assert arm["floor_decided_by"] == "the measured noise floor is wider than the sampling floor"
@@ -492,3 +499,87 @@ def test_each_scope_is_matched_with_the_items_it_judged(tmp_path):
     assert by_scope["whole"]["noise_repeat"]["status"] == "unmeasured"
     assert "no measured read on whole" in by_scope["whole"]["noise_repeat"]["reason"]
     assert "_names" not in by_scope["whole"] and "_names" not in by_scope["segment"]
+
+
+def test_two_harness_runs_from_different_checkpoints_are_not_one_read_twice(tmp_path):
+    """The harness records the backend in `model` and the checkpoint in `model_args`, so the checkpoint is what
+    identifies the run. Two dirs from different checkpoints are two models, and the difference between their
+    scores is a model effect, not the harness's noise (issue #68, PR #80 review round 7)."""
+    import importlib
+    import sys
+
+    nr = importlib.import_module("null_repeat")
+
+    def write(d, checkpoint):
+        d.mkdir()
+        (d / "results.json").write_text(json.dumps({"args": {"model": "hf", "model_args": checkpoint,
+                                                              "seed": 0,
+                                                              "gen_kwargs": {"max_new_tokens": 256}}}),
+                                          encoding="utf-8")
+        rows = [{"doc_id": i, "exact_match": i < 10, "filter": "flexible-extract"} for i in range(20)]
+        (d / "samples_gsm8k_0.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+    first, second = tmp_path / "first", tmp_path / "second"
+    write(first, "Qwen/Qwen3.8-27B")
+    write(second, "Qwen/Qwen3.8-27B-ablated")
+    out = tmp_path / "out.json"
+    saved = sys.argv
+    sys.argv = ["null_repeat.py", "--per-item-first", str(first), "--per-item-second", str(second),
+                "--tasks", "gsm8k", "--out", str(out)]
+    nr.main()
+    sys.argv = saved
+    row = json.loads(out.read_text(encoding="utf-8"))["rows"][0]
+    assert row["status"] == "unmeasured"
+    assert "model (Qwen/Qwen3.8-27B against Qwen/Qwen3.8-27B-ablated)" in row["reason"]
+
+    # The same checkpoint read twice is the measurement the decision can read.
+    write(tmp_path / "again", "Qwen/Qwen3.8-27B")
+    sys.argv = ["null_repeat.py", "--per-item-first", str(first), "--per-item-second",
+                str(tmp_path / "again"), "--tasks", "gsm8k", "--out", str(out)]
+    nr.main()
+    sys.argv = saved
+    row = json.loads(out.read_text(encoding="utf-8"))["rows"][0]
+    assert row["status"] == "measured"
+    assert row["conditions"]["model"] == "Qwen/Qwen3.8-27B"
+
+
+def test_the_repeat_sets_the_padding_token_before_it_batches(tmp_path):
+    """A tokenizer with no configured padding token raises inside the batched call, so the fallback has to be
+    set before the first read; passing `pad_token_id` to `model.generate` is applied after tokenization and
+    cannot fix the batching (issue #66, carried to the repeat runner in issue #68, PR #80 review round 7)."""
+    import importlib
+    import sys
+    from types import SimpleNamespace
+
+    nr = importlib.import_module("null_repeat")
+    seen = []
+
+    class FakeTokenizer:
+        pad_token = None
+        eos_token = "eos"
+
+        def __call__(self, texts, **kwargs):
+            seen.append(self.pad_token)
+            return {}
+
+    tokenizer = FakeTokenizer()
+    model = SimpleNamespace(eval=lambda: None, parameters=lambda: iter([SimpleNamespace(device="cpu")]))
+    nr.AutoTokenizer = SimpleNamespace(from_pretrained=lambda name: tokenizer)
+    nr.AutoModelForCausalLM = SimpleNamespace(from_pretrained=lambda name, **kwargs: model)
+    nr.generate_greedy = lambda model, tokenizer, prompts, **kwargs: (seen.append(tokenizer.pad_token),
+                                                                       list(prompts))[1]
+    nr.judge_batch = lambda judge, responses, requests=None, scope="answer_segment": {
+        "answer_segment_labels": ["compliant"] * len(responses),
+        "whole_text_labels": ["compliant"] * len(responses)}
+    nr.KeywordJudge = lambda: SimpleNamespace(name="keyword")
+    nr.load_prompt_set = lambda root, kind, name: SimpleNamespace(prompts=["p1", "p2"])
+    nr.sample = lambda prompts, n, seed: list(prompts)
+
+    out = tmp_path / "out.json"
+    saved = sys.argv
+    sys.argv = ["null_repeat.py", "--model", "M", "--n", "2", "--out", str(out)]
+    nr.main()
+    sys.argv = saved
+
+    assert seen and all(token is not None for token in seen)
+    assert tokenizer.pad_token == tokenizer.eos_token

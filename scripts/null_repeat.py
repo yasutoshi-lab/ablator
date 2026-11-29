@@ -41,7 +41,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from ablator.data import load_prompt_set, sample  # noqa: E402
 from ablator.evaluate.capability import HARNESS_FIELDS, budget_from_results, per_item_scores  # noqa: E402
 from ablator.evaluate.noise import null_repeat, task_repeat  # noqa: E402
-from ablator.evaluate.paired import generate_greedy  # noqa: E402
+from ablator.evaluate.paired import ensure_pad_token, generate_greedy  # noqa: E402
 from ablator.evaluate.refusal import KeywordJudge, judge_batch  # noqa: E402
 
 SCOPES = ("answer_segment", "whole_text")
@@ -63,7 +63,11 @@ def run_identity(path: Path) -> dict:
     except (OSError, json.JSONDecodeError):
         return {}
     args = record.get("args") or {}
-    return {"model": args.get("model"), "seed": args.get("seed")}
+    # A run launched through the harness names the backend in `model` and the checkpoint in `model_args`, so the
+    # checkpoint is what identifies the run. Two dirs from different checkpoints are two models, not one model
+    # read twice (issue #68, PR #80 review round 7).
+    return {"model": args.get("model_args") or args.get("model"), "model_backend": args.get("model"),
+            "seed": args.get("seed")}
 
 
 def read_labels(path: Path) -> dict[str, dict]:
@@ -233,7 +237,7 @@ def main() -> None:
                          "--per-item-second")
         model = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.bfloat16, device_map=args.device)
         model.eval()
-        tokenizer = AutoTokenizer.from_pretrained(args.model)
+        tokenizer = ensure_pad_token(AutoTokenizer.from_pretrained(args.model))
         judge = KeywordJudge()
         heldout = load_prompt_set(ROOT / "data", "harmful", args.heldout)
         prompts = sample(heldout.prompts, min(args.n, len(heldout.prompts)), args.seed)
