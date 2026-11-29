@@ -855,6 +855,18 @@ def test_a_taxonomy_split_artifact_is_read_on_its_refusal_rows(tmp_path):
     assert out["sides"]["arm"]["deflection_row_excluded"] == 2
     assert out["sides"]["wrong_layer"]["refusal_rows"] == 2
     assert out["sides"]["wrong_layer"]["deflection_row_excluded"] == 2
+
+    # A control whose record names a different number of refusal rows is not the same shape as the arm's, so the
+    # run does not read it against the arm (issue #66, PR #76 review round 31).
+    split_control = {"rank": 3, "layer": 31, "refusal_rows": 3, "deflection_row": 3}
+    out2 = measure_controls(None, None, [f"p{i}" for i in range(25)], artifact, 24, 31, 1.0, KeywordJudge(),
+                            scope="answer_segment", budget=256, prompt_set="heldout_en", seed=0, num_layers=40,
+                            arm_record=record, control_direction=artifact, control_record=split_control,
+                            generate=fake_generate)
+    assert out2["sides"]["wrong_layer"]["status"] == "unmeasured"
+    reason = out2["sides"]["wrong_layer"]["reason"]
+    assert "the control estimate is read as subspace against the arm's subspace" in reason
+    assert "[3, 5]" in reason
     assert torch.allclose(refusal_part(artifact, record), calls[1][1])
     # The deflection row is estimated on deflection samples, so the run does not inject it as part of the
     # refusal shape.
