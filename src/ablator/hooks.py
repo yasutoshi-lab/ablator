@@ -90,6 +90,11 @@ class AblationHook:
 
             def project_out(y_eff: torch.Tensor) -> torch.Tensor:
                 # rank-1: alpha (y.r) r ; subspace: alpha (y.R^T) R
+                if r_local.dim() == 0:
+                    # The matched dense control at the same budget is a scaled identity, and `R.T @ R` on it is
+                    # the squared scale applied to the whole output. Reading it as a scalar keeps the run from
+                    # allocating a hidden-by-hidden matrix per hooked module (issue #69, PR #86 review round 1).
+                    return alpha * (r_local * r_local) * y_eff
                 if r_local.dim() == 1:
                     return alpha * (y_eff @ r_local).unsqueeze(-1) * r_local
                 return alpha * (y_eff @ r_local.T) @ r_local

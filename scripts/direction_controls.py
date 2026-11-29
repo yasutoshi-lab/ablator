@@ -45,10 +45,11 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from ablator.data import load_prompt_set, sample  # noqa: E402
 from ablator.manifest import MANIFEST_NAME  # noqa: E402
+from ablator.evaluate.degenerate import degenerate_stats  # noqa: E402
 from ablator.evaluate.refusal import KeywordJudge, judge_batch  # noqa: E402
 from ablator.edit.weights import resolve_gammas  # noqa: E402
 from ablator.evaluate.noise import null_repeat_record  # noqa: E402
-from ablator.extract.controls import (CONTROL_SIDES, EQUIVALENCE_MARGIN_PP, check_control_layer,  # noqa: E402
+from ablator.extract.controls import (EQUIVALENCE_MARGIN_PP, check_control_layer,  # noqa: E402
                                       control_claim, effective_rank, effective_shape, matched_dense,
                                       norm_matched_random, stored_shape)
 from ablator.evaluate.paired import ensure_pad_token  # noqa: E402
@@ -116,7 +117,14 @@ def side_record(name: str, layer: int | None, alpha: float, judge: KeywordJudge,
         # (issue #66, PR #76 review round 45).
         "vector_shape": effective_shape(vector),
         # The base is read with nothing injected, so it has no rank to name.
-        "vector_rank": effective_rank(vector),
+        # A dense control names no rows, so the rank it projects out is the hidden size the run read, not a
+        # number the scalar itself carries (issue #69, PR #86 review round 1).
+        "vector_rank": effective_rank(vector) or stored_rank_value,
+        # The response shape and the degeneration share are what tells a behavioural change from a generation
+        # that stopped answering, so the comparison keeps them on the same responses the rate was measured on
+        # (issue #18, #48, #69).
+        "response_shape": judged["response_shape"],
+        "degeneration": degenerate_stats(responses),
         # The shape is what the file record named, not the row count read on its own (issue #66, PR #76 review
         # round 19).
         "vector_kind": vector_kind,
@@ -447,6 +455,9 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
         else:
             control_reason = ""
 
+    # The dense control projects out every direction of the hidden size, so the record names that count as its
+    # rank rather than reading it off the scalar it carries (issue #69, PR #86 review round 1).
+    hidden_size = int(arm_vector.shape[-1]) if arm_vector is not None else None
     sides = {}
     # The random side is the arm read with a different vector, so it carries the shape the arm file record
     # named; the wrong-layer side carries the shape its own file record named (issue #66, PR #76 review round 19).
@@ -462,7 +473,7 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
             # The matched dense control is the same budget read as a dense projection, so it carries the shape it
             # applies rather than the arm's stored shape (issue #69).
             ("matched_dense", (matched_dense(arm_vector, seed) if arm_vector is not None else None),
-             layer, alpha, "dense", None, None, None, "budget")):
+             layer, alpha, "dense", hidden_size, None, None, "budget")):
         if name != "base" and vector is None:
             reason = control_reason if name == "wrong_layer" else (
                 "the stored shape cannot be told apart from a stack of one row per layer, so the arm has no "

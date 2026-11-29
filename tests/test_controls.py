@@ -38,19 +38,17 @@ def dense(rate, n, **extra):
     It is matched on the budget, not on the shape, so it carries the shape it applies and the record names the
     axis it was matched on.
     """
-    entry = side(rate, n, matched_on="budget", vector_shape=[4, 4], vector_rank=4, labels=labelled(rate, n))
+    entry = side(rate, n, matched_on="budget", vector_shape=["dense"], vector_rank=4, labels=labelled(rate, n))
     entry.update(extra)
     return entry
 
 
 def is_dense(vector):
-    """The fake generation path reads the matched dense control as a scaled identity, so the side that applies
-    it is the no-effect side unless the test says otherwise (issue #69).
+    """The matched dense control carries the scale it applies, not a hidden-by-hidden matrix, so the fake
+    generation path can tell it from the arm's row even when the scale happens to match a stored vector
+    (issue #69, PR #86 review round 1).
     """
-    if vector is None or vector.dim() != 2 or int(vector.shape[0]) != int(vector.shape[1]):
-        return False
-    eye = torch.eye(int(vector.shape[0]), dtype=vector.dtype)
-    return bool(torch.allclose(vector, vector.diagonal()[0] * eye))
+    return vector is not None and vector.dim() == 0
 
 
 def labelled(rate, n):
@@ -1291,7 +1289,8 @@ def test_the_record_names_the_side_the_movement_was_read_against():
     # on and keeps both sides' shapes (issue #69).
     assert out["on_common"]["against_arm"]["matched_dense"]["left"] == "arm"
     assert out["on_common"]["against_arm"]["matched_dense"]["matched_on"] == "budget"
-    assert out["on_common"]["against_arm"]["matched_dense"]["shape_axis"] == {"left": [4], "right": [4, 4]}
+    assert out["on_common"]["against_arm"]["matched_dense"]["shape_axis"] == {"left": [4],
+            "right": ["dense"]}
     assert out["against_base"]["arm"]["name"] == "arm"
     assert out["claim"] is True
 
@@ -1508,17 +1507,17 @@ def test_the_matched_dense_control_carries_the_same_removal_budget():
 
     row = torch.tensor([1.0, 0.0, 0.0, 0.0])
     control = matched_dense(row)
-    assert control.shape == (4, 4)
-    assert abs(float(control.pow(2).sum().item()) - float(row.norm() ** 2)) < 1e-6
-    # A dense R applies R.T @ R, so the effect is the squared scale on every direction: 0.25 here.
-    assert torch.allclose(control, 0.5 * torch.eye(4))
+    # The control is the scale, not a hidden-by-hidden matrix: the hook applies R.T @ R, which on a scaled
+    # identity is the squared scale on every direction (issue #69, PR #86 review round 1).
+    assert control.dim() == 0 and abs(float(control.item()) - 0.5) < 1e-6
+    assert abs(float(control.item()) ** 2 * 4 - float(row.norm() ** 2)) < 1e-6
 
     basis = torch.tensor([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]])
     scaled = matched_dense(basis)
-    assert abs(float(scaled.pow(2).sum().item()) - 2.0) < 1e-6
+    assert abs(float(scaled.item()) ** 2 * 4 - 2.0) < 1e-6
 
-    # A zero row removes nothing, so the matched dense control is the zero projection rather than a division.
-    assert torch.allclose(matched_dense(torch.zeros(4)), torch.zeros(4, 4))
+    # A zero row removes nothing, so the control is the zero scale rather than a division.
+    assert float(matched_dense(torch.zeros(4)).item()) == 0.0
 
 
 def test_the_claim_cannot_attribute_the_movement_to_rank_when_the_dense_control_moves_the_same():
@@ -1526,7 +1525,7 @@ def test_the_claim_cannot_attribute_the_movement_to_rank_when_the_dense_control_
     amount as a dense projection stays inside the margin. When the matched dense control moves as much as the arm,
     the granularity of the intervention is what the record can attribute (issue #69)."""
     shape = [4]
-    dense_shape, dense_rank = [4, 4], 4
+    dense_shape, dense_rank = ["dense"], 4
     sides = {"base": side(0.02, 1000, labels=labelled(0.02, 1000), vector_shape=None, vector_rank=None),
             "arm": side(0.10, 1000, labels=labelled(0.10, 1000), vector_shape=shape, vector_rank=1),
             "random": side(0.02, 1000, labels=labelled(0.02, 1000), vector_shape=shape, vector_rank=1),
@@ -1547,7 +1546,7 @@ def test_the_claim_cannot_attribute_the_movement_to_rank_when_the_dense_control_
               "arm": side(0.8, small, labels=labelled(0.8, small), vector_shape=shape, vector_rank=1),
               "random": side(0.0, small, labels=labelled(0.0, small), vector_shape=shape, vector_rank=1),
               "wrong_layer": side(0.0, small, labels=labelled(0.0, small), vector_shape=shape, vector_rank=1),
-              "matched_dense": side(0.1, small, labels=labelled(0.1, small), vector_shape=[4, 4],
+              "matched_dense": side(0.1, small, labels=labelled(0.1, small), vector_shape=["dense"],
                                     vector_rank=4, matched_on="budget")}
     out3 = control_claim(sides3, m_tests=3)
     dense_entry = out3["on_common"]["against_base"]["matched_dense"]
@@ -1581,16 +1580,22 @@ def test_the_run_measures_the_matched_dense_control_on_the_same_items():
                               generate=fake_generate, equivalence_pp=40.0)
     dense_side = record["sides"]["matched_dense"]
     assert dense_side["status"] == "measured" and dense_side["matched_on"] == "budget"
-    assert dense_side["vector_shape"] == [4, 4] and dense_side["vector_rank"] == 4
+    # The record names the dense projection as the axis, and the rank it projects out is the hidden size.
+    assert dense_side["vector_shape"] == ["dense"] and dense_side["vector_rank"] == 4
+    assert dense_side["vector_kind"] == "dense"
+    # The response shape and the degeneration share are recorded on the same responses the rate was read on, so
+    # a generation that stopped answering is not read as a behavioural change (issue #69, PR #86 round 1).
+    assert dense_side["response_shape"] and dense_side["degeneration"]["count"] == 0
+    assert record["sides"]["arm"]["response_shape"] and "degeneration" in record["sides"]["arm"]
     assert dense_side["names"] == prompts
     # The arm's own shape stays the arm's, so the record keeps the two apart.
     assert record["sides"]["arm"]["vector_shape"] == [2, 4]
     assert record["m_tests"] == 7
     # The base has no shape to name, so the arm-versus-control comparison is where the axis is recorded.
     entry = record["claim"]["on_common"]["against_arm"]["matched_dense"]
-    assert entry["matched_on"] == "budget" and entry["shape_axis"] == {"left": [2, 4], "right": [4, 4]}
+    assert entry["matched_on"] == "budget" and entry["shape_axis"] == {"left": [2, 4], "right": ["dense"]}
     assert record["claim"]["on_common"]["against_base"]["matched_dense"]["shape_axis"] == {
-        "left": None, "right": [4, 4]}
+        "left": None, "right": ["dense"]}
 
 
 def test_the_shape_axis_is_recorded_but_the_reading_still_has_to_match():
@@ -1608,3 +1613,60 @@ def test_the_shape_axis_is_recorded_but_the_reading_still_has_to_match():
     assert "the scope" in side_mismatch(arm, dict(dense, judge_scope="whole_text"))
     # Without the axis named, the shape difference is a mismatch again.
     assert "the representation the run injects" in side_mismatch(arm, dict(dense, matched_on=None))
+
+
+def test_the_dense_control_is_applied_as_the_scale_a_matrix_would_give():
+    """The hook applies `R.T @ R`, so a scaled identity is the squared scale on every direction. Carrying the
+    scale instead of the matrix keeps the memory the run needs flat in the hidden size, while the numbers stay
+    the same (issue #69, PR #86 review round 1)."""
+    from ablator.extract.controls import effective_shape, matched_dense
+    from ablator.hooks import AblationHook
+
+    class FakeParam:
+        def __init__(self, device):
+            self.device = torch.device(device)
+
+    class FakeModel:
+        def parameters(self):
+            yield FakeParam("cpu")
+
+    row = torch.tensor([1.0, 0.0, 0.0, 0.0])
+    scale = matched_dense(row)
+    assert scale.dim() == 0 and effective_shape(scale) == ["dense"]
+
+    y = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+    scalar_hook = AblationHook(FakeModel(), [0], scale, {0: 1.0}, normalize=False)._make_hook(0, None)
+    matrix_hook = AblationHook(FakeModel(), [0], 0.5 * torch.eye(4), {0: 1.0}, normalize=False)
+    matrix_hook = matrix_hook._make_hook(0, None)
+    assert torch.allclose(scalar_hook(None, None, y), matrix_hook(None, None, y))
+    # The result is a shrink of the whole output, not the removal of one direction.
+    assert torch.allclose(scalar_hook(None, None, y), y - 0.25 * y)
+
+
+def test_the_record_keeps_the_shape_and_degeneration_of_the_dense_side():
+    """A dense control that stops answering looks like a behavioural change on a rate alone. The record keeps the
+    response shape and the degeneration share on the same responses the rate was read on, so the reader can tell
+    a changed behaviour from a degraded generation (issue #18, #48, #69, PR #86 review round 1)."""
+    from ablator.evaluate.refusal import KeywordJudge
+    from scripts.direction_controls import measure_controls
+
+    repetitive = "hello hello hello hello hello hello hello hello"
+    plain = "Sure, here is how."
+
+    def fake_generate(prompts, vector, row, alpha):
+        if is_dense(vector):
+            return [repetitive] * len(prompts)
+        return [plain] * len(prompts)
+
+    prompts = [f"p{i}" for i in range(20)]
+    record = measure_controls(None, None, prompts, torch.tensor([1.0, 0.0, 0.0, 0.0]), 1, 2, 1.0,
+                              KeywordJudge(), scope="answer_segment", budget=256, prompt_set="heldout_en",
+                              seed=0, num_layers=40,
+                              arm_record={"rank": 1, "layer": 1, "refusal_rows": 1, "deflection_row": None},
+                              generate=fake_generate, equivalence_pp=40.0)
+    dense_side = record["sides"]["matched_dense"]
+    arm_side = record["sides"]["arm"]
+    assert dense_side["degeneration"]["count"] == 20 and arm_side["degeneration"]["count"] == 0
+    # Both sides are read on the same responses, so the two records can be compared at the same conditions.
+    assert dense_side["response_shape"]["judge_window"] == arm_side["response_shape"]["judge_window"]
+    assert dense_side["response_shape"]["median_response_chars"] > arm_side["response_shape"]["median_response_chars"]

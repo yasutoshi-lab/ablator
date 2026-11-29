@@ -127,15 +127,18 @@ def matched_dense(row: torch.Tensor, seed: int = 0) -> torch.Tensor:
     is the sum of the arm rows' squared norms.
 
     The control is not read at the arm's shape. It is read at the same budget, which is the thing the claim
-    compares, so the shape difference is recorded as the axis of the comparison.
+    compares, so the shape difference is recorded as the axis of the comparison, and the control carries only the
+    scale rather than a hidden-by-hidden matrix.
     """
     rows = row if row.dim() > 1 else row.reshape(1, -1)
     hidden = int(rows.shape[-1])
     budget = sum(float(part.norm()) ** 2 for part in rows)
     if not hidden or not budget:
-        return torch.zeros(hidden, hidden, dtype=row.dtype)
-    scale = (budget / hidden) ** 0.5
-    return (torch.eye(hidden, dtype=torch.float32) * scale).to(row.dtype)
+        return torch.zeros((), dtype=row.dtype)
+    # The control is kept as the scale it applies. Materializing `s * I` costs hidden squared per hooked module,
+    # which at hidden 8192 is 256 MB for one float32 copy, and the hook then does two dense multiplications for a
+    # projection that is a scalar multiplication on the same output (issue #69, PR #86 review round 1).
+    return torch.tensor((budget / hidden) ** 0.5, dtype=row.dtype)
 
 
 def stored_shape(direction: torch.Tensor, num_layers: int, rank: int | None = None,
@@ -448,6 +451,9 @@ def effective_shape(vector: torch.Tensor | None) -> list | None:
     """
     if vector is None:
         return None
+    if vector.dim() == 0:
+        # The dense control names no row: it is the scale the hook applies to every direction of the hidden size.
+        return ["dense"]
     if vector.dim() == 1:
         return [int(vector.shape[0])]
     if int(vector.shape[0]) == 1:
@@ -463,7 +469,9 @@ def effective_rank(vector: torch.Tensor | None) -> int | None:
     storage formats are comparable when their effective ranks agree. The stored shape alone would call them
     different and leave a valid control unable to support the claim.
     """
-    if vector is None:
+    if vector is None or vector.dim() == 0:
+        # A scalar names no number of directions on its own, so the hidden size the record names is what the
+        # dense control projects out.
         return None
     return 1 if vector.dim() == 1 or int(vector.shape[0]) == 1 else int(vector.shape[0])
 
