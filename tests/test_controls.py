@@ -1343,10 +1343,30 @@ def test_the_rank_option_survives_a_missing_record(tmp_path):
     basis = torch.zeros(4, 5)
     assert stored_shape(basis, 40, record["rank"], record["refusal_rows"]) == "subspace"
     assert stored_vector(basis, 24, 40, record).shape == (2, 5)
+    # A file whose row count is exactly the rank the run was told to measure is that whole part.
+    assert stored_shape(torch.zeros(2, 5), 40, record["rank"], record["refusal_rows"]) == "subspace"
     # A record that names neither rank has nothing to read the shape on, and a row count that fits neither
     # reading is not guessed.
     empty = stored_record(path, 40)
     assert empty["refusal_rows"] is None and stored_shape(basis, 40) == "unknown"
+
+
+def test_a_stack_is_checked_on_the_rows_it_carries():
+    """The rank the run measures says which row of a stack the run reads, not how many rows the file carries, so
+    the layer check reads the whole stack: a stack measured on one row would otherwise be refused for a layer it
+    has a row for (issue #66, PR #76 review round 88)."""
+    from scripts.direction_controls import refusal_row_count, resolve_control_layer
+
+    stack = torch.zeros(41, 5)
+    record = {"rank": None, "layer": None, "refusal_rows": 1, "selected_rank": 1, "deflection_row": None}
+    count = refusal_row_count(stack, record, "per_layer")
+    assert count == 41
+    assert resolve_control_layer("per_layer", count, record, 24, "per_layer", count, record, 31, 40) == 31
+
+    # A file read as a stored basis is still checked on the refusal part the record names.
+    basis = torch.zeros(4, 5)
+    named = {"rank": 4, "layer": 24, "refusal_rows": 2, "selected_rank": 2, "deflection_row": None}
+    assert refusal_row_count(basis, named, "subspace") == 2
 
 
 def test_the_control_is_measured_on_the_rank_the_run_measured(tmp_path):

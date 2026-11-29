@@ -141,10 +141,10 @@ def stored_shape(direction: torch.Tensor, num_layers: int, rank: int | None = No
         return "per_layer"
     # The record can name the rank the run measures without naming the rank the file was stored at, which is
     # what `--rank` does when no record is beside the file. `cmd_extract` writes either the whole basis or the
-    # whole estimator, so a file with more rows than the part the run was told to measure — and a row count the
-    # layer reading above already ruled out — is that basis read on its measured part (issue #66, PR #76 review
-    # round 87).
-    if rank is None and refusal_rows is not None and rows > int(refusal_rows):
+    # whole estimator, so a file whose row count is the part the run was told to measure, or wider, is that
+    # basis, and the layer reading above already ruled out the row count that could be read either way
+    # (issue #66, PR #76 review rounds 87 and 88).
+    if rank is None and refusal_rows is not None and rows >= int(refusal_rows):
         return "subspace"
     return "unknown"
 

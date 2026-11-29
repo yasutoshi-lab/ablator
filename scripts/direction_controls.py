@@ -290,12 +290,19 @@ def row_count(direction: torch.Tensor | None) -> int | None:
     return None if direction is None or direction.dim() == 1 else int(direction.shape[0])
 
 
-def refusal_row_count(direction: torch.Tensor | None, record: dict) -> int | None:
-    """The row count of the refusal part the record names, which is what the shape is read on (issue #66,
-    PR #76 review round 30)."""
+def refusal_row_count(direction: torch.Tensor | None, record: dict, shape: str | None = None) -> int | None:
+    """The row count the record names for the check (issue #66, PR #76 review rounds 30 and 88).
+
+    A file read as a stored basis is checked on the refusal part the record names, since that is what the shape
+    is read on. A file read as one row per layer carries an estimate for every layer, so the layer check reads
+    the rows the file carries: the rank the run measures only says which row it reads, and counting a stack as
+    the measured rank alone would refuse a layer the stack has a row for.
+    """
     if direction is None or direction.dim() == 1:
         return None
     rows = int(direction.shape[0])
+    if shape == "per_layer":
+        return rows
     named = record.get("refusal_rows")
     return min(rows, int(named)) if named is not None else rows
 
@@ -385,7 +392,7 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
     control_record = control_record or {}
     arm_kind = stored_shape(direction, num_layers, arm_record.get("rank"), arm_record.get("refusal_rows"),
                             arm_record.get("deflection_row"))
-    problem = unnamed_shape(arm_kind, refusal_row_count(direction, arm_record), num_layers,
+    problem = unnamed_shape(arm_kind, refusal_row_count(direction, arm_record, arm_kind), num_layers,
                             arm_record.get("rank"), "the direction file")
     if problem:
         raise ValueError(problem)
@@ -399,7 +406,8 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
     else:
         control_kind = stored_shape(control_direction, num_layers, control_record.get("rank"),
                                     control_record.get("refusal_rows"), control_record.get("deflection_row"))
-        problem = unnamed_shape(control_kind, refusal_row_count(control_direction, control_record), num_layers,
+        problem = unnamed_shape(control_kind, refusal_row_count(control_direction, control_record,
+                                           control_kind), num_layers,
                                 control_record.get("rank"), "the control estimate")
         if problem:
             raise ValueError(problem)
@@ -575,9 +583,11 @@ def main() -> None:
                                  control_record["refusal_rows"], control_record["deflection_row"])
                      if control_direction is not None else None)
     try:
-        wrong_layer = resolve_control_layer(arm_kind, refusal_row_count(direction, arm_record), arm_record,
+        wrong_layer = resolve_control_layer(arm_kind, refusal_row_count(direction, arm_record, arm_kind),
+                                            arm_record,
                                             args.layer, control_kind,
-                                            refusal_row_count(control_direction, control_record), control_record,
+                                            refusal_row_count(control_direction, control_record,
+                                                          control_kind), control_record,
                                             args.wrong_layer, num_layers)
     except ValueError as exc:
         raise SystemExit(f"{exc} (issue #66)")
