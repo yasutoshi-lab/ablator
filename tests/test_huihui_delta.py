@@ -604,7 +604,85 @@ def test_the_aggregation_reads_the_energy_before_rounding(tmp_path):
 
     out = run_main(tmp_path / "base", tmp_path / "huihui", tmp_path / "control", direction,
                    tmp_path / "out.json", extra=("--eps", "1e-9"))
-    row = out["rows"][0]
-    assert row["delta_norm"] == 0.0 and row["huihui_changed"]
     assert out["per_layer"]["0"]["share_in_our_basis"] == 1.0
     assert out["mean_delta_energy_in_our_basis"] == 1.0
+
+def test_the_mean_rounds_only_at_the_end(tmp_path):
+    """A measured share that rounds to zero in a row is still a share. The mean keeps the unrounded values and
+    rounds at the end, so a run whose every key carries 0.000049 does not read as no distinguished share
+    (issue #71)."""
+    key_a = "model.language_model.layers.0.q_proj.weight"
+    key_b = "model.language_model.layers.1.q_proj.weight"
+    base = torch.zeros(HIDDEN, HIDDEN, dtype=torch.float64)
+    write(tmp_path / "base", {key_a: base, key_b: base.clone()})
+    # Each huihui delta has most of its energy on component 0 and a measured part on component 1 that the
+    # control does not show.
+    write(tmp_path / "huihui", {key_a: torch.tensor([[1.0, 0.0, 0.0], [0.0, 0.007, 0.0], [0.0, 0.0, 0.0]],
+                                                    dtype=torch.float64),
+                                key_b: torch.tensor([[1.0, 0.0, 0.0], [0.0, 0.007, 0.0], [0.0, 0.0, 0.0]],
+                                                     dtype=torch.float64)})
+    # The control shows component 0 only, so component 1 stays on the huihui side.
+    control = outer(0, [1.0, 0.0, 0.0])
+    write(tmp_path / "control", {key_a: control, key_b: control.clone()})
+    direction = tmp_path / "direction.safetensors"
+    save_file({"direction": torch.eye(HIDDEN, dtype=torch.float64)}, direction)
+
+    out = run_main(tmp_path / "base", tmp_path / "huihui", tmp_path / "control", direction, tmp_path / "out.json")
+    control = out["control"]
+    # Component 0 is shared with the control, so these keys read as fine-tuning in general; component 1 stays
+    # on the huihui side.
+    assert control["keys_read_as_fine_tuning_in_general"] == 2
+    assert control["keys_with_a_part_only_on_huihui"] == 2
+    assert out["rows"][0]["control"]["components_shared_with_huihui"] == ["component_0"]
+    assert out["rows"][0]["control"]["components_only_on_huihui"] == ["component_1"]
+    assert out["rows"][0]["per_component_energy_share"]["component_1"] == 0.0
+    assert control["mean_share_distinguished_from_the_control"] == 0.000049
+
+
+def test_the_total_energy_uses_the_values_before_rounding(tmp_path):
+    """A change whose norm rounds to zero in the record is still counted as changed, so the total has to sum the
+    energies the reading measured rather than the rounded norms (issue #71)."""
+    key = "model.language_model.layers.0.q_proj.weight"
+    base = torch.zeros(HIDDEN, HIDDEN, dtype=torch.float64)
+    write(tmp_path / "base", {key: base})
+    write(tmp_path / "huihui", {key: torch.tensor([[1e-7, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+                                                   dtype=torch.float64)})
+    write(tmp_path / "control", {key: base.clone()})
+    direction = tmp_path / "direction.safetensors"
+    save_file({"direction": torch.eye(HIDDEN, dtype=torch.float64)}, direction)
+
+    out = run_main(tmp_path / "base", tmp_path / "huihui", tmp_path / "control", direction,
+                   tmp_path / "out.json", extra=("--eps", "1e-9"))
+    # The record rounds this row's norm to zero, but the aggregation reads the energy the row measured, so the
+    # group share is read on the unrounded value.
+    assert out["rows"][0]["delta_norm"] == 0.0 and out["rows"][0]["huihui_changed"]
+    assert abs(out["rows"][0]["_energy"] - 1e-14) < 1e-27
+    assert out["total_delta_energy"] == out["per_layer"]["0"]["delta_energy"]
+    assert out["per_layer"]["0"]["share_in_our_basis"] == 1.0
+
+
+def test_a_one_dimensional_change_is_not_part_of_the_shared_family_direction(tmp_path):
+    """The edit kernel only changes linear projections, so a layer-norm direction cannot be carried by the
+    family. Its row is still read, but it does not enter the shared direction the family would use
+    (issue #71)."""
+    proj_key = "model.language_model.layers.0.q_proj.weight"
+    norm_key = "model.language_model.layers.1.post_attention_layernorm.weight"
+    base = torch.zeros(HIDDEN, HIDDEN, dtype=torch.float64)
+    write(tmp_path / "base", {proj_key: base, norm_key: torch.zeros(HIDDEN, dtype=torch.float64)})
+    # The projection change is on component 0; the layer-norm change is on component 1.
+    write(tmp_path / "huihui", {proj_key: outer(0, [1.0, 0.0, 0.0]),
+                                norm_key: torch.tensor([0.0, 1.0, 0.0], dtype=torch.float64)})
+    write(tmp_path / "control", {proj_key: base.clone(),
+                                 norm_key: torch.zeros(HIDDEN, dtype=torch.float64)})
+    direction = tmp_path / "direction.safetensors"
+    save_file({"direction": torch.eye(HIDDEN, dtype=torch.float64)}, direction)
+
+    out = run_main(tmp_path / "base", tmp_path / "huihui", tmp_path / "control", direction, tmp_path / "out.json")
+    rows = {r["key"]: r for r in out["rows"]}
+    assert rows[norm_key]["degeneration"] == "one-dimensional weight"
+    assert rows[norm_key]["control"]["status"] == "measured"
+    assert "the control shows no change on this tensor" in rows[norm_key]["control"]["note"]
+    assert out["family_test"]["cosine_of_shared_direction_with_our_basis"] == {"component_0": 1.0,
+                                                                              "component_1": 0.0,
+                                                                              "component_2": 0.0}
+    assert out["family_test"]["per_layer_cosine_to_shared_direction"] == {"0": 1.0}

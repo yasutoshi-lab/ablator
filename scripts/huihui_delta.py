@@ -127,8 +127,8 @@ def control_reading(key: str, control_dir: Path | None, control_map: dict, base_
         out["components_only_on_the_control_side"] = []
         # A control that shows nothing on this tensor distinguishes nothing there, so huihui's whole share on
         # this key stays on the huihui side instead of counting as shared with fine-tuning in general.
-        out["family_explained_without_control"] = round(
-            sum(v for v in share.values() if v > NUMERICAL_ZERO_SHARE), 4)
+        out["_distinguished"] = sum(v for v in share.values() if v > NUMERICAL_ZERO_SHARE)
+        out["family_explained_without_control"] = round(out["_distinguished"], 4)
         out["note"] = ("the control shows no change on this tensor, so huihui's reading here is not shared "
                        "with fine-tuning in general")
         return out
@@ -170,8 +170,10 @@ def control_reading(key: str, control_dir: Path | None, control_map: dict, base_
     out["components_only_on_the_control_side"] = [name for name, value in cshare.items()
                                                   if value > NUMERICAL_ZERO_SHARE and
                                                   share.get(name, 0.0) <= NUMERICAL_ZERO_SHARE]
-    out["family_explained_without_control"] = round(sum(share[name] for name in out["components_only_on_huihui"]),
-                                                    4)
+    # The record rounds what it writes, and the aggregate reads the value before rounding: a share that rounds
+    # to zero in a row still carries its measured value in the mean (issue #71).
+    out["_distinguished"] = sum(share[name] for name in out["components_only_on_huihui"])
+    out["family_explained_without_control"] = round(out["_distinguished"], 4)
     # A part of the control that huihui does not show cannot be attributed to the edit family, whether or not the
     # two top directions are the same line: the span tells which part the family can express, not which side the
     # change came from (issue #71).
@@ -402,8 +404,8 @@ def main() -> int:
             entry["alpha_implied"] = None
             entry["degeneration"] = "one-dimensional weight"
             entry["note"] = ("the family block is not formed on a one-dimensional weight, so the family test "
-                            "reads nothing here")
-            dirs_by_layer.append((layer, top))
+                            "reads nothing here, and its direction is not part of the shared family direction "
+                            "the kernel could carry")
             rows.append(entry)
             continue
 
@@ -415,8 +417,8 @@ def main() -> int:
             entry["alpha_implied"] = None
             entry["degeneration"] = "one-dimensional weight"
             entry["note"] = ("the family block is not formed on a one-dimensional weight, so the family test "
-                            "reads nothing here")
-            dirs_by_layer.append((layer, top))
+                            "reads nothing here, and its direction is not part of the shared family direction "
+                            "the kernel could carry")
             rows.append(entry)
             continue
 
@@ -554,7 +556,7 @@ def main() -> int:
         "basis_rank": basis.shape[0],
         "keys_compared": len(rows),
         "keys_changed": len(changed),
-        "total_delta_energy": round(sum(r["delta_norm"] ** 2 for r in changed), 4),
+        "total_delta_energy": round(sum(r["_energy"] for r in changed), 4),
         "mean_delta_energy_in_our_basis": mean_share,
         "layers_changed": sorted(by_layer),
         "per_layer": agg(by_layer),
@@ -586,8 +588,8 @@ def main() -> int:
             # A run that measured no control key has no share to average. Naming that as nothing read keeps it
             # apart from a measured run whose control explained everything (issue #71).
             "mean_share_distinguished_from_the_control": (None if not huihui_changed_measured else round(
-                sum(r["control"].get("family_explained_without_control", 0.0)
-                    for r in huihui_changed_measured) / len(huihui_changed_measured), 4)),
+                sum(r["control"].get("_distinguished", 0.0) for r in huihui_changed_measured) /
+                len(huihui_changed_measured), 6)),
             "cannot_distinguish": sorted({c["cannot_distinguish"] for c in indistinguishable_text}),
         },
         "family_test": {
@@ -645,7 +647,8 @@ def main() -> int:
     print("control:", control["control_model"] or "none named", f"- read on {len(control_read)} keys, "
           f"measured on {len(measured_rows)}, not read on {control['keys_not_read']}")
     mean_distinguished = control["mean_share_distinguished_from_the_control"]
-    share_line = "nothing read" if mean_distinguished is None else f"{mean_distinguished:.4f}"
+    # The mean is rounded only at the end, so a small measured share does not read as zero here.
+    share_line = "nothing read" if mean_distinguished is None else f"{mean_distinguished:.6f}"
     print(f"  fine-tuning in general (shared with the control): {len(shared_only)} keys; a part only on "
           f"huihui: {len(huihui_only)} keys; mean distinguished share: {share_line}")
     print(f"  directions only on the control side: {len(control_side_only)} keys")
