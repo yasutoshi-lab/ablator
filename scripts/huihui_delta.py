@@ -122,11 +122,13 @@ def control_reading(key: str, control_dir: Path | None, control_map: dict, base_
         out["per_component_energy_share"] = {name: 0.0 for name in share}
         out["energy_in_our_basis"] = 0.0
         out["components_shared_with_huihui"] = []
-        out["components_only_on_huihui"] = [name for name, value in share.items() if value > 0]
+        out["components_only_on_huihui"] = [name for name, value in share.items()
+                                        if value > NUMERICAL_ZERO_SHARE]
         out["components_only_on_the_control_side"] = []
         # A control that shows nothing on this tensor distinguishes nothing there, so huihui's whole share on
         # this key stays on the huihui side instead of counting as shared with fine-tuning in general.
-        out["family_explained_without_control"] = round(sum(v for v in share.values() if v > 0), 4)
+        out["family_explained_without_control"] = round(
+            sum(v for v in share.values() if v > NUMERICAL_ZERO_SHARE), 4)
         out["note"] = ("the control shows no change on this tensor, so huihui's reading here is not shared "
                        "with fine-tuning in general")
         return out
@@ -149,14 +151,25 @@ def control_reading(key: str, control_dir: Path | None, control_map: dict, base_
         out["cosine_top_direction_with_huihui_top"] = round(abs(float(ctop @ top)), 6)
         out["read_as_the_same_direction"] = bool(out["cosine_top_direction_with_huihui_top"] >=
                                                   1 - distinguish_eps)
-    out["control_top_direction_in_our_basis"] = round(
-        float(sum((ctop @ basis[i]) ** 2 for i in range(basis.shape[0])) ** 0.5), 4)
+    projection = float(sum((ctop @ basis[i]) ** 2 for i in range(basis.shape[0])) ** 0.5)
+    out["control_top_direction_in_our_basis"] = round(projection, 4)
+    # The projection says how much of the control's direction the family can express. A direction that only
+    # partly overlaps the span is not inside it, so the record names the two cases apart (issue #71).
+    if projection >= 1 - BASIS_SPAN_TOL:
+        out["basis_overlap"] = "inside the span"
+    elif projection > NUMERICAL_ZERO_SHARE:
+        out["basis_overlap"] = "partly overlapping the span"
+    else:
+        out["basis_overlap"] = "outside the span"
     out["components_shared_with_huihui"] = [name for name, value in share.items()
-                                            if value > 0 and cshare.get(name, 0.0) > 0]
+                                            if value > NUMERICAL_ZERO_SHARE and
+                                            cshare.get(name, 0.0) > NUMERICAL_ZERO_SHARE]
     out["components_only_on_huihui"] = [name for name, value in share.items()
-                                        if value > 0 and cshare.get(name, 0.0) == 0]
+                                        if value > NUMERICAL_ZERO_SHARE and
+                                        cshare.get(name, 0.0) <= NUMERICAL_ZERO_SHARE]
     out["components_only_on_the_control_side"] = [name for name, value in cshare.items()
-                                                  if value > 0 and share.get(name, 0.0) == 0]
+                                                  if value > NUMERICAL_ZERO_SHARE and
+                                                  share.get(name, 0.0) <= NUMERICAL_ZERO_SHARE]
     out["family_explained_without_control"] = round(sum(share[name] for name in out["components_only_on_huihui"]),
                                                     4)
     # A control direction that is not the same line as huihui's is kept as what the reading cannot distinguish
@@ -166,19 +179,28 @@ def control_reading(key: str, control_dir: Path | None, control_map: dict, base_
         out["cannot_distinguish"] = ("the control shows a direction on this tensor while huihui changed nothing "
                                     "there, so the reading cannot attribute it to the edit family")
     elif not out["read_as_the_same_direction"]:
-        if out["control_top_direction_in_our_basis"] > 0:
+        if out["basis_overlap"] == "inside the span":
             out["cannot_distinguish"] = ("the control's top direction is inside the basis span while huihui's "
                                         "top direction is not the same line, so this reading cannot distinguish "
                                         "the family's change from fine-tuning in general")
+        elif out["basis_overlap"] == "partly overlapping the span":
+            out["cannot_distinguish"] = ("the control's top direction partly overlaps the basis span while "
+                                        "huihui's top direction is not the same line, so the record keeps it as "
+                                        "what the reading cannot attribute to the family")
         else:
             out["cannot_distinguish"] = ("the control's top direction is outside the basis span and is not the "
                                         "same line as huihui's, so the reading cannot attribute it to the family")
     return out
 
 
-EXTRA_SEEDS = 8
-RANDOM_SEEDS = 8
+# A full pass for every seed multiplies the dominant work on a 27B checkpoint, so the reading tries a bounded
+# number of seeds and stops as soon as one of them reaches the Frobenius bound (issue #71).
+MAX_STARTS = 5
 SEED_STABLE = 0
+# A projection that is only floating-point error is not a component the delta carries.
+NUMERICAL_ZERO_SHARE = 1e-12
+# How close to one the projection onto the basis has to be before the record calls the direction inside the span.
+BASIS_SPAN_TOL = 1e-6
 
 
 def _has_residual_axis(t: torch.Tensor, hidden: int) -> bool:
@@ -192,21 +214,22 @@ def _candidate_seeds(a: torch.Tensor) -> list[torch.Tensor]:
     A seed the matrix annihilates reaches no direction, and a fixed seed can sit in an invariant subspace that
     misses the top singular direction: for `[[1, -1, 0, 0], [0, 0, 2, -2]]` the first unit vector keeps the
     iteration on the smaller direction. A set of fixed seeds can also miss a top direction supported only on
-    columns the set does not cover, so the reading adds deterministic random seeds and keeps the direction that
-    reaches the largest singular value (issue #71).
+    columns the set does not cover, so the reading adds deterministic random seeds. The list is bounded, and the
+    caller stops as soon as a seed reaches the Frobenius bound, which a rank-1 delta reaches on the first pass
+    (issue #71).
     """
     seeds = [torch.ones(a.shape[1], dtype=torch.float64) / a.shape[1] ** 0.5]
     row_norms = a.norm(dim=1)
     r = int(torch.argmax(row_norms))
     if float(row_norms[r]) > 0:
         seeds.append(a[r] / float(row_norms[r]))
-    for j in range(min(EXTRA_SEEDS, a.shape[1])):
-        e = torch.zeros(a.shape[1], dtype=torch.float64)
-        e[j] = 1.0
-        seeds.append(e)
-    # Deterministic per key, so two runs on the same checkpoint name the same direction.
+    e = torch.zeros(a.shape[1], dtype=torch.float64)
+    e[0] = 1.0
+    seeds.append(e)
+    # Deterministic per key, so two runs name the same direction. The fixed seeds above can all sit in a
+    # subspace that misses the top direction, so the rest of the bounded set is random.
     g = torch.Generator().manual_seed(SEED_STABLE)
-    for _ in range(RANDOM_SEEDS):
+    while len(seeds) < MAX_STARTS:
         seeds.append(torch.randn(a.shape[1], generator=g, dtype=torch.float64))
     return seeds
 
@@ -243,11 +266,16 @@ def top_left_direction(mat: torch.Tensor, iters: int = POWER_ITERS) -> torch.Ten
         # residual axis, so the direction the reading names is the change itself (issue #71).
         n1 = float(a.norm())
         return a / n1 if n1 > 0 else torch.zeros_like(a)
+    bound = float(a.norm())
     best = None
     for seed in _candidate_seeds(a):
         reached = _reached_direction(a, seed, iters)
         if reached is not None and (best is None or reached[0] > best[0]):
             best = reached
+        # The Frobenius norm is the largest singular value a matrix can have, so a seed that reaches it can be
+        # beaten by nothing: a rank-1 delta stops here on the first pass (issue #71).
+        if best is not None and best[0] >= bound * (1 - NUMERICAL_ZERO_SHARE):
+            break
     if best is None:
         return torch.zeros(a.shape[0], dtype=torch.float64)
     return best[1]

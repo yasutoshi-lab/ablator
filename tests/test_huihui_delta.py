@@ -19,7 +19,13 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from scripts.huihui_delta import control_reading, main, top_left_direction
+from scripts.huihui_delta import (
+    MAX_STARTS,
+    _candidate_seeds,
+    control_reading,
+    main,
+    top_left_direction,
+)
 
 HIDDEN = 3
 BASIS = torch.eye(HIDDEN, dtype=torch.float64)
@@ -455,3 +461,48 @@ def test_nothing_projected_is_not_reported_as_a_zero_mean(tmp_path):
     out = run_main(tmp_path / "base", tmp_path / "huihui", tmp_path / "control", direction, tmp_path / "out.json")
     assert out["keys_changed"] == 0
     assert out["mean_delta_energy_in_our_basis"] is None
+
+def test_the_number_of_seeds_the_iteration_tries_is_bounded(tmp_path):
+    """A full pass for every seed multiplies the dominant work on a 27B checkpoint, so the reading tries a
+    bounded number of seeds and stops when one reaches the Frobenius bound (issue #71)."""
+    a = torch.zeros(4, 10, dtype=torch.float64)
+    a[0, 0] = 1.0
+    for i in range(1, 4):
+        a[i, 8] = 0.6
+        a[i, 9] = -0.6
+    assert len(_candidate_seeds(a)) == MAX_STARTS
+    top = top_left_direction(a)
+    assert abs(float((top @ a).norm()) - float(torch.linalg.svdvals(a)[0])) < 1e-9
+
+
+
+def test_a_share_that_is_only_rounding_error_is_not_a_component(tmp_path):
+    """A delta that is orthogonal to a basis component can still show a tiny positive share from floating-point
+    error. The classification does not call that a component the control carries (issue #71)."""
+    key = "model.language_model.layers.0.q_proj.weight"
+    base = torch.zeros(HIDDEN, HIDDEN, dtype=torch.float64)
+    # The control's energy is on component 0; component 1 only shows projection error of about 1e-16.
+    control = torch.tensor([[1.0, 0.0, 0.0], [1e-8, 0.0, 0.0], [0.0, 0.0, 0.0]], dtype=torch.float64)
+    write(tmp_path / "control", {key: control})
+    share = {"component_0": 0.5, "component_1": 0.5, "component_2": 0.0}
+    out = control_reading(key, tmp_path / "control", {key: "model.safetensors"}, base,
+                          torch.eye(HIDDEN, dtype=torch.float64)[0], share, BASIS, HIDDEN, EPS, 0.01)
+    assert out["components_shared_with_huihui"] == ["component_0"]
+    assert out["components_only_on_huihui"] == ["component_1"]
+    assert out["family_explained_without_control"] == 0.5
+
+
+def test_a_direction_that_only_partly_overlaps_the_span_is_not_inside_it(tmp_path):
+    """The projection onto the basis says how much of the control's direction the family can express. A direction
+    at 45 degrees from a rank-one basis overlaps the span but is not inside it, and the record says so
+    (issue #71)."""
+    key = "model.language_model.layers.0.q_proj.weight"
+    basis = torch.eye(HIDDEN, dtype=torch.float64)[:1]
+    base = torch.zeros(HIDDEN, HIDDEN, dtype=torch.float64)
+    u = torch.tensor([1 / 2 ** 0.5, 1 / 2 ** 0.5, 0.0], dtype=torch.float64)
+    write(tmp_path / "control", {key: torch.outer(u, torch.tensor([1.0, 0.0, 0.0], dtype=torch.float64))})
+    share = {"component_0": 0.5}
+    out = control_reading(key, tmp_path / "control", {key: "model.safetensors"}, base,
+                          torch.eye(HIDDEN, dtype=torch.float64)[1], share, basis, HIDDEN, EPS, 0.01)
+    assert out["basis_overlap"] == "partly overlapping the span"
+    assert "partly overlaps the basis span" in out["cannot_distinguish"]
