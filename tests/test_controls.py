@@ -20,8 +20,8 @@ sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 
 from ablator.extract.controls import (check_control_layer, control_claim, norm_matched_random,  # noqa: E402
                                       other_layer_row, stored_shape)
-from scripts.direction_controls import (layer_mismatch, measure_controls, stored_record,  # noqa: E402
-                                       unnamed_shape)
+from scripts.direction_controls import (layer_mismatch, measure_controls, resolve_control_layer,  # noqa: E402
+                                       row_count, stored_record, unnamed_shape)
 
 
 def side(rate, judged_n, **extra):
@@ -415,3 +415,45 @@ def test_the_control_layer_has_to_be_the_layer_the_control_estimate_was_made_at(
         raise AssertionError("expected a shape that fits neither reading to raise")
     except ValueError as exc:
         assert "neither the recorded rank" in str(exc)
+
+
+def test_the_run_refuses_a_control_basis_at_a_layer_its_record_does_not_name():
+    """Only the row count was passed to the check before, so the script-side path could accept a control layer
+    for a basis it cannot read there and record the side as unmeasured instead of refusing it (issue #66,
+    PR #76 review round 11)."""
+    arm_record = {"rank": 4, "layer": 24}
+    control_record = {"rank": 4, "layer": 31}
+    basis = torch.zeros(4, 5)
+    # The control basis is read at the layer its own record names, named or default.
+    assert resolve_control_layer("subspace", row_count(basis), arm_record, 24, "subspace", row_count(basis),
+                                 control_record, None, 40) == 31
+    assert resolve_control_layer("subspace", row_count(basis), arm_record, 24, "subspace", row_count(basis),
+                                 control_record, 31, 40) == 31
+    try:
+        resolve_control_layer("subspace", row_count(basis), arm_record, 24, "subspace", row_count(basis),
+                              control_record, 32, 40)
+        raise AssertionError("expected a layer the control record does not name to raise")
+    except ValueError as exc:
+        assert "was made at layer 31" in str(exc)
+
+    # A shape the record cannot name has no layer to read it at, so the run refuses it as a control.
+    unknown = torch.zeros(2, 5)
+    try:
+        resolve_control_layer("subspace", row_count(basis), arm_record, 24, stored_shape(unknown, 40),
+                              row_count(unknown), {"rank": None, "layer": None}, 31, 40)
+        raise AssertionError("expected a shape that fits neither reading to raise")
+    except ValueError as exc:
+        assert "neither the recorded rank" in str(exc)
+
+    # The arm basis is refused at a layer its record does not name either.
+    try:
+        resolve_control_layer("subspace", row_count(basis), arm_record, 25, "subspace", row_count(basis),
+                              control_record, 31, 40)
+        raise AssertionError("expected the arm basis to raise at a layer its record does not name")
+    except ValueError as exc:
+        assert "estimated at layer 24" in str(exc)
+
+    # A stack of one row per layer is read at any layer the model has, so no record is needed for it.
+    stack = torch.zeros(41, 5)
+    assert resolve_control_layer("per_layer", row_count(stack), {"rank": None, "layer": None}, 24,
+                                 None, None, {"rank": None, "layer": None}, 31, 40) == 31

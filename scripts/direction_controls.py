@@ -175,6 +175,50 @@ def layer_mismatch(record: dict, shape: str, asked: int | None, name: str) -> st
     return ""
 
 
+def row_count(direction: torch.Tensor | None) -> int | None:
+    """The number of rows a stored file carries, or None when it carries a single vector."""
+    return None if direction is None or direction.dim() == 1 else int(direction.shape[0])
+
+
+def resolve_control_layer(arm_shape: str, arm_rows: int | None, arm_record: dict, arm_layer: int,
+                          control_shape: str | None, control_rows: int | None, control_record: dict,
+                          wrong_layer: int | None, num_layers: int) -> int:
+    """The control layer the run reads, from the shapes and the records it was given (issue #66,
+    PR #76 review rounds 9, 10 and 11).
+
+    A file whose shape fits neither the recorded rank nor one row per layer has no layer to name for it, and a
+    stored basis can only be read at the layer its record names. Both are refused before any side is generated,
+    so the record does not report a control read at a place the estimate was never made. Passing only the row
+    count to the check, as an earlier round did, could accept a control layer for a basis the run cannot read
+    there and leave the side recorded as unmeasured.
+    """
+    for shape, rows, name, record in ((arm_shape, arm_rows, "the direction file", arm_record),
+                                      (control_shape, control_rows, "the control estimate", control_record)):
+        problem = unnamed_shape(shape, rows, num_layers, record.get("rank"), name)
+        if problem:
+            raise ValueError(problem)
+    problem = layer_mismatch(arm_record, arm_shape, arm_layer, "the direction file")
+    if problem:
+        raise ValueError(problem)
+    # A stored basis carries its rank as rows, not one row per layer, so there is no row to look up for the
+    # control layer; the control has to come from its own estimate (issue #66, PR #76 review round 5).
+    rows = arm_rows if arm_shape == "per_layer" else None
+    return check_control_layer(rows, arm_layer, wrong_layer, num_layers,
+                               control_shape_info(control_shape, control_rows, control_record))
+
+
+def control_shape_info(shape: str, rows: int | None, record: dict) -> dict:
+    """The control estimate as the run read it, in the form `check_control_layer` checks (issue #66,
+    PR #76 review round 11).
+
+    The shape, the row count, the recorded rank and the recorded layer are what the check needs: a stored basis
+    can only be read at the layer its record names, so passing the check only the row count would let the run
+    record a control layer for a basis it cannot read there, and the side would come back unmeasured instead of
+    refused.
+    """
+    return {"shape": shape, "rows": rows, "rank": record.get("rank"), "layer": record.get("layer")}
+
+
 def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tensor, layer: int,
                      wrong_layer: int, alpha: float, judge: KeywordJudge, *, scope: str, budget: int,
                      prompt_set: str, seed: int, num_layers: int, rank: int | None = None,
@@ -296,27 +340,10 @@ def main() -> None:
                         else {"rank": None, "layer": None})
     control_shape = (stored_shape(control_direction, num_layers, control_record["rank"])
                      if control_direction is not None else None)
-    # A file the run cannot name a shape for has no layer to read it at, and a stored basis can only be read at
-    # the layer its record names (issue #66, PR #76 review rounds 9 and 10).
-    control_rows = (control_direction.shape[0] if control_direction is not None and
-                      control_direction.dim() > 1 else None)
-    for shape, rows, name, value in ((arm_shape, (direction.shape[0] if direction.dim() > 1 else None),
-                                      "the direction file", arm_record["rank"]),
-                                     (control_shape, control_rows, "the control estimate",
-                                      control_record["rank"])):
-        problem = unnamed_shape(shape, rows, num_layers, value, name)
-        if problem:
-            raise SystemExit(f"{problem} (issue #66)")
-    problem = layer_mismatch(arm_record, arm_shape, args.layer, "the direction file")
-    if problem:
-        raise SystemExit(f"{problem} (issue #66)")
-    # A stored basis carries its rank as rows, not one row per layer, so there is no row to look up for the
-    # control layer; the control has to come from its own estimate (issue #66, PR #76 review round 5).
-    rows = direction.shape[0] if arm_shape == "per_layer" else None
     try:
-        wrong_layer = check_control_layer(rows, args.layer, args.wrong_layer, num_layers,
-                                          {"shape": control_shape, "rows": control_rows,
-                                           "rank": control_record["rank"], "layer": control_record["layer"]})
+        wrong_layer = resolve_control_layer(arm_shape, row_count(direction), arm_record, args.layer,
+                                            control_shape, row_count(control_direction), control_record,
+                                            args.wrong_layer, num_layers)
     except ValueError as exc:
         raise SystemExit(f"{exc} (issue #66)")
 
