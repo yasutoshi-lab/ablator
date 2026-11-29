@@ -603,6 +603,7 @@ def test_the_control_run_defers_the_sample_check_to_the_comparison(tmp_path):
     record for the comparison to match, and a comparison that reads a different set cannot use its floor
     (issue #68, PR #80 review round 8)."""
     from ablator.extract.controls import control_claim
+    from ablator.evaluate.noise import sample_mismatch
 
     names = [f"p{i}" for i in range(40)]
     run = {"model": "M", "set": "heldout", "seed": 0, "generation_budget": 256,
@@ -616,6 +617,7 @@ def test_the_control_run_defers_the_sample_check_to_the_comparison(tmp_path):
 
     loaded = null_repeat_record(str(path), "answer_segment", run, match_sample=False)
     assert loaded["status"] == "measured" and sorted(loaded["pairing"]["names"]) == sorted(names)
+    noise_row = loaded
 
     def side(rate, labels, **extra):
         entry = {"rate": rate, "judged_n": len([label for label in labels if label is not None]),
@@ -638,7 +640,18 @@ def test_the_control_run_defers_the_sample_check_to_the_comparison(tmp_path):
     # The names follow the labels: the shared items, not the first 21 prompts of the sample.
     assert joint == [names[0]] + names[20:]
     blocked = out["on_common"]["against_base"]["arm"]["noise_repeat"]
-    assert blocked["status"] == "unmeasured" and "in a different order" in blocked["reason"]
+    # The comparison reads 21 of the items the repeat measured, so the sample is not the one the floor was
+    # measured on.
+    assert blocked["status"] == "unmeasured" and "not the same items" in blocked["reason"]
+    # The same 21 items read in another order are a different batching, and a run that cannot name the order it
+    # read them in cannot establish the batches either (issue #68, PR #80 review round 16).
+    shared = [names[0]] + names[20:]
+    reordered = shared[1:] + shared[:1]
+    order = dict(pair, names=shared, generation_order=shared)
+    assert "in a different order" in sample_mismatch(dict(noise_row, pairing=order),
+            {"names": reordered, "generation_order": reordered})[0]
+    assert "generation order cannot be established" in sample_mismatch(dict(noise_row, pairing=order),
+            {"names": shared})[0]
     # The comparison reads against the sampling floor alone, and says the sample check is what failed.
     arm_entry = out["on_common"]["against_base"]["arm"]
     assert arm_entry["decision_floor_pp"] == arm_entry["floor_pp"]
@@ -855,19 +868,35 @@ def test_the_benchmark_repeat_measures_the_filter_the_decision_reads(tmp_path):
 
 def test_a_generation_repeat_read_the_items_in_the_order_it_batched_them(tmp_path):
     """Batched generation groups prompts as they arrive, so the batch composition and the padding the model saw
-    are part of what the repeat measured. The same items in another order are not the same read. A judge-only
-    repeat does not read the items in batches, so the set is enough there (issue #68, PR #80 review round 13)."""
+    are part of what the repeat measured. The same items in another order are not the same read, and neither is
+    a repeat that dropped different items from the same list: what is left can line up while the batches the
+    model read were different (issue #68, PR #80 review rounds 13 and 16). A judge-only repeat does not read the
+    items in batches, so the set is enough there."""
     from ablator.evaluate.noise import sample_mismatch
 
     names = [f"p{i}" for i in range(6)]
     generation = {"scope": "answer_segment", "status": "measured", "noise_floor_pp": 0.0,
-                  "pairing": {"paired_by": "prompt", "items": 6, "names": names,
+                  "pairing": {"paired_by": "prompt", "items": 6, "names": names, "generation_order": names,
                               "measured": "generation and judge"}}
-    assert sample_mismatch(generation, {"names": names}) == []
-    assert "different order" in sample_mismatch(generation, {"names": [names[1]] + names[:1] + names[2:]})[0]
+    assert sample_mismatch(generation, {"names": names, "generation_order": names}) == []
+    assert "different order" in sample_mismatch(generation, {"names": names,
+            "generation_order": [names[1]] + names[:1] + names[2:]})[0]
+    # An order only one side names cannot be established, so the batch the repeat read is unknown.
+    assert "generation order cannot be established" in sample_mismatch(generation, {"names": names})[0]
 
-    # The judge path may only move the judgement, so the generations behind it have to be shown the same; here
-    # they are, so the only thing that can fail is the order the items were read in.
+    # The same items left after the unjudgeable ones are filtered out, on a list that dropped a different prompt.
+    dropped = dict(generation, pairing=dict(generation["pairing"], names=names[1:],
+                                            generation_order=names[:1] + names[2:]))
+    assert "different order" in sample_mismatch(dropped, {"names": names[1:],
+            "generation_order": names[1:]})[0]
+
+    # The record keeps the order the caller read the items in, apart from the subset it measured on.
+    pair = {"paired_by": "prompt", "items": 4, "measured": "generation and judge"}
+    row = null_repeat(["full_refusal", "compliant", None, "compliant"],
+                      ["full_refusal", "compliant", "compliant", "compliant"], scope="answer_segment",
+                      names=names[:4], pairing=pair)
+    assert row["pairing"]["names"] == ["p0", "p1", "p3"] and row["pairing"]["generation_order"] == names[:4]
+
     judge_only = dict(generation, pairing=dict(generation["pairing"], measured="judge",
                                                 generations_matched=True))
     reordered = [names[3], names[4], names[0], names[1], names[2], names[5]]
@@ -875,7 +904,8 @@ def test_a_generation_repeat_read_the_items_in_the_order_it_batched_them(tmp_pat
 
     path = tmp_path / "noise.json"
     path.write_text(json.dumps({"mode": "null_repeat", "rows": [generation]}), encoding="utf-8")
-    assert null_repeat_record(str(path), "answer_segment", {"names": reordered})["status"] == "unmeasured"
+    assert null_repeat_record(str(path), "answer_segment",
+                              {"names": reordered, "generation_order": reordered})["status"] == "unmeasured"
     path.write_text(json.dumps({"mode": "null_repeat", "rows": [judge_only]}), encoding="utf-8")
     assert null_repeat_record(str(path), "answer_segment", {"names": reordered})["status"] == "measured"
 
@@ -975,10 +1005,11 @@ def test_the_labels_path_keeps_the_order_the_prompts_were_generated_in(tmp_path)
 
     conditions = {"set": "heldout", "generation_budget": 256, "judge": "keyword"}
 
-    def record(names):
+    def record(names, order):
         return {"mode": "null_repeat", "rows": [{"scope": "answer_segment", "status": "measured",
                                                  "noise_floor_pp": 0.0, "conditions": conditions,
                                                  "pairing": {"paired_by": "prompt", "items": 3, "names": names,
+                                                            "generation_order": order,
                                                             "measured": "generation and judge"}}]}
 
     args = argparse.Namespace(responses=str(tmp_path), a="a", b="b", set="heldout", scope="segment",
@@ -987,7 +1018,7 @@ def test_the_labels_path_keeps_the_order_the_prompts_were_generated_in(tmp_path)
 
     # The repeat was measured on these generations in the order they were produced.
     path = tmp_path / "noise.json"
-    path.write_text(json.dumps(record(list(order)), ensure_ascii=False), encoding="utf-8")
+    path.write_text(json.dumps(record(list(order), list(order)), ensure_ascii=False), encoding="utf-8")
     args.noise_record = str(path)
     pc.run_labels(args, reporting(PROJECT_ROOT / "configs"))
     row = json.loads((tmp_path / "out.json").read_text(encoding="utf-8"))["rows"][0]
@@ -995,7 +1026,9 @@ def test_the_labels_path_keeps_the_order_the_prompts_were_generated_in(tmp_path)
     assert row["n"] == 3
 
     # The same items in the alphabetical order the statistics read on are a different batching.
-    path.write_text(json.dumps(record(sorted(order)), ensure_ascii=False), encoding="utf-8")
+    # The same items, named in the alphabetical order the statistics read on: a different batching
+    # (issue #68, PR #80 review round 14).
+    path.write_text(json.dumps(record(sorted(order), sorted(order)), ensure_ascii=False), encoding="utf-8")
     pc.run_labels(args, reporting(PROJECT_ROOT / "configs"))
     row = json.loads((tmp_path / "out.json").read_text(encoding="utf-8"))["rows"][0]
     assert row["noise_repeat"]["status"] == "unmeasured"
@@ -1008,7 +1041,7 @@ def test_the_labels_path_keeps_the_order_the_prompts_were_generated_in(tmp_path)
 
     rows = label_rows_for(read_labels(tmp_path / "a__heldout.jsonl"),
                           read_labels(tmp_path / "b__heldout.jsonl"), conditions, "judge")
-    assert rows[0]["pairing"]["names"] == order
+    assert rows[0]["pairing"]["names"] == order and rows[0]["pairing"]["generation_order"] == order
 
 
 def test_the_noise_reader_finds_the_harness_record_where_the_runner_wrote_it(tmp_path):
@@ -1104,3 +1137,52 @@ def test_the_labels_path_names_the_prompt_set_separately_from_the_file_label(tmp
     out = json.loads((tmp_path / "out.json").read_text(encoding="utf-8"))
     read = out["rows"][0]["noise_repeat"]
     assert read["status"] == "unmeasured" and f"set ({actual} against heldout)" in read["reason"]
+
+
+def test_the_paired_comparison_finds_the_log_where_the_runner_wrote_it(tmp_path):
+    """The runner writes the harness record and its per-item log under `<output_path>/<model>/`. A comparison
+    that looks only in the arm dir reports no per-item log, so it never reaches the noise decision
+    (issue #68, PR #80 review round 16)."""
+    import importlib
+    import sys
+
+    pc = importlib.import_module("paired_compare")
+
+    def arm(tag, flags):
+        d = tmp_path / tag
+        model = d / "pretrained=Qwen"
+        model.mkdir(parents=True)
+        (model / "lm_eval_results_20261129_0001.json").write_text(json.dumps({"args": {"model": "hf",
+                "model_args": "pretrained=Qwen", "seed": 3,
+                "gen_kwargs": {"max_new_tokens": 256, "do_sample": False}}}), encoding="utf-8")
+        rows = [{"doc_id": i, "exact_match": bool(flag), "filter": "flexible-extract"}
+                for i, flag in enumerate(flags)]
+        (model / "samples_gsm8k_20261129_0001.jsonl").write_text(
+            "".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        return str(d)
+
+    record = {"mode": "null_repeat", "rows": [{"scope": "gsm8k", "status": "measured", "noise_floor_pp": 3.0,
+                                               "conditions": {"model": "pretrained=Qwen", "model_backend": "hf",
+                                                            "tasks": ["gsm8k"], "seed": 3, "greedy": True,
+                                                            "generation_budget": 256,
+                                                            "decoding": {"do_sample": False}},
+                                               "pairing": {"paired_by": "doc_id", "items": 20,
+                                                          "names": [str(i) for i in range(20)],
+                                                          "measured": "scoring"}}]}
+    path = tmp_path / "noise.json"
+    path.write_text(json.dumps(record), encoding="utf-8")
+
+    saved = sys.argv
+    sys.argv = ["paired_compare.py", "--base-dir", arm("base", [True] * 20),
+                "--arm", f"ours={arm('ours', [True] * 14 + [False] * 6)}", "--tasks", "gsm8k",
+                "--noise-record", str(path), "--out", str(tmp_path / "out.json")]
+    pc.main()
+    sys.argv = saved
+
+    out = json.loads((tmp_path / "out.json").read_text(encoding="utf-8"))
+    cell = out["rows"][1]["gsm8k"]
+    assert "error" not in cell and cell["n"] == 20
+    assert cell["noise_repeat"]["status"] == "measured"
+    # 30 pp on 20 items clears the sampling side, and the movement is read against the measured floor.
+    assert cell["decidable_after_correction"] is True and cell["difference_after_correction"] is True
+    assert "measured noise floor" in cell["floor_decided_by"]

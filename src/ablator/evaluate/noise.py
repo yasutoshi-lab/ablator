@@ -13,7 +13,9 @@ says so, the decision reads against the sampling bound alone, and the noise side
 Two reads are the same measurement only when nothing but the pass changed. Items are paired by name, not by
 position, so a file that lists the same items in another order is still the same items. A repeat read under
 another condition, or on generations the run cannot show were the same, is not a null repeat for the run that
-reads it.
+reads it. For a repeat that read the generation, the order the items were read in is part of the measurement
+too, because the batch and the padding the model saw follow it, so the record keeps that order apart from the
+subset the floor was measured on.
 """
 
 from __future__ import annotations
@@ -58,10 +60,14 @@ def flags_repeat(key: str, first: list[int | None], second: list[int | None], co
     # item out of the measurement, so naming the whole input would let a later decision read a floor measured on
     # a subset as if it covered the full sample (issue #68, PR #80 review round 6).
     used = [given[index] for index in common if index < len(given)] if given is not None else None
+    # The order the caller read the items in is the order the batches were assembled from, and an item one read
+    # could not judge is still an item that generation read, so the record keeps that order apart from the subset
+    # the floor was measured on (issue #68, PR #80 review round 16).
+    order = list(given) if given is not None else pairing.get("generation_order")
     out = {"scope": key, "status": "unmeasured", "n": 0,
           "first_rate": None, "second_rate": None, "disagreements": None,
           "movement_pp": None, "noise_floor_pp": None, "sampling_floor_pp": None,
-          "conditions": conditions, "pairing": dict(pairing, names=used), "reason": ""}
+          "conditions": conditions, "pairing": dict(pairing, names=used, generation_order=order), "reason": ""}
     if not common:
         out["reason"] = ("no item was readable on both reads, so the harness produced no difference to measure "
                          "on this key")
@@ -132,8 +138,9 @@ def conditions_mismatch(record: dict[str, Any], run: dict[str, Any]) -> list[str
 
     A noise floor is a property of the harness that produced it, including the backend it ran through. A repeat
     measured on another model, set, seed, budget, batch, decoding or judge cannot stand in for this run's noise,
-    so the run reads it as unmeasured and names the field that disagreed. A field the record leaves out is not a field the run can call compatible, so
-    a record that names nothing, or a run that names no conditions, cannot establish compatibility and is read as
+    so the run reads it as unmeasured and names the field that disagreed. A field the record leaves out is not a
+    field the run can call compatible, so a record that names nothing, or a run that names no conditions, cannot
+    establish compatibility and is read as
     unmeasured (issue #68, PR #80 review round 2).
     """
     if not run:
@@ -269,21 +276,27 @@ def sample_mismatch(record: dict[str, Any], run: dict[str, Any]) -> list[str]:
     A noise floor is measured on a sample. A repeat measured on another sample, even under the same conditions,
     is a different measurement, so the record has to name the items it read and the run has to name the items it
     reads. Equality is read as the same set of names, not as the same count: two samples of the same size can
-    hold different prompts.
+    hold different prompts. For a generation-based repeat the order is read on the order the items were read in,
+    not on the subset that could be judged: the batch and the padding follow the whole list, so a repeat that
+    dropped different prompts from the same list is a different read even when what is left lines up
+    (issue #68, PR #80 review rounds 13 and 16).
     """
-    recorded = (record.get("pairing") or {}).get("names")
+    pairing = record.get("pairing") or {}
+    recorded = pairing.get("names")
     running = run.get("names")
     if recorded is None or running is None:
         side = "the record names no items it read" if recorded is None else "the run names no items it reads"
         return [f"the sample cannot be established: {side}"]
-    measured = (record.get("pairing") or {}).get("measured") or ""
-    if "generation" in measured:
+    if "generation" in (pairing.get("measured") or ""):
         # Batched generation groups the prompts as they arrive, so the batch composition and the padding the
-        # model saw are part of the measurement. The same items in another order are not the same read
-        # (issue #68, PR #80 review round 13).
-        if list(recorded) != list(running):
-            return [(f"the repeat read {len(recorded)} items in a different order than this run reads them")]
-        return []
+        # model saw are part of the measurement. The same items in another order are not the same read.
+        order_record, order_run = pairing.get("generation_order"), run.get("generation_order")
+        if order_record is None or order_run is None:
+            side = ("the record names no order it read them in" if order_record is None
+                    else "the run names no order it read them in")
+            return [f"the generation order cannot be established: {side}"]
+        if list(order_record) != list(order_run):
+            return [(f"the repeat read {len(order_record)} items in a different order than this run reads them")]
     if set(recorded) != set(running):
         return [(f"the repeat measured {len(set(recorded))} items and this run reads "
                  f"{len(set(running))} items, which are not the same items")]

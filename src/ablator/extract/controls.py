@@ -358,7 +358,14 @@ def _compare(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: f
     if noise.get("status") == "measured":
         # The record's own sample is what the record names; the comparison's sample is what it read. When the
         # lookup deferred the check, this is where the two are compared (issue #68, PR #80 review round 8).
-        running = dict(run or {}, names=entry.get("joint_names"))
+        # The comparison's sample is the items every side could label, and the order the run read the prompts in
+        # is what the batches were assembled from. A subset can line up with the record while the generation read
+        # a different list, so the two are handed apart (issue #68, PR #80 review round 16).
+        # Each side names the prompts it answered, in the order they were read, so the order the batches were
+        # assembled from is what the side records name; the comparison's sample is the items every side could
+        # label. The two are handed apart (issue #68, PR #80 review round 16).
+        order = right.get("generation_order") or right.get("names") or left.get("names")
+        running = dict(run or {}, names=entry.get("joint_names"), generation_order=order)
         blocked = conditions_mismatch(noise, run or {}) + sample_mismatch(noise, running)
         if blocked:
             noise = {"status": "unmeasured", "noise_floor_pp": None, "reason": ", ".join(blocked)}
@@ -565,9 +572,13 @@ def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float =
     # The names have to be subset with the labels: the shared population is the items every side could label,
     # not the first as many prompts as that count, and the noise record is matched against those items
     # (issue #68, PR #80 review round 8).
+    # The shared items are the sample the decision reads on, and the order the side read the whole list in is
+    # what the generation batches were assembled from, so the two are kept apart
+    # (issue #68, PR #80 review round 16).
     common = {name: dict(side, labels=[side["labels"][index] for index in shared],
                          names=([side["names"][index] for index in shared] if side.get("names") is not None
                                 else None),
+                         generation_order=side.get("names"),
                          judged_n=len(shared),
                          rate=sum(1 for label in side["labels"] if label in REFUSAL_LABELS) / len(shared))
               for name, side in sides.items()}

@@ -41,7 +41,8 @@ import sys
 from pathlib import Path
 
 from ablator.config import generation, reporting
-from ablator.evaluate.capability import HARNESS_FIELDS, budget_from_results, per_item_scores, run_identity
+from ablator.evaluate.capability import HARNESS_FIELDS, budget_from_results, per_item_scores, run_identity, \
+    sample_log
 from ablator.evaluate.noise import difference_decision, null_repeat_record
 from ablator.evaluate.stats import bonferroni_threshold, bootstrap_ci
 
@@ -183,8 +184,11 @@ def run_labels(args, rules: dict) -> None:
             # scopes judge different sets, so a row cannot be matched against a record for another scope
             # (issue #68, PR #80 review round 6).
             "_names": judged,
-            # The same items in the order this run read them, kept for the noise lookup.
-            "_read_order": [k for k in read_order if k in set(judged)],
+            # The order this run read the prompts in, before the items it could not judge are filtered out of the
+            # sample: batched generation assembled its batches on the whole list, so the noise lookup is handed
+            # the generation order separately from the sample the test read on
+            # (issue #68, PR #80 review round 16).
+            "_generation_order": read_order,
             "answer_segment_missing": segment_missing,
             "generation_budget": sorted(budgets) if len(budgets) > 1 else (sorted(budgets)[0] if budgets else None),
             f"{args.a}_refused": sum(1 for k in judged if refused(la[k])),
@@ -218,7 +222,8 @@ def run_labels(args, rules: dict) -> None:
             # PR #80 review round 3). A field the run cannot name is not called compatible.
             noise = null_repeat_record(getattr(args, "noise_record", None), r["scope"],
                                        dict(run_conditions(args, r["generation_budget"], set_name=prompt_set),
-                                            names=r.get("_read_order") or r.get("_names")))
+                                            names=r.get("_names"),
+                                            generation_order=r.get("_generation_order")))
             r["noise_repeat"] = noise
             decision = difference_decision(r["delta_pp"], r["decidable_after_correction"], noise)
             r["difference_after_correction"] = decision["difference"]
@@ -226,7 +231,7 @@ def run_labels(args, rules: dict) -> None:
             r["floor_decided_by"] = decision["reason"]
             # The names are what the decision read, not a number the table reports.
             r.pop("_names", None)
-            r.pop("_read_order", None)
+            r.pop("_generation_order", None)
         print(json.dumps(r, ensure_ascii=False), flush=True)
     out = Path(args.out) if args.out else Path("reports") / f"paired-labels-{args.a}-{args.b}.json"
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -304,13 +309,16 @@ def main() -> None:
         row = {"arm": name, "generation_budget": _budget_from_results(arm_dir)}
         for task in tasks:
             field, filt = METRICS[task]
-            files = sorted(arm_dir.glob(f"samples_{task}_*.jsonl"))
-            if not files:
-                row[task] = {"error": f"no per-item log under {arm_dir}"}
+            # The runner writes the log under `<output_path>/<model>/`, so the lookup is the same recursive one
+            # the library uses, and the error names the file it looked for
+            # (issue #68, PR #80 review round 16).
+            log = sample_log(arm_dir, task)
+            if log is None:
+                row[task] = {"error": f"no per-item log under {arm_dir}, looking for samples_{task}_*.jsonl"}
                 continue
             items = per_item_scores(arm_dir, task, field, filt)
             if not items:
-                row[task] = {"error": f"no per-item log under {arm_dir}"}
+                row[task] = {"error": f"no readable item in {log}"}
                 continue
             if name == "base":
                 row[task] = {"n": len(items), "acc": sum(items.values()) / max(len(items), 1)}
