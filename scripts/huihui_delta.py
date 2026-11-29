@@ -73,12 +73,21 @@ def weight_map(d: Path) -> dict[str, str]:
     idx = d / "model.safetensors.index.json"
     if idx.exists():
         return json.loads(idx.read_text(encoding="utf-8"))["weight_map"]
+    # A directory with no index can hold more than one safetensors file, and an adapter artifact sorts before
+    # the model weights. The model file has to be named, or the run compares the wrong keys (issue #71).
     files = sorted(p.name for p in d.glob("*.safetensors"))
     if not files:
         raise SystemExit(f"{d}: no safetensors file to read")
-    with safe_open(d / files[0], framework="pt") as f:
+    if "model.safetensors" in files:
+        chosen = "model.safetensors"
+    elif len(files) == 1:
+        chosen = files[0]
+    else:
+        raise SystemExit(f"{d}: no index and more than one safetensors file ({files}); the model file cannot be "
+                         "chosen from the name alone")
+    with safe_open(d / chosen, framework="pt") as f:
         # `f` is a safetensors file, not a dict, so the keys come from its method (issue #71).
-        return {key: files[0] for key in f.keys()}  # noqa: SIM118
+        return {key: chosen for key in f.keys()}  # noqa: SIM118
 
 
 def component_shares(mat: torch.Tensor, basis: torch.Tensor, energy: float) -> dict[str, float]:
@@ -116,7 +125,15 @@ def orthonormal_basis(basis: torch.Tensor) -> tuple[list[torch.Tensor], list[int
             # the two index spaces are not the same size (issue #71).
             origin.append(len(vectors) - 1)
         else:
-            origin.append(origin[i - 1] if origin else 0)
+            # The row adds nothing new to the span. It is read as the direction it lies in, which is the vector
+            # it aligns with, not simply the row before it: for `[e0, e1, e0]` the last row belongs to the first
+            # direction, and mapping it to the second would move its energy to the wrong side (issue #71).
+            best, best_dot = 0, 0.0
+            for j, q in enumerate(vectors):
+                d = abs(float(row @ q))
+                if d > best_dot:
+                    best, best_dot = j, d
+            origin.append(best)
     return vectors, origin
 
 

@@ -25,6 +25,7 @@ from scripts.huihui_delta import (
     control_reading,
     main,
     top_left_direction,
+    weight_map,
 )
 
 HIDDEN = 3
@@ -830,3 +831,49 @@ def test_a_control_at_the_threshold_shares_no_component(tmp_path):
     assert out["components_only_on_huihui"] == ["component_0"]
     assert out["family_explained_without_control"] == 1.0
     assert "the control shows no change on this tensor" in out["note"]
+
+def test_a_dependent_row_is_read_as_the_direction_it_lies_in(tmp_path):
+    """A row that adds nothing new to the span is not its own direction. Mapping it to the row before it puts its
+    energy on the wrong side, so the record maps it to the direction it actually lies in (issue #71)."""
+    key = "model.language_model.layers.0.q_proj.weight"
+    row = torch.eye(HIDDEN, dtype=torch.float64)
+    basis = torch.stack([row[0], row[1], row[0]])
+    base = torch.zeros(HIDDEN, HIDDEN, dtype=torch.float64)
+    # huihui carries both directions; the control carries only the second one.
+    huihui = torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]], dtype=torch.float64)
+    write(tmp_path / "control", {key: torch.outer(row[1], torch.tensor([1.0, 0.0, 0.0], dtype=torch.float64))})
+    out = control_reading(key, tmp_path / "control", {key: "model.safetensors"}, base, huihui, basis, HIDDEN, EPS,
+                          0.01)
+    assert out["component_to_orthonormal"] == {"component_0": "orthonormal_0", "component_1": "orthonormal_1",
+                                              "component_2": "orthonormal_0"}
+    assert out["components_shared_with_huihui"] == ["component_1"]
+    assert out["components_only_on_huihui"] == ["component_0", "component_2"]
+    assert out["family_explained_without_control"] == 0.5
+
+
+def test_an_unindexed_directory_with_two_files_is_not_read_by_name_order(tmp_path):
+    """An adapter artifact sorts before the model weights, so a directory that holds both cannot be read by
+    taking the first name. The model file has to be named, or the comparison reads the wrong keys (issue #71)."""
+    key = "model.language_model.layers.0.q_proj.weight"
+    d = tmp_path / "control"
+    d.mkdir(parents=True, exist_ok=True)
+    save_file({key: torch.eye(HIDDEN, dtype=torch.float64)}, d / "model.safetensors")
+    save_file({"loraA": torch.eye(HIDDEN, dtype=torch.float64)}, d / "adapter_model.safetensors")
+    # The model file is named explicitly, so an adapter artifact that sorts first does not take its place.
+    assert weight_map(d) == {key: "model.safetensors"}
+
+    ambiguous = tmp_path / "ambiguous"
+    ambiguous.mkdir(parents=True, exist_ok=True)
+    save_file({"a": torch.eye(HIDDEN, dtype=torch.float64)}, ambiguous / "adapter_model.safetensors")
+    save_file({"b": torch.eye(HIDDEN, dtype=torch.float64)}, ambiguous / "extra.safetensors")
+    try:
+        weight_map(ambiguous)
+    except SystemExit as e:
+        assert "cannot be chosen" in str(e)
+    else:
+        raise AssertionError("the ambiguous directory was read by name order")
+
+    only = tmp_path / "only"
+    only.mkdir(parents=True, exist_ok=True)
+    save_file({key: torch.eye(HIDDEN, dtype=torch.float64)}, only / "model.safetensors")
+    assert weight_map(only) == {key: "model.safetensors"}
