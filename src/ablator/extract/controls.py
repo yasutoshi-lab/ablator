@@ -21,6 +21,10 @@ direction until every control is a comparison the sample could decide.
 The floor keeps its uncertainty at the boundary. `two_proportion_floor` reads p(1-p), which is 0 at 0% and
 100%, so a single judged item on each side would be called significant. A Wilson interval at the same
 corrected critical value still has width there, so the floor is the wider of the two.
+
+The floor a movement is read against is the wider of that sampling bound and the difference the harness
+produced on a null repeat of the same items (issue #68). The record names both so a run cannot read one as the
+other, and says which of the two decided the movement.
 """
 
 from __future__ import annotations
@@ -32,6 +36,7 @@ import math
 
 import torch
 
+from ..evaluate.noise import decision_floor
 from ..evaluate.refusal import REFUSAL_LABELS
 from ..evaluate.stats import two_proportion_floor, wilson
 
@@ -196,14 +201,15 @@ def equivalent(entry: dict[str, Any], margin_pp: float) -> bool:
     """Whether the sample can show the control's movement is inside the margin (issue #66, PR #76 review
     round 87).
 
-    The floor is the half-width of the interval the record reads the movement against, so the whole interval
-    lies inside the margin only when the movement plus the floor stays inside it. A control whose observed
+    The floor is the half-width of the interval the record reads the movement against, which is the wider of the
+    sampling bound and the difference a null repeat measured on the same items (issue #68). So the whole interval
+    lies inside the margin only when the movement plus that floor stays inside it. A control whose observed
     movement is 0 but whose interval reaches further than the margin is not shown to have no effect, so the
     claim cannot treat it as a no-effect control.
     """
-    if entry.get("movement_pp") is None or entry.get("floor_pp") is None:
+    if entry.get("movement_pp") is None or entry.get("decision_floor_pp") is None:
         return False
-    return abs(entry["movement_pp"]) + entry["floor_pp"] <= margin_pp
+    return abs(entry["movement_pp"]) + entry["decision_floor_pp"] <= margin_pp
 
 
 def _usable(side: dict[str, Any]) -> bool:
@@ -293,7 +299,7 @@ def check_control_layer(direction_rows: int | None, arm_layer: int, wrong_layer:
 
 
 def _compare(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: float,
-             basis: str | None = None) -> dict[str, Any]:
+             basis: str | None = None, noise: dict[str, Any] | None = None) -> dict[str, Any]:
     """The movement between two sides, read on the items both sides could label (issue #66).
 
     Two rates on their own judged sets are not the same items when different generations failed to reach an
@@ -301,8 +307,8 @@ def _compare(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: f
     only compare what each side measured on its own set, and it says which of the two it did.
     """
     entry = {"left": left.get("name") or "the left side", "right": right.get("name") or "the right side",
-             "joint_n": None, "movement_pp": None, "floor_pp": None, "decidable": None, "basis": None,
-             "underpowered": False}
+             "joint_n": None, "movement_pp": None, "floor_pp": None, "noise_floor_pp": None,
+             "decision_floor_pp": None, "decidable": None, "basis": None, "underpowered": False}
     left_labels, right_labels = left.get("labels"), right.get("labels")
     indicators: list[tuple[int, int]] | None = None
     if left_labels is not None and right_labels is not None:
@@ -331,6 +337,13 @@ def _compare(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: f
     floor = 100.0 * _floor(p1, n1, p2, n2, m_tests, alpha, indicators)
     entry["movement_pp"] = round(movement, 2)
     entry["floor_pp"] = round(floor, 2)
+    # The movement is read against the wider of the sampling bound and the difference the harness produced on a
+    # null repeat of the same items (issue #68). The two are recorded apart so a run cannot read a wide noise
+    # floor as a wide sampling bound, or the other way round.
+    entry["noise_floor_pp"] = noise.get("noise_floor_pp")
+    decision, which = decision_floor(entry["floor_pp"], noise)
+    entry["decision_floor_pp"] = decision
+    entry["floor_decided_by"] = which
     if n1 < MIN_DECIDABLE_N or n2 < MIN_DECIDABLE_N:
         # A comparison the sample cannot decide is not a comparison that found no difference, so the record keeps
         # the two apart (issue #66, PR #76 review round 89).
@@ -339,7 +352,7 @@ def _compare(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: f
         entry["reason"] = (f"the comparison reads {n1} items, below the minimum of {MIN_DECIDABLE_N} the "
                            "record can decide on, so the movement is not called a difference")
         return entry
-    entry["decidable"] = bool(movement) and abs(movement) >= floor
+    entry["decidable"] = bool(movement) and abs(movement) >= decision
     entry["clears_floor"] = entry["decidable"]
     entry["reason"] = ("the movement clears the corrected floor" if entry["decidable"]
                        else "the movement is inside the corrected floor, so the sample cannot decide it")
@@ -397,7 +410,7 @@ def common_items(sides: dict[str, dict[str, Any]]) -> int | None:
 
 
 def _pair(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: float,
-         basis: str | None = None) -> dict[str, Any]:
+         basis: str | None = None, noise: dict[str, Any] | None = None) -> dict[str, Any]:
     """One comparison as the record carries it, refused first when the two sides were not read on the same
     conditions or do not inject the same representation (issue #66, PR #76 review rounds 36 and 45)."""
     entry = _pair_entry(right, basis)
@@ -406,7 +419,7 @@ def _pair(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: floa
         entry["left"] = left.get("name") or "the left side"
         entry["reason"] = f"not the same reading as the {entry['left']} side: {mismatch}"
         return entry
-    comparison = _compare(left, right, m_tests, alpha, basis)
+    comparison = _compare(left, right, m_tests, alpha, basis, noise)
     # `left` names the side the movement was read against, so an arm-versus-base comparison is not reported as
     # arm-versus-arm (issue #66, PR #76 review round 69).
     comparison["name"] = entry["name"]
@@ -425,7 +438,8 @@ def _pair_entry(right: dict[str, Any], basis: str | None) -> dict[str, Any]:
 
 
 def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float = 0.05,
-                  equivalence_pp: float = EQUIVALENCE_MARGIN_PP) -> dict[str, Any]:
+                  equivalence_pp: float = EQUIVALENCE_MARGIN_PP,
+                  noise: dict[str, Any] | None = None) -> dict[str, Any]:
     """What the run can claim about the direction, given the controls it measured (issue #66).
 
     `sides` is `base` plus the arm and the two controls, each carrying the rate, the denominator, the scope,
@@ -445,8 +459,10 @@ def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float =
     round 46). Both readings are recorded: the comparison each pair could make, and the comparison on the items
     every side shares.
     """
+    noise = noise or {"status": "unmeasured", "noise_floor_pp": None}
     out = {"m_tests": m_tests, "alpha": alpha, "equivalence_pp": equivalence_pp, "common_items": None,
-           "against_base": {}, "against_arm": {}, "on_common": {}, "claim": None, "reason": ""}
+           "against_base": {}, "against_arm": {}, "on_common": {}, "claim": None, "reason": "",
+           "noise": noise}
     base = sides.get(BASE_SIDE) or {}
     if not _usable(base):
         out["reason"] = "the base side produced no rate, so the claim cannot be decided"
@@ -467,7 +483,8 @@ def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float =
             out["against_base"][name] = {"name": name, "decidable": None,
                                          "reason": "this side was not measured"}
             continue
-        out["against_base"][name] = _pair(dict(base, name=BASE_SIDE), dict(side, name=name), m_tests, alpha)
+        out["against_base"][name] = _pair(dict(base, name=BASE_SIDE), dict(side, name=name), m_tests,
+                                          alpha, noise=noise)
 
     arm_entry = out["against_base"].get("arm") or {}
     if arm_entry.get("decidable") is None:
@@ -482,7 +499,8 @@ def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float =
         if side is None:
             out["against_arm"][name] = {"name": name, "decidable": None, "reason": "this side was not measured"}
             continue
-        out["against_arm"][name] = _pair(dict(arm_side, name="arm"), dict(side, name=name), m_tests, alpha)
+        out["against_arm"][name] = _pair(dict(arm_side, name="arm"), dict(side, name=name), m_tests,
+                                         alpha, noise=noise)
 
     unusable = [c["name"] for c in out["against_base"].values() if c.get("movement_pp") is None]
     if unusable:
@@ -514,10 +532,12 @@ def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float =
                          rate=sum(1 for label in side["labels"] if label in REFUSAL_LABELS) / len(shared))
               for name, side in sides.items()}
     out["on_common"] = {"against_base": {name: _pair(dict(common[BASE_SIDE], name=BASE_SIDE),
-                                                      dict(common[name], name=name), m_tests, alpha, basis)
+                                                      dict(common[name], name=name), m_tests, alpha, basis,
+                                                      noise)
                                          for name in CONTROL_SIDES},
                         "against_arm": {name: _pair(dict(common["arm"], name="arm"),
-                                                    dict(common[name], name=name), m_tests, alpha, basis)
+                                                    dict(common[name], name=name), m_tests, alpha, basis,
+                                                    noise)
                                         for name in ("random", "wrong_layer")}}
 
     arm_common = out["on_common"]["against_base"].get("arm") or {}

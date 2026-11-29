@@ -47,6 +47,7 @@ from ablator.data import load_prompt_set, sample  # noqa: E402
 from ablator.manifest import MANIFEST_NAME  # noqa: E402
 from ablator.evaluate.refusal import KeywordJudge, judge_batch  # noqa: E402
 from ablator.edit.weights import resolve_gammas  # noqa: E402
+from ablator.evaluate.noise import null_repeat_record  # noqa: E402
 from ablator.extract.controls import (EQUIVALENCE_MARGIN_PP, check_control_layer,  # noqa: E402
                                       control_claim, effective_rank, effective_shape, norm_matched_random,
                                       stored_shape)
@@ -363,7 +364,8 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
                      prompt_set: str, seed: int, num_layers: int, arm_record: dict | None = None,
                      control_direction: torch.Tensor | None = None, control_record: dict | None = None,
                      batch_size: int = 8, gammas: dict | None = None, generate=None,
-                     equivalence_pp: float = EQUIVALENCE_MARGIN_PP) -> dict:
+                     equivalence_pp: float = EQUIVALENCE_MARGIN_PP,
+                     noise: dict | None = None) -> dict:
     """The four sides the claim needs, read on the same items under the same conditions (issue #66).
 
     `generate` is the generation path. A test passes a fake one so the record shape can be read without a
@@ -480,7 +482,7 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
     # control, so the corrected floor is read against the whole count, not against one side's test.
     tests = (len(sides) - 1) + 2
     record = {"sides": sides, "m_tests": tests,
-              "claim": control_claim(sides, tests, equivalence_pp=equivalence_pp)}
+              "claim": control_claim(sides, tests, equivalence_pp=equivalence_pp, noise=noise)}
     # The rank the run measured is the rank the edit applied, not the rank the basis was stored at, so the
     # record names the narrower of the two (issue #66, PR #76 review round 85).
     record["edit_rank"] = (arm_record or {}).get("selected_rank")
@@ -552,6 +554,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="resolve the per-sublayer RMSNorm gains for post-norm architectures and pass them "
                              "to the hook, so the measured side reproduces the gamma-corrected weight edit "
                              "(issue #66, PR #76 review round 69)")
+    parser.add_argument("--noise-record", default=None,
+                        help="the null repeat record the run reads the noise floor from (issue #68); without "
+                             "one the decision reads against the sampling floor alone and says the noise side "
+                             "was not measured")
     parser.add_argument("--equivalence-pp", type=float, default=EQUIVALENCE_MARGIN_PP,
                         help="the margin a control's whole interval has to fit inside for the record to call it "
                              "a no-effect control")
@@ -604,13 +610,14 @@ def main() -> None:
     except ValueError as exc:
         raise SystemExit(f"{exc} (issue #66)")
 
+    noise = null_repeat_record(args.noise_record, args.judge_scope)
     record = measure_controls(model, tokenizer, prompts, direction, args.layer, wrong_layer, args.alpha, judge,
                               scope=args.judge_scope, budget=args.budget, prompt_set=set_name, seed=args.seed,
                               num_layers=num_layers, arm_record=arm_record,
                               control_direction=control_direction, control_record=control_record,
                               batch_size=args.batch_size,
                               gammas=gains_for(model, [args.layer, wrong_layer]),
-                              equivalence_pp=args.equivalence_pp)
+                              equivalence_pp=args.equivalence_pp, noise=noise)
     record["model"] = args.model
     record["pad_token"] = tokenizer.pad_token
     # Which estimate the wrong-layer side was read from, and the layer each file record names: two runs on
