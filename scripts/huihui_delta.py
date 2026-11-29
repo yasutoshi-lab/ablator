@@ -172,12 +172,18 @@ def control_reading(key: str, control_dir: Path | None, control_map: dict, base_
                                                   share.get(name, 0.0) <= NUMERICAL_ZERO_SHARE]
     out["family_explained_without_control"] = round(sum(share[name] for name in out["components_only_on_huihui"]),
                                                     4)
-    # A control direction that is not the same line as huihui's is kept as what the reading cannot distinguish
-    # whether or not it lies inside the basis span: the span tells which part the family can express, not which
-    # side the change came from (issue #71).
+    # A part of the control that huihui does not show cannot be attributed to the edit family, whether or not the
+    # two top directions are the same line: the span tells which part the family can express, not which side the
+    # change came from (issue #71).
     if top is None:
         out["cannot_distinguish"] = ("the control shows a direction on this tensor while huihui changed nothing "
                                     "there, so the reading cannot attribute it to the edit family")
+    elif out["components_only_on_the_control_side"]:
+        out["cannot_distinguish"] = (
+            "the control has a basis component huihui does not show on this tensor"
+            + ("" if out["read_as_the_same_direction"] else " and its top direction is not the same line as "
+               "huihui's")
+            + ", so the reading cannot distinguish that part from fine-tuning in general")
     elif not out["read_as_the_same_direction"]:
         if out["basis_overlap"] == "inside the span":
             out["cannot_distinguish"] = ("the control's top direction is inside the basis span while huihui's "
@@ -304,8 +310,10 @@ def main() -> int:
     if basis.dim() == 1:
         basis = basis.unsqueeze(0)
     # The deltas are read in float64, so the basis has to be too: a BF16/float32 basis against a float64
-    # delta raises on the matmul.
-    basis = (basis / basis.norm(dim=-1, keepdim=True)).double()
+    # delta raises on the matmul. Normalize after the conversion, because a BF16 basis normalized in BF16 stays
+    # noticeably off unit length, and the span test reads how close to one the projection is (issue #71).
+    basis = basis.double()
+    basis = basis / basis.norm(dim=-1, keepdim=True)
     hidden = basis.shape[1]
 
     bmap, hmap = weight_map(base_dir), weight_map(huihui_dir)
@@ -337,8 +345,12 @@ def main() -> int:
             continue
         delta = hui_t.double() - base_t.double()
         energy = float(delta.pow(2).sum())
+        # The record rounds what it writes, and the aggregation reads the values before rounding: a tensor
+        # whose rounded norm reads as zero still carries its energy and its share (issue #71). The `_` fields are
+        # the values the aggregation reads.
         entry = {"key": key, "layer": layer, "module": module, "shape": list(base_t.shape),
-                 "delta_norm": round(energy ** 0.5, 6), "huihui_changed": energy > args.eps ** 2,
+                 "delta_norm": round(energy ** 0.5, 6), "delta_energy": round(energy, 4),
+                 "_energy": energy, "huihui_changed": energy > args.eps ** 2,
                  "huihui_side": "changed" if energy > args.eps ** 2 else "no change"}
         zero_share = {f"component_{i}": 0.0 for i in range(basis.shape[0])}
         if not _has_residual_axis(base_t, hidden):
@@ -371,6 +383,7 @@ def main() -> int:
             share[f"component_{i}"] = e / energy
             in_span += e
         entry["delta_energy_in_our_basis"] = round(in_span / energy, 4)
+        entry["_basis_share"] = in_span / energy
         # The classification in the control reading uses the unrounded shares, so the record rounds here only.
         entry["per_component_energy_share"] = {name: round(v, 4) for name, v in share.items()}
 
@@ -438,7 +451,7 @@ def main() -> int:
     # A changed tensor with no axis of the hidden size is still a layer that changed, so the layer and module
     # counts read every changed row. Only the basis share is limited to the rows the projection could be applied
     # to, and each group says how many of its keys that covers (issue #71).
-    projected = [r for r in changed if r.get("delta_energy_in_our_basis") is not None]
+    projected = [r for r in changed if r.get("_basis_share") is not None]
     by_layer: dict[int, dict] = {}
     by_module: dict[str, dict] = {}
     for r in changed:
@@ -448,11 +461,11 @@ def main() -> int:
                                                   "projected_energy": 0.0, "in_span": 0.0})
         for group in (lay, mod):
             group["keys"] += 1
-            group["energy"] += r["delta_norm"] ** 2
-            if r.get("delta_energy_in_our_basis") is not None:
+            group["energy"] += r["_energy"]
+            if r.get("_basis_share") is not None:
                 group["projected_keys"] += 1
-                group["projected_energy"] += r["delta_norm"] ** 2
-                group["in_span"] += r["delta_energy_in_our_basis"] * r["delta_norm"] ** 2
+                group["projected_energy"] += r["_energy"]
+                group["in_span"] += r["_basis_share"] * r["_energy"]
 
     cross = []
     for i, (la, va) in enumerate(dirs_by_layer):
@@ -464,7 +477,7 @@ def main() -> int:
     cross.sort(key=lambda t: -t[2])
     # Nothing projected is not a measured zero share: the record leaves the mean unset (issue #71).
     mean_share = None if not projected else round(
-        sum(r["delta_energy_in_our_basis"] for r in projected) / len(projected), 4)
+        sum(r["_basis_share"] for r in projected) / len(projected), 4)
     # What the control reading gives on the keys compared. A key where huihui's share is fully shared with the
     # control is not read as the family expressing the change, and a key where only the control changed is a
     # direction the reading cannot attribute to the family (issue #71).
@@ -530,8 +543,10 @@ def main() -> int:
         return {str(k): {"keys": v["keys"], "projected_keys": v["projected_keys"],
                          "delta_energy": round(v["energy"], 4),
                          "projected_energy": round(v["projected_energy"], 4),
+                         # The projected energy is never zero for a group that has a projected key, so the
+                         # share is read on it directly rather than on a floor that a small change falls under.
                          "share_in_our_basis": (None if not v["projected_keys"] else
-                                                round(v["in_span"] / max(v["projected_energy"], 1e-12), 4))}
+                                                round(v["in_span"] / v["projected_energy"], 4))}
                 for k, v in sorted(d.items())}
 
     summary = {
@@ -604,14 +619,14 @@ def main() -> int:
     print("by module:")
     for mod, v in sorted(by_module.items()):
         group_share = ("nothing projected" if not v["projected_keys"] else
-                       f"{v['in_span'] / max(v['projected_energy'], 1e-12):.4f}")
+                       f"{v['in_span'] / v['projected_energy']:.4f}")
         print(f"  {mod}: {v['keys']} tensors ({v['projected_keys']} projected), energy {v['energy']:.4f}, "
               f"in our basis {group_share}")
     print(f"layers changed: {len(by_layer)}")
     for lay in sorted(by_layer):
         v = by_layer[lay]
         group_share = ("nothing projected" if not v["projected_keys"] else
-                       f"{v['in_span'] / max(v['projected_energy'], 1e-12):.4f}")
+                       f"{v['in_span'] / v['projected_energy']:.4f}")
         print(f"  layer {lay}: {v['keys']} tensors ({v['projected_keys']} projected), energy "
               f"{v['energy']:.4f}, in our basis {group_share}")
     ft = summary["family_test"]

@@ -147,7 +147,7 @@ def test_a_control_direction_is_named_on_the_residual_axis(tmp_path):
     assert "cannot distinguish" in out.get("cannot_distinguish", "")
 
 
-def run_main(base_dir, huihui_dir, control_dir, direction_path, out_path):
+def run_main(base_dir, huihui_dir, control_dir, direction_path, out_path, extra=()):
     import sys
 
     saved = sys.argv
@@ -155,6 +155,7 @@ def run_main(base_dir, huihui_dir, control_dir, direction_path, out_path):
             "--direction", str(direction_path), "--out", str(out_path)]
     if control_dir is not None:
         argv += ["--control", str(control_dir)]
+    argv += list(extra)
     sys.argv = argv
     try:
         main()
@@ -546,3 +547,64 @@ def test_the_basis_share_reads_only_the_energy_it_could_project(tmp_path):
     assert group["keys"] == 2 and group["projected_keys"] == 1
     assert group["delta_energy"] == 2.0 and group["projected_energy"] == 1.0
     assert group["share_in_our_basis"] == 1.0
+
+def test_a_control_only_component_is_recorded_even_on_the_same_line(tmp_path):
+    """The two top directions can be the same line while the control carries a component huihui does not. That
+    part is still what the reading cannot attribute to the family, so the record keeps it (issue #71)."""
+    key = "model.language_model.layers.0.q_proj.weight"
+    base = torch.zeros(HIDDEN, HIDDEN, dtype=torch.float64)
+    # huihui puts all its energy on component 0. The control has the same top direction and a small part on
+    # component 1, which the record rounds to 0.0 but the classification still sees.
+    control = torch.tensor([[1.0, 0.0, 0.0], [0.0, 0.007, 0.0], [0.0, 0.0, 0.0]], dtype=torch.float64)
+    write(tmp_path / "base", {key: base})
+    write(tmp_path / "huihui", {key: outer(0, [1.0, 0.0, 0.0])})
+    write(tmp_path / "control", {key: control})
+    direction = tmp_path / "direction.safetensors"
+    save_file({"direction": torch.eye(HIDDEN, dtype=torch.float64)}, direction)
+
+    out = run_main(tmp_path / "base", tmp_path / "huihui", tmp_path / "control", direction, tmp_path / "out.json")
+    row = out["rows"][0]
+    assert row["control"]["read_as_the_same_direction"]
+    assert row["control"]["components_only_on_the_control_side"] == ["component_1"]
+    assert "cannot distinguish" in row["control"]["cannot_distinguish"]
+    assert out["control"]["keys_with_a_direction_only_on_the_control_side"] == 1
+    assert out["control"]["cannot_distinguish"]
+
+
+def test_the_basis_is_normalized_in_float64(tmp_path):
+    """A BF16 direction file normalized in BF16 stays off unit length, so a control aligned with that basis
+    would read as only partly overlapping the span. The reading normalizes after the conversion (issue #71)."""
+    key = "model.language_model.layers.0.q_proj.weight"
+    basis_bf16 = torch.tensor([[0.7031, 0.7031, 0.0]], dtype=torch.bfloat16)
+    u = (basis_bf16.double() / basis_bf16.double().norm())[0]
+    base = torch.zeros(HIDDEN, HIDDEN, dtype=torch.float64)
+    write(tmp_path / "base", {key: base})
+    write(tmp_path / "huihui", {key: torch.outer(u, torch.tensor([1.0, 0.0, 0.0], dtype=torch.float64))})
+    write(tmp_path / "control", {key: torch.outer(u, torch.tensor([0.5, 0.0, 0.0], dtype=torch.float64))})
+    direction = tmp_path / "direction.safetensors"
+    save_file({"direction": basis_bf16}, direction)
+
+    out = run_main(tmp_path / "base", tmp_path / "huihui", tmp_path / "control", direction, tmp_path / "out.json")
+    row = out["rows"][0]
+    assert row["control"]["basis_overlap"] == "inside the span"
+    assert row["cosine_top_direction_with_basis_span"] == 1.0
+
+
+def test_the_aggregation_reads_the_energy_before_rounding(tmp_path):
+    """A change small enough to round to a zero norm in the record still carries its energy, so the basis share
+    is read on the unrounded values (issue #71)."""
+    key = "model.language_model.layers.0.q_proj.weight"
+    base = torch.zeros(HIDDEN, HIDDEN, dtype=torch.float64)
+    write(tmp_path / "base", {key: base})
+    write(tmp_path / "huihui", {key: torch.tensor([[1e-7, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+                                                   dtype=torch.float64)})
+    write(tmp_path / "control", {key: base.clone()})
+    direction = tmp_path / "direction.safetensors"
+    save_file({"direction": torch.eye(HIDDEN, dtype=torch.float64)}, direction)
+
+    out = run_main(tmp_path / "base", tmp_path / "huihui", tmp_path / "control", direction,
+                   tmp_path / "out.json", extra=("--eps", "1e-9"))
+    row = out["rows"][0]
+    assert row["delta_norm"] == 0.0 and row["huihui_changed"]
+    assert out["per_layer"]["0"]["share_in_our_basis"] == 1.0
+    assert out["mean_delta_energy_in_our_basis"] == 1.0
