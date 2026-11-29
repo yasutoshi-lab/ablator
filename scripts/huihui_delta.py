@@ -47,7 +47,7 @@ def snapshot_dir(path: Path, revision: str = "main") -> Path:
     has to be passed.
     """
     p = Path(path)
-    if (p / "model.safetensors.index.json").exists():
+    if (p / "model.safetensors.index.json").exists() or any(p.glob("*.safetensors")):
         return p
     ref = p / "refs" / revision
     if ref.exists():
@@ -64,8 +64,21 @@ def snapshot_dir(path: Path, revision: str = "main") -> Path:
 
 
 def weight_map(d: Path) -> dict[str, str]:
-    idx = json.loads((d / "model.safetensors.index.json").read_text(encoding="utf-8"))
-    return idx["weight_map"]
+    """The file each key lives in.
+
+    A sharded checkpoint names its files in an index. A single-file checkpoint carries `model.safetensors` with
+    no index, so the map has to be built from the file itself, or a control written that way fails before any
+    comparison is recorded (issue #71).
+    """
+    idx = d / "model.safetensors.index.json"
+    if idx.exists():
+        return json.loads(idx.read_text(encoding="utf-8"))["weight_map"]
+    files = sorted(p.name for p in d.glob("*.safetensors"))
+    if not files:
+        raise SystemExit(f"{d}: no safetensors file to read")
+    with safe_open(d / files[0], framework="pt") as f:
+        # `f` is a safetensors file, not a dict, so the keys come from its method (issue #71).
+        return {key: files[0] for key in f.keys()}  # noqa: SIM118
 
 
 def component_shares(mat: torch.Tensor, basis: torch.Tensor, energy: float) -> dict[str, float]:
@@ -79,6 +92,24 @@ def component_shares(mat: torch.Tensor, basis: torch.Tensor, energy: float) -> d
     """
     return {f"component_{i}": float((basis[i] @ mat).pow(2).sum()) / energy
             for i in range(basis.shape[0])}
+
+
+def orthonormal_basis(basis: torch.Tensor) -> torch.Tensor:
+    """The basis rows made orthogonal.
+
+    A direction file can carry a deflection vector beside the components it was built from, so its rows are not
+    orthogonal. Summing squared dot products over non-orthogonal rows is not the projection onto the span, and
+    it can exceed one, which would report a direction outside the span as inside it (issue #71).
+    """
+    out = []
+    for row in basis:
+        v = row.clone()
+        for q in out:
+            v = v - float(v @ q) * q
+        n = float(v.norm())
+        if n > NUMERICAL_ZERO_SHARE:
+            out.append(v / n)
+    return torch.stack(out) if out else basis
 
 
 def control_reading(key: str, control_dir: Path | None, control_map: dict, base_t: torch.Tensor,
@@ -151,7 +182,7 @@ def control_reading(key: str, control_dir: Path | None, control_map: dict, base_
         out["cosine_top_direction_with_huihui_top"] = round(abs(float(ctop @ top)), 6)
         out["read_as_the_same_direction"] = bool(out["cosine_top_direction_with_huihui_top"] >=
                                                   1 - distinguish_eps)
-    projection = float(sum((ctop @ basis[i]) ** 2 for i in range(basis.shape[0])) ** 0.5)
+    projection = float(sum((ctop @ q) ** 2 for q in orthonormal_basis(basis)) ** 0.5)
     out["control_top_direction_in_our_basis"] = round(projection, 4)
     # The projection says how much of the control's direction the family can express. A direction that only
     # partly overlaps the span is not inside it, so the record names the two cases apart (issue #71).
@@ -311,9 +342,12 @@ def main() -> int:
     # The recipe is data: it is read as an argument, not executed from inside its directory (issue #71).
     recipe = None
     if args.control_recipe:
-        path = Path(args.control_recipe)
-        text = path.read_text(encoding="utf-8") if path.exists() else args.control_recipe
-        recipe = json.loads(text)
+        # Parse the inline form first. A long inline recipe is longer than a filename can be, so probing it as a
+        # path raises instead of answering false (issue #71).
+        try:
+            recipe = json.loads(args.control_recipe)
+        except json.JSONDecodeError:
+            recipe = json.loads(Path(args.control_recipe).read_text(encoding="utf-8"))
 
     base_dir, huihui_dir = snapshot_dir(Path(args.base)), snapshot_dir(Path(args.huihui))
     control_dir = snapshot_dir(Path(args.control)) if args.control else None

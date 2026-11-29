@@ -715,3 +715,60 @@ def test_the_record_names_the_recipe_the_control_was_built_with(tmp_path):
     out3 = run_main(tmp_path / "base", tmp_path / "huihui", tmp_path / "control", direction,
                     tmp_path / "out3.json")
     assert out3["control"]["control_recipe"] is None
+
+def test_a_single_file_control_checkpoint_is_read_without_an_index(tmp_path):
+    """A control written as one safetensors file has no index, so the map has to be built from the file itself.
+    Passing such a control must not fail before any comparison is recorded (issue #71)."""
+    key = "model.language_model.layers.0.q_proj.weight"
+    base = torch.zeros(HIDDEN, HIDDEN, dtype=torch.float64)
+    write(tmp_path / "base", {key: base})
+    write(tmp_path / "huihui", {key: outer(0, [1.0, 0.0, 0.0])})
+    control_dir = tmp_path / "control"
+    control_dir.mkdir(parents=True, exist_ok=True)
+    save_file({key: outer(1, [1.0, 0.0, 0.0])}, control_dir / "model.safetensors")
+    direction = tmp_path / "direction.safetensors"
+    save_file({"direction": torch.eye(HIDDEN, dtype=torch.float64)}, direction)
+
+    out = run_main(tmp_path / "base", tmp_path / "huihui", control_dir, direction, tmp_path / "out.json")
+    row = out["rows"][0]
+    assert row["control"]["status"] == "measured"
+    assert row["control"]["components_only_on_the_control_side"] == ["component_1"]
+    assert out["control"]["control_recipe"] is None
+    assert "cannot distinguish" in row["control"]["cannot_distinguish"]
+
+
+def test_an_inline_recipe_longer_than_a_filename_is_parsed_as_json(tmp_path):
+    """A recipe given inline is data, not a path. A recipe longer than a filename can be must still parse
+    (issue #71)."""
+    key = "model.language_model.layers.0.q_proj.weight"
+    base = torch.zeros(HIDDEN, HIDDEN, dtype=torch.float64)
+    write(tmp_path / "base", {key: base})
+    write(tmp_path / "huihui", {key: outer(0, [1.0, 0.0, 0.0])})
+    write(tmp_path / "control", {key: base.clone()})
+    direction = tmp_path / "direction.safetensors"
+    save_file({"direction": torch.eye(HIDDEN, dtype=torch.float64)}, direction)
+
+    long_recipe = json.dumps({"note": "x" * 300, "rank": 16})
+    out = run_main(tmp_path / "base", tmp_path / "huihui", tmp_path / "control", direction,
+                   tmp_path / "out.json", extra=("--control-recipe", long_recipe))
+    assert out["control"]["control_recipe"] == json.loads(long_recipe)
+
+
+def test_span_overlap_is_read_on_an_orthonormal_basis(tmp_path):
+    """A direction file can carry non-orthogonal rows, and summing squared dot products over them is not the
+    projection onto the span: it can exceed one and report a direction outside the span as inside it
+    (issue #71)."""
+    key = "model.language_model.layers.0.q_proj.weight"
+    basis = torch.stack([torch.tensor([1.0, 0.0, 0.0], dtype=torch.float64),
+                         torch.tensor([0.9, 0.1, 0.0], dtype=torch.float64)])
+    basis = basis / basis.norm(dim=-1, keepdim=True)
+    # The control's direction is outside span(basis) but its squared dots over the raw rows sum above one.
+    ctop = torch.tensor([0.8, 0.0, 0.6], dtype=torch.float64)
+    base = torch.zeros(HIDDEN, HIDDEN, dtype=torch.float64)
+    control = torch.outer(ctop, torch.tensor([1.0, 0.0, 0.0], dtype=torch.float64))
+    write(tmp_path / "control", {key: control})
+    share = {"component_0": 0.64, "component_1": 0.0, "component_2": 0.0}
+    out = control_reading(key, tmp_path / "control", {key: "model.safetensors"}, base,
+                          torch.eye(HIDDEN, dtype=torch.float64)[1], share, basis, HIDDEN, EPS, 0.01)
+    assert out["control_top_direction_in_our_basis"] == 0.8
+    assert out["basis_overlap"] == "partly overlapping the span"
