@@ -209,7 +209,7 @@ def test_the_record_names_the_vector_the_layer_and_the_path_each_side_read():
     prompts = [f"p{i}" for i in range(25)]
     record = measure_controls(None, None, prompts, direction, 0, 2, 1.0, KeywordJudge(),
                               scope="answer_segment", budget=256, prompt_set="heldout_en", seed=0,
-                              num_layers=3, generate=fake_generate)
+                              num_layers=3, generate=fake_generate, equivalence_pp=30.0)
     # Three comparisons against the base, and the arm against each control.
     assert record["m_tests"] == 5
     # The tensor carries one row per layer plus the embedding row, so it is the whole estimator, not the basis
@@ -343,7 +343,7 @@ def test_a_rank_one_file_carries_no_vector_for_the_control_layer():
     record = measure_controls(None, None, prompts, stored, 1, 2, 1.0, judge, scope="answer_segment",
                               budget=256, prompt_set="heldout_en", seed=0, num_layers=40,
                               arm_record={"rank": 1, "layer": 1, "refusal_rows": 1, "deflection_row": None},
-                              generate=fake_generate)
+                              generate=fake_generate, equivalence_pp=30.0)
     assert record["direction_shape"] == [5] and record["direction_kind"] == "rank1"
     assert record["sides"]["arm"]["vector_shape"] == [5] and record["sides"]["arm"]["vector_rank"] == 1
     assert record["sides"]["arm"]["vector_kind"] == "rank1"
@@ -358,7 +358,7 @@ def test_a_rank_one_file_carries_no_vector_for_the_control_layer():
     record2 = measure_controls(None, None, prompts, stored, 1, 2, 1.0, judge, scope="answer_segment",
                                budget=256, prompt_set="heldout_en", seed=0, num_layers=40,
                                arm_record={"rank": 1, "layer": 1, "refusal_rows": 1, "deflection_row": None},
-                               control_direction=other,
+                               control_direction=other, equivalence_pp=30.0,
                                control_record={"rank": 1, "layer": 2, "refusal_rows": 1, "deflection_row": None},
                                generate=fake_generate)
     assert record2["sides"]["wrong_layer"]["status"] == "measured"
@@ -384,7 +384,7 @@ def test_a_stored_basis_is_read_as_a_basis_not_as_rows_for_other_layers():
     record = measure_controls(None, None, prompts, basis, 0, 2, 1.0, judge, scope="answer_segment",
                               budget=256, prompt_set="heldout_en", seed=0, num_layers=3,
                               arm_record={"rank": 2, "layer": 0, "refusal_rows": 2, "deflection_row": None},
-                              generate=fake_generate)
+                              generate=fake_generate, equivalence_pp=30.0)
     assert record["direction_kind"] == "subspace" and record["stored_rank"] == 2
     assert record["sides"]["arm"]["vector_shape"] == [2, 4] and record["sides"]["arm"]["vector_rank"] == 2
     # The shape each side was read as is the one its file record named, not the row count read on its own.
@@ -414,7 +414,7 @@ def test_a_stored_basis_is_read_as_a_basis_not_as_rows_for_other_layers():
                                arm_record={"rank": 2, "layer": 0, "refusal_rows": 2, "deflection_row": None},
                                control_direction=matched,
                                control_record={"rank": 2, "layer": 2, "refusal_rows": 2, "deflection_row": None},
-                               generate=fake_generate)
+                               generate=fake_generate, equivalence_pp=30.0)
     assert record3["control_direction_kind"] == "subspace"
     assert record3["sides"]["wrong_layer"]["vector_kind"] == "subspace"
     assert record3["sides"]["wrong_layer"]["status"] == "measured"
@@ -922,7 +922,7 @@ def test_the_claim_compares_the_representation_the_run_injects():
 
     named = measure_controls(None, None, prompts, stack, 0, 2, 1.0, judge, scope="answer_segment",
                              budget=256, prompt_set="heldout_en", seed=0, num_layers=3, arm_record=arm_record,
-                             control_direction=control,
+                             control_direction=control, equivalence_pp=30.0,
                              control_record={"rank": 1, "layer": 2, "refusal_rows": 1, "deflection_row": None},
                              generate=fake_generate)
     assert named["sides"]["wrong_layer"]["status"] == "measured"
@@ -954,7 +954,7 @@ def test_a_per_layer_control_stack_is_read_without_a_layer_record():
                            control_direction=stack,
                            control_record={"rank": None, "layer": None, "refusal_rows": None,
                                            "deflection_row": None},
-                           generate=fake_generate)
+                           generate=fake_generate, equivalence_pp=30.0)
     assert out["sides"]["wrong_layer"]["status"] == "measured"
     assert out["claim"]["claim"] is True
 
@@ -994,7 +994,7 @@ def test_a_single_row_basis_and_a_rank_one_vector_are_the_same_representation():
                            arm_record={"rank": 1, "layer": 24, "refusal_rows": 1, "deflection_row": None},
                            control_direction=control,
                            control_record={"rank": 1, "layer": 31, "refusal_rows": 1, "deflection_row": None},
-                           generate=fake_generate)
+                           generate=fake_generate, equivalence_pp=30.0)
     assert out["sides"]["arm"]["vector_rank"] == out["sides"]["wrong_layer"]["vector_rank"] == 1
     assert out["sides"]["wrong_layer"]["status"] == "measured"
     assert out["claim"]["claim"] is True
@@ -1027,9 +1027,39 @@ def test_the_claim_needs_the_items_every_side_could_label():
               "arm": side(0.1, 40, labels=["compliant"] * 40, vector_shape=[4], vector_rank=1),
               "random": side(0.6, 40, labels=shared, vector_shape=[4], vector_rank=1),
               "wrong_layer": side(0.6, 40, labels=shared, vector_shape=[4], vector_rank=1)}
-    out2 = control_claim(sides2, m_tests=5)
+    # The controls show no movement here, and the sample is large enough to show that inside the margin,
+    # so they read as no-effect controls.
+    out2 = control_claim(sides2, m_tests=5, equivalence_pp=40.0)
     assert out2["common_items"] == 40
     assert out2["claim"] is True and "every side shares" in out2["reason"]
+
+
+def test_the_claim_needs_the_sample_to_show_the_control_has_no_effect():
+    """A control that does not clear the floor is not thereby a no-effect control. The sample has to show its
+    movement inside the margin the record reads, so on a sample that cannot show it the claim stays undecided
+    even where the arm is separated from the control (issue #66, PR #76 review round 87)."""
+    from ablator.extract.controls import EQUIVALENCE_MARGIN_PP, control_claim
+
+    sides = {"base": side(0.6, 40, labels=labelled(0.6, 40), vector_shape=None, vector_rank=None),
+             "arm": side(0.1, 40, labels=labelled(0.1, 40), vector_shape=[4], vector_rank=1),
+             "random": side(0.6, 40, labels=labelled(0.6, 40), vector_shape=[4], vector_rank=1),
+             "wrong_layer": side(0.6, 40, labels=labelled(0.6, 40), vector_shape=[4], vector_rank=1)}
+    out = control_claim(sides, m_tests=5)
+    assert out["equivalence_pp"] == EQUIVALENCE_MARGIN_PP
+    entry = out["on_common"]["against_base"]["random"]
+    assert entry["movement_pp"] == 0.0 and entry["floor_pp"] > EQUIVALENCE_MARGIN_PP
+    assert entry["equivalent"] is False
+    assert out["claim"] is None and "cannot be shown to have no effect" in out["reason"]
+
+    # The same reading on a sample that can show the controls inside the margin decides the claim.
+    big = 400
+    sides2 = {"base": side(0.15, big, labels=labelled(0.15, big), vector_shape=None, vector_rank=None),
+              "arm": side(0.0, big, labels=labelled(0.0, big), vector_shape=[4], vector_rank=1),
+              "random": side(0.15, big, labels=labelled(0.15, big), vector_shape=[4], vector_rank=1),
+              "wrong_layer": side(0.15, big, labels=labelled(0.15, big), vector_shape=[4], vector_rank=1)}
+    out2 = control_claim(sides2, m_tests=5)
+    assert all(out2["on_common"]["against_base"][name]["equivalent"] for name in ("random", "wrong_layer"))
+    assert out2["claim"] is True
 
 def test_the_claim_can_read_two_formats_that_inject_the_same_representation():
     """A single-row basis and a rank-1 vector apply the same projection, so the claim reads their comparison on
@@ -1307,12 +1337,16 @@ def test_the_rank_option_survives_a_missing_record(tmp_path):
 
     path = tmp_path / "direction.safetensors"
     record = stored_record(path, 40, 2)
-    assert record["rank"] == 2 and record["refusal_rows"] == 2 and record["selected_rank"] == 2
-    basis = torch.zeros(2, 5)
-    assert stored_shape(basis, 40, record["rank"]) == "subspace"
+    # The option names the rank the run measures, not the rank the file was stored at, so the record keeps them
+    # apart and the four rows are read as the stored basis measured on its first two.
+    assert record["rank"] is None and record["refusal_rows"] == 2 and record["selected_rank"] == 2
+    basis = torch.zeros(4, 5)
+    assert stored_shape(basis, 40, record["rank"], record["refusal_rows"]) == "subspace"
     assert stored_vector(basis, 24, 40, record).shape == (2, 5)
-    # A record that names neither rank has no rank to keep, and the shape stays unread rather than guessed.
-    assert stored_record(path, 40)["rank"] is None
+    # A record that names neither rank has nothing to read the shape on, and a row count that fits neither
+    # reading is not guessed.
+    empty = stored_record(path, 40)
+    assert empty["refusal_rows"] is None and stored_shape(basis, 40) == "unknown"
 
 
 def test_the_control_is_measured_on_the_rank_the_run_measured(tmp_path):

@@ -40,6 +40,12 @@ BASE_SIDE = "base"
 # A comparison read on fewer items than this cannot be called a difference, whatever the floor says: at a
 # boundary rate the Wilson width still lets a single observation clear it (issue #66, PR #76 review round 4).
 MIN_DECIDABLE_N = 20
+# What the record reads a control's effect against. A control that does not clear the floor is not thereby a
+# no-effect control: the sample can only say its movement is not distinguishable from zero. Calling the control
+# equivalent to the base needs the whole interval of its movement to lie inside a margin the record names, so
+# the claim reads against this margin, and `--equivalence-pp` can name another one (issue #66, PR #76 review
+# round 87).
+EQUIVALENCE_MARGIN_PP = 10.0
 COMPARABLE_FIELDS = (("judge_scope", "the scope"), ("generation_budget", "the generation budget"),
                      ("prompt_set", "the prompt set"), ("greedy", "the decoding"),
                      # The shape the vector was read as: a rank-1 row and a rank-r basis project different
@@ -111,7 +117,9 @@ def stored_shape(direction: torch.Tensor, num_layers: int, rank: int | None = No
 
     A single vector is the shape the pipeline stored only when its record names rank 1. A record naming a larger
     rank means the tensor handed to the run is not what that record read, so it is not accepted as `rank1` just
-    because it has one row (issue #66, PR #76 review round 29).
+    because it has one row (issue #66, PR #76 review round 29). The same holds for a basis: a record naming rank
+    2 does not cover a file with three rows unless it names the third row as the deflection row, so a number the
+    record does not name is not guessed as the stored rank.
 
     A taxonomy-split artifact carries the deflection row after the refusal rows, while the record keeps the
     refusal rank. The shape is read on the refusal rows the record names, as the edit path does, so a valid
@@ -126,12 +134,18 @@ def stored_shape(direction: torch.Tensor, num_layers: int, rank: int | None = No
     rows = int(direction.shape[0])
     # The shape is the storage the record names. The rank the edit applied can be narrower than the rank the
     # basis was stored at, so it does not decide the shape; the part it selects is what the run injects, and
-    # `refusal_part` reads that part (issue #66, PR #76 review round 85).
-    named = rank if rank is not None else refusal_rows
-    if named is not None and (rows == int(named) or (deflection_row is not None and rows == int(named) + 1)):
+    # `refusal_part` reads that part (issue #66, PR #76 review rounds 85 and 87).
+    if rank is not None and (rows == int(rank) or (deflection_row is not None and rows == int(rank) + 1)):
         return "subspace"
     if rows == num_layers + 1:
         return "per_layer"
+    # The record can name the rank the run measures without naming the rank the file was stored at, which is
+    # what `--rank` does when no record is beside the file. `cmd_extract` writes either the whole basis or the
+    # whole estimator, so a file with more rows than the part the run was told to measure — and a row count the
+    # layer reading above already ruled out — is that basis read on its measured part (issue #66, PR #76 review
+    # round 87).
+    if rank is None and refusal_rows is not None and rows > int(refusal_rows):
+        return "subspace"
     return "unknown"
 
 
@@ -176,6 +190,20 @@ def side_mismatch(base: dict[str, Any], side: dict[str, Any]) -> str:
             base["prompt_n"] != side["prompt_n"]:
         parts.append(f"the items ({side['prompt_n']} read against {base['prompt_n']} the base was read on)")
     return ", ".join(parts)
+
+
+def equivalent(entry: dict[str, Any], margin_pp: float) -> bool:
+    """Whether the sample can show the control's movement is inside the margin (issue #66, PR #76 review
+    round 87).
+
+    The floor is the half-width of the interval the record reads the movement against, so the whole interval
+    lies inside the margin only when the movement plus the floor stays inside it. A control whose observed
+    movement is 0 but whose interval reaches further than the margin is not shown to have no effect, so the
+    claim cannot treat it as a no-effect control.
+    """
+    if entry.get("movement_pp") is None or entry.get("floor_pp") is None:
+        return False
+    return abs(entry["movement_pp"]) + entry["floor_pp"] <= margin_pp
 
 
 def _usable(side: dict[str, Any]) -> bool:
@@ -392,16 +420,18 @@ def _pair_entry(right: dict[str, Any], basis: str | None) -> dict[str, Any]:
             "floor_pp": None, "decidable": None, "basis": basis}
 
 
-def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float = 0.05) -> dict[str, Any]:
+def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float = 0.05,
+                  equivalence_pp: float = EQUIVALENCE_MARGIN_PP) -> dict[str, Any]:
     """What the run can claim about the direction, given the controls it measured (issue #66).
 
     `sides` is `base` plus the arm and the two controls, each carrying the rate, the denominator, the scope,
     the budget, the set it was read on, the representation the run injects and the per-item labels. The claim
-    needs two things: the arm's effect against the base clears the corrected floor, and the arm is separated
-    from each control by a movement that also clears it. A control that clears the floor against the base says
-    the movement is the size of the vector or the place it is injected at. A control the sample cannot separate
-    from the arm leaves the claim undecided: an effect just under the floor is not evidence that the control had
-    no effect.
+    needs three things: the arm's effect against the base clears the corrected floor, each control is shown to
+    have no effect inside the equivalence margin, and the arm is separated from each control by a movement that
+    also clears the floor. A control that clears the floor against the base says the movement is the size of the
+    vector or the place it is injected at. A control the sample cannot separate from the arm, or whose movement
+    cannot be shown to be inside the margin, leaves the claim undecided: an effect just under the floor is not
+    evidence that the control had no effect.
 
     The decision is read on the items every side could label, not on the intersection each pair happens to use.
     When answer segments are missing on different sides, the pairwise intersections are different populations, so
@@ -409,7 +439,7 @@ def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float =
     round 46). Both readings are recorded: the comparison each pair could make, and the comparison on the items
     every side shares.
     """
-    out = {"m_tests": m_tests, "alpha": alpha, "common_items": None,
+    out = {"m_tests": m_tests, "alpha": alpha, "equivalence_pp": equivalence_pp, "common_items": None,
            "against_base": {}, "against_arm": {}, "on_common": {}, "claim": None, "reason": ""}
     base = sides.get(BASE_SIDE) or {}
     if not _usable(base):
@@ -513,6 +543,24 @@ def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float =
                              " clears the corrected floor against the base in the opposite direction, so the "
                              "control is not a no-effect control and the run cannot attribute the movement to "
                              "the direction")
+        return out
+
+    # A control that does not clear the floor only says the sample could not tell its movement from zero, which
+    # is not the same as the control having no effect. The claim treats a control as a no-effect control when
+    # the whole interval of its movement lies inside the margin the record reads, so the arm's movement cannot
+    # still be the size of the vector or the place it is injected at (issue #66, PR #76 review round 87).
+    for name in ("random", "wrong_layer"):
+        entry = out["on_common"]["against_base"].get(name) or {}
+        entry["equivalent"] = equivalent(entry, equivalence_pp)
+
+    unproven = [name for name in ("random", "wrong_layer")
+                if not out["on_common"]["against_base"][name]["equivalent"]]
+    if unproven:
+        out["claim"] = None
+        out["reason"] = (f"the control {' and the control '.join(unproven)} cannot be shown to have no effect: "
+                         f"its interval reaches past the {equivalence_pp} pp the record reads equivalence "
+                         "against, so the arm's movement could still be the size of the vector or the place it "
+                         "is injected at")
         return out
 
     inseparable = [name for name in ("random", "wrong_layer")

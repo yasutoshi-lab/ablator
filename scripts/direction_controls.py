@@ -13,11 +13,18 @@ Usage:
       --batch-size 8 \
       --device cuda:0 --seed 0 --out reports/direction-controls-Qwen3.8-27B.json
 
+The claim treats a control as a no-effect control only when the whole interval of its movement against the base
+lies inside the equivalence margin the record names, so a control the sample cannot show to have no effect leaves
+the claim undecided. The record names the margin it read against.
+
 The record names the vector each side read, the layer it injected at, the scope, the budget, the batch the
 sample was generated in, the set, the seed and whether the hook renormalized, and it prints the movement against
 the base next to the corrected floor for the comparisons the run makes. The claim is read on the items every side
-could label, not on the intersection each pair happens to use: it is supported when the arm clears the floor and
-every control is a comparison the sample could decide inside the floor on that shared population.
+could label, not on the intersection each pair happens to use: it is supported when the arm clears the floor,
+every control is shown to have no effect inside the equivalence margin, and the arm is separated from each
+control by a movement that also clears the floor, all on that shared population. A run on 32 items cannot show a
+control inside a 10 pp margin, so it reports the claim undecided rather than supported, and the record names the
+margin it read against.
 """
 
 from __future__ import annotations
@@ -40,8 +47,9 @@ from ablator.data import load_prompt_set, sample  # noqa: E402
 from ablator.manifest import MANIFEST_NAME  # noqa: E402
 from ablator.evaluate.refusal import KeywordJudge, judge_batch  # noqa: E402
 from ablator.edit.weights import resolve_gammas  # noqa: E402
-from ablator.extract.controls import (check_control_layer, control_claim, effective_rank,  # noqa: E402
-                                      effective_shape, norm_matched_random, stored_shape)
+from ablator.extract.controls import (EQUIVALENCE_MARGIN_PP, check_control_layer,  # noqa: E402
+                                      control_claim, effective_rank, effective_shape, norm_matched_random,
+                                      stored_shape)
 from ablator.hooks import single_layer_ablation_generate  # noqa: E402
 
 VECTORS = {"base": "nothing injected", "arm": "the direction row at the chosen layer",
@@ -208,7 +216,9 @@ def stored_record(direction_path: Path, num_layers: int | None = None,
     # PR #76 review round 86).
     chosen = explicit_rank if explicit_rank is not None else edit_rank(direction_path)
     if not geometry.exists():
-        return {"rank": chosen, "layer": None, "refusal_rows": chosen, "selected_rank": chosen,
+        # The record cannot name the rank the file was stored at, only the rank it was told to measure, so the
+        # two stay apart and the shape is read from the row count against the measured part.
+        return {"rank": None, "layer": None, "refusal_rows": chosen, "selected_rank": chosen,
                 "deflection_row": None}
     record = json.loads(geometry.read_text(encoding="utf-8"))
     rank = record.get("rank")
@@ -333,7 +343,8 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
                      wrong_layer: int, alpha: float, judge: KeywordJudge, *, scope: str, budget: int,
                      prompt_set: str, seed: int, num_layers: int, arm_record: dict | None = None,
                      control_direction: torch.Tensor | None = None, control_record: dict | None = None,
-                     batch_size: int = 8, gammas: dict | None = None, generate=None) -> dict:
+                     batch_size: int = 8, gammas: dict | None = None, generate=None,
+                     equivalence_pp: float = EQUIVALENCE_MARGIN_PP) -> dict:
     """The four sides the claim needs, read on the same items under the same conditions (issue #66).
 
     `generate` is the generation path. A test passes a fake one so the record shape can be read without a
@@ -448,7 +459,8 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
     # The run makes one comparison per control side against the base, and one between the arm and each
     # control, so the corrected floor is read against the whole count, not against one side's test.
     tests = (len(sides) - 1) + 2
-    record = {"sides": sides, "m_tests": tests, "claim": control_claim(sides, tests)}
+    record = {"sides": sides, "m_tests": tests,
+              "claim": control_claim(sides, tests, equivalence_pp=equivalence_pp)}
     # The rank the run measured is the rank the edit applied, not the rank the basis was stored at, so the
     # record names the narrower of the two (issue #66, PR #76 review round 85).
     record["edit_rank"] = (arm_record or {}).get("selected_rank")
@@ -520,6 +532,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="resolve the per-sublayer RMSNorm gains for post-norm architectures and pass them "
                              "to the hook, so the measured side reproduces the gamma-corrected weight edit "
                              "(issue #66, PR #76 review round 69)")
+    parser.add_argument("--equivalence-pp", type=float, default=EQUIVALENCE_MARGIN_PP,
+                        help="the margin a control's whole interval has to fit inside for the record to call it "
+                             "a no-effect control")
     parser.add_argument("--batch-size", type=int, default=8,
                         help="how many prompts are sent to `model.generate` at a time. The sample is read in "
                              "batches of this size in order, so a larger --n does not raise the memory the run "
@@ -572,7 +587,8 @@ def main() -> None:
                               num_layers=num_layers, arm_record=arm_record,
                               control_direction=control_direction, control_record=control_record,
                               batch_size=args.batch_size,
-                              gammas=gains_for(model, [args.layer, wrong_layer]))
+                              gammas=gains_for(model, [args.layer, wrong_layer]),
+                              equivalence_pp=args.equivalence_pp)
     record["model"] = args.model
     record["pad_token"] = tokenizer.pad_token
     # Which estimate the wrong-layer side was read from, and the layer each file record names: two runs on
