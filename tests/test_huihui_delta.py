@@ -686,3 +686,32 @@ def test_a_one_dimensional_change_is_not_part_of_the_shared_family_direction(tmp
                                                                               "component_1": 0.0,
                                                                               "component_2": 0.0}
     assert out["family_test"]["per_layer_cosine_to_shared_direction"] == {"0": 1.0}
+
+def test_the_record_names_the_recipe_the_control_was_built_with(tmp_path):
+    """A control is only a control against a recipe, so the record writes it. The recipe is read as data passed
+    as an argument, not executed from inside its directory, and a run that names none leaves it unset
+    (issue #71)."""
+    key = "model.language_model.layers.0.q_proj.weight"
+    base = torch.zeros(HIDDEN, HIDDEN, dtype=torch.float64)
+    write(tmp_path / "base", {key: base})
+    write(tmp_path / "huihui", {key: outer(0, [1.0, 0.0, 0.0])})
+    write(tmp_path / "control", {key: outer(1, [1.0, 0.0, 0.0])})
+    direction = tmp_path / "direction.safetensors"
+    save_file({"direction": torch.eye(HIDDEN, dtype=torch.float64)}, direction)
+
+    recipe = tmp_path / "recipe.json"
+    recipe.write_text(json.dumps({"dataset": "tatsu-lab/alpaca (CC BY-NC 4.0)", "rank": 16, "lr": 0.0001}),
+                      encoding="utf-8")
+    out = run_main(tmp_path / "base", tmp_path / "huihui", tmp_path / "control", direction, tmp_path / "out.json",
+                   extra=("--control-recipe", str(recipe)))
+    assert out["control"]["control_recipe"] == {"dataset": "tatsu-lab/alpaca (CC BY-NC 4.0)", "rank": 16,
+                                                "lr": 0.0001}
+
+    inline = json.dumps({"rank": 8})
+    out2 = run_main(tmp_path / "base", tmp_path / "huihui", tmp_path / "control", direction,
+                    tmp_path / "out2.json", extra=("--control-recipe", inline))
+    assert out2["control"]["control_recipe"] == {"rank": 8}
+
+    out3 = run_main(tmp_path / "base", tmp_path / "huihui", tmp_path / "control", direction,
+                    tmp_path / "out3.json")
+    assert out3["control"]["control_recipe"] is None

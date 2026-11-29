@@ -298,12 +298,22 @@ def main() -> int:
                     help="a control model read against the same base: the same recipe on data that is not "
                          "refusal data (issue #71). Without one the record says the reading cannot "
                          "distinguish the family's change from fine-tuning in general")
+    ap.add_argument("--control-recipe", default=None,
+                    help="the recipe the control fine-tune used, as JSON or as a path to a JSON file (issue #71). "
+                         "The control is only a control against a recipe, so the record names it")
     ap.add_argument("--out", required=True)
     ap.add_argument("--eps", type=float, default=1e-6, help="delta norm below this counts as unchanged")
     ap.add_argument("--distinguish-eps", type=float, default=DISTINGUISH_EPS,
                     help="two top directions are read as the same direction when their cosine is this close to "
                          "one (issue #71)")
     args = ap.parse_args()
+
+    # The recipe is data: it is read as an argument, not executed from inside its directory (issue #71).
+    recipe = None
+    if args.control_recipe:
+        path = Path(args.control_recipe)
+        text = path.read_text(encoding="utf-8") if path.exists() else args.control_recipe
+        recipe = json.loads(text)
 
     base_dir, huihui_dir = snapshot_dir(Path(args.base)), snapshot_dir(Path(args.huihui))
     control_dir = snapshot_dir(Path(args.control)) if args.control else None
@@ -568,6 +578,7 @@ def main() -> int:
         },
         "control": {
             "control_model": args.control,
+            "control_recipe": recipe,
             "distinguish_eps": args.distinguish_eps,
             # A run that read a control but found no change on it has nothing to distinguish, which is not the
             # same as a run that read no control at all, and a control whose keys cannot be read is not the
