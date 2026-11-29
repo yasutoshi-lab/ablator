@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from ..artifacts import check_message
+from ..config import parse_gen_kwargs
 from .stats import bootstrap_ci
 
 
@@ -242,3 +243,25 @@ def _primary_score(entry: dict) -> float | None:
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             return float(value)
     return None
+
+
+
+def budget_from_results(arm_dir: Path) -> int | None:
+    """The generation budget the harness actually ran under, read from its own results.json (issue #8).
+
+    A benchmark rate is a measurement under a budget: under a budget shorter than what the model needs to reach
+    its answer, the number measures the truncation. The table records it so two arms read under different
+    budgets are not read as one measurement, and so a null repeat can be checked against the run that reads it
+    (issue #68, PR #80 review round 3).
+    """
+    path = Path(arm_dir) / "results.json"
+    if not path.exists():
+        return None
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    gen = (record.get("args") or {}).get("gen_kwargs")
+    if isinstance(gen, dict):
+        return gen.get("max_new_tokens")
+    return parse_gen_kwargs(str(gen or "")).get("max_new_tokens")

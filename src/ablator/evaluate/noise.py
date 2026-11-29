@@ -127,13 +127,17 @@ def conditions_mismatch(record: dict[str, Any], run: dict[str, Any]) -> list[str
         return ["the run named no conditions, so the record's compatibility cannot be established"]
     conditions = record.get("conditions") or {}
     parts = []
+    # Identity is not established when only one side names it: a record that names a judge the run does not
+    # cannot be read as this run's noise, and a run that names a budget the record does not cannot be read as
+    # having been measured under it (issue #68, PR #80 review round 3).
     for field in CONDITION_FIELDS:
-        running = run.get(field)
-        if running is None:
+        recorded, running = conditions.get(field), run.get(field)
+        if recorded is None and running is None:
             continue
-        recorded = conditions.get(field)
         if recorded is None:
-            parts.append(f"{field} is not named by the record")
+            parts.append(f"{field} is named by the run but not by the record")
+        elif running is None:
+            parts.append(f"{field} is named by the record but not by the run, so the identity is not established")
         elif recorded != running:
             parts.append(f"{field} ({recorded} against {running})")
     return parts
@@ -189,7 +193,9 @@ def decision_floor(sampling_floor_pp: float | None, noise: dict[str, Any]) -> tu
     """
     if noise.get("status") != "measured":
         return sampling_floor_pp, "sampling floor only; the null repeat was not measured"
-    noise_floor = noise.get("noise_floor_pp")
+    # The decision reads the unrounded floor; the rounded field is what older records carry (issue #68,
+    # PR #80 review round 3).
+    noise_floor = noise.get("noise_floor_full_pp", noise.get("noise_floor_pp"))
     if sampling_floor_pp is None:
         return noise_floor, "measured noise floor; the sampling floor was not named"
     if noise_floor > sampling_floor_pp:

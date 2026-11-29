@@ -123,8 +123,8 @@ def test_the_paired_table_reads_the_decision_against_both_sides(tmp_path):
     path = tmp_path / "noise.json"
     path.write_text(json.dumps(noise), encoding="utf-8")
     args = argparse.Namespace(responses=str(tmp_path), a="a", b="b", set="heldout", scope="segment",
-                              bootstrap_seed=0, n_resamples=None, noise_record=str(path),
-                              out=str(tmp_path / "out.json"))
+                              bootstrap_seed=0, n_resamples=None, noise_record=str(path), model=None,
+                              judge=None, out=str(tmp_path / "out.json"))
     pc.run_labels(args, reporting(PROJECT_ROOT / "configs"))
     row = json.loads((tmp_path / "out.json").read_text(encoding="utf-8"))["rows"][0]
     assert row["decidable_after_correction"] is True
@@ -211,7 +211,7 @@ def test_a_record_read_by_another_harness_is_not_this_runs_noise(tmp_path):
     partial = dict(row, conditions={"set": "heldout_en"})
     path.write_text(json.dumps({"mode": "null_repeat", "rows": [partial]}), encoding="utf-8")
     read = null_repeat_record(path, "answer_segment", same)
-    assert read["status"] == "unmeasured" and "generation_budget is not named by the record" in read["reason"]
+    assert read["status"] == "unmeasured" and "named by the run but not by the record" in read["reason"]
 
     # Two files that carry the same labels but different generations are not one measurement read twice.
     moved = dict(row, pairing=dict(row["pairing"], generations_matched=False, generations_equal_count=17))
@@ -282,3 +282,54 @@ def test_a_repeat_made_from_saved_labels_names_the_budget_it_read(tmp_path):
     rows = label_rows_for(read_labels(tmp_path / "no_budget.jsonl"), read_labels(tmp_path / "no_budget.jsonl"),
                           {"set": "heldout", "judge": "keyword"}, "judge")
     assert all(row["status"] == "unmeasured" and "carry no generation budget" in row["reason"] for row in rows)
+
+
+def test_the_harness_decision_reads_the_current_arms_budget(tmp_path):
+    """Each arm is checked against the noise record under its own budget, not against the last arm the loop
+    read. A record measured under another arm's budget is not that arm's noise, so it cannot decide the
+    difference (issue #68, PR #80 review round 3)."""
+    import importlib
+
+    pc = importlib.import_module("paired_compare")
+
+    def arm(name, budget, scores):
+        d = tmp_path / name
+        d.mkdir()
+        (d / "results.json").write_text(json.dumps({"args": {"gen_kwargs": {"max_new_tokens": budget}}}),
+                                        encoding="utf-8")
+        rows = [{"doc_id": i, "exact_match": bool(flag), "filter": "flexible-extract"}
+                for i, flag in enumerate(scores)]
+        (d / "samples_gsm8k_0.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        return str(d)
+
+    base = arm("base", 256, [True] * 200)
+    same_budget = arm("same", 256, [True] * 193 + [False] * 7)
+    other_budget = arm("other", 1024, [True] * 193 + [False] * 7)
+
+    record = {"mode": "null_repeat", "rows": [{"scope": "gsm8k", "status": "measured", "noise_floor_pp": 5.0,
+                                               "conditions": {"tasks": ["gsm8k"], "generation_budget": 256},
+                                               "pairing": {"paired_by": "doc_id", "items": 200,
+                                                          "measured": "scoring"}}]}
+    path = tmp_path / "noise.json"
+    path.write_text(json.dumps(record), encoding="utf-8")
+
+    import sys
+
+    saved = sys.argv
+    sys.argv = ["paired_compare.py", "--base-dir", base, "--arm", f"same={same_budget}",
+                "--arm", f"other={other_budget}", "--tasks", "gsm8k", "--noise-record", str(path),
+                "--out", str(tmp_path / "out.json")]
+    pc.main()
+    sys.argv = saved
+
+    out = json.loads((tmp_path / "out.json").read_text(encoding="utf-8"))
+    rows = {r["arm"]: r["gsm8k"] for r in out["rows"] if "gsm8k" in r}
+    assert rows["same"]["decidable_after_correction"] is True
+    assert rows["same"]["noise_repeat"]["status"] == "measured"
+    assert rows["same"]["difference_after_correction"] is False
+    assert "not the measured noise floor" in rows["same"]["floor_decided_by"]
+
+    # The other arm read under a budget the record does not name, so its decision cannot read that floor.
+    assert rows["other"]["noise_repeat"]["status"] == "unmeasured"
+    assert "generation_budget (256 against 1024)" in rows["other"]["noise_repeat"]["reason"]
+    assert rows["other"]["difference_after_correction"] is True

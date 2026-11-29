@@ -39,7 +39,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from ablator.data import load_prompt_set, sample  # noqa: E402
-from ablator.evaluate.capability import HARNESS_FIELDS, per_item_scores  # noqa: E402
+from ablator.evaluate.capability import HARNESS_FIELDS, budget_from_results, per_item_scores  # noqa: E402
 from ablator.evaluate.noise import null_repeat, task_repeat  # noqa: E402
 from ablator.evaluate.paired import generate_greedy  # noqa: E402
 from ablator.evaluate.refusal import KeywordJudge, judge_batch  # noqa: E402
@@ -98,10 +98,12 @@ def label_rows_for(first: dict[str, dict], second: dict[str, dict], conditions: 
                  "pairing": {"paired_by": "prompt", "items": 0, "measured": measured},
                  "reason": "no prompt is carried by both files, so the harness produced no difference to measure"}
                 for scope in SCOPES]
+    # Every matched record has to name the budget it was read under. A pair where one side names nothing is not
+    # one measurement read twice, since the missing record may have been generated under another budget
+    # (issue #68, PR #80 review round 3).
     budgets = {first[name].get("generation_budget") for name in names}
     budgets |= {second[name].get("generation_budget") for name in names}
-    budgets.discard(None)
-    if not budgets:
+    if None in budgets:
         reason = ("the saved records carry no generation budget, so the run cannot name the condition the two "
                   "reads shared")
     elif len(budgets) > 1:
@@ -172,8 +174,20 @@ def main() -> None:
         items = len(set(first) & set(second))
     elif args.per_item_first and args.per_item_second:
         tasks = [t for t in args.tasks.split(",") if t in HARNESS_FIELDS]
-        conditions = {"model": args.model, "tasks": tasks, "seed": args.seed,
-                      "harness": "the same arm scored twice, so the harness read the same items twice"}
+        left_budget, right_budget = budget_from_results(Path(args.per_item_first)), budget_from_results(
+            Path(args.per_item_second))
+        if left_budget is None or right_budget is None:
+            conditions = {"model": args.model, "tasks": tasks, "seed": args.seed,
+                          "harness": "the same arm scored twice, so the harness read the same items twice"}
+        elif left_budget != right_budget:
+            conditions = {"model": args.model, "tasks": tasks, "seed": args.seed,
+                          "harness": "the same arm scored twice, so the harness read the same items twice",
+                          "generation_budget": None,
+                          "budget_conflict": f"{left_budget} against {right_budget}"}
+        else:
+            conditions = {"model": args.model, "tasks": tasks, "seed": args.seed,
+                          "harness": "the same arm scored twice, so the harness read the same items twice",
+                          "generation_budget": left_budget}
         rows = [task_repeat(task, per_item_scores(Path(args.per_item_first), task),
                             per_item_scores(Path(args.per_item_second), task), conditions) for task in tasks]
         items = sum(row["n"] for row in rows)

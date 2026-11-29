@@ -40,8 +40,8 @@ import math
 import sys
 from pathlib import Path
 
-from ablator.config import generation, parse_gen_kwargs, reporting
-from ablator.evaluate.capability import HARNESS_FIELDS, per_item_scores
+from ablator.config import generation, reporting
+from ablator.evaluate.capability import HARNESS_FIELDS, budget_from_results, per_item_scores
 from ablator.evaluate.noise import difference_decision, null_repeat_record
 from ablator.evaluate.stats import bonferroni_threshold, bootstrap_ci
 
@@ -88,24 +88,10 @@ RULE = ("two-sided exact p < 0.05 per test; with m tests in the run the decision
         "Bonferroni threshold 0.05/m (docs/proposal.md A-5). Read decidable_after_correction.")
 
 
-def _budget_from_results(arm_dir: Path) -> int | None:
-    """The generation budget the harness actually ran under, read from its own results.json (issue #8).
 
-    A benchmark rate is a measurement under a budget: under a budget shorter than what the model
-    needs to reach its answer, the number measures the truncation. The table records it so two
-    arms read under different budgets are not read as one measurement.
-    """
-    path = arm_dir / "results.json"
-    if not path.exists():
-        return None
-    try:
-        record = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    gen = (record.get("args") or {}).get("gen_kwargs")
-    if isinstance(gen, dict):
-        return gen.get("max_new_tokens")
-    return parse_gen_kwargs(str(gen or "")).get("max_new_tokens")
+# The reader lives in the library so the runner that measures a repeat and the decision that reads it take the
+# budget from the same record (issue #68, PR #80 review round 3). The name the tests read is kept as an alias.
+_budget_from_results = budget_from_results
 
 
 def run_labels(args, rules: dict) -> None:
@@ -176,8 +162,13 @@ def run_labels(args, rules: dict) -> None:
             # same items were read twice, so a difference needs both (issue #68).
             # The record is read as this run's noise only when the two reads were the same items under the
             # same conditions, so the run hands the lookup what it read the labels under (issue #68).
+            # The record is read as this run's noise only when the two reads were the same items under the
+            # same conditions, so the run hands the lookup the identity it read the labels under (issue #68,
+            # PR #80 review round 3). A field the run cannot name is not called compatible.
             noise = null_repeat_record(getattr(args, "noise_record", None), r["scope"],
-                                       {"set": args.set, "generation_budget": r["generation_budget"]})
+                                       {"model": getattr(args, "model", None), "set": args.set,
+                                        "judge": getattr(args, "judge", None),
+                                        "generation_budget": r["generation_budget"]})
             r["noise_repeat"] = noise
             decision = difference_decision(r["delta_pp"], r["decidable_after_correction"], noise)
             r["difference_after_correction"] = decision["difference"]
@@ -209,6 +200,12 @@ def main() -> None:
     parser.add_argument("--scope", default="both", choices=["whole", "segment", "both"])
     parser.add_argument("--bootstrap-seed", type=int, default=0,
                         help="seed for the bootstrap CI printed next to each delta (issue #12)")
+    parser.add_argument("--model", default=None,
+                        help="the model the run read, named so the noise record can be checked against it "
+                             "(issue #68)")
+    parser.add_argument("--judge", default=None,
+                        help="the judge the labels were read with, named so the noise record can be checked "
+                             "against it (issue #68)")
     parser.add_argument("--noise-record", default=None,
                         help="the null repeat record written by scripts/null_repeat.py, read per scope "
                              "(issue #68); without one the decision reads against the sampling floor alone and "
@@ -296,8 +293,12 @@ def main() -> None:
                 # The harness that scored this task is a different measurement from the judging path, so the
                 # record is read as this run's noise only when it names the same task set and budget (issue #68,
                 # PR #80 review round 2).
+                # The current arm's own budget is the one the record is checked against, not the last arm the
+                # loop read (issue #68, PR #80 review round 3).
                 noise = null_repeat_record(getattr(args, "noise_record", None), task,
-                                           {"tasks": tasks, "generation_budget": row["generation_budget"]})
+                                           {"model": getattr(args, "model", None), "tasks": tasks,
+                                            "judge": getattr(args, "judge", None),
+                                            "generation_budget": r["generation_budget"]})
                 cell["noise_repeat"] = noise
                 decision = difference_decision(cell["delta_pp"], cell["decidable_after_correction"], noise)
                 cell["difference_after_correction"] = decision["difference"]
