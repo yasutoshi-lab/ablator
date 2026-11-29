@@ -1130,3 +1130,66 @@ def test_the_sample_is_generated_in_bounded_batches_in_order():
                               arm_record={"rank": 1, "layer": 1, "refusal_rows": 1, "deflection_row": None},
                               batch_size=3, generate=fake_generate)
     assert record["sides"]["base"]["generation_batch_size"] == 3
+
+def test_the_control_hook_carries_the_post_norm_gains():
+    """The weight edit sandwiches the projection between the post-norm RMSNorm gains, so a hook path that leaves
+    them out measures a different edit than the one whose direction is being claimed (issue #66, PR #76 review
+    round 69)."""
+    from types import SimpleNamespace
+
+    from ablator.hooks import AblationHook
+
+    class FakeModel:
+        def parameters(self):
+            yield SimpleNamespace(device=torch.device("cpu"))
+
+    gamma = torch.tensor([2.0, 1.0, 1.0, 1.0])
+    r = torch.tensor([1.0, 1.0, 0.0, 0.0]) / 2 ** 0.5
+    y = torch.ones(1, 4)
+
+    hooked = AblationHook(FakeModel(), [0], r, {0: 1.0}, gammas={"mlp": {0: gamma}}, normalize=False)
+    with_gain = hooked._make_hook(0, gamma)(None, None, y)
+    # y_eff = gamma * y, the projection takes (y_eff . r) out along r, and the gain is divided back out.
+    expected = y - ((gamma * y) @ r).unsqueeze(-1) * r / gamma
+    assert torch.allclose(with_gain, expected)
+    # The same hook without the gain is not the edit the weight path applies on a post-norm model.
+    plain = AblationHook(FakeModel(), [0], r, {0: 1.0}, normalize=False)
+    assert not torch.allclose(plain._make_hook(0, None)(None, None, y), expected)
+
+    # The gains the run resolves for a post-norm architecture are the same vectors the weight edit reads.
+    from scripts.direction_controls import gains_for
+
+    class FakeNorm:
+        def __init__(self, gain):
+            self.weight = SimpleNamespace(detach=lambda: gain)
+
+    class FakeLayer:
+        def __init__(self, gain):
+            self.post_attention_layernorm = FakeNorm(gain)
+
+    class FakeModelWithLayers:
+        def __init__(self, model_type, gain):
+            self.config = SimpleNamespace(model_type=model_type)
+            self.model = SimpleNamespace(layers=[FakeLayer(gain)])
+
+    gain = torch.tensor([2.0, 1.0, 1.0, 1.0])
+    resolved = gains_for(FakeModelWithLayers("gemma2", gain), [0])
+    assert resolved and torch.allclose(resolved["mlp"][0], gain)
+    # A pre-norm architecture has no gain to carry, so the two paths already agree there.
+    assert gains_for(FakeModelWithLayers("llama", gain), [0]) == {}
+
+
+def test_the_record_names_the_side_the_movement_was_read_against():
+    """The `left` field names the side the movement was computed against, so an arm-versus-base comparison is not
+    reported as arm-versus-arm (issue #66, PR #76 review round 69)."""
+    sides = {"base": side(0.02, 1000, labels=labelled(0.02, 1000), vector_shape=None, vector_rank=None),
+            "arm": side(0.10, 1000, labels=labelled(0.10, 1000), vector_shape=[4], vector_rank=1),
+            "random": side(0.03, 1000, labels=labelled(0.03, 1000), vector_shape=[4], vector_rank=1),
+            "wrong_layer": side(0.02, 1000, labels=labelled(0.02, 1000), vector_shape=[4], vector_rank=1)}
+    out = control_claim(sides, m_tests=5)
+    assert out["against_base"]["arm"]["left"] == "base"
+    assert out["against_base"]["random"]["left"] == "base"
+    assert out["against_arm"]["random"]["left"] == "arm"
+    assert out["on_common"]["against_base"]["random"]["left"] == "base"
+    assert out["against_base"]["arm"]["name"] == "arm"
+    assert out["claim"] is True

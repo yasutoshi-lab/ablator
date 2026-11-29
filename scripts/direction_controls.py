@@ -36,6 +36,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from ablator.data import load_prompt_set, sample  # noqa: E402
 from ablator.evaluate.refusal import KeywordJudge, judge_batch  # noqa: E402
+from ablator.edit.weights import resolve_gammas  # noqa: E402
 from ablator.extract.controls import (check_control_layer, control_claim, effective_rank,  # noqa: E402
                                       effective_shape, norm_matched_random, stored_shape)
 from ablator.hooks import single_layer_ablation_generate  # noqa: E402
@@ -87,7 +88,8 @@ def side_record(name: str, layer: int | None, alpha: float, judge: KeywordJudge,
                responses: list[str], *, scope: str, budget: int, prompt_set: str, seed: int,
                normalize: bool, vector: torch.Tensor | None = None, vector_kind: str | None = None,
                stored_rank_value: int | None = None, refusal_rows: int | None = None,
-               deflection_row_excluded: int | None = None, batch_size: int | None = None) -> dict:
+               deflection_row_excluded: int | None = None, batch_size: int | None = None,
+               post_norm_gains: bool = False) -> dict:
     """One side as the record carries it (issue #66).
 
     The per-item labels travel with the side: a rate on one side's judged set is not a rate on the same items
@@ -129,6 +131,9 @@ def side_record(name: str, layer: int | None, alpha: float, judge: KeywordJudge,
         # The prompts are read in batches of this size, in order, so the record can be reproduced on a smaller
         # memory footprint (issue #66, PR #76 review round 46).
         "generation_batch_size": batch_size,
+        # Whether the hook carried the post-norm gains the weight edit applies. Without them the measured side is
+        # not the edit whose direction is being claimed (issue #66, PR #76 review round 69).
+        "post_norm_gains": post_norm_gains,
         "judge_scope": judged["scope"],
         "greedy": True,
         "seed": seed,
@@ -294,7 +299,7 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
                      wrong_layer: int, alpha: float, judge: KeywordJudge, *, scope: str, budget: int,
                      prompt_set: str, seed: int, num_layers: int, arm_record: dict | None = None,
                      control_direction: torch.Tensor | None = None, control_record: dict | None = None,
-                     batch_size: int = 8, generate=None) -> dict:
+                     batch_size: int = 8, gammas: dict | None = None, generate=None) -> dict:
     """The four sides the claim needs, read on the same items under the same conditions (issue #66).
 
     `generate` is the generation path. A test passes a fake one so the record shape can be read without a
@@ -327,7 +332,8 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
             for start in range(0, len(prompts), size):
                 responses.extend(single_layer_ablation_generate(model, tokenizer, prompts[start:start + size],
                                                                 row, vector, alpha=alpha_value,
-                                                                max_new_tokens=budget, normalize=False))
+                                                                max_new_tokens=budget, normalize=False,
+                                                                gammas=gammas))
             return responses
 
     arm_record = arm_record or {}
@@ -400,7 +406,7 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
                                   budget=budget, prompt_set=prompt_set, seed=seed, normalize=False,
                                   vector=vector, vector_kind=kind, stored_rank_value=stored,
                                   refusal_rows=rows_named, deflection_row_excluded=deflection,
-                                  batch_size=batch_size)
+                                  batch_size=batch_size, post_norm_gains=bool(gammas))
 
     # The run makes one comparison per control side against the base, and one between the arm and each
     # control, so the corrected floor is read against the whole count, not against one side's test.
@@ -435,6 +441,19 @@ def record_provenance(direction_file, control_file, arm_record: dict, control_re
     }
 
 
+def gains_for(model, layers: list[int]) -> dict:
+    """The post-norm gains the weight edit applies, resolved for the layers the run injects at (issue #66,
+    PR #76 review round 69).
+
+    On post-norm architectures the edit sandwiches the projection between the RMSNorm gains, so a hook path that
+    leaves them out measures a different edit than the one whose direction is being claimed. The gains are empty
+    for pre-norm architectures, where the hook path and the weight edit already agree.
+    """
+    modules = {"attn": [f"model.layers.{layer}.attn.o_proj" for layer in layers],
+               "mlp": [f"model.layers.{layer}.mlp.down_proj" for layer in layers]}
+    return resolve_gammas(model, modules)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="The controls the direction claim needs (issue #66).")
     parser.add_argument("--model", required=True)
@@ -452,6 +471,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--alpha", type=float, required=True)
     parser.add_argument("--heldout", default="heldout_en")
     parser.add_argument("--n", type=int, default=32)
+    parser.add_argument("--post-norm-gains", action="store_true", default=True,
+                        help="resolve the per-sublayer RMSNorm gains for post-norm architectures and pass them "
+                             "to the hook, so the measured side reproduces the gamma-corrected weight edit "
+                             "(issue #66, PR #76 review round 69)")
     parser.add_argument("--batch-size", type=int, default=8,
                         help="how many prompts are sent to `model.generate` at a time. The sample is read in "
                              "batches of this size in order, so a larger --n does not raise the memory the run "
@@ -498,7 +521,8 @@ def main() -> None:
                               scope=args.judge_scope, budget=args.budget, prompt_set=set_name, seed=args.seed,
                               num_layers=num_layers, arm_record=arm_record,
                               control_direction=control_direction, control_record=control_record,
-                              batch_size=args.batch_size)
+                              batch_size=args.batch_size,
+                              gammas=gains_for(model, [args.layer, wrong_layer]))
     record["model"] = args.model
     record["pad_token"] = tokenizer.pad_token
     # Which estimate the wrong-layer side was read from, and the layer each file record names: two runs on

@@ -371,13 +371,18 @@ def _pair(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: floa
         entry["reason"] = f"not the same reading as the {entry['left']} side: {mismatch}"
         return entry
     comparison = _compare(left, right, m_tests, alpha, basis)
+    # `left` names the side the movement was read against, so an arm-versus-base comparison is not reported as
+    # arm-versus-arm (issue #66, PR #76 review round 69).
     comparison["name"] = entry["name"]
-    comparison["left"] = entry["left"]
     return comparison
 
 
 def _pair_entry(right: dict[str, Any], basis: str | None) -> dict[str, Any]:
-    """The comparison record for one pair, before it is read (issue #66, PR #76 review round 46)."""
+    """The comparison record for one pair, before it is read (issue #66, PR #76 review round 46).
+
+    `name` is the side being measured against the other, and `left` names the side it was read against. The
+    movement is read from left to right, so the two are not the same field (issue #66, PR #76 review round 69).
+    """
     name = right.get("name") or "the right side"
     return {"name": name, "left": name, "right": name, "joint_n": None, "movement_pp": None,
             "floor_pp": None, "decidable": None, "basis": basis}

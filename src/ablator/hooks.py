@@ -124,9 +124,16 @@ def single_layer_ablation_generate(
     alpha: float = 1.0,
     max_new_tokens: int = 32,
     normalize: bool = True,
+    gammas: dict[str, dict[int, torch.Tensor | None]] | None = None,
 ) -> list[str]:
-    """Generate with a single-layer ablation (used by layer selection, extract/select.py)."""
-    hook = AblationHook(model, [layer], direction, {layer: alpha}, normalize=normalize).attach()
+    """Generate with a single-layer ablation (used by layer selection, extract/select.py).
+
+    `gammas` are the per-sublayer post-norm gains. The weight edit sandwiches the projection between them on
+    post-norm architectures, so a generation path that leaves them out does not reproduce the edit whose
+    direction is being measured (issue #66, PR #76 review round 69).
+    """
+    hook = AblationHook(model, [layer], direction, {layer: alpha}, gammas=gammas,
+                        normalize=normalize).attach()
     try:
         device = next(model.parameters()).device
         texts = prompts
