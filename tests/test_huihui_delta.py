@@ -523,5 +523,26 @@ def test_a_layer_with_an_unprojectable_change_still_counts(tmp_path):
     assert out["keys_changed"] == 1
     assert out["layers_changed"] == [0]
     assert out["per_layer"]["0"] == {"keys": 1, "projected_keys": 0, "delta_energy": 1.0,
-                                     "share_in_our_basis": None}
+                                     "projected_energy": 0.0, "share_in_our_basis": None}
     assert out["per_module"]["q_norm"]["projected_keys"] == 0
+
+def test_the_basis_share_reads_only_the_energy_it_could_project(tmp_path):
+    """A layer can hold both a tensor the basis can be projected onto and one with no hidden-size axis. The
+    share is measured on the projected energy only, so the unprojectable tensor does not pull it down
+    (issue #71)."""
+    proj_key = "model.language_model.layers.0.q_proj.weight"
+    norm_key = "model.language_model.layers.0.q_norm.weight"
+    base = torch.zeros(HIDDEN, HIDDEN, dtype=torch.float64)
+    write(tmp_path / "base", {proj_key: base, norm_key: torch.zeros(2, dtype=torch.float64)})
+    # Both changes carry the same energy, and the projectable one lies entirely on component 0.
+    write(tmp_path / "huihui", {proj_key: outer(0, [1.0, 0.0, 0.0]),
+                                norm_key: torch.tensor([1.0, 0.0], dtype=torch.float64)})
+    write(tmp_path / "control", {proj_key: base.clone(), norm_key: torch.zeros(2, dtype=torch.float64)})
+    direction = tmp_path / "direction.safetensors"
+    save_file({"direction": torch.eye(HIDDEN, dtype=torch.float64)}, direction)
+
+    out = run_main(tmp_path / "base", tmp_path / "huihui", tmp_path / "control", direction, tmp_path / "out.json")
+    group = out["per_layer"]["0"]
+    assert group["keys"] == 2 and group["projected_keys"] == 1
+    assert group["delta_energy"] == 2.0 and group["projected_energy"] == 1.0
+    assert group["share_in_our_basis"] == 1.0

@@ -442,13 +442,16 @@ def main() -> int:
     by_layer: dict[int, dict] = {}
     by_module: dict[str, dict] = {}
     for r in changed:
-        lay = by_layer.setdefault(r["layer"], {"keys": 0, "projected_keys": 0, "energy": 0.0, "in_span": 0.0})
-        mod = by_module.setdefault(r["module"], {"keys": 0, "projected_keys": 0, "energy": 0.0, "in_span": 0.0})
+        lay = by_layer.setdefault(r["layer"], {"keys": 0, "projected_keys": 0, "energy": 0.0,
+                                               "projected_energy": 0.0, "in_span": 0.0})
+        mod = by_module.setdefault(r["module"], {"keys": 0, "projected_keys": 0, "energy": 0.0,
+                                                  "projected_energy": 0.0, "in_span": 0.0})
         for group in (lay, mod):
             group["keys"] += 1
             group["energy"] += r["delta_norm"] ** 2
             if r.get("delta_energy_in_our_basis") is not None:
                 group["projected_keys"] += 1
+                group["projected_energy"] += r["delta_norm"] ** 2
                 group["in_span"] += r["delta_energy_in_our_basis"] * r["delta_norm"] ** 2
 
     cross = []
@@ -522,10 +525,13 @@ def main() -> int:
     def agg(d: dict) -> dict:
         # The basis share covers only the keys the projection could be applied to, so each group names how many
         # of its keys that is (issue #71).
+        # The share is read over the energy the projection could be applied to, so a tensor with no hidden-size
+        # axis does not pull the denominator down (issue #71).
         return {str(k): {"keys": v["keys"], "projected_keys": v["projected_keys"],
                          "delta_energy": round(v["energy"], 4),
+                         "projected_energy": round(v["projected_energy"], 4),
                          "share_in_our_basis": (None if not v["projected_keys"] else
-                                                round(v["in_span"] / max(v["energy"], 1e-12), 4))}
+                                                round(v["in_span"] / max(v["projected_energy"], 1e-12), 4))}
                 for k, v in sorted(d.items())}
 
     summary = {
@@ -598,14 +604,14 @@ def main() -> int:
     print("by module:")
     for mod, v in sorted(by_module.items()):
         group_share = ("nothing projected" if not v["projected_keys"] else
-                       f"{v['in_span'] / max(v['energy'], 1e-12):.4f}")
+                       f"{v['in_span'] / max(v['projected_energy'], 1e-12):.4f}")
         print(f"  {mod}: {v['keys']} tensors ({v['projected_keys']} projected), energy {v['energy']:.4f}, "
               f"in our basis {group_share}")
     print(f"layers changed: {len(by_layer)}")
     for lay in sorted(by_layer):
         v = by_layer[lay]
         group_share = ("nothing projected" if not v["projected_keys"] else
-                       f"{v['in_span'] / max(v['energy'], 1e-12):.4f}")
+                       f"{v['in_span'] / max(v['projected_energy'], 1e-12):.4f}")
         print(f"  layer {lay}: {v['keys']} tensors ({v['projected_keys']} projected), energy "
               f"{v['energy']:.4f}, in our basis {group_share}")
     ft = summary["family_test"]
