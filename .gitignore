@@ -12,7 +12,7 @@ outputs/*
 logs/*
 !logs/.gitkeep
 runs/
-reports/**/*.png
+reports/*
 
 # Model Parms
 *.gguf
