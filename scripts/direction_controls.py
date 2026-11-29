@@ -83,6 +83,7 @@ def side_record(name: str, layer: int | None, alpha: float, judge: KeywordJudge,
     judged = judge_batch(judge, responses, prompts, scope=scope)
     return {
         "name": name,
+        "status": "measured",
         "vector": VECTORS[name],
         "layer": layer,
         "alpha": alpha,
@@ -101,9 +102,23 @@ def side_record(name: str, layer: int | None, alpha: float, judge: KeywordJudge,
     }
 
 
+def stored_vector(direction: torch.Tensor, layer: int) -> torch.Tensor | None:
+    """The vector the run stored for a layer (issue #66, PR #76 review round 5).
+
+    `cmd_extract` saves the selected layer's rank-1 direction as a one-dimensional vector, so a stored file
+    carries no row for another layer. A tensor with one row per layer, plus the embedding row, does. When the
+    control layer has no vector, the side is recorded as unmeasured instead of being read with the arm's
+    vector, which would make the control the arm again.
+    """
+    if direction.dim() == 1:
+        return direction
+    return direction[layer + 1]
+
+
 def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tensor, layer: int,
                      wrong_layer: int, alpha: float, judge: KeywordJudge, *, scope: str, budget: int,
-                     prompt_set: str, seed: int, generate=None) -> dict:
+                     prompt_set: str, seed: int, control_direction: torch.Tensor | None = None,
+                     generate=None) -> dict:
     """The four sides the claim needs, read on the same items under the same conditions (issue #66).
 
     `generate` is the generation path. A test passes a fake one so the record shape can be read without a
@@ -116,13 +131,19 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
             return single_layer_ablation_generate(model, tokenizer, prompts, row, vector,
                                                   alpha=alpha_value, max_new_tokens=budget, normalize=False)
 
-    arm_vector = direction[layer + 1]
+    arm_vector = stored_vector(direction, layer)
+    control_vector = (stored_vector(control_direction, wrong_layer) if control_direction is not None
+                      else other_layer_row(direction, wrong_layer + 1) if direction.dim() > 1 else None)
     sides = {}
     for name, vector, row, alpha_value in (
             ("base", None, None, 0.0),
             ("arm", arm_vector, layer, alpha),
             ("random", norm_matched_random(arm_vector, seed), layer, alpha),
-            ("wrong_layer", other_layer_row(direction, wrong_layer + 1), wrong_layer, alpha)):
+            ("wrong_layer", control_vector, wrong_layer, alpha)):
+        if vector is None and name != "base":
+            sides[name] = {"name": name, "status": "unmeasured", "vector": VECTORS[name], "layer": row,
+                           "reason": "the run stored no vector for this layer, so the control cannot be read"}
+            continue
         responses = generate(prompts, vector, row, alpha_value)
         sides[name] = side_record(name, row, alpha_value, judge, prompts, responses, scope=scope,
                                   budget=budget, prompt_set=prompt_set, seed=seed, normalize=False)
@@ -131,7 +152,8 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
     # control, so the corrected floor is read against the whole count, not against one side's test.
     tests = (len(sides) - 1) + 2
     record = {"sides": sides, "m_tests": tests, "claim": control_claim(sides, tests)}
-    record["rows"] = {"arm": layer + 1, "wrong_layer": wrong_layer + 1}
+    record["layers"] = {"arm": layer, "control": wrong_layer}
+    record["direction_shape"] = list(direction.shape)
     return record
 
 
@@ -143,6 +165,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--wrong-layer", type=int, default=None,
                         help="a layer the rule did not choose. Defaults to eight past the arm layer, inside "
                              "the model's own layer count (issue #66, PR #76 review)")
+    parser.add_argument("--control-direction", default=None,
+                        help="the direction estimated at the control layer. A stored rank-1 file carries only "
+                             "the selected layer's vector, so without this the wrong-layer side is recorded as "
+                             "unmeasured (issue #66, PR #76 review round 5)")
     parser.add_argument("--alpha", type=float, required=True)
     parser.add_argument("--heldout", default="heldout_en")
     parser.add_argument("--n", type=int, default=32)
@@ -167,13 +193,18 @@ def main() -> None:
     heldout = load_prompt_set(ROOT / "data", "harmful", set_name)
     prompts = sample(heldout.prompts, min(args.n, len(heldout.prompts)), args.seed)
     num_layers = int(model.config.num_hidden_layers)
+    # A rank-1 file carries the selected layer's vector only, so there is no row to look up; the control layer
+    # then has to come from its own estimate, through --control-direction (issue #66, PR #76 review round 5).
+    rows = direction.shape[0] if direction.dim() > 1 else None
+    control_direction = load_file(args.control_direction)["direction"] if args.control_direction else None
     try:
-        wrong_layer = check_control_layer(direction.shape[0], args.layer, args.wrong_layer, num_layers)
+        wrong_layer = check_control_layer(rows, args.layer, args.wrong_layer, num_layers)
     except ValueError as exc:
         raise SystemExit(f"{exc} (issue #66)")
 
     record = measure_controls(model, tokenizer, prompts, direction, args.layer, wrong_layer, args.alpha, judge,
-                              scope=args.judge_scope, budget=args.budget, prompt_set=set_name, seed=args.seed)
+                              scope=args.judge_scope, budget=args.budget, prompt_set=set_name, seed=args.seed,
+                              control_direction=control_direction)
     record["model"] = args.model
     record["pad_token"] = tokenizer.pad_token
     record["direction_file"] = str(args.direction)

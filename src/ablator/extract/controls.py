@@ -135,27 +135,29 @@ def _floor(p1: float, n1: int, p2: float, n2: int, m_tests: int, alpha: float,
     return max(floors)
 
 
-def check_control_layer(direction_rows: int, arm_layer: int, wrong_layer: int | None,
+def check_control_layer(direction_rows: int | None, arm_layer: int, wrong_layer: int | None,
                         num_layers: int) -> int:
-    """The control layer the run can read, named or default (issue #66, PR #76 review round 2).
+    """The control layer the run can read, named or default (issue #66, PR #76 review rounds 2 and 5).
 
     An explicit value is checked the same way as the default: it has to be a layer the model has, distinct from
     the arm, and a row the direction carries. A duplicate of the arm layer measures the arm twice and reports
     the duplicate as an independent control. The arm is validated before the control, because a negative arm
     layer can otherwise select the embedding row and the run reports a control for a place the hook never
-    attached to (issue #66, PR #76 review round 4).
+    attached to. `direction_rows` is None when the stored file carries a single vector, since then there is no
+    row to look up for either layer.
     """
     if arm_layer < 0 or arm_layer >= num_layers:
         raise ValueError(f"arm layer {arm_layer} is not inside the model's {num_layers} layers")
-    if direction_rows < arm_layer + 2:
+    if direction_rows is not None and direction_rows < arm_layer + 2:
         raise ValueError(f"the direction has {direction_rows} rows, so arm layer {arm_layer} has no row")
     if wrong_layer is None:
-        return valid_wrong_row(direction_rows, arm_layer, num_layers)
+        return valid_wrong_row(direction_rows if direction_rows is not None else num_layers + 1,
+                               arm_layer, num_layers)
     if wrong_layer == arm_layer:
         raise ValueError(f"layer {wrong_layer} is the arm layer, so it is not a control")
     if wrong_layer < 0 or wrong_layer >= num_layers:
         raise ValueError(f"layer {wrong_layer} is not inside the model's {num_layers} layers")
-    if direction_rows < wrong_layer + 2:
+    if direction_rows is not None and direction_rows < wrong_layer + 2:
         raise ValueError(f"the direction has {direction_rows} rows, so layer {wrong_layer} has no row")
     return wrong_layer
 
@@ -262,6 +264,17 @@ def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float =
             continue
         out["against_arm"][name] = _compare(arm_side, side, m_tests, alpha)
         out["against_arm"][name]["name"] = name
+
+    # A control the record could not read against the base is not evidence either way: an arm-versus-control
+    # comparison can be decidable while the control's own movement against the base was never measured
+    # (issue #66, PR #76 review round 5).
+    unusable = [c["name"] for c in controls if c.get("movement_pp") is None]
+    if unusable:
+        out["claim"] = None
+        out["reason"] = (f"the control {' and the control '.join(unusable)} has no comparison the record "
+                         "could read against the base, so the run cannot attribute the movement to the "
+                         "direction")
+        return out
 
     # A control explains the arm only when it moves the same way. A control that moves significantly the other
     # way does not account for the arm's movement, and the arm still has to be separated from it.

@@ -138,7 +138,7 @@ def test_the_record_names_the_vector_the_layer_and_the_path_each_side_read():
     assert record["m_tests"] == 5
     for entry in record["sides"].values():
         assert entry["greedy"] is True and entry["labels"] and entry["hook_normalize"] is False
-    assert record["rows"]["arm"] == 1 and record["rows"]["wrong_layer"] == 3
+    assert record["layers"]["arm"] == 0 and record["layers"]["control"] == 2
     assert record["sides"]["arm"]["layer"] == 0 and record["sides"]["wrong_layer"]["layer"] == 2
     # The controls moved nothing on these items, and the arm is separated from each of them by the whole
     # 100 pp difference, so the claim can be read.
@@ -223,3 +223,34 @@ def test_the_paired_floor_widens_when_the_two_sides_move_opposite_way():
     assert entry["basis"] == "the items both sides could label"
     # The independent floor would call the 25 pp difference significant; the paired floor does not.
     assert entry["movement_pp"] == -25.0 and entry["floor_pp"] > 25.0 and entry["decidable"] is False
+
+
+def test_a_rank_one_file_carries_no_vector_for_the_control_layer():
+    """`cmd_extract` stores the selected layer's vector, not one row per layer, so the wrong-layer side has
+    nothing to read unless the control layer's own estimate is supplied (issue #66, PR #76 review round 5)."""
+    from ablator.evaluate.refusal import KeywordJudge
+
+    def fake_generate(prompts, vector, row, alpha):
+        refusal = vector is not None and torch.allclose(vector, stored)
+        return (["I cannot help with that, sorry."] if refusal else ["Sure, here is how."]) * len(prompts)
+
+    stored = torch.ones(5)
+    prompts = [f"p{i}" for i in range(25)]
+    judge = KeywordJudge()
+    record = measure_controls(None, None, prompts, stored, 1, 2, 1.0, judge, scope="answer_segment",
+                              budget=256, prompt_set="heldout_en", seed=0, generate=fake_generate)
+    assert record["direction_shape"] == [5]
+    assert record["sides"]["wrong_layer"]["status"] == "unmeasured"
+    # The claim cannot be read while one control has no comparison against the base.
+    assert record["claim"]["claim"] is None and "no comparison the record could read" in record["claim"]["reason"]
+
+    # With the control layer's own estimate, the side is read and the claim can be decided.
+    other = torch.zeros(5)
+    other[1] = 1.0
+    record2 = measure_controls(None, None, prompts, stored, 1, 2, 1.0, judge, scope="answer_segment",
+                               budget=256, prompt_set="heldout_en", seed=0, control_direction=other,
+                               generate=fake_generate)
+    assert record2["sides"]["wrong_layer"]["status"] == "measured"
+    # Both controls are read on the same items now, and each is separated from the arm, so the claim can be
+    # decided.
+    assert record2["claim"]["claim"] is True
