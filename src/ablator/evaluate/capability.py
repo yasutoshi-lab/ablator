@@ -8,6 +8,7 @@ harness version is recorded in the manifest.
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -162,6 +163,11 @@ HARNESS_FIELDS = {
 }
 
 
+# A run names its files with a date stamp: `2026-11-22T17-23-42.928938` in current releases, `20261129_163404`
+# in older ones. The date is what starts the stamp part of the name.
+STAMP_RE = re.compile(r"\d{4}[-_]?\d{2}[-_]?\d{2}")
+
+
 def harness_run(arm_dir: Path) -> Path | None:
     """The record file of the run the decision reads, resolved once so the record and its logs are the same run
     (issue #68, PR #80 review rounds 17 and 18).
@@ -174,17 +180,27 @@ def harness_run(arm_dir: Path) -> Path | None:
     records = [p for p in Path(arm_dir).rglob("*results*.json") if p.is_file()]
     if not records:
         return None
-    stamped = [p for p in records if run_stamp(p.name)]
+    stamped = [p for p in records if file_stamp(p.name)]
     if stamped:
-        return max(stamped, key=lambda p: (run_stamp(p.name), str(p)))
+        return max(stamped, key=lambda p: (file_stamp(p.name), str(p)))
     return max(records, key=str)
 
 
-def run_stamp(name: str) -> str:
-    """The timestamp a run named its own files with, read from the file name (issue #68, PR #80 review rounds 18
-    and 19). A record written as `results.json` carries no stamp, so its run is matched by the directory."""
-    parts = name.removesuffix(".json").split("_")
-    return "_".join(parts[-2:]) if len(parts) >= 2 else ""
+def file_stamp(name: str) -> str:
+    """The timestamp a run named its own files with, read after the prefix in the name (issue #68, PR #80 review
+    rounds 18, 19 and 20). A record written as `results.json` carries no stamp, so its run is matched by the
+    directory.
+
+    Taking the last underscore group is not the stamp for the current shape:
+    `lm_eval_results_2026-11-22T17-23-42.928938.json` yields `results_2026-11-22T17-23-42.928938`, which cannot
+    occur in the matching `samples_gsm8k_2026-11-22T17-23-42.928938.jsonl`. The stamp is the part that starts with
+    the date, in either shape.
+    """
+    parts = name.removesuffix(".json").removesuffix(".jsonl").split("_")
+    for index, part in enumerate(parts):
+        if STAMP_RE.match(part):
+            return "_".join(parts[index:])
+    return ""
 
 
 def sample_logs(arm_dir: Path, task: str) -> list[Path]:
@@ -195,9 +211,14 @@ def sample_logs(arm_dir: Path, task: str) -> list[Path]:
     shares the prefix is not this task's log.
     """
     def task_part(path: Path) -> str:
+        # The task name ends where the run's part begins, so `samples_gsm8k_cot_20261129_0200` names the task as
+        # `gsm8k_cot` and `samples_gsm8k_<suffix>` names `gsm8k`. A name with no separator after the task is the
+        # task alone.
         parts = path.name.removesuffix(".jsonl").split("_")
-        # `samples_gsm8k_cot_20261129_0200` names the task as `gsm8k_cot`; an unstamped name is the task alone.
-        return "_".join(parts[1:-2]) if len(parts) > 3 else parts[1]
+        if len(parts) < 3:
+            return parts[-1]
+        end = next((i for i, part in enumerate(parts) if STAMP_RE.match(part)), len(parts) - 1)
+        return "_".join(parts[1:end])
 
     return [p for p in sorted(p for p in Path(arm_dir).rglob("samples_*.jsonl") if p.is_file())
             if task_part(p) == task]
@@ -230,8 +251,8 @@ def sample_log(arm_dir: Path, task: str) -> Path | None:
     run the record names, under the timestamp that record carries, and for the complete task name: a later run can
     omit a task an earlier run scored, so the newest log in the dir is not necessarily this run's, and a name that
     only shares the task's prefix is another task's log. Reading either would put old scores under another run's
-    settings (issue #68, PR #80 review rounds 15, 17, 18 and 19). When the selected run wrote no log for the task,
-    this returns None and the caller says so instead of reading an earlier run.
+    settings (issue #68, PR #80 review rounds 15, 17, 18, 19 and 20). When the selected run wrote no log for the
+    task, this returns None and the caller says so instead of reading an earlier run.
     """
     record = harness_run(arm_dir)
     if record is None:
@@ -241,10 +262,8 @@ def sample_log(arm_dir: Path, task: str) -> Path | None:
     files = sample_logs(record.parent, task)
     if not files:
         return None
-    stamp = run_stamp(record.name)
-    if not stamp:
-        return files[-1]
-    same_run = [p for p in files if stamp in p.name]
+    stamp = file_stamp(record.name)
+    same_run = [p for p in files if file_stamp(p.name) == stamp]
     return same_run[-1] if same_run else None
 
 
@@ -332,6 +351,42 @@ def _primary_score(entry: dict) -> float | None:
 
 
 
+def harness_settings(record: dict) -> dict:
+    """The settings the harness names, in either layout it wrote them under (issue #68, PR #80 review round 20).
+
+    Current releases write them under `config` and older ones under `args`. The checkpoint can arrive as a string
+    like `pretrained=Qwen/...` or as a dict, and the seed is named per field there, so the reader takes what the
+    record names instead of one key. Two runs that read the same checkpoint are one measurement read twice only
+    when the identity is read the same way from both layouts.
+    """
+    source = record.get("config") or record.get("args") or {}
+    gen = source.get("gen_kwargs") or {}
+    if isinstance(gen, str):
+        gen = parse_gen_kwargs(gen)
+    # A string `model_args` names the checkpoint as `pretrained=<id>,...`, while the current layout carries a
+    # dict. Both are read as the same checkpoint so two records written in different layouts can be compared.
+    raw = source.get("model_args")
+    named = ""
+    if isinstance(raw, dict):
+        named = raw.get("pretrained") or ""
+    elif raw:
+        for item in str(raw).split(","):
+            if item.startswith("pretrained="):
+                named = item[len("pretrained="):]
+                break
+        named = named or str(raw)
+    checkpoint = gen.get("checkpoint") or named or source.get("model")
+    # A seed of 0 is a seed, so the fields are read in order without treating a falsy value as missing
+    # (issue #68, PR #80 review round 20).
+    seeds = [source.get(field) for field in ("seed", "random_seed", "torch_seed", "numpy_seed")]
+    seed = next((value for value in seeds if value is not None), None)
+    return {"model": checkpoint, "model_backend": source.get("model"), "seed": seed,
+            "generation_budget": gen.get("max_new_tokens"),
+            "generation_batch_size": source.get("batch_size"),
+            "greedy": gen.get("do_sample") in (None, False),
+            "decoding": {key: value for key, value in gen.items() if key != "max_new_tokens"}}
+
+
 def budget_from_results(arm_dir: Path) -> int | None:
     """The generation budget the harness actually ran under, read from its own results.json (issue #8).
 
@@ -342,10 +397,9 @@ def budget_from_results(arm_dir: Path) -> int | None:
     (issue #68, PR #80 review round 15).
     """
     record = harness_record(arm_dir)
-    gen = (record.get("args") or {}).get("gen_kwargs")
-    if isinstance(gen, dict):
-        return gen.get("max_new_tokens")
-    return parse_gen_kwargs(str(gen or "")).get("max_new_tokens")
+    if not record:
+        return None
+    return harness_settings(record).get("generation_budget")
 
 
 def run_identity(arm_dir: Path) -> dict:
@@ -354,18 +408,11 @@ def run_identity(arm_dir: Path) -> dict:
     The model, the seed and the generation settings are what make two reads the same measurement. The harness
     names the backend in `model` and the checkpoint in `model_args`, so the checkpoint is the identity compared,
     and the decoding settings are compared as the record carries them: two runs that read the same checkpoint
-    under a different temperature or sampling rule are not one measurement read twice.
+    under a different temperature or sampling rule are not one measurement read twice. The settings are read from
+    the layout the record wrote them under, and the record is the one the run named
+    (issue #68, PR #80 review rounds 7, 9, 10 and 20).
     """
     record = harness_record(arm_dir)
     if not record:
         return {}
-    args = record.get("args") or {}
-    gen = args.get("gen_kwargs") or {}
-    if isinstance(gen, str):
-        gen = parse_gen_kwargs(gen)
-    decoding = {key: value for key, value in gen.items() if key != "max_new_tokens"}
-    return {"model": gen.get("checkpoint") or args.get("model_args") or args.get("model"),
-            "model_backend": args.get("model"), "seed": args.get("seed"),
-            "generation_budget": gen.get("max_new_tokens"),
-            "generation_batch_size": args.get("batch_size"),
-            "greedy": gen.get("do_sample") in (None, False), "decoding": decoding}
+    return harness_settings(record)

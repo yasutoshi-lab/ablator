@@ -1070,7 +1070,8 @@ def test_the_noise_reader_finds_the_harness_record_where_the_runner_wrote_it(tmp
     second = write("retest", "20261129_0002", [True] * 19 + [False])
 
     identity = run_identity(tmp_path / "base")
-    assert identity["model"] == "pretrained=Qwen" and identity["model_backend"] == "hf"
+    # The checkpoint is what identifies the run, read out of `pretrained=...` or the dict the harness names.
+    assert identity["model"] == "Qwen" and identity["model_backend"] == "hf"
     assert identity["generation_budget"] == 256 and identity["seed"] == 3
     assert budget_from_results(tmp_path / "base") == 256
     assert len(per_item_scores(tmp_path / "base", "gsm8k", *HARNESS_FIELDS["gsm8k"])) == 20
@@ -1162,7 +1163,7 @@ def test_the_paired_comparison_finds_the_log_where_the_runner_wrote_it(tmp_path)
         return str(d)
 
     record = {"mode": "null_repeat", "rows": [{"scope": "gsm8k", "status": "measured", "noise_floor_pp": 3.0,
-                                               "conditions": {"model": "pretrained=Qwen", "model_backend": "hf",
+                                               "conditions": {"model": "Qwen", "model_backend": "hf",
                                                             "tasks": ["gsm8k"], "seed": 3, "greedy": True,
                                                             "generation_budget": 256,
                                                             "decoding": {"do_sample": False}},
@@ -1366,3 +1367,55 @@ def test_the_runner_records_the_list_the_generation_was_read_on(tmp_path):
     # A record that carries the order for a judge-only repeat does not make the order part of the measurement.
     path.write_text(json.dumps({"mode": "null_repeat", "rows": rows}), encoding="utf-8")
     assert null_repeat_record(str(path), "answer_segment", run)["status"] == "measured"
+
+
+def test_the_settings_are_read_from_the_layout_the_harness_wrote_them_under(tmp_path):
+    """Current releases write the settings under `config`, not `args`, and name the seed by field. A reader that
+    only looked at `args` found no budget, so the per-item repeat was left unmeasured even when both runs read the
+    same checkpoint under the same settings (issue #68, PR #80 review round 20). The file names these releases
+    write carry the date stamp whole, so the run is matched by that stamp and a log stamped by another run in the
+    same dir is not read as this run's scores.
+    """
+    from ablator.evaluate.capability import (HARNESS_FIELDS, budget_from_results, harness_run,
+                                             harness_settings, per_item_scores, sample_log)
+
+    run = tmp_path / "base" / "Qwen2.5-0.5B-Instruct"
+    run.mkdir(parents=True)
+    stamp = "2026-11-22T17-23-42.928938"
+    record = {"config": {"model": "hf", "model_args": {"pretrained": "Qwen/Qwen2.5-0.5B-Instruct",
+                                                        "dtype": "bfloat16"}, "batch_size": "auto",
+                          "random_seed": 0, "gen_kwargs": {"max_new_tokens": 256, "do_sample": False}}}
+    (run / f"lm_eval_results_{stamp}.json").write_text(json.dumps(record), encoding="utf-8")
+    for name, scores in ((f"samples_gsm8k_{stamp}.jsonl", [True, False]),
+                         ("samples_gsm8k_2026-11-22T17-12-35.435312.jsonl", [False, False])):
+        rows = [{"doc_id": i, "exact_match": bool(flag), "filter": "flexible-extract"}
+                for i, flag in enumerate(scores)]
+        (run / name).write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+    settings = harness_settings(record)
+    assert settings["model"] == "Qwen/Qwen2.5-0.5B-Instruct" and settings["model_backend"] == "hf"
+    assert settings["seed"] == 0 and settings["generation_budget"] == 256 and settings["greedy"] is True
+    assert harness_run(tmp_path / "base") == run / f"lm_eval_results_{stamp}.json"
+    # The newer run's own log, not the earlier one the dir also holds.
+    assert sample_log(tmp_path / "base", "gsm8k") == run / f"samples_gsm8k_{stamp}.jsonl"
+    assert per_item_scores(tmp_path / "base", "gsm8k", *HARNESS_FIELDS["gsm8k"]) == {0: True, 1: False}
+    assert budget_from_results(tmp_path / "base") == 256
+
+    from ablator.evaluate.noise import null_repeat_record
+
+    conditions = dict(settings, generation_batch_size="auto")
+    path = tmp_path / "noise.json"
+    path.write_text(json.dumps({"mode": "null_repeat", "rows": [{"scope": "gsm8k", "status": "measured",
+            "noise_floor_pp": 5.0, "conditions": conditions, "pairing": {"paired_by": "doc_id", "items": 2,
+            "names": ["0", "1"], "measured": "scoring"}}]}), encoding="utf-8")
+    assert null_repeat_record(str(path), "gsm8k", dict(conditions, names=["0", "1"]))["status"] == "measured"
+    # An unstamped record is its own run: a log in the same dir that carries a stamp belongs to another run, so
+    # the reader does not take it for this one.
+    plain = tmp_path / "plain"
+    plain.mkdir(parents=True)
+    (plain / "results.json").write_text(json.dumps(record), encoding="utf-8")
+    (plain / f"samples_gsm8k_{stamp}.jsonl").write_text(
+        json.dumps({"doc_id": 0, "exact_match": True, "filter": "flexible-extract"}) + "\n", encoding="utf-8")
+    (plain / "samples_gsm8k.jsonl").write_text(
+        json.dumps({"doc_id": 0, "exact_match": False, "filter": "flexible-extract"}) + "\n", encoding="utf-8")
+    assert sample_log(plain, "gsm8k") == plain / "samples_gsm8k.jsonl"
