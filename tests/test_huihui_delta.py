@@ -506,3 +506,22 @@ def test_a_direction_that_only_partly_overlaps_the_span_is_not_inside_it(tmp_pat
                           torch.eye(HIDDEN, dtype=torch.float64)[1], share, basis, HIDDEN, EPS, 0.01)
     assert out["basis_overlap"] == "partly overlapping the span"
     assert "partly overlaps the basis span" in out["cannot_distinguish"]
+
+def test_a_layer_with_an_unprojectable_change_still_counts(tmp_path):
+    """A per-head normalization weight changed by huihui has no axis of the hidden size, so it contributes no
+    basis share. The layer still counts as changed, and the record says which of its keys could be projected
+    (issue #71)."""
+    key = "model.language_model.layers.0.q_norm.weight"
+    base = torch.zeros(2, dtype=torch.float64)
+    write(tmp_path / "base", {key: base})
+    write(tmp_path / "huihui", {key: torch.tensor([1.0, 0.0], dtype=torch.float64)})
+    write(tmp_path / "control", {key: base.clone()})
+    direction = tmp_path / "direction.safetensors"
+    save_file({"direction": torch.eye(HIDDEN, dtype=torch.float64)}, direction)
+
+    out = run_main(tmp_path / "base", tmp_path / "huihui", tmp_path / "control", direction, tmp_path / "out.json")
+    assert out["keys_changed"] == 1
+    assert out["layers_changed"] == [0]
+    assert out["per_layer"]["0"] == {"keys": 1, "projected_keys": 0, "delta_energy": 1.0,
+                                     "share_in_our_basis": None}
+    assert out["per_module"]["q_norm"]["projected_keys"] == 0
