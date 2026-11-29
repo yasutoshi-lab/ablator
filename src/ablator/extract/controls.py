@@ -101,8 +101,14 @@ def stored_shape(direction: torch.Tensor, num_layers: int, rank: int | None = No
     The two shapes are only tellable apart when the recorded rank names the basis, or when the row count is the
     model's layer count plus the embedding row. Otherwise the shape is `unknown` and the run cannot read the
     file as either.
+
+    A single vector is the shape the pipeline stored only when its record names rank 1. A record naming a larger
+    rank means the tensor handed to the run is not what that record read, so it is not accepted as `rank1` just
+    because it has one row (issue #66, PR #76 review round 29).
     """
     if direction.dim() == 1:
+        if rank is not None and rank != 1:
+            return "unknown"
         return "rank1"
     if rank is not None and direction.shape[0] == rank:
         return "subspace"

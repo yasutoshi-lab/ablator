@@ -415,7 +415,11 @@ def test_the_record_reads_the_stored_rank_and_the_layer_it_was_estimated_at(tmp_
     # With no record, the same row count is the model's three layers plus the embedding row.
     assert stored_shape(basis, 3) == "per_layer"
     assert stored_shape(torch.zeros(2, 5), 3) == "unknown"
-    assert stored_shape(torch.ones(5), 3, 4) == "rank1"
+    # A single vector is read as `rank1` only when its record names rank 1. A record naming a larger rank means
+    # the tensor handed to the run is not what that record read (issue #66, PR #76 review round 29).
+    assert stored_shape(torch.ones(5), 3, 4) == "unknown"
+    assert stored_shape(torch.ones(5), 3, 1) == "rank1"
+    assert stored_shape(torch.ones(5), 3) == "rank1"
     # A stored basis is read as a basis, so a rank-1 basis is not refused for being a basis (issue #66,
     # PR #76 review round 10).
     assert unnamed_shape("subspace", 1, 3, 1, "the control estimate") == ""
@@ -723,3 +727,36 @@ def test_a_rank_one_tensor_is_read_by_what_its_record_names(tmp_path):
         raise AssertionError("expected a layer the record does not name to raise")
     except ValueError as exc:
         assert "was made at layer 31" in str(exc)
+
+def test_a_rank_one_control_is_refused_when_its_record_names_another_rank():
+    """A single vector handed to the run is not the shape its record read when the record names a larger rank,
+    so the run refuses it before generating, instead of recording a control side the claim cannot read
+    (issue #66, PR #76 review round 29)."""
+    from ablator.evaluate.refusal import KeywordJudge
+
+    judge = KeywordJudge()
+    calls = []
+
+    def fake_generate(prompts, vector, row, alpha):
+        calls.append(row)
+        return ["Sure, here is how."] * len(prompts)
+
+    stored = torch.ones(5)
+    one_row = torch.ones(1, 5)
+    try:
+        measure_controls(None, None, [f"p{i}" for i in range(25)], stored, 1, 2, 1.0, judge,
+                         scope="answer_segment", budget=256, prompt_set="heldout_en", seed=0, num_layers=40,
+                         rank=1, control_direction=one_row, control_rank=4, generate=fake_generate)
+        raise AssertionError("expected a control whose record names another rank to be refused")
+    except ValueError as exc:
+        assert "neither the recorded rank" in str(exc)
+    assert not calls, "the shape has to be refused before any side is generated"
+
+    # The shape the record read is what the check refuses, so `resolve_control_layer` cannot accept a control
+    # layer for a shape the record does not name.
+    try:
+        resolve_control_layer("rank1", None, {"rank": 1, "layer": 1}, 1, "unknown", 1,
+                              {"rank": 4, "layer": 30}, 30, 40)
+        raise AssertionError("expected the unknown shape to be refused before a layer is accepted")
+    except ValueError as exc:
+        assert "neither the recorded rank" in str(exc)
