@@ -163,8 +163,8 @@ def test_a_side_read_on_other_conditions_is_not_comparable():
     assert "the generation budget" in out["against_base"]["random"]["reason"]
     assert "the scope" in out["against_base"]["wrong_layer"]["reason"]
     # A rank-1 row and a rank-r basis inject different representations, so the two sides are not the same edit
-    # read with a different vector (issue #66, PR #76 review rounds 8 and 36).
-    assert "the vector shape" in out["against_arm"]["random"]["reason"]
+    # read with a different vector (issue #66, PR #76 review rounds 8, 36 and 43).
+    assert "the representation the run injects" in out["against_arm"]["random"]["reason"]
     assert "the representation the run injects" in out["against_arm"]["random"]["reason"]
     assert "not the same reading as the arm" in out["against_arm"]["random"]["reason"]
     assert out["claim"] is None
@@ -870,7 +870,7 @@ def test_a_taxonomy_split_artifact_is_read_on_its_refusal_rows(tmp_path):
     assert out2["sides"]["wrong_layer"]["status"] == "unmeasured"
     reason = out2["sides"]["wrong_layer"]["reason"]
     assert "the control estimate injects a different representation from the arm's" in reason
-    assert "[3, 5]" in reason
+    assert "(3 against 2)" in reason
     assert torch.allclose(refusal_part(artifact, record), calls[1][1])
     # The deflection row is estimated on deflection samples, so the run does not inject it as part of the
     # refusal shape.
@@ -915,3 +915,102 @@ def test_the_claim_compares_the_representation_the_run_injects():
     assert named["sides"]["wrong_layer"]["vector_kind"] == "rank1"
     assert named["sides"]["arm"]["vector_rank"] == named["sides"]["wrong_layer"]["vector_rank"] == 1
     assert named["claim"]["claim"] is True
+
+def test_a_per_layer_control_stack_is_read_without_a_layer_record():
+    """A stack of one row per layer carries an estimate for every layer, so its record does not have to name one
+    for the control to support the claim. Only a single vector or a basis needs the record to say where the
+    estimate was made (issue #66, PR #76 review round 43)."""
+    from ablator.evaluate.refusal import KeywordJudge
+
+    def fake_generate(prompts, vector, row, alpha):
+        refusal = vector is not None and torch.allclose(vector, arm_row)
+        return (["I cannot help with that, sorry."] if refusal else ["Sure, here is how."]) * len(prompts)
+
+    arm_row = torch.tensor([1.0, 0.0, 0.0, 0.0])
+    stack = torch.zeros(4, 4)
+    stack[1] = arm_row
+    stack[3] = torch.tensor([0.0, 0.0, 1.0, 0.0])
+    prompts = [f"p{i}" for i in range(25)]
+    out = measure_controls(None, None, prompts, stack, 0, 2, 1.0, KeywordJudge(), scope="answer_segment",
+                           budget=256, prompt_set="heldout_en", seed=0, num_layers=3,
+                           arm_record={"rank": None, "layer": None, "refusal_rows": None,
+                                       "deflection_row": None},
+                           control_direction=stack,
+                           control_record={"rank": None, "layer": None, "refusal_rows": None,
+                                           "deflection_row": None},
+                           generate=fake_generate)
+    assert out["sides"]["wrong_layer"]["status"] == "measured"
+    assert out["claim"]["claim"] is True
+
+    # A single vector with no record of where it was estimated is refused, because the run cannot call it an
+    # independent estimate at the control layer.
+    out2 = measure_controls(None, None, prompts, stack, 0, 2, 1.0, KeywordJudge(), scope="answer_segment",
+                            budget=256, prompt_set="heldout_en", seed=0, num_layers=3,
+                            arm_record={"rank": None, "layer": None, "refusal_rows": None,
+                                       "deflection_row": None},
+                            control_direction=arm_row,
+                            control_record={"rank": 1, "layer": None, "refusal_rows": 1,
+                                            "deflection_row": None},
+                            generate=fake_generate)
+    assert out2["sides"]["wrong_layer"]["status"] == "unmeasured"
+    assert "no record of the layer it was estimated at" in out2["sides"]["wrong_layer"]["reason"]
+
+
+def test_a_single_row_basis_and_a_rank_one_vector_are_the_same_representation():
+    """Both apply the same rank-1 projection, so the stored shape does not make them incomparable (issue #66,
+    PR #76 review round 43)."""
+    from ablator.extract.controls import effective_rank
+    from ablator.evaluate.refusal import KeywordJudge
+
+    def fake_generate(prompts, vector, row, alpha):
+        refusal = (vector is not None and effective_rank(vector) == 1 and
+                   torch.allclose(vector.reshape(4), arm_row))
+        return (["I cannot help with that, sorry."] if refusal else ["Sure, here is how."]) * len(prompts)
+
+    arm_row = torch.tensor([1.0, 0.0, 0.0, 0.0])
+    arm = arm_row.unsqueeze(0)              # a rank-1 taxonomy-split artifact sliced to [1, hidden]
+    control = torch.tensor([0.0, 1.0, 0.0, 0.0])
+    assert effective_rank(arm) == effective_rank(control) == 1
+
+    prompts = [f"p{i}" for i in range(25)]
+    out = measure_controls(None, None, prompts, arm, 24, 31, 1.0, KeywordJudge(), scope="answer_segment",
+                           budget=256, prompt_set="heldout_en", seed=0, num_layers=40,
+                           arm_record={"rank": 1, "layer": 24, "refusal_rows": 1, "deflection_row": None},
+                           control_direction=control,
+                           control_record={"rank": 1, "layer": 31, "refusal_rows": 1, "deflection_row": None},
+                           generate=fake_generate)
+    assert out["sides"]["arm"]["vector_rank"] == out["sides"]["wrong_layer"]["vector_rank"] == 1
+    assert out["sides"]["wrong_layer"]["status"] == "measured"
+    assert out["claim"]["claim"] is True
+
+
+def test_the_claim_needs_the_items_every_side_could_label():
+    """A pairwise comparison can use a different intersection of prompts on each pair, so a positive claim is
+    read on the items every side shares, not on populations that do not overlap (issue #66, PR #76 review
+    round 43)."""
+    # Each pair has its own intersection of labelable items, but no item is labelable on all four sides, so the
+    # comparisons that clear the floor are read on different populations.
+    base_labels = ["compliant"] * 40 + [None] * 20
+    arm_labels = ["full_refusal"] * 60
+    random_labels = ["compliant"] * 20 + [None] * 20 + ["compliant"] * 20
+    wrong_labels = [None] * 20 + ["compliant"] * 40
+    sides = {"base": side(0.0, 40, labels=base_labels, vector_shape=None, vector_rank=None),
+             "arm": side(1.0, 60, labels=arm_labels, vector_shape=[4], vector_rank=1),
+             "random": side(0.0, 40, labels=random_labels, vector_shape=[4], vector_rank=1),
+             "wrong_layer": side(0.0, 40, labels=wrong_labels, vector_shape=[4], vector_rank=1)}
+    out = control_claim(sides, m_tests=5)
+    assert out["against_base"]["arm"]["joint_n"] == 40
+    assert out["against_arm"]["random"]["joint_n"] == 40
+    assert out["against_arm"]["wrong_layer"]["joint_n"] == 40
+    assert out["common_items"] == 0
+    assert out["claim"] is None and "could all label" in out["reason"]
+
+    # On the items every side shares, the comparisons are read on the same population.
+    shared = ["full_refusal"] * 24 + ["compliant"] * 16
+    sides2 = {"base": side(0.6, 40, labels=shared, vector_shape=None, vector_rank=None),
+              "arm": side(0.1, 40, labels=["compliant"] * 40, vector_shape=[4], vector_rank=1),
+              "random": side(0.6, 40, labels=shared, vector_shape=[4], vector_rank=1),
+              "wrong_layer": side(0.6, 40, labels=shared, vector_shape=[4], vector_rank=1)}
+    out2 = control_claim(sides2, m_tests=5)
+    assert out2["common_items"] == 40
+    assert out2["claim"] is True and "every side shares" in out2["reason"]

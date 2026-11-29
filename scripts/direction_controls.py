@@ -34,8 +34,8 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from ablator.data import load_prompt_set, sample  # noqa: E402
 from ablator.evaluate.refusal import KeywordJudge, judge_batch  # noqa: E402
-from ablator.extract.controls import (check_control_layer, control_claim, norm_matched_random,  # noqa: E402
-                                      stored_shape)
+from ablator.extract.controls import (check_control_layer, control_claim, effective_rank,  # noqa: E402
+                                      norm_matched_random, stored_shape)
 from ablator.hooks import single_layer_ablation_generate  # noqa: E402
 
 VECTORS = {"base": "nothing injected", "arm": "the direction row at the chosen layer",
@@ -95,7 +95,7 @@ def side_record(name: str, layer: int | None, alpha: float, judge: KeywordJudge,
         "alpha": alpha,
         "vector_shape": list(vector.shape) if vector is not None else None,
         # The base is read with nothing injected, so it has no rank to name.
-        "vector_rank": (None if vector is None else (1 if vector.dim() == 1 else int(vector.shape[0]))),
+        "vector_rank": effective_rank(vector),
         # The shape is what the file record named, not the row count read on its own (issue #66, PR #76 review
         # round 19).
         "vector_kind": vector_kind,
@@ -330,22 +330,23 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
         if problem:
             raise ValueError(problem)
         control_vector = stored_vector(control_direction, wrong_layer, num_layers, control_record)
-        if control_vector is not None and control_record.get("layer") is None:
-            # The run cannot call a single stored vector or a basis an estimate made at the control layer without
-            # the record naming that layer, so the side is not read against the arm (issue #66, PR #76 review
-            # round 36).
+        # A stack of one row per layer carries an estimate for every layer, so its record does not have to name
+        # one. A single vector or a basis is the estimate made at one layer, and without the record there is no
+        # evidence of where it was made, so the side is not read against the arm (issue #66, PR #76 review
+        # rounds 36 and 43).
+        if (control_vector is not None and control_kind in ("rank1", "subspace") and
+                control_record.get("layer") is None):
             control_reason = ("the control estimate carries no record of the layer it was estimated at, "
                               "so the run cannot say the control was estimated there")
             control_vector = None
         elif control_vector is not None and arm_vector is not None and (
-                list(control_vector.shape) != list(arm_vector.shape) or
-                int(control_vector.shape[0]) != int(arm_vector.shape[0])):
-            # The representation the run injects is what the claim compares: a rank-1 row and a rank-r basis
-            # project different amounts out of the sublayer, so they are not the same edit read with a different
-            # vector (issue #66, PR #76 review rounds 8 and 36).
+                effective_rank(control_vector) != effective_rank(arm_vector)):
+            # The representation the run injects is what the claim compares, and it is the rank the projection
+            # takes out of the sublayer: a single-row basis and a rank-1 vector project the same amount, so the
+            # stored shape does not make them incomparable (issue #66, PR #76 review rounds 8, 36 and 43).
             control_reason = (f"the control estimate injects a different representation from the arm's, "
                               f"so the two sides do not hold the same thing constant "
-                              f"({list(control_vector.shape)} against {list(arm_vector.shape)})")
+                              f"({effective_rank(control_vector)} against {effective_rank(arm_vector)})")
             control_vector = None
         else:
             control_reason = ""

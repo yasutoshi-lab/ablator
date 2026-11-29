@@ -51,8 +51,9 @@ COMPARABLE_FIELDS = (("judge_scope", "the scope"), ("generation_budget", "the ge
                      # round 19). The claim compares the representation the run injects, not the storage format
                      # the file was written in: a row of a per-layer stack and a separately stored rank-1 vector
                      # inject the same representation, so their comparison is read even though the files record
-                     # different shapes (issue #66, PR #76 review round 36).
-                     ("vector_shape", "the vector shape"),
+                     # different shapes (issue #66, PR #76 review round 36). A single-row basis and a rank-1
+                     # vector apply the same projection, so the comparison is read on the effective rank rather
+                     # than on the stored shape (issue #66, PR #76 review round 43).
                      ("vector_rank", "the representation the run injects"))
 
 
@@ -306,6 +307,39 @@ def _compare(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: f
     return entry
 
 
+def effective_rank(vector: torch.Tensor | None) -> int | None:
+    """The number of directions the hook projects out, which is the representation the run injects (issue #66,
+    PR #76 review round 43).
+
+    A single-row basis applies the same rank-1 projection as a rank-1 vector, so two sides read from different
+    storage formats are comparable when their effective ranks agree. The stored shape alone would call them
+    different and leave a valid control unable to support the claim.
+    """
+    if vector is None:
+        return None
+    return 1 if vector.dim() == 1 or int(vector.shape[0]) == 1 else int(vector.shape[0])
+
+
+def common_items(sides: dict[str, dict[str, Any]]) -> int | None:
+    """The items every measured side could label, which is the population the joint claim reads on (issue #66,
+    PR #76 review round 43).
+
+    Each pairwise comparison uses the items the two sides in that pair could label. When answer segments are
+    missing on different sides, those intersections are different populations, so an arm-versus-base effect and
+    an arm-versus-control separation can both clear the floor without a single prompt being judged on all sides.
+    A positive claim is read on the intersection every side shares, and stays undecided when that intersection
+    is below the minimum the record can decide on.
+    """
+    lists = [side.get("labels") for side in sides.values() if side.get("labels")]
+    if not lists:
+        return None
+    shared = 0
+    for index in range(min(len(labels) for labels in lists)):
+        if all(labels[index] is not None for labels in lists):
+            shared += 1
+    return shared
+
+
 def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float = 0.05) -> dict[str, Any]:
     """What the run can claim about the direction, given the controls it measured (issue #66).
 
@@ -316,8 +350,9 @@ def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float =
     vector or the place it is injected at. A control the sample cannot separate from the arm leaves the claim
     undecided: an effect just under the floor is not evidence that the control had no effect.
     """
-    out = {"m_tests": m_tests, "alpha": alpha, "against_base": {}, "against_arm": {},
-           "claim": None, "reason": ""}
+    shared = common_items(sides)
+    out = {"m_tests": m_tests, "alpha": alpha, "common_items": shared,
+           "against_base": {}, "against_arm": {}, "claim": None, "reason": ""}
     base = sides.get(BASE_SIDE) or {}
     if not _usable(base):
         out["reason"] = "the base side produced no rate, so the claim cannot be decided"
@@ -419,8 +454,15 @@ def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float =
                          "direction")
         return out
 
+    if shared is not None and shared < MIN_DECIDABLE_N:
+        out["claim"] = None
+        out["reason"] = (f"the sides share {shared} items they could all label, below the minimum of "
+                         f"{MIN_DECIDABLE_N} the record can decide on, so the comparisons that clear the floor "
+                         "are read on different populations, and the run cannot claim a joint effect")
+        return out
+
     out["claim"] = True
-    out["reason"] = ("the arm clears the corrected floor against the base, and the arm is separated from every "
-                     "control by a movement that also clears the floor, so the effect is read as the direction "
-                     "itself")
+    out["reason"] = ("the arm clears the corrected floor against the base, the arm is separated from every "
+                     f"control by a movement that also clears the floor, and the comparisons the claim reads are "
+                     f"on the {shared} items every side shares, so the effect is read as the direction itself")
     return out
