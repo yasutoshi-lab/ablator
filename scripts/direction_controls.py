@@ -234,6 +234,11 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
     estimate at the control layer, in the same shape. A control of another rank projects a different amount out
     of the sublayer, so it does not hold the same thing constant as the arm, and the side is recorded as
     unmeasured rather than read against it (issue #66, PR #76 review rounds 7 and 8).
+
+    A file whose shape fits neither the recorded rank nor one row per layer has no layer to read it at, so the
+    record refuses it before any side is generated, rather than reporting a control side the claim cannot read
+    (issue #66, PR #76 review round 15). The same rule is what `resolve_control_layer` reads before the run
+    starts generating, so the refusal and the record cannot disagree.
     """
     if generate is None:
         def generate(prompts, vector, row, alpha_value):
@@ -243,6 +248,9 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
                                                   alpha=alpha_value, max_new_tokens=budget, normalize=False)
 
     arm_shape = stored_shape(direction, num_layers, rank)
+    problem = unnamed_shape(arm_shape, row_count(direction), num_layers, rank, "the direction file")
+    if problem:
+        raise ValueError(problem)
     arm_vector = stored_vector(direction, layer, num_layers, rank)
     if control_direction is None:
         control_shape = arm_shape if arm_vector is not None else None
@@ -252,6 +260,10 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
                           if control_vector is None else "")
     else:
         control_shape = stored_shape(control_direction, num_layers, control_rank)
+        problem = unnamed_shape(control_shape, row_count(control_direction), num_layers, control_rank,
+                                "the control estimate")
+        if problem:
+            raise ValueError(problem)
         control_vector = stored_vector(control_direction, wrong_layer, num_layers, control_rank)
         if (control_vector is not None and arm_vector is not None and
                 list(control_vector.shape) != list(arm_vector.shape)):

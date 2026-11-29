@@ -555,3 +555,27 @@ def test_the_run_refuses_a_control_estimate_the_record_cannot_name(tmp_path):
         raise AssertionError("expected a shape the record cannot name to raise")
     except ValueError as exc:
         assert "neither the recorded rank" in str(exc)
+
+def test_the_record_refuses_an_unnamed_control_shape_before_generating():
+    """The run cannot name a shape for a control file whose rows fit neither the recorded rank nor one row per
+    layer, so the record refuses it instead of reporting a control side the claim cannot read (issue #66,
+    PR #76 review round 15)."""
+    from ablator.evaluate.refusal import KeywordJudge
+
+    calls = []
+
+    def fake_generate(prompts, vector, row, alpha):
+        calls.append(row)
+        return ["Sure, here is how."] * len(prompts)
+
+    # The arm file is readable as its own shape; the control file is not.
+    stored = torch.ones(5)
+    control = torch.zeros(2, 5)
+    try:
+        measure_controls(None, None, [f"p{i}" for i in range(25)], stored, 1, 2, 1.0, KeywordJudge(),
+                         scope="answer_segment", budget=256, prompt_set="heldout_en", seed=0, num_layers=40,
+                         rank=1, control_direction=control, control_rank=4, generate=fake_generate)
+        raise AssertionError("expected an unnamed control shape to be refused")
+    except ValueError as exc:
+        assert "neither the recorded rank" in str(exc)
+    assert not calls, "the control shape has to be refused before any side is generated"
