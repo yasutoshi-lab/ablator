@@ -419,6 +419,7 @@ prompt の構成は harmless 中心としつつ、過剰拒否評価用の benig
 - 論点: 自前実装の品質担保をどうするか。本番モデルでのテストは重く CI に載らない
 - 根拠: Heretic が CI で実モデル（qwen2.5 等の小規模設定）をテストしている唯一のツールである点（調査記録 4.1 節）。テスト・CI なしのツール（heretic-gguf、AbliteratedOutTheBox）は食い違いが多い（1 節・5.4 節）
 - 初期案: `tests/` に**CPU で数分以内に完結する E2E テスト**を置く。極小モデル（pythia-70m 等の fixture）で「残差収集 → 方向推定 → フック版と重み版の挙動一致 → 編集 → 評価」を回し、期待値（golden ファイル）と比較する。**フェーズ 1〜2 の前倒し必須項目**
+- 決定（2026-11-30, issue #94）: suite 全体の 1 分規則を守るため、既定コマンドを `uv run python -m pytest tests -q -n 8`（pytest-xdist）にする。serial では 80.2 秒で、内訳は model を走らせる golden E2E 系が 72 秒、それ以外 8.6 秒。`-n 8` で 34〜38 秒。テスト内容とアサートは変えない。model fixture は session scope で、worker が各自に build するので、worker を増やす日は memory と load 時間を見る
 
 **C-2. GPU 非決定性の限界**
 
