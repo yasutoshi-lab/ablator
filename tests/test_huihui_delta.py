@@ -785,7 +785,8 @@ def test_two_rows_pointing_the_same_way_are_one_direction(tmp_path):
     # two rows that name it are one direction on the orthonormal set.
     assert out["per_component_energy_share"] == {"component_0": 0.0, "component_1": 0.0}
     assert out["energy_in_our_basis"] == 0.0
-    assert out["components_only_on_huihui"] == ["component_0", "component_1"]
+    # The two rows name one direction, so the huihui side is read once on the orthonormal set.
+    assert out["components_only_on_huihui"] == ["component_0"]
     assert out["family_explained_without_control"] == 1.0
     assert out["component_to_orthonormal"] == {"component_0": "orthonormal_0", "component_1": "orthonormal_0"}
 
@@ -794,7 +795,8 @@ def test_two_rows_pointing_the_same_way_are_one_direction(tmp_path):
     out2 = control_reading(key, tmp_path / "control", {key: "model.safetensors"}, base, outer(0, [1.0, 0.0, 0.0]),
                            basis, HIDDEN, EPS, 0.01)
     assert out2["energy_in_our_basis"] == 1.0
-    assert out2["components_shared_with_huihui"] == ["component_0", "component_1"]
+    # Both rows name the same direction, so the shared direction is named once (issue #71).
+    assert out2["components_shared_with_huihui"] == ["component_0"]
     assert out2["family_explained_without_control"] == 0.0
 
 def test_the_mapping_names_the_orthonormal_vector_not_the_row(tmp_path):
@@ -846,8 +848,9 @@ def test_a_dependent_row_is_read_as_the_direction_it_lies_in(tmp_path):
                           0.01)
     assert out["component_to_orthonormal"] == {"component_0": "orthonormal_0", "component_1": "orthonormal_1",
                                               "component_2": "orthonormal_0"}
+    # The record names the direction once, by the row that first produced it.
     assert out["components_shared_with_huihui"] == ["component_1"]
-    assert out["components_only_on_huihui"] == ["component_0", "component_2"]
+    assert out["components_only_on_huihui"] == ["component_0"]
     assert out["family_explained_without_control"] == 0.5
 
 
@@ -877,3 +880,22 @@ def test_an_unindexed_directory_with_two_files_is_not_read_by_name_order(tmp_pat
     only.mkdir(parents=True, exist_ok=True)
     save_file({key: torch.eye(HIDDEN, dtype=torch.float64)}, only / "model.safetensors")
     assert weight_map(only) == {key: "model.safetensors"}
+
+def test_huihui_share_is_read_on_the_span_not_on_the_rows(tmp_path):
+    """The aggregate share is the energy inside the span. Two rows that point the same way are one direction, so
+    the share cannot read as 2.0 while the control reading reports 1.0 for the same span (issue #71)."""
+    key = "model.language_model.layers.0.q_proj.weight"
+    row = torch.eye(HIDDEN, dtype=torch.float64)
+    basis = torch.stack([row[0], row[0]])
+    base = torch.zeros(HIDDEN, HIDDEN, dtype=torch.float64)
+    write(tmp_path / "base", {key: base})
+    write(tmp_path / "huihui", {key: outer(0, [1.0, 0.0, 0.0])})
+    write(tmp_path / "control", {key: base.clone()})
+    direction = tmp_path / "direction.safetensors"
+    save_file({"direction": basis}, direction)
+
+    out = run_main(tmp_path / "base", tmp_path / "huihui", tmp_path / "control", direction, tmp_path / "out.json")
+    row_out = out["rows"][0]
+    assert row_out["per_component_energy_share"] == {"component_0": 1.0, "component_1": 1.0}
+    assert row_out["delta_energy_in_our_basis"] == 1.0
+    assert out["mean_delta_energy_in_our_basis"] == 1.0

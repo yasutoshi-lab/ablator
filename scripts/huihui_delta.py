@@ -87,7 +87,8 @@ def weight_map(d: Path) -> dict[str, str]:
                          "chosen from the name alone")
     with safe_open(d / chosen, framework="pt") as f:
         # `f` is a safetensors file, not a dict, so the keys come from its method (issue #71).
-        return {key: chosen for key in f.keys()}  # noqa: SIM118
+        # `f` is a safetensors file, not a dict, so the keys come from its method (issue #71).
+        return {key: chosen for key in f.keys()}  # noqa: SIM118  # noqa: SIM118
 
 
 def component_shares(mat: torch.Tensor, basis: torch.Tensor, energy: float) -> dict[str, float]:
@@ -175,14 +176,20 @@ def control_reading(key: str, control_dir: Path | None, control_map: dict, base_
     energy = float(delta.pow(2).sum())
     mat = delta if delta.shape[0] == hidden else delta.T
 
+    def ortho_shares(matrix: torch.Tensor) -> list:
+        """The share of each orthonormal direction on one delta."""
+        e = float(matrix.pow(2).sum())
+        if e <= 0:
+            return [0.0] * len(vectors)
+        return [float((v @ matrix).pow(2).sum()) / e for v in vectors]
+
     def shares(matrix: torch.Tensor) -> tuple[dict, list]:
         """The share of each named component, and of each orthonormal direction, on one delta."""
         e = float(matrix.pow(2).sum())
         if e <= 0:
             return {name: 0.0 for name in names}, [0.0] * len(vectors)
         raw = {name: float((basis[i] @ matrix).pow(2).sum()) / e for i, name in enumerate(names)}
-        orth = [float((v @ matrix).pow(2).sum()) / e for v in vectors]
-        return raw, orth
+        return raw, ortho_shares(matrix)
 
     # The record rounds the norm, so the change test keeps the unrounded energy: an aggregate that read the
     # rounded value could count a row named as no change as a change (issue #71). A delta at or below the
@@ -190,28 +197,34 @@ def control_reading(key: str, control_dir: Path | None, control_map: dict, base_
     # change while still sharing a component with it.
     changed = energy > eps ** 2
     cshare, corth = shares(mat) if changed else ({name: 0.0 for name in names}, [0.0] * len(vectors))
-    hshare, horth = shares(huihui_mat) if huihui_mat is not None else (
-        {name: 0.0 for name in names}, [0.0] * len(vectors))
+    # huihui's per-component view is written by the caller from its own rows; the classification here reads only
+    # the orthonormal shares, so the raw view on this side is not used (issue #71).
+    horth = ortho_shares(huihui_mat) if huihui_mat is not None else [0.0] * len(vectors)
 
     out = {"status": "measured", "delta_norm": round(energy ** 0.5, 6)}
     out["changed"] = changed
     out["per_component_energy_share"] = {name: round(value, 4) for name, value in cshare.items()}
     out["energy_in_our_basis"] = round(sum(corth), 4)
     out["component_to_orthonormal"] = {name: f"orthonormal_{j}" for name, j in zip(names, origin)}
-    out["components_shared_with_huihui"] = [name for name in names
-                                            if hshare[name] > NUMERICAL_ZERO_SHARE and
-                                            cshare[name] > NUMERICAL_ZERO_SHARE]
-    out["components_only_on_huihui"] = [name for name in names
-                                        if hshare[name] > NUMERICAL_ZERO_SHARE and
-                                        cshare[name] <= NUMERICAL_ZERO_SHARE]
-    out["components_only_on_the_control_side"] = [name for name in names
-                                                  if cshare[name] > NUMERICAL_ZERO_SHARE and
-                                                  hshare[name] <= NUMERICAL_ZERO_SHARE]
-
-    # The part the family can explain without the control is the span energy of the directions only huihui shows,
-    # read on the orthonormal set so an overlapping direction is not counted twice (issue #71).
-    only_huihui_vectors = {origin[i] for i, name in enumerate(names) if name in out["components_only_on_huihui"]}
-    out["_distinguished"] = sum(horth[j] for j in only_huihui_vectors)
+    # The classification reads the orthonormal directions, not the raw rows: a row that only overlaps the span
+    # shares no direction with another row, and classifying its raw projection would move energy between the
+    # shared side and the huihui side for deltas that are orthogonal to each other (issue #71). The name the
+    # record uses is the row that first produced the direction.
+    name_of = {}
+    for i, j in enumerate(origin):
+        name_of.setdefault(j, names[i])
+    shared_vectors = [j for j in range(len(vectors)) if horth[j] > NUMERICAL_ZERO_SHARE and
+                      corth[j] > NUMERICAL_ZERO_SHARE]
+    huihui_vectors = [j for j in range(len(vectors)) if horth[j] > NUMERICAL_ZERO_SHARE and
+                      corth[j] <= NUMERICAL_ZERO_SHARE]
+    control_vectors = [j for j in range(len(vectors)) if corth[j] > NUMERICAL_ZERO_SHARE and
+                       horth[j] <= NUMERICAL_ZERO_SHARE]
+    out["components_shared_with_huihui"] = [name_of[j] for j in shared_vectors]
+    out["components_only_on_huihui"] = [name_of[j] for j in huihui_vectors]
+    out["components_only_on_the_control_side"] = [name_of[j] for j in control_vectors]
+    # The part the family can explain without the control is the span energy of the directions only huihui
+    # shows, read on the orthonormal set so an overlapping direction is not counted twice (issue #71).
+    out["_distinguished"] = sum(horth[j] for j in huihui_vectors)
     out["family_explained_without_control"] = round(out["_distinguished"], 4)
 
     if not out["changed"]:
@@ -448,13 +461,11 @@ def main() -> int:
         # Orient so the residual axis is dim 0: the projection removal acts on that axis.
         mat = delta if delta.shape[0] == hidden else delta.T
         entry["orientation"] = "same" if delta.shape[0] == hidden else "reversed"
-        in_span = 0.0
-        share = {}
-        for i in range(basis.shape[0]):
-            proj = basis[i] @ mat
-            e = float(proj.pow(2).sum())
-            share[f"component_{i}"] = e / energy
-            in_span += e
+        # The share the aggregate reads is the energy in the span, not the sum of the rows' own projections:
+        # two rows that point the same way are one direction (issue #71).
+        vectors, _ = orthonormal_basis(basis)
+        share = {f"component_{i}": float((basis[i] @ mat).pow(2).sum()) / energy for i in range(basis.shape[0])}
+        in_span = sum(float((v @ mat).pow(2).sum()) for v in vectors)
         entry["delta_energy_in_our_basis"] = round(in_span / energy, 4)
         entry["_basis_share"] = in_span / energy
         # The classification in the control reading uses the unrounded shares, so the record rounds here only.
