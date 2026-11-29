@@ -52,9 +52,11 @@ COMPARABLE_FIELDS = (("judge_scope", "the scope"), ("generation_budget", "the ge
                      # the file was written in: a row of a per-layer stack and a separately stored rank-1 vector
                      # inject the same representation, so their comparison is read even though the files record
                      # different shapes (issue #66, PR #76 review round 36). A single-row basis and a rank-1
-                     # vector apply the same projection, so the comparison is read on the effective rank rather
-                     # than on the stored shape (issue #66, PR #76 review round 43).
-                     ("vector_rank", "the representation the run injects"))
+                     # vector apply the same projection, so the comparison is read on the effective rank and
+                     # the canonicalised shape the hook applies, not on the stored shape (issue #66, PR #76
+                     # review rounds 43 and 45).
+                     ("vector_shape", "the representation the run injects"),
+                     ("vector_rank", "the number of directions the run projects out"))
 
 
 def norm_matched_random(row: torch.Tensor, seed: int = 0) -> torch.Tensor:
@@ -305,6 +307,23 @@ def _compare(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: f
     entry["reason"] = ("the movement clears the corrected floor" if entry["decidable"]
                        else "the movement is inside the corrected floor, so the sample cannot decide it")
     return entry
+
+
+def effective_shape(vector: torch.Tensor | None) -> list | None:
+    """The shape the hook applies, canonicalised so two storage formats that project the same amount read as
+    the same representation (issue #66, PR #76 review round 45).
+
+    A single-row basis and a rank-1 vector both apply the rank-1 projection, so the stored shape must not make
+    them incomparable. The record still names the shape it read, and that provenance is recorded separately from
+    the representation the run injects.
+    """
+    if vector is None:
+        return None
+    if vector.dim() == 1:
+        return [int(vector.shape[0])]
+    if int(vector.shape[0]) == 1:
+        return [int(vector.shape[1])]
+    return [int(vector.shape[0]), int(vector.shape[1])]
 
 
 def effective_rank(vector: torch.Tensor | None) -> int | None:

@@ -35,7 +35,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from ablator.data import load_prompt_set, sample  # noqa: E402
 from ablator.evaluate.refusal import KeywordJudge, judge_batch  # noqa: E402
 from ablator.extract.controls import (check_control_layer, control_claim, effective_rank,  # noqa: E402
-                                      norm_matched_random, stored_shape)
+                                      effective_shape, norm_matched_random, stored_shape)
 from ablator.hooks import single_layer_ablation_generate  # noqa: E402
 
 VECTORS = {"base": "nothing injected", "arm": "the direction row at the chosen layer",
@@ -93,7 +93,9 @@ def side_record(name: str, layer: int | None, alpha: float, judge: KeywordJudge,
         "vector": VECTORS[name],
         "layer": layer,
         "alpha": alpha,
-        "vector_shape": list(vector.shape) if vector is not None else None,
+        # The shape the hook applies, canonicalised: the record's own shape is named separately as provenance
+        # (issue #66, PR #76 review round 45).
+        "vector_shape": effective_shape(vector),
         # The base is read with nothing injected, so it has no rank to name.
         "vector_rank": effective_rank(vector),
         # The shape is what the file record named, not the row count read on its own (issue #66, PR #76 review

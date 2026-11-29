@@ -1014,3 +1014,22 @@ def test_the_claim_needs_the_items_every_side_could_label():
     out2 = control_claim(sides2, m_tests=5)
     assert out2["common_items"] == 40
     assert out2["claim"] is True and "every side shares" in out2["reason"]
+
+def test_the_claim_can_read_two_formats_that_inject_the_same_representation():
+    """A single-row basis and a rank-1 vector apply the same projection, so the claim reads their comparison on
+    the representation the run injects, and reports the mismatch only when the projections differ (issue #66,
+    PR #76 review round 45)."""
+    from ablator.extract.controls import effective_shape
+
+    assert effective_shape(torch.zeros(1, 4)) == [4]
+    assert effective_shape(torch.ones(4)) == [4]
+    assert effective_shape(torch.zeros(2, 4)) == [2, 4]
+
+    sides = {"base": side(0.02, 1000, labels=labelled(0.02, 1000), vector_shape=None, vector_rank=None),
+            "arm": side(0.10, 1000, labels=labelled(0.10, 1000), vector_shape=[4], vector_rank=1),
+            "random": side(0.03, 1000, labels=labelled(0.03, 1000), vector_shape=[4], vector_rank=1),
+            "wrong_layer": side(0.02, 1000, labels=labelled(0.02, 1000), vector_shape=[2, 4], vector_rank=2)}
+    out = control_claim(sides, m_tests=5)
+    assert out["against_arm"]["random"]["decidable"] is True
+    assert "the representation the run injects" in out["against_arm"]["wrong_layer"]["reason"]
+    assert out["claim"] is None
