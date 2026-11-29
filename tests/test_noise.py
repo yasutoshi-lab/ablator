@@ -427,8 +427,10 @@ def test_a_repeat_scored_under_different_budgets_is_not_one_measurement(tmp_path
     # The runner named the seed it read under, so the decision has to name the same one.
     # The per-item path names what the harness record named; it read no prompt set, so the decision names none
     # either (issue #68, PR #80 review round 10).
-    same = {"model": "M1", "tasks": ["gsm8k"], "seed": 0, "greedy": True, "generation_budget": 256,
-            "decoding": {"do_sample": False}, "names": [str(i) for i in range(20)]}
+    # The harness record names the backend it ran through, so the decision has to name it too.
+    same = {"model": "M1", "model_backend": "M1", "tasks": ["gsm8k"], "seed": 0, "greedy": True,
+            "generation_budget": 256, "decoding": {"do_sample": False},
+            "names": [str(i) for i in range(20)]}
     assert null_repeat_record(str(out), "gsm8k", same)["status"] == "measured"
     # A decision that names a budget the repeat did not read under is not served by that record.
     assert null_repeat_record(str(out), "gsm8k", dict(same, generation_budget=1024))["status"] == "unmeasured"
@@ -631,7 +633,7 @@ def test_the_control_run_defers_the_sample_check_to_the_comparison(tmp_path):
     # The names follow the labels: the shared items, not the first 21 prompts of the sample.
     assert joint == [names[0]] + names[20:]
     blocked = out["on_common"]["against_base"]["arm"]["noise_repeat"]
-    assert blocked["status"] == "unmeasured" and "not the same items" in blocked["reason"]
+    assert blocked["status"] == "unmeasured" and "in a different order" in blocked["reason"]
     # The comparison reads against the sampling floor alone, and says the sample check is what failed.
     arm_entry = out["on_common"]["against_base"]["arm"]
     assert arm_entry["decision_floor_pp"] == arm_entry["floor_pp"]
@@ -838,3 +840,54 @@ def test_the_benchmark_repeat_measures_the_filter_the_decision_reads(tmp_path):
     # The decision reads flexible-extract, so the repeat measured a one-item difference on that filter.
     assert row["status"] == "measured" and row["n"] == 1
     assert row["disagreements"] == 1 and row["movement_pp"] == -100.0
+
+
+def test_a_generation_repeat_read_the_items_in_the_order_it_batched_them(tmp_path):
+    """Batched generation groups prompts as they arrive, so the batch composition and the padding the model saw
+    are part of what the repeat measured. The same items in another order are not the same read. A judge-only
+    repeat does not read the items in batches, so the set is enough there (issue #68, PR #80 review round 13)."""
+    from ablator.evaluate.noise import sample_mismatch
+
+    names = [f"p{i}" for i in range(6)]
+    generation = {"scope": "answer_segment", "status": "measured", "noise_floor_pp": 0.0,
+                  "pairing": {"paired_by": "prompt", "items": 6, "names": names,
+                              "measured": "generation and judge"}}
+    assert sample_mismatch(generation, {"names": names}) == []
+    assert "different order" in sample_mismatch(generation, {"names": [names[1]] + names[:1] + names[2:]})[0]
+
+    # The judge path may only move the judgement, so the generations behind it have to be shown the same; here
+    # they are, so the only thing that can fail is the order the items were read in.
+    judge_only = dict(generation, pairing=dict(generation["pairing"], measured="judge",
+                                                generations_matched=True))
+    reordered = [names[3], names[4], names[0], names[1], names[2], names[5]]
+    assert sample_mismatch(judge_only, {"names": reordered}) == []
+
+    path = tmp_path / "noise.json"
+    path.write_text(json.dumps({"mode": "null_repeat", "rows": [generation]}), encoding="utf-8")
+    assert null_repeat_record(str(path), "answer_segment", {"names": reordered})["status"] == "unmeasured"
+    path.write_text(json.dumps({"mode": "null_repeat", "rows": [judge_only]}), encoding="utf-8")
+    assert null_repeat_record(str(path), "answer_segment", {"names": reordered})["status"] == "measured"
+
+
+def test_the_backend_is_part_of_the_harness_the_repeat_was_measured_on(tmp_path):
+    """Two runs can read the same checkpoint through different harness backends. The backend changes what the
+    run generated and scored, so a repeat measured on one is not the other's noise
+    (issue #68, PR #80 review round 13)."""
+    from ablator.evaluate.noise import task_repeat
+
+    conditions = {"model": "Qwen/Qwen3.8-27B", "model_backend": "hf", "tasks": ["gsm8k"], "seed": 0,
+                  "generation_budget": 256, "greedy": True, "decoding": {"do_sample": False}}
+    row = task_repeat("gsm8k", {0: True, 1: False, 2: False}, {0: True, 1: True, 2: False}, conditions)
+    path = tmp_path / "noise.json"
+    path.write_text(json.dumps({"mode": "null_repeat", "rows": [row]}), encoding="utf-8")
+    run = dict(conditions, model_backend="vllm", names=["0", "1", "2"])
+    read = null_repeat_record(str(path), "gsm8k", run)
+    assert read["status"] == "unmeasured" and "model_backend (hf against vllm)" in read["reason"]
+
+    # The same backend is not a disagreement. A backend only one side names is not established either, so the
+    # run that cannot name its own backend still reads the repeat as not its noise.
+    assert null_repeat_record(str(path), "gsm8k", dict(run, model_backend="hf"))["status"] == "measured"
+    unnamed = {key: value for key, value in run.items() if key != "model_backend"}
+    read = null_repeat_record(str(path), "gsm8k", unnamed)
+    assert read["status"] == "unmeasured" and "named by the record but not by the run" in read["reason"]
+

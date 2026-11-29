@@ -31,8 +31,8 @@ from ..evaluate.stats import two_proportion_floor
 SCOPE_NAMES = {"segment": "answer_segment", "whole": "whole_text"}
 # What a null repeat has to share with the run that reads it. A field the record does not name is not compared,
 # so a record that names nothing cannot be called compatible with a run that names conditions.
-CONDITION_FIELDS = ("model", "set", "tasks", "seed", "generation_budget", "generation_batch_size", "greedy",
-                    "judge", "decoding")
+CONDITION_FIELDS = ("model", "model_backend", "set", "tasks", "seed", "generation_budget",
+                    "generation_batch_size", "greedy", "judge", "decoding")
 # Two counts that turn into the same number of percentage points can land on different floats depending on the
 # order the multiply and the divide take (issue #68, PR #80 review round 11). The comparison keeps a tolerance of
 # its own so a movement equal to the repeat's difference is not called a difference by a last-bit drift.
@@ -130,9 +130,9 @@ def task_repeat(task: str, first: dict[int, bool], second: dict[int, bool],
 def conditions_mismatch(record: dict[str, Any], run: dict[str, Any]) -> list[str]:
     """What the record's repeat was not read under, against the run that reads it (issue #68).
 
-    A noise floor is a property of the harness that produced it. A repeat measured on another model, set, seed,
-    budget, batch, decoding or judge cannot stand in for this run's noise, so the run reads it as unmeasured and
-    names the field that disagreed. A field the record leaves out is not a field the run can call compatible, so
+    A noise floor is a property of the harness that produced it, including the backend it ran through. A repeat
+    measured on another model, set, seed, budget, batch, decoding or judge cannot stand in for this run's noise,
+    so the run reads it as unmeasured and names the field that disagreed. A field the record leaves out is not a field the run can call compatible, so
     a record that names nothing, or a run that names no conditions, cannot establish compatibility and is read as
     unmeasured (issue #68, PR #80 review round 2).
     """
@@ -276,6 +276,14 @@ def sample_mismatch(record: dict[str, Any], run: dict[str, Any]) -> list[str]:
     if recorded is None or running is None:
         side = "the record names no items it read" if recorded is None else "the run names no items it reads"
         return [f"the sample cannot be established: {side}"]
+    measured = (record.get("pairing") or {}).get("measured") or ""
+    if "generation" in measured:
+        # Batched generation groups the prompts as they arrive, so the batch composition and the padding the
+        # model saw are part of the measurement. The same items in another order are not the same read
+        # (issue #68, PR #80 review round 13).
+        if list(recorded) != list(running):
+            return [(f"the repeat read {len(recorded)} items in a different order than this run reads them")]
+        return []
     if set(recorded) != set(running):
         return [(f"the repeat measured {len(set(recorded))} items and this run reads "
                  f"{len(set(running))} items, which are not the same items")]
