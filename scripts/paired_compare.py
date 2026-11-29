@@ -19,7 +19,7 @@ Usage (harness per-item logs):
 Usage (labels already saved by compare_arms.py --save-responses, so the paired test can be
 re-derived from generations on disk without regenerating):
   python -I scripts/paired_compare.py --responses reports/responses/Qwen3.8-27B \
-      --a ours --b ours_selflayer_b256 --set heldout --scope both
+      --a ours --b ours_selflayer_b256 --set heldout --prompt-set heldout_en_standard_n1000 --scope both
 
 Decision rule (issue #12): a difference is called a difference when the two-sided exact
 p < 0.05 / m, where m is the number of tests in the run (one per arm x task). The uncorrected
@@ -134,6 +134,11 @@ def run_labels(args, rules: dict) -> None:
     arms disagree, same as the harness mode. The judging scope is reported per scope because
     the two rules (docs/proposal.md A-6) can disagree on the same generation.
     """
+    # `--set` is the label in the response file name; the null repeat names the prompt set the generations were
+    # built from, and the two can differ: the file is `base__heldout.jsonl` while the repeat names
+    # `heldout_en_standard_n1000`. The condition the lookup is handed is the set identity, not the label.
+    # (issue #68, PR #80 review round 15). Without `--prompt-set` the run can only name the label it read.
+    prompt_set = getattr(args, "prompt_set", None) or args.set
     d = Path(args.responses)
     la, lb = _load_labels(d / f"{args.a}__{args.set}.jsonl"), _load_labels(d / f"{args.b}__{args.set}.jsonl")
     # The order the file lists the generations is the order the harness read them, and batched generation groups
@@ -212,7 +217,7 @@ def run_labels(args, rules: dict) -> None:
             # same conditions, so the run hands the lookup the identity it read the labels under (issue #68,
             # PR #80 review round 3). A field the run cannot name is not called compatible.
             noise = null_repeat_record(getattr(args, "noise_record", None), r["scope"],
-                                       dict(run_conditions(args, r["generation_budget"], set_name=args.set),
+                                       dict(run_conditions(args, r["generation_budget"], set_name=prompt_set),
                                             names=r.get("_read_order") or r.get("_names")))
             r["noise_repeat"] = noise
             decision = difference_decision(r["delta_pp"], r["decidable_after_correction"], noise)
@@ -225,7 +230,9 @@ def run_labels(args, rules: dict) -> None:
         print(json.dumps(r, ensure_ascii=False), flush=True)
     out = Path(args.out) if args.out else Path("reports") / f"paired-labels-{args.a}-{args.b}.json"
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps({"mode": "labels", "set": args.set, "rule": RULE,
+    out.write_text(json.dumps({"mode": "labels", "set": args.set,
+                               "prompt_set": prompt_set if prompt_set != args.set else None,
+                               "rule": RULE,
                                "n_tests": sum(1 for r in rows if "mcnemar_exact_p" in r),
                                "bonferroni_threshold": threshold,
                                "a": args.a, "b": args.b, "rows": rows},
@@ -245,6 +252,10 @@ def main() -> None:
     parser.add_argument("--a", default=None, help="arm name under --responses")
     parser.add_argument("--b", default=None, help="arm name under --responses")
     parser.add_argument("--set", default="heldout", help="set name in the response file name")
+    parser.add_argument("--prompt-set", default=None,
+                        help="the prompt set the saved generations were built from, as the null repeat names "
+                             "it; --set is the label in the file name, so the two are recorded separately "
+                             "(issue #68, PR #80 review round 15)")
     parser.add_argument("--scope", default="both", choices=["whole", "segment", "both"])
     parser.add_argument("--bootstrap-seed", type=int, default=0,
                         help="seed for the bootstrap CI printed next to each delta (issue #12)")

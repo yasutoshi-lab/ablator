@@ -162,17 +162,47 @@ HARNESS_FIELDS = {
 }
 
 
+def harness_record(arm_dir: Path) -> dict:
+    """The harness's own record for one arm's run, wherever the output layout put it (issue #68, PR #80 review
+    round 15).
+
+    `run_lm_eval` points the harness at an output directory, and the harness writes its record as
+    `<output_path>/<model>/lm_eval_results_<timestamp>.json`, so an arm dir that came from the runner carries the
+    record inside its model dir instead of as `results.json`. Older releases write `results.json` in that dir.
+    Both name the settings the run read under, so the reader takes the file that is there.
+    """
+    candidates = [p for p in sorted(Path(arm_dir).rglob("*results*.json")) if p.is_file()]
+    if not candidates:
+        return {}
+    try:
+        return json.loads(candidates[-1].read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def sample_log(arm_dir: Path, task: str) -> Path | None:
+    """The per-item log the harness wrote for one task, wherever the layout put it (issue #68, PR #80 review
+    round 15).
+
+    `--log_samples` writes `samples_<task>_<timestamp>.jsonl` next to the results record, which for the runner is
+    the model dir under the output path. The newest file is the run's own log, so the same arm dir is read the
+    same way by the noise measurement and by the decision that consumes it.
+    """
+    files = [p for p in sorted(Path(arm_dir).rglob(f"samples_{task}_*.jsonl")) if p.is_file()]
+    return files[-1] if files else None
+
+
 def per_item_scores(arm_dir: Path, task: str,
                     field: str | None = None, filter_name: str | None = None) -> dict[int, bool]:
     """doc_id -> correctness for one task's per-item log (`--log_samples`)."""
-    files = sorted(Path(arm_dir).glob(f"samples_{task}_*.jsonl"))
-    if not files:
+    log = sample_log(arm_dir, task)
+    if log is None:
         return {}
     field = field or HARNESS_FIELDS.get(task, (None, None))[0]
     if field is None:
         return {}
     out: dict[int, bool] = {}
-    for line in files[-1].read_text(encoding="utf-8").splitlines():
+    for line in log.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
         rec = json.loads(line)
@@ -252,15 +282,10 @@ def budget_from_results(arm_dir: Path) -> int | None:
     A benchmark rate is a measurement under a budget: under a budget shorter than what the model needs to reach
     its answer, the number measures the truncation. The table records it so two arms read under different
     budgets are not read as one measurement, and so a null repeat can be checked against the run that reads it
-    (issue #68, PR #80 review round 3).
+    (issue #68, PR #80 review round 3). The record is resolved from the output layout, not from one file name
+    (issue #68, PR #80 review round 15).
     """
-    path = Path(arm_dir) / "results.json"
-    if not path.exists():
-        return None
-    try:
-        record = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
+    record = harness_record(arm_dir)
     gen = (record.get("args") or {}).get("gen_kwargs")
     if isinstance(gen, dict):
         return gen.get("max_new_tokens")
@@ -275,12 +300,8 @@ def run_identity(arm_dir: Path) -> dict:
     and the decoding settings are compared as the record carries them: two runs that read the same checkpoint
     under a different temperature or sampling rule are not one measurement read twice.
     """
-    path = Path(arm_dir) / "results.json"
-    if not path.exists():
-        return {}
-    try:
-        record = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    record = harness_record(arm_dir)
+    if not record:
         return {}
     args = record.get("args") or {}
     gen = args.get("gen_kwargs") or {}

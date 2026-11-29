@@ -1009,3 +1009,98 @@ def test_the_labels_path_keeps_the_order_the_prompts_were_generated_in(tmp_path)
     rows = label_rows_for(read_labels(tmp_path / "a__heldout.jsonl"),
                           read_labels(tmp_path / "b__heldout.jsonl"), conditions, "judge")
     assert rows[0]["pairing"]["names"] == order
+
+
+def test_the_noise_reader_finds_the_harness_record_where_the_runner_wrote_it(tmp_path):
+    """The runner points the harness at an output dir, and the harness writes its record and its per-item log
+    under `<output_path>/<model>/`, so an arm dir from the runner carries no `results.json` at the top. The
+    reader has to resolve the layout for both, or the per-item repeat cannot be measured from the repo's own
+    harness runs (issue #68, PR #80 review round 15)."""
+    import importlib
+
+    from ablator.evaluate.capability import HARNESS_FIELDS, budget_from_results, per_item_scores, run_identity
+
+    def write(tag, stamp, flags):
+        arm = tmp_path / tag / "pretrained=Qwen"
+        arm.mkdir(parents=True)
+        record = {"results": {"gsm8k": {"exact_match,flexible-extract": 0.9}},
+                  "args": {"model": "hf", "model_args": "pretrained=Qwen", "seed": 3, "batch_size": 8,
+                           "gen_kwargs": {"max_new_tokens": 256, "do_sample": False}}}
+        (arm / f"lm_eval_results_{stamp}.json").write_text(json.dumps(record), encoding="utf-8")
+        rows = [{"doc_id": i, "exact_match": bool(flag), "filter": "flexible-extract"}
+                for i, flag in enumerate(flags)]
+        (arm / f"samples_gsm8k_{stamp}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows),
+                                                           encoding="utf-8")
+        return str(tmp_path / tag)
+
+    first = write("base", "20261129_0001", [True] * 20)
+    second = write("retest", "20261129_0002", [True] * 19 + [False])
+
+    identity = run_identity(tmp_path / "base")
+    assert identity["model"] == "pretrained=Qwen" and identity["model_backend"] == "hf"
+    assert identity["generation_budget"] == 256 and identity["seed"] == 3
+    assert budget_from_results(tmp_path / "base") == 256
+    assert len(per_item_scores(tmp_path / "base", "gsm8k", *HARNESS_FIELDS["gsm8k"])) == 20
+
+    nr = importlib.import_module("null_repeat")
+
+    import sys
+
+    saved = sys.argv
+    sys.argv = ["null_repeat.py", "--per-item-first", first, "--per-item-second", second,
+                "--tasks", "gsm8k", "--out", str(tmp_path / "noise.json")]
+    nr.main()
+    sys.argv = saved
+
+    out = json.loads((tmp_path / "noise.json").read_text(encoding="utf-8"))
+    row = out["rows"][0]
+    assert row["status"] == "measured" and row["n"] == 20
+    assert row["conditions"]["model_backend"] == "hf"
+    # The same names, read on the layout the runner wrote, answer for a decision on that layout.
+    assert null_repeat_record(str(tmp_path / "noise.json"), "gsm8k",
+                              dict(row["conditions"], names=[str(i) for i in range(20)]))["status"] == "measured"
+
+
+def test_the_labels_path_names_the_prompt_set_separately_from_the_file_label(tmp_path):
+    """`--set` is the label in the response file name, and a null repeat names the prompt set the generations
+    were built from. Passing the label as the condition rejects a repeat read on the same prompts, so the run
+    names the set identity separately (issue #68, PR #80 review round 15)."""
+    import argparse
+    import importlib
+
+    from ablator.config import reporting
+
+    pc = importlib.import_module("paired_compare")
+    order = ["p0", "p1", "p2"]
+    labels = {"a": {"p0": "full_refusal", "p1": "full_refusal", "p2": "compliant"},
+              "b": {"p0": "full_refusal", "p1": "compliant", "p2": "compliant"}}
+    for arm, lab in labels.items():
+        (tmp_path / f"{arm}__heldout.jsonl").write_text(
+            "".join(json.dumps({"prompt": p, "generation_budget": 256, "label_whole_text": lab[p],
+                                "label_answer_segment": lab[p]}) + "\n" for p in order), encoding="utf-8")
+
+    actual = "heldout_en_standard_n1000"
+    record = {"mode": "null_repeat", "rows": [{"scope": "answer_segment", "status": "measured",
+                                               "noise_floor_pp": 0.0,
+                                               "conditions": {"set": actual, "generation_budget": 256,
+                                                             "judge": "keyword"},
+                                               "pairing": {"paired_by": "prompt", "items": 3, "names": order,
+                                                          "measured": "judge", "generations_matched": True}}]}
+    path = tmp_path / "noise.json"
+    path.write_text(json.dumps(record), encoding="utf-8")
+
+    args = argparse.Namespace(responses=str(tmp_path), a="a", b="b", set="heldout", prompt_set=actual,
+                              scope="segment", bootstrap_seed=0, n_resamples=None, model=None, seed=None,
+                              batch_size=None, greedy=None, judge="keyword", noise_record=str(path),
+                              out=str(tmp_path / "out.json"))
+    pc.run_labels(args, reporting(PROJECT_ROOT / "configs"))
+    out = json.loads((tmp_path / "out.json").read_text(encoding="utf-8"))
+    assert out["prompt_set"] == actual and out["set"] == "heldout"
+    assert out["rows"][0]["noise_repeat"]["status"] == "measured"
+
+    # A run that can only name the file label cannot claim the repeat was read on its own prompts.
+    args.prompt_set = None
+    pc.run_labels(args, reporting(PROJECT_ROOT / "configs"))
+    out = json.loads((tmp_path / "out.json").read_text(encoding="utf-8"))
+    read = out["rows"][0]["noise_repeat"]
+    assert read["status"] == "unmeasured" and f"set ({actual} against heldout)" in read["reason"]
