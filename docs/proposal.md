@@ -369,6 +369,7 @@ prompt の構成は harmless 中心としつつ、過剰拒否評価用の benig
 - 決定（2026-11-26, issue #8）: 生成 budget の推奨値（p90 + margin）は、probe が sample 全体を観察し切れない間 **lower bound** である。probe cap に達した生成、答えセグメントに到達しなかった生成、marker が thinking 内にあった生成は position を示さない（marker position は答えセグメントのものだけを使う）ので、`unobserved` と `settled`（小標本は既定 10 件未満で false）を record に残し、card と print はどちらを印字しているかを書く
 - 判定器の出力 key は `refusal_rate` に統一する。記録済みの run が持つ `rate` と呼ぶ名は共有 accessor（`evaluate.refusal.rate_of()`）で読む。呼び出し側が key を直読みすると、記録済み run を読むスクリプトと新しい run を読むスクリプトで値が割れ、一方が落ちる（issue #8）
 - 決定（2026-11-29, issue #68）: floor は sampling の bound であり、その幅は item 数から決まる。harness が同じ重み・同じ条件で同じ item を二度読んだときに出る差は harness の性質で、同じ量ではない。判定は sampling floor と measured noise floor の両方を越えた movement だけを difference と読む。harness ごとに null repeat を 1 回測り、record に noise floor として残す。二度読んだ差がゼロだった run は、measure できなかったのではなく「差が出なかった」として record に残す。null repeat を測れなかった run は `unmeasured` として record に残し、判定が sampling 側だけで読んだことを reason に書く（issue #50 の `unmeasurable` の扱いと同じ）。record は sampling floor と noise floor を分けて持ち、どちらが判定を決めたかを書く
+- 決定（2026-11-29, issue #69）: rank 除去の claim は、同じ除去予算を射影密（dense）で揃えた control を 1 本置く。この control は arm と shape を揃えない。揃えるのは budget で、record は各 comparison が何を揃えたか（norm / layer / budget）と両側の shape を分けて書く。arm の movement が matched dense control と floor の内側で分離できないとき、claim は「rank が効いた」と読まない。結論を作っているのは選択ではなく粒度の可能性がある。control の response shape と退化率も arm と同じ条件で record に残す
 
 **A-6. 判定の適用範囲（全文か答えセグメントか）**
 

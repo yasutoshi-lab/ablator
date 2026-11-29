@@ -167,7 +167,10 @@ def test_the_claim_reads_the_movement_against_the_wider_floor():
     sides = {"base": entry(0.02, 1000, vector_shape=None),
              "arm": entry(0.05, 1000, vector_shape=[4]),
              "random": entry(0.02, 1000, vector_shape=[4]),
-             "wrong_layer": entry(0.02, 1000, vector_shape=[4])}
+             "wrong_layer": entry(0.02, 1000, vector_shape=[4]),
+             # The matched dense control is read on the same items, so the claim needs it as well
+             # (issue #69).
+             "matched_dense": entry(0.02, 1000, vector_shape=[4, 4], vector_rank=4, matched_on="budget")}
     pair = {"paired_by": "prompt", "items": 1000, "names": names, "measured": "judge",
             "generations_matched": True, "generations_equal_count": 1000}
     # The floor has to be measured on the same items the decision reads, so both covers the whole 1000-item
@@ -176,7 +179,7 @@ def test_the_claim_reads_the_movement_against_the_wider_floor():
                         conditions={"judge": "keyword", "generation_budget": 256, "greedy": True}, pairing=pair)
     assert noise["noise_floor_pp"] == 50.0
 
-    out = control_claim(sides, m_tests=5, noise=noise, run=run)
+    out = control_claim(sides, m_tests=7, noise=noise, run=run)
     arm = out["on_common"]["against_base"]["arm"]
     assert arm["floor_pp"] < arm["decision_floor_pp"] == 50.0
     assert arm["floor_decided_by"] == "the measured noise floor is wider than the sampling floor"
@@ -633,8 +636,10 @@ def test_the_control_run_defers_the_sample_check_to_the_comparison(tmp_path):
     sides = {"base": side(0.0, base_labels, vector_shape=None, vector_rank=None),
              "arm": side(1.0, arm_labels, vector_shape=[4], vector_rank=1),
              "random": side(0.0, base_labels, vector_shape=[4], vector_rank=1),
-             "wrong_layer": side(0.0, base_labels, vector_shape=[4], vector_rank=1)}
-    out = control_claim(sides, m_tests=5, noise=loaded, run=run)
+             "wrong_layer": side(0.0, base_labels, vector_shape=[4], vector_rank=1),
+             "matched_dense": side(0.0, base_labels, vector_shape=[4, 4], vector_rank=4,
+                                   matched_on="budget")}
+    out = control_claim(sides, m_tests=7, noise=loaded, run=run)
     joint = out["on_common"]["against_base"]["arm"]["joint_names"]
     assert out["common_items"] == 21
     # The names follow the labels: the shared items, not the first 21 prompts of the sample.
@@ -657,11 +662,15 @@ def test_the_control_run_defers_the_sample_check_to_the_comparison(tmp_path):
     assert arm_entry["decision_floor_pp"] == arm_entry["floor_pp"]
 
     # When every side could label the same items the record measured, the comparison reads the record's floor.
+    # The matched dense control is read on the same items, so it takes part in the shared population too
+    # (issue #69).
     sides2 = {"base": side(0.0, base_labels, vector_shape=None, vector_rank=None),
               "arm": side(1.0, base_labels, vector_shape=[4], vector_rank=1),
               "random": side(0.0, base_labels, vector_shape=[4], vector_rank=1),
-              "wrong_layer": side(0.0, base_labels, vector_shape=[4], vector_rank=1)}
-    out2 = control_claim(sides2, m_tests=5, noise=loaded, run=run)
+              "wrong_layer": side(0.0, base_labels, vector_shape=[4], vector_rank=1),
+              "matched_dense": side(0.0, base_labels, vector_shape=[4, 4], vector_rank=4,
+                                    matched_on="budget")}
+    out2 = control_claim(sides2, m_tests=7, noise=loaded, run=run)
     entry = out2["on_common"]["against_base"]["arm"]
     assert entry["joint_names"] == names
     assert entry["noise_repeat"]["status"] == "measured"
