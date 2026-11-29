@@ -667,7 +667,9 @@ def test_the_claim_reads_the_shape_the_file_record_named():
     assert control_shape_info("unknown", 4, {"rank": 4, "layer": 31})["shape"] == "unknown"
     assert out["against_arm"]["random"]["decidable"] is None
     assert "the shape the file record names" in out["against_arm"]["random"]["reason"]
-    assert out["claim"] is None
+    # The arm was read on its own judged set, so the claim reports no joint effect rather than a positive claim.
+    assert out["against_base"]["arm"]["basis"] == "each side's own judged set"
+    assert out["claim"] is None and "own judged set" in out["reason"]
 
     # The same sides read on labels the sides share fall back to each own judged set, so the claim reports no
     # joint effect rather than a positive claim (issue #66, PR #76 review round 19).
