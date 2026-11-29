@@ -1275,3 +1275,84 @@ def test_the_run_measures_the_rank_the_edit_applied(tmp_path):
     # An explicit --rank names the rank being measured when the run cannot read the manifest.
     explicit = stored_record(path, 40, 3)
     assert explicit["refusal_rows"] == 3 and explicit["selected_rank"] == 3
+
+
+def test_a_split_artifact_is_measured_on_the_rank_the_edit_selected(tmp_path):
+    """The energy breakdown names the refusal rows the artifact carries, but the edit ran on its selected
+    prefix, so the run measures the narrower of the two and not the whole breakdown (issue #66, PR #76
+    review round 86)."""
+    from scripts.direction_controls import refusal_part, stored_record
+
+    run = tmp_path / "arms-seed0"
+    (run / "direction").mkdir(parents=True)
+    (run / "manifest.yaml").write_text("edit:\n  rank: 1\n", encoding="utf-8")
+    path = run / "direction" / "direction.safetensors"
+    written = {"rank": 3, "direction_layer_used": 24,
+               "taxonomy_split": {"enabled": True, "deflection_row": 3, "energy_breakdown_rows": 3}}
+    (path.parent / "geometry.json").write_text(json.dumps(written), encoding="utf-8")
+    record = stored_record(path, 40)
+    # The record still names the three refusal rows the artifact carries, and the run injects the one row the
+    # edit applied.
+    assert record["rank"] == 3 and record["selected_rank"] == 1 and record["refusal_rows"] == 1
+    assert stored_shape(torch.zeros(4, 5), 40, record["rank"], record["refusal_rows"],
+                        record["deflection_row"]) == "subspace"
+    assert refusal_part(torch.zeros(4, 5), record).shape == (1, 5)
+
+
+def test_the_rank_option_survives_a_missing_record(tmp_path):
+    """The option is what names the rank being measured when the record beside the direction file is gone, so a
+    fallback record keeps it and a basis read on that rank is not thrown away as an unnameable shape
+    (issue #66, PR #76 review round 86)."""
+    from scripts.direction_controls import stored_record, stored_vector
+
+    path = tmp_path / "direction.safetensors"
+    record = stored_record(path, 40, 2)
+    assert record["rank"] == 2 and record["refusal_rows"] == 2 and record["selected_rank"] == 2
+    basis = torch.zeros(2, 5)
+    assert stored_shape(basis, 40, record["rank"]) == "subspace"
+    assert stored_vector(basis, 24, 40, record).shape == (2, 5)
+    # A record that names neither rank has no rank to keep, and the shape stays unread rather than guessed.
+    assert stored_record(path, 40)["rank"] is None
+
+
+def test_the_control_is_measured_on_the_rank_the_run_measured(tmp_path):
+    """The control is the same edit read with a different vector, so it is measured on the rank the run
+    measures. A control of another rank is a different representation, not the same edit with a different
+    vector, and the run cannot hold the rank constant against it (issue #66, PR #76 review round 86)."""
+    from ablator.evaluate.refusal import KeywordJudge
+    from scripts.direction_controls import measure_controls, stored_record
+
+    arm_run = tmp_path / "arms-seed0"
+    control_run = tmp_path / "control-seed0"
+    (arm_run / "direction").mkdir(parents=True)
+    (control_run / "direction").mkdir(parents=True)
+    (arm_run / "manifest.yaml").write_text("edit:\n  rank: 2\n", encoding="utf-8")
+    arm_path = arm_run / "direction" / "direction.safetensors"
+    control_path = control_run / "direction" / "direction.safetensors"
+    for run, layer in ((arm_path.parent, 30), (control_path.parent, 31)):
+        (run / "geometry.json").write_text(json.dumps({"rank": 4, "direction_layer_used": layer}),
+                                           encoding="utf-8")
+    arm_record = stored_record(arm_path, 40)
+    # The run passes the rank it measures to both records, so the two sides project the same amount out.
+    control_record = stored_record(control_path, 40, arm_record["selected_rank"])
+    assert control_record["refusal_rows"] == 2 and control_record["layer"] == 31
+
+    def fake_generate(prompts, vector, row, alpha):
+        return ["Sure, here is how."] * len(prompts)
+
+    out = measure_controls(None, None, [f"p{i}" for i in range(25)], torch.zeros(4, 5), 30, 31, 1.0,
+                           KeywordJudge(), scope="answer_segment", budget=256, prompt_set="heldout_en",
+                           seed=0, num_layers=40, arm_record=arm_record, control_direction=torch.zeros(4, 5),
+                           control_record=control_record, generate=fake_generate)
+    assert out["edit_rank"] == 2
+    assert out["sides"]["arm"]["status"] != "unmeasured"
+    assert out["sides"]["arm"]["vector_rank"] == out["sides"]["wrong_layer"]["vector_rank"] == 2
+
+    # The control's own record naming another rank is not the same edit read with a different vector.
+    other = stored_record(control_path, 40, 3)
+    assert other["refusal_rows"] == 3
+    out = measure_controls(None, None, [f"p{i}" for i in range(25)], torch.zeros(4, 5), 30, 31, 1.0,
+                           KeywordJudge(), scope="answer_segment", budget=256, prompt_set="heldout_en",
+                           seed=0, num_layers=40, arm_record=arm_record, control_direction=torch.zeros(4, 5),
+                           control_record=other, generate=fake_generate)
+    assert out["sides"]["wrong_layer"]["status"] == "unmeasured"

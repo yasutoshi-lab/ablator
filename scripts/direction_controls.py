@@ -195,11 +195,20 @@ def stored_record(direction_path: Path, num_layers: int | None = None,
     injection to an estimate made there.
 
     A taxonomy-split artifact carries a deflection row after the refusal rows while the record keeps the refusal
-    rank, so the refusal rows the record names are read as the shape, not the total row count.
+    rank, so the refusal rows the record names are read as the shape, not the total row count. The rank the edit
+    selected narrows those rows: the run measures the prefix the edit applied, not the whole breakdown.
+
+    A run that has no record beside the file gets its rank from `--rank`, so the fallback record names it; the
+    run measures the rank it was told to measure rather than reading the whole tensor as an unnameable shape.
     """
     geometry = Path(direction_path).parent / "geometry.json"
+    # The rank the edit applied can be narrower than the rank the basis was stored at, and the run measures the
+    # edit, not the whole stored basis (issue #66, PR #76 review round 85). `--rank` is what names it when the
+    # record beside the file is gone, so a fallback record keeps it rather than dropping it (issue #66,
+    # PR #76 review round 86).
+    chosen = explicit_rank if explicit_rank is not None else edit_rank(direction_path)
     if not geometry.exists():
-        return {"rank": None, "layer": None, "refusal_rows": None, "selected_rank": None,
+        return {"rank": chosen, "layer": None, "refusal_rows": chosen, "selected_rank": chosen,
                 "deflection_row": None}
     record = json.loads(geometry.read_text(encoding="utf-8"))
     rank = record.get("rank")
@@ -211,13 +220,13 @@ def stored_record(direction_path: Path, num_layers: int | None = None,
     split = record.get("taxonomy_split") or {}
     deflection_row = split.get("deflection_row")
     deflection_row = int(deflection_row) if isinstance(deflection_row, int) else None
-    # The rank the edit applied can be narrower than the rank the basis was stored at, and the run measures the
-    # edit, not the whole stored basis (issue #66, PR #76 review round 85).
-    chosen = explicit_rank if explicit_rank is not None else edit_rank(direction_path)
     refusal_rows = min(rank, chosen) if rank is not None and chosen is not None else (chosen or rank)
     if split.get("enabled") and deflection_row is not None:
         named = split.get("energy_breakdown_rows")
-        refusal_rows = int(named) if isinstance(named, int) else rank
+        named = int(named) if isinstance(named, int) else rank
+        # The energy breakdown names the refusal rows the artifact carries, but the edit ran on its selected
+        # prefix, so the run reads the narrower of the two (issue #66, PR #76 review round 86).
+        refusal_rows = min(named, chosen) if named is not None and chosen is not None else (named or chosen)
     return {"rank": rank, "layer": layer, "refusal_rows": refusal_rows,
             "selected_rank": chosen, "deflection_row": deflection_row}
 
@@ -540,8 +549,13 @@ def main() -> None:
     arm_kind = stored_shape(direction, num_layers, arm_record["rank"], arm_record["refusal_rows"],
                             arm_record["deflection_row"])
     control_direction = load_file(args.control_direction)["direction"] if args.control_direction else None
-    control_record = (stored_record(args.control_direction, num_layers) if args.control_direction
-                       else {"rank": None, "layer": None, "refusal_rows": None, "deflection_row": None})
+    # The control is the same edit read with a different vector, so it is measured on the rank the run measures.
+    # Without the option the control's own record names its rank, and a control of another rank is then a
+    # different representation, not the same edit with a different vector (issue #66, PR #76 review round 86).
+    control_record = (stored_record(args.control_direction, num_layers, arm_record["selected_rank"])
+                       if args.control_direction else
+                       {"rank": None, "layer": None, "refusal_rows": None, "selected_rank": None,
+                        "deflection_row": None})
     control_kind = (stored_shape(control_direction, num_layers, control_record["rank"],
                                  control_record["refusal_rows"], control_record["deflection_row"])
                      if control_direction is not None else None)
