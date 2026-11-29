@@ -317,8 +317,8 @@ def test_the_harness_decision_reads_the_current_arms_budget(tmp_path):
 
     saved = sys.argv
     sys.argv = ["paired_compare.py", "--base-dir", base, "--arm", f"same={same_budget}",
-                "--arm", f"other={other_budget}", "--tasks", "gsm8k", "--noise-record", str(path),
-                "--out", str(tmp_path / "out.json")]
+                "--arm", f"other={other_budget}", "--tasks", "gsm8k",
+                "--noise-record", str(path), "--out", str(tmp_path / "out.json")]
     pc.main()
     sys.argv = saved
 
@@ -333,3 +333,63 @@ def test_the_harness_decision_reads_the_current_arms_budget(tmp_path):
     assert rows["other"]["noise_repeat"]["status"] == "unmeasured"
     assert "generation_budget (256 against 1024)" in rows["other"]["noise_repeat"]["reason"]
     assert rows["other"]["difference_after_correction"] is True
+
+    # The rule tells the reader which field is the combined decision, not only the sampling result.
+    assert "difference_after_correction" in out["rule"] and "sampling result alone" in out["rule"]
+
+
+def test_a_repeat_scored_under_different_budgets_is_not_one_measurement(tmp_path):
+    """The per-item path reads the same arm's log twice, so both runs have to name the same generation budget.
+    A pair whose budgets differ, or whose budgets cannot be read, produces no noise floor to hand a decision
+    (issue #68, PR #80 review round 4)."""
+    import importlib
+    import sys
+
+    nr = importlib.import_module("null_repeat")
+
+    def write(d, budget):
+        d.mkdir()
+        if budget is None:
+            (d / "results.json").write_text(json.dumps({"args": {}}), encoding="utf-8")
+        else:
+            (d / "results.json").write_text(json.dumps({"args": {"gen_kwargs": {"max_new_tokens": budget}}}),
+                                            encoding="utf-8")
+        rows = [{"doc_id": i, "exact_match": i < 10, "filter": "flexible-extract"} for i in range(20)]
+        (d / "samples_gsm8k_0.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+    out = tmp_path / "out.json"
+    first, second = tmp_path / "first", tmp_path / "second"
+    write(first, 256)
+    write(second, 1024)
+    saved = sys.argv
+    sys.argv = ["null_repeat.py", "--per-item-first", str(first), "--per-item-second", str(second),
+                "--tasks", "gsm8k", "--out", str(out)]
+    nr.main()
+    sys.argv = saved
+    row = json.loads(out.read_text(encoding="utf-8"))["rows"][0]
+    assert row["status"] == "unmeasured" and "different generation budgets (256 against 1024)" in row["reason"]
+
+    # A pair that names no budget cannot be called compatible with a decision that names one.
+    write(tmp_path / "third", None)
+    sys.argv = ["null_repeat.py", "--per-item-first", str(first), "--per-item-second", str(tmp_path / "third"),
+                "--tasks", "gsm8k", "--out", str(out)]
+    nr.main()
+    sys.argv = saved
+    row = json.loads(out.read_text(encoding="utf-8"))["rows"][0]
+    assert row["status"] == "unmeasured" and "names no generation budget" in row["reason"]
+
+    # The same arm scored twice under one budget is the measurement the decision can read.
+    write(tmp_path / "fourth", 256)
+    sys.argv = ["null_repeat.py", "--per-item-first", str(first), "--per-item-second", str(tmp_path / "fourth"),
+                "--tasks", "gsm8k", "--out", str(out)]
+    nr.main()
+    sys.argv = saved
+    record = json.loads(out.read_text(encoding="utf-8"))
+    row = record["rows"][0]
+    assert row["status"] == "measured" and row["noise_floor_pp"] == 0.0
+    assert row["conditions"]["generation_budget"] == 256
+    # The runner named the seed it read under, so the decision has to name the same one.
+    same = {"tasks": ["gsm8k"], "seed": 0, "generation_budget": 256}
+    assert null_repeat_record(str(out), "gsm8k", same)["status"] == "measured"
+    # A decision that names a budget the repeat did not read under is not served by that record.
+    assert null_repeat_record(str(out), "gsm8k", dict(same, generation_budget=1024))["status"] == "unmeasured"

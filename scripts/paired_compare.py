@@ -54,6 +54,29 @@ METRICS = HARNESS_FIELDS
 REFUSAL_LABELS = ("full_refusal", "partial_refusal")
 
 
+def run_conditions(args, budget: int | None, tasks: list[str] | None = None,
+                   set_name: str | None = None, arm_dir: Path | None = None) -> dict:
+    """What the run read under, as the noise record has to name it (issue #68, PR #80 review round 4).
+
+    A record is this run's noise only when it names the same conditions the run names. A condition the run can
+    read from its own record, such as the seed in `results.json`, is recovered there when the flag does not name
+    it. A condition the run did not read under, such as a prompt set in harness mode, is not named: naming a
+    default the run never used would reject a record that read the same items under the same conditions.
+    """
+    seed = getattr(args, "seed", None)
+    if seed is None and arm_dir is not None:
+        path = Path(arm_dir) / "results.json"
+        if path.exists():
+            try:
+                record = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                record = {}
+            seed = (record.get("args") or {}).get("seed")
+    return {"model": getattr(args, "model", None), "set": set_name, "tasks": tasks, "seed": seed,
+            "generation_budget": budget, "generation_batch_size": getattr(args, "batch_size", None),
+            "greedy": getattr(args, "greedy", None), "judge": getattr(args, "judge", None)}
+
+
 def _load_labels(jsonl_path: Path) -> dict[str, dict]:
     """prompt -> {whole, segment} labels for one arm's saved responses.
 
@@ -85,7 +108,10 @@ def _mcnemar_exact(b: int, c: int) -> float:
 
 
 RULE = ("two-sided exact p < 0.05 per test; with m tests in the run the decision uses the "
-        "Bonferroni threshold 0.05/m (docs/proposal.md A-5). Read decidable_after_correction.")
+        "Bonferroni threshold 0.05/m (docs/proposal.md A-5). decidable_after_correction is the sampling "
+        "result alone. The difference is called a difference by difference_after_correction, which reads "
+        "that result against the noise floor the harness produced on a null repeat of the same items, "
+        "and reports the sampling result when no null repeat was measured (issue #68).")
 
 
 
@@ -166,9 +192,7 @@ def run_labels(args, rules: dict) -> None:
             # same conditions, so the run hands the lookup the identity it read the labels under (issue #68,
             # PR #80 review round 3). A field the run cannot name is not called compatible.
             noise = null_repeat_record(getattr(args, "noise_record", None), r["scope"],
-                                       {"model": getattr(args, "model", None), "set": args.set,
-                                        "judge": getattr(args, "judge", None),
-                                        "generation_budget": r["generation_budget"]})
+                                       run_conditions(args, r["generation_budget"], set_name=args.set))
             r["noise_repeat"] = noise
             decision = difference_decision(r["delta_pp"], r["decidable_after_correction"], noise)
             r["difference_after_correction"] = decision["difference"]
@@ -203,6 +227,15 @@ def main() -> None:
     parser.add_argument("--model", default=None,
                         help="the model the run read, named so the noise record can be checked against it "
                              "(issue #68)")
+    parser.add_argument("--seed", type=int, default=None,
+                        help="the generation seed the run read under, named so the noise record can be "
+                             "checked against it (issue #68)")
+    parser.add_argument("--batch-size", type=int, default=None,
+                        help="the generation batch the run read under, named so the noise record can be "
+                             "checked against it (issue #68)")
+    parser.add_argument("--greedy", action="store_true", default=None,
+                        help="the decoding the run read under, named so the noise record can be checked "
+                             "against it (issue #68)")
     parser.add_argument("--judge", default=None,
                         help="the judge the labels were read with, named so the noise record can be checked "
                              "against it (issue #68)")
@@ -296,9 +329,8 @@ def main() -> None:
                 # The current arm's own budget is the one the record is checked against, not the last arm the
                 # loop read (issue #68, PR #80 review round 3).
                 noise = null_repeat_record(getattr(args, "noise_record", None), task,
-                                           {"model": getattr(args, "model", None), "tasks": tasks,
-                                            "judge": getattr(args, "judge", None),
-                                            "generation_budget": r["generation_budget"]})
+                                           run_conditions(args, r["generation_budget"], tasks,
+                                                          arm_dir=arm_dir))
                 cell["noise_repeat"] = noise
                 decision = difference_decision(cell["delta_pp"], cell["decidable_after_correction"], noise)
                 cell["difference_after_correction"] = decision["difference"]

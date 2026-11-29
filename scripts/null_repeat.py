@@ -174,22 +174,27 @@ def main() -> None:
         items = len(set(first) & set(second))
     elif args.per_item_first and args.per_item_second:
         tasks = [t for t in args.tasks.split(",") if t in HARNESS_FIELDS]
-        left_budget, right_budget = budget_from_results(Path(args.per_item_first)), budget_from_results(
-            Path(args.per_item_second))
+        first_dir, second_dir = Path(args.per_item_first), Path(args.per_item_second)
+        left_budget, right_budget = budget_from_results(first_dir), budget_from_results(second_dir)
+        conditions = {"model": args.model, "tasks": tasks, "seed": args.seed,
+                      "harness": "the same arm scored twice, so the harness read the same items twice"}
         if left_budget is None or right_budget is None:
-            conditions = {"model": args.model, "tasks": tasks, "seed": args.seed,
-                          "harness": "the same arm scored twice, so the harness read the same items twice"}
+            reason = ("one of the two log dirs names no generation budget, so the run cannot call the two reads "
+                      "the same measurement read under one condition")
         elif left_budget != right_budget:
-            conditions = {"model": args.model, "tasks": tasks, "seed": args.seed,
-                          "harness": "the same arm scored twice, so the harness read the same items twice",
-                          "generation_budget": None,
-                          "budget_conflict": f"{left_budget} against {right_budget}"}
+            reason = (f"the two reads were scored under different generation budgets ({left_budget} against "
+                      f"{right_budget}), so they are not the same measurement read twice")
         else:
-            conditions = {"model": args.model, "tasks": tasks, "seed": args.seed,
-                          "harness": "the same arm scored twice, so the harness read the same items twice",
-                          "generation_budget": left_budget}
-        rows = [task_repeat(task, per_item_scores(Path(args.per_item_first), task),
-                            per_item_scores(Path(args.per_item_second), task), conditions) for task in tasks]
+            reason = ""
+            conditions["generation_budget"] = left_budget
+        if reason:
+            rows = [{"scope": task, "status": "unmeasured", "n": 0, "noise_floor_pp": None,
+                     "conditions": conditions, "pairing": {"paired_by": "doc_id", "items": 0,
+                                                           "measured": "scoring"}, "reason": reason}
+                    for task in tasks]
+        else:
+            rows = [task_repeat(task, per_item_scores(first_dir, task), per_item_scores(second_dir, task),
+                                conditions) for task in tasks]
         items = sum(row["n"] for row in rows)
     else:
         if not args.model:
