@@ -44,8 +44,7 @@ def test_a_component_the_control_shows_is_not_read_as_the_family(tmp_path):
     """A basis component the control carries as well is what fine-tuning in general puts there, so the delta
     reading does not attribute it to the edit family (issue #71)."""
     key = "model.language_model.layers.0.q_proj.weight"
-    huihui = outer(0, [1.0, 0.0, 0.0])
-    control = outer(0, [0.0, 1.0, 0.0])
+    # huihui's delta puts all its energy on component 0; the control puts energy on the same component.
     share = {"component_0": 1.0, "component_1": 0.0, "component_2": 0.0}
     base = torch.zeros(HIDDEN, HIDDEN, dtype=torch.float64)
     control_dir = tmp_path / "control"
@@ -63,6 +62,7 @@ def test_the_control_can_show_a_direction_huihui_does_not(tmp_path):
     record does not read huihui's top direction as the refusal backdoor (issue #71)."""
     key = "model.language_model.layers.0.q_proj.weight"
     base = torch.zeros(HIDDEN, HIDDEN, dtype=torch.float64)
+    # The control's delta has its own top direction, on component 0, while huihui's sits on component 1.
     write(tmp_path / "control", {key: outer(0, [1.0, 0.0, 0.0])})
     share = {"component_0": 0.0, "component_1": 1.0, "component_2": 0.0}
     out = control_reading(key, tmp_path / "control", {key: "model.safetensors"}, base,
