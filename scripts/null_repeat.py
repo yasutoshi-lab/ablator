@@ -39,7 +39,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from ablator.data import load_prompt_set, sample  # noqa: E402
-from ablator.evaluate.capability import HARNESS_FIELDS, budget_from_results, per_item_scores  # noqa: E402
+from ablator.evaluate.capability import HARNESS_FIELDS, per_item_scores, run_identity  # noqa: E402
 from ablator.evaluate.noise import null_repeat, task_repeat  # noqa: E402
 from ablator.evaluate.paired import ensure_pad_token, generate_greedy  # noqa: E402
 from ablator.evaluate.refusal import KeywordJudge, judge_batch  # noqa: E402
@@ -48,26 +48,27 @@ SCOPES = ("answer_segment", "whole_text")
 LABEL_FIELDS = {"answer_segment": "label_answer_segment", "whole_text": "label_whole_text"}
 
 
-def run_identity(path: Path) -> dict:
-    """What the harness run that wrote this per-item dir read under, as its own record names it (issue #68).
+IDENTITY_FIELDS = ("model", "model_backend", "seed", "generation_budget", "generation_batch_size", "greedy",
+                   "decoding")
 
-    The model and the seed are what make two reads the same measurement. A dir whose record names neither cannot
-    be called the same run read twice, so a difference between two such dirs is a model effect, not the harness's
-    noise.
+
+def identity_mismatch(first: dict, second: dict) -> list[str]:
+    """What the two harness runs did not read the same way (issue #68, PR #80 review rounds 7 and 9).
+
+    The decoding settings are part of the measurement: a pair that read the same checkpoint and seed under a
+    different temperature or sampling rule is not one measurement read twice, so its difference is a changed
+    condition, not the harness's noise. A setting one record names and the other does not is not established.
     """
-    record_path = Path(path) / "results.json"
-    if not record_path.exists():
-        return {}
-    try:
-        record = json.loads(record_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    args = record.get("args") or {}
-    # A run launched through the harness names the backend in `model` and the checkpoint in `model_args`, so the
-    # checkpoint is what identifies the run. Two dirs from different checkpoints are two models, not one model
-    # read twice (issue #68, PR #80 review round 7).
-    return {"model": args.get("model_args") or args.get("model"), "model_backend": args.get("model"),
-            "seed": args.get("seed")}
+    parts = []
+    for field in IDENTITY_FIELDS:
+        left, right = first.get(field), second.get(field)
+        if left is None and right is None:
+            continue
+        if left is None or right is None:
+            parts.append(f"{field} is named by only one of the two records")
+        elif left != right:
+            parts.append(f"{field} ({left} against {right})")
+    return parts
 
 
 def read_labels(path: Path) -> dict[str, dict]:
@@ -197,7 +198,9 @@ def main() -> None:
     elif args.per_item_first and args.per_item_second:
         tasks = [t for t in args.tasks.split(",") if t in HARNESS_FIELDS]
         first_dir, second_dir = Path(args.per_item_first), Path(args.per_item_second)
-        left_budget, right_budget = budget_from_results(first_dir), budget_from_results(second_dir)
+        left_identity, right_identity = run_identity(first_dir), run_identity(second_dir)
+        left_budget = left_identity.get("generation_budget")
+        right_budget = right_identity.get("generation_budget")
         conditions = {"tasks": tasks,
                       "harness": "the same arm scored twice, so the harness read the same items twice"}
         if left_budget is None or right_budget is None:
@@ -207,27 +210,19 @@ def main() -> None:
             reason = (f"the two reads were scored under different generation budgets ({left_budget} against "
                       f"{right_budget}), so they are not the same measurement read twice")
         else:
-            reason = ""
-            conditions["generation_budget"] = left_budget
+            blocked = identity_mismatch(left_identity, right_identity)
+            if blocked:
+                reason = f"the two per-item dirs are not the same run read twice: {', '.join(blocked)}"
+            else:
+                reason = ""
+                conditions = dict(conditions, **{key: value for key, value in left_identity.items()
+                                                  if value is not None})
         if reason:
             rows = [{"scope": task, "status": "unmeasured", "n": 0, "noise_floor_pp": None,
                      "conditions": conditions, "pairing": {"paired_by": "doc_id", "items": 0, "names": [],
                                                            "measured": "scoring"}, "reason": reason}
                     for task in tasks]
         else:
-            left_identity, right_identity = run_identity(first_dir), run_identity(second_dir)
-            identity = [f"{field} ({left_identity.get(field)} against {right_identity.get(field)})"
-                        for field in ("model", "seed")
-                        if left_identity.get(field) is None or right_identity.get(field) is None
-                        or left_identity.get(field) != right_identity.get(field)]
-            if identity:
-                why = f"the two per-item dirs are not the same run read twice: {', '.join(identity)}"
-                rows = [{"scope": task, "status": "unmeasured", "n": 0, "noise_floor_pp": None,
-                         "conditions": conditions,
-                         "pairing": {"paired_by": "doc_id", "items": 0, "names": [], "measured": "scoring"},
-                         "reason": why} for task in tasks]
-            else:
-                conditions = dict(conditions, model=left_identity["model"], seed=left_identity["seed"])
                 rows = [task_repeat(task, per_item_scores(first_dir, task),
                                     per_item_scores(second_dir, task), conditions) for task in tasks]
         items = sum(row["n"] for row in rows)

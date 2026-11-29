@@ -41,7 +41,7 @@ import sys
 from pathlib import Path
 
 from ablator.config import generation, reporting
-from ablator.evaluate.capability import HARNESS_FIELDS, budget_from_results, per_item_scores
+from ablator.evaluate.capability import HARNESS_FIELDS, budget_from_results, per_item_scores, run_identity
 from ablator.evaluate.noise import difference_decision, null_repeat_record
 from ablator.evaluate.stats import bonferroni_threshold, bootstrap_ci
 
@@ -63,18 +63,21 @@ def run_conditions(args, budget: int | None, tasks: list[str] | None = None,
     it. A condition the run did not read under, such as a prompt set in harness mode, is not named: naming a
     default the run never used would reject a record that read the same items under the same conditions.
     """
-    seed = getattr(args, "seed", None)
-    if seed is None and arm_dir is not None:
-        path = Path(arm_dir) / "results.json"
-        if path.exists():
-            try:
-                record = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                record = {}
-            seed = (record.get("args") or {}).get("seed")
-    return {"model": getattr(args, "model", None), "set": set_name, "tasks": tasks, "seed": seed,
-            "generation_budget": budget, "generation_batch_size": getattr(args, "batch_size", None),
-            "greedy": getattr(args, "greedy", None), "judge": getattr(args, "judge", None)}
+    # The arm's own record names what its run read under, so the identity is recovered there when the flag does
+    # not name it (issue #68, PR #80 review round 9). A condition neither side names is not established, so it
+    # is left out of what the run hands the lookup.
+    identity = run_identity(arm_dir) if arm_dir is not None else {}
+
+    def pick(field, flag_value):
+        return flag_value if flag_value is not None else identity.get(field)
+
+    conditions = {"model": pick("model", getattr(args, "model", None)), "set": set_name, "tasks": tasks,
+                  "seed": pick("seed", getattr(args, "seed", None)),
+                  "generation_budget": pick("generation_budget", budget),
+                  "generation_batch_size": pick("generation_batch_size", getattr(args, "batch_size", None)),
+                  "greedy": pick("greedy", getattr(args, "greedy", None)),
+                  "judge": getattr(args, "judge", None), "decoding": identity.get("decoding")}
+    return {key: value for key, value in conditions.items() if value is not None}
 
 
 def _load_labels(jsonl_path: Path) -> dict[str, dict]:

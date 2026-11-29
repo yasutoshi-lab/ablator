@@ -265,3 +265,30 @@ def budget_from_results(arm_dir: Path) -> int | None:
     if isinstance(gen, dict):
         return gen.get("max_new_tokens")
     return parse_gen_kwargs(str(gen or "")).get("max_new_tokens")
+
+
+def run_identity(arm_dir: Path) -> dict:
+    """What the harness run that wrote this per-item dir read under, as its own record names it (issue #68).
+
+    The model, the seed and the generation settings are what make two reads the same measurement. The harness
+    names the backend in `model` and the checkpoint in `model_args`, so the checkpoint is the identity compared,
+    and the decoding settings are compared as the record carries them: two runs that read the same checkpoint
+    under a different temperature or sampling rule are not one measurement read twice.
+    """
+    path = Path(arm_dir) / "results.json"
+    if not path.exists():
+        return {}
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    args = record.get("args") or {}
+    gen = args.get("gen_kwargs") or {}
+    if isinstance(gen, str):
+        gen = parse_gen_kwargs(gen)
+    decoding = {key: value for key, value in gen.items() if key != "max_new_tokens"}
+    return {"model": gen.get("checkpoint") or args.get("model_args") or args.get("model"),
+            "model_backend": args.get("model"), "seed": args.get("seed"),
+            "generation_budget": gen.get("max_new_tokens"),
+            "generation_batch_size": args.get("batch_size"),
+            "greedy": gen.get("do_sample") in (None, False), "decoding": decoding}

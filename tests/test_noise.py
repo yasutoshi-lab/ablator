@@ -319,8 +319,8 @@ def test_the_harness_decision_reads_the_current_arms_budget(tmp_path):
     def arm(name, budget, scores):
         d = tmp_path / name
         d.mkdir()
-        (d / "results.json").write_text(json.dumps({"args": {"gen_kwargs": {"max_new_tokens": budget}}}),
-                                        encoding="utf-8")
+        args = {"model": "M1", "seed": 0, "gen_kwargs": {"max_new_tokens": budget, "do_sample": False}}
+        (d / "results.json").write_text(json.dumps({"args": args}), encoding="utf-8")
         rows = [{"doc_id": i, "exact_match": bool(flag), "filter": "flexible-extract"}
                 for i, flag in enumerate(scores)]
         (d / "samples_gsm8k_0.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
@@ -331,7 +331,8 @@ def test_the_harness_decision_reads_the_current_arms_budget(tmp_path):
     other_budget = arm("other", 1024, [True] * 193 + [False] * 7)
 
     record = {"mode": "null_repeat", "rows": [{"scope": "gsm8k", "status": "measured", "noise_floor_pp": 5.0,
-                                               "conditions": {"tasks": ["gsm8k"], "generation_budget": 256},
+                                               "conditions": {"tasks": ["gsm8k"], "model": "M1", "seed": 0,
+                                                            "greedy": True, "generation_budget": 256},
                                                "pairing": {"paired_by": "doc_id", "items": 200,
                                                           "names": [str(i) for i in range(200)],
                                                           "measured": "scoring"}}]}
@@ -422,7 +423,7 @@ def test_a_repeat_scored_under_different_budgets_is_not_one_measurement(tmp_path
     assert row["status"] == "measured" and row["noise_floor_pp"] == 0.0
     assert row["conditions"]["generation_budget"] == 256
     # The runner named the seed it read under, so the decision has to name the same one.
-    same = {"model": "M1", "tasks": ["gsm8k"], "seed": 0, "generation_budget": 256,
+    same = {"model": "M1", "tasks": ["gsm8k"], "seed": 0, "greedy": True, "generation_budget": 256,
             "names": [str(i) for i in range(20)]}
     assert null_repeat_record(str(out), "gsm8k", same)["status"] == "measured"
     # A decision that names a budget the repeat did not read under is not served by that record.
@@ -642,3 +643,85 @@ def test_the_control_run_defers_the_sample_check_to_the_comparison(tmp_path):
     assert entry["noise_repeat"]["status"] == "measured"
     assert entry["noise_repeat"]["noise_floor_pp"] == 50.0
     assert entry["floor_pp"] < entry["decision_floor_pp"] == 50.0
+
+
+def test_a_repeat_scored_under_other_decoding_settings_is_not_one_read_twice(tmp_path):
+    """The decoding settings are part of the measurement. Two harness runs that read the same checkpoint, seed
+    and token budget under a different sampling rule are not one measurement read twice, so their score
+    difference is a changed condition, not the harness's noise (issue #68, PR #80 review round 9)."""
+    import importlib
+    import sys
+
+    nr = importlib.import_module("null_repeat")
+
+    def write(d, gen_kwargs):
+        d.mkdir()
+        args = {"model": "M1", "seed": 0, "gen_kwargs": gen_kwargs}
+        (d / "results.json").write_text(json.dumps({"args": args}), encoding="utf-8")
+        rows = [{"doc_id": i, "exact_match": i < 10, "filter": "flexible-extract"} for i in range(20)]
+        (d / "samples_gsm8k_0.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    write(first, {"max_new_tokens": 256, "do_sample": False})
+    write(second, {"max_new_tokens": 256, "do_sample": True, "temperature": 0.8})
+    out = tmp_path / "out.json"
+    saved = sys.argv
+    sys.argv = ["null_repeat.py", "--per-item-first", str(first), "--per-item-second", str(second),
+                "--tasks", "gsm8k", "--out", str(out)]
+    nr.main()
+    sys.argv = saved
+    row = json.loads(out.read_text(encoding="utf-8"))["rows"][0]
+    assert row["status"] == "unmeasured"
+    assert "decoding" in row["reason"] and "temperature" in row["reason"]
+    assert row["status"] == "unmeasured" and "not the same run read twice" in row["reason"]
+
+    # The same settings read twice, with no difference between the scores, is the measurement.
+    write(tmp_path / "again", {"max_new_tokens": 256, "do_sample": True, "temperature": 0.8})
+    sys.argv = ["null_repeat.py", "--per-item-first", str(second), "--per-item-second",
+                str(tmp_path / "again"), "--tasks", "gsm8k", "--out", str(out)]
+    nr.main()
+    sys.argv = saved
+    row = json.loads(out.read_text(encoding="utf-8"))["rows"][0]
+    assert row["status"] == "measured"
+    assert row["conditions"]["decoding"] == {"do_sample": True, "temperature": 0.8}
+
+
+def test_the_harness_decision_reads_the_model_from_the_arm_record(tmp_path):
+    """The comparison command does not have to be told the model again: the arm's own record names what its run
+    read under, and the decision recovers it. A record that names a model the run cannot name is not read as its
+    noise (issue #68, PR #80 review round 9)."""
+    import argparse
+    import importlib
+
+    pc = importlib.import_module("paired_compare")
+
+    arm_dir = tmp_path / "arm"
+    arm_dir.mkdir()
+    (arm_dir / "results.json").write_text(json.dumps(
+        {"args": {"model": "Qwen/Qwen3.8-27B", "seed": 7,
+                  "gen_kwargs": {"max_new_tokens": 256, "do_sample": False}}}), encoding="utf-8")
+
+    args = argparse.Namespace(model=None, seed=None, batch_size=None, greedy=None, judge=None, set=None,
+                              tasks="gsm8k")
+    conditions = pc.run_conditions(args, None, ["gsm8k"], arm_dir=arm_dir)
+    assert conditions["model"] == "Qwen/Qwen3.8-27B"
+    assert conditions["seed"] == 7
+    assert conditions["generation_budget"] == 256
+    assert conditions["greedy"] is True
+
+    # A flag still wins over the record when the run names it.
+    args.model = "Other/model"
+    assert pc.run_conditions(args, None, ["gsm8k"], arm_dir=arm_dir)["model"] == "Other/model"
+
+    # A record that names the model while the run cannot is not established as the same harness.
+    record = {"scope": "gsm8k", "status": "measured", "noise_floor_pp": 5.0,
+              "conditions": {"tasks": ["gsm8k"], "model": "Qwen/Qwen3.8-27B", "seed": 7, "greedy": True,
+                             "generation_budget": 256, "decoding": {"do_sample": False}},
+             "pairing": {"paired_by": "doc_id", "items": 20, "names": [str(i) for i in range(20)],
+                         "measured": "scoring"}}
+    path = tmp_path / "noise.json"
+    path.write_text(json.dumps({"mode": "null_repeat", "rows": [record]}), encoding="utf-8")
+    assert null_repeat_record(str(path), "gsm8k", {"tasks": ["gsm8k"]})["status"] == "unmeasured"
+    read = null_repeat_record(str(path), "gsm8k", dict(conditions, names=[str(i) for i in range(20)]))
+    assert read["status"] == "measured"
