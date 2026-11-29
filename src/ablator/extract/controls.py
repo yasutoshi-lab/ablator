@@ -192,6 +192,12 @@ def check_control_layer(direction_rows: int | None, arm_layer: int, wrong_layer:
         raise ValueError(f"the direction has {direction_rows} rows, so arm layer {arm_layer} has no row")
     shape = (control or {}).get("shape")
     recorded = (control or {}).get("layer")
+    # A shape the record cannot name has no layer to read it at, so the run refuses it before accepting any
+    # layer as a control for it (issue #66, PR #76 review round 12).
+    if shape == "unknown":
+        raise ValueError(f"the control estimate carries {control.get('rows')} rows, which is neither the "
+                         f"recorded rank ({control.get('rank')}) nor one row per layer for a model with "
+                         f"{num_layers} layers, so the run has no layer to name for it")
     if wrong_layer is None:
         if shape == "subspace" and recorded is not None:
             wrong_layer = recorded
@@ -204,10 +210,6 @@ def check_control_layer(direction_rows: int | None, arm_layer: int, wrong_layer:
         raise ValueError(f"layer {wrong_layer} is not inside the model's {num_layers} layers")
     if direction_rows is not None and direction_rows < wrong_layer + 2:
         raise ValueError(f"the direction has {direction_rows} rows, so layer {wrong_layer} has no row")
-    if shape == "unknown":
-        raise ValueError(f"the control estimate carries {control.get('rows')} rows, which is neither the "
-                         f"recorded rank ({control.get('rank')}) nor one row per layer for a model with "
-                         f"{num_layers} layers, so the run has no layer to name for it")
     if shape == "subspace" and recorded is not None and wrong_layer != recorded:
         raise ValueError(f"the control estimate was made at layer {recorded}, so layer {wrong_layer} is not a "
                          "control for it: a stored basis is read at the layer its record names")
@@ -280,6 +282,15 @@ def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float =
         out["reason"] = "the base side produced no rate, so the claim cannot be decided"
         return out
 
+    # A shape the record cannot name projects a different amount out of the sublayer, so the movement cannot be
+    # attributed to the direction (issue #66, PR #76 review round 12).
+    arm_side = sides.get("arm") or {}
+    if arm_side.get("vector_shape") is None:
+        out["claim"] = None
+        out["reason"] = ("the arm side has no shape the record can read, so the run cannot say the movement is "
+                         "the direction rather than the amount the shape projects out of the sublayer")
+        return out
+
     for name in CONTROL_SIDES:
         side = sides.get(name)
         if side is None:
@@ -308,7 +319,6 @@ def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float =
         return out
 
     controls = [out["against_base"].get(name) or {} for name in ("random", "wrong_layer")]
-    arm_side = sides.get("arm") or {}
     for name in ("random", "wrong_layer"):
         side = sides.get(name)
         if side is None:

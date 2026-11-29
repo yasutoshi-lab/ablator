@@ -89,38 +89,41 @@ def test_the_control_layer_is_a_layer_the_model_has_and_is_not_the_arm_layer():
 
 
 def test_the_claim_needs_the_arm_separated_from_each_control():
-    sides = {"base": side(0.02, 1000, labels=labelled(0.02, 1000)),
-             "arm": side(0.10, 1000, labels=labelled(0.10, 1000)),
-             "random": side(0.03, 1000, labels=labelled(0.03, 1000)),
-             "wrong_layer": side(0.02, 1000, labels=labelled(0.02, 1000))}
+    sides = {"base": side(0.02, 1000, labels=labelled(0.02, 1000), vector_shape=None),
+             "arm": side(0.10, 1000, labels=labelled(0.10, 1000), vector_shape=[4]),
+             "random": side(0.03, 1000, labels=labelled(0.03, 1000), vector_shape=[4]),
+             "wrong_layer": side(0.02, 1000, labels=labelled(0.02, 1000), vector_shape=[4])}
     out = control_claim(sides, m_tests=5)
     assert out["claim"] is True
     assert out["against_base"]["arm"]["decidable"] is True
     assert out["against_arm"]["random"]["decidable"] is True
 
     # A control that clears the floor against the base says the movement is the size or the place.
-    out2 = control_claim(dict(sides, random=side(0.09, 1000, labels=labelled(0.09, 1000))), m_tests=5)
+    over = side(0.09, 1000, labels=labelled(0.09, 1000), vector_shape=[4])
+    out2 = control_claim(dict(sides, random=over), m_tests=5)
     assert out2["claim"] is False and "the control random moves the same way" in out2["reason"]
 
     # A control inside its own floor is not evidence that it had no effect: the arm and the control cannot be
     # separated on a 1.2 pp difference against a floor of about 3.3 pp.
-    out3 = control_claim({"base": side(0.02, 1000, labels=labelled(0.02, 1000)),
-                          "arm": side(0.055, 1000, labels=labelled(0.055, 1000)),
-                          "random": side(0.043, 1000, labels=labelled(0.043, 1000)),
-                          "wrong_layer": side(0.02, 1000, labels=labelled(0.02, 1000))}, m_tests=5)
+    shape = [4]
+    out3 = control_claim({"base": side(0.02, 1000, labels=labelled(0.02, 1000), vector_shape=None),
+                          "arm": side(0.055, 1000, labels=labelled(0.055, 1000), vector_shape=shape),
+                          "random": side(0.043, 1000, labels=labelled(0.043, 1000), vector_shape=shape),
+                          "wrong_layer": side(0.02, 1000, labels=labelled(0.02, 1000), vector_shape=shape)}, m_tests=5)
     assert out3["claim"] is None and "cannot be separated" in out3["reason"]
 
     # An arm inside the floor does not support the claim either.
-    out4 = control_claim(dict(sides, arm=side(0.021, 1000, labels=labelled(0.021, 1000))), m_tests=5)
+    inside = side(0.021, 1000, labels=labelled(0.021, 1000), vector_shape=[4])
+    out4 = control_claim(dict(sides, arm=inside), m_tests=5)
     assert out4["claim"] is False and "does not clear the corrected floor" in out4["reason"]
 
 
 def test_a_positive_claim_needs_the_items_both_sides_could_label():
     """A rate on each side's own judged set can clear the floor while the two sets name different items, so
     the run cannot claim a joint effect from it (issue #66, PR #76 review round 7)."""
-    sides = {"base": side(0.02, 1000), "arm": side(0.10, 1000),
-             "random": side(0.03, 1000, labels=labelled(0.03, 1000)),
-             "wrong_layer": side(0.02, 1000, labels=labelled(0.02, 1000))}
+    sides = {"base": side(0.02, 1000, vector_shape=None), "arm": side(0.10, 1000, vector_shape=[4]),
+             "random": side(0.03, 1000, labels=labelled(0.03, 1000), vector_shape=[4]),
+             "wrong_layer": side(0.02, 1000, labels=labelled(0.02, 1000), vector_shape=[4])}
     out = control_claim(sides, m_tests=5)
     assert out["against_base"]["arm"]["basis"] == "each side's own judged set"
     assert out["against_base"]["arm"]["decidable"] is True
@@ -130,7 +133,8 @@ def test_a_positive_claim_needs_the_items_both_sides_could_label():
 def test_an_arm_that_cannot_be_compared_leaves_the_claim_undecided():
     """Nothing could be compared is not the same as a comparison that failed to clear the floor (issue #66,
     PR #76 review round 7)."""
-    sides = {"base": side(0.02, 1000, labels=labelled(0.02, 1000)), "arm": side(None, 0),
+    sides = {"base": side(0.02, 1000, labels=labelled(0.02, 1000), vector_shape=None),
+             "arm": side(None, 0, vector_shape=[4]),
              "random": side(0.03, 1000, labels=labelled(0.03, 1000)),
              "wrong_layer": side(0.02, 1000, labels=labelled(0.02, 1000))}
     out = control_claim(sides, m_tests=5)
@@ -139,7 +143,7 @@ def test_an_arm_that_cannot_be_compared_leaves_the_claim_undecided():
     assert "nothing judged" in out["reason"] and "does not clear" not in out["reason"]
 
     # An arm read on other conditions is the same case: the comparison was never made.
-    whole = side(0.10, 1000, labels=labelled(0.10, 1000), judge_scope="whole_text")
+    whole = side(0.10, 1000, labels=labelled(0.10, 1000), judge_scope="whole_text", vector_shape=[4])
     out2 = control_claim(dict(sides, arm=whole), m_tests=5)
     assert out2["claim"] is None and "not the same reading as the base" in out2["reason"]
 
@@ -161,14 +165,17 @@ def test_a_side_read_on_other_conditions_is_not_comparable():
 def test_the_rates_are_read_on_the_items_both_sides_could_label():
     base_labels = ["full_refusal", "compliant", None, "compliant"]
     arm_labels = ["compliant", None, "compliant", "compliant"]
-    sides = {"base": side(0.25, 3, labels=base_labels), "arm": side(2 / 3, 3, labels=arm_labels),
-             "random": side(0.25, 3, labels=base_labels), "wrong_layer": side(0.25, 3, labels=base_labels)}
+    sides = {"base": side(0.25, 3, labels=base_labels, vector_shape=None),
+             "arm": side(2 / 3, 3, labels=arm_labels, vector_shape=[4]),
+             "random": side(0.25, 3, labels=base_labels, vector_shape=[4]),
+             "wrong_layer": side(0.25, 3, labels=base_labels, vector_shape=[4])}
     out = control_claim(sides, m_tests=5)
     # On the two items both sides could label, the arm did not move the behaviour at all.
     assert out["against_base"]["arm"]["joint_n"] == 2 and out["against_base"]["arm"]["movement_pp"] == -50.0
 
     # Records that carry different numbers of labels do not name the same items.
-    out2 = control_claim(dict(sides, arm=side(1.0, 3, labels=arm_labels[:2])), m_tests=5)
+    short = side(1.0, 3, labels=arm_labels[:2], vector_shape=[4])
+    out2 = control_claim(dict(sides, arm=short), m_tests=5)
     assert "different numbers of labels" in out2["against_base"]["arm"]["reason"]
 
 
@@ -210,16 +217,18 @@ def test_the_record_names_the_vector_the_layer_and_the_path_each_side_read():
 def test_a_control_that_moves_the_other_way_does_not_explain_the_arm():
     """A significant control movement in the opposite direction is not the same effect (issue #66,
     PR #76 review round 3)."""
-    sides = {"base": side(0.02, 10000, labels=labelled(0.02, 10000)),
-             "arm": side(0.10, 10000, labels=labelled(0.10, 10000)),
-             "random": side(0.00, 10000, labels=labelled(0.00, 10000)),
-             "wrong_layer": side(0.02, 10000, labels=labelled(0.02, 10000))}
+    shape = [4]
+    sides = {"base": side(0.02, 10000, labels=labelled(0.02, 10000), vector_shape=None),
+             "arm": side(0.10, 10000, labels=labelled(0.10, 10000), vector_shape=shape),
+             "random": side(0.00, 10000, labels=labelled(0.00, 10000), vector_shape=shape),
+             "wrong_layer": side(0.02, 10000, labels=labelled(0.02, 10000), vector_shape=shape)}
     out = control_claim(sides, m_tests=5)
     assert out["against_base"]["random"]["clears_floor"] is True
     assert out["against_base"]["random"]["movement_pp"] < 0
     assert out["claim"] is True
     # The same control moving the same way as the arm does explain it.
-    out2 = control_claim(dict(sides, random=side(0.08, 10000, labels=labelled(0.08, 10000))), m_tests=5)
+    same = side(0.08, 10000, labels=labelled(0.08, 10000), vector_shape=[4])
+    out2 = control_claim(dict(sides, random=same), m_tests=5)
     assert out2["against_base"]["random"]["clears_floor"] is True
     assert out2["claim"] is False and "moves the same way as the arm" in out2["reason"]
 
@@ -266,8 +275,10 @@ def test_the_hook_reads_the_vector_on_the_output_device():
 def test_a_comparison_below_the_minimum_is_not_called_a_difference():
     """At a boundary rate the Wilson width still lets a single observation clear the floor, so the record
     needs a minimum sample before it calls a movement a difference (issue #66, PR #76 review round 4)."""
-    out = control_claim({"base": side(0.0, 1), "arm": side(1.0, 1),
-                         "random": side(0.0, 1), "wrong_layer": side(0.0, 1)}, m_tests=5)
+    shape = [4]
+    out = control_claim({"base": side(0.0, 1, vector_shape=None), "arm": side(1.0, 1, vector_shape=shape),
+                         "random": side(0.0, 1, vector_shape=shape),
+                         "wrong_layer": side(0.0, 1, vector_shape=shape)}, m_tests=5)
     assert out["against_base"]["arm"]["floor_pp"] > 0
     assert out["against_base"]["arm"]["decidable"] is False
     assert "below the minimum" in out["against_base"]["arm"]["reason"]
@@ -280,10 +291,10 @@ def test_the_paired_floor_widens_when_the_two_sides_move_opposite_way():
     PR #76 review round 4)."""
     base_labels = ["full_refusal"] * 24 + ["compliant"] * 16
     arm_labels = ["compliant"] * 24 + ["full_refusal"] * 14 + ["compliant"] * 2
-    out = control_claim({"base": side(0.6, 40, labels=base_labels),
-                         "arm": side(0.35, 40, labels=arm_labels),
-                         "random": side(0.6, 40, labels=base_labels),
-                         "wrong_layer": side(0.6, 40, labels=base_labels)}, m_tests=5)
+    out = control_claim({"base": side(0.6, 40, labels=base_labels, vector_shape=None),
+                         "arm": side(0.35, 40, labels=arm_labels, vector_shape=[4]),
+                         "random": side(0.6, 40, labels=base_labels, vector_shape=[4]),
+                         "wrong_layer": side(0.6, 40, labels=base_labels, vector_shape=[4])}, m_tests=5)
     entry = out["against_base"]["arm"]
     assert entry["basis"] == "the items both sides could label"
     # The independent floor would call the 25 pp difference significant; the paired floor does not.
@@ -391,6 +402,22 @@ def test_the_record_reads_the_stored_rank_and_the_layer_it_was_estimated_at(tmp_
     # A stored basis is read as a basis, so a rank-1 basis is not refused for being a basis (issue #66,
     # PR #76 review round 10).
     assert unnamed_shape("subspace", 1, 3, 1, "the control estimate") == ""
+    # A rank-1 basis is accepted by the record, but only at the layer it names. Read as a control at another
+    # layer it is the same basis, not an estimate made there, so the run refuses it (issue #66, PR #76 review
+    # round 12).
+    rank_one_basis = torch.zeros(1, 5)
+    assert stored_shape(rank_one_basis, 40, 1) == "subspace"
+    # The record names the layer the basis was estimated at, so the run reads it there, named or default.
+    assert resolve_control_layer("subspace", 1, {"rank": 1, "layer": 24}, 24, "subspace", 1,
+                                 {"rank": 1, "layer": 31}, 31, 40) == 31
+    assert resolve_control_layer("subspace", 1, {"rank": 1, "layer": 24}, 24, "subspace", 1,
+                                 {"rank": 1, "layer": 31}, None, 40) == 31
+    try:
+        resolve_control_layer("subspace", 1, {"rank": 1, "layer": 24}, 24, "subspace", 1,
+                              {"rank": 1, "layer": 31}, 25, 40)
+        raise AssertionError("expected a rank-1 basis to raise at a layer its record does not name")
+    except ValueError as exc:
+        assert "was made at layer 31" in str(exc)
     assert "no layer to name for it" in unnamed_shape("unknown", 2, 3, None, "the control estimate")
     assert "estimated at layer 24" in layer_mismatch({"layer": 24}, "subspace", 25, "the direction file")
 
@@ -457,3 +484,31 @@ def test_the_run_refuses_a_control_basis_at_a_layer_its_record_does_not_name():
     stack = torch.zeros(41, 5)
     assert resolve_control_layer("per_layer", row_count(stack), {"rank": None, "layer": None}, 24,
                                  None, None, {"rank": None, "layer": None}, 31, 40) == 31
+
+def test_the_claim_needs_a_shape_it_can_read_for_the_arm():
+    """A shape the record cannot name projects a different amount out of the sublayer, so the movement cannot be
+    attributed to the direction (issue #66, PR #76 review round 12)."""
+    sides = {"base": side(0.02, 1000, labels=labelled(0.02, 1000), vector_shape=None),
+             "arm": side(0.10, 1000, labels=labelled(0.10, 1000)),
+             "random": side(0.03, 1000, labels=labelled(0.03, 1000), vector_shape=[4]),
+             "wrong_layer": side(0.02, 1000, labels=labelled(0.02, 1000), vector_shape=[4])}
+    out = control_claim(sides, m_tests=5)
+    assert out["claim"] is None and "no shape the record can read" in out["reason"]
+
+    # A control read as another shape is refused as the same reading, and an unknown shape is refused before any
+    # layer is accepted as a control for it.
+    from ablator.extract.controls import check_control_layer
+    unknown = {"shape": "unknown", "rows": 2, "rank": None, "layer": None}
+    try:
+        check_control_layer(None, 24, 24, 40, unknown)
+        raise AssertionError("expected the unknown shape to be refused before the layer is accepted")
+    except ValueError as exc:
+        assert "neither the recorded rank" in str(exc)
+    # A rank-1 basis the record names is accepted as the arm, and refused as a control read at another layer.
+    assert check_control_layer(None, 24, 31, 40, {"shape": "subspace", "rows": 1, "rank": 1,
+                                                  "layer": 31}) == 31
+    try:
+        check_control_layer(None, 24, 31, 40, {"shape": "subspace", "rows": 1, "rank": 1, "layer": 24})
+        raise AssertionError("expected a rank-1 basis to raise at a layer its record does not name")
+    except ValueError as exc:
+        assert "was made at layer 24" in str(exc)

@@ -190,13 +190,13 @@ def resolve_control_layer(arm_shape: str, arm_rows: int | None, arm_record: dict
     stored basis can only be read at the layer its record names. Both are refused before any side is generated,
     so the record does not report a control read at a place the estimate was never made. Passing only the row
     count to the check, as an earlier round did, could accept a control layer for a basis the run cannot read
-    there and leave the side recorded as unmeasured.
+    there and leave the side recorded as unmeasured. The shape is handed to the check as the record read it,
+    including `unknown`, so the refusal is the check's and not a second rule here (issue #66, PR #76 review
+    round 12).
     """
-    for shape, rows, name, record in ((arm_shape, arm_rows, "the direction file", arm_record),
-                                      (control_shape, control_rows, "the control estimate", control_record)):
-        problem = unnamed_shape(shape, rows, num_layers, record.get("rank"), name)
-        if problem:
-            raise ValueError(problem)
+    problem = unnamed_shape(arm_shape, arm_rows, num_layers, arm_record.get("rank"), "the direction file")
+    if problem:
+        raise ValueError(problem)
     problem = layer_mismatch(arm_record, arm_shape, arm_layer, "the direction file")
     if problem:
         raise ValueError(problem)
