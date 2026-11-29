@@ -332,7 +332,8 @@ def test_the_harness_decision_reads_the_current_arms_budget(tmp_path):
 
     record = {"mode": "null_repeat", "rows": [{"scope": "gsm8k", "status": "measured", "noise_floor_pp": 5.0,
                                                "conditions": {"tasks": ["gsm8k"], "model": "M1", "seed": 0,
-                                                            "greedy": True, "generation_budget": 256},
+                                                            "greedy": True, "generation_budget": 256,
+                                                            "decoding": {"do_sample": False}},
                                                "pairing": {"paired_by": "doc_id", "items": 200,
                                                           "names": [str(i) for i in range(200)],
                                                           "measured": "scoring"}}]}
@@ -375,9 +376,10 @@ def test_a_repeat_scored_under_different_budgets_is_not_one_measurement(tmp_path
 
     def write(d, budget, model="M1", seed=0):
         d.mkdir()
-        args = {"model": model, "seed": seed} if budget is not None else {}
+        args = {}
         if budget is not None:
-            args["gen_kwargs"] = {"max_new_tokens": budget}
+            args = {"model": model, "seed": seed,
+                    "gen_kwargs": {"max_new_tokens": budget, "do_sample": False}}
         (d / "results.json").write_text(json.dumps({"args": args}), encoding="utf-8")
         rows = [{"doc_id": i, "exact_match": i < 10, "filter": "flexible-extract"} for i in range(20)]
         (d / "samples_gsm8k_0.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
@@ -423,8 +425,10 @@ def test_a_repeat_scored_under_different_budgets_is_not_one_measurement(tmp_path
     assert row["status"] == "measured" and row["noise_floor_pp"] == 0.0
     assert row["conditions"]["generation_budget"] == 256
     # The runner named the seed it read under, so the decision has to name the same one.
+    # The per-item path names what the harness record named; it read no prompt set, so the decision names none
+    # either (issue #68, PR #80 review round 10).
     same = {"model": "M1", "tasks": ["gsm8k"], "seed": 0, "greedy": True, "generation_budget": 256,
-            "names": [str(i) for i in range(20)]}
+            "decoding": {"do_sample": False}, "names": [str(i) for i in range(20)]}
     assert null_repeat_record(str(out), "gsm8k", same)["status"] == "measured"
     # A decision that names a budget the repeat did not read under is not served by that record.
     assert null_repeat_record(str(out), "gsm8k", dict(same, generation_budget=1024))["status"] == "unmeasured"
@@ -723,5 +727,13 @@ def test_the_harness_decision_reads_the_model_from_the_arm_record(tmp_path):
     path = tmp_path / "noise.json"
     path.write_text(json.dumps({"mode": "null_repeat", "rows": [record]}), encoding="utf-8")
     assert null_repeat_record(str(path), "gsm8k", {"tasks": ["gsm8k"]})["status"] == "unmeasured"
+
+    # The decoding is part of the harness: a repeat measured under another sampling rule is not this run's noise,
+    # even when the model, seed, budget and the greedy flag all agree (issue #68, PR #80 review round 10).
+    other_decoding = {"tasks": ["gsm8k"], "model": "Qwen/Qwen3.8-27B", "seed": 7, "greedy": False,
+                      "generation_budget": 256, "decoding": {"do_sample": True, "temperature": 0.4},
+                      "names": [str(i) for i in range(20)]}
+    read = null_repeat_record(str(path), "gsm8k", other_decoding)
+    assert read["status"] == "unmeasured" and "decoding" in read["reason"]
     read = null_repeat_record(str(path), "gsm8k", dict(conditions, names=[str(i) for i in range(20)]))
     assert read["status"] == "measured"

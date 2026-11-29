@@ -32,7 +32,7 @@ SCOPE_NAMES = {"segment": "answer_segment", "whole": "whole_text"}
 # What a null repeat has to share with the run that reads it. A field the record does not name is not compared,
 # so a record that names nothing cannot be called compatible with a run that names conditions.
 CONDITION_FIELDS = ("model", "set", "tasks", "seed", "generation_budget", "generation_batch_size", "greedy",
-                    "judge")
+                    "judge", "decoding")
 
 
 def refused(label: str | None) -> bool:
