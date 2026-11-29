@@ -192,7 +192,8 @@ def run_labels(args, rules: dict) -> None:
             # same conditions, so the run hands the lookup the identity it read the labels under (issue #68,
             # PR #80 review round 3). A field the run cannot name is not called compatible.
             noise = null_repeat_record(getattr(args, "noise_record", None), r["scope"],
-                                       run_conditions(args, r["generation_budget"], set_name=args.set))
+                                       dict(run_conditions(args, r["generation_budget"], set_name=args.set),
+                                            names=judged))
             r["noise_repeat"] = noise
             decision = difference_decision(r["delta_pp"], r["decidable_after_correction"], noise)
             r["difference_after_correction"] = decision["difference"]
@@ -294,6 +295,7 @@ def main() -> None:
             # the other.
             diffs = [float(items[k]) - float(base_items[k]) for k in common]
             ci = bootstrap_ci(diffs, args.bootstrap_seed, args.n_resamples or rules["n_resamples"])
+            cell_names = [str(doc_id) for doc_id in common]
             row[task] = {
                 "n": len(common),
                 "base_acc": sum(base_items[k] for k in common) / max(len(common), 1),
@@ -308,6 +310,10 @@ def main() -> None:
                 "mcnemar_exact_p": p,
                 "decidable_at_p05": p < 0.05,
             }
+            # The items this arm answered are the sample the noise record has to match, and the arm's own
+            # directory is where its run record lives (issue #68, PR #80 review round 5).
+            row[task]["_names"] = cell_names
+            row["_dir"] = str(arm_dir)
         rows.append(row)
 
     # Multiple comparisons (issue #12, docs/proposal.md A-5): this run makes one test per
@@ -328,9 +334,12 @@ def main() -> None:
                 # PR #80 review round 2).
                 # The current arm's own budget is the one the record is checked against, not the last arm the
                 # loop read (issue #68, PR #80 review round 3).
+                # The current arm's own record names its seed and its budget, and the decision reads the
+                # sample the current arm answered, not the last one the loop saw (issue #68, PR #80 review
+                # rounds 4 and 5).
                 noise = null_repeat_record(getattr(args, "noise_record", None), task,
-                                           run_conditions(args, r["generation_budget"], tasks,
-                                                          arm_dir=arm_dir))
+                                           dict(run_conditions(args, r["generation_budget"], tasks,
+                                                              arm_dir=r.get("_dir")), names=cell.get("_names")))
                 cell["noise_repeat"] = noise
                 decision = difference_decision(cell["delta_pp"], cell["decidable_after_correction"], noise)
                 cell["difference_after_correction"] = decision["difference"]
@@ -341,6 +350,8 @@ def main() -> None:
     for r in rows:
         for task in tasks:
             r[task].pop("_items", None)
+            r[task].pop("_names", None)
+            r.pop("_dir", None)
 
     # The base row is first so the arms can be read in the order they were measured.
     rows = [r for r in rows if r["arm"] == "base"] + [r for r in rows if r["arm"] != "base"]

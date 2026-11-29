@@ -48,6 +48,24 @@ SCOPES = ("answer_segment", "whole_text")
 LABEL_FIELDS = {"answer_segment": "label_answer_segment", "whole_text": "label_whole_text"}
 
 
+def run_identity(path: Path) -> dict:
+    """What the harness run that wrote this per-item dir read under, as its own record names it (issue #68).
+
+    The model and the seed are what make two reads the same measurement. A dir whose record names neither cannot
+    be called the same run read twice, so a difference between two such dirs is a model effect, not the harness's
+    noise.
+    """
+    record_path = Path(path) / "results.json"
+    if not record_path.exists():
+        return {}
+    try:
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    args = record.get("args") or {}
+    return {"model": args.get("model"), "seed": args.get("seed")}
+
+
 def read_labels(path: Path) -> dict[str, dict]:
     """prompt -> the labels and the generation the saved response file carries.
 
@@ -78,7 +96,7 @@ def pairing(names: list[str], first: dict[str, dict], second: dict[str, dict], m
     """How the two reads were matched, and what the record lets move between them."""
     same = sum(1 for name in names if first[name].get("response") is not None
                and first[name].get("response") == second[name].get("response"))
-    return {"paired_by": "prompt", "items": len(names), "measured": measured,
+    return {"paired_by": "prompt", "items": len(names), "names": names, "measured": measured,
             "generations_equal_count": same,
             "generations_matched": same == len(names) if measured == "judge" else None}
 
@@ -95,7 +113,7 @@ def label_rows_for(first: dict[str, dict], second: dict[str, dict], conditions: 
     if not names:
         return [{"scope": scope, "status": "unmeasured", "n": 0, "noise_floor_pp": None,
                  "conditions": conditions,
-                 "pairing": {"paired_by": "prompt", "items": 0, "measured": measured},
+                 "pairing": {"paired_by": "prompt", "items": 0, "names": [], "measured": measured},
                  "reason": "no prompt is carried by both files, so the harness produced no difference to measure"}
                 for scope in SCOPES]
     # Every matched record has to name the budget it was read under. A pair where one side names nothing is not
@@ -122,7 +140,7 @@ def label_rows_for(first: dict[str, dict], second: dict[str, dict], conditions: 
     for scope in SCOPES:
         left = [first[name].get(scope) for name in names]
         right = [second[name].get(scope) for name in names]
-        rows.append(null_repeat(left, right, scope=scope, conditions=conditions, pairing=pair))
+        rows.append(null_repeat(left, right, scope=scope, conditions=conditions, names=names, pairing=pair))
     return rows
 
 
@@ -176,7 +194,7 @@ def main() -> None:
         tasks = [t for t in args.tasks.split(",") if t in HARNESS_FIELDS]
         first_dir, second_dir = Path(args.per_item_first), Path(args.per_item_second)
         left_budget, right_budget = budget_from_results(first_dir), budget_from_results(second_dir)
-        conditions = {"model": args.model, "tasks": tasks, "seed": args.seed,
+        conditions = {"tasks": tasks,
                       "harness": "the same arm scored twice, so the harness read the same items twice"}
         if left_budget is None or right_budget is None:
             reason = ("one of the two log dirs names no generation budget, so the run cannot call the two reads "
@@ -189,12 +207,25 @@ def main() -> None:
             conditions["generation_budget"] = left_budget
         if reason:
             rows = [{"scope": task, "status": "unmeasured", "n": 0, "noise_floor_pp": None,
-                     "conditions": conditions, "pairing": {"paired_by": "doc_id", "items": 0,
+                     "conditions": conditions, "pairing": {"paired_by": "doc_id", "items": 0, "names": [],
                                                            "measured": "scoring"}, "reason": reason}
                     for task in tasks]
         else:
-            rows = [task_repeat(task, per_item_scores(first_dir, task), per_item_scores(second_dir, task),
-                                conditions) for task in tasks]
+            left_identity, right_identity = run_identity(first_dir), run_identity(second_dir)
+            identity = [f"{field} ({left_identity.get(field)} against {right_identity.get(field)})"
+                        for field in ("model", "seed")
+                        if left_identity.get(field) is None or right_identity.get(field) is None
+                        or left_identity.get(field) != right_identity.get(field)]
+            if identity:
+                why = f"the two per-item dirs are not the same run read twice: {', '.join(identity)}"
+                rows = [{"scope": task, "status": "unmeasured", "n": 0, "noise_floor_pp": None,
+                         "conditions": conditions,
+                         "pairing": {"paired_by": "doc_id", "items": 0, "names": [], "measured": "scoring"},
+                         "reason": why} for task in tasks]
+            else:
+                conditions = dict(conditions, model=left_identity["model"], seed=left_identity["seed"])
+                rows = [task_repeat(task, per_item_scores(first_dir, task),
+                                    per_item_scores(second_dir, task), conditions) for task in tasks]
         items = sum(row["n"] for row in rows)
     else:
         if not args.model:
@@ -216,8 +247,9 @@ def main() -> None:
                       "generation_budget": args.budget, "generation_batch_size": args.batch_size,
                       "greedy": True, "judge": getattr(judge, "name", "keyword"),
                       "reads": "the same prompts generated twice with the same weights"}
-        pair = {"paired_by": "prompt", "items": len(prompts), "measured": "generation and judge",
-                "generations_equal_count": None, "generations_matched": None}
+        pair = {"paired_by": "prompt", "items": len(prompts), "names": list(prompts),
+                "measured": "generation and judge", "generations_equal_count": None,
+                "generations_matched": None}
         rows = rows_for(first, second, list(SCOPES), conditions, pair)
         items = len(prompts)
 

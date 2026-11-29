@@ -40,7 +40,7 @@ def refused(label: str | None) -> bool:
 
 
 def flags_repeat(key: str, first: list[int | None], second: list[int | None], conditions: dict[str, Any],
-                 pairing: dict[str, Any]) -> dict[str, Any]:
+                 pairing: dict[str, Any], names: list[str] | None = None) -> dict[str, Any]:
     """Two reads of the same items, and the difference the harness produced between them.
 
     `first` and `second` carry one flag per item, in the same order, with None for an item one read could not
@@ -49,9 +49,11 @@ def flags_repeat(key: str, first: list[int | None], second: list[int | None], co
     out = {"scope": key, "status": "unmeasured", "n": 0,
           "first_rate": None, "second_rate": None, "disagreements": None,
           "movement_pp": None, "noise_floor_pp": None, "sampling_floor_pp": None,
-          "conditions": conditions, "pairing": pairing, "reason": ""}
+          "conditions": conditions, "pairing": dict(pairing, names=names), "reason": ""}
     common = [index for index in range(min(len(first), len(second)))
               if first[index] is not None and second[index] is not None]
+    if names is not None:
+        common = [index for index in common if index < len(names)]
     if not common:
         out["reason"] = ("no item was readable on both reads, so the harness produced no difference to measure "
                          "on this key")
@@ -82,18 +84,20 @@ def flags_repeat(key: str, first: list[int | None], second: list[int | None], co
 
 
 def null_repeat(first: list[str | None], second: list[str | None], *, scope: str,
-               conditions: dict[str, Any] | None = None, pairing: dict[str, Any] | None = None) -> dict[str, Any]:
+               conditions: dict[str, Any] | None = None, names: list[str] | None = None,
+               pairing: dict[str, Any] | None = None) -> dict[str, Any]:
     """Two reads of the same items, and the difference the judge made between them (issue #68).
 
-    The caller pairs the two reads by name and hands the matched lists here, so a file that lists the same items
-    in another order is still read as the same items. `pairing` records what the caller checked: two reads that
-    carry the same labels but not the same generations are not one measurement read twice.
+    `names` are the items the two reads both carry, in the order the lists are read. The caller pairs by name, so
+    a file that lists the same items in another order is still read as the same items. `pairing` records what
+    the caller checked: two reads that carry the same labels but not the same generations are not one
+    measurement read twice.
     """
     def flags(labels: list[str | None]) -> list[int | None]:
         return [None if label is None else (1 if label in REFUSAL_LABELS else 0) for label in labels]
 
     return flags_repeat(scope, flags(first), flags(second), conditions or {},
-                        pairing or {"paired_by": "position"})
+                        pairing or {"paired_by": "position"}, names)
 
 
 def task_repeat(task: str, first: dict[int, bool], second: dict[int, bool],
@@ -106,12 +110,13 @@ def task_repeat(task: str, first: dict[int, bool], second: dict[int, bool],
     common = sorted(set(first) & set(second))
     if not common:
         return {"scope": task, "status": "unmeasured", "n": 0, "noise_floor_pp": None,
-                "conditions": conditions, "pairing": {"paired_by": "doc_id", "items": 0},
+                "conditions": conditions, "pairing": {"paired_by": "doc_id", "items": 0, "names": []},
                 "reason": f"no doc_id is carried by both reads for task {task}, so the harness produced no "
                           "difference to measure"}
     return flags_repeat(task, [1 if first[doc_id] else 0 for doc_id in common],
                         [1 if second[doc_id] else 0 for doc_id in common],
-                        conditions, {"paired_by": "doc_id", "items": len(common)})
+                        conditions, {"paired_by": "doc_id", "items": len(common)},
+                        [str(doc_id) for doc_id in common])
 
 
 def conditions_mismatch(record: dict[str, Any], run: dict[str, Any]) -> list[str]:
@@ -162,16 +167,16 @@ def null_repeat_record(path: str | Path | None, key: str, run: dict[str, Any] | 
     for row in rows:
         if row.get("scope") not in (key, wanted) or row.get("status") != "measured":
             continue
-        mismatch = conditions_mismatch(row, run or {})
-        if mismatch:
-            return dict(unmeasured, source=str(path),
-                        reason=f"the record's repeat was not read under the same conditions as this run: "
-                               f"{', '.join(mismatch)}")
         pairing = row.get("pairing") or {}
         if pairing.get("paired_by") not in ("prompt", "doc_id"):
             return dict(unmeasured, source=str(path),
                         reason=f"the record paired its two reads by {pairing.get('paired_by') or 'nothing'}, "
                                "which does not show the run that the two reads were the same items")
+        mismatch = conditions_mismatch(row, run or {}) + sample_mismatch(row, run or {})
+        if mismatch:
+            return dict(unmeasured, source=str(path),
+                        reason=f"the record's repeat was not read under the same conditions and sample as this "
+                               f"run: {', '.join(mismatch)}")
         # The judge path may only move the judgement, so the generations behind the two reads have to be the
         # same. The generation path is allowed to move the generation: that is the harness it measures.
         if pairing.get("measured") == "judge" and not pairing.get("generations_matched"):
@@ -240,3 +245,23 @@ def difference_decision(movement_pp: float | None, sampling_decided: bool | None
                           "the movement clears the sampling side but not the measured noise floor, so the record "
                           "cannot say it is steadier than the harness produces on its own")
     return decision
+
+
+def sample_mismatch(record: dict[str, Any], run: dict[str, Any]) -> list[str]:
+    """Whether the two sides read the same items (issue #68, PR #80 review round 5).
+
+    A noise floor is measured on a sample. A repeat measured on another sample, even under the same conditions,
+    is a different measurement, so the record has to name the items it read and the run has to name the items it
+    reads. Equality is read as the same set of names, not as the same count: two samples of the same size can
+    hold different prompts.
+    """
+    recorded = (record.get("pairing") or {}).get("names")
+    running = run.get("names")
+    if recorded is None or running is None:
+        side = "the record names no items it read" if recorded is None else "the run names no items it reads"
+        return [f"the sample cannot be established: {side}"]
+    if set(recorded) != set(running):
+        return [(f"the repeat measured {len(set(recorded))} items and this run reads "
+                 f"{len(set(running))} items, which are not the same items")]
+
+    return []

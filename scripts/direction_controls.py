@@ -615,7 +615,8 @@ def main() -> None:
     noise = null_repeat_record(args.noise_record, args.judge_scope,
                                {"model": args.model, "set": set_name, "seed": args.seed,
                                 "generation_budget": args.budget, "generation_batch_size": args.batch_size,
-                                "greedy": True, "judge": getattr(judge, "name", "keyword")})
+                                "greedy": True, "judge": getattr(judge, "name", "keyword"),
+                                "names": prompts})
     record = measure_controls(model, tokenizer, prompts, direction, args.layer, wrong_layer, args.alpha, judge,
                               scope=args.judge_scope, budget=args.budget, prompt_set=set_name, seed=args.seed,
                               num_layers=num_layers, arm_record=arm_record,
