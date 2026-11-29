@@ -36,7 +36,7 @@ export ABULATOR_MAX_MEMORY='{"0": "20GiB", "cpu": "64GiB"}'
 .venv/bin/ablator eval --model $MODEL --run-dir $RUN --device auto ...
 ```
 
-base と編集済みモデルの両方を読み込む `eval` では、編集済み側だけ別のデバイスに置く `--edited-device`（例: `--device cuda:0 --edited-device cuda:1`）も使える。
+base と編集済みモデルの両方を読み込む `eval` には制約がある。`edit --save` で保存した編集済みモデル（`$RUN/artifacts`）は `ABULATOR_MAX_MEMORY` を読まずにロードされるため、上限は base 側にしか効かない。編集済み側は `--edited-device` で別のデバイスに置く（例: `--device cuda:0 --edited-device cuda:1`、GPU が 1 枚なら `--edited-device cpu`）。
 
 ### [0] provenance — ベースモデルの確認
 
