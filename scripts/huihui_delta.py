@@ -105,6 +105,13 @@ def control_reading(key: str, control_dir: Path | None, control_map: dict, base_
         return {"status": "not measured",
                 "reason": "the control's tensor is not the same shape as the base's, so the two deltas are "
                           "not the same measurement"}
+    # A weight whose axes are neither the residual axis (dim 0) nor an axis that can be transposed onto it has
+    # no direction to project onto the basis, so the reading cannot compare it at all. A per-head normalization
+    # weight is the ordinary case: its length is head_dim, not the hidden size (issue #71).
+    if not _has_residual_axis(base_t, hidden):
+        return {"status": "not measured",
+                "reason": "the tensor has no axis of the hidden size, so its direction cannot be read on the "
+                          "residual axis and the basis cannot be projected onto it"}
     delta = control_t.double() - base_t.double()
     energy = float(delta.pow(2).sum())
     out = {"status": "measured", "delta_norm": round(energy ** 0.5, 6), "per_component_energy_share": {}}
@@ -152,34 +159,76 @@ def control_reading(key: str, control_dir: Path | None, control_map: dict, base_
                                                   if value > 0 and share.get(name, 0.0) == 0]
     out["family_explained_without_control"] = round(sum(share[name] for name in out["components_only_on_huihui"]),
                                                     4)
-    if out["control_top_direction_in_our_basis"] > 0:
-        if top is None:
-            out["cannot_distinguish"] = ("the control shows a direction on this tensor while huihui changed "
-                                        "nothing there, so the reading cannot attribute it to the edit family")
-        elif not out["read_as_the_same_direction"]:
+    # A control direction that is not the same line as huihui's is kept as what the reading cannot distinguish
+    # whether or not it lies inside the basis span: the span tells which part the family can express, not which
+    # side the change came from (issue #71).
+    if top is None:
+        out["cannot_distinguish"] = ("the control shows a direction on this tensor while huihui changed nothing "
+                                    "there, so the reading cannot attribute it to the edit family")
+    elif not out["read_as_the_same_direction"]:
+        if out["control_top_direction_in_our_basis"] > 0:
             out["cannot_distinguish"] = ("the control's top direction is inside the basis span while huihui's "
                                         "top direction is not the same line, so this reading cannot distinguish "
                                         "the family's change from fine-tuning in general")
+        else:
+            out["cannot_distinguish"] = ("the control's top direction is outside the basis span and is not the "
+                                        "same line as huihui's, so the reading cannot attribute it to the family")
     return out
 
 
-def _seed_outside_the_null_space(a: torch.Tensor) -> torch.Tensor | None:
-    """A unit basis vector the matrix does not annihilate, or None when the matrix itself is zero."""
-    for j in range(a.shape[1]):
+EXTRA_SEEDS = 8
+
+
+def _has_residual_axis(t: torch.Tensor, hidden: int) -> bool:
+    """Whether the tensor can be oriented with the residual axis as dim 0 (issue #71)."""
+    return (t.dim() == 1 and t.shape[0] == hidden) or (t.dim() > 1 and hidden in t.shape)
+
+
+def _candidate_seeds(a: torch.Tensor) -> list[torch.Tensor]:
+    """Seeds the power iteration can start from, in the order the reading tries them.
+
+    A seed the matrix annihilates reaches no direction, and a single unit vector can sit in an invariant
+    subspace that misses the top singular direction: for `[[1, -1, 0, 0], [0, 0, 2, -2]]` the first unit vector
+    keeps the iteration on the smaller direction. The row with the largest norm is tried first after the
+    all-ones seed, then a few unit vectors (issue #71).
+    """
+    seeds = [torch.ones(a.shape[1], dtype=torch.float64) / a.shape[1] ** 0.5]
+    row_norms = a.norm(dim=1)
+    r = int(torch.argmax(row_norms))
+    if float(row_norms[r]) > 0:
+        seeds.append(a[r] / float(row_norms[r]))
+    for j in range(min(EXTRA_SEEDS, a.shape[1])):
         e = torch.zeros(a.shape[1], dtype=torch.float64)
         e[j] = 1.0
-        if float((a @ e).norm()) > 0:
-            return e
-    return None
+        seeds.append(e)
+    return seeds
+
+
+def _reached_direction(a: torch.Tensor, seed: torch.Tensor, iters: int) -> tuple[float, torch.Tensor] | None:
+    """The singular value and left direction power iteration converges to from one seed, or None when the seed
+    is in the null space."""
+    v = seed
+    for _ in range(iters):
+        w = a.T @ (a @ v)
+        n = float(w.norm())
+        if n == 0:
+            return None
+        v = w / n
+    u = a @ v
+    s = float(u.norm())
+    if s == 0:
+        return None
+    return s, u / s
 
 
 def top_left_direction(mat: torch.Tensor, iters: int = POWER_ITERS) -> torch.Tensor:
     """Power iteration for the top left-singular direction of a (residual-axis, other) matrix.
 
     The direction is returned on the residual axis, so its length is the size of dim 0 whatever the matrix
-    shape is, and a one-dimensional weight is read as its own direction. An all-ones seed can sit in the
-    matrix's null space, so the iteration restarts from a direction the matrix does not annihilate. A zero
-    vector is named only when the matrix itself is zero (issue #71).
+    shape is, and a one-dimensional weight is read as its own direction. The all-ones seed can sit in the
+    matrix's null space, and a single unit vector can be locked into an invariant subspace that misses the top
+    singular direction, so the reading tries the candidate seeds and keeps the direction that reaches the
+    largest singular value. A zero vector is named only when the matrix itself is zero (issue #71).
     """
     a = mat.double()
     if a.dim() == 1:
@@ -187,20 +236,14 @@ def top_left_direction(mat: torch.Tensor, iters: int = POWER_ITERS) -> torch.Ten
         # residual axis, so the direction the reading names is the change itself (issue #71).
         n1 = float(a.norm())
         return a / n1 if n1 > 0 else torch.zeros_like(a)
-    v = torch.ones(a.shape[1], dtype=torch.float64) / a.shape[1] ** 0.5
-    for _ in range(iters):
-        w = a.T @ (a @ v)
-        n = float(w.norm())
-        if n == 0:
-            v = _seed_outside_the_null_space(a)
-            if v is None:
-                return torch.zeros(a.shape[0], dtype=torch.float64)
-            continue
-        v = w / n
-    u = a @ v
-    if float(u.norm()) == 0:
+    best = None
+    for seed in _candidate_seeds(a):
+        reached = _reached_direction(a, seed, iters)
+        if reached is not None and (best is None or reached[0] > best[0]):
+            best = reached
+    if best is None:
         return torch.zeros(a.shape[0], dtype=torch.float64)
-    return u / float(u.norm())
+    return best[1]
 
 
 def main() -> int:
@@ -260,14 +303,24 @@ def main() -> int:
         delta = hui_t.double() - base_t.double()
         energy = float(delta.pow(2).sum())
         entry = {"key": key, "layer": layer, "module": module, "shape": list(base_t.shape),
-                 "delta_norm": round(energy ** 0.5, 6), "huihui_changed": energy > args.eps ** 2}
+                 "delta_norm": round(energy ** 0.5, 6), "huihui_changed": energy > args.eps ** 2,
+                 "huihui_side": "changed" if energy > args.eps ** 2 else "no change"}
+        zero_share = {f"component_{i}": 0.0 for i in range(basis.shape[0])}
+        if not _has_residual_axis(base_t, hidden):
+            entry["degeneration"] = "no axis of the hidden size"
+            entry["cosine_delta_with_family_block"] = None
+            entry["alpha_implied"] = None
+            entry["note"] = ("the tensor has no axis of the hidden size, so the basis cannot be projected onto "
+                            "it and neither side's direction is read here")
+            entry["control"] = control_reading(key, control_dir, control_map, base_t, None, zero_share, basis,
+                                              hidden, args.eps, args.distinguish_eps)
+            rows.append(entry)
+            continue
         # A direction the control has on a tensor huihui left as the base is a direction the reading cannot
         # attribute to the edit family, so the control is read on the unchanged keys too. Naming huihui's side as
         # nothing changed keeps that apart from a control that shows nothing (issue #71).
         if not entry["huihui_changed"]:
-            entry["huihui_side"] = "no change"
-            entry["control"] = control_reading(key, control_dir, control_map, base_t, None,
-                                              {f"component_{i}": 0.0 for i in range(basis.shape[0])}, basis,
+            entry["control"] = control_reading(key, control_dir, control_map, base_t, None, zero_share, basis,
                                               hidden, args.eps, args.distinguish_eps)
             rows.append(entry)
             continue
@@ -292,6 +345,19 @@ def main() -> int:
         entry["cosine_top_direction_with_basis_0"] = round(float(top @ basis[0]), 4)
         entry["cosine_top_direction_with_basis_span"] = round(
             float(sum((top @ basis[i]) ** 2 for i in range(basis.shape[0])) ** 0.5), 4)
+
+        if mat.dim() == 1:
+            # A one-dimensional weight has no block to compare: `u (u^T W)` is the direction times a scalar, so
+            # the family test would only say the delta points the same way as its own top direction. The record
+            # names that as degenerate rather than a cosine (issue #71).
+            entry["cosine_delta_with_family_block"] = None
+            entry["alpha_implied"] = None
+            entry["degeneration"] = "one-dimensional weight"
+            entry["note"] = ("the family block is not formed on a one-dimensional weight, so the family test "
+                            "reads nothing here")
+            dirs_by_layer.append((layer, top))
+            rows.append(entry)
+            continue
 
         if mat.dim() == 1:
             # A one-dimensional weight has no block to compare: `u (u^T W)` is the direction times a scalar, so
@@ -334,9 +400,12 @@ def main() -> int:
     # The flags decide the change test, not the rounded norm the record writes: an aggregate that read the
     # rounded value could count a row named as no change as a change (issue #71).
     changed = [r for r in rows if r["huihui_changed"]]
+    # A changed tensor with no axis of the hidden size has no share in the basis to aggregate, so the layer and
+    # module sums read only the rows the projection could be applied to (issue #71).
+    projected = [r for r in changed if r.get("delta_energy_in_our_basis") is not None]
     by_layer: dict[int, dict] = {}
     by_module: dict[str, dict] = {}
-    for r in changed:
+    for r in projected:
         lay = by_layer.setdefault(r["layer"], {"keys": 0, "energy": 0.0, "in_span": 0.0})
         lay["keys"] += 1
         lay["energy"] += r["delta_norm"] ** 2
@@ -354,7 +423,7 @@ def main() -> int:
             # reading is the absolute cosine; the sign is kept out of the aggregate.
             cross.append((la, lb, round(abs(float(va @ vb)), 4)))
     cross.sort(key=lambda t: -t[2])
-    mean_share = sum(r["delta_energy_in_our_basis"] for r in changed) / max(len(changed), 1)
+    mean_share = sum(r["delta_energy_in_our_basis"] for r in projected) / max(len(projected), 1)
     # What the control reading gives on the keys compared. A key where huihui's share is fully shared with the
     # control is not read as the family expressing the change, and a key where only the control changed is a
     # direction the reading cannot attribute to the family (issue #71).

@@ -19,7 +19,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from scripts.huihui_delta import control_reading, main
+from scripts.huihui_delta import control_reading, main, top_left_direction
 
 HIDDEN = 3
 BASIS = torch.eye(HIDDEN, dtype=torch.float64)
@@ -359,3 +359,49 @@ def test_keys_that_could_not_be_compared_are_not_read_as_no_change(tmp_path):
     assert control["status"] == "partially measured"
     assert "could not be compared with huihui at all" in control["reason"]
     assert "huihui carries no tensor for this key" in control["keys_not_comparable"][0]["reason"]
+
+def test_a_tensor_with_no_residual_axis_is_not_compared(tmp_path):
+    """A per-head normalization weight has the length of a head, not the hidden size, so the basis cannot be
+    projected onto it. The record names that as not comparable for both sides instead of failing the run
+    (issue #71)."""
+    key = "model.language_model.layers.0.q_norm.weight"
+    base = torch.zeros(2, dtype=torch.float64)
+    write(tmp_path / "base", {key: base})
+    write(tmp_path / "huihui", {key: base})
+    write(tmp_path / "control", {key: torch.tensor([1.0, 1.0], dtype=torch.float64)})
+    direction = tmp_path / "direction.safetensors"
+    save_file({"direction": torch.eye(HIDDEN, dtype=torch.float64)}, direction)
+
+    out = run_main(tmp_path / "base", tmp_path / "huihui", tmp_path / "control", direction, tmp_path / "out.json")
+    row = out["rows"][0]
+    assert row["degeneration"] == "no axis of the hidden size"
+    assert row["control"]["status"] == "not measured"
+    assert "no axis of the hidden size" in row["control"]["reason"]
+    assert out["control"]["keys_measured"] == 0
+    assert out["control"]["status"] == "not measured"
+
+
+def test_a_control_direction_outside_the_basis_span_is_recorded(tmp_path):
+    """The basis span says which part the family can express, not which side the change came from. A control
+    direction orthogonal to the basis is still recorded as what the reading cannot attribute to the family
+    (issue #71)."""
+    key = "model.language_model.layers.0.q_proj.weight"
+    basis = torch.eye(HIDDEN, dtype=torch.float64)[:1]
+    base = torch.zeros(HIDDEN, HIDDEN, dtype=torch.float64)
+    # The control's delta points along component 1, outside the rank-1 basis.
+    write(tmp_path / "control", {key: outer(1, [1.0, 0.0, 0.0])})
+    share = {"component_0": 1.0}
+    out = control_reading(key, tmp_path / "control", {key: "model.safetensors"}, base,
+                          torch.eye(HIDDEN, dtype=torch.float64)[0], share, basis, HIDDEN, EPS, 0.01)
+    assert out["control_top_direction_in_our_basis"] == 0.0
+    assert "outside the basis span" in out["cannot_distinguish"]
+
+
+def test_power_iteration_keeps_the_direction_that_reaches_the_largest_singular_value(tmp_path):
+    """A single unit vector can sit in an invariant subspace that misses the top singular direction. The all-ones
+    seed is annihilated by this matrix, so the reading has to pick the candidate that reaches the larger
+    singular value rather than the first one it can start from (issue #71)."""
+    a = torch.tensor([[1.0, -1.0, 0.0, 0.0], [0.0, 0.0, 2.0, -2.0]], dtype=torch.float64)
+    top = top_left_direction(a)
+    # The block with singular value 2 is the second one, so its left direction is the second row axis.
+    assert abs(float(top @ torch.tensor([0.0, 1.0], dtype=torch.float64))) == 1.0
