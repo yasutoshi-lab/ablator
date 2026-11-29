@@ -48,15 +48,16 @@ from ablator.manifest import MANIFEST_NAME  # noqa: E402
 from ablator.evaluate.refusal import KeywordJudge, judge_batch  # noqa: E402
 from ablator.edit.weights import resolve_gammas  # noqa: E402
 from ablator.evaluate.noise import null_repeat_record  # noqa: E402
-from ablator.extract.controls import (EQUIVALENCE_MARGIN_PP, check_control_layer,  # noqa: E402
-                                      control_claim, effective_rank, effective_shape, norm_matched_random,
-                                      stored_shape)
+from ablator.extract.controls import (CONTROL_SIDES, EQUIVALENCE_MARGIN_PP, check_control_layer,  # noqa: E402
+                                      control_claim, effective_rank, effective_shape, matched_dense,
+                                      norm_matched_random, stored_shape)
 from ablator.evaluate.paired import ensure_pad_token  # noqa: E402
 from ablator.hooks import single_layer_ablation_generate  # noqa: E402
 
 VECTORS = {"base": "nothing injected", "arm": "the direction row at the chosen layer",
            "random": "a norm-matched random vector at the same layer",
-           "wrong_layer": "the direction estimated at another layer, read in the same shape as the arm's"}
+           "wrong_layer": "the direction estimated at another layer, read in the same shape as the arm's",
+           "matched_dense": "the arm's removal budget spread over every direction of the hidden size"}
 
 
 def plain_generate(model, tokenizer, prompts: list[str], budget: int, batch_size: int = 8) -> list[str]:
@@ -90,7 +91,7 @@ def side_record(name: str, layer: int | None, alpha: float, judge: KeywordJudge,
                normalize: bool, vector: torch.Tensor | None = None, vector_kind: str | None = None,
                stored_rank_value: int | None = None, refusal_rows: int | None = None,
                deflection_row_excluded: int | None = None, batch_size: int | None = None,
-               post_norm_gains: bool = False) -> dict:
+               post_norm_gains: bool = False, matched_on: str | None = None) -> dict:
     """One side as the record carries it (issue #66).
 
     The per-item labels travel with the side: a rate on one side's judged set is not a rate on the same items
@@ -142,6 +143,9 @@ def side_record(name: str, layer: int | None, alpha: float, judge: KeywordJudge,
         "judge_scope": judged["scope"],
         "greedy": True,
         "seed": seed,
+        # What this side was matched to the arm on. The matched dense control is read on the removal budget and
+        # lets the shape move, so the record names the axis it was matched on (issue #69).
+        "matched_on": matched_on,
         "hook_normalize": normalize,
     }
 
@@ -446,15 +450,19 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
     sides = {}
     # The random side is the arm read with a different vector, so it carries the shape the arm file record
     # named; the wrong-layer side carries the shape its own file record named (issue #66, PR #76 review round 19).
-    for name, vector, row, alpha_value, kind, stored, rows_named, deflection in (
-            ("base", None, None, 0.0, None, None, None, None),
+    for name, vector, row, alpha_value, kind, stored, rows_named, deflection, matched_on in (
+            ("base", None, None, 0.0, None, None, None, None, None),
             ("arm", arm_vector, layer, alpha, arm_kind, arm_record.get("rank"),
-             arm_record.get("refusal_rows"), arm_record.get("deflection_row")),
+             arm_record.get("refusal_rows"), arm_record.get("deflection_row"), None),
             ("random", (norm_matched_random(arm_vector, seed) if arm_vector is not None else None),
              layer, alpha, arm_kind, arm_record.get("rank"), arm_record.get("refusal_rows"),
-             arm_record.get("deflection_row")),
+             arm_record.get("deflection_row"), "norm"),
             ("wrong_layer", control_vector, wrong_layer, alpha, control_kind, control_record.get("rank"),
-             control_record.get("refusal_rows"), control_record.get("deflection_row"))):
+             control_record.get("refusal_rows"), control_record.get("deflection_row"), "layer"),
+            # The matched dense control is the same budget read as a dense projection, so it carries the shape it
+            # applies rather than the arm's stored shape (issue #69).
+            ("matched_dense", (matched_dense(arm_vector, seed) if arm_vector is not None else None),
+             layer, alpha, "dense", None, None, None, "budget")):
         if name != "base" and vector is None:
             reason = control_reason if name == "wrong_layer" else (
                 "the stored shape cannot be told apart from a stack of one row per layer, so the arm has no "
@@ -462,18 +470,20 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
             sides[name] = {"name": name, "status": "unmeasured", "vector": VECTORS[name], "layer": row,
                            "vector_shape": None, "vector_rank": None, "vector_kind": kind,
                            "stored_rank": stored, "refusal_rows": rows_named,
-                           "deflection_row_excluded": deflection, "reason": reason}
+                           "deflection_row_excluded": deflection, "matched_on": matched_on, "reason": reason}
             continue
         responses = generate(prompts, vector, row, alpha_value)
         sides[name] = side_record(name, row, alpha_value, judge, prompts, responses, scope=scope,
                                   budget=budget, prompt_set=prompt_set, seed=seed, normalize=False,
                                   vector=vector, vector_kind=kind, stored_rank_value=stored,
                                   refusal_rows=rows_named, deflection_row_excluded=deflection,
-                                  batch_size=batch_size, post_norm_gains=bool(gammas))
+                                  batch_size=batch_size, post_norm_gains=bool(gammas),
+                                  matched_on=matched_on)
 
     # The run makes one comparison per control side against the base, and one between the arm and each
-    # control, so the corrected floor is read against the whole count, not against one side's test.
-    tests = (len(sides) - 1) + 2
+    # control, so the corrected floor is read against the whole count, not against one side's test
+    # (issue #69: the matched dense control adds one to both counts).
+    tests = (len(sides) - 1) + (len(sides) - 2)
     record = {"sides": sides, "m_tests": tests,
               "claim": control_claim(sides, tests, equivalence_pp=equivalence_pp, noise=noise, run=run)}
     # The rank the run measured is the rank the edit applied, not the rank the basis was stored at, so the

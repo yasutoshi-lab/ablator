@@ -40,7 +40,16 @@ from ..evaluate.noise import (EQUALITY_TOLERANCE_PP, conditions_mismatch, decisi
 from ..evaluate.refusal import REFUSAL_LABELS
 from ..evaluate.stats import two_proportion_floor, wilson
 
-CONTROL_SIDES = ("arm", "random", "wrong_layer")
+CONTROL_SIDES = ("arm", "random", "wrong_layer", "matched_dense")
+# What each control holds constant against the arm. The matched dense control is read at the same removal budget
+# and lets the shape move: spreading the arm's energy over every direction of the hidden size is the comparison
+# the claim needs, because a control that cannot be separated from the arm says the movement is the size of the
+# budget rather than the choice of rank (issue #69).
+CONTROL_AXIS = {"random": "the size of the vector", "wrong_layer": "the place it is injected at",
+                "matched_dense": "the size of the removal budget, spread over every direction"}
+# The shape fields are the axis the matched dense comparison is read on, so they are recorded as the difference
+# being measured instead of refusing the comparison.
+SHAPE_AXIS_FIELDS = ("vector_shape", "vector_rank")
 BASE_SIDE = "base"
 # A comparison read on fewer items than this cannot be called a difference, whatever the floor says: at a
 # boundary rate the Wilson width still lets a single observation clear it (issue #66, PR #76 review round 4).
@@ -107,6 +116,26 @@ def norm_matched_random(row: torch.Tensor, seed: int = 0) -> torch.Tensor:
     for index in range(rank):
         out[index] = q[:, index].to(row.dtype) * float(row[index].norm())
     return out
+
+
+def matched_dense(row: torch.Tensor, seed: int = 0) -> torch.Tensor:
+    """The dense control read at the same removal budget as the arm's rows (issue #69).
+
+    The arm projects out `rank` directions. A dense control spreads the same removed energy over every direction
+    of the hidden size, so the comparison measures what is projected out rather than how much. The hook applies
+    `R.T @ R`, so a dense `R = s * I` applies `s ** 2 * I`, and `s` follows the budget: the control's squared norm
+    is the sum of the arm rows' squared norms.
+
+    The control is not read at the arm's shape. It is read at the same budget, which is the thing the claim
+    compares, so the shape difference is recorded as the axis of the comparison.
+    """
+    rows = row if row.dim() > 1 else row.reshape(1, -1)
+    hidden = int(rows.shape[-1])
+    budget = sum(float(part.norm()) ** 2 for part in rows)
+    if not hidden or not budget:
+        return torch.zeros(hidden, hidden, dtype=row.dtype)
+    scale = (budget / hidden) ** 0.5
+    return (torch.eye(hidden, dtype=torch.float32) * scale).to(row.dtype)
 
 
 def stored_shape(direction: torch.Tensor, num_layers: int, rank: int | None = None,
@@ -189,8 +218,13 @@ def side_mismatch(base: dict[str, Any], side: dict[str, Any]) -> str:
     parts = []
     for field, label in COMPARABLE_FIELDS:
         base_value, side_value = base.get(field), side.get(field)
-        if base_value is not None and side_value is not None and base_value != side_value:
-            parts.append(f"{label} ({base_value} against {side_value})")
+        if base_value is None or side_value is None or base_value == side_value:
+            continue
+        if side.get("matched_on") == "budget" and field in SHAPE_AXIS_FIELDS:
+            # The control is matched on the removal budget, not on the shape: the shape is what the comparison
+            # measures, so a difference here does not refuse the comparison (issue #69).
+            continue
+        parts.append(f"{label} ({base_value} against {side_value})")
     if not side.get("same_items") and base.get("prompt_n") and side.get("prompt_n") and \
             base["prompt_n"] != side["prompt_n"]:
         parts.append(f"the items ({side['prompt_n']} read against {base['prompt_n']} the base was read on)")
@@ -313,6 +347,11 @@ def _compare(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: f
              "joint_n": None, "joint_names": None, "movement_pp": None, "floor_pp": None,
              "noise_floor_pp": None,
              "decision_floor_pp": None, "decidable": None, "basis": None, "underpowered": False}
+    if left.get("matched_on") == "budget" or right.get("matched_on") == "budget":
+        # The shape is the axis this comparison measures, so the record keeps the two sides' shapes apart from
+        # the conditions they were read on (issue #69).
+        entry["matched_on"] = "budget"
+        entry["shape_axis"] = {"left": left.get("vector_shape"), "right": right.get("vector_shape")}
     left_labels, right_labels = left.get("labels"), right.get("labels")
     indicators: list[tuple[int, int]] | None = None
     if left_labels is not None and right_labels is not None:
@@ -475,7 +514,7 @@ def _pair_entry(right: dict[str, Any], basis: str | None) -> dict[str, Any]:
     """
     name = right.get("name") or "the right side"
     return {"name": name, "left": name, "right": name, "joint_n": None, "movement_pp": None,
-            "floor_pp": None, "decidable": None, "basis": basis}
+            "floor_pp": None, "decidable": None, "basis": basis, "matched_on": right.get("matched_on")}
 
 
 def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float = 0.05,
@@ -535,7 +574,9 @@ def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float =
         out["reason"] = arm_entry.get("reason") or "the arm produced no comparison the record could read"
         return out
 
-    for name in ("random", "wrong_layer"):
+    for name in CONTROL_SIDES:
+        if name == "arm":
+            continue
         side = sides.get(name)
         if side is None:
             out["against_arm"][name] = {"name": name, "decidable": None, "reason": "this side was not measured"}
@@ -589,7 +630,7 @@ def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float =
                         "against_arm": {name: _pair(dict(common["arm"], name="arm"),
                                                     dict(common[name], name=name), m_tests, alpha, basis,
                                                     noise, run)
-                                        for name in ("random", "wrong_layer")}}
+                                        for name in CONTROL_SIDES if name != "arm"}}
 
     arm_common = out["on_common"]["against_base"].get("arm") or {}
     if not arm_common.get("decidable"):
@@ -613,8 +654,8 @@ def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float =
     # is: the size the run holds constant, or the place it injects at, moves the behaviour on its own. The sign
     # says only whether that movement is the same effect as the arm's or an opposite one (issue #66, PR #76
     # review rounds 3 and 85).
-    significant = [name for name in ("random", "wrong_layer")
-                   if (out["on_common"]["against_base"].get(name) or {}).get("clears_floor")]
+    significant = [name for name in CONTROL_SIDES if name != "arm"
+                   and (out["on_common"]["against_base"].get(name) or {}).get("clears_floor")]
     if significant:
         out["claim"] = False
         same = [name for name in significant
@@ -623,8 +664,8 @@ def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float =
         if same:
             out["reason"] = ("the control " + " and the control ".join(same) +
                              " moves the same way as the arm and clears the corrected floor on the items every "
-                             "side shares, so the movement is read as the size of the vector or the place it is "
-                             "injected at, not as the direction")
+                             "side shares, so the movement is read as " +
+                             " or ".join(CONTROL_AXIS[name] for name in same) + ", not as the direction")
         else:
             out["reason"] = ("the control " + " and the control ".join(opposite) +
                              " clears the corrected floor against the base in the opposite direction, so the "
@@ -636,22 +677,24 @@ def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float =
     # is not the same as the control having no effect. The claim treats a control as a no-effect control when
     # the whole interval of its movement lies inside the margin the record reads, so the arm's movement cannot
     # still be the size of the vector or the place it is injected at (issue #66, PR #76 review round 87).
-    for name in ("random", "wrong_layer"):
+    for name in CONTROL_SIDES:
+        if name == "arm":
+            continue
         entry = out["on_common"]["against_base"].get(name) or {}
         entry["equivalent"] = equivalent(entry, equivalence_pp)
 
-    unproven = [name for name in ("random", "wrong_layer")
-                if not out["on_common"]["against_base"][name]["equivalent"]]
+    unproven = [name for name in CONTROL_SIDES if name != "arm"
+                and not out["on_common"]["against_base"][name]["equivalent"]]
     if unproven:
         out["claim"] = None
         out["reason"] = (f"the control {' and the control '.join(unproven)} cannot be shown to have no effect: "
                          f"its interval reaches past the {equivalence_pp} pp the record reads equivalence "
-                         "against, so the arm's movement could still be the size of the vector or the place it "
-                         "is injected at")
+                         "against, so the arm's movement could still be " +
+                         " or ".join(CONTROL_AXIS[name] for name in unproven))
         return out
 
-    inseparable = [name for name in ("random", "wrong_layer")
-                   if not (out["on_common"]["against_arm"].get(name) or {}).get("decidable")]
+    inseparable = [name for name in CONTROL_SIDES if name != "arm"
+                   and not (out["on_common"]["against_arm"].get(name) or {}).get("decidable")]
     if inseparable:
         out["claim"] = None
         out["reason"] = (f"the arm and the control {' and the control '.join(inseparable)} cannot be separated "
