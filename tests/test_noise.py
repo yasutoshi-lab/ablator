@@ -1262,8 +1262,8 @@ def test_the_record_and_the_sample_log_are_taken_from_the_same_run(tmp_path):
                                                          encoding="utf-8")
 
     run = harness_run(base)
-    assert run == newer
-    # The settings and the scores are read from the same dir, so the decision does not validate a floor against
+    assert run == newer / "lm_eval_results_20261129_0200.json"
+    # The settings and the scores are read from the same run, so the decision does not validate a floor against
     # another run's settings.
     assert harness_record(base)["args"]["gen_kwargs"]["max_new_tokens"] == 256
     assert sample_log(base, "gsm8k") == newer / "samples_gsm8k_20261129_0200.jsonl"
@@ -1271,9 +1271,29 @@ def test_the_record_and_the_sample_log_are_taken_from_the_same_run(tmp_path):
 
     assert per_item_scores(base, "gsm8k", *HARNESS_FIELDS["gsm8k"]) == {0: True, 1: True}
 
-    # A dir with no record still resolves its own log.
+    # The newest run for the same model did not score gsm8k, so its log is not the earlier run's
+    # (issue #68, PR #80 review round 18).
+    newest = tmp_path / "modelX"
+    newest.mkdir(parents=True)
+    (newest / "lm_eval_results_20261129_0300.json").write_text(json.dumps(
+        {"args": {"model": "hf", "model_args": "pretrained=Qwen", "seed": 3,
+                  "gen_kwargs": {"max_new_tokens": 512, "do_sample": False}}}), encoding="utf-8")
+    (newest / "samples_ifeval_20261129_0300.jsonl").write_text(
+        json.dumps({"doc_id": 0, "prompt_level_strict_acc": True}) + "\n", encoding="utf-8")
+    (newest / "samples_gsm8k_20261129_0200.jsonl").write_text(
+        json.dumps({"doc_id": 0, "exact_match": False, "filter": "flexible-extract"}) + "\n", encoding="utf-8")
+    assert harness_record(newest)["args"]["gen_kwargs"]["max_new_tokens"] == 512
+    assert sample_log(newest, "gsm8k") is None
+    assert per_item_scores(newest, "gsm8k", *HARNESS_FIELDS["gsm8k"]) == {}
+    assert sample_log(newest, "ifeval") == newest / "samples_ifeval_20261129_0300.jsonl"
+
+    # A record named `results.json` carries no timestamp, so its own dir is the run and its log is read there.
     lone = tmp_path / "lone"
     lone.mkdir()
-    (lone / "samples_gsm8k_20261129_0300.jsonl").write_text(
+    (lone / "results.json").write_text(json.dumps({"args": {"model": "hf", "model_args": "pretrained=Qwen",
+        "gen_kwargs": {"max_new_tokens": 256}}}), encoding="utf-8")
+    (lone / "samples_gsm8k.jsonl").write_text(
         json.dumps({"doc_id": 0, "exact_match": False, "filter": "flexible-extract"}) + "\n", encoding="utf-8")
-    assert harness_record(lone) == {} and per_item_scores(lone, "gsm8k", *HARNESS_FIELDS["gsm8k"]) == {0: False}
+    assert harness_record(lone)["args"]["gen_kwargs"]["max_new_tokens"] == 256
+    assert sample_log(lone, "gsm8k") == lone / "samples_gsm8k.jsonl"
+    assert per_item_scores(lone, "gsm8k", *HARNESS_FIELDS["gsm8k"]) == {0: False}

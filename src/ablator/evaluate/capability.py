@@ -162,19 +162,22 @@ HARNESS_FIELDS = {
 }
 
 
-def harness_run(arm_dir: Path) -> Path:
-    """The dir one harness run wrote, resolved once so the record and its per-item logs describe the same run
-    (issue #68, PR #80 review round 17).
+def harness_run(arm_dir: Path) -> Path | None:
+    """The record file of the run the decision reads, resolved once so the record and its logs are the same run
+    (issue #68, PR #80 review rounds 17 and 18).
 
     An output dir can hold several models or several repeats. The file name carries the run's timestamp, so the
-    newest name is the newest run; sorting whole paths would instead pick a lexicographically later directory and
-    could pair a record with another run's log.
+    newest name is the newest run; sorting whole paths would instead pick a lexicographically later directory.
     """
-    d = Path(arm_dir)
-    records = [p for p in d.rglob("*results*.json") if p.is_file()]
-    if not records:
-        return d
-    return max(records, key=lambda p: p.name).parent
+    records = [p for p in Path(arm_dir).rglob("*results*.json") if p.is_file()]
+    return max(records, key=lambda p: p.name) if records else None
+
+
+def run_stamp(record: Path) -> str:
+    """The timestamp the run named its own files with, read from the record's name (issue #68, PR #80 review
+    round 18). A record written as `results.json` carries no stamp, so its run is matched by the directory."""
+    parts = record.name.removesuffix(".json").split("_")
+    return "_".join(parts[-2:]) if len(parts) >= 2 else ""
 
 
 def harness_record(arm_dir: Path) -> dict:
@@ -186,15 +189,11 @@ def harness_record(arm_dir: Path) -> dict:
     record inside its model dir instead of as `results.json`. Older releases write `results.json` in that dir.
     Both name the settings the run read under, so the reader takes the file the run wrote.
     """
-    run = harness_run(arm_dir)
-    path = run / "results.json"
-    if not path.exists():
-        candidates = [p for p in sorted(run.rglob("*results*.json")) if p.is_file()]
-        if not candidates:
-            return {}
-        path = candidates[-1]
+    record = harness_run(arm_dir)
+    if record is None:
+        return {}
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(record.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return {}
 
@@ -203,12 +202,27 @@ def sample_log(arm_dir: Path, task: str) -> Path | None:
     """The per-item log the harness wrote for one task, wherever the layout put it (issue #68, PR #80 review
     round 15).
 
-    `--log_samples` writes `samples_<task>_<timestamp>.jsonl` next to the results record, which for the runner is
-    the model dir under the output path. The log is taken from the run the record names, so the scores and the
-    settings the decision reads come from one run (issue #68, PR #80 review round 17).
+    `--log_samples` writes `samples_<task>_<timestamp>.jsonl` (older releases write `samples_<task>.jsonl`) next
+    to the results record, which for the runner is
+    the model dir under the output path. The log is taken from the run the record names, under the timestamp that
+    record carries: a later run can omit a task an earlier run scored, so the newest log in the dir is not
+    necessarily this run's, and reading it would put old scores under another run's settings
+    (issue #68, PR #80 review rounds 15, 17 and 18). When the selected run wrote no log for the task, this returns
+    None and the caller says so instead of reading an earlier run.
     """
-    files = [p for p in sorted(harness_run(arm_dir).rglob(f"samples_{task}_*.jsonl")) if p.is_file()]
-    return files[-1] if files else None
+    record = harness_run(arm_dir)
+    if record is None:
+        # A dir that holds only per-item logs is read as the run those logs belong to.
+        files = [p for p in sorted(Path(arm_dir).rglob(f"samples_{task}*.jsonl")) if p.is_file()]
+        return files[-1] if files else None
+    files = [p for p in sorted(record.parent.rglob(f"samples_{task}*.jsonl")) if p.is_file()]
+    if not files:
+        return None
+    stamp = run_stamp(record)
+    if not stamp:
+        return files[-1]
+    same_run = [p for p in files if stamp in p.name]
+    return same_run[-1] if same_run else None
 
 
 def per_item_scores(arm_dir: Path, task: str,

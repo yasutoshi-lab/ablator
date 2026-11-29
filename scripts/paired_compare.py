@@ -315,7 +315,8 @@ def main() -> None:
             # (issue #68, PR #80 review round 16).
             log = sample_log(arm_dir, task)
             if log is None:
-                row[task] = {"error": f"no per-item log under {arm_dir}, looking for samples_{task}_*.jsonl"}
+                row[task] = {"error": f"{arm_dir} names a run that wrote no per-item log for task {task}, so "
+                                   "the scores are not this run's"}
                 continue
             items = per_item_scores(arm_dir, task, field, filt)
             if not items:
