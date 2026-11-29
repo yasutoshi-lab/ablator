@@ -51,12 +51,11 @@ def test_a_component_the_control_shows_is_not_read_as_the_family(tmp_path):
     reading does not attribute it to the edit family (issue #71)."""
     key = "model.language_model.layers.0.q_proj.weight"
     # huihui's delta puts all its energy on component 0; the control puts energy on the same component.
-    share = {"component_0": 1.0, "component_1": 0.0, "component_2": 0.0}
     base = torch.zeros(HIDDEN, HIDDEN, dtype=torch.float64)
     control_dir = tmp_path / "control"
     write(control_dir, {key: outer(0, [0.0, 1.0, 0.0])})
-    out = control_reading(key, control_dir, {key: "model.safetensors"}, base,
-                          torch.eye(HIDDEN, dtype=torch.float64)[0], share, BASIS, HIDDEN, EPS, 0.01)
+    out = control_reading(key, control_dir, {key: "model.safetensors"}, base, outer(0, [1.0, 0.0, 0.0]), BASIS,
+                          HIDDEN, EPS, 0.01)
     assert out["status"] == "measured"
     assert out["components_shared_with_huihui"] == ["component_0"]
     assert out["components_only_on_huihui"] == []
@@ -70,9 +69,8 @@ def test_the_control_can_show_a_direction_huihui_does_not(tmp_path):
     base = torch.zeros(HIDDEN, HIDDEN, dtype=torch.float64)
     # The control's delta has its own top direction, on component 0, while huihui's sits on component 1.
     write(tmp_path / "control", {key: outer(0, [1.0, 0.0, 0.0])})
-    share = {"component_0": 0.0, "component_1": 1.0, "component_2": 0.0}
-    out = control_reading(key, tmp_path / "control", {key: "model.safetensors"}, base,
-                          torch.eye(HIDDEN, dtype=torch.float64)[1], share, BASIS, HIDDEN, EPS, 0.01)
+    out = control_reading(key, tmp_path / "control", {key: "model.safetensors"}, base, outer(1, [1.0, 0.0, 0.0]),
+                          BASIS, HIDDEN, EPS, 0.01)
     assert out["components_only_on_the_control_side"] == ["component_0"]
     assert out["components_only_on_huihui"] == ["component_1"]
     assert "cannot distinguish" in out.get("cannot_distinguish", "")
@@ -85,9 +83,8 @@ def test_a_control_that_shows_nothing_keeps_huihui_alone(tmp_path):
     key = "model.language_model.layers.0.q_proj.weight"
     base = torch.zeros(HIDDEN, HIDDEN, dtype=torch.float64)
     write(tmp_path / "control", {key: base})
-    out = control_reading(key, tmp_path / "control", {key: "model.safetensors"}, base,
-                          torch.eye(HIDDEN, dtype=torch.float64)[0], {"component_0": 1.0}, BASIS, HIDDEN,
-                          EPS, 0.01)
+    out = control_reading(key, tmp_path / "control", {key: "model.safetensors"}, base, outer(0, [1.0, 0.0, 0.0]),
+                          BASIS, HIDDEN, EPS, 0.01)
     assert out["status"] == "measured" and out["energy_in_our_basis"] == 0.0
     assert "no change" in out.get("note", "")
     # Nothing on the control side to share means huihui's whole share on this key stays undistinguished.
@@ -100,8 +97,7 @@ def test_without_a_control_the_saying_is_left_out(tmp_path):
     """A delta record that names no control cannot tell the family's change from fine-tuning in general, so the
     record says that instead of keeping the cosine as the claim (issue #71)."""
     key = "model.language_model.layers.0.q_proj.weight"
-    out = control_reading(key, None, {}, torch.zeros(HIDDEN, HIDDEN),
-                          torch.eye(HIDDEN, dtype=torch.float64)[0], {"component_0": 1.0}, BASIS, HIDDEN,
+    out = control_reading(key, None, {}, torch.zeros(HIDDEN, HIDDEN), outer(0, [1.0, 0.0, 0.0]), BASIS, HIDDEN,
                           EPS, 0.01)
     assert out["status"] == "not measured"
     assert "cannot tell the edit family's change from fine-tuning in general" in out["reason"]
@@ -115,9 +111,8 @@ def test_a_cosine_of_half_is_not_read_as_the_same_direction(tmp_path):
     base = torch.zeros(HIDDEN, HIDDEN, dtype=torch.float64)
     u = torch.tensor([0.5, 3 ** 0.5 / 2, 0.0], dtype=torch.float64)
     write(tmp_path / "control", {key: torch.outer(u, torch.tensor([1.0, 0.0, 0.0], dtype=torch.float64))})
-    share = {"component_0": 1.0, "component_1": 0.0, "component_2": 0.0}
-    out = control_reading(key, tmp_path / "control", {key: "model.safetensors"}, base,
-                          torch.eye(HIDDEN, dtype=torch.float64)[0], share, BASIS, HIDDEN, EPS, 0.01)
+    out = control_reading(key, tmp_path / "control", {key: "model.safetensors"}, base, outer(0, [1.0, 0.0, 0.0]),
+                          BASIS, HIDDEN, EPS, 0.01)
     assert out["cosine_top_direction_with_huihui_top"] == 0.5
     assert not out["read_as_the_same_direction"]
     assert "cannot distinguish" in out.get("cannot_distinguish", "")
@@ -126,7 +121,7 @@ def test_a_cosine_of_half_is_not_read_as_the_same_direction(tmp_path):
     write(tmp_path / "control2", {key: torch.outer(torch.eye(HIDDEN, dtype=torch.float64)[0],
                                                   torch.tensor([1.0, 0.0, 0.0], dtype=torch.float64))})
     out2 = control_reading(key, tmp_path / "control2", {key: "model.safetensors"}, base,
-                           torch.eye(HIDDEN, dtype=torch.float64)[0], share, BASIS, HIDDEN, EPS, 0.01)
+                           outer(0, [1.0, 0.0, 0.0]), BASIS, HIDDEN, EPS, 0.01)
     assert out2["read_as_the_same_direction"]
     assert "cannot_distinguish" not in out2
 
@@ -139,9 +134,9 @@ def test_a_control_direction_is_named_on_the_residual_axis(tmp_path):
     base = torch.zeros(HIDDEN, 2, dtype=torch.float64)
     # The columns sum to zero, so the all-ones seed is annihilated and the iteration has to restart.
     write(tmp_path / "control", {key: torch.tensor([[1.0, -1.0], [0.0, 0.0], [0.0, 0.0]], dtype=torch.float64)})
-    share = {"component_0": 1.0, "component_1": 0.0, "component_2": 0.0}
     out = control_reading(key, tmp_path / "control", {key: "model.safetensors"}, base,
-                          torch.eye(HIDDEN, dtype=torch.float64)[1], share, BASIS, HIDDEN, EPS, 0.01)
+                          torch.tensor([[0.0, 0.0], [1.0, 0.0], [0.0, 0.0]], dtype=torch.float64), BASIS, HIDDEN,
+                          EPS, 0.01)
     assert out["status"] == "measured"
     assert out["cosine_top_direction_with_huihui_top"] == 0.0
     assert "cannot distinguish" in out.get("cannot_distinguish", "")
@@ -310,9 +305,9 @@ def test_the_classification_reads_the_shares_before_rounding(tmp_path):
     # component 1 carries 4.9e-5 of the control's energy, which the record rounds to 0.0.
     control = torch.tensor([[1.0, 0.0, 0.0], [0.0, 0.007, 0.0], [0.0, 0.0, 0.0]], dtype=torch.float64)
     write(tmp_path / "control", {key: control})
-    share = {"component_0": 0.5, "component_1": 0.5, "component_2": 0.0}
-    out = control_reading(key, tmp_path / "control", {key: "model.safetensors"}, base,
-                          torch.eye(HIDDEN, dtype=torch.float64)[0], share, BASIS, HIDDEN, EPS, 0.01)
+    huihui = torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]], dtype=torch.float64)
+    out = control_reading(key, tmp_path / "control", {key: "model.safetensors"}, base, huihui, BASIS, HIDDEN, EPS,
+                          0.01)
     assert out["per_component_energy_share"]["component_1"] == 0.0
     assert out["components_shared_with_huihui"] == ["component_0", "component_1"]
     assert out["components_only_on_huihui"] == []
@@ -397,11 +392,11 @@ def test_a_control_direction_outside_the_basis_span_is_recorded(tmp_path):
     base = torch.zeros(HIDDEN, HIDDEN, dtype=torch.float64)
     # The control's delta points along component 1, outside the rank-1 basis.
     write(tmp_path / "control", {key: outer(1, [1.0, 0.0, 0.0])})
-    share = {"component_0": 1.0}
-    out = control_reading(key, tmp_path / "control", {key: "model.safetensors"}, base,
-                          torch.eye(HIDDEN, dtype=torch.float64)[0], share, basis, HIDDEN, EPS, 0.01)
+    out = control_reading(key, tmp_path / "control", {key: "model.safetensors"}, base, outer(0, [1.0, 0.0, 0.0]),
+                          basis, HIDDEN, EPS, 0.01)
     assert out["control_top_direction_in_our_basis"] == 0.0
-    assert "outside the basis span" in out["cannot_distinguish"]
+    # The record names the span state it read, so the text carries that value.
+    assert "outside the span" in out["cannot_distinguish"]
 
 
 def test_power_iteration_keeps_the_direction_that_reaches_the_largest_singular_value(tmp_path):
@@ -485,9 +480,9 @@ def test_a_share_that_is_only_rounding_error_is_not_a_component(tmp_path):
     # The control's energy is on component 0; component 1 only shows projection error of about 1e-16.
     control = torch.tensor([[1.0, 0.0, 0.0], [1e-8, 0.0, 0.0], [0.0, 0.0, 0.0]], dtype=torch.float64)
     write(tmp_path / "control", {key: control})
-    share = {"component_0": 0.5, "component_1": 0.5, "component_2": 0.0}
-    out = control_reading(key, tmp_path / "control", {key: "model.safetensors"}, base,
-                          torch.eye(HIDDEN, dtype=torch.float64)[0], share, BASIS, HIDDEN, EPS, 0.01)
+    huihui = torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]], dtype=torch.float64)
+    out = control_reading(key, tmp_path / "control", {key: "model.safetensors"}, base, huihui, BASIS, HIDDEN, EPS,
+                          0.01)
     assert out["components_shared_with_huihui"] == ["component_0"]
     assert out["components_only_on_huihui"] == ["component_1"]
     assert out["family_explained_without_control"] == 0.5
@@ -502,11 +497,13 @@ def test_a_direction_that_only_partly_overlaps_the_span_is_not_inside_it(tmp_pat
     base = torch.zeros(HIDDEN, HIDDEN, dtype=torch.float64)
     u = torch.tensor([1 / 2 ** 0.5, 1 / 2 ** 0.5, 0.0], dtype=torch.float64)
     write(tmp_path / "control", {key: torch.outer(u, torch.tensor([1.0, 0.0, 0.0], dtype=torch.float64))})
-    share = {"component_0": 0.5}
-    out = control_reading(key, tmp_path / "control", {key: "model.safetensors"}, base,
-                          torch.eye(HIDDEN, dtype=torch.float64)[1], share, basis, HIDDEN, EPS, 0.01)
+    out = control_reading(key, tmp_path / "control", {key: "model.safetensors"}, base, outer(1, [1.0, 0.0, 0.0]),
+                          basis, HIDDEN, EPS, 0.01)
     assert out["basis_overlap"] == "partly overlapping the span"
-    assert "partly overlaps the basis span" in out["cannot_distinguish"]
+    # The control also has a component huihui does not show, so the record names both facts.
+    assert out["components_only_on_the_control_side"] == ["component_0"]
+    assert "component huihui does not show" in out["cannot_distinguish"]
+    assert "partly overlapping the span" in out["cannot_distinguish"]
 
 def test_a_layer_with_an_unprojectable_change_still_counts(tmp_path):
     """A per-head normalization weight changed by huihui has no axis of the hidden size, so it contributes no
@@ -767,8 +764,34 @@ def test_span_overlap_is_read_on_an_orthonormal_basis(tmp_path):
     base = torch.zeros(HIDDEN, HIDDEN, dtype=torch.float64)
     control = torch.outer(ctop, torch.tensor([1.0, 0.0, 0.0], dtype=torch.float64))
     write(tmp_path / "control", {key: control})
-    share = {"component_0": 0.64, "component_1": 0.0, "component_2": 0.0}
-    out = control_reading(key, tmp_path / "control", {key: "model.safetensors"}, base,
-                          torch.eye(HIDDEN, dtype=torch.float64)[1], share, basis, HIDDEN, EPS, 0.01)
+    out = control_reading(key, tmp_path / "control", {key: "model.safetensors"}, base, outer(0, [1.0, 0.0, 0.0]),
+                          basis, HIDDEN, EPS, 0.01)
     assert out["control_top_direction_in_our_basis"] == 0.8
+    assert out["energy_in_our_basis"] == 0.64
     assert out["basis_overlap"] == "partly overlapping the span"
+
+def test_two_rows_pointing_the_same_way_are_one_direction(tmp_path):
+    """A direction file can carry two rows that point the same way. Summing their shares counts the same energy
+    twice, so the span energy and the part read as the family's are computed on the orthonormal set (issue #71)."""
+    key = "model.language_model.layers.0.q_proj.weight"
+    basis = torch.stack([torch.eye(HIDDEN, dtype=torch.float64)[0], torch.eye(HIDDEN, dtype=torch.float64)[0]])
+    base = torch.zeros(HIDDEN, HIDDEN, dtype=torch.float64)
+    # huihui shows the direction; the control shows nothing on this key.
+    write(tmp_path / "control", {key: base.clone()})
+    out = control_reading(key, tmp_path / "control", {key: "model.safetensors"}, base, outer(0, [1.0, 0.0, 0.0]),
+                          basis, HIDDEN, EPS, 0.01)
+    # The control shows nothing here, so its own shares are zero. The huihui side carries the direction, and the
+    # two rows that name it are one direction on the orthonormal set.
+    assert out["per_component_energy_share"] == {"component_0": 0.0, "component_1": 0.0}
+    assert out["energy_in_our_basis"] == 0.0
+    assert out["components_only_on_huihui"] == ["component_0", "component_1"]
+    assert out["family_explained_without_control"] == 1.0
+    assert out["component_to_orthonormal"] == {"component_0": "orthonormal_0", "component_1": "orthonormal_0"}
+
+    # When both sides show the same direction, the control's span energy cannot exceed one.
+    write(tmp_path / "control", {key: outer(0, [1.0, 0.0, 0.0])})
+    out2 = control_reading(key, tmp_path / "control", {key: "model.safetensors"}, base, outer(0, [1.0, 0.0, 0.0]),
+                           basis, HIDDEN, EPS, 0.01)
+    assert out2["energy_in_our_basis"] == 1.0
+    assert out2["components_shared_with_huihui"] == ["component_0", "component_1"]
+    assert out2["family_explained_without_control"] == 0.0

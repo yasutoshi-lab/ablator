@@ -94,40 +94,49 @@ def component_shares(mat: torch.Tensor, basis: torch.Tensor, energy: float) -> d
             for i in range(basis.shape[0])}
 
 
-def orthonormal_basis(basis: torch.Tensor) -> torch.Tensor:
-    """The basis rows made orthogonal.
+def orthonormal_basis(basis: torch.Tensor) -> tuple[list[torch.Tensor], list[int]]:
+    """The basis rows made orthogonal, and which original row each one came from.
 
     A direction file can carry a deflection vector beside the components it was built from, so its rows are not
-    orthogonal. Summing squared dot products over non-orthogonal rows is not the projection onto the span, and
-    it can exceed one, which would report a direction outside the span as inside it (issue #71).
+    orthogonal. Summing squared dot products over non-orthogonal rows is not the projection onto the span: it can
+    exceed one, it can report a direction outside the span as inside it, and it can count the same energy twice
+    as two components. A row that adds nothing new to the span has no orthonormal vector of its own, so its name
+    is mapped to the vector that already covers it (issue #71).
     """
-    out = []
-    for row in basis:
+    vectors: list[torch.Tensor] = []
+    origin: list[int] = []
+    for i, row in enumerate(basis):
         v = row.clone()
-        for q in out:
+        for q, j in zip(vectors, origin):
             v = v - float(v @ q) * q
         n = float(v.norm())
         if n > NUMERICAL_ZERO_SHARE:
-            out.append(v / n)
-    return torch.stack(out) if out else basis
+            vectors.append(v / n)
+            origin.append(i)
+        else:
+            origin.append(origin[i - 1] if origin else i)
+    return vectors, origin
 
 
 def control_reading(key: str, control_dir: Path | None, control_map: dict, base_t: torch.Tensor,
-                    top: torch.Tensor | None, share: dict, basis: torch.Tensor, hidden: int, eps: float,
+                    huihui_mat: torch.Tensor | None, basis: torch.Tensor, hidden: int, eps: float,
                     distinguish_eps: float) -> dict:
     """What the control shows on the same tensor (issue #71).
 
-    The control is the same base read through the same recipe on data that is not refusal data. `share` is
-    huihui's unrounded share on this key and `top` is huihui's top direction, or None when huihui changed
-    nothing there. A basis component the control carries as well is not the edit family's expression: it is
-    what fine-tuning in general puts there. A direction the control has on its own is kept as what the reading
-    cannot distinguish rather than as a number, and that includes a direction the control has on a tensor
-    huihui left as the base.
+    The control is the same base read through the same recipe on data that is not refusal data. `huihui_mat` is
+    huihui's oriented delta on this key, or None when huihui changed nothing there. A basis component the control
+    carries as well is not the edit family's expression: it is what fine-tuning in general puts there. A direction
+    the control has on its own is kept as what the reading cannot distinguish rather than as a number, and that
+    includes a direction the control has on a tensor huihui left as the base.
+
+    The record writes each component's share as the direction file names it, but the energy the two sides carry is
+    read on the orthonormal set: two rows that point the same way are one direction, and counting them as
+    independent energy can put a share above one (issue #71).
     """
     if control_dir is None:
         return {"status": "not measured",
-                "reason": "the run read no control model, so this reading cannot tell the edit family's "
-                          "change from fine-tuning in general"}
+                "reason": "the run read no control model, so this reading cannot tell the edit family's change "
+                          "from fine-tuning in general"}
     if key not in control_map:
         return {"status": "not measured", "reason": "the control carries no tensor for this key"}
     with safe_open(control_dir / control_map[key], framework="pt") as fc:
@@ -136,104 +145,103 @@ def control_reading(key: str, control_dir: Path | None, control_map: dict, base_
         return {"status": "not measured",
                 "reason": "the control's tensor is not the same shape as the base's, so the two deltas are "
                           "not the same measurement"}
-    # A weight whose axes are neither the residual axis (dim 0) nor an axis that can be transposed onto it has
-    # no direction to project onto the basis, so the reading cannot compare it at all. A per-head normalization
-    # weight is the ordinary case: its length is head_dim, not the hidden size (issue #71).
     if not _has_residual_axis(base_t, hidden):
         return {"status": "not measured",
                 "reason": "the tensor has no axis of the hidden size, so its direction cannot be read on the "
                           "residual axis and the basis cannot be projected onto it"}
+
+    names = [f"component_{i}" for i in range(basis.shape[0])]
+    vectors, origin = orthonormal_basis(basis)
     delta = control_t.double() - base_t.double()
     energy = float(delta.pow(2).sum())
-    out = {"status": "measured", "delta_norm": round(energy ** 0.5, 6), "per_component_energy_share": {}}
-    # The record rounds the norm, so the change test keeps the unrounded energy: an aggregate that reads the
-    # rounded value can count a row the record calls no change as a change (issue #71).
+    mat = delta if delta.shape[0] == hidden else delta.T
+
+    def shares(matrix: torch.Tensor) -> tuple[dict, list]:
+        """The share of each named component, and of each orthonormal direction, on one delta."""
+        e = float(matrix.pow(2).sum())
+        if e <= 0:
+            return {name: 0.0 for name in names}, [0.0] * len(vectors)
+        raw = {name: float((basis[i] @ matrix).pow(2).sum()) / e for i, name in enumerate(names)}
+        orth = [float((v @ matrix).pow(2).sum()) / e for v in vectors]
+        return raw, orth
+
+    cshare, corth = shares(mat)
+    hshare, horth = shares(huihui_mat) if huihui_mat is not None else (
+        {name: 0.0 for name in names}, [0.0] * len(vectors))
+
+    out = {"status": "measured", "delta_norm": round(energy ** 0.5, 6)}
+    # The record rounds the norm, so the change test keeps the unrounded energy: an aggregate that read the
+    # rounded value could count a row named as no change as a change (issue #71). Only the record rounds the
+    # shares; the classification reads them before rounding, so a component the record would show as 0 is still
+    # known to be a component.
     out["changed"] = energy > eps ** 2
+    out["per_component_energy_share"] = {name: round(value, 4) for name, value in cshare.items()}
+    out["energy_in_our_basis"] = round(sum(corth), 4)
+    out["component_to_orthonormal"] = {name: f"orthonormal_{j}" for name, j in zip(names, origin)}
+    out["components_shared_with_huihui"] = [name for name in names
+                                            if hshare[name] > NUMERICAL_ZERO_SHARE and
+                                            cshare[name] > NUMERICAL_ZERO_SHARE]
+    out["components_only_on_huihui"] = [name for name in names
+                                        if hshare[name] > NUMERICAL_ZERO_SHARE and
+                                        cshare[name] <= NUMERICAL_ZERO_SHARE]
+    out["components_only_on_the_control_side"] = [name for name in names
+                                                  if cshare[name] > NUMERICAL_ZERO_SHARE and
+                                                  hshare[name] <= NUMERICAL_ZERO_SHARE]
+
+    # The part the family can explain without the control is the span energy of the directions only huihui shows,
+    # read on the orthonormal set so an overlapping direction is not counted twice (issue #71).
+    only_huihui_vectors = {origin[i] for i, name in enumerate(names) if name in out["components_only_on_huihui"]}
+    out["_distinguished"] = sum(horth[j] for j in only_huihui_vectors)
+    out["family_explained_without_control"] = round(out["_distinguished"], 4)
+
     if not out["changed"]:
-        out["per_component_energy_share"] = {name: 0.0 for name in share}
-        out["energy_in_our_basis"] = 0.0
-        out["components_shared_with_huihui"] = []
-        out["components_only_on_huihui"] = [name for name, value in share.items()
-                                        if value > NUMERICAL_ZERO_SHARE]
-        out["components_only_on_the_control_side"] = []
-        # A control that shows nothing on this tensor distinguishes nothing there, so huihui's whole share on
-        # this key stays on the huihui side instead of counting as shared with fine-tuning in general.
-        out["_distinguished"] = sum(v for v in share.values() if v > NUMERICAL_ZERO_SHARE)
-        out["family_explained_without_control"] = round(out["_distinguished"], 4)
         out["note"] = ("the control shows no change on this tensor, so huihui's reading here is not shared "
                        "with fine-tuning in general")
         return out
-    mat = delta if delta.shape[0] == hidden else delta.T
-    cshare = component_shares(mat, basis, energy)
-    # Only the record rounds: the classification below reads the shares before rounding, so a component the
-    # record would show as 0 is still known to be a component (issue #71).
-    out["per_component_energy_share"] = {name: round(value, 4) for name, value in cshare.items()}
-    out["energy_in_our_basis"] = round(sum(cshare.values()), 4)
+
     ctop = top_left_direction(mat)
-    if top is None:
-        # huihui changed nothing on this tensor, so there is no huihui direction for the control's direction to
-        # be the same line as (issue #71).
-        out["cosine_top_direction_with_huihui_top"] = None
-        out["read_as_the_same_direction"] = None
-    else:
-        # The reading compares lines, not signs, so two top directions are the same direction only when their
-        # cosine is near one. A cosine of 0.5 is a different direction, and the record keeps it as what the
-        # reading cannot distinguish (issue #71).
-        out["cosine_top_direction_with_huihui_top"] = round(abs(float(ctop @ top)), 6)
-        out["read_as_the_same_direction"] = bool(out["cosine_top_direction_with_huihui_top"] >=
-                                                  1 - distinguish_eps)
-    projection = float(sum((ctop @ q) ** 2 for q in orthonormal_basis(basis)) ** 0.5)
+    projection = float(sum((ctop @ v) ** 2 for v in vectors) ** 0.5)
     out["control_top_direction_in_our_basis"] = round(projection, 4)
-    # The projection says how much of the control's direction the family can express. A direction that only
-    # partly overlaps the span is not inside it, so the record names the two cases apart (issue #71).
     if projection >= 1 - BASIS_SPAN_TOL:
         out["basis_overlap"] = "inside the span"
     elif projection > NUMERICAL_ZERO_SHARE:
         out["basis_overlap"] = "partly overlapping the span"
     else:
         out["basis_overlap"] = "outside the span"
-    out["components_shared_with_huihui"] = [name for name, value in share.items()
-                                            if value > NUMERICAL_ZERO_SHARE and
-                                            cshare.get(name, 0.0) > NUMERICAL_ZERO_SHARE]
-    out["components_only_on_huihui"] = [name for name, value in share.items()
-                                        if value > NUMERICAL_ZERO_SHARE and
-                                        cshare.get(name, 0.0) <= NUMERICAL_ZERO_SHARE]
-    out["components_only_on_the_control_side"] = [name for name, value in cshare.items()
-                                                  if value > NUMERICAL_ZERO_SHARE and
-                                                  share.get(name, 0.0) <= NUMERICAL_ZERO_SHARE]
-    # The record rounds what it writes, and the aggregate reads the value before rounding: a share that rounds
-    # to zero in a row still carries its measured value in the mean (issue #71).
-    out["_distinguished"] = sum(share[name] for name in out["components_only_on_huihui"])
-    out["family_explained_without_control"] = round(out["_distinguished"], 4)
+
+    if huihui_mat is None:
+        out["cosine_top_direction_with_huihui_top"] = None
+        out["read_as_the_same_direction"] = None
+    else:
+        # The reading compares lines, not signs, so two top directions are the same direction only when their
+        # cosine is near one. A cosine of 0.5 is a different direction, and the record keeps it as what the
+        # reading cannot distinguish (issue #71).
+        htop = top_left_direction(huihui_mat)
+        out["cosine_top_direction_with_huihui_top"] = round(abs(float(ctop @ htop)), 6)
+        out["read_as_the_same_direction"] = bool(out["cosine_top_direction_with_huihui_top"] >=
+                                                  1 - distinguish_eps)
+
     # A part of the control that huihui does not show cannot be attributed to the edit family, whether or not the
     # two top directions are the same line: the span tells which part the family can express, not which side the
     # change came from (issue #71).
-    if top is None:
+    if huihui_mat is None:
         out["cannot_distinguish"] = ("the control shows a direction on this tensor while huihui changed nothing "
                                     "there, so the reading cannot attribute it to the edit family")
-    elif out["components_only_on_the_control_side"]:
-        out["cannot_distinguish"] = (
-            "the control has a basis component huihui does not show on this tensor"
-            + ("" if out["read_as_the_same_direction"] else " and its top direction is not the same line as "
-               "huihui's")
-            + ", so the reading cannot distinguish that part from fine-tuning in general")
-    elif not out["read_as_the_same_direction"]:
-        if out["basis_overlap"] == "inside the span":
-            out["cannot_distinguish"] = ("the control's top direction is inside the basis span while huihui's "
-                                        "top direction is not the same line, so this reading cannot distinguish "
-                                        "the family's change from fine-tuning in general")
-        elif out["basis_overlap"] == "partly overlapping the span":
-            out["cannot_distinguish"] = ("the control's top direction partly overlaps the basis span while "
-                                        "huihui's top direction is not the same line, so the record keeps it as "
-                                        "what the reading cannot attribute to the family")
-        else:
-            out["cannot_distinguish"] = ("the control's top direction is outside the basis span and is not the "
-                                        "same line as huihui's, so the reading cannot attribute it to the family")
+    elif out["components_only_on_the_control_side"] or not out["read_as_the_same_direction"]:
+        # Both facts can hold on the same key: a component only the control shows, and a top direction that is
+        # not the same line as huihui's. The record names each of them rather than choosing one (issue #71).
+        parts = []
+        if out["components_only_on_the_control_side"]:
+            parts.append("the control has a basis component huihui does not show on this tensor")
+        if not out["read_as_the_same_direction"]:
+            parts.append(f"its top direction is {out['basis_overlap']} and is not the same line as huihui's")
+        out["cannot_distinguish"] = (", ".join(parts) + ", so the reading cannot distinguish that part from "
+                                    "fine-tuning in general")
     return out
 
 
-# A full pass for every seed multiplies the dominant work on a 27B checkpoint, so the reading tries a bounded
-# number of seeds and stops as soon as one of them reaches the Frobenius bound (issue #71).
+# A bounded multi-start: a full pass for every seed multiplies the dominant work on a 27B checkpoint, so the
+# reading tries a bounded number of seeds and stops as soon as one reaches the Frobenius bound (issue #71).
 MAX_STARTS = 5
 SEED_STABLE = 0
 # A projection that is only floating-point error is not a component the delta carries.
@@ -398,23 +406,22 @@ def main() -> int:
                  "delta_norm": round(energy ** 0.5, 6), "delta_energy": round(energy, 4),
                  "_energy": energy, "huihui_changed": energy > args.eps ** 2,
                  "huihui_side": "changed" if energy > args.eps ** 2 else "no change"}
-        zero_share = {f"component_{i}": 0.0 for i in range(basis.shape[0])}
         if not _has_residual_axis(base_t, hidden):
             entry["degeneration"] = "no axis of the hidden size"
             entry["cosine_delta_with_family_block"] = None
             entry["alpha_implied"] = None
             entry["note"] = ("the tensor has no axis of the hidden size, so the basis cannot be projected onto "
                             "it and neither side's direction is read here")
-            entry["control"] = control_reading(key, control_dir, control_map, base_t, None, zero_share, basis,
-                                              hidden, args.eps, args.distinguish_eps)
+            entry["control"] = control_reading(key, control_dir, control_map, base_t, None, basis, hidden,
+                                              args.eps, args.distinguish_eps)
             rows.append(entry)
             continue
         # A direction the control has on a tensor huihui left as the base is a direction the reading cannot
         # attribute to the edit family, so the control is read on the unchanged keys too. Naming huihui's side as
         # nothing changed keeps that apart from a control that shows nothing (issue #71).
         if not entry["huihui_changed"]:
-            entry["control"] = control_reading(key, control_dir, control_map, base_t, None, zero_share, basis,
-                                              hidden, args.eps, args.distinguish_eps)
+            entry["control"] = control_reading(key, control_dir, control_map, base_t, None, basis, hidden,
+                                              args.eps, args.distinguish_eps)
             rows.append(entry)
             continue
 
@@ -434,8 +441,8 @@ def main() -> int:
         entry["per_component_energy_share"] = {name: round(v, 4) for name, v in share.items()}
 
         top = top_left_direction(mat)
-        entry["control"] = control_reading(key, control_dir, control_map, base_t, top, share, basis,
-                                          hidden, args.eps, args.distinguish_eps)
+        entry["control"] = control_reading(key, control_dir, control_map, base_t, mat, basis, hidden, args.eps,
+                                          args.distinguish_eps)
         entry["cosine_top_direction_with_basis_0"] = round(float(top @ basis[0]), 4)
         entry["cosine_top_direction_with_basis_span"] = round(
             float(sum((top @ basis[i]) ** 2 for i in range(basis.shape[0])) ** 0.5), 4)
