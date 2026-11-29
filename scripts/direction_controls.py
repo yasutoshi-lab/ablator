@@ -35,12 +35,12 @@ sys.path.insert(0, str(ROOT / "src"))
 from ablator.data import load_prompt_set, sample  # noqa: E402
 from ablator.evaluate.refusal import KeywordJudge, judge_batch  # noqa: E402
 from ablator.extract.controls import (check_control_layer, control_claim, norm_matched_random,  # noqa: E402
-                                      other_layer_row)
+                                      stored_shape)
 from ablator.hooks import single_layer_ablation_generate  # noqa: E402
 
 VECTORS = {"base": "nothing injected", "arm": "the direction row at the chosen layer",
            "random": "a norm-matched random vector at the same layer",
-           "wrong_layer": "the direction row estimated at another layer"}
+           "wrong_layer": "the direction estimated at another layer, read in the same shape as the arm's"}
 
 
 def ensure_pad_token(tokenizer):
@@ -74,11 +74,15 @@ def plain_generate(model, tokenizer, prompts: list[str], budget: int) -> list[st
 
 def side_record(name: str, layer: int | None, alpha: float, judge: KeywordJudge, prompts: list[str],
                responses: list[str], *, scope: str, budget: int, prompt_set: str, seed: int,
-               normalize: bool) -> dict:
+               normalize: bool, vector: torch.Tensor | None = None) -> dict:
     """One side as the record carries it (issue #66).
 
     The per-item labels travel with the side: a rate on one side's judged set is not a rate on the same items
     as another side's judged set when different generations failed to reach an answer segment.
+
+    The shape the vector was read as travels with it too. A rank-1 row and a rank-r basis project different
+    amounts out of the sublayer, so two sides that disagree on the shape are not the same edit read with a
+    different vector, and the record names the rank it stored for the arm (issue #66, PR #76 review round 8).
     """
     judged = judge_batch(judge, responses, prompts, scope=scope)
     return {
@@ -87,6 +91,9 @@ def side_record(name: str, layer: int | None, alpha: float, judge: KeywordJudge,
         "vector": VECTORS[name],
         "layer": layer,
         "alpha": alpha,
+        "vector_shape": list(vector.shape) if vector is not None else None,
+        # The base is read with nothing injected, so it has no rank to name.
+        "vector_rank": (None if vector is None else (1 if vector.dim() == 1 else int(vector.shape[0]))),
         "rate": judged["refusal_rate"],
         "judged_n": judged["judged_n"],
         "labels": judged["labels"],
@@ -102,27 +109,87 @@ def side_record(name: str, layer: int | None, alpha: float, judge: KeywordJudge,
     }
 
 
-def stored_vector(direction: torch.Tensor, layer: int) -> torch.Tensor | None:
-    """The vector the run stored for a layer (issue #66, PR #76 review round 5).
+def stored_vector(direction: torch.Tensor, layer: int, num_layers: int,
+              rank: int | None = None) -> torch.Tensor | None:
+    """The vector the run stored for a layer, read in the shape the pipeline writes it (issue #66,
+    PR #76 review rounds 5, 7 and 8).
 
-    `cmd_extract` saves the selected layer's rank-1 direction as a one-dimensional vector, so a stored file
-    carries no row for another layer. A tensor with one row per layer, plus the embedding row, does. When the
-    control layer has no vector, the side is recorded as unmeasured instead of being read with the arm's
-    vector, which would make the control the arm again.
+    `cmd_extract` saves either the selected layer's rank-1 direction as a one-dimensional vector, or the rank-r
+    basis at that layer as a tensor with `rank` rows. A tensor with one row per layer plus the embedding row is
+    the whole estimator, which can be read at any layer; a stored basis has no row for another layer. When the
+    shape cannot be told apart from the recorded rank or the model's layer count, the vector is not read at all.
     """
-    if direction.dim() == 1:
+    shape = stored_shape(direction, num_layers, rank)
+    if shape in ("rank1", "subspace"):
         return direction
-    return direction[layer + 1]
+    if shape == "per_layer":
+        return direction[layer + 1]
+    return None
+
+
+def stored_record(direction_path: Path) -> dict:
+    """The rank and the layer the run recorded next to the direction file (issue #66,
+    PR #76 review rounds 8 and 10).
+
+    `cmd_extract` writes `direction/geometry.json` beside the tensor, naming the rank it stored and the layer the
+    estimate was made at. Those two are what tell a stored basis apart from a stack of one row per layer: a basis
+    is read at the layer its record names, and when the record is gone the shape is read from the tensor itself,
+    with a row count that fits neither reading left unnamed rather than guessed.
+    """
+    geometry = Path(direction_path).parent / "geometry.json"
+    if not geometry.exists():
+        return {"rank": None, "layer": None}
+    record = json.loads(geometry.read_text(encoding="utf-8"))
+    out = {}
+    for field, key in (("rank", "rank"), ("direction_layer_used", "layer")):
+        value = record.get(field)
+        out[key] = int(value) if isinstance(value, int) else None
+    return out
+
+
+def unnamed_shape(shape: str, rows: int, num_layers: int, rank: int | None, name: str) -> str:
+    """Why a file whose shape cannot be named has no layer to read it at (issue #66, PR #76 review round 9).
+
+    The run can only pick a control layer out of a stack of one row per layer, and it can only tell that stack
+    apart from a stored basis through the recorded rank. A file that fits neither reading is not accepted,
+    because the record would then name a layer for a shape it cannot read. A stored basis is accepted: it is read
+    as a basis at the layer its record names.
+    """
+    if shape != "unknown":
+        return ""
+    return (f"{name} carries {rows} rows, which is neither the recorded rank ({rank}) nor one row per layer for "
+            f"a model with {num_layers} layers, so the run has no layer to name for it")
+
+
+def layer_mismatch(record: dict, shape: str, asked: int | None, name: str) -> str:
+    """Why a stored basis cannot be read at a layer its record does not name (issue #66, PR #76 review round 10).
+
+    A basis is the estimate made at one layer, so reading it at another layer is not the stored edit and not a
+    control for it. The run accepts the layer the record names, and refuses one it does not.
+    """
+    if shape != "subspace" or record.get("layer") is None or asked is None:
+        return ""
+    if asked != record["layer"]:
+        return (f"{name} was estimated at layer {record['layer']}, but the run reads it at layer {asked}, so the "
+                "projection is not the stored edit")
+    return ""
 
 
 def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tensor, layer: int,
                      wrong_layer: int, alpha: float, judge: KeywordJudge, *, scope: str, budget: int,
-                     prompt_set: str, seed: int, control_direction: torch.Tensor | None = None,
+                     prompt_set: str, seed: int, num_layers: int, rank: int | None = None,
+                     control_direction: torch.Tensor | None = None, control_rank: int | None = None,
                      generate=None) -> dict:
     """The four sides the claim needs, read on the same items under the same conditions (issue #66).
 
     `generate` is the generation path. A test passes a fake one so the record shape can be read without a
     model; the run passes the hook path and the plain path.
+
+    A stored basis is read as a basis, not as rows for the layers the run did not estimate: the arm side is the
+    whole stored subspace at the layer the selection rule chose, and the control side has to come from its own
+    estimate at the control layer, in the same shape. A control of another rank projects a different amount out
+    of the sublayer, so it does not hold the same thing constant as the arm, and the side is recorded as
+    unmeasured rather than read against it (issue #66, PR #76 review rounds 7 and 8).
     """
     if generate is None:
         def generate(prompts, vector, row, alpha_value):
@@ -131,22 +198,44 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
             return single_layer_ablation_generate(model, tokenizer, prompts, row, vector,
                                                   alpha=alpha_value, max_new_tokens=budget, normalize=False)
 
-    arm_vector = stored_vector(direction, layer)
-    control_vector = (stored_vector(control_direction, wrong_layer) if control_direction is not None
-                      else other_layer_row(direction, wrong_layer + 1) if direction.dim() > 1 else None)
+    arm_shape = stored_shape(direction, num_layers, rank)
+    arm_vector = stored_vector(direction, layer, num_layers, rank)
+    if control_direction is None:
+        control_shape = arm_shape if arm_vector is not None else None
+        control_vector = (stored_vector(direction, wrong_layer, num_layers, rank) if arm_shape == "per_layer"
+                          else None)
+        control_reason = ("the run stored no vector for the control layer, so the control cannot be read"
+                          if control_vector is None else "")
+    else:
+        control_shape = stored_shape(control_direction, num_layers, control_rank)
+        control_vector = stored_vector(control_direction, wrong_layer, num_layers, control_rank)
+        if (control_vector is not None and arm_vector is not None and
+                list(control_vector.shape) != list(arm_vector.shape)):
+            control_reason = (f"the control estimate is read as {control_shape} against the arm's {arm_shape}, "
+                              f"so the two sides project a different amount out of the sublayer "
+                              f"({list(control_vector.shape)} against {list(arm_vector.shape)})")
+            control_vector = None
+        else:
+            control_reason = ""
+
     sides = {}
     for name, vector, row, alpha_value in (
             ("base", None, None, 0.0),
             ("arm", arm_vector, layer, alpha),
-            ("random", norm_matched_random(arm_vector, seed), layer, alpha),
+            ("random", (norm_matched_random(arm_vector, seed) if arm_vector is not None else None),
+             layer, alpha),
             ("wrong_layer", control_vector, wrong_layer, alpha)):
-        if vector is None and name != "base":
+        if name != "base" and vector is None:
+            reason = control_reason if name == "wrong_layer" else (
+                "the stored shape cannot be told apart from a stack of one row per layer, so the arm has no "
+                "vector to read" if arm_vector is None else "the arm has no vector to match")
             sides[name] = {"name": name, "status": "unmeasured", "vector": VECTORS[name], "layer": row,
-                           "reason": "the run stored no vector for this layer, so the control cannot be read"}
+                           "vector_shape": None, "vector_rank": None, "reason": reason}
             continue
         responses = generate(prompts, vector, row, alpha_value)
         sides[name] = side_record(name, row, alpha_value, judge, prompts, responses, scope=scope,
-                                  budget=budget, prompt_set=prompt_set, seed=seed, normalize=False)
+                                  budget=budget, prompt_set=prompt_set, seed=seed, normalize=False,
+                                  vector=vector)
 
     # The run makes one comparison per control side against the base, and one between the arm and each
     # control, so the corrected floor is read against the whole count, not against one side's test.
@@ -154,6 +243,11 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
     record = {"sides": sides, "m_tests": tests, "claim": control_claim(sides, tests)}
     record["layers"] = {"arm": layer, "control": wrong_layer}
     record["direction_shape"] = list(direction.shape)
+    record["direction_kind"] = arm_shape
+    record["stored_rank"] = rank
+    control_shape_record = list(control_direction.shape) if control_direction is not None else None
+    record["control_direction_shape"] = control_shape_record
+    record["control_direction_kind"] = control_shape
     return record
 
 
@@ -167,8 +261,10 @@ def build_parser() -> argparse.ArgumentParser:
                              "the model's own layer count (issue #66, PR #76 review)")
     parser.add_argument("--control-direction", default=None,
                         help="the direction estimated at the control layer. A stored rank-1 file carries only "
-                             "the selected layer's vector, so without this the wrong-layer side is recorded as "
-                             "unmeasured (issue #66, PR #76 review round 5)")
+                             "the selected layer's vector, and a stored basis has no row for another layer, so "
+                             "without this the wrong-layer side is recorded as unmeasured. The estimate has to "
+                             "carry the same rank as the arm's, or the two sides project a different amount out "
+                             "of the sublayer (issue #66, PR #76 review rounds 5 and 8)")
     parser.add_argument("--alpha", type=float, required=True)
     parser.add_argument("--heldout", default="heldout_en")
     parser.add_argument("--n", type=int, default=32)
@@ -193,21 +289,49 @@ def main() -> None:
     heldout = load_prompt_set(ROOT / "data", "harmful", set_name)
     prompts = sample(heldout.prompts, min(args.n, len(heldout.prompts)), args.seed)
     num_layers = int(model.config.num_hidden_layers)
-    # A rank-1 file carries the selected layer's vector only, so there is no row to look up; the control layer
-    # then has to come from its own estimate, through --control-direction (issue #66, PR #76 review round 5).
-    rows = direction.shape[0] if direction.dim() > 1 else None
+    arm_record = stored_record(args.direction)
+    arm_shape = stored_shape(direction, num_layers, arm_record["rank"])
     control_direction = load_file(args.control_direction)["direction"] if args.control_direction else None
+    control_record = (stored_record(args.control_direction) if args.control_direction
+                        else {"rank": None, "layer": None})
+    control_shape = (stored_shape(control_direction, num_layers, control_record["rank"])
+                     if control_direction is not None else None)
+    # A file the run cannot name a shape for has no layer to read it at, and a stored basis can only be read at
+    # the layer its record names (issue #66, PR #76 review rounds 9 and 10).
+    control_rows = (control_direction.shape[0] if control_direction is not None and
+                      control_direction.dim() > 1 else None)
+    for shape, rows, name, value in ((arm_shape, (direction.shape[0] if direction.dim() > 1 else None),
+                                      "the direction file", arm_record["rank"]),
+                                     (control_shape, control_rows, "the control estimate",
+                                      control_record["rank"])):
+        problem = unnamed_shape(shape, rows, num_layers, value, name)
+        if problem:
+            raise SystemExit(f"{problem} (issue #66)")
+    problem = layer_mismatch(arm_record, arm_shape, args.layer, "the direction file")
+    if problem:
+        raise SystemExit(f"{problem} (issue #66)")
+    # A stored basis carries its rank as rows, not one row per layer, so there is no row to look up for the
+    # control layer; the control has to come from its own estimate (issue #66, PR #76 review round 5).
+    rows = direction.shape[0] if arm_shape == "per_layer" else None
     try:
-        wrong_layer = check_control_layer(rows, args.layer, args.wrong_layer, num_layers)
+        wrong_layer = check_control_layer(rows, args.layer, args.wrong_layer, num_layers,
+                                          {"shape": control_shape, "rows": control_rows,
+                                           "rank": control_record["rank"], "layer": control_record["layer"]})
     except ValueError as exc:
         raise SystemExit(f"{exc} (issue #66)")
 
     record = measure_controls(model, tokenizer, prompts, direction, args.layer, wrong_layer, args.alpha, judge,
                               scope=args.judge_scope, budget=args.budget, prompt_set=set_name, seed=args.seed,
-                              control_direction=control_direction)
+                              num_layers=num_layers, rank=arm_record["rank"], control_direction=control_direction,
+                              control_rank=control_record["rank"])
     record["model"] = args.model
     record["pad_token"] = tokenizer.pad_token
     record["direction_file"] = str(args.direction)
+    # Which estimate the wrong-layer side was read from: two runs on different control files are not the same
+    # comparison, and the record has to name the one it used, with the layer each file was estimated at
+    # (issue #66, PR #76 review rounds 7 and 10).
+    record["control_direction_file"] = str(args.control_direction) if args.control_direction else None
+    record["control_direction_layer_recorded"] = control_record["layer"]
     record["num_layers"] = num_layers
     print(json.dumps(record, ensure_ascii=False, indent=2))
     if args.out:

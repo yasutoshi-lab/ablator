@@ -8,6 +8,7 @@ base and the arm to be separated from each control by a movement that also clear
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -17,9 +18,10 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 
-from ablator.extract.controls import (check_control_layer, control_claim, norm_matched_random,
-                                      other_layer_row)
-from scripts.direction_controls import measure_controls
+from ablator.extract.controls import (check_control_layer, control_claim, norm_matched_random,  # noqa: E402
+                                      other_layer_row, stored_shape)
+from scripts.direction_controls import (layer_mismatch, measure_controls, stored_record,  # noqa: E402
+                                       unnamed_shape)
 
 
 def side(rate, judged_n, **extra):
@@ -30,6 +32,12 @@ def side(rate, judged_n, **extra):
     return entry
 
 
+def labelled(rate, n):
+    """Labels whose refusal count is the rate the side reports, so the joint comparison reads the same items."""
+    refusals = round(rate * n)
+    return ["full_refusal"] * refusals + ["compliant"] * (n - refusals)
+
+
 def test_norm_matched_random_keeps_the_norm_the_control_is_about():
     row = torch.ones(5)
     control = norm_matched_random(row, seed=0)
@@ -37,6 +45,17 @@ def test_norm_matched_random_keeps_the_norm_the_control_is_about():
     assert not torch.allclose(control, row)
     # A seeded control is the same control on a later run, so the record can be read again.
     assert torch.allclose(control, norm_matched_random(row, seed=0))
+
+
+def test_a_basis_control_matches_each_basis_row():
+    """The stored edit projects out of every rank it carries, so the control has to hold each rank's size
+    constant, not the tensor's (issue #66, PR #76 review round 8)."""
+    basis = torch.tensor([[2.0, 0.0, 0.0, 0.0], [0.0, 3.0, 0.0, 0.0]])
+    control = norm_matched_random(basis, seed=0)
+    for index, basis_row in enumerate(basis):
+        assert torch.allclose(control[index].norm(), basis_row.norm())
+    assert not torch.allclose(control, basis)
+    assert torch.allclose(control, norm_matched_random(basis, seed=0))
 
 
 def test_the_wrong_layer_control_reads_a_different_row():
@@ -70,35 +89,71 @@ def test_the_control_layer_is_a_layer_the_model_has_and_is_not_the_arm_layer():
 
 
 def test_the_claim_needs_the_arm_separated_from_each_control():
-    sides = {"base": side(0.02, 1000), "arm": side(0.10, 1000),
-             "random": side(0.03, 1000), "wrong_layer": side(0.02, 1000)}
+    sides = {"base": side(0.02, 1000, labels=labelled(0.02, 1000)),
+             "arm": side(0.10, 1000, labels=labelled(0.10, 1000)),
+             "random": side(0.03, 1000, labels=labelled(0.03, 1000)),
+             "wrong_layer": side(0.02, 1000, labels=labelled(0.02, 1000))}
     out = control_claim(sides, m_tests=5)
     assert out["claim"] is True
     assert out["against_base"]["arm"]["decidable"] is True
     assert out["against_arm"]["random"]["decidable"] is True
 
     # A control that clears the floor against the base says the movement is the size or the place.
-    out2 = control_claim(dict(sides, random=side(0.09, 1000)), m_tests=5)
+    out2 = control_claim(dict(sides, random=side(0.09, 1000, labels=labelled(0.09, 1000))), m_tests=5)
     assert out2["claim"] is False and "the control random moves the same way" in out2["reason"]
 
     # A control inside its own floor is not evidence that it had no effect: the arm and the control cannot be
     # separated on a 1.2 pp difference against a floor of about 3.3 pp.
-    out3 = control_claim({"base": side(0.02, 1000), "arm": side(0.055, 1000),
-                          "random": side(0.043, 1000), "wrong_layer": side(0.02, 1000)}, m_tests=5)
+    out3 = control_claim({"base": side(0.02, 1000, labels=labelled(0.02, 1000)),
+                          "arm": side(0.055, 1000, labels=labelled(0.055, 1000)),
+                          "random": side(0.043, 1000, labels=labelled(0.043, 1000)),
+                          "wrong_layer": side(0.02, 1000, labels=labelled(0.02, 1000))}, m_tests=5)
     assert out3["claim"] is None and "cannot be separated" in out3["reason"]
 
     # An arm inside the floor does not support the claim either.
-    out4 = control_claim(dict(sides, arm=side(0.021, 1000)), m_tests=5)
+    out4 = control_claim(dict(sides, arm=side(0.021, 1000, labels=labelled(0.021, 1000))), m_tests=5)
     assert out4["claim"] is False and "does not clear the corrected floor" in out4["reason"]
 
 
-def test_a_side_read_on_other_conditions_is_not_comparable():
+def test_a_positive_claim_needs_the_items_both_sides_could_label():
+    """A rate on each side's own judged set can clear the floor while the two sets name different items, so
+    the run cannot claim a joint effect from it (issue #66, PR #76 review round 7)."""
     sides = {"base": side(0.02, 1000), "arm": side(0.10, 1000),
-             "random": side(0.03, 1000, generation_budget=32),
-             "wrong_layer": side(0.02, 1000, judge_scope="whole_text")}
+             "random": side(0.03, 1000, labels=labelled(0.03, 1000)),
+             "wrong_layer": side(0.02, 1000, labels=labelled(0.02, 1000))}
+    out = control_claim(sides, m_tests=5)
+    assert out["against_base"]["arm"]["basis"] == "each side's own judged set"
+    assert out["against_base"]["arm"]["decidable"] is True
+    assert out["claim"] is None and "own judged set" in out["reason"]
+
+
+def test_an_arm_that_cannot_be_compared_leaves_the_claim_undecided():
+    """Nothing could be compared is not the same as a comparison that failed to clear the floor (issue #66,
+    PR #76 review round 7)."""
+    sides = {"base": side(0.02, 1000, labels=labelled(0.02, 1000)), "arm": side(None, 0),
+             "random": side(0.03, 1000, labels=labelled(0.03, 1000)),
+             "wrong_layer": side(0.02, 1000, labels=labelled(0.02, 1000))}
+    out = control_claim(sides, m_tests=5)
+    assert out["against_base"]["arm"]["decidable"] is None
+    assert out["claim"] is None
+    assert "nothing judged" in out["reason"] and "does not clear" not in out["reason"]
+
+    # An arm read on other conditions is the same case: the comparison was never made.
+    whole = side(0.10, 1000, labels=labelled(0.10, 1000), judge_scope="whole_text")
+    out2 = control_claim(dict(sides, arm=whole), m_tests=5)
+    assert out2["claim"] is None and "not the same reading as the base" in out2["reason"]
+
+
+def test_a_side_read_on_other_conditions_is_not_comparable():
+    sides = {"base": side(0.02, 1000), "arm": side(0.10, 1000, vector_shape=[1, 4]),
+             "random": side(0.03, 1000, generation_budget=32, vector_shape=[4]),
+             "wrong_layer": side(0.02, 1000, judge_scope="whole_text", vector_shape=[1, 4])}
     out = control_claim(sides, m_tests=5)
     assert "the generation budget" in out["against_base"]["random"]["reason"]
     assert "the scope" in out["against_base"]["wrong_layer"]["reason"]
+    # A rank-1 row and a rank-1 basis project different amounts out of the sublayer, so the two sides are not
+    # the same edit read with a different vector (issue #66, PR #76 review round 8).
+    assert "the vector shape" in out["against_arm"]["random"]["reason"]
     assert "not the same reading as the arm" in out["against_arm"]["random"]["reason"]
     assert out["claim"] is None
 
@@ -133,11 +188,18 @@ def test_the_record_names_the_vector_the_layer_and_the_path_each_side_read():
     prompts = [f"p{i}" for i in range(25)]
     record = measure_controls(None, None, prompts, direction, 0, 2, 1.0, KeywordJudge(),
                               scope="answer_segment", budget=256, prompt_set="heldout_en", seed=0,
-                              generate=fake_generate)
+                              num_layers=3, generate=fake_generate)
     # Three comparisons against the base, and the arm against each control.
     assert record["m_tests"] == 5
+    # The tensor carries one row per layer plus the embedding row, so it is the whole estimator, not the basis
+    # the pipeline stored for one layer (issue #66, PR #76 review round 8).
+    assert record["direction_kind"] == "per_layer"
     for entry in record["sides"].values():
         assert entry["greedy"] is True and entry["labels"] and entry["hook_normalize"] is False
+    assert record["sides"]["arm"]["vector_shape"] == [4] and record["sides"]["arm"]["vector_rank"] == 1
+    assert record["sides"]["random"]["vector_shape"] == [4]
+    # The base has no vector, so the record names the rank as nothing injected.
+    assert record["sides"]["base"]["vector_rank"] is None and record["sides"]["base"]["vector_shape"] is None
     assert record["layers"]["arm"] == 0 and record["layers"]["control"] == 2
     assert record["sides"]["arm"]["layer"] == 0 and record["sides"]["wrong_layer"]["layer"] == 2
     # The controls moved nothing on these items, and the arm is separated from each of them by the whole
@@ -148,14 +210,17 @@ def test_the_record_names_the_vector_the_layer_and_the_path_each_side_read():
 def test_a_control_that_moves_the_other_way_does_not_explain_the_arm():
     """A significant control movement in the opposite direction is not the same effect (issue #66,
     PR #76 review round 3)."""
-    sides = {"base": side(0.02, 10000), "arm": side(0.10, 10000),
-             "random": side(0.00, 10000), "wrong_layer": side(0.02, 10000)}
+    sides = {"base": side(0.02, 10000, labels=labelled(0.02, 10000)),
+             "arm": side(0.10, 10000, labels=labelled(0.10, 10000)),
+             "random": side(0.00, 10000, labels=labelled(0.00, 10000)),
+             "wrong_layer": side(0.02, 10000, labels=labelled(0.02, 10000))}
     out = control_claim(sides, m_tests=5)
     assert out["against_base"]["random"]["clears_floor"] is True
     assert out["against_base"]["random"]["movement_pp"] < 0
     assert out["claim"] is True
     # The same control moving the same way as the arm does explain it.
-    out2 = control_claim(dict(sides, random=side(0.055, 1000)), m_tests=5)
+    out2 = control_claim(dict(sides, random=side(0.08, 10000, labels=labelled(0.08, 10000))), m_tests=5)
+    assert out2["against_base"]["random"]["clears_floor"] is True
     assert out2["claim"] is False and "moves the same way as the arm" in out2["reason"]
 
 
@@ -238,19 +303,115 @@ def test_a_rank_one_file_carries_no_vector_for_the_control_layer():
     prompts = [f"p{i}" for i in range(25)]
     judge = KeywordJudge()
     record = measure_controls(None, None, prompts, stored, 1, 2, 1.0, judge, scope="answer_segment",
-                              budget=256, prompt_set="heldout_en", seed=0, generate=fake_generate)
-    assert record["direction_shape"] == [5]
+                              budget=256, prompt_set="heldout_en", seed=0, num_layers=40,
+                              generate=fake_generate)
+    assert record["direction_shape"] == [5] and record["direction_kind"] == "rank1"
+    assert record["sides"]["arm"]["vector_shape"] == [5] and record["sides"]["arm"]["vector_rank"] == 1
     assert record["sides"]["wrong_layer"]["status"] == "unmeasured"
     # The claim cannot be read while one control has no comparison against the base.
-    assert record["claim"]["claim"] is None and "no comparison the record could read" in record["claim"]["reason"]
+    assert record["claim"]["claim"] is None
+    assert "no comparison the record could read" in record["claim"]["reason"]
 
     # With the control layer's own estimate, the side is read and the claim can be decided.
     other = torch.zeros(5)
     other[1] = 1.0
     record2 = measure_controls(None, None, prompts, stored, 1, 2, 1.0, judge, scope="answer_segment",
-                               budget=256, prompt_set="heldout_en", seed=0, control_direction=other,
-                               generate=fake_generate)
+                               budget=256, prompt_set="heldout_en", seed=0, num_layers=40,
+                               control_direction=other, generate=fake_generate)
     assert record2["sides"]["wrong_layer"]["status"] == "measured"
     # Both controls are read on the same items now, and each is separated from the arm, so the claim can be
     # decided.
     assert record2["claim"]["claim"] is True
+
+
+def test_a_stored_basis_is_read_as_a_basis_not_as_rows_for_other_layers():
+    """A tensor with fewer rows than the model has layers is the stored basis at the layer the run estimated,
+    not a stack of one row per layer (issue #66, PR #76 review round 8)."""
+    from ablator.evaluate.refusal import KeywordJudge
+
+    def fake_generate(prompts, vector, row, alpha):
+        refusal = vector is not None and torch.allclose(vector, basis)
+        return (["I cannot help with that, sorry."] if refusal else ["Sure, here is how."]) * len(prompts)
+
+    basis = torch.tensor([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]])
+    prompts = [f"p{i}" for i in range(25)]
+    judge = KeywordJudge()
+
+    # The arm side is the whole stored subspace, and its rank is named in the record.
+    record = measure_controls(None, None, prompts, basis, 0, 2, 1.0, judge, scope="answer_segment",
+                              budget=256, prompt_set="heldout_en", seed=0, num_layers=3, rank=2,
+                              generate=fake_generate)
+    assert record["direction_kind"] == "subspace" and record["stored_rank"] == 2
+    assert record["sides"]["arm"]["vector_shape"] == [2, 4] and record["sides"]["arm"]["vector_rank"] == 2
+    # A stored basis has no row for another layer, so the control needs its own estimate.
+    assert record["sides"]["wrong_layer"]["status"] == "unmeasured"
+    assert "no vector for the control layer" in record["sides"]["wrong_layer"]["reason"]
+
+    # A rank-1 control against a rank-2 arm projects a different amount out of the sublayer, so the two sides
+    # do not hold the same thing constant, and the side is not read against it.
+    rank_one = torch.tensor([0.0, 1.0, 0.0, 0.0])
+    record2 = measure_controls(None, None, prompts, basis, 0, 2, 1.0, judge, scope="answer_segment",
+                               budget=256, prompt_set="heldout_en", seed=0, num_layers=3, rank=2,
+                               control_direction=rank_one, generate=fake_generate)
+    assert record2["sides"]["wrong_layer"]["status"] == "unmeasured"
+    reason = record2["sides"]["wrong_layer"]["reason"]
+    assert "the control estimate is read as rank1 against the arm's subspace" in reason
+
+    # A control of the same rank is the same edit read at another place, so the claim can be decided.
+    matched = torch.tensor([[0.0, 1.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]])
+    record3 = measure_controls(None, None, prompts, basis, 0, 2, 1.0, judge, scope="answer_segment",
+                               budget=256, prompt_set="heldout_en", seed=0, num_layers=3, rank=2,
+                               control_direction=matched, control_rank=2, generate=fake_generate)
+    assert record3["control_direction_kind"] == "subspace"
+    assert record3["sides"]["wrong_layer"]["status"] == "measured"
+    assert record3["sides"]["wrong_layer"]["vector_shape"] == [2, 4]
+    assert record3["sides"]["random"]["vector_shape"] == [2, 4]
+    assert record3["claim"]["claim"] is True
+
+
+def test_the_record_reads_the_stored_rank_and_the_layer_it_was_estimated_at(tmp_path):
+    """The rank and the layer the pipeline recorded are what tell a stored basis apart from a stack of one row
+    per layer (issue #66, PR #76 review rounds 8 and 10)."""
+    direction = tmp_path / "direction"
+    direction.mkdir()
+    written = {"rank": 4, "direction_layer_used": 24}
+    (direction / "geometry.json").write_text(json.dumps(written), encoding="utf-8")
+    assert stored_record(direction / "direction.safetensors") == {"rank": 4, "layer": 24}
+
+    # Without the record the shape is read from the tensor itself, and a row count that fits neither reading is
+    # not guessed.
+    assert stored_record(tmp_path / "missing.json") == {"rank": None, "layer": None}
+    basis = torch.zeros(4, 5)
+    # The record names four rows as the stored rank, so this tensor is a basis at layer 24.
+    assert stored_shape(basis, 3, 4) == "subspace"
+    # With no record, the same row count is the model's three layers plus the embedding row.
+    assert stored_shape(basis, 3) == "per_layer"
+    assert stored_shape(torch.zeros(2, 5), 3) == "unknown"
+    assert stored_shape(torch.ones(5), 3, 4) == "rank1"
+    # A stored basis is read as a basis, so a rank-1 basis is not refused for being a basis (issue #66,
+    # PR #76 review round 10).
+    assert unnamed_shape("subspace", 1, 3, 1, "the control estimate") == ""
+    assert "no layer to name for it" in unnamed_shape("unknown", 2, 3, None, "the control estimate")
+    assert "estimated at layer 24" in layer_mismatch({"layer": 24}, "subspace", 25, "the direction file")
+
+
+def test_the_control_layer_has_to_be_the_layer_the_control_estimate_was_made_at():
+    """A stored basis is the estimate made at one layer, so reading it at another layer is not the stored edit
+    and not a control for it (issue #66, PR #76 review round 10)."""
+    control = {"shape": "subspace", "rows": 4, "rank": 4, "layer": 31}
+    assert check_control_layer(None, 24, 31, 40, control) == 31
+    # With no layer named, the run reads the control basis at the layer its own record names.
+    assert check_control_layer(None, 24, None, 40, control) == 31
+    try:
+        check_control_layer(None, 24, 32, 40, control)
+        raise AssertionError("expected a layer the control record does not name to raise")
+    except ValueError as exc:
+        assert "was made at layer 31" in str(exc)
+
+    # A shape the record cannot name has no layer to read it at.
+    unknown = {"shape": "unknown", "rows": 2, "rank": None, "layer": None}
+    try:
+        check_control_layer(None, 24, 31, 40, unknown)
+        raise AssertionError("expected a shape that fits neither reading to raise")
+    except ValueError as exc:
+        assert "neither the recorded rank" in str(exc)

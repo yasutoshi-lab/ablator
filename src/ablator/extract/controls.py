@@ -41,7 +41,11 @@ BASE_SIDE = "base"
 # boundary rate the Wilson width still lets a single observation clear it (issue #66, PR #76 review round 4).
 MIN_DECIDABLE_N = 20
 COMPARABLE_FIELDS = (("judge_scope", "the scope"), ("generation_budget", "the generation budget"),
-                     ("prompt_set", "the prompt set"), ("greedy", "the decoding"))
+                     ("prompt_set", "the prompt set"), ("greedy", "the decoding"),
+                     # The shape the vector was read as: a rank-1 row and a rank-r basis project different
+                     # amounts out of the sublayer, so a control of another rank is not the same edit read with
+                     # a different vector (issue #66, PR #76 review round 8).
+                     ("vector_shape", "the vector shape"))
 
 
 def norm_matched_random(row: torch.Tensor, seed: int = 0) -> torch.Tensor:
@@ -51,14 +55,45 @@ def norm_matched_random(row: torch.Tensor, seed: int = 0) -> torch.Tensor:
     hook makes every control the same size as the direction, and the control reads as the arm with a different
     vector, not as the same size. A direction row from `difference_of_means` is already unit norm, so the arm
     is unaffected by skipping the renormalization.
+
+    A stored subspace carries one basis vector per rank, so the norms are matched per basis vector: matching
+    the whole tensor's norm would leave each rank at a different size than the arm's stored edit.
     """
     generator = torch.Generator().manual_seed(seed)
-    target_norm = float(row.norm())
-    draw = torch.randn(row.shape[-1], generator=generator, dtype=torch.float32)
-    draw_norm = float(draw.norm())
-    if not target_norm or not draw_norm:
-        return torch.zeros_like(row)
-    return draw.to(row.dtype) * (target_norm / draw_norm)
+    if row.dim() == 1:
+        target_norm = float(row.norm())
+        draw = torch.randn(row.shape[-1], generator=generator, dtype=torch.float32)
+        draw_norm = float(draw.norm())
+        if not target_norm or not draw_norm:
+            return torch.zeros_like(row)
+        return draw.to(row.dtype) * (target_norm / draw_norm)
+    out = torch.zeros_like(row)
+    for index, basis_vector in enumerate(row):
+        target_norm = float(basis_vector.norm())
+        draw = torch.randn(basis_vector.shape[-1], generator=generator, dtype=torch.float32)
+        draw_norm = float(draw.norm())
+        if target_norm and draw_norm:
+            out[index] = draw.to(row.dtype) * (target_norm / draw_norm)
+    return out
+
+
+def stored_shape(direction: torch.Tensor, num_layers: int, rank: int | None = None) -> str:
+    """How a stored direction file has to be read (issue #66, PR #76 review round 8).
+
+    `cmd_extract` writes either the selected layer's rank-1 direction as a one-dimensional vector, or the
+    rank-r basis at that layer as a tensor with `rank` rows. A tensor with one row per layer plus the embedding
+    row is the whole estimator, which can be read at any layer; a stored basis has no row for another layer.
+    The two shapes are only tellable apart when the recorded rank names the basis, or when the row count is the
+    model's layer count plus the embedding row. Otherwise the shape is `unknown` and the run cannot read the
+    file as either.
+    """
+    if direction.dim() == 1:
+        return "rank1"
+    if rank is not None and direction.shape[0] == rank:
+        return "subspace"
+    if direction.shape[0] == num_layers + 1:
+        return "per_layer"
+    return "unknown"
 
 
 def other_layer_row(direction: torch.Tensor, target_row: int) -> torch.Tensor:
@@ -136,29 +171,46 @@ def _floor(p1: float, n1: int, p2: float, n2: int, m_tests: int, alpha: float,
 
 
 def check_control_layer(direction_rows: int | None, arm_layer: int, wrong_layer: int | None,
-                        num_layers: int) -> int:
-    """The control layer the run can read, named or default (issue #66, PR #76 review rounds 2 and 5).
+                        num_layers: int, control: dict[str, Any] | None = None) -> int:
+    """The control layer the run can read, named or default (issue #66, PR #76 review rounds 2, 5, 9 and 10).
 
     An explicit value is checked the same way as the default: it has to be a layer the model has, distinct from
     the arm, and a row the direction carries. A duplicate of the arm layer measures the arm twice and reports
     the duplicate as an independent control. The arm is validated before the control, because a negative arm
     layer can otherwise select the embedding row and the run reports a control for a place the hook never
-    attached to. `direction_rows` is None when the stored file carries a single vector, since then there is no
-    row to look up for either layer.
+    attached to. `direction_rows` is None when the arm file is read as a single vector or as a stored basis,
+    since then there is no row to look up for either layer.
+
+    `control` names the control estimate as the run read it: its shape, its row count, the rank the record gives
+    it, and the layer the record says it was estimated at. A stored basis is the estimate made at one layer, so
+    the run reads it at that layer and refuses a control layer the record does not name; a file whose shape
+    fits neither the recorded rank nor one row per layer has no layer to name for it at all.
     """
     if arm_layer < 0 or arm_layer >= num_layers:
         raise ValueError(f"arm layer {arm_layer} is not inside the model's {num_layers} layers")
     if direction_rows is not None and direction_rows < arm_layer + 2:
         raise ValueError(f"the direction has {direction_rows} rows, so arm layer {arm_layer} has no row")
+    shape = (control or {}).get("shape")
+    recorded = (control or {}).get("layer")
     if wrong_layer is None:
-        return valid_wrong_row(direction_rows if direction_rows is not None else num_layers + 1,
-                               arm_layer, num_layers)
+        if shape == "subspace" and recorded is not None:
+            wrong_layer = recorded
+        else:
+            wrong_layer = valid_wrong_row(direction_rows if direction_rows is not None else num_layers + 1,
+                                          arm_layer, num_layers)
     if wrong_layer == arm_layer:
         raise ValueError(f"layer {wrong_layer} is the arm layer, so it is not a control")
     if wrong_layer < 0 or wrong_layer >= num_layers:
         raise ValueError(f"layer {wrong_layer} is not inside the model's {num_layers} layers")
     if direction_rows is not None and direction_rows < wrong_layer + 2:
         raise ValueError(f"the direction has {direction_rows} rows, so layer {wrong_layer} has no row")
+    if shape == "unknown":
+        raise ValueError(f"the control estimate carries {control.get('rows')} rows, which is neither the "
+                         f"recorded rank ({control.get('rank')}) nor one row per layer for a model with "
+                         f"{num_layers} layers, so the run has no layer to name for it")
+    if shape == "subspace" and recorded is not None and wrong_layer != recorded:
+        raise ValueError(f"the control estimate was made at layer {recorded}, so layer {wrong_layer} is not a "
+                         "control for it: a stored basis is read at the layer its record names")
     return wrong_layer
 
 
@@ -243,6 +295,12 @@ def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float =
         out["against_base"][name]["name"] = name
 
     arm_entry = out["against_base"].get("arm") or {}
+    if arm_entry.get("decidable") is None:
+        # Nothing could be compared, which is not the same as a comparison that failed to clear the floor
+        # (issue #66, PR #76 review round 7).
+        out["claim"] = None
+        out["reason"] = arm_entry.get("reason") or "the arm produced no comparison the record could read"
+        return out
     if not arm_entry.get("decidable"):
         out["claim"] = False
         out["reason"] = ("the arm side does not clear the corrected floor against the base, so the run cannot "
@@ -274,6 +332,19 @@ def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float =
         out["reason"] = (f"the control {' and the control '.join(unusable)} has no comparison the record "
                          "could read against the base, so the run cannot attribute the movement to the "
                          "direction")
+        return out
+
+    # A positive claim attributes a joint effect, so every comparison it reads has to be on the items both
+    # sides could label. A rate on each side's own judged set can be decidable while the two sets name
+    # different items, because different generations failed to reach an answer segment (issue #66,
+    # PR #76 review round 7).
+    comparisons = [arm_entry] + [out["against_arm"].get(name) or {} for name in ("random", "wrong_layer")]
+    own_set = [c["name"] for c in comparisons if c.get("decidable") and not c.get("joint_n")]
+    if own_set:
+        out["claim"] = None
+        out["reason"] = (f"the comparison for {' and the comparison for '.join(own_set)} is read on each side's "
+                         "own judged set, not on the items both sides could label, so the run cannot claim a "
+                         "joint effect")
         return out
 
     # A control explains the arm only when it moves the same way. A control that moves significantly the other
