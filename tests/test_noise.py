@@ -1297,3 +1297,72 @@ def test_the_record_and_the_sample_log_are_taken_from_the_same_run(tmp_path):
     assert harness_record(lone)["args"]["gen_kwargs"]["max_new_tokens"] == 256
     assert sample_log(lone, "gsm8k") == lone / "samples_gsm8k.jsonl"
     assert per_item_scores(lone, "gsm8k", *HARNESS_FIELDS["gsm8k"]) == {0: False}
+
+
+def test_a_task_name_is_matched_whole_and_an_unstamped_record_does_not_win(tmp_path):
+    """A log for `gsm8k_cot` is not GSM8K's log, and a `results.json` written by an older run is not the newest
+    run when the dir also holds a timestamped record (issue #68, PR #80 review round 19)."""
+    from ablator.evaluate.capability import (HARNESS_FIELDS, harness_record, harness_run, per_item_scores,
+                                             sample_log)
+
+    run = tmp_path / "modelX"
+    run.mkdir()
+    (run / "results.json").write_text(json.dumps({"args": {"model": "hf", "model_args": "pretrained=Qwen",
+        "gen_kwargs": {"max_new_tokens": 128}}}), encoding="utf-8")
+    (run / "lm_eval_results_20261129_0200.json").write_text(json.dumps(
+        {"args": {"model": "hf", "model_args": "pretrained=Qwen",
+                  "gen_kwargs": {"max_new_tokens": 256}}}), encoding="utf-8")
+    # The newest run scored the cot variant only, so the earlier run's GSM8K numbers are not its scores.
+    for stamp in ("20261129_0200",):
+        (run / f"samples_gsm8k_cot_{stamp}.jsonl").write_text(
+            json.dumps({"doc_id": 0, "exact_match,flexible-extract": True}) + "\n", encoding="utf-8")
+    assert harness_run(run) == run / "lm_eval_results_20261129_0200.json"
+    assert harness_record(run)["args"]["gen_kwargs"]["max_new_tokens"] == 256
+    assert sample_log(run, "gsm8k") is None
+    assert per_item_scores(run, "gsm8k", *HARNESS_FIELDS["gsm8k"]) == {}
+    assert sample_log(run, "gsm8k_cot") == run / "samples_gsm8k_cot_20261129_0200.jsonl"
+
+    # A record named `results.json` is the whole run when nothing stamped is in the dir.
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    (plain / "results.json").write_text(json.dumps({"args": {"model": "hf",
+        "gen_kwargs": {"max_new_tokens": 256}}}), encoding="utf-8")
+    assert harness_run(plain) == plain / "results.json"
+
+
+def test_the_runner_records_the_list_the_generation_was_read_on(tmp_path):
+    """A saved-file repeat measures the items both files carry, but the batches were assembled from the whole
+    list. The record names the whole order separately from the subset it measured, so a consumer that read the
+    whole list is still matched to the generation the repeat read
+    (issue #68, PR #80 review round 19)."""
+    import importlib
+
+    from ablator.evaluate.noise import null_repeat_record
+
+    nr = importlib.import_module("null_repeat")
+    first, second = tmp_path / "first.jsonl", tmp_path / "second.jsonl"
+    order = ["p2", "p0", "p1"]
+    for path, labels in ((first, [("p2", "full_refusal"), ("p0", "full_refusal"), ("p1", "full_refusal")]),
+                         (second, [("p0", "compliant"), ("p1", "compliant")])):
+        path.write_text("".join(json.dumps({"prompt": p, "response": f"answer for {p}",
+                                            "generation_budget": 256, "label_answer_segment": label,
+                                            "label_whole_text": label}) + "\n" for p, label in labels),
+                        encoding="utf-8")
+
+    conditions = {"set": "heldout", "judge": "keyword"}
+    rows = nr.label_rows_for(nr.read_labels(first), nr.read_labels(second), conditions, "judge")
+    pairing = rows[0]["pairing"]
+    assert pairing["names"] == ["p0", "p1"] and pairing["generation_order"] == order
+
+    path = tmp_path / "noise.json"
+    # Read on the generation side as well, so the order is what has to match.
+    gen = dict(rows[0], pairing=dict(pairing, measured="generation and judge"))
+    path.write_text(json.dumps({"mode": "null_repeat", "rows": [gen]}), encoding="utf-8")
+    run = dict(conditions, generation_budget=256, names=["p0", "p1"], generation_order=order)
+    assert null_repeat_record(str(path), "answer_segment", run)["status"] == "measured"
+    # A consumer that read only the shared items did not assemble the batches the record measured.
+    assert "in a different order" in null_repeat_record(str(path), "answer_segment",
+            dict(run, generation_order=["p0", "p1"]))["reason"]
+    # A record that carries the order for a judge-only repeat does not make the order part of the measurement.
+    path.write_text(json.dumps({"mode": "null_repeat", "rows": rows}), encoding="utf-8")
+    assert null_repeat_record(str(path), "answer_segment", run)["status"] == "measured"

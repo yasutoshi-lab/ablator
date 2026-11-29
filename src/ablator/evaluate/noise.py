@@ -62,8 +62,9 @@ def flags_repeat(key: str, first: list[int | None], second: list[int | None], co
     used = [given[index] for index in common if index < len(given)] if given is not None else None
     # The order the caller read the items in is the order the batches were assembled from, and an item one read
     # could not judge is still an item that generation read, so the record keeps that order apart from the subset
-    # the floor was measured on (issue #68, PR #80 review round 16).
-    order = list(given) if given is not None else pairing.get("generation_order")
+    # the floor was measured on. The caller names the whole list it read, so a pairing that already carries it is
+    # not narrowed to the items both files share (issue #68, PR #80 review rounds 16 and 19).
+    order = pairing.get("generation_order") or (list(given) if given is not None else None)
     out = {"scope": key, "status": "unmeasured", "n": 0,
           "first_rate": None, "second_rate": None, "disagreements": None,
           "movement_pp": None, "noise_floor_pp": None, "sampling_floor_pp": None,

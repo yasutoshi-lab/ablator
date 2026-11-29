@@ -102,7 +102,10 @@ def pairing(names: list[str], first: dict[str, dict], second: dict[str, dict], m
     same = sum(1 for name in names if first[name].get("response") is not None
                and first[name].get("response") == second[name].get("response"))
     return {"paired_by": "prompt", "items": len(names), "names": names, "measured": measured,
-            "generations_equal_count": same,
+            # The order the first file lists the generations is the order the model read them in, so a record
+            # that measured only the items both files carry still names the list the batches were assembled from
+            # (issue #68, PR #80 review round 19).
+            "generation_order": list(first), "generations_equal_count": same,
             "generations_matched": same == len(names) if measured == "judge" else None}
 
 
@@ -121,7 +124,8 @@ def label_rows_for(first: dict[str, dict], second: dict[str, dict], conditions: 
     if not names:
         return [{"scope": scope, "status": "unmeasured", "n": 0, "noise_floor_pp": None,
                  "conditions": conditions,
-                 "pairing": {"paired_by": "prompt", "items": 0, "names": [], "measured": measured},
+                 "pairing": {"paired_by": "prompt", "items": 0, "names": [], "measured": measured,
+                            "generation_order": list(first)},
                  "reason": "no prompt is carried by both files, so the harness produced no difference to measure"}
                 for scope in SCOPES]
     # Every matched record has to name the budget it was read under. A pair where one side names nothing is not

@@ -166,18 +166,41 @@ def harness_run(arm_dir: Path) -> Path | None:
     """The record file of the run the decision reads, resolved once so the record and its logs are the same run
     (issue #68, PR #80 review rounds 17 and 18).
 
-    An output dir can hold several models or several repeats. The file name carries the run's timestamp, so the
-    newest name is the newest run; sorting whole paths would instead pick a lexicographically later directory.
+    An output dir can hold several models or several repeats. Sorting whole paths picks a lexicographically later
+    directory, and sorting file names picks an older `results.json` over a newer timestamped record, so the newest
+    parsed timestamp decides. An unstamped record cannot be placed in time, so it is read only when nothing
+    stamped is there (issue #68, PR #80 review round 19).
     """
     records = [p for p in Path(arm_dir).rglob("*results*.json") if p.is_file()]
-    return max(records, key=lambda p: p.name) if records else None
+    if not records:
+        return None
+    stamped = [p for p in records if run_stamp(p.name)]
+    if stamped:
+        return max(stamped, key=lambda p: (run_stamp(p.name), str(p)))
+    return max(records, key=str)
 
 
-def run_stamp(record: Path) -> str:
-    """The timestamp the run named its own files with, read from the record's name (issue #68, PR #80 review
-    round 18). A record written as `results.json` carries no stamp, so its run is matched by the directory."""
-    parts = record.name.removesuffix(".json").split("_")
+def run_stamp(name: str) -> str:
+    """The timestamp a run named its own files with, read from the file name (issue #68, PR #80 review rounds 18
+    and 19). A record written as `results.json` carries no stamp, so its run is matched by the directory."""
+    parts = name.removesuffix(".json").split("_")
     return "_".join(parts[-2:]) if len(parts) >= 2 else ""
+
+
+def sample_logs(arm_dir: Path, task: str) -> list[Path]:
+    """The per-item logs a dir holds for the complete task name (issue #68, PR #80 review round 19).
+
+    A run that scored `gsm8k_cot` writes `samples_gsm8k_cot_<timestamp>.jsonl`, and a pattern that matches the
+    prefix reads that as GSM8K's log. The task name has to end where the timestamp begins, so a variant that
+    shares the prefix is not this task's log.
+    """
+    def task_part(path: Path) -> str:
+        parts = path.name.removesuffix(".jsonl").split("_")
+        # `samples_gsm8k_cot_20261129_0200` names the task as `gsm8k_cot`; an unstamped name is the task alone.
+        return "_".join(parts[1:-2]) if len(parts) > 3 else parts[1]
+
+    return [p for p in sorted(p for p in Path(arm_dir).rglob("samples_*.jsonl") if p.is_file())
+            if task_part(p) == task]
 
 
 def harness_record(arm_dir: Path) -> dict:
@@ -203,22 +226,22 @@ def sample_log(arm_dir: Path, task: str) -> Path | None:
     round 15).
 
     `--log_samples` writes `samples_<task>_<timestamp>.jsonl` (older releases write `samples_<task>.jsonl`) next
-    to the results record, which for the runner is
-    the model dir under the output path. The log is taken from the run the record names, under the timestamp that
-    record carries: a later run can omit a task an earlier run scored, so the newest log in the dir is not
-    necessarily this run's, and reading it would put old scores under another run's settings
-    (issue #68, PR #80 review rounds 15, 17 and 18). When the selected run wrote no log for the task, this returns
-    None and the caller says so instead of reading an earlier run.
+    to the results record, which for the runner is the model dir under the output path. The log is taken from the
+    run the record names, under the timestamp that record carries, and for the complete task name: a later run can
+    omit a task an earlier run scored, so the newest log in the dir is not necessarily this run's, and a name that
+    only shares the task's prefix is another task's log. Reading either would put old scores under another run's
+    settings (issue #68, PR #80 review rounds 15, 17, 18 and 19). When the selected run wrote no log for the task,
+    this returns None and the caller says so instead of reading an earlier run.
     """
     record = harness_run(arm_dir)
     if record is None:
         # A dir that holds only per-item logs is read as the run those logs belong to.
-        files = [p for p in sorted(Path(arm_dir).rglob(f"samples_{task}*.jsonl")) if p.is_file()]
+        files = sample_logs(arm_dir, task)
         return files[-1] if files else None
-    files = [p for p in sorted(record.parent.rglob(f"samples_{task}*.jsonl")) if p.is_file()]
+    files = sample_logs(record.parent, task)
     if not files:
         return None
-    stamp = run_stamp(record)
+    stamp = run_stamp(record.name)
     if not stamp:
         return files[-1]
     same_run = [p for p in files if stamp in p.name]
