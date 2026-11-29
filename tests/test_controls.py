@@ -151,9 +151,13 @@ def test_an_arm_that_cannot_be_compared_leaves_the_claim_undecided():
 
 
 def test_a_side_read_on_other_conditions_is_not_comparable():
-    sides = {"base": side(0.02, 1000), "arm": side(0.10, 1000, vector_shape=[1, 4]),
-             "random": side(0.03, 1000, generation_budget=32, vector_shape=[4]),
-             "wrong_layer": side(0.02, 1000, judge_scope="whole_text", vector_shape=[1, 4])}
+    # With labels the comparisons read the same items, so the only thing that stops the claim is the reading
+    # each side was made on (issue #66, PR #76 review round 16).
+    sides = {"base": side(0.02, 1000, labels=labelled(0.02, 1000), vector_shape=None),
+             "arm": side(0.10, 1000, labels=labelled(0.10, 1000), vector_shape=[1, 4]),
+             "random": side(0.03, 1000, labels=labelled(0.03, 1000), generation_budget=32, vector_shape=[4]),
+             "wrong_layer": side(0.02, 1000, labels=labelled(0.02, 1000), judge_scope="whole_text",
+                                 vector_shape=[1, 4])}
     out = control_claim(sides, m_tests=5)
     assert "the generation budget" in out["against_base"]["random"]["reason"]
     assert "the scope" in out["against_base"]["wrong_layer"]["reason"]
@@ -162,6 +166,12 @@ def test_a_side_read_on_other_conditions_is_not_comparable():
     assert "the vector shape" in out["against_arm"]["random"]["reason"]
     assert "not the same reading as the arm" in out["against_arm"]["random"]["reason"]
     assert out["claim"] is None
+    # Without labels the same sides read each on its own judged set, so the claim reports no joint effect.
+    out2 = control_claim({"base": side(0.02, 1000, vector_shape=None),
+                          "arm": side(0.10, 1000, vector_shape=[1, 4]),
+                          "random": side(0.03, 1000, vector_shape=[4]),
+                          "wrong_layer": side(0.02, 1000, vector_shape=[1, 4])}, m_tests=5)
+    assert out2["claim"] is None and "own judged set" in out2["reason"]
 
 
 def test_the_rates_are_read_on_the_items_both_sides_could_label():
