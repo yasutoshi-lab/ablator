@@ -44,19 +44,28 @@ class AblationHook:
         self._modules: dict[str, torch.nn.Module] = {}
 
     def _resolve_submodules(self) -> dict[str, torch.nn.Module]:
-        """Find o_proj/down_proj modules belonging to the requested layers."""
+        """Find the modules the weight edit would touch, restricted to the requested layers (issue #66,
+        PR #76 review round 76).
+
+        The hook has to select the same modules as the weight edit, or the measured side is a different
+        intervention: a hybrid model's linear-attention blocks are edited through `out_proj`, and a MoE model's
+        routed experts are left untouched by the edit. Selecting only `o_proj` and every `down_proj` covers a
+        different set of modules from the edit whose direction is being claimed.
+        """
+        from .edit.weights import ATTENTION_SUFFIXES, MLP_SUFFIXES, find_edit_modules
+
         wanted = {f"layers.{i}." for i in self.layer_indices}
+        modules = dict(self.model.named_modules())
+        editable = find_edit_modules(self.model)
         found: dict[str, torch.nn.Module] = {}
-        for name, module in self.model.named_modules():
-            if not isinstance(module, torch.nn.Linear):
-                continue
-            leaf = name.split(".")[-1]
-            if leaf in ("o_proj", "down_proj") and any(w in name for w in wanted):
-                found[name] = module
+        for kind, names in editable.items():
+            for name in names:
+                if any(w in name for w in wanted):
+                    found[name] = modules[name]
         if not found:
             raise AttributeError(
-                f"No o_proj/down_proj modules found for layers {self.layer_indices} "
-                f"on {type(self.model).__name__}"
+                f"No editable modules ({ATTENTION_SUFFIXES} or {MLP_SUFFIXES}, routed experts excluded) "
+                f"found for layers {self.layer_indices} on {type(self.model).__name__}"
             )
         return found
 
@@ -105,7 +114,8 @@ class AblationHook:
         self._modules = self._resolve_submodules()
         for name, module in self._modules.items():
             layer = int(name.split("layers.")[1].split(".")[0])
-            kind = "attn" if name.split(".")[-1] == "o_proj" else "mlp"
+            from .edit.weights import ATTENTION_SUFFIXES
+            kind = "attn" if name.split(".")[-1] in ATTENTION_SUFFIXES else "mlp"
             gamma = (self.gammas.get(kind, {}) or {}).get(layer)
             handle = module.register_forward_hook(self._make_hook(layer, gamma))
             self._handles.append(handle)

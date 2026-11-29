@@ -1193,3 +1193,35 @@ def test_the_record_names_the_side_the_movement_was_read_against():
     assert out["on_common"]["against_base"]["random"]["left"] == "base"
     assert out["against_base"]["arm"]["name"] == "arm"
     assert out["claim"] is True
+
+def test_the_control_hook_selects_the_modules_the_weight_edit_touches():
+    """A hybrid model's linear-attention blocks are edited through `out_proj`, and a MoE model's routed experts
+    are left untouched by the edit. The hook path has to select the same modules, or the measured intervention is
+    not the edit whose direction is being claimed (issue #66, PR #76 review round 76)."""
+    from ablator.hooks import AblationHook
+
+    class FakeModel:
+        def __init__(self, names):
+            self._modules = {name: torch.nn.Linear(1, 1) for name in names}
+
+        def named_modules(self):
+            return self._modules.items()
+
+        def parameters(self):
+            yield SimpleNamespace(device=torch.device("cpu"))
+
+    names = ["model.layers.0.self_attn.o_proj", "model.layers.1.linear_attn.out_proj",
+            "model.layers.0.mlp.experts.3.down_proj", "model.layers.0.mlp.shared_expert.down_proj"]
+    hook = AblationHook(FakeModel(names), [0, 1], torch.ones(1), {0: 1.0, 1: 1.0})
+    found = hook._resolve_submodules()
+    assert "model.layers.1.linear_attn.out_proj" in found
+    assert "model.layers.0.mlp.shared_expert.down_proj" in found
+    assert "model.layers.0.mlp.experts.3.down_proj" not in found
+
+    # The selection is the weight edit's own, so the hook cannot reach a module the edit leaves untouched.
+    from ablator.edit.weights import find_edit_modules
+
+    editable = find_edit_modules(FakeModel(names))
+    assert "model.layers.1.linear_attn.out_proj" in editable["attn"]
+    assert editable["mlp"] == ["model.layers.0.mlp.shared_expert.down_proj"]
+    assert set(found) == set(editable["attn"]) | set(editable["mlp"])
