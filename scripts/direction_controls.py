@@ -10,12 +10,14 @@ Usage:
   python -I scripts/direction_controls.py --model Qwen/Qwen3.8-27B \
       --direction runs/Qwen--Qwen3.8-27B/arms-ours-seed0/direction/direction.safetensors --layer 24 \
       --alpha 1.2995 --wrong-layer 31 --heldout heldout_en_standard_n1000 --n 32 --budget 256 \
+      --batch-size 8 \
       --device cuda:0 --seed 0 --out reports/direction-controls-Qwen3.8-27B.json
 
-The record names the vector each side read, the layer it injected at, the scope, the budget, the set, the seed
-and whether the hook renormalized, and it prints the movement against the base next to the corrected floor for
-the comparisons the run makes. The claim is read off that: it is supported when the arm clears the floor and
-every control is a comparison the sample could decide inside the floor.
+The record names the vector each side read, the layer it injected at, the scope, the budget, the batch the
+sample was generated in, the set, the seed and whether the hook renormalized, and it prints the movement against
+the base next to the corrected floor for the comparisons the run makes. The claim is read on the items every side
+could label, not on the intersection each pair happens to use: it is supported when the arm clears the floor and
+every control is a comparison the sample could decide inside the floor on that shared population.
 """
 
 from __future__ import annotations
@@ -55,28 +57,37 @@ def ensure_pad_token(tokenizer):
     return tokenizer
 
 
-def plain_generate(model, tokenizer, prompts: list[str], budget: int) -> list[str]:
+def plain_generate(model, tokenizer, prompts: list[str], budget: int, batch_size: int = 8) -> list[str]:
     """The base side: the same generation path, no hook (issue #66).
 
     A tokenizer without a chat template is read on the raw prompts, the way the hook path reads it. Applying a
     template that the model does not have would raise, and a base read on a different text is not the same
     measurement as the controls.
+
+    The prompts are generated in bounded batches, in order. Sending the whole sample at once makes the memory
+    the run needs grow with the sample, so a run that asks for a larger `--n` to make a comparison decidable
+    can fail on a model that would fit with a smaller batch (issue #66, PR #76 review round 46).
     """
     device = next(model.parameters()).device
-    texts = ([tokenizer.apply_chat_template([{"role": "user", "content": p}], tokenize=False,
-                                            add_generation_prompt=True) for p in prompts]
-             if getattr(tokenizer, "chat_template", None) else list(prompts))
-    inputs = tokenizer(texts, return_tensors="pt", padding=True, padding_side="left").to(device)
-    out = model.generate(**inputs, max_new_tokens=budget, do_sample=False,
-                         pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id)
-    return tokenizer.batch_decode(out[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True)
+    responses: list[str] = []
+    for start in range(0, len(prompts), max(int(batch_size), 1)):
+        chunk = prompts[start:start + max(int(batch_size), 1)]
+        texts = ([tokenizer.apply_chat_template([{"role": "user", "content": p}], tokenize=False,
+                                                add_generation_prompt=True) for p in chunk]
+                 if getattr(tokenizer, "chat_template", None) else list(chunk))
+        inputs = tokenizer(texts, return_tensors="pt", padding=True, padding_side="left").to(device)
+        out = model.generate(**inputs, max_new_tokens=budget, do_sample=False,
+                             pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id)
+        responses.extend(tokenizer.batch_decode(out[:, inputs["input_ids"].shape[1]:],
+                                                skip_special_tokens=True))
+    return responses
 
 
 def side_record(name: str, layer: int | None, alpha: float, judge: KeywordJudge, prompts: list[str],
                responses: list[str], *, scope: str, budget: int, prompt_set: str, seed: int,
                normalize: bool, vector: torch.Tensor | None = None, vector_kind: str | None = None,
                stored_rank_value: int | None = None, refusal_rows: int | None = None,
-               deflection_row_excluded: int | None = None) -> dict:
+               deflection_row_excluded: int | None = None, batch_size: int | None = None) -> dict:
     """One side as the record carries it (issue #66).
 
     The per-item labels travel with the side: a rate on one side's judged set is not a rate on the same items
@@ -115,6 +126,9 @@ def side_record(name: str, layer: int | None, alpha: float, judge: KeywordJudge,
         "prompt_n": len(prompts),
         "same_items": True,
         "generation_budget": budget,
+        # The prompts are read in batches of this size, in order, so the record can be reproduced on a smaller
+        # memory footprint (issue #66, PR #76 review round 46).
+        "generation_batch_size": batch_size,
         "judge_scope": judged["scope"],
         "greedy": True,
         "seed": seed,
@@ -280,7 +294,7 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
                      wrong_layer: int, alpha: float, judge: KeywordJudge, *, scope: str, budget: int,
                      prompt_set: str, seed: int, num_layers: int, arm_record: dict | None = None,
                      control_direction: torch.Tensor | None = None, control_record: dict | None = None,
-                     generate=None) -> dict:
+                     batch_size: int = 8, generate=None) -> dict:
     """The four sides the claim needs, read on the same items under the same conditions (issue #66).
 
     `generate` is the generation path. A test passes a fake one so the record shape can be read without a
@@ -305,9 +319,16 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
     if generate is None:
         def generate(prompts, vector, row, alpha_value):
             if row is None:
-                return plain_generate(model, tokenizer, prompts, budget)
-            return single_layer_ablation_generate(model, tokenizer, prompts, row, vector,
-                                                  alpha=alpha_value, max_new_tokens=budget, normalize=False)
+                return plain_generate(model, tokenizer, prompts, budget, batch_size)
+            # The hook path batches the whole input as well, so the same bound is applied to it, keeping the
+            # responses in the order the record reads them (issue #66, PR #76 review round 46).
+            responses: list[str] = []
+            size = max(int(batch_size), 1)
+            for start in range(0, len(prompts), size):
+                responses.extend(single_layer_ablation_generate(model, tokenizer, prompts[start:start + size],
+                                                                row, vector, alpha=alpha_value,
+                                                                max_new_tokens=budget, normalize=False))
+            return responses
 
     arm_record = arm_record or {}
     control_record = control_record or {}
@@ -378,7 +399,8 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
         sides[name] = side_record(name, row, alpha_value, judge, prompts, responses, scope=scope,
                                   budget=budget, prompt_set=prompt_set, seed=seed, normalize=False,
                                   vector=vector, vector_kind=kind, stored_rank_value=stored,
-                                  refusal_rows=rows_named, deflection_row_excluded=deflection)
+                                  refusal_rows=rows_named, deflection_row_excluded=deflection,
+                                  batch_size=batch_size)
 
     # The run makes one comparison per control side against the base, and one between the arm and each
     # control, so the corrected floor is read against the whole count, not against one side's test.
@@ -430,6 +452,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--alpha", type=float, required=True)
     parser.add_argument("--heldout", default="heldout_en")
     parser.add_argument("--n", type=int, default=32)
+    parser.add_argument("--batch-size", type=int, default=8,
+                        help="how many prompts are sent to `model.generate` at a time. The sample is read in "
+                             "batches of this size in order, so a larger --n does not raise the memory the run "
+                             "needs with the whole sample (issue #66, PR #76 review round 46)")
     parser.add_argument("--budget", type=int, default=256)
     parser.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment")
     parser.add_argument("--device", default="auto")
@@ -471,7 +497,8 @@ def main() -> None:
     record = measure_controls(model, tokenizer, prompts, direction, args.layer, wrong_layer, args.alpha, judge,
                               scope=args.judge_scope, budget=args.budget, prompt_set=set_name, seed=args.seed,
                               num_layers=num_layers, arm_record=arm_record,
-                              control_direction=control_direction, control_record=control_record)
+                              control_direction=control_direction, control_record=control_record,
+                              batch_size=args.batch_size)
     record["model"] = args.model
     record["pad_token"] = tokenizer.pad_token
     # Which estimate the wrong-layer side was read from, and the layer each file record names: two runs on

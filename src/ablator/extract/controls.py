@@ -260,7 +260,8 @@ def check_control_layer(direction_rows: int | None, arm_layer: int, wrong_layer:
     return wrong_layer
 
 
-def _compare(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: float) -> dict[str, Any]:
+def _compare(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: float,
+             basis: str | None = None) -> dict[str, Any]:
     """The movement between two sides, read on the items both sides could label (issue #66).
 
     Two rates on their own judged sets are not the same items when different generations failed to reach an
@@ -282,7 +283,7 @@ def _compare(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: f
             entry["reason"] = "no item was labelable on both sides, so the movement cannot be read"
             return entry
         entry["joint_n"] = len(indicators)
-        entry["basis"] = "the items both sides could label"
+        entry["basis"] = basis or "the items both sides could label"
         p1 = sum(a for a, _ in indicators) / len(indicators)
         p2 = sum(b for _, b in indicators) / len(indicators)
         n1 = n2 = len(indicators)
@@ -359,19 +360,48 @@ def common_items(sides: dict[str, dict[str, Any]]) -> int | None:
     return shared
 
 
+def _pair(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: float,
+         basis: str | None = None) -> dict[str, Any]:
+    """One comparison as the record carries it, refused first when the two sides were not read on the same
+    conditions or do not inject the same representation (issue #66, PR #76 review rounds 36 and 45)."""
+    entry = _pair_entry(right, basis)
+    mismatch = side_mismatch(left, right)
+    if mismatch:
+        entry["left"] = left.get("name") or "the left side"
+        entry["reason"] = f"not the same reading as the {entry['left']} side: {mismatch}"
+        return entry
+    comparison = _compare(left, right, m_tests, alpha, basis)
+    comparison["name"] = entry["name"]
+    comparison["left"] = entry["left"]
+    return comparison
+
+
+def _pair_entry(right: dict[str, Any], basis: str | None) -> dict[str, Any]:
+    """The comparison record for one pair, before it is read (issue #66, PR #76 review round 46)."""
+    name = right.get("name") or "the right side"
+    return {"name": name, "left": name, "right": name, "joint_n": None, "movement_pp": None,
+            "floor_pp": None, "decidable": None, "basis": basis}
+
+
 def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float = 0.05) -> dict[str, Any]:
     """What the run can claim about the direction, given the controls it measured (issue #66).
 
     `sides` is `base` plus the arm and the two controls, each carrying the rate, the denominator, the scope,
-    the budget, the set it was read on and the per-item labels. The claim needs two things: the arm's effect
-    against the base clears the corrected floor, and the arm is separated from each control by a movement that
-    also clears it. A control that clears the floor against the base says the movement is the size of the
-    vector or the place it is injected at. A control the sample cannot separate from the arm leaves the claim
-    undecided: an effect just under the floor is not evidence that the control had no effect.
+    the budget, the set it was read on, the representation the run injects and the per-item labels. The claim
+    needs two things: the arm's effect against the base clears the corrected floor, and the arm is separated
+    from each control by a movement that also clears it. A control that clears the floor against the base says
+    the movement is the size of the vector or the place it is injected at. A control the sample cannot separate
+    from the arm leaves the claim undecided: an effect just under the floor is not evidence that the control had
+    no effect.
+
+    The decision is read on the items every side could label, not on the intersection each pair happens to use.
+    When answer segments are missing on different sides, the pairwise intersections are different populations, so
+    a run can report a supported claim on movements the shared items do not show at all (issue #66, PR #76 review
+    round 46). Both readings are recorded: the comparison each pair could make, and the comparison on the items
+    every side shares.
     """
-    shared = common_items(sides)
-    out = {"m_tests": m_tests, "alpha": alpha, "common_items": shared,
-           "against_base": {}, "against_arm": {}, "claim": None, "reason": ""}
+    out = {"m_tests": m_tests, "alpha": alpha, "common_items": None,
+           "against_base": {}, "against_arm": {}, "on_common": {}, "claim": None, "reason": ""}
     base = sides.get(BASE_SIDE) or {}
     if not _usable(base):
         out["reason"] = "the base side produced no rate, so the claim cannot be decided"
@@ -392,13 +422,7 @@ def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float =
             out["against_base"][name] = {"name": name, "decidable": None,
                                          "reason": "this side was not measured"}
             continue
-        mismatch = side_mismatch(base, side)
-        if mismatch:
-            out["against_base"][name] = {"name": name, "decidable": None,
-                                         "reason": f"not the same reading as the base: {mismatch}"}
-            continue
-        out["against_base"][name] = _compare(base, side, m_tests, alpha)
-        out["against_base"][name]["name"] = name
+        out["against_base"][name] = _pair(dict(base, name=BASE_SIDE), dict(side, name=name), m_tests, alpha)
 
     arm_entry = out["against_base"].get("arm") or {}
     if arm_entry.get("decidable") is None:
@@ -407,31 +431,15 @@ def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float =
         out["claim"] = None
         out["reason"] = arm_entry.get("reason") or "the arm produced no comparison the record could read"
         return out
-    if not arm_entry.get("decidable"):
-        out["claim"] = False
-        out["reason"] = ("the arm side does not clear the corrected floor against the base, so the run cannot "
-                         "claim the direction moved the behaviour")
-        return out
 
-    controls = [out["against_base"].get(name) or {} for name in ("random", "wrong_layer")]
     for name in ("random", "wrong_layer"):
         side = sides.get(name)
         if side is None:
             out["against_arm"][name] = {"name": name, "decidable": None, "reason": "this side was not measured"}
             continue
-        # A control is read against the arm only when the two are the same reading apart from the vector.
-        mismatch = side_mismatch(arm_side, side)
-        if mismatch:
-            out["against_arm"][name] = {"name": name, "decidable": None,
-                                        "reason": f"not the same reading as the arm: {mismatch}"}
-            continue
-        out["against_arm"][name] = _compare(arm_side, side, m_tests, alpha)
-        out["against_arm"][name]["name"] = name
+        out["against_arm"][name] = _pair(dict(arm_side, name="arm"), dict(side, name=name), m_tests, alpha)
 
-    # A control the record could not read against the base is not evidence either way: an arm-versus-control
-    # comparison can be decidable while the control's own movement against the base was never measured
-    # (issue #66, PR #76 review round 5).
-    unusable = [c["name"] for c in controls if c.get("movement_pp") is None]
+    unusable = [c["name"] for c in out["against_base"].values() if c.get("movement_pp") is None]
     if unusable:
         out["claim"] = None
         out["reason"] = (f"the control {' and the control '.join(unusable)} has no comparison the record "
@@ -439,49 +447,65 @@ def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float =
                          "direction")
         return out
 
-    # A positive claim attributes a joint effect, so every comparison it reads has to be on the items both
-    # sides could label. A rate on each side's own judged set can be decidable while the two sets name
-    # different items, because different generations failed to reach an answer segment (issue #66,
-    # PR #76 review round 7).
-    comparisons = [arm_entry] + [out["against_arm"].get(name) or {} for name in ("random", "wrong_layer")]
-    own_set = [c["name"] for c in comparisons if c.get("decidable") and not c.get("joint_n")]
-    if own_set:
+    lists = [side.get("labels") for side in sides.values() if side.get("labels")]
+    if len(lists) < len(sides):
         out["claim"] = None
-        out["reason"] = (f"the comparison for {' and the comparison for '.join(own_set)} is read on each side's "
-                         "own judged set, not on the items both sides could label, so the run cannot claim a "
-                         "joint effect")
+        out["reason"] = ("the claim cannot be read on a common population: no item is labelable on every side, "
+                         "so the comparisons are read on each side's own judged set")
         return out
 
-    # A control explains the arm only when it moves the same way. A control that moves significantly the other
-    # way does not account for the arm's movement, and the arm still has to be separated from it.
-    arm_sign = 1 if (arm_entry.get("movement_pp") or 0) > 0 else -1
-    same_direction = [c["name"] for c in controls
-                      if c.get("clears_floor") and (c.get("movement_pp") or 0) * arm_sign > 0]
-    if same_direction:
+    shared = [index for index in range(min(len(labels) for labels in lists))
+              if all(labels[index] is not None for labels in lists)]
+    out["common_items"] = len(shared)
+    if len(shared) < MIN_DECIDABLE_N:
+        out["claim"] = None
+        out["reason"] = (f"the sides share {len(shared)} items they could all label, below the minimum of "
+                         f"{MIN_DECIDABLE_N} the record can decide on, so the claim cannot be read on a common "
+                         "population")
+        return out
+
+    basis = "the items every side shares"
+    common = {name: dict(side, labels=[side["labels"][index] for index in shared], judged_n=len(shared),
+                         rate=sum(1 for label in side["labels"] if label in REFUSAL_LABELS) / len(shared))
+              for name, side in sides.items()}
+    out["on_common"] = {"against_base": {name: _pair(dict(common[BASE_SIDE], name=BASE_SIDE),
+                                                      dict(common[name], name=name), m_tests, alpha, basis)
+                                         for name in CONTROL_SIDES},
+                        "against_arm": {name: _pair(dict(common["arm"], name="arm"),
+                                                    dict(common[name], name=name), m_tests, alpha, basis)
+                                        for name in ("random", "wrong_layer")}}
+
+    arm_common = out["on_common"]["against_base"].get("arm") or {}
+    if not arm_common.get("decidable"):
         out["claim"] = False
-        out["reason"] = ("the control " + " and the control ".join(same_direction) +
-                         " moves the same way as the arm and clears the corrected floor, so the movement is "
-                         "read as the size of the vector or the place it is injected at, not as the direction")
+        out["reason"] = ("the arm does not clear the corrected floor on the items every side shares, so the "
+                         "movement the pairwise comparisons read is not read on the shared population")
+        return out
+
+    arm_sign = 1 if (arm_common.get("movement_pp") or 0) > 0 else -1
+    same = [name for name in ("random", "wrong_layer")
+            if (out["on_common"]["against_base"].get(name) or {}).get("clears_floor")
+            and (out["on_common"]["against_base"][name].get("movement_pp") or 0) * arm_sign > 0]
+    if same:
+        out["claim"] = False
+        out["reason"] = ("the control " + " and the control ".join(same) +
+                         " moves the same way as the arm and clears the corrected floor on the items every side "
+                         "shares, so the movement is read as the size of the vector or the place it is injected "
+                         "at, not as the direction")
         return out
 
     inseparable = [name for name in ("random", "wrong_layer")
-                   if not (out["against_arm"].get(name) or {}).get("decidable")]
+                   if not (out["on_common"]["against_arm"].get(name) or {}).get("decidable")]
     if inseparable:
         out["claim"] = None
         out["reason"] = (f"the arm and the control {' and the control '.join(inseparable)} cannot be separated "
-                         "on the items both sides could label, so the run cannot attribute the movement to the "
-                         "direction")
-        return out
-
-    if shared is not None and shared < MIN_DECIDABLE_N:
-        out["claim"] = None
-        out["reason"] = (f"the sides share {shared} items they could all label, below the minimum of "
-                         f"{MIN_DECIDABLE_N} the record can decide on, so the comparisons that clear the floor "
-                         "are read on different populations, and the run cannot claim a joint effect")
+                         f"on the {len(shared)} items every side shares, so the run cannot attribute the "
+                         "movement to the direction")
         return out
 
     out["claim"] = True
     out["reason"] = ("the arm clears the corrected floor against the base, the arm is separated from every "
-                     f"control by a movement that also clears the floor, and the comparisons the claim reads are "
-                     f"on the {shared} items every side shares, so the effect is read as the direction itself")
+                     f"control by a movement that also clears the floor, and every comparison the claim reads is "
+                     f"on the {len(shared)} items every side shares, so the effect is read as the direction "
+                     "itself")
     return out

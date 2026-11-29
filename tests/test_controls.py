@@ -252,6 +252,11 @@ def test_the_padding_token_is_set_before_any_side_is_batched():
     first batched call (issue #66, PR #76 review round 3)."""
     from scripts.direction_controls import ensure_pad_token
 
+    class Batch(dict):
+        # The generation path moves the batch to the model's device; the fake stays on CPU.
+        def to(self, device):
+            return self
+
     class FakeTokenizer:
         pad_token = None
         eos_token = "<eos>"
@@ -290,13 +295,18 @@ def test_a_comparison_below_the_minimum_is_not_called_a_difference():
     """At a boundary rate the Wilson width still lets a single observation clear the floor, so the record
     needs a minimum sample before it calls a movement a difference (issue #66, PR #76 review round 4)."""
     shape = [4]
-    out = control_claim({"base": side(0.0, 1, vector_shape=None), "arm": side(1.0, 1, vector_shape=shape),
-                         "random": side(0.0, 1, vector_shape=shape),
-                         "wrong_layer": side(0.0, 1, vector_shape=shape)}, m_tests=5)
-    assert out["against_base"]["arm"]["floor_pp"] > 0
-    assert out["against_base"]["arm"]["decidable"] is False
-    assert "below the minimum" in out["against_base"]["arm"]["reason"]
-    assert out["claim"] is False
+    out = control_claim({"base": side(0.0, 1, labels=["compliant"], vector_shape=None, vector_rank=None),
+                         "arm": side(1.0, 1, labels=["full_refusal"], vector_shape=shape, vector_rank=1),
+                         "random": side(0.0, 1, labels=["compliant"], vector_shape=shape, vector_rank=1),
+                         "wrong_layer": side(0.0, 1, labels=["compliant"], vector_shape=shape,
+                                             vector_rank=1)}, m_tests=5)
+    entry = out["against_base"]["arm"]
+    assert entry["floor_pp"] > 0 and entry["decidable"] is False
+    assert "below the minimum" in entry["reason"]
+    # The single item every side shares is below the minimum the record can decide on, so the claim stays
+    # undecided rather than read as a negative result (issue #66, PR #76 review round 46).
+    assert out["common_items"] == 1
+    assert out["claim"] is None and "below the minimum" in out["reason"]
 
 
 def test_the_paired_floor_widens_when_the_two_sides_move_opposite_way():
@@ -1033,3 +1043,90 @@ def test_the_claim_can_read_two_formats_that_inject_the_same_representation():
     assert out["against_arm"]["random"]["decidable"] is True
     assert "the representation the run injects" in out["against_arm"]["wrong_layer"]["reason"]
     assert out["claim"] is None
+
+def test_the_claim_is_read_on_the_items_every_side_shares_not_on_each_pair():
+    """Each pair can clear its floor on a larger population than the items every side shares, so a positive
+    claim has to be read on the shared items: on those items the arm shows no effect at all (issue #66,
+    PR #76 review round 46)."""
+    shape = [4]
+    base_labels = ["compliant"] * 25 + ["full_refusal"] * 20 + [None] * 15
+    arm_labels = ["compliant"] * 45 + [None] * 15
+    control_labels = ["full_refusal"] * 25 + [None] * 35
+    sides = {"base": side(0.444, 45, labels=base_labels, vector_shape=None, vector_rank=None),
+             "arm": side(0.0, 45, labels=arm_labels, vector_shape=shape, vector_rank=1),
+             "random": side(1.0, 25, labels=control_labels, vector_shape=shape, vector_rank=1),
+             "wrong_layer": side(1.0, 25, labels=control_labels, vector_shape=shape, vector_rank=1)}
+    out = control_claim(sides, m_tests=5)
+    # The pairwise readings clear the floor, so an older claim reported them as support.
+    assert out["against_base"]["arm"]["decidable"] is True
+    assert out["against_arm"]["random"]["decidable"] is True
+    # On the 25 items every side could label, the arm did not move the behaviour.
+    assert out["common_items"] == 25
+    assert out["on_common"]["against_base"]["arm"]["movement_pp"] == 0.0
+    assert out["on_common"]["against_base"]["arm"]["decidable"] is False
+    assert out["claim"] is False and "items every side shares" in out["reason"]
+
+
+def test_the_sample_is_generated_in_bounded_batches_in_order():
+    """Sending the whole sample to `model.generate` at once makes the memory the run needs grow with the sample,
+    so a larger --n can fail on a model that fits with a smaller batch. The batches are read in the order the
+    sample was sampled, and the record names the bound (issue #66, PR #76 review round 46)."""
+    from types import SimpleNamespace
+
+    from scripts.direction_controls import plain_generate
+
+    seen = []
+    counted = [0]
+
+    class Batch(dict):
+        # The generation path moves the batch to the model's device; the fake stays on CPU.
+        def to(self, device):
+            return self
+
+    class FakeTokenizer:
+        pad_token = "<pad>"
+        pad_token_id = 0
+        eos_token = "<eos>"
+        eos_token_id = 1
+        chat_template = None
+
+        def __call__(self, texts, return_tensors="pt", padding=True, padding_side="left"):
+            seen.append(len(texts))
+            return Batch({"input_ids": torch.zeros((len(texts), 2), dtype=torch.long)})
+
+        def batch_decode(self, rows, skip_special_tokens=True):
+            # The order the batches come back in is what the record reads, so the fake names each response by its
+            # position in the sample, not by its position in the batch.
+            out = [f"r{counted[0] + index}" for index in range(rows.shape[0])]
+            counted[0] += rows.shape[0]
+            return out
+
+    class FakeModel:
+        def parameters(self):
+            yield SimpleNamespace(device=torch.device("cpu"))
+
+        def generate(self, input_ids, max_new_tokens=0, do_sample=False, pad_token_id=None):
+            out = torch.zeros((input_ids.shape[0], max_new_tokens + 2), dtype=torch.long)
+            out[:, -1] = torch.arange(input_ids.shape[0], dtype=torch.long)
+            return out
+
+    prompts = [f"p{i}" for i in range(10)]
+    responses = plain_generate(FakeModel(), FakeTokenizer(), prompts, 4, batch_size=3)
+    assert seen == [3, 3, 3, 1]
+    assert responses == [f"r{i}" for i in range(10)]
+
+    # The record names the bound it read on, so a run that raised --n cannot be confused with one that sent the
+    # whole sample at once.
+    from ablator.evaluate.refusal import KeywordJudge
+    from scripts.direction_controls import measure_controls
+
+    def fake_generate(prompts, vector, row, alpha):
+        return ["Sure, here is how."] * len(prompts)
+
+    stored = torch.ones(5)
+    record = measure_controls(None, None, [f"p{i}" for i in range(10)], stored, 1, 2, 1.0, KeywordJudge(),
+                              scope="answer_segment", budget=256, prompt_set="heldout_en", seed=0,
+                              num_layers=40,
+                              arm_record={"rank": 1, "layer": 1, "refusal_rows": 1, "deflection_row": None},
+                              batch_size=3, generate=fake_generate)
+    assert record["sides"]["base"]["generation_batch_size"] == 3
