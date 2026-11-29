@@ -230,7 +230,7 @@ def test_a_partial_control_comparison_says_which_part_it_read(tmp_path):
     assert control["status"] == "partially measured"
     assert control["keys_read"] == 2 and control["keys_measured"] == 1
     assert control["keys_not_read"] == 1
-    assert "measured on 1 of the 2 keys compared" in control["reason"]
+    assert "measured on 1 of the 2 keys the reading could compare" in control["reason"]
     assert "the control carries no tensor for this key" in control["reasons_for_keys_not_read"]
     assert control["mean_share_distinguished_from_the_control"] == 0.0
 
@@ -309,3 +309,53 @@ def test_the_classification_reads_the_shares_before_rounding(tmp_path):
     assert out["per_component_energy_share"]["component_1"] == 0.0
     assert out["components_shared_with_huihui"] == ["component_0", "component_1"]
     assert out["components_only_on_huihui"] == []
+
+def test_a_one_dimensional_weight_is_read_as_its_own_direction(tmp_path):
+    """A layer norm has no singular directions, so a control that changed one while huihui left it as the base is
+    recorded as a direction the reading cannot attribute to the family rather than as a run that failed
+    (issue #71)."""
+    key = "model.language_model.layers.0.post_attention_layernorm.weight"
+    base = torch.zeros(HIDDEN, dtype=torch.float64)
+    write(tmp_path / "base", {key: base})
+    write(tmp_path / "huihui", {key: base})
+    write(tmp_path / "control", {key: torch.tensor([1.0, 0.0, 0.0], dtype=torch.float64)})
+    direction = tmp_path / "direction.safetensors"
+    save_file({"direction": torch.eye(HIDDEN, dtype=torch.float64)}, direction)
+
+    out = run_main(tmp_path / "base", tmp_path / "huihui", tmp_path / "control", direction, tmp_path / "out.json")
+    row = out["rows"][0]
+    assert row["huihui_side"] == "no change"
+    assert row["control"]["changed"]
+    assert row["control"]["components_only_on_the_control_side"] == ["component_0"]
+    assert "huihui changed nothing there" in row["control"]["cannot_distinguish"]
+
+    # On the huihui side the block the kernel can form is not defined for a one-dimensional weight, so the
+    # family test names that as degenerate rather than as a cosine.
+    write(tmp_path / "huihui", {key: torch.tensor([1.0, 0.0, 0.0], dtype=torch.float64)})
+    out2 = run_main(tmp_path / "base", tmp_path / "huihui", tmp_path / "control", direction,
+                    tmp_path / "out2.json")
+    row2 = out2["rows"][0]
+    assert row2["degeneration"] == "one-dimensional weight"
+    assert row2["cosine_delta_with_family_block"] is None
+    assert "the family block is not formed" in row2["note"]
+
+
+def test_keys_that_could_not_be_compared_are_not_read_as_no_change(tmp_path):
+    """huihui does not carry one of the base's keys. The control reading measured nothing on that key, so the
+    aggregate cannot say the control showed no change on the keys compared (issue #71)."""
+    key_a = "model.language_model.layers.0.q_proj.weight"
+    key_b = "model.language_model.layers.1.q_proj.weight"
+    base = torch.zeros(HIDDEN, HIDDEN, dtype=torch.float64)
+    write(tmp_path / "base", {key_a: base, key_b: base.clone()})
+    write(tmp_path / "huihui", {key_a: base.clone()})
+    write(tmp_path / "control", {key_a: base.clone(), key_b: outer(0, [1.0, 0.0, 0.0])})
+    direction = tmp_path / "direction.safetensors"
+    save_file({"direction": torch.eye(HIDDEN, dtype=torch.float64)}, direction)
+
+    out = run_main(tmp_path / "base", tmp_path / "huihui", tmp_path / "control", direction, tmp_path / "out.json")
+    control = out["control"]
+    assert control["keys_not_comparable_with_huihui"] == 1
+    assert control["keys_read"] == 1 and control["keys_measured"] == 1
+    assert control["status"] == "partially measured"
+    assert "could not be compared with huihui at all" in control["reason"]
+    assert "huihui carries no tensor for this key" in control["keys_not_comparable"][0]["reason"]

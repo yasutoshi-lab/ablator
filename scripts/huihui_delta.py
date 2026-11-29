@@ -108,7 +108,10 @@ def control_reading(key: str, control_dir: Path | None, control_map: dict, base_
     delta = control_t.double() - base_t.double()
     energy = float(delta.pow(2).sum())
     out = {"status": "measured", "delta_norm": round(energy ** 0.5, 6), "per_component_energy_share": {}}
-    if energy <= eps ** 2:
+    # The record rounds the norm, so the change test keeps the unrounded energy: an aggregate that reads the
+    # rounded value can count a row the record calls no change as a change (issue #71).
+    out["changed"] = energy > eps ** 2
+    if not out["changed"]:
         out["per_component_energy_share"] = {name: 0.0 for name in share}
         out["energy_in_our_basis"] = 0.0
         out["components_shared_with_huihui"] = []
@@ -174,10 +177,16 @@ def top_left_direction(mat: torch.Tensor, iters: int = POWER_ITERS) -> torch.Ten
     """Power iteration for the top left-singular direction of a (residual-axis, other) matrix.
 
     The direction is returned on the residual axis, so its length is the size of dim 0 whatever the matrix
-    shape is. An all-ones seed can sit in the matrix's null space, so the iteration restarts from a direction
-    the matrix does not annihilate. A zero vector is named only when the matrix itself is zero (issue #71).
+    shape is, and a one-dimensional weight is read as its own direction. An all-ones seed can sit in the
+    matrix's null space, so the iteration restarts from a direction the matrix does not annihilate. A zero
+    vector is named only when the matrix itself is zero (issue #71).
     """
     a = mat.double()
+    if a.dim() == 1:
+        # A one-dimensional weight (a layer norm) has no singular directions: the change already sits on the
+        # residual axis, so the direction the reading names is the change itself (issue #71).
+        n1 = float(a.norm())
+        return a / n1 if n1 > 0 else torch.zeros_like(a)
     v = torch.ones(a.shape[1], dtype=torch.float64) / a.shape[1] ** 0.5
     for _ in range(iters):
         w = a.T @ (a @ v)
@@ -224,28 +233,38 @@ def main() -> int:
     bmap, hmap = weight_map(base_dir), weight_map(huihui_dir)
     rows: list[dict] = []
     dirs_by_layer: list[tuple[int, torch.Tensor]] = []
+    skipped: list[dict] = []
 
     # One key at a time: the two models never have to be resident at once.
     for key in sorted(bmap):
         # `match` anchors at the string start; the checkpoint keys start with the model prefix
         # (`model.language_model.layers.0...`), so search is what finds the layer here.
         match = LAYER_RE.search(key)
-        if not match or key not in hmap:
+        if not match:
             continue
         layer, module = int(match.group(1)), match.group(2)
+        # A key the reading could not compare is not a key that changed nothing, so it is named as skipped
+        # rather than left out of the completeness accounting (issue #71).
+        if key not in hmap:
+            skipped.append({"key": key, "layer": layer, "module": module,
+                            "reason": "huihui carries no tensor for this key"})
+            continue
         with safe_open(base_dir / bmap[key], framework="pt") as fb, \
              safe_open(huihui_dir / hmap[key], framework="pt") as fh:
             base_t, hui_t = fb.get_tensor(key), fh.get_tensor(key)
         if base_t.shape != hui_t.shape:
+            skipped.append({"key": key, "layer": layer, "module": module,
+                            "reason": "huihui's tensor is not the same shape as the base's, so the two deltas "
+                                      "are not the same measurement"})
             continue
         delta = hui_t.double() - base_t.double()
         energy = float(delta.pow(2).sum())
         entry = {"key": key, "layer": layer, "module": module, "shape": list(base_t.shape),
-                 "delta_norm": round(energy ** 0.5, 6)}
+                 "delta_norm": round(energy ** 0.5, 6), "huihui_changed": energy > args.eps ** 2}
         # A direction the control has on a tensor huihui left as the base is a direction the reading cannot
         # attribute to the edit family, so the control is read on the unchanged keys too. Naming huihui's side as
         # nothing changed keeps that apart from a control that shows nothing (issue #71).
-        if energy <= args.eps ** 2:
+        if not entry["huihui_changed"]:
             entry["huihui_side"] = "no change"
             entry["control"] = control_reading(key, control_dir, control_map, base_t, None,
                                               {f"component_{i}": 0.0 for i in range(basis.shape[0])}, basis,
@@ -274,6 +293,19 @@ def main() -> int:
         entry["cosine_top_direction_with_basis_span"] = round(
             float(sum((top @ basis[i]) ** 2 for i in range(basis.shape[0])) ** 0.5), 4)
 
+        if mat.dim() == 1:
+            # A one-dimensional weight has no block to compare: `u (u^T W)` is the direction times a scalar, so
+            # the family test would only say the delta points the same way as its own top direction. The record
+            # names that as degenerate rather than a cosine (issue #71).
+            entry["cosine_delta_with_family_block"] = None
+            entry["alpha_implied"] = None
+            entry["degeneration"] = "one-dimensional weight"
+            entry["note"] = ("the family block is not formed on a one-dimensional weight, so the family test "
+                            "reads nothing here")
+            dirs_by_layer.append((layer, top))
+            rows.append(entry)
+            continue
+
         # Whether the delta is inside the family's exact form. The kernel subtracts `alpha * u (u^T W)`
         # at each reachable layer, so a delta the family can produce must be the block
         # outer(u, u^T W_base) for some alpha — rank-1 is necessary but not sufficient: the row side has
@@ -299,7 +331,9 @@ def main() -> int:
         dirs_by_layer.append((layer, top))
         rows.append(entry)
 
-    changed = [r for r in rows if r["delta_norm"] > args.eps]
+    # The flags decide the change test, not the rounded norm the record writes: an aggregate that read the
+    # rounded value could count a row named as no change as a change (issue #71).
+    changed = [r for r in rows if r["huihui_changed"]]
     by_layer: dict[int, dict] = {}
     by_module: dict[str, dict] = {}
     for r in changed:
@@ -326,15 +360,16 @@ def main() -> int:
     # direction the reading cannot attribute to the family (issue #71).
     control_read = [r["control"] for r in rows if r.get("control")]
     measured_rows = [r for r in rows if (r.get("control") or {}).get("status") == "measured"]
-    huihui_changed_measured = [r for r in measured_rows if r["delta_norm"] > args.eps]
-    only_the_control_changed = [r for r in measured_rows if r["delta_norm"] <= args.eps and
-                               (r["control"].get("delta_norm") or 0.0) > args.eps ** 2]
+    huihui_changed_measured = [r for r in measured_rows if r["huihui_changed"]]
+    only_the_control_changed = [r for r in measured_rows if not r["huihui_changed"] and
+                               r["control"].get("changed")]
     shared_only = [r for r in huihui_changed_measured if not r["control"].get("components_only_on_huihui")]
     huihui_only = [r for r in huihui_changed_measured if r["control"].get("components_only_on_huihui")]
     control_side_only = [r for r in measured_rows if r["control"].get("components_only_on_the_control_side")]
     indistinguishable_text = [r["control"] for r in measured_rows if r["control"].get("cannot_distinguish")]
-    # Completeness is checked before the record is allowed to say the control showed no change: the keys the
-    # control could not be read on could still have changed (issue #71).
+    # Completeness is checked before the record is allowed to say the control showed no change: a key the control
+    # could not be read on, and a key huihui could not be compared at all, could still have changed (issue #71).
+    comparable = len(control_read) + len(skipped)
     if control_dir is None:
         control_status, control_reason = "not measured", (
             "the run read no control model, so the reading cannot tell the edit family's change from "
@@ -343,10 +378,11 @@ def main() -> int:
         control_status, control_reason = "not measured", (
             "no control tensor for the keys compared could be read, so this is nothing read rather than a "
             "control that shows no change")
-    elif len(measured_rows) < len(control_read):
+    elif len(measured_rows) < comparable:
+        skip_part = (f", and {len(skipped)} of them could not be compared with huihui at all" if skipped else "")
         control_status, control_reason = "partially measured", (
-            f"the control was measured on {len(measured_rows)} of the {len(control_read)} keys compared, so "
-            "this aggregate covers a part of the comparison only")
+            f"the control was measured on {len(measured_rows)} of the {comparable} keys the reading could "
+            f"compare{skip_part}, so this aggregate covers a part of the comparison only")
     elif not changed:
         control_status, control_reason = "measured", (
             "huihui changed nothing on the keys compared, so nothing here can be attributed to the edit family")
@@ -405,6 +441,9 @@ def main() -> int:
             "keys_read": len(control_read),
             "keys_measured": len(measured_rows),
             "keys_not_read": len(control_read) - len(measured_rows),
+            # Keys huihui does not carry, or carries in another shape, were never compared on either side.
+            "keys_not_comparable_with_huihui": len(skipped),
+            "keys_not_comparable": skipped[:20],
             "reasons_for_keys_not_read": sorted({c["reason"] for c in control_read if c.get("reason")}),
             "keys_read_as_fine_tuning_in_general": len(shared_only),
             "keys_with_a_part_only_on_huihui": len(huihui_only),
