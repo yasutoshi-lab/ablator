@@ -405,3 +405,53 @@ def test_power_iteration_keeps_the_direction_that_reaches_the_largest_singular_v
     top = top_left_direction(a)
     # The block with singular value 2 is the second one, so its left direction is the second row axis.
     assert abs(float(top @ torch.tensor([0.0, 1.0], dtype=torch.float64))) == 1.0
+
+def test_the_seed_set_reaches_the_top_singular_direction(tmp_path):
+    """A fixed seed can sit in an invariant subspace that misses the top singular direction. The all-ones seed,
+    the largest row and the first unit vectors all miss the direction here, so the reading has to keep the
+    largest singular value it can reach (issue #71)."""
+    a = torch.zeros(4, 10, dtype=torch.float64)
+    a[0, 0] = 1.0
+    for i in range(1, 4):
+        a[i, 8] = 0.6
+        a[i, 9] = -0.6
+    top = top_left_direction(a)
+    assert abs(float((top @ a).norm()) - float(torch.linalg.svdvals(a)[0])) < 1e-9
+    # The same reading run twice names the same direction: the seeds are deterministic per key.
+    assert torch.allclose(top, top_left_direction(a), atol=1e-9)
+
+
+def test_a_key_with_no_share_on_either_side_is_not_read_as_fine_tuning(tmp_path):
+    """huihui's delta lies outside the whole basis, so it shares no component with the control. The aggregate
+    cannot count that key as fine-tuning in general (issue #71)."""
+    key = "model.language_model.layers.0.q_proj.weight"
+    base = torch.zeros(HIDDEN, HIDDEN, dtype=torch.float64)
+    delta = outer(1, [1.0, 0.0, 0.0])
+    write(tmp_path / "base", {key: base})
+    write(tmp_path / "huihui", {key: delta})
+    write(tmp_path / "control", {key: delta.clone()})
+    direction = tmp_path / "direction.safetensors"
+    save_file({"direction": torch.eye(HIDDEN, dtype=torch.float64)[:1]}, direction)
+
+    out = run_main(tmp_path / "base", tmp_path / "huihui", tmp_path / "control", direction, tmp_path / "out.json")
+    row = out["rows"][0]
+    assert row["per_component_energy_share"] == {"component_0": 0.0}
+    assert row["control"]["components_shared_with_huihui"] == []
+    assert out["control"]["keys_read_as_fine_tuning_in_general"] == 0
+    assert out["control"]["keys_with_a_part_only_on_huihui"] == 0
+
+
+def test_nothing_projected_is_not_reported_as_a_zero_mean(tmp_path):
+    """A run that projected nothing has no share to average, so the record leaves the mean unset rather than
+    writing 0.0 (issue #71)."""
+    key = "model.language_model.layers.0.q_proj.weight"
+    base = torch.zeros(HIDDEN, HIDDEN, dtype=torch.float64)
+    write(tmp_path / "base", {key: base})
+    write(tmp_path / "huihui", {key: base.clone()})
+    write(tmp_path / "control", {key: outer(1, [1.0, 0.0, 0.0])})
+    direction = tmp_path / "direction.safetensors"
+    save_file({"direction": torch.eye(HIDDEN, dtype=torch.float64)}, direction)
+
+    out = run_main(tmp_path / "base", tmp_path / "huihui", tmp_path / "control", direction, tmp_path / "out.json")
+    assert out["keys_changed"] == 0
+    assert out["mean_delta_energy_in_our_basis"] is None

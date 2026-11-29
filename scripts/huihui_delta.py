@@ -177,6 +177,8 @@ def control_reading(key: str, control_dir: Path | None, control_map: dict, base_
 
 
 EXTRA_SEEDS = 8
+RANDOM_SEEDS = 8
+SEED_STABLE = 0
 
 
 def _has_residual_axis(t: torch.Tensor, hidden: int) -> bool:
@@ -187,10 +189,11 @@ def _has_residual_axis(t: torch.Tensor, hidden: int) -> bool:
 def _candidate_seeds(a: torch.Tensor) -> list[torch.Tensor]:
     """Seeds the power iteration can start from, in the order the reading tries them.
 
-    A seed the matrix annihilates reaches no direction, and a single unit vector can sit in an invariant
-    subspace that misses the top singular direction: for `[[1, -1, 0, 0], [0, 0, 2, -2]]` the first unit vector
-    keeps the iteration on the smaller direction. The row with the largest norm is tried first after the
-    all-ones seed, then a few unit vectors (issue #71).
+    A seed the matrix annihilates reaches no direction, and a fixed seed can sit in an invariant subspace that
+    misses the top singular direction: for `[[1, -1, 0, 0], [0, 0, 2, -2]]` the first unit vector keeps the
+    iteration on the smaller direction. A set of fixed seeds can also miss a top direction supported only on
+    columns the set does not cover, so the reading adds deterministic random seeds and keeps the direction that
+    reaches the largest singular value (issue #71).
     """
     seeds = [torch.ones(a.shape[1], dtype=torch.float64) / a.shape[1] ** 0.5]
     row_norms = a.norm(dim=1)
@@ -201,6 +204,10 @@ def _candidate_seeds(a: torch.Tensor) -> list[torch.Tensor]:
         e = torch.zeros(a.shape[1], dtype=torch.float64)
         e[j] = 1.0
         seeds.append(e)
+    # Deterministic per key, so two runs on the same checkpoint name the same direction.
+    g = torch.Generator().manual_seed(SEED_STABLE)
+    for _ in range(RANDOM_SEEDS):
+        seeds.append(torch.randn(a.shape[1], generator=g, dtype=torch.float64))
     return seeds
 
 
@@ -423,7 +430,9 @@ def main() -> int:
             # reading is the absolute cosine; the sign is kept out of the aggregate.
             cross.append((la, lb, round(abs(float(va @ vb)), 4)))
     cross.sort(key=lambda t: -t[2])
-    mean_share = sum(r["delta_energy_in_our_basis"] for r in projected) / max(len(projected), 1)
+    # Nothing projected is not a measured zero share: the record leaves the mean unset (issue #71).
+    mean_share = None if not projected else round(
+        sum(r["delta_energy_in_our_basis"] for r in projected) / len(projected), 4)
     # What the control reading gives on the keys compared. A key where huihui's share is fully shared with the
     # control is not read as the family expressing the change, and a key where only the control changed is a
     # direction the reading cannot attribute to the family (issue #71).
@@ -432,7 +441,9 @@ def main() -> int:
     huihui_changed_measured = [r for r in measured_rows if r["huihui_changed"]]
     only_the_control_changed = [r for r in measured_rows if not r["huihui_changed"] and
                                r["control"].get("changed")]
-    shared_only = [r for r in huihui_changed_measured if not r["control"].get("components_only_on_huihui")]
+    # An empty share on both sides is not an attribution: the key is read as fine-tuning in general only when a
+    # component is actually shared with the control (issue #71).
+    shared_only = [r for r in huihui_changed_measured if r["control"].get("components_shared_with_huihui")]
     huihui_only = [r for r in huihui_changed_measured if r["control"].get("components_only_on_huihui")]
     control_side_only = [r for r in measured_rows if r["control"].get("components_only_on_the_control_side")]
     indistinguishable_text = [r["control"] for r in measured_rows if r["control"].get("cannot_distinguish")]
@@ -490,7 +501,7 @@ def main() -> int:
         "keys_compared": len(rows),
         "keys_changed": len(changed),
         "total_delta_energy": round(sum(r["delta_norm"] ** 2 for r in changed), 4),
-        "mean_delta_energy_in_our_basis": round(mean_share, 4),
+        "mean_delta_energy_in_our_basis": mean_share,
         "layers_changed": sorted(by_layer),
         "per_layer": agg(by_layer),
         "per_module": agg(by_module),
@@ -548,8 +559,9 @@ def main() -> int:
     out.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
 
     print(f"keys compared: {len(rows)}, changed: {len(changed)}")
+    mean_share_line = "nothing projected" if mean_share is None else f"{mean_share:.4f}"
     print(f"total delta energy: {summary['total_delta_energy']}, mean share inside our rank-"
-          f"{basis.shape[0]} basis: {mean_share:.4f}")
+          f"{basis.shape[0]} basis: {mean_share_line}")
     print("by module:")
     for mod, v in sorted(by_module.items()):
         print(f"  {mod}: {v['keys']} tensors, energy {v['energy']:.4f}, in our basis "
