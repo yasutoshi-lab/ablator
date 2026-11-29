@@ -197,34 +197,42 @@ def control_reading(key: str, control_dir: Path | None, control_map: dict, base_
     # change while still sharing a component with it.
     changed = energy > eps ** 2
     cshare, corth = shares(mat) if changed else ({name: 0.0 for name in names}, [0.0] * len(vectors))
-    # huihui's per-component view is written by the caller from its own rows; the classification here reads only
-    # the orthonormal shares, so the raw view on this side is not used (issue #71).
-    horth = ortho_shares(huihui_mat) if huihui_mat is not None else [0.0] * len(vectors)
+    hshare, horth = shares(huihui_mat) if huihui_mat is not None else (
+        {name: 0.0 for name in names}, [0.0] * len(vectors))
 
     out = {"status": "measured", "delta_norm": round(energy ** 0.5, 6)}
     out["changed"] = changed
     out["per_component_energy_share"] = {name: round(value, 4) for name, value in cshare.items()}
     out["energy_in_our_basis"] = round(sum(corth), 4)
     out["component_to_orthonormal"] = {name: f"orthonormal_{j}" for name, j in zip(names, origin)}
-    # The classification reads the orthonormal directions, not the raw rows: a row that only overlaps the span
-    # shares no direction with another row, and classifying its raw projection would move energy between the
-    # shared side and the huihui side for deltas that are orthogonal to each other (issue #71). The name the
-    # record uses is the row that first produced the direction.
-    name_of = {}
-    for i, j in enumerate(origin):
-        name_of.setdefault(j, names[i])
-    shared_vectors = [j for j in range(len(vectors)) if horth[j] > NUMERICAL_ZERO_SHARE and
-                      corth[j] > NUMERICAL_ZERO_SHARE]
-    huihui_vectors = [j for j in range(len(vectors)) if horth[j] > NUMERICAL_ZERO_SHARE and
-                      corth[j] <= NUMERICAL_ZERO_SHARE]
-    control_vectors = [j for j in range(len(vectors)) if corth[j] > NUMERICAL_ZERO_SHARE and
-                       horth[j] <= NUMERICAL_ZERO_SHARE]
-    out["components_shared_with_huihui"] = [name_of[j] for j in shared_vectors]
-    out["components_only_on_huihui"] = [name_of[j] for j in huihui_vectors]
-    out["components_only_on_the_control_side"] = [name_of[j] for j in control_vectors]
+    # Two views are kept apart. The component view names each component as the direction file names it, so the
+    # record can say which component each side shows. The span view names the orthonormal directions, and the
+    # energy the two sides carry is read on those: a residual vector of the orthonormal set is not the component
+    # that produced it, and reading the raw rows as independent energy counts an overlapping direction twice or
+    # attributes energy to the wrong side for deltas that are orthogonal to each other (issue #71).
+    # The component view names each row as the direction file names it; the span view names the orthonormal
+    # directions the energy is read on. Reporting a residual vector as the component that produced it would
+    # move energy between the two sides (issue #71).
+    out["components_shared_with_huihui"] = [name for name in names
+                                            if hshare[name] > NUMERICAL_ZERO_SHARE and
+                                            cshare[name] > NUMERICAL_ZERO_SHARE]
+    out["components_only_on_huihui"] = [name for name in names
+                                        if hshare[name] > NUMERICAL_ZERO_SHARE and
+                                        cshare[name] <= NUMERICAL_ZERO_SHARE]
+    out["components_only_on_the_control_side"] = [name for name in names
+                                                  if cshare[name] > NUMERICAL_ZERO_SHARE and
+                                                  hshare[name] <= NUMERICAL_ZERO_SHARE]
+    out["directions_shared_with_huihui"] = [f"orthonormal_{j}" for j in range(len(vectors))
+                                            if horth[j] > NUMERICAL_ZERO_SHARE and corth[j] > NUMERICAL_ZERO_SHARE]
+    out["directions_only_on_huihui"] = [f"orthonormal_{j}" for j in range(len(vectors))
+                                        if horth[j] > NUMERICAL_ZERO_SHARE and corth[j] <= NUMERICAL_ZERO_SHARE]
+    out["directions_only_on_the_control_side"] = [f"orthonormal_{j}" for j in range(len(vectors))
+                                                   if corth[j] > NUMERICAL_ZERO_SHARE and
+                                                   horth[j] <= NUMERICAL_ZERO_SHARE]
     # The part the family can explain without the control is the span energy of the directions only huihui
     # shows, read on the orthonormal set so an overlapping direction is not counted twice (issue #71).
-    out["_distinguished"] = sum(horth[j] for j in huihui_vectors)
+    out["_distinguished"] = sum(horth[j] for j in range(len(vectors))
+                                if horth[j] > NUMERICAL_ZERO_SHARE and corth[j] <= NUMERICAL_ZERO_SHARE)
     out["family_explained_without_control"] = round(out["_distinguished"], 4)
 
     if not out["changed"]:
@@ -265,7 +273,7 @@ def control_reading(key: str, control_dir: Path | None, control_map: dict, base_
         # not the same line as huihui's. The record names each of them rather than choosing one (issue #71).
         parts = []
         if out["components_only_on_the_control_side"]:
-            parts.append("the control has a basis component huihui does not show on this tensor")
+            parts.append("the control has an orthonormal direction huihui does not show on this tensor")
         if not out["read_as_the_same_direction"]:
             parts.append(f"its top direction is {out['basis_overlap']} and is not the same line as huihui's")
         out["cannot_distinguish"] = (", ".join(parts) + ", so the reading cannot distinguish that part from "
@@ -572,9 +580,9 @@ def main() -> int:
                                r["control"].get("changed")]
     # An empty share on both sides is not an attribution: the key is read as fine-tuning in general only when a
     # component is actually shared with the control (issue #71).
-    shared_only = [r for r in huihui_changed_measured if r["control"].get("components_shared_with_huihui")]
+    shared_only = [r for r in huihui_changed_measured if r["control"].get("directions_shared_with_huihui")]
     huihui_only = [r for r in huihui_changed_measured if r["control"].get("components_only_on_huihui")]
-    control_side_only = [r for r in measured_rows if r["control"].get("components_only_on_the_control_side")]
+    control_side_only = [r for r in measured_rows if r["control"].get("directions_only_on_the_control_side")]
     indistinguishable_text = [r["control"] for r in measured_rows if r["control"].get("cannot_distinguish")]
     # Completeness is checked before the record is allowed to say the control showed no change: a key the control
     # could not be read on, and a key huihui could not be compared at all, could still have changed (issue #71).
