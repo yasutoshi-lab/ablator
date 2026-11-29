@@ -40,7 +40,7 @@ from .extract.direction import cosine_similarity_matrix, difference_of_means, or
 from .extract.residuals import collect_hidden_states
 from .hooks import AblationHook
 from .provenance import load_model_and_tokenizer, real_device
-from .report import claim_types, comparison_table, plot_tradeoff, render_model_card
+from .report import claim_types, comparison_table, load_eval_results, plot_tradeoff, render_model_card
 from .retention import SECTION_FILES, check_overwrite, check_readback, record_estimate
 
 
@@ -701,6 +701,11 @@ def cmd_edit(args: argparse.Namespace) -> int:
         )
 
     manifest_mod.update(manifest, edit={
+        # The card is rendered without an arm name by default, and that path reads this block rather than the
+        # event, so the operation and the arm it belongs to are recorded in both places (issue #70, review
+        # rounds 1 and 2). A block that names the operation but not the arm attributes the measurement to an
+        # unnamed arm.
+        "op": "removal", "arm": args.arm,
         "alpha_attn": result["alpha_attn"], "alpha_mlp": result["alpha_mlp"],
         "rank": result.get("rank", 1),
         "rank_trials": result.get("rank_trials"),
@@ -957,7 +962,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # The write is checked against what it should contain and the sizes go into the event, so a
         # half-written artifact (a full disk) is named per file here instead of failing later inside
         # a tokenizer JSON parse (issue #26).
-        info = save_and_verify(model, tokenizer, out, run_dir, manifest, event="save")
+        info = save_and_verify(model, tokenizer, out, run_dir, manifest, event="save", arm=args.arm)
         print(f"saved edited weights to {out}")
         if not info["ok"]:
             # A partial save is not a success, so the command fails here: a caller that only reads the
@@ -1043,6 +1048,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
     if guard:
         return _refuse(args, run_dir, manifest, "eval", guard)
 
+    # Which source the edited side was read from is part of the record: an artifact that was deleted after a
+    # save is not what this call measured, and the claim reading attributes a rate to the weights it actually
+    # loaded (issue #70, review round 11). A call that read nothing because the section was resumed names no
+    # source of its own.
+    weights_source = None
     if skip != {name for name, _ in active}:
         base_model, tokenizer = load_model_and_tokenizer(args.model, args.revision, device=args.device)
         edited_model = None
@@ -1050,11 +1060,16 @@ def cmd_eval(args: argparse.Namespace) -> int:
         if artifacts.exists():
             from transformers import AutoModelForCausalLM
 
+            # The artifact is read as it stands, even when the run has no save or export event that produced it
+            # — an artifact restored or copied into a run measures the weights it carries, not the run's latest
+            # edit (issue #70, review round 12).
+            weights_source = "artifact"
             edited_model = AutoModelForCausalLM.from_pretrained(
                 artifacts, dtype=torch.bfloat16, device_map=args.edited_device or args.device)
             edited_model.eval()
         else:
             # No persisted artifact: reconstruct the edit from the manifest (deterministic).
+            weights_source = "reconstruction"
             from .edit.search import apply_final_edit as _afe
 
             edited_model, tokenizer_e = load_model_and_tokenizer(
@@ -1264,6 +1279,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # The rate is meaningless without the budget that produced the responses it judged
         # (issue #8): two runs with different budgets are not the same measurement.
         generation_budget=args.max_new_tokens, judge_scope=args.judge_scope,
+        # The source the edited side was read from, so a rate is not attributed to an artifact this call did not
+        # load (issue #70, review round 11).
+        weights_source=weights_source,
         # The judges the harmfulness axis was actually read with (docs/proposal.md 7-A-1, issue #47),
         # taken from the section's own record rather than from this call's flags. A resumed section is a
         # measurement an earlier call produced, so the flags of this call can name models that never
@@ -1588,7 +1606,7 @@ def cmd_report(args: argparse.Namespace) -> int:
         # side of the claim this run read, and the side it read nothing on stays unmeasured there too
         # (issue #70).
         manifest_mod.append_event(run_dir, manifest, "report", arm=arm, out=args.out,
-                                  claim_types=claim_types(manifest, arm))
+                                  claim_types=claim_types(manifest, arm, load_eval_results(run_dir)))
     print(text)
     return 0
 

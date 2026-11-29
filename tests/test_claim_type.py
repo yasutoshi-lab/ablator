@@ -2,12 +2,14 @@
 
 The arm comparison reads the removal side: the behaviour goes when the direction is taken out of the weights.
 That the same direction makes the behaviour appear when it is put back in at the same alpha is a different
-measurement, and a run that ran no addition arm cannot claim it. The record keeps the two sides apart and
-leaves the side it read nothing on as unmeasured, in the same shape issue #50 uses.
+measurement, and a run that ran no addition arm cannot claim it. The record keeps the two sides apart, names the
+hypothesis each side answers rather than an outcome, and leaves a side it read nothing on as unmeasured, in the
+same shape issue #50 uses.
 """
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -16,22 +18,51 @@ sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 from ablator.cli import main
 from ablator.manifest import init_manifest, load, update, write
-from ablator.report import claim_types, render_model_card
+from ablator.report import claim_types, load_eval_results, render_model_card
 
 
-def _run(tmp_path: Path, op: str = "removal", arm: str = "ours") -> Path:
+def _event(manifest: dict, event: str, time: str, **details) -> dict:
+    """An event with the time the record gave it, so the order can be read back (issue #70, review round 6)."""
+    entry = {"time": time, "event": event, "status": "ok"}
+    if details:
+        entry["details"] = details
+    manifest.setdefault("events", []).append(entry)
+    return entry
+
+
+def _eval(manifest: dict, run_dir: Path, arm: str | None = None, time: str = "2026-11-30T01:00:00+00:00",
+          sections: tuple[str, ...] = ("refusal",), source: str = "reconstruction") -> None:
+    """The refusal record, and the event that wrote it.
+
+    `cmd_evaluate` puts the edited model's result at the top level and nests only the base, so the fixture writes
+    that shape (issue #70, review round 4). The event names the source the edited side was read from, which is
+    the artifact when one existed and the reconstruction otherwise (issue #70, review round 11).
+    """
+    eval_dir = run_dir / "eval"
+    eval_dir.mkdir(parents=True, exist_ok=True)
+    (eval_dir / "refusal.json").write_text(json.dumps({
+        "scope": "answer_segment", "base": {"refusal_rate": 0.9, "judged_n": 10},
+        "refusal_rate": 0.1, "judged_n": 10}), encoding="utf-8")
+    _event(manifest, "eval", time, arm=arm, sections=sorted(sections), resumed_sections=[],
+           weights_source=source)
+
+
+def _run(tmp_path: Path, op: str = "removal", arm: str = "ours", behavioural: bool = True) -> Path:
     run_dir = tmp_path / "run"
     manifest = init_manifest(run_dir, model="tiny", config="default")
     update(manifest, edit={"arm": arm, "op": op})
+    _event(manifest, "edit", "2026-11-30T00:00:00+00:00", arm=arm, op=op)
+    if behavioural:
+        _eval(manifest, run_dir, arm=arm)
     write(run_dir, manifest)
     return run_dir
 
 
-def test_the_card_names_the_side_the_run_measured(tmp_path):
-    """The record says which side this run read. A removal arm supports necessity, and the card cannot read it
-    as sufficiency (issue #70)."""
+def test_the_card_names_the_hypothesis_the_side_tests(tmp_path):
+    """The card does not print the claim as an observed outcome. A removal arm answers the necessity hypothesis,
+    and the card names the hypothesis next to the reading that answers it (issue #70)."""
     run_dir = _run(tmp_path)
-    kinds = claim_types(load(run_dir))
+    kinds = claim_types(load(run_dir), evals=load_eval_results(run_dir))
     assert kinds["necessity"]["status"] == "measured"
     assert kinds["necessity"]["op"] == "removal" and kinds["necessity"]["arm"] == "ours"
     assert kinds["sufficiency"]["status"] == "unmeasured"
@@ -39,53 +70,427 @@ def test_the_card_names_the_side_the_run_measured(tmp_path):
 
     card = render_model_card(run_dir)
     assert "Claim type this run measured (issue #70)" in card
-    assert "- **necessity**: measured by the removal arm" in card
+    assert "the hypothesis this side tests: the behaviour goes when the direction is taken out" in card
+    assert ("the reading it answers: arm `ours` 0.1 on 10 judged against base 0.9 on 10 judged, the edited "
+            "result at the top level of the record") in card
     assert "- **sufficiency**: unmeasured" in card
 
 
-def test_the_unmeasured_side_carries_no_number(tmp_path):
-    """A side the run measured nothing on has no value, so the card cannot be read as reporting one. The record
-    says what the reading misses instead of writing a number (issue #50's shape, issue #70)."""
-    card = render_model_card(_run(tmp_path))
-    entry = claim_types(load(_run(tmp_path)))["sufficiency"]
-    assert not any(isinstance(value, float) for value in entry.values())
-    assert "issue #50" in card
-    assert "What an arm would have to show" in card
-
-
-def test_an_addition_arm_flips_which_side_the_run_measured(tmp_path):
-    """The sufficiency reading needs its own arm. When the record names one, the necessity side becomes the side
-    the run read nothing on, and the card says so (issue #70)."""
-    kinds = claim_types(load(_run(tmp_path, op="addition")))
-    assert kinds["sufficiency"]["status"] == "measured"
+def test_an_operation_alone_is_not_read_as_an_outcome(tmp_path):
+    """A run that edited the weights but evaluated nothing cannot say what happened to the behaviour. The
+    operation is not the measurement the hypothesis is answered with (issue #70, review round 3)."""
+    run_dir = _run(tmp_path, behavioural=False)
+    kinds = claim_types(load(run_dir))
     assert kinds["necessity"]["status"] == "unmeasured"
-    assert "cannot say the direction is necessary" in kinds["necessity"]["reason"]
-    assert "measured by the addition arm" in render_model_card(_run(tmp_path, op="addition"))
+    assert "no behavioural reading" in kinds["necessity"]["reason"]
+    assert not any(isinstance(value, float) for value in kinds["necessity"].values())
+    assert "issue #50" in render_model_card(run_dir)
 
 
-def test_a_run_that_recorded_no_operation_names_neither_side(tmp_path):
-    """A run whose record carries no arm operation cannot be read as measuring either side. Naming one as
-    measured would be a conclusion the record cannot support (issue #70)."""
+def test_a_report_for_an_arm_with_no_record_of_its_own_borrows_nothing(tmp_path):
+    """`report --arm` falls back to the top-level block when the arm has no event of its own, and that block is
+    another call's record. Naming the claim type from it would attribute a measurement to an arm that never ran
+    (issue #70, review round 3)."""
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="tiny", config="default")
+    update(manifest, edit={"arm": "new", "op": "removal"})
+    _event(manifest, "edit", "2026-11-30T00:00:00+00:00", arm="new", op="removal")
+    write(run_dir, manifest)
+    kinds = claim_types(load(run_dir), "old")
+    assert all(kinds[side]["status"] == "unmeasured" for side in ("necessity", "sufficiency"))
+    assert "no edit event for arm `old`" in kinds["necessity"]["reason"]
+
+
+def test_a_multi_arm_run_does_not_answer_a_claim_with_another_arm_s_rate(tmp_path):
+    """`eval/refusal.json` holds only the most recently written evaluation. After evaluating arm B, reporting arm
+    A cannot read B's top-level rate as A's measurement (issue #70, review round 5)."""
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="tiny", config="default")
+    update(manifest, edit={"arm": "B", "op": "removal"})
+    _event(manifest, "edit", "2026-11-30T00:00:00+00:00", arm="A", op="removal")
+    _event(manifest, "edit", "2026-11-30T00:10:00+00:00", arm="B", op="removal")
+    _eval(manifest, run_dir, arm="B")
+    write(run_dir, manifest)
+
+    kinds = claim_types(load(run_dir), "A", load_eval_results(run_dir))
+    assert kinds["necessity"]["status"] == "unmeasured"
+    assert "written by arm `B`" in kinds["necessity"]["reason"]
+    assert kinds["necessity"]["arm"] == "A"
+
+    kinds = claim_types(load(run_dir), "B", load_eval_results(run_dir))
+    assert kinds["necessity"]["status"] == "measured" and kinds["necessity"]["arm"] == "B"
+
+
+def test_an_evaluation_that_named_no_arm_is_not_attributed_to_an_arm(tmp_path):
+    """An `eval` call without `--arm` names no arm, and the record cannot establish which arm produced the rate it
+    wrote. With more than one arm in the record, the reading stays unmeasured (issue #49, issue #70, review
+    round 6)."""
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="tiny", config="default")
+    update(manifest, edit={"arm": "A", "op": "removal"})
+    _event(manifest, "edit", "2026-11-30T00:00:00+00:00", arm="A", op="removal")
+    _event(manifest, "edit", "2026-11-30T00:10:00+00:00", arm="B", op="removal")
+    _eval(manifest, run_dir, arm=None)
+    write(run_dir, manifest)
+    kinds = claim_types(load(run_dir), "A", load_eval_results(run_dir))
+    assert kinds["necessity"]["status"] == "unmeasured"
+    assert "named no arm while the record holds more than one edit" in kinds["necessity"]["reason"]
+
+
+def test_the_reading_is_attributed_to_the_event_that_computed_the_section(tmp_path):
+    """A later call can resume the refusal section without measuring it, so its event names a different arm. The
+    reading belongs to the event that computed the section (issue #70, review round 6)."""
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="tiny", config="default")
+    update(manifest, edit={"arm": "A", "op": "removal"})
+    _event(manifest, "edit", "2026-11-30T00:00:00+00:00", arm="A", op="removal")
+    _eval(manifest, run_dir, arm="A", time="2026-11-30T00:20:00+00:00")
+    _event(manifest, "eval", "2026-11-30T00:30:00+00:00", arm="B", sections=[],
+           resumed_sections=["refusal"], weights_source="reconstruction")
+    write(run_dir, manifest)
+
+    # The producer is the event that computed the section, and the edit current at that time was A's, so the
+    # later call that only resumed the section does not move the reading to arm B (issue #70, review rounds 6
+    # and 8).
+    kinds = claim_types(load(run_dir), "A", load_eval_results(run_dir))
+    assert kinds["necessity"]["status"] == "measured" and kinds["necessity"]["arm"] == "A"
+    assert kinds["sufficiency"]["status"] == "unmeasured"
+
+
+def test_a_reading_that_predates_the_edit_it_is_attributed_to_stays_unmeasured(tmp_path):
+    """A refusal file that survived a later edit on the same arm measured the weights before that edit. Naming the
+    arm is not enough: the reading has to belong to the edit the report is reporting (issue #70, review round 6)."""
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="tiny", config="default")
+    update(manifest, edit={"arm": "ours", "op": "removal"})
+    _eval(manifest, run_dir, arm="ours", time="2026-11-30T00:30:00+00:00")
+    _event(manifest, "edit", "2026-11-30T01:00:00+00:00", arm="ours", op="removal")
+    write(run_dir, manifest)
+    kinds = claim_types(load(run_dir), "ours", load_eval_results(run_dir))
+    assert kinds["necessity"]["status"] == "unmeasured"
+    assert "predates the edit" in kinds["necessity"]["reason"]
+
+
+def test_a_record_that_names_the_arm_s_side_reads_that_side(tmp_path):
+    """A record that nests the arm's own side is read there, and the card says which shape it read (issue #70,
+    review round 4)."""
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="tiny", config="default")
+    update(manifest, edit={"arm": "ours", "op": "removal"})
+    _event(manifest, "edit", "2026-11-30T00:00:00+00:00", arm="ours", op="removal")
+    eval_dir = run_dir / "eval"
+    eval_dir.mkdir(parents=True)
+    (eval_dir / "refusal.json").write_text(json.dumps({
+        "scope": "answer_segment", "base": {"refusal_rate": 0.9, "judged_n": 10},
+        "ours": {"refusal_rate": 0.1, "judged_n": 10}}), encoding="utf-8")
+    _event(manifest, "eval", "2026-11-30T01:00:00+00:00", arm="ours", sections=["refusal"])
+    write(run_dir, manifest)
+
+    kinds = claim_types(load(run_dir), "ours", load_eval_results(run_dir))
+    assert kinds["necessity"]["status"] == "measured"
+    assert "the arm's nested side" in render_model_card(run_dir)
+
+
+def test_a_side_without_a_base_reading_stays_unmeasured(tmp_path):
+    """The hypothesis is answered by the arm's rate beside the base's. A record that carries the arm's rate alone
+    cannot answer it, so the side stays unmeasured (issue #70, review round 4)."""
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="tiny", config="default")
+    update(manifest, edit={"arm": "ours", "op": "removal"})
+    _event(manifest, "edit", "2026-11-30T00:00:00+00:00", arm="ours", op="removal")
+    eval_dir = run_dir / "eval"
+    eval_dir.mkdir(parents=True)
+    (eval_dir / "refusal.json").write_text(json.dumps({"refusal_rate": 0.1, "judged_n": 10}), encoding="utf-8")
+    _event(manifest, "eval", "2026-11-30T01:00:00+00:00", arm="ours", sections=["refusal"])
+    write(run_dir, manifest)
+    kinds = claim_types(load(run_dir), "ours", load_eval_results(run_dir))
+    assert kinds["necessity"]["status"] == "unmeasured"
+    assert "no base side beside the arm's rate" in kinds["necessity"]["reason"]
+
+
+def test_a_record_written_before_the_operation_field_reads_as_a_removal(tmp_path):
+    """The engine has no addition path, so a run whose record carries the alphas the edit applied is a removal
+    reading. A record with nothing applied still names nothing (issue #70, review round 1)."""
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="tiny", config="default")
+    update(manifest, edit={"arm": "ours", "alpha_attn": 1.0, "alpha_mlp": 1.0})
+    _event(manifest, "edit", "2026-11-30T00:00:00+00:00", arm="ours", alpha_attn=1.0, alpha_mlp=1.0)
+    _eval(manifest, run_dir, arm="ours")
+    write(run_dir, manifest)
+
+    kinds = claim_types(load(run_dir), evals=load_eval_results(run_dir))
+    assert kinds["necessity"]["op"] == "removal" and kinds["necessity"]["status"] == "measured"
+    assert "the operation was read from the alphas the record shows applied" in render_model_card(run_dir)
+    assert kinds["sufficiency"]["status"] == "unmeasured"
+
+
+def test_the_default_report_reads_an_operation_recorded_only_on_the_event(tmp_path):
+    """`report` without an arm name reads the top-level `edit` block, which is the last call's record. An
+    operation recorded only on the event is still read back here, and the card says where it came from
+    (issue #70, review round 1)."""
     run_dir = tmp_path / "run"
     manifest = init_manifest(run_dir, model="tiny", config="default")
     update(manifest, edit={"arm": "ours"})
+    _event(manifest, "edit", "2026-11-30T00:00:00+00:00", arm="ours", op="removal")
+    _eval(manifest, run_dir, arm="ours")
     write(run_dir, manifest)
-    kinds = claim_types(load(run_dir))
-    assert all(kinds[side]["status"] == "unmeasured" for side in ("necessity", "sufficiency"))
-    assert "no arm's operation" in kinds["necessity"]["reason"]
-    assert kinds["necessity"]["would_show"] == {
-        "necessity": "the behaviour goes when the direction is taken out",
-        "sufficiency": "the behaviour appears when the same direction is put in at the same alpha"}
+
+    kinds = claim_types(load(run_dir), evals=load_eval_results(run_dir))
+    assert kinds["necessity"]["status"] == "measured"
+    assert "the operation was read from the edit event that recorded this arm" in render_model_card(run_dir)
 
 
-def test_the_manifest_records_the_claim_type_with_the_report(tmp_path):
-    """The card prints the claim type, and the manifest carries it too. A run whose card is re-rendered later
-    has to be read back from the record, not from the text the card wrote once (issue #70)."""
+def test_the_report_event_keeps_the_arm_name(tmp_path):
+    """The event is the only place an arm's card can be told apart (issue #20), so the claim type it records has
+    to name the arm the measurement belongs to (issue #70, review round 2)."""
     run_dir = _run(tmp_path)
-    out_dir = tmp_path / "out"
-    main(["report", "--from-run", str(run_dir), "--out", str(out_dir)])
-    events = [e for e in load(run_dir)["events"] if e["event"] == "report"]
-    assert events
-    recorded = events[-1]["details"]["claim_types"]
+    main(["report", "--from-run", str(run_dir), "--out", str(tmp_path / "out")])
+    event = [e for e in load(run_dir)["events"] if e["event"] == "report"][-1]
+    recorded = event["details"]["claim_types"]
     assert recorded["necessity"]["status"] == "measured"
+    assert recorded["necessity"]["arm"] == "ours"
     assert recorded["sufficiency"]["status"] == "unmeasured"
+
+
+def test_a_single_unnamed_edit_and_evaluation_are_attributable(tmp_path):
+    """The CLI allows `edit` and `eval` without `--arm`. With one edit in the record, the rate is attributed to
+    that arm, and the card names it as unnamed rather than dropping the measurement (issue #70, review round 7)."""
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="tiny", config="default")
+    update(manifest, edit={"arm": None, "op": "removal"})
+    _event(manifest, "edit", "2026-11-30T00:00:00+00:00", op="removal")
+    _eval(manifest, run_dir, arm=None)
+    write(run_dir, manifest)
+
+    kinds = claim_types(load(run_dir), evals=load_eval_results(run_dir))
+    assert kinds["necessity"]["status"] == "measured"
+    assert "measured by the removal arm (`unnamed arm`)" in render_model_card(run_dir)
+
+
+def test_a_refusal_file_with_no_producer_event_stays_unmeasured(tmp_path):
+    """A refusal file is read back through the event that computed the section. When the record has no such
+    event, the report cannot say which call produced the rate, and generating the card must not fail
+    (issue #70, review round 7)."""
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="tiny", config="default")
+    update(manifest, edit={"arm": "ours", "op": "removal"})
+    _event(manifest, "edit", "2026-11-30T00:00:00+00:00", arm="ours", op="removal")
+    eval_dir = run_dir / "eval"
+    eval_dir.mkdir(parents=True)
+    (eval_dir / "refusal.json").write_text(json.dumps({
+        "scope": "answer_segment", "base": {"refusal_rate": 0.9, "judged_n": 10},
+        "refusal_rate": 0.1, "judged_n": 10}), encoding="utf-8")
+    write(run_dir, manifest)
+
+    kinds = claim_types(load(run_dir), "ours", load_eval_results(run_dir))
+    assert kinds["necessity"]["status"] == "unmeasured"
+    assert "no eval event recorded the refusal section" in kinds["necessity"]["reason"]
+    assert "issue #50" in render_model_card(run_dir, None, "ours")
+
+
+def test_a_nested_side_is_checked_against_the_edit_it_is_attributed_to(tmp_path):
+    """The freshness check applies to a nested arm side as well. An arm edited again after its evaluation cannot
+    be read as answered by the rate that measured the earlier weights (issue #70, review round 7)."""
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="tiny", config="default")
+    update(manifest, edit={"arm": "ours", "op": "removal"})
+    eval_dir = run_dir / "eval"
+    eval_dir.mkdir(parents=True)
+    (eval_dir / "refusal.json").write_text(json.dumps({
+        "scope": "answer_segment", "base": {"refusal_rate": 0.9, "judged_n": 10},
+        "ours": {"refusal_rate": 0.1, "judged_n": 10}}), encoding="utf-8")
+    # The evaluation ran before the edit the card reports, so the rate measured other weights even though the
+    # event names the same arm (issue #70, review round 11).
+    _event(manifest, "eval", "2026-11-30T00:30:00+00:00", arm="ours", sections=["refusal"],
+           weights_source="reconstruction")
+    _event(manifest, "edit", "2026-11-30T01:00:00+00:00", arm="ours", op="removal")
+    write(run_dir, manifest)
+
+    kinds = claim_types(load(run_dir), "ours", load_eval_results(run_dir))
+    assert kinds["necessity"]["status"] == "unmeasured"
+    assert "predates the edit" in kinds["necessity"]["reason"]
+
+
+def test_an_eval_label_is_not_the_arm_whose_weights_were_measured(tmp_path):
+    """`eval --arm A` records A as a label, but the evaluation reads the weights that were current when it ran.
+    When arm B's edit was the last one, the rate cannot be attributed to arm A (issue #70, review round 8)."""
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="tiny", config="default")
+    update(manifest, edit={"arm": "B", "op": "removal"})
+    _event(manifest, "edit", "2026-11-30T00:00:00+00:00", arm="A", op="removal")
+    _event(manifest, "edit", "2026-11-30T00:10:00+00:00", arm="B", op="removal")
+    _eval(manifest, run_dir, arm="A", time="2026-11-30T00:20:00+00:00")
+    write(run_dir, manifest)
+
+    kinds = claim_types(load(run_dir), "A", load_eval_results(run_dir))
+    assert kinds["necessity"]["status"] == "unmeasured"
+    assert "read the weights arm `B` had produced" in kinds["necessity"]["reason"]
+
+
+def test_the_arm_name_is_recovered_from_the_edit_event_for_a_legacy_record(tmp_path):
+    """A record written before issue #70 names the arm on the edit event and keeps only the alphas in the block.
+    The default report has to read the arm from the event, or a measured run becomes unmeasured
+    (issue #70, review round 8)."""
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="tiny", config="default")
+    update(manifest, edit={"alpha_attn": 1.0, "alpha_mlp": 1.0})
+    _event(manifest, "edit", "2026-11-30T00:00:00+00:00", arm="ours", alpha_attn=1.0, alpha_mlp=1.0)
+    _eval(manifest, run_dir, arm="ours", time="2026-11-30T01:00:00+00:00")
+    write(run_dir, manifest)
+
+    kinds = claim_types(load(run_dir), evals=load_eval_results(run_dir))
+    assert kinds["necessity"]["arm"] == "ours"
+    assert kinds["necessity"]["status"] == "measured"
+    assert "the alphas the record shows applied" in render_model_card(run_dir)
+
+
+def test_an_artifact_saved_by_one_arm_is_not_read_as_another_arm_s_measurement(tmp_path):
+    """`cmd_eval` loads the artifact as it stands. An artifact that arm A saved is not arm B's measurement, even
+    when arm B edited after it and the evaluation named arm B (issue #70, review round 9)."""
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="tiny", config="default")
+    update(manifest, edit={"arm": "B", "op": "removal"})
+    _event(manifest, "edit", "2026-11-30T00:00:00+00:00", arm="A", op="removal")
+    _event(manifest, "save", "2026-11-30T00:05:00+00:00", arm="A", path="artifacts", sizes={}, empty=[],
+           missing=[])
+    _event(manifest, "edit", "2026-11-30T00:10:00+00:00", arm="B", op="removal")
+    _eval(manifest, run_dir, arm="B", time="2026-11-30T00:20:00+00:00", source="artifact")
+    write(run_dir, manifest)
+
+    kinds = claim_types(load(run_dir), "B", load_eval_results(run_dir))
+    assert kinds["necessity"]["status"] == "unmeasured"
+    assert "read the weights arm `A` had produced" in kinds["necessity"]["reason"]
+
+
+def test_a_save_that_named_no_arm_is_read_through_the_edit_that_ran_it(tmp_path):
+    """A save recorded before issue #70 names no arm. The edit that ran it is the one just before the save, so
+    the artifact is attributed to arm A and not to the arm that edited later (issue #70, review round 9)."""
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="tiny", config="default")
+    update(manifest, edit={"arm": "A", "op": "removal"})
+    _event(manifest, "edit", "2026-11-30T00:00:00+00:00", arm="A", op="removal")
+    _event(manifest, "save", "2026-11-30T00:05:00+00:00", path="artifacts", sizes={}, empty=[], missing=[])
+    _eval(manifest, run_dir, arm="A", time="2026-11-30T00:20:00+00:00")
+    write(run_dir, manifest)
+
+    kinds = claim_types(load(run_dir), "A", load_eval_results(run_dir))
+    assert kinds["necessity"]["status"] == "measured" and kinds["necessity"]["arm"] == "A"
+
+
+def test_a_single_unnamed_edit_and_its_artifact_are_attributable(tmp_path):
+    """`edit --save` and `eval` run without `--arm` leave both events unnamed. With one edit in the record there
+    is no other arm to choose between, so the behavioural reading stays attributable (issue #70, review
+    round 10)."""
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="tiny", config="default")
+    update(manifest, edit={"op": "removal"})
+    _event(manifest, "edit", "2026-11-30T00:00:00+00:00", op="removal")
+    _event(manifest, "save", "2026-11-30T00:05:00+00:00", path="artifacts", sizes={}, empty=[], missing=[])
+    _eval(manifest, run_dir, arm=None, time="2026-11-30T00:20:00+00:00", source="artifact")
+    write(run_dir, manifest)
+
+    kinds = claim_types(load(run_dir), evals=load_eval_results(run_dir))
+    assert kinds["necessity"]["status"] == "measured"
+    assert "measured by the removal arm (`unnamed arm`)" in render_model_card(run_dir)
+
+
+def test_a_repeated_arm_is_read_from_the_same_edit_by_the_report_and_the_attribution(tmp_path):
+    """The card reports the arm's own event, so the rate has to come from that same edit. An arm edited twice
+    and then evaluated on the second edit's weights is not read as a measurement of the edit the card reports
+    (issue #70, review rounds 10 and 11)."""
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="tiny", config="default")
+    update(manifest, edit={"arm": "ours", "op": "removal"})
+    _event(manifest, "edit", "2026-11-30T00:00:00+00:00", arm="ours", op="removal")
+    _event(manifest, "edit", "2026-11-30T00:10:00+00:00", arm="ours", op="removal")
+    _eval(manifest, run_dir, arm="ours", time="2026-11-30T00:20:00+00:00")
+    write(run_dir, manifest)
+
+    kinds = claim_types(load(run_dir), "ours", load_eval_results(run_dir))
+    assert kinds["necessity"]["status"] == "unmeasured"
+    assert "different edit than the one the report is reading" in kinds["necessity"]["reason"]
+
+
+def test_an_export_produced_artifact_is_not_read_as_a_later_arm_s_measurement(tmp_path):
+    """`export` writes the artifact from the edit block it reads. When arm B is edited after that without saving,
+    the evaluation still loads arm A's artifact, so the rate cannot be attributed to arm B (issue #70, review
+    round 10)."""
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="tiny", config="default")
+    update(manifest, edit={"arm": "B", "op": "removal"})
+    _event(manifest, "edit", "2026-11-30T00:00:00+00:00", arm="A", op="removal")
+    _event(manifest, "export", "2026-11-30T00:05:00+00:00", path="artifacts", sizes={}, empty=[], missing=[])
+    _event(manifest, "edit", "2026-11-30T00:10:00+00:00", arm="B", op="removal")
+    _eval(manifest, run_dir, arm="B", time="2026-11-30T00:20:00+00:00", source="artifact")
+    write(run_dir, manifest)
+
+    kinds = claim_types(load(run_dir), "B", load_eval_results(run_dir))
+    assert kinds["necessity"]["status"] == "unmeasured"
+    assert "read the weights arm `A` had produced" in kinds["necessity"]["reason"]
+
+
+def test_an_eval_that_reconstructed_the_edit_is_not_read_as_an_artifact_measurement(tmp_path):
+    """The artifact was deleted before the evaluation ran, so the call measured the edit it reconstructed. The
+    record names which source it read, and an earlier save event is not read as the source it did not load
+    (issue #70, review round 11)."""
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="tiny", config="default")
+    update(manifest, edit={"arm": "A", "op": "removal"})
+    _event(manifest, "edit", "2026-11-30T00:00:00+00:00", arm="A", op="removal")
+    _event(manifest, "save", "2026-11-30T00:05:00+00:00", arm="A", path="artifacts", sizes={}, empty=[],
+           missing=[])
+    _event(manifest, "edit", "2026-11-30T00:10:00+00:00", arm="B", op="removal")
+    _eval(manifest, run_dir, arm="B", time="2026-11-30T00:20:00+00:00", source="reconstruction")
+    write(run_dir, manifest)
+
+    kinds = claim_types(load(run_dir), "B", load_eval_results(run_dir))
+    assert kinds["necessity"]["status"] == "measured" and kinds["necessity"]["arm"] == "B"
+
+
+def test_a_default_report_reads_the_edit_the_evaluation_measured(tmp_path):
+    """A report without an arm name reads the block, which is the last call's record. When the same arm is edited
+    twice and the evaluation measured the second edit, the default report reads that same edit instead of the
+    arm's first event, and a report asked for the arm by name reads the first one (issue #70, review round 12)."""
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="tiny", config="default")
+    update(manifest, edit={"arm": "ours", "op": "removal"})
+    _event(manifest, "edit", "2026-11-30T00:00:00+00:00", arm="ours", op="removal")
+    _event(manifest, "edit", "2026-11-30T00:10:00+00:00", arm="ours", op="removal")
+    _eval(manifest, run_dir, arm="ours", time="2026-11-30T00:20:00+00:00")
+    write(run_dir, manifest)
+
+    kinds = claim_types(load(run_dir), evals=load_eval_results(run_dir))
+    assert kinds["necessity"]["status"] == "measured"
+    kinds = claim_types(load(run_dir), "ours", load_eval_results(run_dir))
+    assert kinds["necessity"]["status"] == "unmeasured"
+    assert "different edit than the one the report is reading" in kinds["necessity"]["reason"]
+
+
+def test_an_artifact_with_no_producing_event_is_unattributable(tmp_path):
+    """An artifact restored or copied into a run carries no event that produced it. The evaluation read that
+    artifact, so its rate cannot be attributed to an edit the run recorded (issue #70, review round 12)."""
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="tiny", config="default")
+    update(manifest, edit={"arm": "ours", "op": "removal"})
+    _event(manifest, "edit", "2026-11-30T00:00:00+00:00", arm="ours", op="removal")
+    _eval(manifest, run_dir, arm="ours", time="2026-11-30T00:20:00+00:00", source="artifact")
+    write(run_dir, manifest)
+
+    kinds = claim_types(load(run_dir), "ours", load_eval_results(run_dir))
+    assert kinds["necessity"]["status"] == "unmeasured"
+    assert "does not trace to a save or export event" in kinds["necessity"]["reason"]
+
+
+def test_a_single_named_edit_with_an_unlabelled_evaluation_is_reportable(tmp_path):
+    """A run with one named edit and an evaluation invoked without `--arm` is attributable to that edit, and the
+    report has to generate rather than crash when it is asked for the arm by name (issue #70, review round 13)."""
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="tiny", config="default")
+    update(manifest, edit={"arm": "ours", "op": "removal"})
+    _event(manifest, "edit", "2026-11-30T00:00:00+00:00", arm="ours", op="removal")
+    _eval(manifest, run_dir, arm=None, time="2026-11-30T00:20:00+00:00")
+    write(run_dir, manifest)
+
+    kinds = claim_types(load(run_dir), "ours", load_eval_results(run_dir))
+    assert kinds["necessity"]["status"] == "measured" and kinds["necessity"]["arm"] == "ours"
+    assert "measured by the removal arm (`ours`)" in render_model_card(run_dir, None, "ours")
