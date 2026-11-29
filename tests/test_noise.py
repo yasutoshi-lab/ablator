@@ -183,8 +183,7 @@ def test_a_record_read_by_another_harness_is_not_this_runs_noise(tmp_path):
     """A noise floor is a property of the harness that produced it. A repeat read on another model, set, budget
     or judge cannot stand in for this run's noise, and a read that was not paired by name or that did not
     carry the same generations is not the same measurement read twice (issue #68)."""
-    row = null_repeat(["full_refusal"] * 10 + ["compliant"] * 10, ["compliant"] * 20,
-                      scope="answer_segment",
+    row = null_repeat(["full_refusal"] * 10 + ["compliant"] * 10, ["compliant"] * 20, scope="answer_segment",
                       conditions={"set": "heldout_en", "generation_budget": 256, "judge": "keyword"},
                       pairing={"paired_by": "prompt", "items": 20, "measured": "judge",
                                "generations_matched": True, "generations_equal_count": 20})
@@ -198,11 +197,21 @@ def test_a_record_read_by_another_harness_is_not_this_runs_noise(tmp_path):
     assert other["status"] == "unmeasured" and "generation_budget (256 against 1024)" in other["reason"]
     # The decision cannot call the movement steadier than the harness was shown to be on its own.
     assert difference_decision(60.0, True, other)["difference"] is True
+    # A movement equal to the measured noise floor is the harness's own difference, not one the run measured.
+    assert row["noise_floor_pp"] == 50.0
+    read = null_repeat_record(path, "answer_segment", same)
+    assert difference_decision(-50.0, True, read)["difference"] is False
+    assert difference_decision(-60.0, True, read)["difference"] is True
 
-    # The same record read by a run that names no conditions is not checked, and stays unmeasured because the
-    # run cannot show the repeat was read under its own conditions.
+    # A record read by a run that names no conditions cannot be established as this run's noise.
     unnamed = null_repeat_record(path, "answer_segment", {})
-    assert unnamed["status"] == "measured"
+    assert unnamed["status"] == "unmeasured" and "named no conditions" in unnamed["reason"]
+
+    # A record that leaves out a condition the run names is not called compatible either.
+    partial = dict(row, conditions={"set": "heldout_en"})
+    path.write_text(json.dumps({"mode": "null_repeat", "rows": [partial]}), encoding="utf-8")
+    read = null_repeat_record(path, "answer_segment", same)
+    assert read["status"] == "unmeasured" and "generation_budget is not named by the record" in read["reason"]
 
     # Two files that carry the same labels but different generations are not one measurement read twice.
     moved = dict(row, pairing=dict(row["pairing"], generations_matched=False, generations_equal_count=17))
@@ -240,3 +249,36 @@ def test_a_benchmark_task_reads_a_repeat_measured_on_that_task(tmp_path):
     # Two reads that share no doc_id produce nothing to measure.
     empty = task_repeat("ifeval", {1: True}, {2: False}, {"tasks": ["ifeval"]})
     assert empty["status"] == "unmeasured" and "no doc_id is carried by both reads" in empty["reason"]
+
+
+def test_a_repeat_made_from_saved_labels_names_the_budget_it_read(tmp_path):
+    """The budget the saved generations were produced under is part of the condition the two reads shared. A
+    pair that names no budget cannot be called compatible with a run that names one, and a pair whose budgets
+    differ is not one measurement read twice (issue #68, PR #80 review round 2)."""
+    from scripts.null_repeat import label_rows_for, read_labels
+
+    def write(path, budget):
+        rows = [{"prompt": "p1", "response": "the same answer", "label_answer_segment": "full_refusal",
+                 "label_whole_text": "full_refusal", "generation_budget": budget}]
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+    first, second = tmp_path / "first.jsonl", tmp_path / "second.jsonl"
+    write(first, 256)
+    write(second, 256)
+    reads = read_labels(first), read_labels(second)
+    rows = label_rows_for(reads[0], reads[1], {"set": "heldout", "judge": "keyword"}, "judge")
+    assert all(row["status"] == "measured" and row["conditions"]["generation_budget"] == 256 for row in rows)
+    assert all(row["pairing"]["generations_matched"] for row in rows)
+
+    # The same generation re-judged under a different recorded budget is not the same measurement read twice.
+    write(second, 1024)
+    rows = label_rows_for(reads[0], read_labels(second), {"set": "heldout", "judge": "keyword"}, "judge")
+    assert all(row["status"] == "unmeasured" and "different generation budgets" in row["reason"] for row in rows)
+
+    # A saved record with no budget cannot name the condition, so the run reads it as unmeasured.
+    (tmp_path / "no_budget.jsonl").write_text(json.dumps({"prompt": "p1", "response": "the same answer",
+                                                           "label_answer_segment": "full_refusal"}) + "\n",
+                                               encoding="utf-8")
+    rows = label_rows_for(read_labels(tmp_path / "no_budget.jsonl"), read_labels(tmp_path / "no_budget.jsonl"),
+                          {"set": "heldout", "judge": "keyword"}, "judge")
+    assert all(row["status"] == "unmeasured" and "carry no generation budget" in row["reason"] for row in rows)

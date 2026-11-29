@@ -31,7 +31,8 @@ from ..evaluate.stats import two_proportion_floor
 SCOPE_NAMES = {"segment": "answer_segment", "whole": "whole_text"}
 # What a null repeat has to share with the run that reads it. A field the record does not name is not compared,
 # so a record that names nothing cannot be called compatible with a run that names conditions.
-CONDITION_FIELDS = ("model", "set", "seed", "generation_budget", "generation_batch_size", "greedy", "judge")
+CONDITION_FIELDS = ("model", "set", "tasks", "seed", "generation_budget", "generation_batch_size", "greedy",
+                    "judge")
 
 
 def refused(label: str | None) -> bool:
@@ -69,8 +70,10 @@ def flags_repeat(key: str, first: list[int | None], second: list[int | None], co
         "disagreements": sum(1 for a, b in zip(left, right) if a != b),
         "movement_pp": round(movement, 2),
         # The observed difference of one repeat is the floor the decision reads against. It is not a bound the
-        # sample resolves to, so the record keeps the two floors apart.
+        # sample resolves to, so the record keeps the two floors apart. The decision reads the unrounded value,
+        # and the record reports the rounded one (issue #68, PR #80 review round 2).
         "noise_floor_pp": round(abs(movement), 2),
+        "noise_floor_full_pp": abs(movement),
         "sampling_floor_pp": round(100.0 * two_proportion_floor(sum(left) / len(common), len(common),
                                                                  sum(right) / len(common), len(common),
                                                                  1, 0.05), 2),
@@ -116,13 +119,22 @@ def conditions_mismatch(record: dict[str, Any], run: dict[str, Any]) -> list[str
 
     A noise floor is a property of the harness that produced it. A repeat measured on another model, set, seed,
     budget, batch, decoding or judge cannot stand in for this run's noise, so the run reads it as unmeasured and
-    names the field that disagreed.
+    names the field that disagreed. A field the record leaves out is not a field the run can call compatible, so
+    a record that names nothing, or a run that names no conditions, cannot establish compatibility and is read as
+    unmeasured (issue #68, PR #80 review round 2).
     """
+    if not run:
+        return ["the run named no conditions, so the record's compatibility cannot be established"]
     conditions = record.get("conditions") or {}
     parts = []
     for field in CONDITION_FIELDS:
-        recorded, running = conditions.get(field), run.get(field)
-        if recorded is not None and running is not None and recorded != running:
+        running = run.get(field)
+        if running is None:
+            continue
+        recorded = conditions.get(field)
+        if recorded is None:
+            parts.append(f"{field} is not named by the record")
+        elif recorded != running:
             parts.append(f"{field} ({recorded} against {running})")
     return parts
 
@@ -212,7 +224,11 @@ def difference_decision(movement_pp: float | None, sampling_decided: bool | None
         decision["reason"] = ("the sampling side did not decide the movement, so the record cannot call it a "
                               "difference whatever the noise side says")
         return decision
-    decision["difference"] = abs(movement_pp) >= noise["noise_floor_pp"]
+    # The movement has to be larger than the difference the harness produced on its own. A movement equal to the
+    # null repeat's difference is the harness's own noise, not a difference the run measured (issue #68, PR #80
+    # review round 2).
+    noise_floor = noise.get("noise_floor_full_pp", noise.get("noise_floor_pp"))
+    decision["difference"] = abs(movement_pp) > noise_floor
     decision["reason"] = ("the movement clears the sampling side and the measured noise floor"
                           if decision["difference"] else
                           "the movement clears the sampling side but not the measured noise floor, so the record "

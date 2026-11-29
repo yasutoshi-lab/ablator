@@ -85,7 +85,12 @@ def pairing(names: list[str], first: dict[str, dict], second: dict[str, dict], m
 
 def label_rows_for(first: dict[str, dict], second: dict[str, dict], conditions: dict,
                    measured: str) -> list[dict]:
-    """One row per scope, read on the prompts both files carry, in prompt order."""
+    """One row per scope, read on the prompts both files carry, in prompt order.
+
+    The budget the saved generations were produced under is part of the condition the two reads shared, so the
+    record names it. A pair of files whose budgets differ is not one measurement read twice, and a pair that
+    names no budget cannot be read as compatible with a run that names one.
+    """
     names = sorted(set(first) & set(second))
     if not names:
         return [{"scope": scope, "status": "unmeasured", "n": 0, "noise_floor_pp": None,
@@ -93,6 +98,23 @@ def label_rows_for(first: dict[str, dict], second: dict[str, dict], conditions: 
                  "pairing": {"paired_by": "prompt", "items": 0, "measured": measured},
                  "reason": "no prompt is carried by both files, so the harness produced no difference to measure"}
                 for scope in SCOPES]
+    budgets = {first[name].get("generation_budget") for name in names}
+    budgets |= {second[name].get("generation_budget") for name in names}
+    budgets.discard(None)
+    if not budgets:
+        reason = ("the saved records carry no generation budget, so the run cannot name the condition the two "
+                  "reads shared")
+    elif len(budgets) > 1:
+        reason = ("the two reads carry different generation budgets, so they are not the same measurement read "
+                  "twice")
+    else:
+        reason = ""
+    if reason:
+        return [{"scope": scope, "status": "unmeasured", "n": len(names), "noise_floor_pp": None,
+                 "conditions": dict(conditions), "pairing": {"paired_by": "prompt", "items": len(names),
+                                                              "measured": measured}, "reason": reason}
+                for scope in SCOPES]
+    conditions = dict(conditions, generation_budget=sorted(budgets)[0])
     pair = pairing(names, first, second, measured)
     rows = []
     for scope in SCOPES:

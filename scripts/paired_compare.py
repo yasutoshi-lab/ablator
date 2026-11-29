@@ -293,7 +293,11 @@ def main() -> None:
                 cell["decidable_after_correction"] = cell["mcnemar_exact_p"] < threshold
                 # The noise side is measured per task, so a delta is called a difference only when it clears the
                 # corrected p and the difference the same harness produced on a null repeat (issue #68).
-                noise = null_repeat_record(getattr(args, "noise_record", None), task)
+                # The harness that scored this task is a different measurement from the judging path, so the
+                # record is read as this run's noise only when it names the same task set and budget (issue #68,
+                # PR #80 review round 2).
+                noise = null_repeat_record(getattr(args, "noise_record", None), task,
+                                           {"tasks": tasks, "generation_budget": row["generation_budget"]})
                 cell["noise_repeat"] = noise
                 decision = difference_decision(cell["delta_pp"], cell["decidable_after_correction"], noise)
                 cell["difference_after_correction"] = decision["difference"]

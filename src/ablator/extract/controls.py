@@ -199,7 +199,7 @@ def side_mismatch(base: dict[str, Any], side: dict[str, Any]) -> str:
 
 def equivalent(entry: dict[str, Any], margin_pp: float) -> bool:
     """Whether the sample can show the control's movement is inside the margin (issue #66, PR #76 review
-    round 87).
+    round 87, PR #80 review round 2).
 
     The floor is the half-width of the interval the record reads the movement against, which is the wider of the
     sampling bound and the difference a null repeat measured on the same items (issue #68). So the whole interval
@@ -207,9 +207,11 @@ def equivalent(entry: dict[str, Any], margin_pp: float) -> bool:
     movement is 0 but whose interval reaches further than the margin is not shown to have no effect, so the
     claim cannot treat it as a no-effect control.
     """
-    if entry.get("movement_pp") is None or entry.get("decision_floor_pp") is None:
+    if entry.get("movement_pp") is None or entry.get("decision_floor_full_pp") is None:
         return False
-    return abs(entry["movement_pp"]) + entry["decision_floor_pp"] <= margin_pp
+    # The decision uses the unrounded movement and the unrounded floor, so a boundary comparison is not moved by
+    # rounding either side of it.
+    return abs(entry.get("movement_full_pp", entry["movement_pp"])) + entry["decision_floor_full_pp"] <= margin_pp
 
 
 def _usable(side: dict[str, Any]) -> bool:
@@ -335,14 +337,20 @@ def _compare(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: f
 
     movement = 100.0 * (p2 - p1)
     floor = 100.0 * _floor(p1, n1, p2, n2, m_tests, alpha, indicators)
+    entry["movement_full_pp"] = movement
     entry["movement_pp"] = round(movement, 2)
+    # The rounded floor is what the record reports; the decision reads the full precision, so a movement just
+    # under the boundary is not turned into a difference by rounding (issue #68, PR #80 review round 2).
+    entry["floor_full_pp"] = floor
     entry["floor_pp"] = round(floor, 2)
     # The movement is read against the wider of the sampling bound and the difference the harness produced on a
     # null repeat of the same items (issue #68). The two are recorded apart so a run cannot read a wide noise
     # floor as a wide sampling bound, or the other way round.
-    entry["noise_floor_pp"] = noise.get("noise_floor_pp")
-    decision, which = decision_floor(entry["floor_pp"], noise)
-    entry["decision_floor_pp"] = decision
+    noise_floor = noise.get("noise_floor_full_pp", noise.get("noise_floor_pp"))
+    entry["noise_floor_pp"] = noise_floor
+    decision, which = decision_floor(floor, noise)
+    entry["decision_floor_full_pp"] = decision
+    entry["decision_floor_pp"] = round(decision, 2) if decision is not None else None
     entry["floor_decided_by"] = which
     if n1 < MIN_DECIDABLE_N or n2 < MIN_DECIDABLE_N:
         # A comparison the sample cannot decide is not a comparison that found no difference, so the record keeps
@@ -352,7 +360,11 @@ def _compare(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: f
         entry["reason"] = (f"the comparison reads {n1} items, below the minimum of {MIN_DECIDABLE_N} the "
                            "record can decide on, so the movement is not called a difference")
         return entry
-    entry["decidable"] = bool(movement) and abs(movement) >= decision
+    # The sampling side decides at its boundary; the noise side has to be exceeded, since a movement equal to
+    # the difference the harness produced on its own is that difference and not a measurement (issue #68,
+    # PR #80 review round 2).
+    entry["decidable"] = bool(movement) and abs(movement) >= floor and (
+        noise.get("status") != "measured" or abs(movement) > noise_floor)
     entry["clears_floor"] = entry["decidable"]
     entry["reason"] = ("the movement clears the corrected floor" if entry["decidable"]
                        else "the movement is inside the corrected floor, so the sample cannot decide it")

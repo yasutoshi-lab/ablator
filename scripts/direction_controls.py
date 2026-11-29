@@ -610,7 +610,12 @@ def main() -> None:
     except ValueError as exc:
         raise SystemExit(f"{exc} (issue #66)")
 
-    noise = null_repeat_record(args.noise_record, args.judge_scope)
+    # The record is read as this run's noise only when the two reads were the same items under the conditions
+    # this run read them under, so the run hands the lookup what it named (issue #68, PR #80 review round 2).
+    noise = null_repeat_record(args.noise_record, args.judge_scope,
+                               {"model": args.model, "set": set_name, "seed": args.seed,
+                                "generation_budget": args.budget, "generation_batch_size": args.batch_size,
+                                "greedy": True, "judge": getattr(judge, "name", "keyword")})
     record = measure_controls(model, tokenizer, prompts, direction, args.layer, wrong_layer, args.alpha, judge,
                               scope=args.judge_scope, budget=args.budget, prompt_set=set_name, seed=args.seed,
                               num_layers=num_layers, arm_record=arm_record,
