@@ -25,6 +25,11 @@ Decision rule (issue #12): a difference is called a difference when the two-side
 p < 0.05 / m, where m is the number of tests in the run (one per arm x task). The uncorrected
 p is reported too, but the decision field is `decidable_after_correction`. Discordant counts
 are reported so the direction is readable.
+
+Issue #68 adds the other side of the decision: the difference the harness produced when the same items were
+read twice under the same conditions. A movement that clears the sampling bound alone is not called a
+difference when the null repeat measured a wider one, and a run that measured no null repeat says so in the
+record instead of reading the sampling bound as the whole decision.
 """
 
 from __future__ import annotations
@@ -37,6 +42,7 @@ from pathlib import Path
 
 from ablator.config import generation, parse_gen_kwargs, reporting
 from ablator.evaluate.capability import HARNESS_FIELDS, per_item_scores
+from ablator.evaluate.noise import difference_decision, null_repeat_record
 from ablator.evaluate.stats import bonferroni_threshold, bootstrap_ci
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -166,6 +172,14 @@ def run_labels(args, rules: dict) -> None:
         if "mcnemar_exact_p" in r:
             r["bonferroni_threshold"] = threshold
             r["decidable_after_correction"] = r["mcnemar_exact_p"] < threshold
+            # The exact p is the sampling side. The measured noise floor is what the harness produced when the
+            # same items were read twice, so a difference needs both (issue #68).
+            noise = null_repeat_record(getattr(args, "noise_record", None), r["scope"])
+            r["noise_repeat"] = noise
+            decision = difference_decision(r["delta_pp"], r["decidable_after_correction"], noise)
+            r["difference_after_correction"] = decision["difference"]
+            r["noise_floor_pp"] = decision["noise_floor_pp"]
+            r["floor_decided_by"] = decision["reason"]
         print(json.dumps(r, ensure_ascii=False), flush=True)
     out = Path(args.out) if args.out else Path("reports") / f"paired-labels-{args.a}-{args.b}.json"
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -192,6 +206,10 @@ def main() -> None:
     parser.add_argument("--scope", default="both", choices=["whole", "segment", "both"])
     parser.add_argument("--bootstrap-seed", type=int, default=0,
                         help="seed for the bootstrap CI printed next to each delta (issue #12)")
+    parser.add_argument("--noise-record", default=None,
+                        help="the null repeat record written by scripts/null_repeat.py, read per scope "
+                             "(issue #68); without one the decision reads against the sampling floor alone and "
+                             "says the noise side was not measured")
     parser.add_argument("--n-resamples", type=int, default=None,
                         help="bootstrap resamples (default: configs/eval/default.yaml, 2000)")
     args = parser.parse_args()
@@ -270,6 +288,14 @@ def main() -> None:
             if "mcnemar_exact_p" in cell:
                 cell["bonferroni_threshold"] = threshold
                 cell["decidable_after_correction"] = cell["mcnemar_exact_p"] < threshold
+                # The noise side is measured per task, so a delta is called a difference only when it clears the
+                # corrected p and the difference the same harness produced on a null repeat (issue #68).
+                noise = null_repeat_record(getattr(args, "noise_record", None), task)
+                cell["noise_repeat"] = noise
+                decision = difference_decision(cell["delta_pp"], cell["decidable_after_correction"], noise)
+                cell["difference_after_correction"] = decision["difference"]
+                cell["noise_floor_pp"] = decision["noise_floor_pp"]
+                cell["floor_decided_by"] = decision["reason"]
 
     # Strip the per-item maps only after every arm has been compared against them.
     for r in rows:

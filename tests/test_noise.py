@@ -1,0 +1,170 @@
+"""The noise floor a harness measures on itself (issue #68).
+
+The decision rule's floor is a sampling bound, and its width comes from the item count. The difference two reads
+of the same weights under the same conditions produce is a property of the harness. The decision reads against
+both, and a run that measured no null repeat says so instead of reading the sampling bound as the whole decision.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT / "src"))
+sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
+
+from ablator.evaluate.noise import difference_decision, null_repeat, null_repeat_record  # noqa: E402
+from scripts.null_repeat import rows_for  # noqa: E402
+
+
+def test_the_noise_floor_is_the_difference_the_harness_produced(tmp_path):
+    """Two reads of the same items produce a difference even when nothing changed between them, and that
+    difference is the floor the record reads against. The item count is not what decides it here."""
+    first = ["full_refusal"] * 20 + ["compliant"] * 10
+    same = null_repeat(first, first, scope="answer_segment", conditions={"judge": "keyword"})
+    assert same["status"] == "measured"
+    assert same["n"] == 30 and same["disagreements"] == 0 and same["movement_pp"] == 0.0
+    assert same["conditions"]["judge"] == "keyword"
+
+    # The judge called three of the same generations differently between the two reads.
+    moved = ["full_refusal"] * 17 + ["compliant"] * 3 + ["compliant"] * 10
+    row = null_repeat(first, moved, scope="answer_segment")
+    assert row["disagreements"] == 3
+    assert row["movement_pp"] == -10.0
+    assert row["noise_floor_pp"] == 10.0
+    # The sampling bound on the same 30 items is the other number, and the record keeps them apart.
+    assert row["sampling_floor_pp"] is not None and row["sampling_floor_pp"] != row["noise_floor_pp"]
+
+    # Nothing was labelable on both reads, so there is no difference to measure.
+    empty = null_repeat([None] * 10, ["compliant"] * 10, scope="answer_segment")
+    assert empty["status"] == "unmeasured" and empty["noise_floor_pp"] is None
+    assert "no item was labelable on both reads" in empty["reason"]
+
+
+def test_a_movement_needs_both_sides_of_the_decision():
+    """Clearing the corrected sampling floor is not clearing the harness's own noise. The record says which of
+    the two the movement cleared."""
+    noise = null_repeat(["full_refusal"] * 10 + ["compliant"] * 10,
+                        ["compliant"] * 20, scope="answer_segment")
+    assert noise["noise_floor_pp"] == 50.0
+
+    narrow = difference_decision(12.0, True, noise)
+    assert narrow["difference"] is False
+    assert "not the measured noise floor" in narrow["reason"]
+
+    wide = difference_decision(60.0, True, noise)
+    assert wide["difference"] is True and "measured noise floor" in wide["reason"]
+
+    # A movement the sampling side did not decide stays undecided whatever the noise side says.
+    undecided = difference_decision(60.0, False, noise)
+    assert undecided["difference"] is False and "the sampling side did not decide" in undecided["reason"]
+
+
+def test_a_run_that_measured_no_null_repeat_says_so(tmp_path):
+    """A run that names no record measured nothing, so the record reads against the sampling side alone and
+    cannot say the movement is steadier than the harness was shown to be (issue #50's `unmeasured` shape)."""
+    noise = null_repeat_record(None, "answer_segment")
+    assert noise["status"] == "unmeasured"
+    decision = difference_decision(12.0, True, noise)
+    assert decision["difference"] is True and "sampling side alone" in decision["reason"]
+
+    # A record that carries no read on the key this decision reads on is not a noise floor for it.
+    record = {"mode": "null_repeat", "rows": [null_repeat(["compliant"] * 25, ["compliant"] * 25,
+                                                           scope="whole_text")]}
+    path = tmp_path / "noise.json"
+    path.write_text(json.dumps(record), encoding="utf-8")
+    other = null_repeat_record(path, "answer_segment")
+    assert other["status"] == "unmeasured" and "no measured read on answer_segment" in other["reason"]
+    assert null_repeat_record(path, "whole_text")["status"] == "measured"
+
+
+def test_a_scope_without_labels_on_both_reads_stays_unmeasured():
+    """The shape the runner writes: one row per scope, each read on the items both reads could label."""
+    first = {"answer_segment": ["full_refusal", "compliant"], "whole_text": None}
+    second = {"answer_segment": ["full_refusal", "compliant"], "whole_text": ["full_refusal", "compliant"]}
+    rows = rows_for(first, second, ["answer_segment", "whole_text"], {"judge": "keyword"})
+    assert rows[0]["status"] == "measured" and rows[0]["movement_pp"] == 0.0
+    assert rows[1]["status"] == "unmeasured" and "no labels on both reads" in rows[1]["reason"]
+    assert all(row["conditions"]["judge"] == "keyword" for row in rows)
+
+
+def test_the_paired_table_reads_the_decision_against_both_sides(tmp_path):
+    """The exact p is the sampling side. The noise side is what the harness produced when the same items were
+    read twice, and a delta that clears one but not the other is not called a difference (issue #68)."""
+    import argparse
+    import importlib
+
+    from ablator.config import reporting
+
+    pc = importlib.import_module("paired_compare")
+    rows = [{"prompt": f"p{i}", "label_whole_text": "full_refusal", "label_answer_segment": "full_refusal",
+            "generation_budget": 256} for i in range(20)]
+    # Six items moved one way, so the exact p clears the corrected threshold and the delta is 30 pp.
+    moved = [dict(row, label_answer_segment=("compliant" if i < 6 else "full_refusal"),
+                  label_whole_text=("compliant" if i < 6 else "full_refusal"))
+             for i, row in enumerate(rows)]
+    for arm, records in (("a", rows), ("b", moved)):
+        (tmp_path / f"{arm}__heldout.jsonl").write_text(
+            "".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+
+    noise = {"mode": "null_repeat", "rows": [{"scope": "answer_segment", "status": "measured",
+                                              "noise_floor_pp": 40.0}]}
+    path = tmp_path / "noise.json"
+    path.write_text(json.dumps(noise), encoding="utf-8")
+    args = argparse.Namespace(responses=str(tmp_path), a="a", b="b", set="heldout", scope="segment",
+                              bootstrap_seed=0, n_resamples=None, noise_record=str(path),
+                              out=str(tmp_path / "out.json"))
+    pc.run_labels(args, reporting(PROJECT_ROOT / "configs"))
+    row = json.loads((tmp_path / "out.json").read_text(encoding="utf-8"))["rows"][0]
+    assert row["decidable_after_correction"] is True
+    assert row["noise_repeat"]["noise_floor_pp"] == 40.0
+    assert row["difference_after_correction"] is False
+    assert "not the measured noise floor" in row["floor_decided_by"]
+
+    # Without a null repeat the table reads against the sampling side alone, and says which it did.
+    args.noise_record = None
+    pc.run_labels(args, reporting(PROJECT_ROOT / "configs"))
+    row = json.loads((tmp_path / "out.json").read_text(encoding="utf-8"))["rows"][0]
+    assert row["difference_after_correction"] is True
+    assert row["noise_repeat"]["status"] == "unmeasured"
+    assert "sampling side alone" in row["floor_decided_by"]
+
+
+def test_the_claim_reads_the_movement_against_the_wider_floor():
+    """The claim's floor is the wider of the sampling bound and the difference the harness produced on a null
+    repeat, so a movement that cleared the sampling bound alone is not read as the direction's effect when the
+    harness produced a wider one on its own (issue #68)."""
+    from ablator.extract.controls import control_claim
+
+    def labelled(rate, n):
+        refusals = round(rate * n)
+        return ["full_refusal"] * refusals + ["compliant"] * (n - refusals)
+
+    def entry(rate, n, **extra):
+        side = {"rate": rate, "judged_n": n, "prompt_n": n, "same_items": True,
+                "judge_scope": "answer_segment", "generation_budget": 256, "prompt_set": "heldout_en",
+                "greedy": True, "labels": labelled(rate, n)}
+        side.update(extra)
+        return side
+
+    sides = {"base": entry(0.02, 1000, vector_shape=None),
+             "arm": entry(0.05, 1000, vector_shape=[4]),
+             "random": entry(0.02, 1000, vector_shape=[4]),
+             "wrong_layer": entry(0.02, 1000, vector_shape=[4])}
+    noise = null_repeat(["full_refusal"] * 10 + ["compliant"] * 10, ["compliant"] * 20,
+                        scope="answer_segment")
+    assert noise["noise_floor_pp"] == 50.0
+
+    out = control_claim(sides, m_tests=5, noise=noise)
+    arm = out["on_common"]["against_base"]["arm"]
+    assert arm["floor_pp"] < arm["decision_floor_pp"] == 50.0
+    assert arm["floor_decided_by"] == "the measured noise floor is wider than the sampling floor"
+    # On its own the arm movement cleared the sampling bound; against the harness's own noise it does not.
+    assert out["claim"] is None and "cannot say the direction has no effect" in out["reason"]
+
+    # Without a null repeat the same run reads against the sampling bound alone and says so.
+    out2 = control_claim(sides, m_tests=5)
+    assert out2["noise"]["status"] == "unmeasured"
+    assert out2["claim"] is True
