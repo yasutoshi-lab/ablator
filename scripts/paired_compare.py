@@ -142,12 +142,13 @@ def run_labels(args, rules: dict) -> None:
     prompt_set = getattr(args, "prompt_set", None) or args.set
     d = Path(args.responses)
     la, lb = _load_labels(d / f"{args.a}__{args.set}.jsonl"), _load_labels(d / f"{args.b}__{args.set}.jsonl")
-    # The order the file lists the generations is the order the harness read them, and batched generation groups
-    # the prompts as they arrive, so that order is part of the measurement. The statistical test is read on the
-    # sorted items so its resample stays reproducible, and the generation order is kept separately for the noise
-    # lookup, which is the side that has to see how the prompts were batched (issue #68, PR #80 review round 14).
-    read_order = [k for k in la if k in lb]
-    common = sorted(read_order)
+    # The order the file lists the generations is the order that arm's harness read them, and batched generation
+    # groups prompts as they arrive, so that order is part of the measurement: it is the whole list, not the items
+    # the two files share, since a prompt the other file does not carry was still in the batches
+    # (issue #68, PR #80 review rounds 14 and 17). The statistical test is read on the sorted shared items so its
+    # resample stays reproducible, and the generation order is handed to the noise lookup separately.
+    read_order = list(la)
+    common = sorted(set(la) & set(lb))
     if not common:
         raise SystemExit(f"no prompts shared by {args.a} and {args.b} under {d}")
     scopes = ["whole", "segment"] if args.scope == "both" else [args.scope]

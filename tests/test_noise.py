@@ -1186,3 +1186,94 @@ def test_the_paired_comparison_finds_the_log_where_the_runner_wrote_it(tmp_path)
     # 30 pp on 20 items clears the sampling side, and the movement is read against the measured floor.
     assert cell["decidable_after_correction"] is True and cell["difference_after_correction"] is True
     assert "measured noise floor" in cell["floor_decided_by"]
+
+
+def test_the_generation_order_is_the_order_each_arm_read_its_whole_list_in(tmp_path):
+    """A prompt the other file does not carry was still in the batches the generation read, so the order that
+    matters is the whole list, not the items the two files share. A repeat measured on the shared subset is not
+    this run's read even when the shared items line up in the same order
+    (issue #68, PR #80 review round 17)."""
+    import argparse
+    import importlib
+
+    from ablator.config import reporting
+
+    pc = importlib.import_module("paired_compare")
+    a_order = ["p0", "p1", "p2"]
+    b_order = ["p1", "p2"]
+    labels = {"a": {"p0": "full_refusal", "p1": "full_refusal", "p2": "compliant"},
+              "b": {"p1": "compliant", "p2": "compliant"}}
+    for arm, order in (("a", a_order), ("b", b_order)):
+        (tmp_path / f"{arm}__heldout.jsonl").write_text(
+            "".join(json.dumps({"prompt": p, "generation_budget": 256,
+                                "label_whole_text": labels[arm].get(p),
+                                "label_answer_segment": labels[arm].get(p)}) + "\n" for p in order),
+            encoding="utf-8")
+
+    conditions = {"set": "heldout", "generation_budget": 256, "judge": "keyword"}
+
+    def record(names, order):
+        return {"mode": "null_repeat", "rows": [{"scope": "answer_segment", "status": "measured",
+                                                 "noise_floor_pp": 0.0, "conditions": conditions,
+                                                 "pairing": {"paired_by": "prompt", "items": len(names),
+                                                            "names": names, "generation_order": order,
+                                                            "measured": "generation and judge"}}]}
+
+    args = argparse.Namespace(responses=str(tmp_path), a="a", b="b", set="heldout", prompt_set=None,
+                              scope="segment", bootstrap_seed=0, n_resamples=None, model=None, seed=None,
+                              batch_size=None, greedy=None, judge="keyword", out=str(tmp_path / "out.json"))
+
+    # The repeat read only the items both files carry: the batches it assembled were not this run's.
+    path = tmp_path / "noise.json"
+    path.write_text(json.dumps(record(b_order, b_order), ensure_ascii=False), encoding="utf-8")
+    args.noise_record = str(path)
+    pc.run_labels(args, reporting(PROJECT_ROOT / "configs"))
+    row = json.loads((tmp_path / "out.json").read_text(encoding="utf-8"))["rows"][0]
+    assert row["n"] == 2
+    assert row["noise_repeat"]["status"] == "unmeasured"
+    assert "in a different order" in row["noise_repeat"]["reason"]
+
+    # The same run, read on the whole list, is the measurement the record names.
+    path.write_text(json.dumps(record(b_order, a_order), ensure_ascii=False), encoding="utf-8")
+    pc.run_labels(args, reporting(PROJECT_ROOT / "configs"))
+    row = json.loads((tmp_path / "out.json").read_text(encoding="utf-8"))["rows"][0]
+    assert row["noise_repeat"]["status"] == "measured"
+
+
+def test_the_record_and_the_sample_log_are_taken_from_the_same_run(tmp_path):
+    """An output dir can hold several models or several repeats. Sorting whole paths picks the
+    lexicographically last directory, which is not the newest run, and the record read there need not belong to
+    the log the scores come from (issue #68, PR #80 review round 17)."""
+    from ablator.evaluate.capability import HARNESS_FIELDS, harness_run, harness_record, sample_log
+
+    base = tmp_path / "base"
+    older = base / "modelZ"
+    newer = base / "modelA"
+    older.mkdir(parents=True)
+    newer.mkdir(parents=True)
+    for d, stamp, budget, flags in ((older, "20261129_0100", 128, [True, False]),
+                                    (newer, "20261129_0200", 256, [True, True])):
+        (d / f"lm_eval_results_{stamp}.json").write_text(json.dumps(
+            {"args": {"model": "hf", "model_args": "pretrained=Qwen", "seed": 3,
+                      "gen_kwargs": {"max_new_tokens": budget, "do_sample": False}}}), encoding="utf-8")
+        rows = [{"doc_id": i, "exact_match": bool(flag), "filter": "flexible-extract"}
+                for i, flag in enumerate(flags)]
+        (d / f"samples_gsm8k_{stamp}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows),
+                                                         encoding="utf-8")
+
+    run = harness_run(base)
+    assert run == newer
+    # The settings and the scores are read from the same dir, so the decision does not validate a floor against
+    # another run's settings.
+    assert harness_record(base)["args"]["gen_kwargs"]["max_new_tokens"] == 256
+    assert sample_log(base, "gsm8k") == newer / "samples_gsm8k_20261129_0200.jsonl"
+    from ablator.evaluate.capability import per_item_scores
+
+    assert per_item_scores(base, "gsm8k", *HARNESS_FIELDS["gsm8k"]) == {0: True, 1: True}
+
+    # A dir with no record still resolves its own log.
+    lone = tmp_path / "lone"
+    lone.mkdir()
+    (lone / "samples_gsm8k_20261129_0300.jsonl").write_text(
+        json.dumps({"doc_id": 0, "exact_match": False, "filter": "flexible-extract"}) + "\n", encoding="utf-8")
+    assert harness_record(lone) == {} and per_item_scores(lone, "gsm8k", *HARNESS_FIELDS["gsm8k"]) == {0: False}

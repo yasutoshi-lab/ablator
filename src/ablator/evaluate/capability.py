@@ -162,6 +162,21 @@ HARNESS_FIELDS = {
 }
 
 
+def harness_run(arm_dir: Path) -> Path:
+    """The dir one harness run wrote, resolved once so the record and its per-item logs describe the same run
+    (issue #68, PR #80 review round 17).
+
+    An output dir can hold several models or several repeats. The file name carries the run's timestamp, so the
+    newest name is the newest run; sorting whole paths would instead pick a lexicographically later directory and
+    could pair a record with another run's log.
+    """
+    d = Path(arm_dir)
+    records = [p for p in d.rglob("*results*.json") if p.is_file()]
+    if not records:
+        return d
+    return max(records, key=lambda p: p.name).parent
+
+
 def harness_record(arm_dir: Path) -> dict:
     """The harness's own record for one arm's run, wherever the output layout put it (issue #68, PR #80 review
     round 15).
@@ -169,13 +184,17 @@ def harness_record(arm_dir: Path) -> dict:
     `run_lm_eval` points the harness at an output directory, and the harness writes its record as
     `<output_path>/<model>/lm_eval_results_<timestamp>.json`, so an arm dir that came from the runner carries the
     record inside its model dir instead of as `results.json`. Older releases write `results.json` in that dir.
-    Both name the settings the run read under, so the reader takes the file that is there.
+    Both name the settings the run read under, so the reader takes the file the run wrote.
     """
-    candidates = [p for p in sorted(Path(arm_dir).rglob("*results*.json")) if p.is_file()]
-    if not candidates:
-        return {}
+    run = harness_run(arm_dir)
+    path = run / "results.json"
+    if not path.exists():
+        candidates = [p for p in sorted(run.rglob("*results*.json")) if p.is_file()]
+        if not candidates:
+            return {}
+        path = candidates[-1]
     try:
-        return json.loads(candidates[-1].read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return {}
 
@@ -185,10 +204,10 @@ def sample_log(arm_dir: Path, task: str) -> Path | None:
     round 15).
 
     `--log_samples` writes `samples_<task>_<timestamp>.jsonl` next to the results record, which for the runner is
-    the model dir under the output path. The newest file is the run's own log, so the same arm dir is read the
-    same way by the noise measurement and by the decision that consumes it.
+    the model dir under the output path. The log is taken from the run the record names, so the scores and the
+    settings the decision reads come from one run (issue #68, PR #80 review round 17).
     """
-    files = [p for p in sorted(Path(arm_dir).rglob(f"samples_{task}_*.jsonl")) if p.is_file()]
+    files = [p for p in sorted(harness_run(arm_dir).rglob(f"samples_{task}_*.jsonl")) if p.is_file()]
     return files[-1] if files else None
 
 
