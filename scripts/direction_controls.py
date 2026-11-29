@@ -330,10 +330,21 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
         if problem:
             raise ValueError(problem)
         control_vector = stored_vector(control_direction, wrong_layer, num_layers, control_record)
-        if (control_vector is not None and arm_vector is not None and
-                list(control_vector.shape) != list(arm_vector.shape)):
-            control_reason = (f"the control estimate is read as {control_kind} against the arm's {arm_kind}, "
-                              f"so the two sides project a different amount out of the sublayer "
+        if control_vector is not None and control_record.get("layer") is None:
+            # The run cannot call a single stored vector or a basis an estimate made at the control layer without
+            # the record naming that layer, so the side is not read against the arm (issue #66, PR #76 review
+            # round 36).
+            control_reason = ("the control estimate carries no record of the layer it was estimated at, "
+                              "so the run cannot say the control was estimated there")
+            control_vector = None
+        elif control_vector is not None and arm_vector is not None and (
+                list(control_vector.shape) != list(arm_vector.shape) or
+                int(control_vector.shape[0]) != int(arm_vector.shape[0])):
+            # The representation the run injects is what the claim compares: a rank-1 row and a rank-r basis
+            # project different amounts out of the sublayer, so they are not the same edit read with a different
+            # vector (issue #66, PR #76 review rounds 8 and 36).
+            control_reason = (f"the control estimate injects a different representation from the arm's, "
+                              f"so the two sides do not hold the same thing constant "
                               f"({list(control_vector.shape)} against {list(arm_vector.shape)})")
             control_vector = None
         else:

@@ -48,9 +48,12 @@ COMPARABLE_FIELDS = (("judge_scope", "the scope"), ("generation_budget", "the ge
                      # tensor read as a stack of one row per layer carries an estimate for every layer, while a
                      # file whose rows fit neither the recorded rank nor one row per layer cannot be read as
                      # either, so the claim reads the shape the file record named (issue #66, PR #76 review
-                     # round 19).
+                     # round 19). The claim compares the representation the run injects, not the storage format
+                     # the file was written in: a row of a per-layer stack and a separately stored rank-1 vector
+                     # inject the same representation, so their comparison is read even though the files record
+                     # different shapes (issue #66, PR #76 review round 36).
                      ("vector_shape", "the vector shape"),
-                     ("vector_kind", "the shape the file record names"))
+                     ("vector_rank", "the representation the run injects"))
 
 
 def norm_matched_random(row: torch.Tensor, seed: int = 0) -> torch.Tensor:
@@ -239,11 +242,18 @@ def check_control_layer(direction_rows: int | None, arm_layer: int, wrong_layer:
         raise ValueError(f"layer {wrong_layer} is not inside the model's {num_layers} layers")
     if direction_rows is not None and direction_rows < wrong_layer + 2:
         raise ValueError(f"the direction has {direction_rows} rows, so layer {wrong_layer} has no row")
-    if shape in ("rank1", "subspace") and recorded is not None and wrong_layer != recorded:
-        raise ValueError(f"the control estimate was made at layer {recorded}, so layer {wrong_layer} is not a "
-                         "control for it: a file read as a single vector or as a basis is read at the layer its "
-                         "record names, and reusing the arm's file at another layer reports the arm as an "
-                         "independently estimated direction")
+    if shape in ("rank1", "subspace"):
+        if recorded is None:
+            # Without the record there is no evidence of where the estimate was made, so the run cannot call this
+            # side an independent estimate at the control layer. Passing the arm's file again as the control
+            # reports the same estimate injected elsewhere (issue #66, PR #76 review round 36).
+            raise ValueError("the control estimate carries no record of the layer it was estimated at, "
+                             "so the run cannot say the control was estimated there")
+        if wrong_layer != recorded:
+            raise ValueError(f"the control estimate was made at layer {recorded}, so layer {wrong_layer} "
+                             "is not a control for it: a file read as a single vector or as a basis is read at "
+                             "the layer its record names, and reusing the arm's file at another layer reports "
+                             "the arm as an independently estimated direction")
     return wrong_layer
 
 

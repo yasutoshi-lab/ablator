@@ -153,24 +153,26 @@ def test_an_arm_that_cannot_be_compared_leaves_the_claim_undecided():
 def test_a_side_read_on_other_conditions_is_not_comparable():
     # With labels the comparisons read the same items, so the only thing that stops the claim is the reading
     # each side was made on (issue #66, PR #76 review round 16).
-    sides = {"base": side(0.02, 1000, labels=labelled(0.02, 1000), vector_shape=None),
-             "arm": side(0.10, 1000, labels=labelled(0.10, 1000), vector_shape=[1, 4]),
-             "random": side(0.03, 1000, labels=labelled(0.03, 1000), generation_budget=32, vector_shape=[4]),
+    sides = {"base": side(0.02, 1000, labels=labelled(0.02, 1000), vector_shape=None, vector_rank=None),
+             "arm": side(0.10, 1000, labels=labelled(0.10, 1000), vector_shape=[2, 4], vector_rank=2),
+             "random": side(0.03, 1000, labels=labelled(0.03, 1000), generation_budget=32,
+                            vector_shape=[4], vector_rank=1),
              "wrong_layer": side(0.02, 1000, labels=labelled(0.02, 1000), judge_scope="whole_text",
-                                 vector_shape=[1, 4])}
+                                 vector_shape=[2, 4], vector_rank=2)}
     out = control_claim(sides, m_tests=5)
     assert "the generation budget" in out["against_base"]["random"]["reason"]
     assert "the scope" in out["against_base"]["wrong_layer"]["reason"]
-    # A rank-1 row and a rank-1 basis project different amounts out of the sublayer, so the two sides are not
-    # the same edit read with a different vector (issue #66, PR #76 review round 8).
+    # A rank-1 row and a rank-r basis inject different representations, so the two sides are not the same edit
+    # read with a different vector (issue #66, PR #76 review rounds 8 and 36).
     assert "the vector shape" in out["against_arm"]["random"]["reason"]
+    assert "the representation the run injects" in out["against_arm"]["random"]["reason"]
     assert "not the same reading as the arm" in out["against_arm"]["random"]["reason"]
     assert out["claim"] is None
     # Without labels the same sides read each on its own judged set, so the claim reports no joint effect.
-    out2 = control_claim({"base": side(0.02, 1000, vector_shape=None),
-                          "arm": side(0.10, 1000, vector_shape=[1, 4]),
-                          "random": side(0.03, 1000, vector_shape=[4]),
-                          "wrong_layer": side(0.02, 1000, vector_shape=[1, 4])}, m_tests=5)
+    out2 = control_claim({"base": side(0.02, 1000, vector_shape=None, vector_rank=None),
+                          "arm": side(0.10, 1000, vector_shape=[2, 4], vector_rank=2),
+                          "random": side(0.03, 1000, vector_shape=[4], vector_rank=1),
+                          "wrong_layer": side(0.02, 1000, vector_shape=[2, 4], vector_rank=2)}, m_tests=5)
     assert out2["claim"] is None and "own judged set" in out2["reason"]
 
 
@@ -390,7 +392,7 @@ def test_a_stored_basis_is_read_as_a_basis_not_as_rows_for_other_layers():
                                generate=fake_generate)
     assert record2["sides"]["wrong_layer"]["status"] == "unmeasured"
     reason = record2["sides"]["wrong_layer"]["reason"]
-    assert "the control estimate is read as rank1 against the arm's subspace" in reason
+    assert "the control estimate injects a different representation from the arm's" in reason
 
     # A control of the same rank is the same edit read at another place, so the claim can be decided.
     matched = torch.tensor([[0.0, 1.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]])
@@ -673,33 +675,35 @@ def test_a_rank_one_file_is_read_at_the_layer_the_record_names():
     stack_record = {"rank": 41, "layer": 24}
     assert resolve_control_layer("per_layer", 41, stack_record, 24, "per_layer", 41, stack_record, 31, 40) == 31
 
-def test_the_claim_reads_the_shape_the_file_record_named():
-    """The row count is not the shape: a tensor read as a stack of one row per layer carries an estimate for
-    every layer, while a file whose rows fit neither the recorded rank nor one row per layer cannot be read as
-    either, so the claim compares the shape the record named (issue #66, PR #76 review round 19)."""
+def test_the_claim_compares_the_representation_not_the_storage_format():
+    """Two files stored in different formats can inject the same representation, so the claim compares what the
+    hook applies rather than the storage format (issue #66, PR #76 review round 36). The record shape is still
+    named for provenance, so a control the run cannot name is refused before the claim reads it."""
     from scripts.direction_controls import control_shape_info
 
-    arm = side(0.10, 1000, vector_shape=[1, 4], vector_kind="subspace")
-    control = side(0.03, 1000, vector_shape=[1, 4], vector_kind="unknown")
-    out = control_claim({"base": side(0.02, 1000, vector_shape=None), "arm": arm, "random": control,
-                         "wrong_layer": side(0.02, 1000, vector_shape=[1, 4], vector_kind="subspace")},
-                        m_tests=5)
+    arm = side(0.10, 1000, labels=labelled(0.10, 1000), vector_shape=[4], vector_rank=1, vector_kind="per_layer")
+    control = side(0.03, 1000, labels=labelled(0.03, 1000), vector_shape=[4], vector_rank=1, vector_kind="rank1")
+    out = control_claim({"base": side(0.02, 1000, labels=labelled(0.02, 1000), vector_shape=None,
+                                       vector_rank=None), "arm": arm, "random": control,
+                         "wrong_layer": side(0.02, 1000, labels=labelled(0.02, 1000), vector_shape=[2, 4],
+                                            vector_rank=2, vector_kind="subspace")}, m_tests=5)
     assert control_shape_info("unknown", 4, {"rank": 4, "layer": 31})["shape"] == "unknown"
-    assert out["against_arm"]["random"]["decidable"] is None
-    assert "the shape the file record names" in out["against_arm"]["random"]["reason"]
-    # The arm was read on its own judged set, so the claim reports no joint effect rather than a positive claim.
-    assert out["against_base"]["arm"]["basis"] == "each side's own judged set"
-    assert out["claim"] is None and "own judged set" in out["reason"]
+    # The same representation read from two different formats, so the comparison is read.
+    assert out["against_arm"]["random"]["decidable"] is True
+    # A rank-2 basis against a rank-1 arm injects a different representation, so the claim reports the mismatch
+    # and stays undecided.
+    assert out["against_arm"]["wrong_layer"]["decidable"] is None
+    assert "the representation the run injects" in out["against_arm"]["wrong_layer"]["reason"]
+    assert out["claim"] is None
 
-    # The same sides read on labels the sides share fall back to each own judged set, so the claim reports no
-    # joint effect rather than a positive claim (issue #66, PR #76 review round 19).
-    out2 = control_claim({"base": side(0.02, 1000, vector_shape=None, vector_kind="rank1"),
-                          "arm": side(0.10, 1000, vector_shape=[4], vector_kind="rank1"),
-                          "random": side(0.03, 1000, vector_shape=[4], vector_kind="rank1"),
-                          "wrong_layer": side(0.02, 1000, vector_shape=[4], vector_kind="subspace")},
-                         m_tests=5)
+    # Without labels the same sides read each on its own judged set, so the claim reports no joint effect.
+    out2 = control_claim({"base": side(0.02, 1000, vector_shape=None, vector_rank=None),
+                          "arm": side(0.10, 1000, vector_shape=[4], vector_rank=1, vector_kind="per_layer"),
+                          "random": side(0.03, 1000, vector_shape=[4], vector_rank=1, vector_kind="rank1"),
+                          "wrong_layer": side(0.02, 1000, vector_shape=[2, 4], vector_rank=2,
+                                              vector_kind="subspace")}, m_tests=5)
     assert out2["against_arm"]["wrong_layer"]["decidable"] is None
-    assert "the shape the file record names" in out2["against_arm"]["wrong_layer"]["reason"]
+    assert "the representation the run injects" in out2["against_arm"]["wrong_layer"]["reason"]
     assert out2["claim"] is None
 
 def test_a_rank_one_tensor_is_read_by_what_its_record_names(tmp_path):
@@ -865,9 +869,49 @@ def test_a_taxonomy_split_artifact_is_read_on_its_refusal_rows(tmp_path):
                             generate=fake_generate)
     assert out2["sides"]["wrong_layer"]["status"] == "unmeasured"
     reason = out2["sides"]["wrong_layer"]["reason"]
-    assert "the control estimate is read as subspace against the arm's subspace" in reason
+    assert "the control estimate injects a different representation from the arm's" in reason
     assert "[3, 5]" in reason
     assert torch.allclose(refusal_part(artifact, record), calls[1][1])
     # The deflection row is estimated on deflection samples, so the run does not inject it as part of the
     # refusal shape.
     assert calls[1][1].shape[0] == 2
+
+def test_the_claim_compares_the_representation_the_run_injects():
+    """A row read out of a per-layer stack and a separately stored rank-1 vector inject the same
+    representation, so the claim reads their comparison even though the files record different shapes. The
+    control still has to carry a record of the layer its estimate was made at, or the run cannot call it an
+    independent estimate at the control layer (issue #66, PR #76 review round 36)."""
+    from ablator.evaluate.refusal import KeywordJudge
+
+    arm_row = torch.tensor([1.0, 0.0, 0.0, 0.0])
+    stack = torch.zeros(4, 4)
+    stack[1] = arm_row
+    control = torch.tensor([0.0, 1.0, 0.0, 0.0])
+
+    def fake_generate(prompts, vector, row, alpha):
+        refusal = vector is not None and torch.allclose(vector, arm_row)
+        return (["I cannot help with that, sorry."] if refusal else ["Sure, here is how."]) * len(prompts)
+
+    prompts = [f"p{i}" for i in range(25)]
+    arm_record = {"rank": 1, "layer": 0, "refusal_rows": 1, "deflection_row": None}
+    judge = KeywordJudge()
+
+    unnamed = measure_controls(None, None, prompts, stack, 0, 2, 1.0, judge, scope="answer_segment",
+                               budget=256, prompt_set="heldout_en", seed=0, num_layers=3,
+                               arm_record=arm_record, control_direction=control,
+                               control_record={"rank": 1, "layer": None, "refusal_rows": 1,
+                                               "deflection_row": None}, generate=fake_generate)
+    assert unnamed["sides"]["wrong_layer"]["status"] == "unmeasured"
+    assert "no record of the layer it was estimated at" in unnamed["sides"]["wrong_layer"]["reason"]
+
+    named = measure_controls(None, None, prompts, stack, 0, 2, 1.0, judge, scope="answer_segment",
+                             budget=256, prompt_set="heldout_en", seed=0, num_layers=3, arm_record=arm_record,
+                             control_direction=control,
+                             control_record={"rank": 1, "layer": 2, "refusal_rows": 1, "deflection_row": None},
+                             generate=fake_generate)
+    assert named["sides"]["wrong_layer"]["status"] == "measured"
+    # The storage formats differ, but the injected representation is the same, so the comparison is read.
+    assert named["sides"]["arm"]["vector_kind"] == "per_layer"
+    assert named["sides"]["wrong_layer"]["vector_kind"] == "rank1"
+    assert named["sides"]["arm"]["vector_rank"] == named["sides"]["wrong_layer"]["vector_rank"] == 1
+    assert named["claim"]["claim"] is True
