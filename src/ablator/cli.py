@@ -1165,8 +1165,18 @@ def cmd_eval(args: argparse.Namespace) -> int:
             "prompt_set_id": heldout_sha,
             # The call that measured this section, written next to the rate. A run interrupted after this write
             # never appends the eval event that would have recorded its producer, so the section's own record is
-            # what a later report can read (issue #70, PR #95 review round 1).
-            "measured_by": {"arm": args.arm, "weights_source": weights_source},
+            # what a later report can read (issue #70, PR #95 review round 1). The position of the event list at
+            # write time says which edit was current then, and the artifact's producer is named when an artifact
+            # was loaded (issue #70, PR #95 review round 2).
+            "measured_by": {
+                "arm": args.arm,
+                "weights_source": weights_source,
+                "events_before": len(manifest.get("events", [])),
+                "artifact_arm": (next(((event.get("details") or {}).get("arm") for event in
+                                       reversed(manifest.get("events", []))
+                                       if event.get("event") in ("save", "export")), None)
+                                 if weights_source == "artifact" else None),
+            },
         }
         (eval_dir / "refusal.json").write_text(json.dumps(results["refusal"], ensure_ascii=False, indent=2), "utf-8")
 

@@ -31,7 +31,8 @@ def _event(manifest: dict, event: str, time: str, **details) -> dict:
 
 
 def _eval(manifest: dict, run_dir: Path, arm: str | None = None, time: str = "2026-11-30T01:00:00+00:00",
-          sections: tuple[str, ...] = ("refusal",), source: str = "reconstruction") -> None:
+          sections: tuple[str, ...] = ("refusal",), source: str = "reconstruction",
+          writer_position: int | None = None, artifact_arm: str | None = None) -> None:
     """The refusal record, and the event that wrote it.
 
     `cmd_evaluate` puts the edited model's result at the top level and nests only the base, so the fixture writes
@@ -40,11 +41,13 @@ def _eval(manifest: dict, run_dir: Path, arm: str | None = None, time: str = "20
     """
     eval_dir = run_dir / "eval"
     eval_dir.mkdir(parents=True, exist_ok=True)
+    record = {"arm": arm, "weights_source": source,
+              "events_before": writer_position if writer_position is not None else len(manifest["events"]),
+              "artifact_arm": artifact_arm}
     (eval_dir / "refusal.json").write_text(json.dumps({
         "scope": "answer_segment", "base": {"refusal_rate": 0.9, "judged_n": 10},
-        "refusal_rate": 0.1, "judged_n": 10}), encoding="utf-8")
-    _event(manifest, "eval", time, arm=arm, sections=sorted(sections), resumed_sections=[],
-           weights_source=source)
+        "refusal_rate": 0.1, "judged_n": 10, "measured_by": record}, ensure_ascii=False), encoding="utf-8")
+    _event(manifest, "eval", time, arm=arm, sections=sorted(sections), resumed_sections=[])
 
 
 def _run(tmp_path: Path, op: str = "removal", arm: str = "ours", behavioural: bool = True) -> Path:
@@ -508,14 +511,37 @@ def test_the_section_s_own_record_names_the_interrupted_writer(tmp_path):
     eval_dir.mkdir(parents=True)
     # Arm A's call measured the section and was interrupted before its event was appended. The section's own
     # record is the only place that names it; the later call for arm B only resumed the section.
+    # The writer's record names the call that measured it: the event list had one entry when the file was
+    # written, so the edit that was current then is arm A's.
     (eval_dir / "refusal.json").write_text(json.dumps({
         "scope": "answer_segment", "base": {"refusal_rate": 0.9, "judged_n": 10},
         "refusal_rate": 0.1, "judged_n": 10,
-        "measured_by": {"arm": "A", "weights_source": "reconstruction"}}), encoding="utf-8")
+        "measured_by": {"arm": "A", "weights_source": "reconstruction", "events_before": 1,
+                        "artifact_arm": None}}), encoding="utf-8")
     _event(manifest, "edit", "2026-11-30T00:10:00+00:00", arm="B", op="removal")
     _event(manifest, "eval", "2026-11-30T00:20:00+00:00", arm="B", sections=[],
-           resumed_sections=["refusal"], weights_source="reconstruction")
+           resumed_sections=["refusal"])
     write(run_dir, manifest)
 
     kinds = claim_types(load(run_dir), "A", load_eval_results(run_dir))
     assert kinds["necessity"]["status"] == "measured" and kinds["necessity"]["arm"] == "A"
+
+
+def test_a_named_arm_that_did_not_produce_the_loaded_artifact_is_not_measured(tmp_path):
+    """The section record names arm B as its writer, but the evaluation read the artifact arm A produced. The
+    record's arm label does not say whose weights were measured, so the rate cannot be attributed to arm B
+    (issue #70, PR #95 review round 2)."""
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="tiny", config="default")
+    update(manifest, edit={"arm": "B", "op": "removal"})
+    _event(manifest, "edit", "2026-11-30T00:00:00+00:00", arm="A", op="removal")
+    _event(manifest, "save", "2026-11-30T00:05:00+00:00", arm="A", path="artifacts", sizes={}, empty=[],
+           missing=[])
+    _event(manifest, "edit", "2026-11-30T00:10:00+00:00", arm="B", op="removal")
+    _eval(manifest, run_dir, arm="B", time="2026-11-30T00:20:00+00:00", source="artifact",
+          writer_position=4, artifact_arm="A")
+    write(run_dir, manifest)
+
+    kinds = claim_types(load(run_dir), "B", load_eval_results(run_dir))
+    assert kinds["necessity"]["status"] == "unmeasured"
+    assert "read the weights arm `A` had produced" in kinds["necessity"]["reason"]

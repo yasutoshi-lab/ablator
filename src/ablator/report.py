@@ -173,13 +173,20 @@ def _behavioural_reading(manifest: dict, evals: dict, arm_name: str | None,
     # that would have recorded its producer, so the section's own record is read first and the event is the
     # fallback for records written before that (issue #70, PR #95 review round 1). A record that names the
     # producer nowhere cannot say which measurement produced the rate it carries (issue #70, review round 7).
-    own = payload.get("measured_by") or {}
+    own = payload.get("measured_by")
     producer = _refusal_producer(manifest)
-    if not own and producer is None:
+    if own is None and producer is None:
         return None, ("no record names the call that computed the refusal section, so the record cannot say "
                       "which measurement produced the rate it carries")
-    evaluated = own.get("arm") or ((producer.get("details") or {}).get("arm") if producer else None)
-    edits = [event for event in manifest.get("events", []) if event.get("event") == "edit"]
+    events = manifest.get("events", [])
+    # The section's own record is authoritative about which call produced the rate it carries, even when that call
+    # named no arm, and the position it recorded says which edit was current when the section was written (issue
+    # #70, PR #95 review round 2).
+    writer_position = own.get("events_before") if own is not None else events.index(producer)
+    evaluated = own.get("arm") if own is not None else (producer.get("details") or {}).get("arm")
+    source = own.get("weights_source") if own is not None else (producer.get("details") or {}).get("weights_source")
+    artifact_arm = own.get("artifact_arm") if own is not None else None
+    edits = [event for event in events if event.get("event") == "edit"]
     named_arms = sorted({(event.get("details") or {}).get("arm") for event in edits} - {None})
     if evaluated is None:
         # An evaluation that named no arm is attributable only when the record holds a single edit (issue #70,
@@ -199,37 +206,35 @@ def _behavioural_reading(manifest: dict, evals: dict, arm_name: str | None,
     #
     # The order the events were appended is what the reading uses: a manifest time has second precision, so an
     # event appended after the evaluation can carry the same time as it (issue #70, review round 11).
-    events = manifest.get("events", [])
-    producer_index = events.index(producer) if producer in events else len(events)
-    edits_before = [event for event in events[:producer_index] if event.get("event") == "edit"]
-    artifacts_before = [event for event in events[:producer_index] if event.get("event") in ("save", "export")]
-    source = own.get("weights_source") or ((producer.get("details") or {}).get("weights_source")
-                                           if producer else None)
+    edits_before = [event for event in events[:writer_position] if event.get("event") == "edit"]
+    artifacts_before = [event for event in events[:writer_position] if event.get("event") in ("save", "export")]
     reported = _edit_event(manifest, arm_name, named)
     weights_arm, loaded_edit = None, None
-    if own.get("arm"):
-        # The section's own record names the call that measured it. The edit that call reconstructed from was its
-        # own record, so the reading is attributed to that call's edit and not to the edit current when a later
-        # call only resumed the section (issue #70, PR #95 review round 1).
-        loaded_edit = next((event for event in events if event.get("event") == "edit"
-                            and (event.get("details") or {}).get("arm") == own["arm"]), None)
-    elif source == "artifact" or (source is None and artifacts_before):
-        if not artifacts_before:
-            # An artifact restored or copied into a run carries no event that produced it, so the record cannot
-            # say which edit its rate measured (issue #70, review round 12).
-            return None, ("the evaluation loaded an artifact the record does not trace to a save or export event, "
-                          "so the rate cannot be attributed to an edit")
-        artifact = artifacts_before[-1]
-        producing = [event for event in edits_before if events.index(event) < events.index(artifact)]
-        loaded_edit = producing[-1] if producing else None
-        weights_arm = (artifact.get("details") or {}).get("arm") or (
-            (loaded_edit.get("details") or {}).get("arm") if loaded_edit else None)
-        if weights_arm is None and len(edits) > 1:
-            return None, ("the artifact the evaluation loaded is not tied to an edit that named an arm, so the "
-                          "rate cannot be attributed to an arm")
-    elif edits_before:
-        loaded_edit = edits_before[-1]
-        weights_arm = (loaded_edit.get("details") or {}).get("arm")
+    if source == "artifact":
+        if artifacts_before:
+            artifact = artifacts_before[-1]
+            producing = [event for event in edits_before if events.index(event) < events.index(artifact)]
+            loaded_edit = producing[-1] if producing else None
+            weights_arm = (artifact.get("details") or {}).get("arm") or (
+                (loaded_edit.get("details") or {}).get("arm") if loaded_edit else None)
+        else:
+            # An artifact restored or copied into a run carries no event that produced it. The writer's record
+            # names the producer when it could see one; without that the rate cannot be attributed to an edit
+            # (issue #70, PR #95 review round 2).
+            weights_arm = artifact_arm
+            if weights_arm is None:
+                return None, ("the evaluation loaded an artifact the record does not trace to a save or export "
+                              "event, so the rate cannot be attributed to an edit")
+            producing = [event for event in edits_before if (event.get("details") or {}).get("arm") == weights_arm]
+            loaded_edit = producing[-1] if producing else None
+    else:
+        # The evaluation reconstructed the edit that was current when it ran: the last edit event before the
+        # position the writer recorded (issue #70, PR #95 review round 2).
+        loaded_edit = edits_before[-1] if edits_before else None
+        weights_arm = (loaded_edit.get("details") or {}).get("arm") if loaded_edit else None
+    if weights_arm is None and len(edits) > 1:
+        return None, ("the weights the evaluation read are not tied to an edit that named an arm, so the rate "
+                      "cannot be attributed to an arm")
     if weights_arm is not None and arm_name is not None and weights_arm != arm_name:
         return None, (f"the evaluation read the weights arm `{weights_arm}` had produced, so the rate cannot be "
                       f"attributed to arm `{arm_name}`")
@@ -241,7 +246,7 @@ def _behavioural_reading(manifest: dict, evals: dict, arm_name: str | None,
                       "the rate cannot be attributed to it")
     # The reading has to belong to the edit it is attributed to, on both shapes: a refusal file that survived a
     # later edit on the same arm measured the weights before that edit (issue #70, review rounds 6 and 7).
-    if reported is not None and events.index(reported) > producer_index:
+    if reported is not None and events.index(reported) >= writer_position:
         return None, ("the refusal reading predates the edit it is attributed to, so it measures weights the run "
                       "did not report")
     base_side = sides.get("base")
