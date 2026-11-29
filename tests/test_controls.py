@@ -18,8 +18,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 
-from ablator.extract.controls import (check_control_layer, control_claim, norm_matched_random,  # noqa: E402
-                                      other_layer_row, stored_shape)
+from ablator.extract.controls import (EQUIVALENCE_MARGIN_PP, check_control_layer,  # noqa: E402
+                                      control_claim, norm_matched_random, other_layer_row, stored_shape)
 from scripts.direction_controls import (layer_mismatch, measure_controls, resolve_control_layer,  # noqa: E402
                                        row_count, stored_record, unnamed_shape)
 
@@ -118,6 +118,18 @@ def test_the_claim_needs_the_arm_separated_from_each_control():
     inside = side(0.021, 1000, labels=labelled(0.021, 1000), vector_shape=[4])
     out4 = control_claim(dict(sides, arm=inside), m_tests=5)
     assert out4["claim"] is False and "does not clear the corrected floor" in out4["reason"]
+
+    # A negative claim needs the sample to show the arm inside the margin. On 50 items the interval reaches past
+    # the 10 pp the record reads, so the same movement that does not clear the floor is not called no effect.
+    thin = {"base": side(0.02, 50, labels=labelled(0.02, 50), vector_shape=None, vector_rank=None),
+            "arm": side(0.04, 50, labels=labelled(0.04, 50), vector_shape=[4], vector_rank=1),
+            "random": side(0.02, 50, labels=labelled(0.02, 50), vector_shape=[4], vector_rank=1),
+            "wrong_layer": side(0.02, 50, labels=labelled(0.02, 50), vector_shape=[4], vector_rank=1)}
+    out5 = control_claim(thin, m_tests=5)
+    entry = out5["on_common"]["against_base"]["arm"]
+    assert entry["movement_pp"] == 2.0 and entry["underpowered"] is False
+    assert entry["floor_pp"] > EQUIVALENCE_MARGIN_PP and entry["equivalent"] is False
+    assert out5["claim"] is None and "cannot say the direction has no effect" in out5["reason"]
 
 
 def test_a_positive_claim_needs_the_items_both_sides_could_label():
@@ -1100,7 +1112,9 @@ def test_the_claim_is_read_on_the_items_every_side_shares_not_on_each_pair():
     assert out["common_items"] == 25
     assert out["on_common"]["against_base"]["arm"]["movement_pp"] == 0.0
     assert out["on_common"]["against_base"]["arm"]["decidable"] is False
-    assert out["claim"] is False and "items every side shares" in out["reason"]
+    # The sample that shows no movement is too small to show that there is no effect, so the record leaves the
+    # claim undecided rather than calling it a negative result.
+    assert out["claim"] is None and "cannot say the direction has no effect" in out["reason"]
 
 
 def test_the_sample_is_generated_in_bounded_batches_in_order():
@@ -1305,6 +1319,29 @@ def test_the_run_measures_the_rank_the_edit_applied(tmp_path):
     # An explicit --rank names the rank being measured when the run cannot read the manifest.
     explicit = stored_record(path, 40, 3)
     assert explicit["refusal_rows"] == 3 and explicit["selected_rank"] == 3
+
+
+def test_a_split_run_measures_the_rows_its_refusal_stage_applied(tmp_path):
+    """The manifest's top-level rank is the deflection stage's, which has no rank of its own and reads as 1, so
+    a split run measures the rows its refusal stage applied and not that single row (issue #66, PR #76 review
+    round 89)."""
+    from scripts.direction_controls import edit_rank, stored_record
+
+    run = tmp_path / "arms-seed0"
+    (run / "direction").mkdir(parents=True)
+    (run / "manifest.yaml").write_text("edit:\n  rank: 1\n  taxonomy_stages:\n  - role: refusal\n"
+                                       "    rows: [0, 3]\n  - role: deflection\n    rows: [3, 4]\n",
+                                       encoding="utf-8")
+    path = run / "direction" / "direction.safetensors"
+    written = {"rank": 3, "direction_layer_used": 24,
+               "taxonomy_split": {"enabled": True, "deflection_row": 3, "energy_breakdown_rows": 3}}
+    (path.parent / "geometry.json").write_text(json.dumps(written), encoding="utf-8")
+    assert edit_rank(path) == 3
+    record = stored_record(path, 40)
+    # The record names three refusal rows and the deflection row after them, so the file carries four.
+    assert record["rank"] == 3 and record["refusal_rows"] == 3
+    assert stored_shape(torch.zeros(4, 5), 40, record["rank"], record["refusal_rows"],
+                        record["deflection_row"]) == "subspace"
 
 
 def test_a_split_artifact_is_measured_on_the_rank_the_edit_selected(tmp_path):

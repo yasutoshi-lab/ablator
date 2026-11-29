@@ -177,13 +177,25 @@ def edit_rank(direction_path: Path) -> int | None:
 
     `cmd_edit` applies `direction[:result["rank"]]`, so the rank the edit used can be narrower than the rank the
     basis was stored at. Measuring the whole stored basis is not measuring the edit whose effect is being
-    claimed, so the run reads the rank the manifest records, and `--rank` can name it explicitly.
+    claimed, so the run reads the rank the manifest records, and `--rank` can name it explicitly. For a
+    taxonomy-split run the manifest's top-level rank is the deflection stage's, so the refusal stage's own row
+    count is what the run reads.
     """
     manifest = Path(direction_path).parent.parent / MANIFEST_NAME
     if not manifest.exists():
         return None
     record = yaml.safe_load(manifest.read_text(encoding="utf-8")) or {}
-    value = (record.get("edit") or {}).get("rank")
+    edit = record.get("edit") or {}
+    # A two-stage edit applies the refusal stage's rows, then the deflection row on top, and `result` is the
+    # deflection stage's before the manifest is written, which has no rank of its own and reads as 1. The run
+    # measures the rows the refusal stage applied, so the stage record is what names them (issue #66, PR #76
+    # review round 89).
+    for stage in edit.get("taxonomy_stages") or []:
+        if stage.get("role") != "refusal":
+            continue
+        rows = (stage.get("rows") or [None, None])[1]
+        return int(rows) if isinstance(rows, int) else None
+    value = edit.get("rank")
     return int(value) if isinstance(value, int) else None
 
 

@@ -301,7 +301,8 @@ def _compare(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: f
     only compare what each side measured on its own set, and it says which of the two it did.
     """
     entry = {"left": left.get("name") or "the left side", "right": right.get("name") or "the right side",
-             "joint_n": None, "movement_pp": None, "floor_pp": None, "decidable": None, "basis": None}
+             "joint_n": None, "movement_pp": None, "floor_pp": None, "decidable": None, "basis": None,
+             "underpowered": False}
     left_labels, right_labels = left.get("labels"), right.get("labels")
     indicators: list[tuple[int, int]] | None = None
     if left_labels is not None and right_labels is not None:
@@ -331,7 +332,10 @@ def _compare(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: f
     entry["movement_pp"] = round(movement, 2)
     entry["floor_pp"] = round(floor, 2)
     if n1 < MIN_DECIDABLE_N or n2 < MIN_DECIDABLE_N:
+        # A comparison the sample cannot decide is not a comparison that found no difference, so the record keeps
+        # the two apart (issue #66, PR #76 review round 89).
         entry["decidable"] = False
+        entry["underpowered"] = True
         entry["reason"] = (f"the comparison reads {n1} items, below the minimum of {MIN_DECIDABLE_N} the "
                            "record can decide on, so the movement is not called a difference")
         return entry
@@ -431,7 +435,9 @@ def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float =
     also clears the floor. A control that clears the floor against the base says the movement is the size of the
     vector or the place it is injected at. A control the sample cannot separate from the arm, or whose movement
     cannot be shown to be inside the margin, leaves the claim undecided: an effect just under the floor is not
-    evidence that the control had no effect.
+    evidence that the control had no effect. The same reading is what makes a negative claim: the arm's movement
+    is called no effect only when the sample shows it inside the margin, so an arm the sample is too small to
+    read leaves the claim undecided rather than false (issue #66, PR #76 review round 89).
 
     The decision is read on the items every side could label, not on the intersection each pair happens to use.
     When answer segments are missing on different sides, the pairwise intersections are different populations, so
@@ -516,9 +522,19 @@ def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float =
 
     arm_common = out["on_common"]["against_base"].get("arm") or {}
     if not arm_common.get("decidable"):
-        out["claim"] = False
-        out["reason"] = ("the arm does not clear the corrected floor on the items every side shares, so the "
-                         "movement the pairwise comparisons read is not read on the shared population")
+        arm_common["equivalent"] = equivalent(arm_common, equivalence_pp)
+        if arm_common.get("underpowered") or not arm_common["equivalent"]:
+            # The sample did not show an effect, which is not the same as showing that there is none: an arm
+            # effect the sample is too small to read stays undecided (issue #66, PR #76 review round 89).
+            out["claim"] = None
+            out["reason"] = ("the arm's movement on the items every side shares does not clear the corrected "
+                             f"floor, and its interval reaches past the {equivalence_pp} pp the record reads "
+                             "equivalence against, so the sample cannot say the direction has no effect")
+        else:
+            out["claim"] = False
+            out["reason"] = ("the arm does not clear the corrected floor on the items every side shares, and the "
+                             f"sample shows its movement inside the {equivalence_pp} pp the record reads "
+                             "equivalence against, so the record reports no effect for the direction")
         return out
 
     arm_sign = 1 if (arm_common.get("movement_pp") or 0) > 0 else -1
