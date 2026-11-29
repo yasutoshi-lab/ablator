@@ -84,6 +84,10 @@ def test_a_control_that_shows_nothing_keeps_huihui_alone(tmp_path):
                           EPS, 0.01)
     assert out["status"] == "measured" and out["energy_in_our_basis"] == 0.0
     assert "no change" in out.get("note", "")
+    # Nothing on the control side to share means huihui's whole share on this key stays undistinguished.
+    assert out["components_shared_with_huihui"] == []
+    assert out["components_only_on_huihui"] == ["component_0"]
+    assert out["family_explained_without_control"] == 1.0
 
 
 def test_without_a_control_the_saying_is_left_out(tmp_path):
@@ -95,6 +99,46 @@ def test_without_a_control_the_saying_is_left_out(tmp_path):
                           EPS, 0.01)
     assert out["status"] == "not measured"
     assert "cannot tell the edit family's change from fine-tuning in general" in out["reason"]
+
+
+def test_a_cosine_of_half_is_not_read_as_the_same_direction(tmp_path):
+    """The reading compares lines, so two top directions count as the same direction only when their cosine is
+    near one. A cosine of 0.5 keeps the control's direction as what the reading cannot distinguish
+    (issue #71)."""
+    key = "model.language_model.layers.0.q_proj.weight"
+    base = torch.zeros(HIDDEN, HIDDEN, dtype=torch.float64)
+    u = torch.tensor([0.5, 3 ** 0.5 / 2, 0.0], dtype=torch.float64)
+    write(tmp_path / "control", {key: torch.outer(u, torch.tensor([1.0, 0.0, 0.0], dtype=torch.float64))})
+    share = {"component_0": 1.0, "component_1": 0.0, "component_2": 0.0}
+    out = control_reading(key, tmp_path / "control", {key: "model.safetensors"}, base,
+                          torch.eye(HIDDEN, dtype=torch.float64)[0], share, BASIS, HIDDEN, EPS, 0.01)
+    assert out["cosine_top_direction_with_huihui_top"] == 0.5
+    assert not out["read_as_the_same_direction"]
+    assert "cannot distinguish" in out.get("cannot_distinguish", "")
+
+    # The same reading on a control direction that is the same line is not kept as an indistinguishable part.
+    write(tmp_path / "control2", {key: torch.outer(torch.eye(HIDDEN, dtype=torch.float64)[0],
+                                                  torch.tensor([1.0, 0.0, 0.0], dtype=torch.float64))})
+    out2 = control_reading(key, tmp_path / "control2", {key: "model.safetensors"}, base,
+                           torch.eye(HIDDEN, dtype=torch.float64)[0], share, BASIS, HIDDEN, EPS, 0.01)
+    assert out2["read_as_the_same_direction"]
+    assert "cannot_distinguish" not in out2
+
+
+def test_a_control_direction_is_named_on_the_residual_axis(tmp_path):
+    """An all-ones seed can sit in the control delta's null space. The direction the reading names has to be on
+    the residual axis, so a rectangular control does not fail on the dot product with huihui's direction
+    (issue #71)."""
+    key = "model.language_model.layers.0.q_proj.weight"
+    base = torch.zeros(HIDDEN, 2, dtype=torch.float64)
+    # The columns sum to zero, so the all-ones seed is annihilated and the iteration has to restart.
+    write(tmp_path / "control", {key: torch.tensor([[1.0, -1.0], [0.0, 0.0], [0.0, 0.0]], dtype=torch.float64)})
+    share = {"component_0": 1.0, "component_1": 0.0, "component_2": 0.0}
+    out = control_reading(key, tmp_path / "control", {key: "model.safetensors"}, base,
+                          torch.eye(HIDDEN, dtype=torch.float64)[1], share, BASIS, HIDDEN, EPS, 0.01)
+    assert out["status"] == "measured"
+    assert out["cosine_top_direction_with_huihui_top"] == 0.0
+    assert "cannot distinguish" in out.get("cannot_distinguish", "")
 
 
 def run_main(base_dir, huihui_dir, control_dir, direction_path, out_path):
@@ -163,3 +207,62 @@ def test_a_run_that_read_no_change_says_so(tmp_path):
     row = out["rows"][0]
     assert row["control"]["status"] == "no change"
     assert "huihui changed nothing on this tensor" in row["control"]["note"]
+
+def test_a_partial_control_comparison_says_which_part_it_read(tmp_path):
+    """huihui changed on two keys and the control carries one of them. The record names the part it could not
+    read, so a partial comparison is not reported as a complete one (issue #71)."""
+    key_a = "model.language_model.layers.0.q_proj.weight"
+    key_b = "model.language_model.layers.1.q_proj.weight"
+    base = torch.zeros(HIDDEN, HIDDEN, dtype=torch.float64)
+    # safetensors will not write two keys that share one storage.
+    write(tmp_path / "base", {key_a: base, key_b: base.clone()})
+    write(tmp_path / "huihui", {key_a: outer(0, [1.0, 0.0, 0.0]), key_b: outer(0, [1.0, 0.0, 0.0])})
+    write(tmp_path / "control", {key_a: outer(0, [0.0, 1.0, 0.0])})
+    direction = tmp_path / "direction.safetensors"
+    save_file({"direction": torch.eye(HIDDEN, dtype=torch.float64)}, direction)
+
+    out = run_main(tmp_path / "base", tmp_path / "huihui", tmp_path / "control", direction, tmp_path / "out.json")
+    control = out["control"]
+    assert control["status"] == "partially measured"
+    assert control["keys_read"] == 2 and control["keys_measured"] == 1
+    assert control["keys_not_read"] == 1
+    assert "1 of the 2 keys" in control["reason"]
+    assert "the control carries no tensor for this key" in control["reasons_for_keys_not_read"]
+    assert control["mean_share_distinguished_from_the_control"] == 0.0
+
+
+def test_a_control_that_changed_nothing_keeps_huihui_undistinguished(tmp_path):
+    """A control read on the same keys that shows no change is a measured control that distinguishes nothing,
+    so the whole share on those keys stays on the huihui side (issue #71)."""
+    key = "model.language_model.layers.0.q_proj.weight"
+    base = torch.zeros(HIDDEN, HIDDEN, dtype=torch.float64)
+    write(tmp_path / "base", {key: base})
+    write(tmp_path / "huihui", {key: outer(0, [1.0, 0.0, 0.0])})
+    write(tmp_path / "control", {key: base})
+    direction = tmp_path / "direction.safetensors"
+    save_file({"direction": torch.eye(HIDDEN, dtype=torch.float64)}, direction)
+
+    out = run_main(tmp_path / "base", tmp_path / "huihui", tmp_path / "control", direction, tmp_path / "out.json")
+    control = out["control"]
+    assert control["status"] == "no change on the control side"
+    assert "the control showed no change on any key" in control["reason"]
+    assert control["mean_share_distinguished_from_the_control"] == 1.0
+    assert out["rows"][0]["control"]["components_only_on_huihui"] == ["component_0"]
+
+
+def test_a_control_that_cannot_be_read_measured_nothing(tmp_path):
+    """huihui changed tensors and no control tensor matches those keys. The control side is named as nothing
+    read, which is not the same as a control that reads as no change (issue #71)."""
+    key = "model.language_model.layers.0.q_proj.weight"
+    base = torch.zeros(HIDDEN, HIDDEN, dtype=torch.float64)
+    write(tmp_path / "base", {key: base})
+    write(tmp_path / "huihui", {key: outer(0, [1.0, 0.0, 0.0])})
+    write(tmp_path / "control", {"model.language_model.layers.0.o_proj.weight": base})
+    direction = tmp_path / "direction.safetensors"
+    save_file({"direction": torch.eye(HIDDEN, dtype=torch.float64)}, direction)
+
+    out = run_main(tmp_path / "base", tmp_path / "huihui", tmp_path / "control", direction, tmp_path / "out.json")
+    control = out["control"]
+    assert control["status"] == "not measured"
+    assert control["keys_measured"] == 0 and control["keys_not_read"] == 1
+    assert "nothing read rather than a control that shows no change" in control["reason"]

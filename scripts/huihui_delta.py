@@ -33,9 +33,9 @@ from safetensors.torch import load_file
 
 LAYER_RE = re.compile(r"layers\.(\d+)\.(.+?)\.weight$")
 POWER_ITERS = 40
-# How far two top directions have to agree before the record calls them the same direction. Below this the
-# reading keeps the control's own direction as what it cannot distinguish, rather than a number
-# (issue #71).
+# How far two top directions have to agree, as the distance of their cosine from one, before the record calls
+# them the same direction. A control direction that is not the same direction as huihui's is kept as what the
+# reading cannot distinguish, rather than a number (issue #71).
 DISTINGUISH_EPS = 0.01
 
 
@@ -105,6 +105,12 @@ def control_reading(key: str, control_dir: Path | None, control_map: dict, base_
     out = {"status": "measured", "delta_norm": round(energy ** 0.5, 6), "per_component_energy_share": {}}
     if energy <= eps ** 2:
         out["energy_in_our_basis"] = 0.0
+        out["components_shared_with_huihui"] = []
+        out["components_only_on_huihui"] = [name for name, value in share.items() if value > 0]
+        out["components_only_on_the_control_side"] = []
+        # A control that shows nothing on this tensor distinguishes nothing there, so huihui's whole share on
+        # this key stays on the huihui side instead of counting as shared with fine-tuning in general.
+        out["family_explained_without_control"] = round(sum(v for v in share.values() if v > 0), 4)
         out["note"] = ("the control shows no change on this tensor, so huihui's reading here is not shared "
                        "with fine-tuning in general")
         return out
@@ -124,26 +130,49 @@ def control_reading(key: str, control_dir: Path | None, control_map: dict, base_
                                                   if value > 0 and share.get(name, 0.0) == 0]
     out["family_explained_without_control"] = round(sum(share[name] for name in out["components_only_on_huihui"]),
                                                     4)
-    if out["control_top_direction_in_our_basis"] > 0 and out["cosine_top_direction_with_huihui_top"] < \
-            distinguish_eps:
+    # The reading compares lines, not signs, so two top directions are the same direction only when their
+    # cosine is near one. A cosine of 0.5 is a different direction, and the record keeps it as what the reading
+    # cannot distinguish (issue #71).
+    out["read_as_the_same_direction"] = bool(out["cosine_top_direction_with_huihui_top"] >= 1 - distinguish_eps)
+    if out["control_top_direction_in_our_basis"] > 0 and not out["read_as_the_same_direction"]:
         out["cannot_distinguish"] = ("the control's top direction is inside the basis span while huihui's top "
                                     "direction is not the same line, so this reading cannot distinguish the "
                                     "family's change from fine-tuning in general")
     return out
 
 
+def _seed_outside_the_null_space(a: torch.Tensor) -> torch.Tensor | None:
+    """A unit basis vector the matrix does not annihilate, or None when the matrix itself is zero."""
+    for j in range(a.shape[1]):
+        e = torch.zeros(a.shape[1], dtype=torch.float64)
+        e[j] = 1.0
+        if float((a @ e).norm()) > 0:
+            return e
+    return None
+
+
 def top_left_direction(mat: torch.Tensor, iters: int = POWER_ITERS) -> torch.Tensor:
-    """Power iteration for the top left-singular direction of a (residual-axis, other) matrix."""
-    v = torch.ones(mat.shape[1], dtype=torch.float64) / mat.shape[1] ** 0.5
+    """Power iteration for the top left-singular direction of a (residual-axis, other) matrix.
+
+    The direction is returned on the residual axis, so its length is the size of dim 0 whatever the matrix
+    shape is. An all-ones seed can sit in the matrix's null space, so the iteration restarts from a direction
+    the matrix does not annihilate. A zero vector is named only when the matrix itself is zero (issue #71).
+    """
     a = mat.double()
+    v = torch.ones(a.shape[1], dtype=torch.float64) / a.shape[1] ** 0.5
     for _ in range(iters):
-        v = a.T @ (a @ v)
-        n = v.norm()
+        w = a.T @ (a @ v)
+        n = float(w.norm())
         if n == 0:
-            return torch.zeros(mat.shape[1], dtype=torch.float64)
-        v = v / n
+            v = _seed_outside_the_null_space(a)
+            if v is None:
+                return torch.zeros(a.shape[0], dtype=torch.float64)
+            continue
+        v = w / n
     u = a @ v
-    return u / u.norm()
+    if float(u.norm()) == 0:
+        return torch.zeros(a.shape[0], dtype=torch.float64)
+    return u / float(u.norm())
 
 
 def main() -> int:
@@ -158,7 +187,8 @@ def main() -> int:
     ap.add_argument("--out", required=True)
     ap.add_argument("--eps", type=float, default=1e-6, help="delta norm below this counts as unchanged")
     ap.add_argument("--distinguish-eps", type=float, default=DISTINGUISH_EPS,
-                    help="two top directions are read as the same direction above this cosine (issue #71)")
+                    help="two top directions are read as the same direction when their cosine is this close to "
+                         "one (issue #71)")
     args = ap.parse_args()
 
     base_dir, huihui_dir = snapshot_dir(Path(args.base)), snapshot_dir(Path(args.huihui))
@@ -276,6 +306,29 @@ def main() -> int:
     huihui_only = [c for c in measured_read if c.get("components_only_on_huihui")]
     control_side_only = [c for c in measured_read if c.get("components_only_on_the_control_side")]
     indistinguishable_text = [c for c in measured_read if c.get("cannot_distinguish")]
+    # A control key that cannot be read is not the same as a control key that reads as no change, and a run that
+    # read only part of the control is not a complete comparison (issue #71).
+    control_changed = [c for c in measured_read if not c.get("note")]
+    if control_dir is None:
+        control_status, control_reason = "not measured", (
+            "the run read no control model, so the reading cannot tell the edit family's change from "
+            "fine-tuning in general")
+    elif not changed:
+        control_status, control_reason = "nothing changed", (
+            "huihui changed nothing on the keys read, so the control side has nothing to distinguish here")
+    elif not measured_read:
+        control_status, control_reason = "not measured", (
+            "huihui changed tensors but no control tensor for those keys could be read, so this is nothing "
+            "read rather than a control that shows no change")
+    elif not control_changed:
+        control_status, control_reason = "no change on the control side", (
+            "the control showed no change on any key huihui changed, so the reading has nothing to distinguish")
+    elif len(measured_read) < len(control_read):
+        control_status, control_reason = "partially measured", (
+            f"the control was read on {len(measured_read)} of the {len(control_read)} keys huihui changed, "
+            "so this aggregate covers a part of the comparison only")
+    else:
+        control_status, control_reason = "measured", ""
 
     # One direction shared across layers: sign-align each layer's top direction to the first one read,
     # since the power iteration fixes only the line, not its sign. A shared direction is what the kernel
@@ -322,14 +375,14 @@ def main() -> int:
             "control_model": args.control,
             "distinguish_eps": args.distinguish_eps,
             # A run that read a control but found no change on it has nothing to distinguish, which is not the
-            # same as a run that read no control at all (issue #71).
-            "status": ("measured" if measured_read else
-                       ("nothing changed" if not changed and control_dir is not None else "not measured")),
-            "reason": ("" if measured_read else
-                       ("the control changed nothing on the tensors read, so the reading has nothing to "
-                        "distinguish here" if control_dir is not None else
-                        "the run read no control model, so the reading cannot tell the edit family's change "
-                        "from fine-tuning in general")),
+            # same as a run that read no control at all, and a control whose keys cannot be read is not the
+            # same as a control that reads as no change (issue #71).
+            "status": control_status,
+            "reason": control_reason,
+            "keys_read": len(control_read),
+            "keys_measured": len(measured_read),
+            "keys_not_read": len(control_read) - len(measured_read),
+            "reasons_for_keys_not_read": sorted({c["reason"] for c in control_read if c.get("reason")}),
             "keys_read_as_fine_tuning_in_general": len(shared_only),
             "keys_with_a_part_only_on_huihui": len(huihui_only),
             "keys_with_a_direction_only_on_the_control_side": len(control_side_only),
@@ -385,7 +438,8 @@ def main() -> int:
     if ft["cosine_of_shared_direction_with_our_first_basis"] is None:
         print("no shared direction to read: nothing changed")
     control = summary["control"]
-    print("control:", control["control_model"] or "none named", "- measured on", len(measured_read), "keys")
+    print("control:", control["control_model"] or "none named", f"- read on {len(control_read)} keys, "
+          f"measured on {len(measured_read)}, not read on {control['keys_not_read']}")
     print(f"  fine-tuning in general (shared with the control): {len(shared_only)} keys; a part only on "
           f"huihui: {len(huihui_only)} keys; mean distinguished share "
           f"{control['mean_share_distinguished_from_the_control']:.4f}")
