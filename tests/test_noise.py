@@ -1440,3 +1440,74 @@ def test_an_unstamped_log_names_the_task_it_scored_whole(tmp_path):
     (d / "samples_bbh_cot_fewshot_0.jsonl").write_text(
         json.dumps({"doc_id": 0, "exact_match": True}) + "\n", encoding="utf-8")
     assert sample_log(d, "bbh_cot_fewshot") == d / "samples_bbh_cot_fewshot_0.jsonl"
+
+
+def test_an_unstamped_record_still_reads_the_log_its_dir_holds(tmp_path):
+    """A record written as `results.json` names no instant, so its directory is the run. An unstamped log there is
+    read first, and when the dir holds only a stamped log that is the run's log: the older layout was readable
+    before, and a run that names no instant cannot require its files to name one
+    (issue #68, PR #80 review round 22)."""
+    from ablator.evaluate.capability import HARNESS_FIELDS, per_item_scores, sample_log
+
+    d = tmp_path / "arm"
+    d.mkdir()
+    (d / "results.json").write_text(json.dumps({"args": {"model": "hf",
+                                          "gen_kwargs": {"max_new_tokens": 256}}}), encoding="utf-8")
+    stamped = d / "samples_gsm8k_20261129_0200.jsonl"
+    stamped.write_text(json.dumps({"doc_id": 0, "exact_match": True, "filter": "flexible-extract"}) + "\n",
+                       encoding="utf-8")
+    assert sample_log(d, "gsm8k") == stamped
+    assert per_item_scores(d, "gsm8k", *HARNESS_FIELDS["gsm8k"]) == {0: True}
+
+    # The run's own unstamped log is read before a stamped file that sits in the same dir.
+    own = d / "samples_gsm8k.jsonl"
+    own.write_text(json.dumps({"doc_id": 0, "exact_match": False, "filter": "flexible-extract"}) + "\n",
+                   encoding="utf-8")
+    assert sample_log(d, "gsm8k") == own
+
+
+def test_the_loading_settings_are_part_of_the_identity_the_repeat_is_read_under(tmp_path):
+    """Two runs can read the same checkpoint loaded differently: `dtype`, quantization or a revision changes the
+    weights and the numerical execution, so their difference is a changed condition, not the harness's noise
+    (issue #68, PR #80 review round 22)."""
+    from scripts.null_repeat import identity_mismatch
+    from ablator.evaluate.capability import harness_settings
+
+    left = {"model": "Qwen", "model_backend": "hf", "model_loading": {"dtype": "bfloat16"}, "seed": 0,
+            "generation_budget": 256, "greedy": True, "decoding": {"do_sample": False}}
+    assert identity_mismatch(left, dict(left, model_loading={"dtype": "float16"}))[0].startswith(
+        "model_loading")
+    # A record that names no loading settings cannot be called compatible with one that does.
+    assert "only one of the two records" in identity_mismatch(left, dict(left, model_loading=None))[0]
+    # Both layouts name the same loading settings, so the same reading is compared either way.
+    from_string = harness_settings({"args": {"model": "hf", "model_args": "pretrained=Qwen,dtype=bfloat16",
+                                             "gen_kwargs": {"max_new_tokens": 256}}})
+    from_dict = harness_settings({"config": {"model": "hf", "model_args": {"pretrained": "Qwen",
+                                                                            "dtype": "bfloat16"},
+                                             "gen_kwargs": {"max_new_tokens": 256}}})
+    assert from_string["model_loading"] == from_dict["model_loading"] == {"dtype": "bfloat16"}
+    assert from_string["model"] == from_dict["model"] == "Qwen"
+    # A run that loaded the checkpoint with nothing else named names no loading setting.
+    assert harness_settings({"args": {"model": "hf", "model_args": "pretrained=Qwen",
+                                     "gen_kwargs": {"max_new_tokens": 256}}})["model_loading"] is None
+
+
+def test_the_newest_run_is_chosen_by_the_instant_not_by_the_text(tmp_path):
+    """The two stamp shapes do not order the same as text, so a run stamped `20261129_0200` sorts after an older
+    `2026-12-01T00-00-00`. The instant is what decides which record and which log are the run's
+    (issue #68, PR #80 review round 22)."""
+    from ablator.evaluate.capability import harness_run, sample_log, stamp_order
+
+    out = tmp_path / "out"
+    older = out / "m"
+    newer = out / "m2"
+    older.mkdir(parents=True)
+    newer.mkdir(parents=True)
+    (older / "lm_eval_results_20261129_0200.json").write_text(json.dumps({"args": {}}), encoding="utf-8")
+    (older / "samples_gsm8k_20261129_0200.jsonl").write_text(
+        json.dumps({"doc_id": 0, "exact_match": True, "filter": "flexible-extract"}) + "\n", encoding="utf-8")
+    (newer / "lm_eval_results_2026-12-01T00-00-00.json").write_text(json.dumps({"args": {}}), encoding="utf-8")
+    assert stamp_order("20261129_0200") < stamp_order("2026-12-01T00-00-00")
+    assert harness_run(out) == newer / "lm_eval_results_2026-12-01T00-00-00.json"
+    # The older run's log is not the newest run's log.
+    assert sample_log(out, "gsm8k") is None

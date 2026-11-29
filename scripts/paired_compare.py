@@ -76,7 +76,10 @@ def run_conditions(args, budget: int | None, tasks: list[str] | None = None,
                   # The backend the harness ran through is part of the identity the record names, and the arm's
                   # own record names it, so the consumer has to name it too; otherwise a repeat measured on the
                   # same backend is rejected as not established (issue #68, PR #80 review round 14).
-                  "model_backend": identity.get("model_backend"), "set": set_name, "tasks": tasks,
+                  "model_backend": identity.get("model_backend"),
+                  # What the arm loaded the checkpoint with is part of the identity the record names
+                  # (issue #68, PR #80 review round 22).
+                  "model_loading": identity.get("model_loading"), "set": set_name, "tasks": tasks,
                   "seed": pick("seed", getattr(args, "seed", None)),
                   "generation_budget": pick("generation_budget", budget),
                   "generation_batch_size": pick("generation_batch_size", getattr(args, "batch_size", None)),

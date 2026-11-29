@@ -48,8 +48,8 @@ SCOPES = ("answer_segment", "whole_text")
 LABEL_FIELDS = {"answer_segment": "label_answer_segment", "whole_text": "label_whole_text"}
 
 
-IDENTITY_FIELDS = ("model", "model_backend", "seed", "generation_budget", "generation_batch_size", "greedy",
-                   "decoding")
+IDENTITY_FIELDS = ("model", "model_backend", "model_loading", "seed", "generation_budget",
+                   "generation_batch_size", "greedy", "decoding")
 
 
 def identity_mismatch(first: dict, second: dict) -> list[str]:

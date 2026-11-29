@@ -182,7 +182,7 @@ def harness_run(arm_dir: Path) -> Path | None:
         return None
     stamped = [p for p in records if file_stamp(p.name)]
     if stamped:
-        return max(stamped, key=lambda p: (file_stamp(p.name), str(p)))
+        return max(stamped, key=lambda p: (stamp_order(file_stamp(p.name)), str(p)))
     return max(records, key=str)
 
 
@@ -201,6 +201,15 @@ def file_stamp(name: str) -> str:
         if STAMP_RE.match(part):
             return "_".join(parts[index:])
     return ""
+
+
+def stamp_order(stamp: str) -> str:
+    """The stamp read as an instant, so both shapes order chronologically (issue #68, PR #80 review round 22).
+
+    As text, `20261129_0200` sorts after `2026-12-01T00-00-00` even though it is older. Keeping only the digits
+    lines the date and the time up in order for both shapes.
+    """
+    return re.sub(r"\D", "", stamp)
 
 
 def sample_logs(arm_dir: Path, task: str) -> list[Path]:
@@ -267,6 +276,12 @@ def sample_log(arm_dir: Path, task: str) -> Path | None:
     if not files:
         return None
     stamp = file_stamp(record.name)
+    if not stamp:
+        # An unstamped record names no instant, so the dir it sits in is the run. Its own unstamped log is read
+        # first, and a stamped log in that dir is read only when nothing unstamped is there
+        # (issue #68, PR #80 review round 22).
+        unstamped = [p for p in files if not file_stamp(p.name)]
+        return unstamped[-1] if unstamped else files[-1]
     same_run = [p for p in files if file_stamp(p.name) == stamp]
     return same_run[-1] if same_run else None
 
@@ -384,7 +399,18 @@ def harness_settings(record: dict) -> dict:
     # (issue #68, PR #80 review round 20).
     seeds = [source.get(field) for field in ("seed", "random_seed", "torch_seed", "numpy_seed")]
     seed = next((value for value in seeds if value is not None), None)
-    return {"model": checkpoint, "model_backend": source.get("model"), "seed": seed,
+    # What the run loaded the checkpoint with is part of the measurement: `dtype`, quantization or a revision
+    # changes the weights the harness read, so two runs on the same checkpoint loaded differently are not one
+    # measurement read twice (issue #68, PR #80 review round 22).
+    if isinstance(raw, dict):
+        parts = dict(raw)
+    else:
+        parts = {key: value for key, value in (item.split("=", 1) for item in str(raw or "").split(",")
+                                               if "=" in item)}
+    # A record that names no loading settings names none, so an empty dict is not called a condition the run
+    # named. What is recorded has to be recorded by both sides to be compared (issue #68, PR #80 review round 22).
+    loading = {key: value for key, value in sorted(parts.items()) if key != "pretrained"} or None
+    return {"model": checkpoint, "model_backend": source.get("model"), "model_loading": loading, "seed": seed,
             "generation_budget": gen.get("max_new_tokens"),
             "generation_batch_size": source.get("batch_size"),
             "greedy": gen.get("do_sample") in (None, False),

@@ -33,7 +33,7 @@ from ..evaluate.stats import two_proportion_floor
 SCOPE_NAMES = {"segment": "answer_segment", "whole": "whole_text"}
 # What a null repeat has to share with the run that reads it. A field the record does not name is not compared,
 # so a record that names nothing cannot be called compatible with a run that names conditions.
-CONDITION_FIELDS = ("model", "model_backend", "set", "tasks", "seed", "generation_budget",
+CONDITION_FIELDS = ("model", "model_backend", "model_loading", "set", "tasks", "seed", "generation_budget",
                     "generation_batch_size", "greedy", "judge", "decoding")
 # Two counts that turn into the same number of percentage points can land on different floats depending on the
 # order the multiply and the divide take (issue #68, PR #80 review round 11). The comparison keeps a tolerance of
@@ -137,8 +137,9 @@ def task_repeat(task: str, first: dict[int, bool], second: dict[int, bool],
 def conditions_mismatch(record: dict[str, Any], run: dict[str, Any]) -> list[str]:
     """What the record's repeat was not read under, against the run that reads it (issue #68).
 
-    A noise floor is a property of the harness that produced it, including the backend it ran through. A repeat
-    measured on another model, set, seed, budget, batch, decoding or judge cannot stand in for this run's noise,
+    A noise floor is a property of the harness that produced it, including the backend it ran through and what it
+    loaded the checkpoint with. A repeat measured on another model, set, seed, budget, batch, decoding or judge
+    cannot stand in for this run's noise,
     so the run reads it as unmeasured and names the field that disagreed. A field the record leaves out is not a
     field the run can call compatible, so a record that names nothing, or a run that names no conditions, cannot
     establish compatibility and is read as
