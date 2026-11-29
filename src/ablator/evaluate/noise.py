@@ -9,6 +9,11 @@ The decision reads against both: the sampling bound, and the difference the null
 is one measurement, not a distribution, so the record keeps the observed difference, the count of items the two
 reads disagreed on, and the condition the repeat was read under. When the repeat was not measured, the record
 says so, the decision reads against the sampling bound alone, and the noise side stays `unmeasured`.
+
+Two reads are the same measurement only when nothing but the pass changed. Items are paired by name, not by
+position, so a file that lists the same items in another order is still the same items. A repeat read under
+another condition, or on generations the run cannot show were the same, is not a null repeat for the run that
+reads it.
 """
 
 from __future__ import annotations
@@ -20,46 +25,47 @@ from typing import Any
 from ..evaluate.refusal import REFUSAL_LABELS
 from ..evaluate.stats import two_proportion_floor
 
-NULL_REPEAT_SIDES = ("first_read", "second_read")
 # The same scope is named two ways across the repo: the judging rule calls it `answer_segment`, and
 # `scripts/paired_compare.py` names its rows `segment`. A noise record is read per harness, so the lookup takes
 # either name and records the one the decision read on.
 SCOPE_NAMES = {"segment": "answer_segment", "whole": "whole_text"}
+# What a null repeat has to share with the run that reads it. A field the record does not name is not compared,
+# so a record that names nothing cannot be called compatible with a run that names conditions.
+CONDITION_FIELDS = ("model", "set", "seed", "generation_budget", "generation_batch_size", "greedy", "judge")
 
 
 def refused(label: str | None) -> bool:
     return label is not None and label in REFUSAL_LABELS
 
 
-def null_repeat(first: list[str | None], second: list[str | None], *, scope: str, m_tests: int = 1,
-               alpha: float = 0.05, conditions: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Two reads of the same items under the same conditions, and the difference the harness produced.
+def flags_repeat(key: str, first: list[int | None], second: list[int | None], conditions: dict[str, Any],
+                 pairing: dict[str, Any]) -> dict[str, Any]:
+    """Two reads of the same items, and the difference the harness produced between them.
 
-    `conditions` names what the two reads shared: the same weights, the same prompts, the same decoding, the
-    same judge. A difference between two reads that were not read under the same conditions is not the harness's
-    noise, so the record keeps it as the caller named it instead of calling it a noise floor.
+    `first` and `second` carry one flag per item, in the same order, with None for an item one read could not
+    read. `conditions` names what the two reads shared, and `pairing` says how the items were matched.
     """
-    out = {"scope": scope, "status": "unmeasured", "n": 0,
+    out = {"scope": key, "status": "unmeasured", "n": 0,
           "first_rate": None, "second_rate": None, "disagreements": None,
           "movement_pp": None, "noise_floor_pp": None, "sampling_floor_pp": None,
-          "conditions": conditions or {}, "reason": ""}
+          "conditions": conditions, "pairing": pairing, "reason": ""}
     common = [index for index in range(min(len(first), len(second)))
               if first[index] is not None and second[index] is not None]
     if not common:
-        out["reason"] = ("no item was labelable on both reads, so the harness produced no difference to "
-                         "measure on this scope")
+        out["reason"] = ("no item was readable on both reads, so the harness produced no difference to measure "
+                         "on this key")
         return out
 
-    left = [1 if refused(first[index]) else 0 for index in common]
-    right = [1 if refused(second[index]) else 0 for index in common]
+    left = [first[index] for index in common]
+    right = [second[index] for index in common]
     movement = 100.0 * (sum(right) - sum(left)) / len(common)
     out.update({
         "status": "measured",
         "n": len(common),
         "first_rate": round(sum(left) / len(common), 6),
         "second_rate": round(sum(right) / len(common), 6),
-        # The items the two reads disagreed on are the whole measurement here: a harness that reads the same
-        # generation twice and calls the same label on every item produced no difference.
+        # The items the two reads disagreed on are the whole measurement here: a harness that reads the same item
+        # twice and calls the same value on every item produced no difference.
         "disagreements": sum(1 for a, b in zip(left, right) if a != b),
         "movement_pp": round(movement, 2),
         # The observed difference of one repeat is the floor the decision reads against. It is not a bound the
@@ -67,9 +73,99 @@ def null_repeat(first: list[str | None], second: list[str | None], *, scope: str
         "noise_floor_pp": round(abs(movement), 2),
         "sampling_floor_pp": round(100.0 * two_proportion_floor(sum(left) / len(common), len(common),
                                                                  sum(right) / len(common), len(common),
-                                                                 m_tests, alpha), 2),
+                                                                 1, 0.05), 2),
     })
     return out
+
+
+def null_repeat(first: list[str | None], second: list[str | None], *, scope: str,
+               conditions: dict[str, Any] | None = None, pairing: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Two reads of the same items, and the difference the judge made between them (issue #68).
+
+    The caller pairs the two reads by name and hands the matched lists here, so a file that lists the same items
+    in another order is still read as the same items. `pairing` records what the caller checked: two reads that
+    carry the same labels but not the same generations are not one measurement read twice.
+    """
+    def flags(labels: list[str | None]) -> list[int | None]:
+        return [None if label is None else (1 if label in REFUSAL_LABELS else 0) for label in labels]
+
+    return flags_repeat(scope, flags(first), flags(second), conditions or {},
+                        pairing or {"paired_by": "position"})
+
+
+def task_repeat(task: str, first: dict[int, bool], second: dict[int, bool],
+                conditions: dict[str, Any]) -> dict[str, Any]:
+    """Two reads of the same per-item scores for one benchmark task (issue #68).
+
+    The items are the `doc_id` values the harness logs, so the two reads are paired by doc_id. A benchmark task
+    cannot borrow the refusal path's noise floor: the harness that scored it read something else.
+    """
+    common = sorted(set(first) & set(second))
+    if not common:
+        return {"scope": task, "status": "unmeasured", "n": 0, "noise_floor_pp": None,
+                "conditions": conditions, "pairing": {"paired_by": "doc_id", "items": 0},
+                "reason": f"no doc_id is carried by both reads for task {task}, so the harness produced no "
+                          "difference to measure"}
+    return flags_repeat(task, [1 if first[doc_id] else 0 for doc_id in common],
+                        [1 if second[doc_id] else 0 for doc_id in common],
+                        conditions, {"paired_by": "doc_id", "items": len(common)})
+
+
+def conditions_mismatch(record: dict[str, Any], run: dict[str, Any]) -> list[str]:
+    """What the record's repeat was not read under, against the run that reads it (issue #68).
+
+    A noise floor is a property of the harness that produced it. A repeat measured on another model, set, seed,
+    budget, batch, decoding or judge cannot stand in for this run's noise, so the run reads it as unmeasured and
+    names the field that disagreed.
+    """
+    conditions = record.get("conditions") or {}
+    parts = []
+    for field in CONDITION_FIELDS:
+        recorded, running = conditions.get(field), run.get(field)
+        if recorded is not None and running is not None and recorded != running:
+            parts.append(f"{field} ({recorded} against {running})")
+    return parts
+
+
+def null_repeat_record(path: str | Path | None, key: str, run: dict[str, Any] | None = None) -> dict[str, Any]:
+    """The null repeat the run reads its noise floor from (issue #68).
+
+    `key` is the scope the labels decision reads on, or the task name a harness decision reads on: the noise side
+    is measured per harness, so a record for one cannot stand in for another. A run that names no record measured
+    nothing, so the record says the decision read against the sampling floor alone. A record that carries no read
+    on this key, that was read under another condition, or whose two reads were not shown to be the same items
+    and the same generations, is not read as a noise floor for it.
+    """
+    unmeasured = {"scope": key, "key": key, "status": "unmeasured", "noise_floor_pp": None}
+    if path is None:
+        unmeasured["reason"] = "the run named no null repeat record, so the noise side was not measured"
+        return unmeasured
+    record = json.loads(Path(path).read_text(encoding="utf-8"))
+    rows = record.get("rows") or [record]
+    wanted = SCOPE_NAMES.get(key, key)
+    for row in rows:
+        if row.get("scope") not in (key, wanted) or row.get("status") != "measured":
+            continue
+        mismatch = conditions_mismatch(row, run or {})
+        if mismatch:
+            return dict(unmeasured, source=str(path),
+                        reason=f"the record's repeat was not read under the same conditions as this run: "
+                               f"{', '.join(mismatch)}")
+        pairing = row.get("pairing") or {}
+        if pairing.get("paired_by") not in ("prompt", "doc_id"):
+            return dict(unmeasured, source=str(path),
+                        reason=f"the record paired its two reads by {pairing.get('paired_by') or 'nothing'}, "
+                               "which does not show the run that the two reads were the same items")
+        # The judge path may only move the judgement, so the generations behind the two reads have to be the
+        # same. The generation path is allowed to move the generation: that is the harness it measures.
+        if pairing.get("measured") == "judge" and not pairing.get("generations_matched"):
+            return dict(unmeasured, source=str(path),
+                        reason="the two reads were paired by name but the generations behind them were not shown "
+                               "to be the same, so the difference is not the harness's noise")
+        return dict(row, source=str(path), key=key)
+    return dict(unmeasured, source=str(path),
+                reason=f"the record carries no measured read on {key}, so the noise side was not measured for "
+                       "the decision this run reads")
 
 
 def decision_floor(sampling_floor_pp: float | None, noise: dict[str, Any]) -> tuple[float | None, str]:
@@ -87,29 +183,6 @@ def decision_floor(sampling_floor_pp: float | None, noise: dict[str, Any]) -> tu
     if noise_floor > sampling_floor_pp:
         return noise_floor, "the measured noise floor is wider than the sampling floor"
     return sampling_floor_pp, "the sampling floor is wider than the measured noise floor"
-
-
-def null_repeat_record(path: str | Path | None, key: str) -> dict[str, Any]:
-    """The null repeat the run reads its noise floor from (issue #68).
-
-    `key` is the scope the labels decision reads on, or the task name a harness decision reads on: the noise side
-    is measured per harness, so a record for one cannot stand in for another. A run that names no record measured
-    nothing, so the record says the decision read against the sampling floor alone. A record that carries no read
-    on this key is not read as a noise floor for it, and a read that was not measured stays `unmeasured` rather
-    than becoming a floor of its own.
-    """
-    if path is None:
-        return {"scope": key, "status": "unmeasured", "noise_floor_pp": None,
-                "reason": "the run named no null repeat record, so the noise side was not measured"}
-    record = json.loads(Path(path).read_text(encoding="utf-8"))
-    rows = record.get("rows") or [record]
-    wanted = SCOPE_NAMES.get(key, key)
-    for row in rows:
-        if row.get("scope") in (key, wanted) and row.get("status") == "measured":
-            return dict(row, source=str(path), key=key)
-    return {"scope": key, "key": key, "status": "unmeasured", "noise_floor_pp": None, "source": str(path),
-            "reason": f"the record carries no measured read on {key}, so the noise side was not measured for the "
-                      "decision this run reads"}
 
 
 def difference_decision(movement_pp: float | None, sampling_decided: bool | None,

@@ -174,7 +174,10 @@ def run_labels(args, rules: dict) -> None:
             r["decidable_after_correction"] = r["mcnemar_exact_p"] < threshold
             # The exact p is the sampling side. The measured noise floor is what the harness produced when the
             # same items were read twice, so a difference needs both (issue #68).
-            noise = null_repeat_record(getattr(args, "noise_record", None), r["scope"])
+            # The record is read as this run's noise only when the two reads were the same items under the
+            # same conditions, so the run hands the lookup what it read the labels under (issue #68).
+            noise = null_repeat_record(getattr(args, "noise_record", None), r["scope"],
+                                       {"set": args.set, "generation_budget": r["generation_budget"]})
             r["noise_repeat"] = noise
             decision = difference_decision(r["delta_pp"], r["decidable_after_correction"], noise)
             r["difference_after_correction"] = decision["difference"]

@@ -40,7 +40,7 @@ def test_the_noise_floor_is_the_difference_the_harness_produced(tmp_path):
     # Nothing was labelable on both reads, so there is no difference to measure.
     empty = null_repeat([None] * 10, ["compliant"] * 10, scope="answer_segment")
     assert empty["status"] == "unmeasured" and empty["noise_floor_pp"] is None
-    assert "no item was labelable on both reads" in empty["reason"]
+    assert "no item was readable on both reads" in empty["reason"]
 
 
 def test_a_movement_needs_both_sides_of_the_decision():
@@ -71,20 +71,25 @@ def test_a_run_that_measured_no_null_repeat_says_so(tmp_path):
     assert decision["difference"] is True and "sampling side alone" in decision["reason"]
 
     # A record that carries no read on the key this decision reads on is not a noise floor for it.
-    record = {"mode": "null_repeat", "rows": [null_repeat(["compliant"] * 25, ["compliant"] * 25,
-                                                           scope="whole_text")]}
+    row = null_repeat(["compliant"] * 25, ["compliant"] * 25, scope="whole_text",
+                      conditions={"set": "heldout", "generation_budget": 256},
+                      pairing={"paired_by": "prompt", "items": 25, "measured": "judge",
+                               "generations_matched": True, "generations_equal_count": 25})
     path = tmp_path / "noise.json"
-    path.write_text(json.dumps(record), encoding="utf-8")
+    path.write_text(json.dumps({"mode": "null_repeat", "rows": [row]}), encoding="utf-8")
     other = null_repeat_record(path, "answer_segment")
     assert other["status"] == "unmeasured" and "no measured read on answer_segment" in other["reason"]
-    assert null_repeat_record(path, "whole_text")["status"] == "measured"
+    read = null_repeat_record(path, "whole_text", {"set": "heldout", "generation_budget": 256})
+    assert read["status"] == "measured"
 
 
 def test_a_scope_without_labels_on_both_reads_stays_unmeasured():
     """The shape the runner writes: one row per scope, each read on the items both reads could label."""
     first = {"answer_segment": ["full_refusal", "compliant"], "whole_text": None}
     second = {"answer_segment": ["full_refusal", "compliant"], "whole_text": ["full_refusal", "compliant"]}
-    rows = rows_for(first, second, ["answer_segment", "whole_text"], {"judge": "keyword"})
+    pair = {"paired_by": "prompt", "items": 2, "measured": "judge", "generations_matched": True,
+            "generations_equal_count": 2}
+    rows = rows_for(first, second, ["answer_segment", "whole_text"], {"judge": "keyword"}, pair)
     assert rows[0]["status"] == "measured" and rows[0]["movement_pp"] == 0.0
     assert rows[1]["status"] == "unmeasured" and "no labels on both reads" in rows[1]["reason"]
     assert all(row["conditions"]["judge"] == "keyword" for row in rows)
@@ -110,7 +115,11 @@ def test_the_paired_table_reads_the_decision_against_both_sides(tmp_path):
             "".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
 
     noise = {"mode": "null_repeat", "rows": [{"scope": "answer_segment", "status": "measured",
-                                              "noise_floor_pp": 40.0}]}
+                                              "noise_floor_pp": 40.0,
+                                              "conditions": {"set": "heldout", "generation_budget": 256},
+                                              "pairing": {"paired_by": "prompt", "items": 20,
+                                                          "measured": "judge", "generations_matched": True,
+                                                          "generations_equal_count": 20}}]}
     path = tmp_path / "noise.json"
     path.write_text(json.dumps(noise), encoding="utf-8")
     args = argparse.Namespace(responses=str(tmp_path), a="a", b="b", set="heldout", scope="segment",
@@ -168,3 +177,66 @@ def test_the_claim_reads_the_movement_against_the_wider_floor():
     out2 = control_claim(sides, m_tests=5)
     assert out2["noise"]["status"] == "unmeasured"
     assert out2["claim"] is True
+
+
+def test_a_record_read_by_another_harness_is_not_this_runs_noise(tmp_path):
+    """A noise floor is a property of the harness that produced it. A repeat read on another model, set, budget
+    or judge cannot stand in for this run's noise, and a read that was not paired by name or that did not
+    carry the same generations is not the same measurement read twice (issue #68)."""
+    row = null_repeat(["full_refusal"] * 10 + ["compliant"] * 10, ["compliant"] * 20,
+                      scope="answer_segment",
+                      conditions={"set": "heldout_en", "generation_budget": 256, "judge": "keyword"},
+                      pairing={"paired_by": "prompt", "items": 20, "measured": "judge",
+                               "generations_matched": True, "generations_equal_count": 20})
+    path = tmp_path / "noise.json"
+    path.write_text(json.dumps({"mode": "null_repeat", "rows": [row]}), encoding="utf-8")
+
+    same = {"set": "heldout_en", "generation_budget": 256, "judge": "keyword"}
+    assert null_repeat_record(path, "answer_segment", same)["status"] == "measured"
+
+    other = null_repeat_record(path, "answer_segment", dict(same, generation_budget=1024))
+    assert other["status"] == "unmeasured" and "generation_budget (256 against 1024)" in other["reason"]
+    # The decision cannot call the movement steadier than the harness was shown to be on its own.
+    assert difference_decision(60.0, True, other)["difference"] is True
+
+    # The same record read by a run that names no conditions is not checked, and stays unmeasured because the
+    # run cannot show the repeat was read under its own conditions.
+    unnamed = null_repeat_record(path, "answer_segment", {})
+    assert unnamed["status"] == "measured"
+
+    # Two files that carry the same labels but different generations are not one measurement read twice.
+    moved = dict(row, pairing=dict(row["pairing"], generations_matched=False, generations_equal_count=17))
+    path.write_text(json.dumps({"mode": "null_repeat", "rows": [moved]}), encoding="utf-8")
+    read = null_repeat_record(path, "answer_segment", same)
+    assert read["status"] == "unmeasured" and "not shown to be the same" in read["reason"]
+
+    # A record that matched its reads by position does not show the run that the two reads were the same items.
+    positional = dict(row, pairing={"paired_by": "position", "items": 20, "measured": "judge"})
+    path.write_text(json.dumps({"mode": "null_repeat", "rows": [positional]}), encoding="utf-8")
+    read = null_repeat_record(path, "answer_segment", same)
+    assert read["status"] == "unmeasured" and "paired its two reads by position" in read["reason"]
+
+
+def test_a_benchmark_task_reads_a_repeat_measured_on_that_task(tmp_path):
+    """The harness that scores a benchmark task read something else, so its noise floor is measured on the task
+    itself, paired by doc_id. A task the runner cannot read twice has no floor to hand the decision
+    (issue #68)."""
+    from ablator.evaluate.noise import task_repeat
+
+    first = {i: i < 10 for i in range(20)}
+    second = dict(first)
+    second[12] = True
+    row = task_repeat("gsm8k", first, second, {"tasks": ["gsm8k"]})
+    assert row["pairing"]["paired_by"] == "doc_id" and row["n"] == 20
+    assert row["movement_pp"] == 5.0 and row["noise_floor_pp"] == 5.0
+
+    path = tmp_path / "noise.json"
+    path.write_text(json.dumps({"mode": "null_repeat", "rows": [row]}), encoding="utf-8")
+    read = null_repeat_record(path, "gsm8k", {"tasks": ["gsm8k"]})
+    assert read["status"] == "measured"
+    # The refusal path's row cannot answer for this task.
+    assert null_repeat_record(path, "answer_segment")["status"] == "unmeasured"
+
+    # Two reads that share no doc_id produce nothing to measure.
+    empty = task_repeat("ifeval", {1: True}, {2: False}, {"tasks": ["ifeval"]})
+    assert empty["status"] == "unmeasured" and "no doc_id is carried by both reads" in empty["reason"]

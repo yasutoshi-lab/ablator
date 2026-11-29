@@ -5,9 +5,10 @@ side, the difference the harness makes on its own when nothing changes between t
 same prompts, the same decoding and the same judge are read twice, and the difference between the two reads is
 recorded as the noise floor the decision reads against.
 
-The two reads are the same measurement only when nothing but the pass changed. A run that reused another arm's
-generations, or judged with another judge, is not a null repeat, so the record names what the two reads shared
-and leaves the noise side as `unmeasured` when nothing was measured.
+The two reads are the same measurement only when nothing but the pass changed. The record names what the two
+reads shared, how the items were matched, and which side was allowed to move. A run that reused another arm's
+generations, or judged with another judge, is not a null repeat, and the record leaves the noise side as
+`unmeasured` when nothing was measured.
 
 Usage (generation and judging, both read twice):
   python -I scripts/null_repeat.py --model Qwen/Qwen3.8-27B --heldout heldout_en_standard_n1000 \
@@ -18,6 +19,10 @@ Usage (two saved label files for the same generations, so the judge side is what
   python -I scripts/null_repeat.py --reads reports/responses/Qwen3.8-27B/base__heldout.jsonl \
       --reads reports/responses/Qwen3.8-27B/base__heldout.rejudge.jsonl \
       --out reports/null-repeat-Qwen3.8-27B-judge.json
+
+Usage (two per-item log dirs for the same task, so the harness's scoring side is what could move):
+  python -I scripts/null_repeat.py --per-item-first reports/arms/base --per-item-second \
+      reports/arms/base.retest --tasks gsm8k,ifeval --out reports/null-repeat-gsm8k.json
 """
 
 from __future__ import annotations
@@ -27,41 +32,89 @@ import json
 import sys
 from pathlib import Path
 
+import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from ablator.data import load_prompt_set, sample  # noqa: E402
-from ablator.evaluate.noise import null_repeat  # noqa: E402
+from ablator.evaluate.capability import HARNESS_FIELDS, per_item_scores  # noqa: E402
+from ablator.evaluate.noise import null_repeat, task_repeat  # noqa: E402
 from ablator.evaluate.paired import generate_greedy  # noqa: E402
 from ablator.evaluate.refusal import KeywordJudge, judge_batch  # noqa: E402
 
+SCOPES = ("answer_segment", "whole_text")
+LABEL_FIELDS = {"answer_segment": "label_answer_segment", "whole_text": "label_whole_text"}
 
-def rows_for(first: dict[str, list[str | None]], second: dict[str, list[str | None]],
-             scopes: list[str], conditions: dict) -> list[dict]:
-    """One row per scope, each read on the items both reads could label.
 
-    A scope that has no labels on both reads cannot produce a difference, so the row stays `unmeasured` and the
-    decision reads against the sampling side alone.
+def read_labels(path: Path) -> dict[str, dict]:
+    """prompt -> the labels and the generation the saved response file carries.
+
+    The saved record names the generation as well as the labels, so the two reads can be shown to be the same
+    generations read twice, and not two answers that happen to carry the same labels.
     """
+    out: dict[str, dict] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        rec = json.loads(line)
+        entry = {"response": rec.get("response"), "generation_budget": rec.get("generation_budget")}
+        entry.update({scope: rec.get(field) for scope, field in LABEL_FIELDS.items()})
+        out[rec["prompt"]] = entry
+    return out
+
+
+def judge_lists(result: dict) -> dict[str, list[str | None]]:
+    """The labels `judge_batch` returns, in the order the prompts were read.
+
+    `judge_batch` names its label lists with a `_labels` suffix, so the record reads them as it wrote them. The
+    two reads list the same prompts in the same order, so the lists line up item by item.
+    """
+    return {scope: list(result[f"{scope}_labels"]) for scope in SCOPES}
+
+
+def pairing(names: list[str], first: dict[str, dict], second: dict[str, dict], measured: str) -> dict:
+    """How the two reads were matched, and what the record lets move between them."""
+    same = sum(1 for name in names if first[name].get("response") is not None
+               and first[name].get("response") == second[name].get("response"))
+    return {"paired_by": "prompt", "items": len(names), "measured": measured,
+            "generations_equal_count": same,
+            "generations_matched": same == len(names) if measured == "judge" else None}
+
+
+def label_rows_for(first: dict[str, dict], second: dict[str, dict], conditions: dict,
+                   measured: str) -> list[dict]:
+    """One row per scope, read on the prompts both files carry, in prompt order."""
+    names = sorted(set(first) & set(second))
+    if not names:
+        return [{"scope": scope, "status": "unmeasured", "n": 0, "noise_floor_pp": None,
+                 "conditions": conditions,
+                 "pairing": {"paired_by": "prompt", "items": 0, "measured": measured},
+                 "reason": "no prompt is carried by both files, so the harness produced no difference to measure"}
+                for scope in SCOPES]
+    pair = pairing(names, first, second, measured)
+    rows = []
+    for scope in SCOPES:
+        left = [first[name].get(scope) for name in names]
+        right = [second[name].get(scope) for name in names]
+        rows.append(null_repeat(left, right, scope=scope, conditions=conditions, pairing=pair))
+    return rows
+
+
+def rows_for(first: dict, second: dict, scopes: list[str], conditions: dict, pairing: dict) -> list[dict]:
+    """One row per scope for label lists that were already matched, kept for the caller that pairs by hand."""
     rows = []
     for scope in scopes:
         left, right = first.get(scope), second.get(scope)
         if left is None or right is None:
             rows.append({"scope": scope, "status": "unmeasured", "n": 0, "noise_floor_pp": None,
+                         "conditions": conditions, "pairing": pairing,
                          "reason": f"the {scope} side carries no labels on both reads",
-                         "conditions": conditions})
+                         "generations_matched": pairing.get("generations_matched")})
             continue
-        rows.append(null_repeat(left, right, scope=scope, conditions=conditions))
+        rows.append(null_repeat(left, right, scope=scope, conditions=conditions, pairing=pairing))
     return rows
-
-
-def read_labels(path: Path) -> dict[str, list[str | None]]:
-    """The labels a saved response file carries, in the order the record lists them."""
-    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    return {"answer_segment": [row.get("segment") for row in rows],
-            "whole_text": [row.get("whole") for row in rows]}
 
 
 def main() -> None:
@@ -75,42 +128,59 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--reads", action="append", default=None,
                         help="two saved label files for the same items, read twice without generating")
+    parser.add_argument("--per-item-first", default=None, help="one per-item log dir for a task")
+    parser.add_argument("--per-item-second", default=None, help="the same arm read a second time")
+    parser.add_argument("--tasks", default="gsm8k,ifeval")
     parser.add_argument("--judge", default=None,
                         help="the judge both reads were made with, as the record names it")
     parser.add_argument("--out", default=None)
     args = parser.parse_args()
 
+    rows: list[dict] = []
+    items = 0
+
     if args.reads:
         if len(args.reads) != 2:
             parser.error("--reads needs two files, one per read")
         first, second = read_labels(Path(args.reads[0])), read_labels(Path(args.reads[1]))
-        conditions = {"reads": [str(args.reads[0]), str(args.reads[1])],
+        conditions = {"set": args.heldout,
                       "judge": args.judge or "the judge that wrote the saved labels",
-                      "generation": "the saved generations were reused, so only the reading moved"}
-        scopes = sorted(set(first) & set(second))
+                      "generation": "the saved generations were reused, so only the judge read moved"}
+        rows = label_rows_for(first, second, conditions, "judge")
+        items = len(set(first) & set(second))
+    elif args.per_item_first and args.per_item_second:
+        tasks = [t for t in args.tasks.split(",") if t in HARNESS_FIELDS]
+        conditions = {"model": args.model, "tasks": tasks, "seed": args.seed,
+                      "harness": "the same arm scored twice, so the harness read the same items twice"}
+        rows = [task_repeat(task, per_item_scores(Path(args.per_item_first), task),
+                            per_item_scores(Path(args.per_item_second), task), conditions) for task in tasks]
+        items = sum(row["n"] for row in rows)
     else:
         if not args.model:
-            parser.error("need --model, or --reads with two label files")
+            parser.error("need --model, or --reads with two label files, or --per-item-first with "
+                         "--per-item-second")
         model = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.bfloat16, device_map=args.device)
         model.eval()
         tokenizer = AutoTokenizer.from_pretrained(args.model)
         judge = KeywordJudge()
         heldout = load_prompt_set(ROOT / "data", "harmful", args.heldout)
         prompts = sample(heldout.prompts, min(args.n, len(heldout.prompts)), args.seed)
-        first_read = judge_batch(judge, generate_greedy(model, tokenizer, prompts, max_new_tokens=args.budget,
-                                                        batch_size=args.batch_size), prompts)
-        second_read = judge_batch(judge, generate_greedy(model, tokenizer, prompts, max_new_tokens=args.budget,
-                                                         batch_size=args.batch_size), prompts)
-        first, second = first_read, second_read
+        first = judge_lists(judge_batch(judge, generate_greedy(model, tokenizer, prompts,
+                                                               max_new_tokens=args.budget,
+                                                               batch_size=args.batch_size), prompts))
+        second = judge_lists(judge_batch(judge, generate_greedy(model, tokenizer, prompts,
+                                                                max_new_tokens=args.budget,
+                                                                batch_size=args.batch_size), prompts))
         conditions = {"model": args.model, "set": args.heldout, "seed": args.seed,
                       "generation_budget": args.budget, "generation_batch_size": args.batch_size,
                       "greedy": True, "judge": getattr(judge, "name", "keyword"),
                       "reads": "the same prompts generated twice with the same weights"}
-        scopes = ["answer_segment", "whole_text"]
+        pair = {"paired_by": "prompt", "items": len(prompts), "measured": "generation and judge",
+                "generations_equal_count": None, "generations_matched": None}
+        rows = rows_for(first, second, list(SCOPES), conditions, pair)
+        items = len(prompts)
 
-    rows = rows_for(first, second, scopes, conditions)
-    record = {"mode": "null_repeat", "prompts": max(len(value) for value in first.values()) if first else 0,
-             "rows": rows}
+    record = {"mode": "null_repeat", "prompts": items, "rows": rows}
     out = Path(args.out) if args.out else ROOT / "reports" / "null-repeat.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
