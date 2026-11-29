@@ -180,6 +180,8 @@ def main() -> None:
     parser.add_argument("--tasks", default="gsm8k,ifeval")
     parser.add_argument("--judge", default=None,
                         help="the judge both reads were made with, as the record names it")
+    parser.add_argument("--greedy", action="store_true", default=None,
+                        help="the decoding the saved generations were produced under, as the record names it")
     parser.add_argument("--out", default=None)
     args = parser.parse_args()
 
@@ -190,9 +192,15 @@ def main() -> None:
         if len(args.reads) != 2:
             parser.error("--reads needs two files, one per read")
         first, second = read_labels(Path(args.reads[0])), read_labels(Path(args.reads[1]))
-        conditions = {"set": args.heldout,
+        # A saved label file names no run, so the identity is what the caller names on the command line. A
+        # condition the record does not name is not established, and a consumer that names it cannot read the
+        # repeat as its own noise (issue #68, PR #80 review round 12).
+        conditions = {"model": args.model, "set": args.heldout, "seed": args.seed,
+                      "generation_batch_size": args.batch_size, "greedy": args.greedy,
                       "judge": args.judge or "the judge that wrote the saved labels",
-                      "generation": "the saved generations were reused, so only the judge read moved"}
+                      "generation": "the saved generations were reused, so only the judge read moved",
+                      "identity_source": "named by the caller; the saved files carry no run record"}
+        conditions = {key: value for key, value in conditions.items() if value is not None}
         rows = label_rows_for(first, second, conditions, "judge")
         items = len(set(first) & set(second))
     elif args.per_item_first and args.per_item_second:
@@ -223,8 +231,11 @@ def main() -> None:
                                                            "measured": "scoring"}, "reason": reason}
                     for task in tasks]
         else:
-                rows = [task_repeat(task, per_item_scores(first_dir, task),
-                                    per_item_scores(second_dir, task), conditions) for task in tasks]
+                # The same field and filter the decision reads, so the noise is measured on the metric the
+                # comparison consumes (issue #68, PR #80 review round 12).
+                rows = [task_repeat(task, per_item_scores(first_dir, task, *HARNESS_FIELDS[task]),
+                                    per_item_scores(second_dir, task, *HARNESS_FIELDS[task]), conditions)
+                        for task in tasks]
         items = sum(row["n"] for row in rows)
     else:
         if not args.model:

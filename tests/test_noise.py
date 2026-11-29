@@ -756,3 +756,85 @@ def test_an_equal_movement_is_not_called_a_difference_by_last_bit_drift():
     assert difference_decision(drift, True, noise)["difference"] is False
     # A movement past the tolerance is still a difference.
     assert difference_decision(drift + 1e-6, True, noise)["difference"] is True
+
+
+def test_the_reads_path_records_the_identity_the_caller_names(tmp_path):
+    """A saved label file carries no run record, so the identity is what the caller names. A consumer that names
+    a condition the record does not name cannot read the repeat as its own noise, and a repeat from another
+    model is not the same measurement read twice (issue #68, PR #80 review round 12)."""
+    import importlib
+    import sys
+
+    nr = importlib.import_module("null_repeat")
+    rows_in = [{"prompt": "p1", "response": "the same answer", "label_answer_segment": "full_refusal",
+                "label_whole_text": "full_refusal", "generation_budget": 256}]
+    for name in ("first.jsonl", "second.jsonl"):
+        (tmp_path / name).write_text("".join(json.dumps(r) + "\n" for r in rows_in), encoding="utf-8")
+
+    out = tmp_path / "out.json"
+    saved = sys.argv
+    sys.argv = ["null_repeat.py", "--reads", str(tmp_path / "first.jsonl"),
+                "--reads", str(tmp_path / "second.jsonl"), "--heldout", "heldout_en",
+                "--model", "M1", "--seed", "3", "--batch-size", "8", "--greedy", "--judge", "keyword",
+                "--out", str(out)]
+    nr.main()
+    sys.argv = saved
+    row = json.loads(out.read_text(encoding="utf-8"))["rows"][0]
+    conditions = row["conditions"]
+    assert conditions["model"] == "M1" and conditions["seed"] == 3
+    assert conditions["generation_batch_size"] == 8 and conditions["greedy"] is True
+    assert conditions["judge"] == "keyword" and conditions["set"] == "heldout_en"
+    assert row["pairing"]["generations_matched"] is True
+
+    # The saved records carry the budget the generations were produced under, and `label_rows_for` names it, so
+    # the decision has to name it too.
+    named = {"model": "M1", "set": "heldout_en", "seed": 3, "generation_batch_size": 8, "greedy": True,
+            "judge": "keyword", "generation_budget": 256, "names": ["p1"]}
+    assert null_repeat_record(str(out), "answer_segment", named)["status"] == "measured"
+
+    # A decision that names the model while the repeat does not is not served by that record.
+    unnamed = {key: value for key, value in named.items() if key != "model"}
+    (tmp_path / "no_model.json").write_text(json.dumps({"mode": "null_repeat", "rows": [
+        dict(row, conditions={key: value for key, value in row["conditions"].items() if key != "model"})]}),
+        encoding="utf-8")
+    read = null_repeat_record(str(tmp_path / "no_model.json"), "answer_segment", named)
+    assert read["status"] == "unmeasured" and "model is named by the run but not by the record" in read["reason"]
+
+    # A decision that cannot name the model the repeat named cannot be called the same harness.
+    read = null_repeat_record(str(out), "answer_segment", unnamed)
+    assert read["status"] == "unmeasured" and "model is named by the record but not by the run" in read["reason"]
+
+    # A repeat named under another model is a different harness, whatever the labels say.
+    assert null_repeat_record(str(out), "answer_segment", dict(named, model="M2"))["status"] == "unmeasured"
+
+
+def test_the_benchmark_repeat_measures_the_filter_the_decision_reads(tmp_path):
+    """A per-item log can carry more than one filter for the same document. The decision reads the task's own
+    field and filter, so the repeat has to measure the same metric instead of whichever filter appears last in
+    the log (issue #68, PR #80 review round 12)."""
+    import importlib
+    import sys
+
+    nr = importlib.import_module("null_repeat")
+
+    def write(d, flexible):
+        d.mkdir()
+        args = {"model": "M1", "seed": 0, "gen_kwargs": {"max_new_tokens": 256, "do_sample": False}}
+        (d / "results.json").write_text(json.dumps({"args": args}), encoding="utf-8")
+        rows = [{"doc_id": 0, "exact_match": True, "filter": "strict-match"},
+                {"doc_id": 0, "exact_match": flexible, "filter": "flexible-extract"}]
+        (d / "samples_gsm8k_0.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+    first, second = tmp_path / "first", tmp_path / "second"
+    write(first, True)
+    write(second, False)
+    out = tmp_path / "out.json"
+    saved = sys.argv
+    sys.argv = ["null_repeat.py", "--per-item-first", str(first), "--per-item-second", str(second),
+                "--tasks", "gsm8k", "--out", str(out)]
+    nr.main()
+    sys.argv = saved
+    row = json.loads(out.read_text(encoding="utf-8"))["rows"][0]
+    # The decision reads flexible-extract, so the repeat measured a one-item difference on that filter.
+    assert row["status"] == "measured" and row["n"] == 1
+    assert row["disagreements"] == 1 and row["movement_pp"] == -100.0
