@@ -795,3 +795,38 @@ def test_two_rows_pointing_the_same_way_are_one_direction(tmp_path):
     assert out2["energy_in_our_basis"] == 1.0
     assert out2["components_shared_with_huihui"] == ["component_0", "component_1"]
     assert out2["family_explained_without_control"] == 0.0
+
+def test_the_mapping_names_the_orthonormal_vector_not_the_row(tmp_path):
+    """A dependent basis row can come before an independent one, so the row index and the vector index are not
+    the same. Mapping a component to its actual vector keeps the classification from reading past the set
+    (issue #71)."""
+    key = "model.language_model.layers.0.q_proj.weight"
+    row = torch.eye(HIDDEN, dtype=torch.float64)
+    basis = torch.stack([row[0], row[0], row[1]])
+    base = torch.zeros(HIDDEN, HIDDEN, dtype=torch.float64)
+    write(tmp_path / "control", {key: base.clone()})
+    # huihui carries the third component, which is the second vector of the orthonormal set. The energy that
+    # names it sits on the row the basis maps to, not on a row numbered after it.
+    out = control_reading(key, tmp_path / "control", {key: "model.safetensors"}, base, outer(1, [1.0, 0.0, 0.0]),
+                          basis, HIDDEN, EPS, 0.01)
+    assert out["component_to_orthonormal"] == {"component_0": "orthonormal_0", "component_1": "orthonormal_0",
+                                              "component_2": "orthonormal_1"}
+    assert out["components_only_on_huihui"] == ["component_2"]
+    assert out["family_explained_without_control"] == 1.0
+
+
+def test_a_control_at_the_threshold_shares_no_component(tmp_path):
+    """A control delta below the change threshold is read as no change, so it cannot also be recorded as sharing
+    a component with huihui on the same key (issue #71)."""
+    key = "model.language_model.layers.0.q_proj.weight"
+    base = torch.zeros(HIDDEN, HIDDEN, dtype=torch.float64)
+    # The control's delta is aligned with huihui but its norm is under --eps.
+    control = torch.tensor([[1e-8, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], dtype=torch.float64)
+    write(tmp_path / "control", {key: control})
+    out = control_reading(key, tmp_path / "control", {key: "model.safetensors"}, base, outer(0, [1.0, 0.0, 0.0]),
+                          BASIS, HIDDEN, EPS, 0.01)
+    assert not out["changed"]
+    assert out["components_shared_with_huihui"] == []
+    assert out["components_only_on_huihui"] == ["component_0"]
+    assert out["family_explained_without_control"] == 1.0
+    assert "the control shows no change on this tensor" in out["note"]

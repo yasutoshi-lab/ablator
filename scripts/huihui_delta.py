@@ -112,9 +112,11 @@ def orthonormal_basis(basis: torch.Tensor) -> tuple[list[torch.Tensor], list[int
         n = float(v.norm())
         if n > NUMERICAL_ZERO_SHARE:
             vectors.append(v / n)
-            origin.append(i)
+            # The mapping names the vector, not the row: a dependent row can come before an independent one, so
+            # the two index spaces are not the same size (issue #71).
+            origin.append(len(vectors) - 1)
         else:
-            origin.append(origin[i - 1] if origin else i)
+            origin.append(origin[i - 1] if origin else 0)
     return vectors, origin
 
 
@@ -165,16 +167,17 @@ def control_reading(key: str, control_dir: Path | None, control_map: dict, base_
         orth = [float((v @ matrix).pow(2).sum()) / e for v in vectors]
         return raw, orth
 
-    cshare, corth = shares(mat)
+    # The record rounds the norm, so the change test keeps the unrounded energy: an aggregate that read the
+    # rounded value could count a row named as no change as a change (issue #71). A delta at or below the
+    # threshold reads as zero for the classification as well, so the record cannot say the control showed no
+    # change while still sharing a component with it.
+    changed = energy > eps ** 2
+    cshare, corth = shares(mat) if changed else ({name: 0.0 for name in names}, [0.0] * len(vectors))
     hshare, horth = shares(huihui_mat) if huihui_mat is not None else (
         {name: 0.0 for name in names}, [0.0] * len(vectors))
 
     out = {"status": "measured", "delta_norm": round(energy ** 0.5, 6)}
-    # The record rounds the norm, so the change test keeps the unrounded energy: an aggregate that read the
-    # rounded value could count a row named as no change as a change (issue #71). Only the record rounds the
-    # shares; the classification reads them before rounding, so a component the record would show as 0 is still
-    # known to be a component.
-    out["changed"] = energy > eps ** 2
+    out["changed"] = changed
     out["per_component_energy_share"] = {name: round(value, 4) for name, value in cshare.items()}
     out["energy_in_our_basis"] = round(sum(corth), 4)
     out["component_to_orthonormal"] = {name: f"orthonormal_{j}" for name, j in zip(names, origin)}
