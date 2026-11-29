@@ -71,7 +71,11 @@ def run_conditions(args, budget: int | None, tasks: list[str] | None = None,
     def pick(field, flag_value):
         return flag_value if flag_value is not None else identity.get(field)
 
-    conditions = {"model": pick("model", getattr(args, "model", None)), "set": set_name, "tasks": tasks,
+    conditions = {"model": pick("model", getattr(args, "model", None)),
+                  # The backend the harness ran through is part of the identity the record names, and the arm's
+                  # own record names it, so the consumer has to name it too; otherwise a repeat measured on the
+                  # same backend is rejected as not established (issue #68, PR #80 review round 14).
+                  "model_backend": identity.get("model_backend"), "set": set_name, "tasks": tasks,
                   "seed": pick("seed", getattr(args, "seed", None)),
                   "generation_budget": pick("generation_budget", budget),
                   "generation_batch_size": pick("generation_batch_size", getattr(args, "batch_size", None)),
@@ -132,7 +136,12 @@ def run_labels(args, rules: dict) -> None:
     """
     d = Path(args.responses)
     la, lb = _load_labels(d / f"{args.a}__{args.set}.jsonl"), _load_labels(d / f"{args.b}__{args.set}.jsonl")
-    common = sorted(set(la) & set(lb))
+    # The order the file lists the generations is the order the harness read them, and batched generation groups
+    # the prompts as they arrive, so that order is part of the measurement. The statistical test is read on the
+    # sorted items so its resample stays reproducible, and the generation order is kept separately for the noise
+    # lookup, which is the side that has to see how the prompts were batched (issue #68, PR #80 review round 14).
+    read_order = [k for k in la if k in lb]
+    common = sorted(read_order)
     if not common:
         raise SystemExit(f"no prompts shared by {args.a} and {args.b} under {d}")
     scopes = ["whole", "segment"] if args.scope == "both" else [args.scope]
@@ -169,6 +178,8 @@ def run_labels(args, rules: dict) -> None:
             # scopes judge different sets, so a row cannot be matched against a record for another scope
             # (issue #68, PR #80 review round 6).
             "_names": judged,
+            # The same items in the order this run read them, kept for the noise lookup.
+            "_read_order": [k for k in read_order if k in set(judged)],
             "answer_segment_missing": segment_missing,
             "generation_budget": sorted(budgets) if len(budgets) > 1 else (sorted(budgets)[0] if budgets else None),
             f"{args.a}_refused": sum(1 for k in judged if refused(la[k])),
@@ -202,7 +213,7 @@ def run_labels(args, rules: dict) -> None:
             # PR #80 review round 3). A field the run cannot name is not called compatible.
             noise = null_repeat_record(getattr(args, "noise_record", None), r["scope"],
                                        dict(run_conditions(args, r["generation_budget"], set_name=args.set),
-                                            names=r.get("_names")))
+                                            names=r.get("_read_order") or r.get("_names")))
             r["noise_repeat"] = noise
             decision = difference_decision(r["delta_pp"], r["decidable_after_correction"], noise)
             r["difference_after_correction"] = decision["difference"]
@@ -210,6 +221,7 @@ def run_labels(args, rules: dict) -> None:
             r["floor_decided_by"] = decision["reason"]
             # The names are what the decision read, not a number the table reports.
             r.pop("_names", None)
+            r.pop("_read_order", None)
         print(json.dumps(r, ensure_ascii=False), flush=True)
     out = Path(args.out) if args.out else Path("reports") / f"paired-labels-{args.a}-{args.b}.json"
     out.parent.mkdir(parents=True, exist_ok=True)

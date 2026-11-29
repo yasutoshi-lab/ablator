@@ -114,7 +114,10 @@ def label_rows_for(first: dict[str, dict], second: dict[str, dict], conditions: 
     record names it. A pair of files whose budgets differ is not one measurement read twice, and a pair that
     names no budget cannot be read as compatible with a run that names one.
     """
-    names = sorted(set(first) & set(second))
+    # The order the first read lists the generations is the order they were produced in, and batched generation
+    # groups prompts as they arrive, so the record keeps that order for a consumer that reads on it
+    # (issue #68, PR #80 review round 14).
+    names = [name for name in first if name in second]
     if not names:
         return [{"scope": scope, "status": "unmeasured", "n": 0, "noise_floor_pp": None,
                  "conditions": conditions,

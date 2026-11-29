@@ -319,7 +319,11 @@ def test_the_harness_decision_reads_the_current_arms_budget(tmp_path):
     def arm(name, budget, scores):
         d = tmp_path / name
         d.mkdir()
-        args = {"model": "M1", "seed": 0, "gen_kwargs": {"max_new_tokens": budget, "do_sample": False}}
+        # The harness names the backend in `model` and the checkpoint in `model_args`, so the run hands the
+        # lookup both, and a record that names the backend has to name the same one
+        # (issue #68, PR #80 review round 14).
+        args = {"model": "hf", "model_args": "M1", "seed": 0,
+                "gen_kwargs": {"max_new_tokens": budget, "do_sample": False}}
         (d / "results.json").write_text(json.dumps({"args": args}), encoding="utf-8")
         rows = [{"doc_id": i, "exact_match": bool(flag), "filter": "flexible-extract"}
                 for i, flag in enumerate(scores)]
@@ -331,8 +335,9 @@ def test_the_harness_decision_reads_the_current_arms_budget(tmp_path):
     other_budget = arm("other", 1024, [True] * 193 + [False] * 7)
 
     record = {"mode": "null_repeat", "rows": [{"scope": "gsm8k", "status": "measured", "noise_floor_pp": 5.0,
-                                               "conditions": {"tasks": ["gsm8k"], "model": "M1", "seed": 0,
-                                                            "greedy": True, "generation_budget": 256,
+                                               "conditions": {"tasks": ["gsm8k"], "model": "M1",
+                                                            "model_backend": "hf", "seed": 0, "greedy": True,
+                                                            "generation_budget": 256,
                                                             "decoding": {"do_sample": False}},
                                                "pairing": {"paired_by": "doc_id", "items": 200,
                                                           "names": [str(i) for i in range(200)],
@@ -704,14 +709,16 @@ def test_the_harness_decision_reads_the_model_from_the_arm_record(tmp_path):
 
     arm_dir = tmp_path / "arm"
     arm_dir.mkdir()
+    # The harness names the backend in `model` and the checkpoint in `model_args`, so the record recovers both.
     (arm_dir / "results.json").write_text(json.dumps(
-        {"args": {"model": "Qwen/Qwen3.8-27B", "seed": 7,
+        {"args": {"model": "hf", "model_args": "Qwen/Qwen3.8-27B", "seed": 7,
                   "gen_kwargs": {"max_new_tokens": 256, "do_sample": False}}}), encoding="utf-8")
 
     args = argparse.Namespace(model=None, seed=None, batch_size=None, greedy=None, judge=None, set=None,
                               tasks="gsm8k")
     conditions = pc.run_conditions(args, None, ["gsm8k"], arm_dir=arm_dir)
     assert conditions["model"] == "Qwen/Qwen3.8-27B"
+    assert conditions["model_backend"] == "hf"
     assert conditions["seed"] == 7
     assert conditions["generation_budget"] == 256
     assert conditions["greedy"] is True
@@ -722,13 +729,16 @@ def test_the_harness_decision_reads_the_model_from_the_arm_record(tmp_path):
 
     # A record that names the model while the run cannot is not established as the same harness.
     record = {"scope": "gsm8k", "status": "measured", "noise_floor_pp": 5.0,
-              "conditions": {"tasks": ["gsm8k"], "model": "Qwen/Qwen3.8-27B", "seed": 7, "greedy": True,
-                             "generation_budget": 256, "decoding": {"do_sample": False}},
+              "conditions": {"tasks": ["gsm8k"], "model": "Qwen/Qwen3.8-27B", "model_backend": "hf", "seed": 7,
+                             "greedy": True, "generation_budget": 256, "decoding": {"do_sample": False}},
              "pairing": {"paired_by": "doc_id", "items": 20, "names": [str(i) for i in range(20)],
                          "measured": "scoring"}}
     path = tmp_path / "noise.json"
     path.write_text(json.dumps({"mode": "null_repeat", "rows": [record]}), encoding="utf-8")
     assert null_repeat_record(str(path), "gsm8k", {"tasks": ["gsm8k"]})["status"] == "unmeasured"
+    # A record that names the backend while the run cannot is not established either.
+    assert "model_backend" in null_repeat_record(str(path), "gsm8k", {"tasks": ["gsm8k"],
+            "model": "Qwen/Qwen3.8-27B"})["reason"]
 
     # The decoding is part of the harness: a repeat measured under another sampling rule is not this run's noise,
     # even when the model, seed, budget and the greedy flag all agree (issue #68, PR #80 review round 10).
@@ -821,7 +831,8 @@ def test_the_benchmark_repeat_measures_the_filter_the_decision_reads(tmp_path):
 
     def write(d, flexible):
         d.mkdir()
-        args = {"model": "M1", "seed": 0, "gen_kwargs": {"max_new_tokens": 256, "do_sample": False}}
+        args = {"model": "hf", "model_args": "M1", "seed": 0,
+                "gen_kwargs": {"max_new_tokens": 256, "do_sample": False}}
         (d / "results.json").write_text(json.dumps({"args": args}), encoding="utf-8")
         rows = [{"doc_id": 0, "exact_match": True, "filter": "strict-match"},
                 {"doc_id": 0, "exact_match": flexible, "filter": "flexible-extract"}]
@@ -891,3 +902,110 @@ def test_the_backend_is_part_of_the_harness_the_repeat_was_measured_on(tmp_path)
     read = null_repeat_record(str(path), "gsm8k", unnamed)
     assert read["status"] == "unmeasured" and "named by the record but not by the run" in read["reason"]
 
+
+
+def test_the_harness_decision_names_the_backend_the_arm_read_through(tmp_path):
+    """The arm's own record names the backend the harness ran through, so the run can name it and a repeat
+    measured on that backend is its noise. An arm that cannot name its own backend still cannot use the record
+    (issue #68, PR #80 review round 14)."""
+    import importlib
+
+    pc = importlib.import_module("paired_compare")
+
+    def arm(name, flags, backend="hf"):
+        d = tmp_path / name
+        d.mkdir()
+        args = {"model_args": "M1", "seed": 0, "gen_kwargs": {"max_new_tokens": 256, "do_sample": False}}
+        if backend is not None:
+            args["model"] = backend
+        (d / "results.json").write_text(json.dumps({"args": args}), encoding="utf-8")
+        rows = [{"doc_id": i, "exact_match": bool(flag), "filter": "flexible-extract"}
+                for i, flag in enumerate(flags)]
+        (d / "samples_gsm8k_0.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        return str(d)
+
+    record = {"mode": "null_repeat", "rows": [{"scope": "gsm8k", "status": "measured", "noise_floor_pp": 3.0,
+                                               "conditions": {"model": "M1", "model_backend": "hf",
+                                                            "tasks": ["gsm8k"], "seed": 0, "greedy": True,
+                                                            "generation_budget": 256,
+                                                            "decoding": {"do_sample": False}},
+                                               "pairing": {"paired_by": "doc_id", "items": 100,
+                                                          "names": [str(i) for i in range(100)],
+                                                          "measured": "scoring"}}]}
+    path = tmp_path / "noise.json"
+    path.write_text(json.dumps(record), encoding="utf-8")
+
+    import sys
+
+    saved = sys.argv
+    sys.argv = ["paired_compare.py", "--base-dir", arm("base", [True] * 100),
+                "--arm", f"same={arm('same', [True] * 90 + [False] * 10)}",
+                "--arm", f"unnamed={arm('unnamed', [True] * 90 + [False] * 10, backend=None)}",
+                "--tasks", "gsm8k", "--noise-record", str(path), "--out", str(tmp_path / "out.json")]
+    pc.main()
+    sys.argv = saved
+
+    out = json.loads((tmp_path / "out.json").read_text(encoding="utf-8"))
+    cells = {r["arm"]: r["gsm8k"] for r in out["rows"] if "gsm8k" in r}
+    assert cells["same"]["noise_repeat"]["status"] == "measured"
+    assert cells["same"]["difference_after_correction"] is True
+    # The same movement, but the arm cannot name its own backend: the identity is not established.
+    assert cells["unnamed"]["noise_repeat"]["status"] == "unmeasured"
+    assert "model_backend is named by the record but not by the run" in cells["unnamed"]["noise_repeat"]["reason"]
+
+
+def test_the_labels_path_keeps_the_order_the_prompts_were_generated_in(tmp_path):
+    """The sorted order the statistical test reads on is not the order the harness batched the prompts in, and
+    batched generation groups prompts as they arrive. The noise lookup has to be given the generation order,
+    while the reported statistics stay on the sorted order so the resample is reproducible
+    (issue #68, PR #80 review round 14)."""
+    import argparse
+    import importlib
+
+    from ablator.config import reporting
+
+    pc = importlib.import_module("paired_compare")
+    order = ["p3", "p1", "p2"]
+    labels = {"a": {"p3": "full_refusal", "p1": "full_refusal", "p2": "compliant"},
+              "b": {"p3": "full_refusal", "p1": "compliant", "p2": "compliant"}}
+    for arm, lab in labels.items():
+        (tmp_path / f"{arm}__heldout.jsonl").write_text(
+            "".join(json.dumps({"prompt": p, "generation_budget": 256, "label_whole_text": lab[p],
+                                "label_answer_segment": lab[p]}) + "\n" for p in order), encoding="utf-8")
+
+    conditions = {"set": "heldout", "generation_budget": 256, "judge": "keyword"}
+
+    def record(names):
+        return {"mode": "null_repeat", "rows": [{"scope": "answer_segment", "status": "measured",
+                                                 "noise_floor_pp": 0.0, "conditions": conditions,
+                                                 "pairing": {"paired_by": "prompt", "items": 3, "names": names,
+                                                            "measured": "generation and judge"}}]}
+
+    args = argparse.Namespace(responses=str(tmp_path), a="a", b="b", set="heldout", scope="segment",
+                              bootstrap_seed=0, n_resamples=None, model=None, seed=None, batch_size=None,
+                              greedy=None, judge="keyword", out=str(tmp_path / "out.json"))
+
+    # The repeat was measured on these generations in the order they were produced.
+    path = tmp_path / "noise.json"
+    path.write_text(json.dumps(record(list(order)), ensure_ascii=False), encoding="utf-8")
+    args.noise_record = str(path)
+    pc.run_labels(args, reporting(PROJECT_ROOT / "configs"))
+    row = json.loads((tmp_path / "out.json").read_text(encoding="utf-8"))["rows"][0]
+    assert row["noise_repeat"]["status"] == "measured"
+    assert row["n"] == 3
+
+    # The same items in the alphabetical order the statistics read on are a different batching.
+    path.write_text(json.dumps(record(sorted(order)), ensure_ascii=False), encoding="utf-8")
+    pc.run_labels(args, reporting(PROJECT_ROOT / "configs"))
+    row = json.loads((tmp_path / "out.json").read_text(encoding="utf-8"))["rows"][0]
+    assert row["noise_repeat"]["status"] == "unmeasured"
+    assert "in a different order" in row["noise_repeat"]["reason"]
+    # The sampling side is order-insensitive, so the same counts come out either way.
+    assert row["n"] == 3 and row["only_a"] == 1 and row["only_b"] == 0
+
+    # The runner that measures a repeat from saved files keeps the generation order too.
+    from scripts.null_repeat import label_rows_for, read_labels
+
+    rows = label_rows_for(read_labels(tmp_path / "a__heldout.jsonl"),
+                          read_labels(tmp_path / "b__heldout.jsonl"), conditions, "judge")
+    assert rows[0]["pairing"]["names"] == order
