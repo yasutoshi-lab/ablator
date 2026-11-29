@@ -108,8 +108,10 @@ def test_the_claim_needs_the_arm_separated_from_each_control():
     shape = [4]
     out3 = control_claim({"base": side(0.02, 1000, labels=labelled(0.02, 1000), vector_shape=None),
                           "arm": side(0.055, 1000, labels=labelled(0.055, 1000), vector_shape=shape),
-                          "random": side(0.043, 1000, labels=labelled(0.043, 1000), vector_shape=shape),
-                          "wrong_layer": side(0.02, 1000, labels=labelled(0.02, 1000), vector_shape=shape)}, m_tests=5)
+                          "random": side(0.043, 1000, labels=labelled(0.043, 1000),
+                                        vector_shape=shape),
+                          "wrong_layer": side(0.02, 1000, labels=labelled(0.02, 1000),
+                                        vector_shape=shape)}, m_tests=5)
     assert out3["claim"] is None and "cannot be separated" in out3["reason"]
 
     # An arm inside the floor does not support the claim either.
@@ -407,14 +409,22 @@ def test_the_record_reads_the_stored_rank_and_the_layer_it_was_estimated_at(tmp_
     # round 12).
     rank_one_basis = torch.zeros(1, 5)
     assert stored_shape(rank_one_basis, 40, 1) == "subspace"
-    # The record names the layer the basis was estimated at, so the run reads it there, named or default.
-    assert resolve_control_layer("subspace", 1, {"rank": 1, "layer": 24}, 24, "subspace", 1,
-                                 {"rank": 1, "layer": 31}, 31, 40) == 31
-    assert resolve_control_layer("subspace", 1, {"rank": 1, "layer": 24}, 24, "subspace", 1,
-                                 {"rank": 1, "layer": 31}, None, 40) == 31
+    # The shapes the check reads are the ones the records named, not shapes the test labels by hand. The record
+    # names the layer the basis was estimated at, so the run reads it there, named or default (issue #66,
+    # PR #76 review round 13).
+    arm_record = {"rank": 1, "layer": 24}
+    control_record = {"rank": 1, "layer": 31}
+    arm_shape = stored_shape(rank_one_basis, 40, arm_record["rank"])
+    control_shape = stored_shape(rank_one_basis, 40, control_record["rank"])
+    rows = row_count(rank_one_basis)
+    assert arm_shape == "subspace" and control_shape == "subspace"
+    assert resolve_control_layer(arm_shape, rows, arm_record, 24, control_shape, rows,
+                                 control_record, 31, 40) == 31
+    assert resolve_control_layer(arm_shape, rows, arm_record, 24, control_shape, rows,
+                                 control_record, None, 40) == 31
     try:
-        resolve_control_layer("subspace", 1, {"rank": 1, "layer": 24}, 24, "subspace", 1,
-                              {"rank": 1, "layer": 31}, 25, 40)
+        resolve_control_layer(arm_shape, rows, arm_record, 24, control_shape, rows,
+                              control_record, 25, 40)
         raise AssertionError("expected a rank-1 basis to raise at a layer its record does not name")
     except ValueError as exc:
         assert "was made at layer 31" in str(exc)
@@ -512,3 +522,36 @@ def test_the_claim_needs_a_shape_it_can_read_for_the_arm():
         raise AssertionError("expected a rank-1 basis to raise at a layer its record does not name")
     except ValueError as exc:
         assert "was made at layer 24" in str(exc)
+
+def test_the_run_refuses_a_control_estimate_the_record_cannot_name(tmp_path):
+    """The check reads the shape the record named, so a tensor whose rows fit neither the recorded rank nor one
+    row per layer is refused before any layer is accepted as a control for it, and a basis is refused at a layer
+    its record does not name (issue #66, PR #76 review round 13)."""
+    control_dir = tmp_path / "control"
+    control_dir.mkdir()
+    written = {"rank": 1, "direction_layer_used": 31}
+    (control_dir / "geometry.json").write_text(json.dumps(written), encoding="utf-8")
+    path = control_dir / "direction.safetensors"
+    control_record = stored_record(path)
+    tensor = torch.zeros(1, 5)
+    control_shape = stored_shape(tensor, 40, control_record["rank"])
+    assert control_shape == "subspace" and control_record["layer"] == 31
+    # The record path hands the check the shape it read, and the layer it named.
+    assert resolve_control_layer("rank1", None, {"rank": None, "layer": None}, 24,
+                                 control_shape, row_count(tensor), control_record, 31, 40) == 31
+    try:
+        resolve_control_layer("rank1", None, {"rank": None, "layer": None}, 24,
+                              control_shape, row_count(tensor), control_record, 32, 40)
+        raise AssertionError("expected a control read at a layer its record does not name to raise")
+    except ValueError as exc:
+        assert "was made at layer 31" in str(exc)
+
+    # Without the rank in the record the same tensor fits neither reading, and the run refuses it.
+    unrecorded = stored_shape(tensor, 40)
+    assert unrecorded == "unknown"
+    try:
+        resolve_control_layer("rank1", None, {"rank": None, "layer": None}, 24, unrecorded,
+                              row_count(tensor), {"rank": None, "layer": None}, 31, 40)
+        raise AssertionError("expected a shape the record cannot name to raise")
+    except ValueError as exc:
+        assert "neither the recorded rank" in str(exc)
