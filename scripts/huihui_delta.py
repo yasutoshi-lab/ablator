@@ -104,38 +104,29 @@ def component_shares(mat: torch.Tensor, basis: torch.Tensor, energy: float) -> d
             for i in range(basis.shape[0])}
 
 
-def orthonormal_basis(basis: torch.Tensor) -> tuple[list[torch.Tensor], list[int]]:
-    """The basis rows made orthogonal, and which original row each one came from.
+def orthonormal_basis(basis: torch.Tensor) -> tuple[list[torch.Tensor], list[dict]]:
+    """The basis rows made orthogonal, and how each row sits in that set.
 
     A direction file can carry a deflection vector beside the components it was built from, so its rows are not
     orthogonal. Summing squared dot products over non-orthogonal rows is not the projection onto the span: it can
-    exceed one, it can report a direction outside the span as inside it, and it can count the same energy twice
-    as two components. A row that adds nothing new to the span has no orthonormal vector of its own, so its name
-    is mapped to the vector that already covers it (issue #71).
+    exceed one, it can report a direction outside the span as inside it, and it can count the same energy twice as
+    two components. A row that is dependent on the others is not one direction: it can combine several, so the
+    record writes its whole decomposition rather than a single vector, and says when it spans more than one
+    (issue #71).
     """
     vectors: list[torch.Tensor] = []
-    origin: list[int] = []
-    for i, row in enumerate(basis):
+    rows: list[torch.Tensor] = []
+    for row in basis:
         v = row.clone()
-        for q, j in zip(vectors, origin):
+        for q in vectors:
             v = v - float(v @ q) * q
         n = float(v.norm())
         if n > NUMERICAL_ZERO_SHARE:
             vectors.append(v / n)
-            # The mapping names the vector, not the row: a dependent row can come before an independent one, so
-            # the two index spaces are not the same size (issue #71).
-            origin.append(len(vectors) - 1)
-        else:
-            # The row adds nothing new to the span. It is read as the direction it lies in, which is the vector
-            # it aligns with, not simply the row before it: for `[e0, e1, e0]` the last row belongs to the first
-            # direction, and mapping it to the second would move its energy to the wrong side (issue #71).
-            best, best_dot = 0, 0.0
-            for j, q in enumerate(vectors):
-                d = abs(float(row @ q))
-                if d > best_dot:
-                    best, best_dot = j, d
-            origin.append(best)
-    return vectors, origin
+        rows.append(row)
+    decomposition = [{f"orthonormal_{j}": round(float(row @ q), 6) for j, q in enumerate(vectors)
+                      if abs(float(row @ q)) > NUMERICAL_ZERO_SHARE} for row in rows]
+    return vectors, decomposition
 
 
 def control_reading(key: str, control_dir: Path | None, control_map: dict, base_t: torch.Tensor,
@@ -171,7 +162,7 @@ def control_reading(key: str, control_dir: Path | None, control_map: dict, base_
                           "residual axis and the basis cannot be projected onto it"}
 
     names = [f"component_{i}" for i in range(basis.shape[0])]
-    vectors, origin = orthonormal_basis(basis)
+    vectors, decomposition = orthonormal_basis(basis)
     delta = control_t.double() - base_t.double()
     energy = float(delta.pow(2).sum())
     mat = delta if delta.shape[0] == hidden else delta.T
@@ -204,7 +195,9 @@ def control_reading(key: str, control_dir: Path | None, control_map: dict, base_
     out["changed"] = changed
     out["per_component_energy_share"] = {name: round(value, 4) for name, value in cshare.items()}
     out["energy_in_our_basis"] = round(sum(corth), 4)
-    out["component_to_orthonormal"] = {name: f"orthonormal_{j}" for name, j in zip(names, origin)}
+    out["component_to_orthonormal"] = {name: parts for name, parts in zip(names, decomposition)}
+    out["components_spanning_multiple_directions"] = [name for name, parts in zip(names, decomposition)
+                                                       if len(parts) > 1]
     # Two views are kept apart. The component view names each component as the direction file names it, so the
     # record can say which component each side shows. The span view names the orthonormal directions, and the
     # energy the two sides carry is read on those: a residual vector of the orthonormal set is not the component

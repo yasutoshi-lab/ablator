@@ -501,9 +501,10 @@ def test_a_direction_that_only_partly_overlaps_the_span_is_not_inside_it(tmp_pat
     out = control_reading(key, tmp_path / "control", {key: "model.safetensors"}, base, outer(1, [1.0, 0.0, 0.0]),
                           basis, HIDDEN, EPS, 0.01)
     assert out["basis_overlap"] == "partly overlapping the span"
-    # The control's energy sits on the span only in part, so the record names the direction it carries, not the
-    # component row that produced it.
+    # The record keeps the two views: the named component the control shows, and the orthonormal direction the
+    # energy is read on.
     assert out["components_only_on_the_control_side"] == ["component_0"]
+    assert out["directions_only_on_the_control_side"] == ["orthonormal_0"]
     assert out["directions_only_on_the_control_side"] == ["orthonormal_0"]
     assert "orthonormal direction huihui does not show" in out["cannot_distinguish"]
     assert "partly overlapping the span" in out["cannot_distinguish"]
@@ -790,9 +791,12 @@ def test_two_rows_pointing_the_same_way_are_one_direction(tmp_path):
     # The component view names each row as the direction file names it. The span view names one direction, and
     # the energy attributed to the family is read on that view (issue #71).
     assert out["components_only_on_huihui"] == ["component_0", "component_1"]
+    # The control shows nothing here, so huihui's whole share on this key stays on the huihui side.
     assert out["directions_only_on_huihui"] == ["orthonormal_0"]
     assert out["family_explained_without_control"] == 1.0
-    assert out["component_to_orthonormal"] == {"component_0": "orthonormal_0", "component_1": "orthonormal_0"}
+    assert out["component_to_orthonormal"] == {"component_0": {"orthonormal_0": 1.0},
+                                               "component_1": {"orthonormal_0": 1.0}}
+    assert out["components_spanning_multiple_directions"] == []
 
     # When both sides show the same direction, the control's span energy cannot exceed one.
     write(tmp_path / "control", {key: outer(0, [1.0, 0.0, 0.0])})
@@ -817,8 +821,11 @@ def test_the_mapping_names_the_orthonormal_vector_not_the_row(tmp_path):
     # names it sits on the row the basis maps to, not on a row numbered after it.
     out = control_reading(key, tmp_path / "control", {key: "model.safetensors"}, base, outer(1, [1.0, 0.0, 0.0]),
                           basis, HIDDEN, EPS, 0.01)
-    assert out["component_to_orthonormal"] == {"component_0": "orthonormal_0", "component_1": "orthonormal_0",
-                                              "component_2": "orthonormal_1"}
+    # The row that lies in one direction is recorded as that direction alone.
+    assert out["component_to_orthonormal"] == {"component_0": {"orthonormal_0": 1.0},
+                                               "component_1": {"orthonormal_0": 1.0},
+                                               "component_2": {"orthonormal_1": 1.0}}
+    assert out["components_spanning_multiple_directions"] == []
     assert out["components_only_on_huihui"] == ["component_2"]
     assert out["family_explained_without_control"] == 1.0
 
@@ -851,14 +858,17 @@ def test_a_dependent_row_is_read_as_the_direction_it_lies_in(tmp_path):
     write(tmp_path / "control", {key: torch.outer(row[1], torch.tensor([1.0, 0.0, 0.0], dtype=torch.float64))})
     out = control_reading(key, tmp_path / "control", {key: "model.safetensors"}, base, huihui, basis, HIDDEN, EPS,
                           0.01)
-    assert out["component_to_orthonormal"] == {"component_0": "orthonormal_0", "component_1": "orthonormal_1",
-                                              "component_2": "orthonormal_0"}
+    # The dependent row here lies in one direction, so its decomposition names that direction.
+    assert out["component_to_orthonormal"]["component_2"] == {"orthonormal_0": 1.0}
+    assert out["components_spanning_multiple_directions"] == []
     # The component view keeps both rows as named components; the span view attributes the energy to the
     # direction the last row lies in, so the family share is read on the orthonormal set (issue #71).
     assert out["components_shared_with_huihui"] == ["component_1"]
     assert out["components_only_on_huihui"] == ["component_0", "component_2"]
     assert out["directions_shared_with_huihui"] == ["orthonormal_1"]
     assert out["directions_only_on_huihui"] == ["orthonormal_0"]
+    # The control's own view names only the direction it carries; the duplicate row reads as zero for it here.
+    assert out["per_component_energy_share"] == {"component_0": 0.0, "component_1": 1.0, "component_2": 0.0}
     assert out["family_explained_without_control"] == 0.5
 
 
@@ -907,3 +917,27 @@ def test_huihui_share_is_read_on_the_span_not_on_the_rows(tmp_path):
     assert row_out["per_component_energy_share"] == {"component_0": 1.0, "component_1": 1.0}
     assert row_out["delta_energy_in_our_basis"] == 1.0
     assert out["mean_delta_energy_in_our_basis"] == 1.0
+
+def test_a_row_that_combines_two_directions_is_recorded_as_the_combination(tmp_path):
+    """A dependent row can combine two orthonormal directions. Pinning it to one of them would attribute its
+    energy to the wrong side, so the record writes the whole decomposition and names the row as spanning more
+    than one direction (issue #71)."""
+    key = "model.language_model.layers.0.q_proj.weight"
+    row = torch.eye(HIDDEN, dtype=torch.float64)
+    basis = torch.stack([row[0], row[1], torch.tensor([1 / 2 ** 0.5, 1 / 2 ** 0.5, 0.0], dtype=torch.float64)])
+    base = torch.zeros(HIDDEN, HIDDEN, dtype=torch.float64)
+    # The control carries only the second direction, so the combining row is not read as shared with it.
+    write(tmp_path / "control", {key: outer(1, [1.0, 0.0, 0.0])})
+    out = control_reading(key, tmp_path / "control", {key: "model.safetensors"}, base, outer(0, [1.0, 0.0, 0.0]),
+                          basis, HIDDEN, EPS, 0.01)
+    assert out["component_to_orthonormal"]["component_2"] == {"orthonormal_0": 0.707107,
+                                                              "orthonormal_1": 0.707107}
+    assert out["components_spanning_multiple_directions"] == ["component_2"]
+    # The span view reads huihui's energy on the orthonormal directions, so the whole share stays on the huihui
+    # side; the component view still shows the combining row's own projection (0.5).
+    assert out["directions_only_on_huihui"] == ["orthonormal_0"]
+    # The control's own view names only the direction it carries. The row that duplicates the first direction
+    # reads as zero for the control here, and huihui's energy on that direction is read on the span view.
+    # The control's own view names the direction it carries, including the part on the combining row.
+    assert out["per_component_energy_share"] == {"component_0": 0.0, "component_1": 1.0, "component_2": 0.5}
+    assert out["family_explained_without_control"] == 1.0
