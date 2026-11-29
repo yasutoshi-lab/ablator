@@ -19,7 +19,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from scripts.huihui_delta import control_reading, main  # noqa: E402
+from scripts.huihui_delta import control_reading, main
 
 HIDDEN = 3
 BASIS = torch.eye(HIDDEN, dtype=torch.float64)
