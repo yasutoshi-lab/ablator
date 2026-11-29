@@ -307,6 +307,24 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
     return record
 
 
+def record_provenance(direction_file, control_file, arm_record: dict, control_record: dict,
+                      num_layers: int) -> dict:
+    """What the run read, so two runs on different estimates can be told apart (issue #66,
+    PR #76 review rounds 7 and 17).
+
+    The wrong-layer side is read from the control file it was given, and the record names the shape and the layer
+    that file carries. Without the file, a record that names only the shape cannot say which estimate produced
+    the comparison, so a later run on another estimate cannot be read against it.
+    """
+    return {
+        "direction_file": str(direction_file),
+        "control_direction_file": str(control_file) if control_file else None,
+        "control_direction_layer_recorded": control_record.get("layer"),
+        "arm_layer_recorded": arm_record.get("layer"),
+        "num_layers": num_layers,
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="The controls the direction claim needs (issue #66).")
     parser.add_argument("--model", required=True)
@@ -365,13 +383,10 @@ def main() -> None:
                               control_rank=control_record["rank"])
     record["model"] = args.model
     record["pad_token"] = tokenizer.pad_token
-    record["direction_file"] = str(args.direction)
-    # Which estimate the wrong-layer side was read from: two runs on different control files are not the same
-    # comparison, and the record has to name the one it used, with the layer each file was estimated at
-    # (issue #66, PR #76 review rounds 7 and 10).
-    record["control_direction_file"] = str(args.control_direction) if args.control_direction else None
-    record["control_direction_layer_recorded"] = control_record["layer"]
-    record["num_layers"] = num_layers
+    # Which estimate the wrong-layer side was read from, and the layer each file record names: two runs on
+    # different control files are not the same comparison (issue #66, PR #76 review rounds 7, 10 and 17).
+    record.update(record_provenance(args.direction, args.control_direction, arm_record, control_record,
+                                    num_layers))
     print(json.dumps(record, ensure_ascii=False, indent=2))
     if args.out:
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)

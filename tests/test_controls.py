@@ -589,3 +589,28 @@ def test_the_record_refuses_an_unnamed_control_shape_before_generating():
     except ValueError as exc:
         assert "neither the recorded rank" in str(exc)
     assert not calls, "the control shape has to be refused before any side is generated"
+
+def test_the_record_names_the_control_file_it_read(tmp_path):
+    """Two runs on different control estimates are not the same comparison, so the record names the file it read
+    and the layer that file record names (issue #66, PR #76 review round 17)."""
+    from scripts.direction_controls import record_provenance
+
+    arm_dir = tmp_path / "arms"
+    control_dir = tmp_path / "control"
+    arm_dir.mkdir()
+    control_dir.mkdir()
+    (arm_dir / "geometry.json").write_text(json.dumps({"rank": 4, "direction_layer_used": 24}), encoding="utf-8")
+    (control_dir / "geometry.json").write_text(json.dumps({"rank": 4, "direction_layer_used": 31}),
+                                               encoding="utf-8")
+    arm_file = arm_dir / "direction.safetensors"
+    control_file = control_dir / "direction.safetensors"
+    arm_record = stored_record(arm_file)
+    control_record = stored_record(control_file)
+    prov = record_provenance(arm_file, control_file, arm_record, control_record, 40)
+    assert prov["direction_file"] == str(arm_file)
+    assert prov["control_direction_file"] == str(control_file)
+    assert prov["arm_layer_recorded"] == 24 and prov["control_direction_layer_recorded"] == 31
+
+    # A run that was given no control file names that too, so the record does not read a shape it did not read.
+    prov2 = record_provenance(arm_file, None, arm_record, {"rank": None, "layer": None}, 40)
+    assert prov2["control_direction_file"] is None and prov2["control_direction_layer_recorded"] is None
