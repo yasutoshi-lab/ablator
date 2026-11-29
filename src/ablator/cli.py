@@ -40,7 +40,7 @@ from .extract.direction import cosine_similarity_matrix, difference_of_means, or
 from .extract.residuals import collect_hidden_states
 from .hooks import AblationHook
 from .provenance import load_model_and_tokenizer, real_device
-from .report import comparison_table, plot_tradeoff, render_model_card
+from .report import claim_types, comparison_table, plot_tradeoff, render_model_card
 from .retention import SECTION_FILES, check_overwrite, check_readback, record_estimate
 
 
@@ -797,6 +797,11 @@ def cmd_edit(args: argparse.Namespace) -> int:
     # (issue #20). Everything needed to read the decision back is carried here.
     manifest_mod.append_event(
         run_dir, manifest, "edit", arm=args.arm,
+        # The operation this arm performed, so the card can say which side of the claim the run read (issue
+        # #70). The projection takes the basis rows out of the weights, which is the necessity side; an arm that
+        # put the same direction back in at the same alpha would record its own operation here, and that is the
+        # only thing that can support the sufficiency side.
+        op="removal",
         alpha_attn=result["alpha_attn"], alpha_mlp=result["alpha_mlp"], chosen=result["chosen"],
         # The shape and norm mode this call used are per-call too, so the card can be rendered
         # for one arm without reading the block another call wrote.
@@ -1579,8 +1584,11 @@ def cmd_report(args: argparse.Namespace) -> int:
         (Path(args.out) / "comparison.md").write_text(table, encoding="utf-8")
         plot_tradeoff(run_dir, Path(args.out) / "tradeoff.png", arm)
         # The card is written at a fixed name, so an arm's card is only distinguishable in the
-        # event that recorded it (issue #20).
-        manifest_mod.append_event(run_dir, manifest, "report", arm=arm, out=args.out)
+        # event that recorded it (issue #20). The claim type is recorded with it: the manifest holds which
+        # side of the claim this run read, and the side it read nothing on stays unmeasured there too
+        # (issue #70).
+        manifest_mod.append_event(run_dir, manifest, "report", arm=arm, out=args.out,
+                                  claim_types=claim_types(manifest, arm))
     print(text)
     return 0
 

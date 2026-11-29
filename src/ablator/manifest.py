@@ -13,6 +13,11 @@ from typing import Any
 import yaml
 
 MANIFEST_NAME = "manifest.yaml"
+# The two sides of the claim a direction measurement supports (issue #70). Taking the direction out of the
+# weights measures necessity: the behaviour goes when the direction is gone. Putting the same direction back in
+# at the same alpha measures sufficiency: the behaviour appears when it is there. The record names which side
+# this run read, and the side it read nothing on stays `unmeasured` rather than a number.
+CLAIM_SIDES = ("necessity", "sufficiency")
 # Bump on schema changes (docs/proposal.md 7-C-3).
 # v2: the `edit` event is the per-call record — it carries the arm name, the gates that call
 # searched against, and its own trace, so a second edit in the same run dir cannot erase the
