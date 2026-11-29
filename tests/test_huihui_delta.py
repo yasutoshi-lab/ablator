@@ -205,8 +205,12 @@ def test_a_run_that_read_no_change_says_so(tmp_path):
     assert out["family_test"]["cosine_delta_with_family_block"] is None
     assert out["family_test"]["cosine_of_shared_direction_with_our_basis"] is None
     row = out["rows"][0]
-    assert row["control"]["status"] == "no change"
-    assert "huihui changed nothing on this tensor" in row["control"]["note"]
+    assert row["huihui_side"] == "no change"
+    assert row["control"]["status"] == "measured"
+    assert "the control shows no change on this tensor" in row["control"]["note"]
+    assert out["control"]["status"] == "measured"
+    assert "huihui changed nothing on the keys compared" in out["control"]["reason"]
+    assert out["control"]["mean_share_distinguished_from_the_control"] is None
 
 def test_a_partial_control_comparison_says_which_part_it_read(tmp_path):
     """huihui changed on two keys and the control carries one of them. The record names the part it could not
@@ -226,7 +230,7 @@ def test_a_partial_control_comparison_says_which_part_it_read(tmp_path):
     assert control["status"] == "partially measured"
     assert control["keys_read"] == 2 and control["keys_measured"] == 1
     assert control["keys_not_read"] == 1
-    assert "1 of the 2 keys" in control["reason"]
+    assert "measured on 1 of the 2 keys compared" in control["reason"]
     assert "the control carries no tensor for this key" in control["reasons_for_keys_not_read"]
     assert control["mean_share_distinguished_from_the_control"] == 0.0
 
@@ -244,10 +248,11 @@ def test_a_control_that_changed_nothing_keeps_huihui_undistinguished(tmp_path):
 
     out = run_main(tmp_path / "base", tmp_path / "huihui", tmp_path / "control", direction, tmp_path / "out.json")
     control = out["control"]
-    assert control["status"] == "no change on the control side"
-    assert "the control showed no change on any key" in control["reason"]
+    assert control["status"] == "measured"
+    assert control["keys_measured"] == 1
     assert control["mean_share_distinguished_from_the_control"] == 1.0
     assert out["rows"][0]["control"]["components_only_on_huihui"] == ["component_0"]
+    assert out["rows"][0]["control"]["components_shared_with_huihui"] == []
 
 
 def test_a_control_that_cannot_be_read_measured_nothing(tmp_path):
@@ -266,3 +271,41 @@ def test_a_control_that_cannot_be_read_measured_nothing(tmp_path):
     assert control["status"] == "not measured"
     assert control["keys_measured"] == 0 and control["keys_not_read"] == 1
     assert "nothing read rather than a control that shows no change" in control["reason"]
+    # Nothing measured is not a zero share: the record names it as nothing read.
+    assert control["mean_share_distinguished_from_the_control"] is None
+
+def test_a_control_only_direction_is_recorded_when_huihui_changed_nothing(tmp_path):
+    """A control that changed a tensor huihui left as the base has a direction the reading cannot attribute to
+    the family, so the record keeps it instead of saying there was nothing to distinguish (issue #71)."""
+    key = "model.language_model.layers.0.q_proj.weight"
+    base = torch.zeros(HIDDEN, HIDDEN, dtype=torch.float64)
+    write(tmp_path / "base", {key: base})
+    write(tmp_path / "huihui", {key: base})
+    write(tmp_path / "control", {key: outer(1, [1.0, 0.0, 0.0])})
+    direction = tmp_path / "direction.safetensors"
+    save_file({"direction": torch.eye(HIDDEN, dtype=torch.float64)}, direction)
+
+    out = run_main(tmp_path / "base", tmp_path / "huihui", tmp_path / "control", direction, tmp_path / "out.json")
+    row = out["rows"][0]
+    assert row["huihui_side"] == "no change"
+    assert row["control"]["components_only_on_the_control_side"] == ["component_1"]
+    assert "huihui changed nothing there" in row["control"]["cannot_distinguish"]
+    assert out["control"]["keys_where_only_the_control_changed"] == 1
+    assert out["control"]["status"] == "measured"
+    assert "huihui changed nothing on the keys compared" in out["control"]["reason"]
+
+
+def test_the_classification_reads_the_shares_before_rounding(tmp_path):
+    """A control component small enough to round to 0.0 in the record is still a component, so the membership
+    test uses the unrounded share rather than what the record shows (issue #71)."""
+    key = "model.language_model.layers.0.q_proj.weight"
+    base = torch.zeros(HIDDEN, HIDDEN, dtype=torch.float64)
+    # component 1 carries 4.9e-5 of the control's energy, which the record rounds to 0.0.
+    control = torch.tensor([[1.0, 0.0, 0.0], [0.0, 0.007, 0.0], [0.0, 0.0, 0.0]], dtype=torch.float64)
+    write(tmp_path / "control", {key: control})
+    share = {"component_0": 0.5, "component_1": 0.5, "component_2": 0.0}
+    out = control_reading(key, tmp_path / "control", {key: "model.safetensors"}, base,
+                          torch.eye(HIDDEN, dtype=torch.float64)[0], share, BASIS, HIDDEN, EPS, 0.01)
+    assert out["per_component_energy_share"]["component_1"] == 0.0
+    assert out["components_shared_with_huihui"] == ["component_0", "component_1"]
+    assert out["components_only_on_huihui"] == []

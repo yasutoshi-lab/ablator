@@ -73,20 +73,25 @@ def component_shares(mat: torch.Tensor, basis: torch.Tensor, energy: float) -> d
 
     The same reading is applied to huihui's delta and to the control's delta, so a component the control
     shows as well is not attributed to the edit family (issue #71).
+
+    The shares are returned unrounded: a component small enough to round to 0 in the record is still a
+    component, and the classification has to say what the record's rounding would hide (issue #71).
     """
-    return {f"component_{i}": round(float((basis[i] @ mat).pow(2).sum()) / energy, 4)
+    return {f"component_{i}": float((basis[i] @ mat).pow(2).sum()) / energy
             for i in range(basis.shape[0])}
 
 
 def control_reading(key: str, control_dir: Path | None, control_map: dict, base_t: torch.Tensor,
-                    top: torch.Tensor, share: dict, basis: torch.Tensor, hidden: int, eps: float,
+                    top: torch.Tensor | None, share: dict, basis: torch.Tensor, hidden: int, eps: float,
                     distinguish_eps: float) -> dict:
     """What the control shows on the same tensor (issue #71).
 
-    The control is the same base read through the same recipe on data that is not refusal data. A basis
-    component the control carries as well is not the edit family's expression: it is what fine-tuning in
-    general puts there. A direction the control has on its own, while huihui's top direction is not the same
-    line, is kept as what the reading cannot distinguish rather than as a number.
+    The control is the same base read through the same recipe on data that is not refusal data. `share` is
+    huihui's unrounded share on this key and `top` is huihui's top direction, or None when huihui changed
+    nothing there. A basis component the control carries as well is not the edit family's expression: it is
+    what fine-tuning in general puts there. A direction the control has on its own is kept as what the reading
+    cannot distinguish rather than as a number, and that includes a direction the control has on a tensor
+    huihui left as the base.
     """
     if control_dir is None:
         return {"status": "not measured",
@@ -104,6 +109,7 @@ def control_reading(key: str, control_dir: Path | None, control_map: dict, base_
     energy = float(delta.pow(2).sum())
     out = {"status": "measured", "delta_norm": round(energy ** 0.5, 6), "per_component_energy_share": {}}
     if energy <= eps ** 2:
+        out["per_component_energy_share"] = {name: 0.0 for name in share}
         out["energy_in_our_basis"] = 0.0
         out["components_shared_with_huihui"] = []
         out["components_only_on_huihui"] = [name for name, value in share.items() if value > 0]
@@ -116,10 +122,23 @@ def control_reading(key: str, control_dir: Path | None, control_map: dict, base_
         return out
     mat = delta if delta.shape[0] == hidden else delta.T
     cshare = component_shares(mat, basis, energy)
-    out["per_component_energy_share"] = cshare
+    # Only the record rounds: the classification below reads the shares before rounding, so a component the
+    # record would show as 0 is still known to be a component (issue #71).
+    out["per_component_energy_share"] = {name: round(value, 4) for name, value in cshare.items()}
     out["energy_in_our_basis"] = round(sum(cshare.values()), 4)
     ctop = top_left_direction(mat)
-    out["cosine_top_direction_with_huihui_top"] = round(abs(float(ctop @ top)), 6)
+    if top is None:
+        # huihui changed nothing on this tensor, so there is no huihui direction for the control's direction to
+        # be the same line as (issue #71).
+        out["cosine_top_direction_with_huihui_top"] = None
+        out["read_as_the_same_direction"] = None
+    else:
+        # The reading compares lines, not signs, so two top directions are the same direction only when their
+        # cosine is near one. A cosine of 0.5 is a different direction, and the record keeps it as what the
+        # reading cannot distinguish (issue #71).
+        out["cosine_top_direction_with_huihui_top"] = round(abs(float(ctop @ top)), 6)
+        out["read_as_the_same_direction"] = bool(out["cosine_top_direction_with_huihui_top"] >=
+                                                  1 - distinguish_eps)
     out["control_top_direction_in_our_basis"] = round(
         float(sum((ctop @ basis[i]) ** 2 for i in range(basis.shape[0])) ** 0.5), 4)
     out["components_shared_with_huihui"] = [name for name, value in share.items()
@@ -130,14 +149,14 @@ def control_reading(key: str, control_dir: Path | None, control_map: dict, base_
                                                   if value > 0 and share.get(name, 0.0) == 0]
     out["family_explained_without_control"] = round(sum(share[name] for name in out["components_only_on_huihui"]),
                                                     4)
-    # The reading compares lines, not signs, so two top directions are the same direction only when their
-    # cosine is near one. A cosine of 0.5 is a different direction, and the record keeps it as what the reading
-    # cannot distinguish (issue #71).
-    out["read_as_the_same_direction"] = bool(out["cosine_top_direction_with_huihui_top"] >= 1 - distinguish_eps)
-    if out["control_top_direction_in_our_basis"] > 0 and not out["read_as_the_same_direction"]:
-        out["cannot_distinguish"] = ("the control's top direction is inside the basis span while huihui's top "
-                                    "direction is not the same line, so this reading cannot distinguish the "
-                                    "family's change from fine-tuning in general")
+    if out["control_top_direction_in_our_basis"] > 0:
+        if top is None:
+            out["cannot_distinguish"] = ("the control shows a direction on this tensor while huihui changed "
+                                        "nothing there, so the reading cannot attribute it to the edit family")
+        elif not out["read_as_the_same_direction"]:
+            out["cannot_distinguish"] = ("the control's top direction is inside the basis span while huihui's "
+                                        "top direction is not the same line, so this reading cannot distinguish "
+                                        "the family's change from fine-tuning in general")
     return out
 
 
@@ -223,11 +242,14 @@ def main() -> int:
         energy = float(delta.pow(2).sum())
         entry = {"key": key, "layer": layer, "module": module, "shape": list(base_t.shape),
                  "delta_norm": round(energy ** 0.5, 6)}
-        control_entry = {"key": key, "status": "no change",
-                         "note": "huihui changed nothing on this tensor, so the control reading has nothing to "
-                                 "distinguish here"}
+        # A direction the control has on a tensor huihui left as the base is a direction the reading cannot
+        # attribute to the edit family, so the control is read on the unchanged keys too. Naming huihui's side as
+        # nothing changed keeps that apart from a control that shows nothing (issue #71).
         if energy <= args.eps ** 2:
-            entry["control"] = control_entry
+            entry["huihui_side"] = "no change"
+            entry["control"] = control_reading(key, control_dir, control_map, base_t, None,
+                                              {f"component_{i}": 0.0 for i in range(basis.shape[0])}, basis,
+                                              hidden, args.eps, args.distinguish_eps)
             rows.append(entry)
             continue
 
@@ -239,10 +261,11 @@ def main() -> int:
         for i in range(basis.shape[0]):
             proj = basis[i] @ mat
             e = float(proj.pow(2).sum())
-            share[f"component_{i}"] = round(e / energy, 4)
+            share[f"component_{i}"] = e / energy
             in_span += e
         entry["delta_energy_in_our_basis"] = round(in_span / energy, 4)
-        entry["per_component_energy_share"] = share
+        # The classification in the control reading uses the unrounded shares, so the record rounds here only.
+        entry["per_component_energy_share"] = {name: round(v, 4) for name, v in share.items()}
 
         top = top_left_direction(mat)
         entry["control"] = control_reading(key, control_dir, control_map, base_t, top, share, basis,
@@ -298,35 +321,35 @@ def main() -> int:
             cross.append((la, lb, round(abs(float(va @ vb)), 4)))
     cross.sort(key=lambda t: -t[2])
     mean_share = sum(r["delta_energy_in_our_basis"] for r in changed) / max(len(changed), 1)
-    # What the control reading gives for the changed tensors. A key where huihui's share is fully shared with
-    # the control is not read as the family expressing the change (issue #71).
-    control_read = [r.get("control") or {} for r in changed]
-    measured_read = [c for c in control_read if c.get("status") == "measured"]
-    shared_only = [c for c in measured_read if not c.get("components_only_on_huihui")]
-    huihui_only = [c for c in measured_read if c.get("components_only_on_huihui")]
-    control_side_only = [c for c in measured_read if c.get("components_only_on_the_control_side")]
-    indistinguishable_text = [c for c in measured_read if c.get("cannot_distinguish")]
-    # A control key that cannot be read is not the same as a control key that reads as no change, and a run that
-    # read only part of the control is not a complete comparison (issue #71).
-    control_changed = [c for c in measured_read if not c.get("note")]
+    # What the control reading gives on the keys compared. A key where huihui's share is fully shared with the
+    # control is not read as the family expressing the change, and a key where only the control changed is a
+    # direction the reading cannot attribute to the family (issue #71).
+    control_read = [r["control"] for r in rows if r.get("control")]
+    measured_rows = [r for r in rows if (r.get("control") or {}).get("status") == "measured"]
+    huihui_changed_measured = [r for r in measured_rows if r["delta_norm"] > args.eps]
+    only_the_control_changed = [r for r in measured_rows if r["delta_norm"] <= args.eps and
+                               (r["control"].get("delta_norm") or 0.0) > args.eps ** 2]
+    shared_only = [r for r in huihui_changed_measured if not r["control"].get("components_only_on_huihui")]
+    huihui_only = [r for r in huihui_changed_measured if r["control"].get("components_only_on_huihui")]
+    control_side_only = [r for r in measured_rows if r["control"].get("components_only_on_the_control_side")]
+    indistinguishable_text = [r["control"] for r in measured_rows if r["control"].get("cannot_distinguish")]
+    # Completeness is checked before the record is allowed to say the control showed no change: the keys the
+    # control could not be read on could still have changed (issue #71).
     if control_dir is None:
         control_status, control_reason = "not measured", (
             "the run read no control model, so the reading cannot tell the edit family's change from "
             "fine-tuning in general")
-    elif not changed:
-        control_status, control_reason = "nothing changed", (
-            "huihui changed nothing on the keys read, so the control side has nothing to distinguish here")
-    elif not measured_read:
+    elif not measured_rows:
         control_status, control_reason = "not measured", (
-            "huihui changed tensors but no control tensor for those keys could be read, so this is nothing "
-            "read rather than a control that shows no change")
-    elif not control_changed:
-        control_status, control_reason = "no change on the control side", (
-            "the control showed no change on any key huihui changed, so the reading has nothing to distinguish")
-    elif len(measured_read) < len(control_read):
+            "no control tensor for the keys compared could be read, so this is nothing read rather than a "
+            "control that shows no change")
+    elif len(measured_rows) < len(control_read):
         control_status, control_reason = "partially measured", (
-            f"the control was read on {len(measured_read)} of the {len(control_read)} keys huihui changed, "
-            "so this aggregate covers a part of the comparison only")
+            f"the control was measured on {len(measured_rows)} of the {len(control_read)} keys compared, so "
+            "this aggregate covers a part of the comparison only")
+    elif not changed:
+        control_status, control_reason = "measured", (
+            "huihui changed nothing on the keys compared, so nothing here can be attributed to the edit family")
     else:
         control_status, control_reason = "measured", ""
 
@@ -380,15 +403,18 @@ def main() -> int:
             "status": control_status,
             "reason": control_reason,
             "keys_read": len(control_read),
-            "keys_measured": len(measured_read),
-            "keys_not_read": len(control_read) - len(measured_read),
+            "keys_measured": len(measured_rows),
+            "keys_not_read": len(control_read) - len(measured_rows),
             "reasons_for_keys_not_read": sorted({c["reason"] for c in control_read if c.get("reason")}),
             "keys_read_as_fine_tuning_in_general": len(shared_only),
             "keys_with_a_part_only_on_huihui": len(huihui_only),
             "keys_with_a_direction_only_on_the_control_side": len(control_side_only),
-            "mean_share_distinguished_from_the_control": round(
-                sum(c.get("family_explained_without_control", 0.0) for c in measured_read) /
-                max(len(measured_read), 1), 4),
+            "keys_where_only_the_control_changed": len(only_the_control_changed),
+            # A run that measured no control key has no share to average. Naming that as nothing read keeps it
+            # apart from a measured run whose control explained everything (issue #71).
+            "mean_share_distinguished_from_the_control": (None if not huihui_changed_measured else round(
+                sum(r["control"].get("family_explained_without_control", 0.0)
+                    for r in huihui_changed_measured) / len(huihui_changed_measured), 4)),
             "cannot_distinguish": sorted({c["cannot_distinguish"] for c in indistinguishable_text}),
         },
         "family_test": {
@@ -439,11 +465,13 @@ def main() -> int:
         print("no shared direction to read: nothing changed")
     control = summary["control"]
     print("control:", control["control_model"] or "none named", f"- read on {len(control_read)} keys, "
-          f"measured on {len(measured_read)}, not read on {control['keys_not_read']}")
+          f"measured on {len(measured_rows)}, not read on {control['keys_not_read']}")
+    mean_distinguished = control["mean_share_distinguished_from_the_control"]
+    share_line = "nothing read" if mean_distinguished is None else f"{mean_distinguished:.4f}"
     print(f"  fine-tuning in general (shared with the control): {len(shared_only)} keys; a part only on "
-          f"huihui: {len(huihui_only)} keys; mean distinguished share "
-          f"{control['mean_share_distinguished_from_the_control']:.4f}")
+          f"huihui: {len(huihui_only)} keys; mean distinguished share: {share_line}")
     print(f"  directions only on the control side: {len(control_side_only)} keys")
+    print(f"  keys where only the control changed: {control['keys_where_only_the_control_changed']}")
     for note in control["cannot_distinguish"]:
         print("  cannot distinguish:", note)
     if control["status"] != "measured" and control["reason"]:
