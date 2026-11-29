@@ -57,7 +57,10 @@ def norm_matched_random(row: torch.Tensor, seed: int = 0) -> torch.Tensor:
     is unaffected by skipping the renormalization.
 
     A stored subspace carries one basis vector per rank, so the norms are matched per basis vector: matching
-    the whole tensor's norm would leave each rank at a different size than the arm's stored edit.
+    the whole tensor's norm would leave each rank at a different size than the arm's stored edit. The rows also
+    have to stay orthogonal, because the hook applies `R.T @ R`: independently drawn rows are generally not
+    orthogonal, so the control would change the projection geometry as well as the direction, and it can
+    amplify components the arm does not project out (issue #66, PR #76 review round 18).
     """
     generator = torch.Generator().manual_seed(seed)
     if row.dim() == 1:
@@ -67,13 +70,20 @@ def norm_matched_random(row: torch.Tensor, seed: int = 0) -> torch.Tensor:
         if not target_norm or not draw_norm:
             return torch.zeros_like(row)
         return draw.to(row.dtype) * (target_norm / draw_norm)
+
+    rank, hidden = int(row.shape[0]), int(row.shape[-1])
     out = torch.zeros_like(row)
-    for index, basis_vector in enumerate(row):
-        target_norm = float(basis_vector.norm())
-        draw = torch.randn(basis_vector.shape[-1], generator=generator, dtype=torch.float32)
-        draw_norm = float(draw.norm())
-        if target_norm and draw_norm:
-            out[index] = draw.to(row.dtype) * (target_norm / draw_norm)
+    draw = torch.randn(rank, hidden, generator=generator, dtype=torch.float32)
+    if rank > hidden:
+        # More rows than the hidden size cannot be orthogonal, so the control can only match the sizes.
+        for index, basis_row in enumerate(draw):
+            draw_norm = float(basis_row.norm())
+            if draw_norm:
+                out[index] = basis_row.to(row.dtype) * float(row[index].norm()) / draw_norm
+        return out
+    q, _ = torch.linalg.qr(draw.T)
+    for index in range(rank):
+        out[index] = q[:, index].to(row.dtype) * float(row[index].norm())
     return out
 
 
@@ -199,7 +209,7 @@ def check_control_layer(direction_rows: int | None, arm_layer: int, wrong_layer:
                          f"recorded rank ({control.get('rank')}) nor one row per layer for a model with "
                          f"{num_layers} layers, so the run has no layer to name for it")
     if wrong_layer is None:
-        if shape == "subspace" and recorded is not None:
+        if shape in ("rank1", "subspace") and recorded is not None:
             wrong_layer = recorded
         else:
             wrong_layer = valid_wrong_row(direction_rows if direction_rows is not None else num_layers + 1,
@@ -210,9 +220,11 @@ def check_control_layer(direction_rows: int | None, arm_layer: int, wrong_layer:
         raise ValueError(f"layer {wrong_layer} is not inside the model's {num_layers} layers")
     if direction_rows is not None and direction_rows < wrong_layer + 2:
         raise ValueError(f"the direction has {direction_rows} rows, so layer {wrong_layer} has no row")
-    if shape == "subspace" and recorded is not None and wrong_layer != recorded:
+    if shape in ("rank1", "subspace") and recorded is not None and wrong_layer != recorded:
         raise ValueError(f"the control estimate was made at layer {recorded}, so layer {wrong_layer} is not a "
-                         "control for it: a stored basis is read at the layer its record names")
+                         "control for it: a file read as a single vector or as a basis is read at the layer its "
+                         "record names, and reusing the arm's file at another layer reports the arm as an "
+                         "independently estimated direction")
     return wrong_layer
 
 

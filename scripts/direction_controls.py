@@ -162,12 +162,15 @@ def unnamed_shape(shape: str, rows: int, num_layers: int, rank: int | None, name
 
 
 def layer_mismatch(record: dict, shape: str, asked: int | None, name: str) -> str:
-    """Why a stored basis cannot be read at a layer its record does not name (issue #66, PR #76 review round 10).
+    """Why a stored basis cannot be read at a layer its record does not name (issue #66,
+    PR #76 review rounds 10 and 18).
 
-    A basis is the estimate made at one layer, so reading it at another layer is not the stored edit and not a
-    control for it. The run accepts the layer the record names, and refuses one it does not.
+    A basis, and a single vector the pipeline stored for one layer, is the estimate made at that layer, so
+    reading it at another layer is not the stored edit and not a control for it. A stack of one row per layer
+    carries an estimate for every layer, so its record does not gate which row the run reads. The run accepts
+    the layer the record names, and refuses one it does not.
     """
-    if shape != "subspace" or record.get("layer") is None or asked is None:
+    if shape not in ("rank1", "subspace") or record.get("layer") is None or asked is None:
         return ""
     if asked != record["layer"]:
         return (f"{name} was estimated at layer {record['layer']}, but the run reads it at layer {asked}, so the "

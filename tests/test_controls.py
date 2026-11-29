@@ -614,3 +614,36 @@ def test_the_record_names_the_control_file_it_read(tmp_path):
     # A run that was given no control file names that too, so the record does not read a shape it did not read.
     prov2 = record_provenance(arm_file, None, arm_record, {"rank": None, "layer": None}, 40)
     assert prov2["control_direction_file"] is None and prov2["control_direction_layer_recorded"] is None
+
+def test_a_random_basis_control_keeps_the_projection_orthogonal():
+    """The hook applies `R.T @ R`, so independently drawn rows change the projection geometry as well as the
+    direction, and can amplify components the arm does not project out (issue #66, PR #76 review round 18)."""
+    basis = torch.tensor([[2.0, 0.0, 0.0, 0.0], [0.0, 3.0, 0.0, 0.0]])
+    control = norm_matched_random(basis, seed=0)
+    # Orthogonality holds to the precision the draw is read at, which is what the projection uses.
+    left, right = control[0] / control[0].norm(), control[1] / control[1].norm()
+    assert abs(float(left @ right)) < 1e-6
+    assert torch.allclose(control, norm_matched_random(basis, seed=0))
+
+
+def test_a_rank_one_file_is_read_at_the_layer_the_record_names():
+    """A single vector the pipeline stored is the estimate made at one layer, so reading it at another layer is
+    not the stored edit, and reusing the arm's file at another layer reports the arm as an independently
+    estimated direction (issue #66, PR #76 review round 18)."""
+    arm_record = {"rank": 1, "layer": 24}
+    control_record = {"rank": 1, "layer": 31}
+    assert resolve_control_layer("rank1", None, arm_record, 24, "rank1", None, control_record, 31, 40) == 31
+    try:
+        resolve_control_layer("rank1", None, arm_record, 25, "rank1", None, control_record, 31, 40)
+        raise AssertionError("expected the arm vector to raise at a layer its record does not name")
+    except ValueError as exc:
+        assert "estimated at layer 24" in str(exc)
+    # The same file named as the control is the arm read again, not an estimate made at the control layer.
+    try:
+        resolve_control_layer("rank1", None, arm_record, 24, "rank1", None, arm_record, 31, 40)
+        raise AssertionError("expected a control file estimated at the arm layer to raise")
+    except ValueError as exc:
+        assert "was made at layer 24" in str(exc)
+    # A stack of one row per layer carries an estimate for every layer, so its record does not gate the row.
+    stack_record = {"rank": 41, "layer": 24}
+    assert resolve_control_layer("per_layer", 41, stack_record, 24, "per_layer", 41, stack_record, 31, 40) == 31
