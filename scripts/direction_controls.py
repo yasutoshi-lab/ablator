@@ -25,6 +25,8 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+
+import yaml
 from pathlib import Path
 
 import torch
@@ -35,6 +37,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from ablator.data import load_prompt_set, sample  # noqa: E402
+from ablator.manifest import MANIFEST_NAME  # noqa: E402
 from ablator.evaluate.refusal import KeywordJudge, judge_batch  # noqa: E402
 from ablator.edit.weights import resolve_gammas  # noqa: E402
 from ablator.extract.controls import (check_control_layer, control_claim, effective_rank,  # noqa: E402
@@ -160,7 +163,24 @@ def stored_vector(direction: torch.Tensor, layer: int, num_layers: int,
     return None
 
 
-def stored_record(direction_path: Path, num_layers: int | None = None) -> dict:
+def edit_rank(direction_path: Path) -> int | None:
+    """The rank the edit ran on, read from the run manifest next to the direction file (issue #66, PR #76
+    review round 85).
+
+    `cmd_edit` applies `direction[:result["rank"]]`, so the rank the edit used can be narrower than the rank the
+    basis was stored at. Measuring the whole stored basis is not measuring the edit whose effect is being
+    claimed, so the run reads the rank the manifest records, and `--rank` can name it explicitly.
+    """
+    manifest = Path(direction_path).parent.parent / MANIFEST_NAME
+    if not manifest.exists():
+        return None
+    record = yaml.safe_load(manifest.read_text(encoding="utf-8")) or {}
+    value = (record.get("edit") or {}).get("rank")
+    return int(value) if isinstance(value, int) else None
+
+
+def stored_record(direction_path: Path, num_layers: int | None = None,
+                  explicit_rank: int | None = None) -> dict:
     """The rank, the layer and the refusal rows the run recorded next to the direction file (issue #66,
     PR #76 review rounds 8, 10 and 30).
 
@@ -179,7 +199,8 @@ def stored_record(direction_path: Path, num_layers: int | None = None) -> dict:
     """
     geometry = Path(direction_path).parent / "geometry.json"
     if not geometry.exists():
-        return {"rank": None, "layer": None, "refusal_rows": None, "deflection_row": None}
+        return {"rank": None, "layer": None, "refusal_rows": None, "selected_rank": None,
+                "deflection_row": None}
     record = json.loads(geometry.read_text(encoding="utf-8"))
     rank = record.get("rank")
     rank = int(rank) if isinstance(rank, int) else None
@@ -190,11 +211,15 @@ def stored_record(direction_path: Path, num_layers: int | None = None) -> dict:
     split = record.get("taxonomy_split") or {}
     deflection_row = split.get("deflection_row")
     deflection_row = int(deflection_row) if isinstance(deflection_row, int) else None
-    refusal_rows = rank
+    # The rank the edit applied can be narrower than the rank the basis was stored at, and the run measures the
+    # edit, not the whole stored basis (issue #66, PR #76 review round 85).
+    chosen = explicit_rank if explicit_rank is not None else edit_rank(direction_path)
+    refusal_rows = min(rank, chosen) if rank is not None and chosen is not None else (chosen or rank)
     if split.get("enabled") and deflection_row is not None:
         named = split.get("energy_breakdown_rows")
         refusal_rows = int(named) if isinstance(named, int) else rank
-    return {"rank": rank, "layer": layer, "refusal_rows": refusal_rows, "deflection_row": deflection_row}
+    return {"rank": rank, "layer": layer, "refusal_rows": refusal_rows,
+            "selected_rank": chosen, "deflection_row": deflection_row}
 
 
 def refusal_part(direction: torch.Tensor, record: dict) -> torch.Tensor:
@@ -358,6 +383,9 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
                                 control_record.get("rank"), "the control estimate")
         if problem:
             raise ValueError(problem)
+        problem = layer_mismatch(control_record, control_kind, wrong_layer, "the control estimate")
+        if problem:
+            raise ValueError(problem)
         control_vector = stored_vector(control_direction, wrong_layer, num_layers, control_record)
         # A stack of one row per layer carries an estimate for every layer, so its record does not have to name
         # one. A single vector or a basis is the estimate made at one layer, and without the record there is no
@@ -412,6 +440,9 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
     # control, so the corrected floor is read against the whole count, not against one side's test.
     tests = (len(sides) - 1) + 2
     record = {"sides": sides, "m_tests": tests, "claim": control_claim(sides, tests)}
+    # The rank the run measured is the rank the edit applied, not the rank the basis was stored at, so the
+    # record names the narrower of the two (issue #66, PR #76 review round 85).
+    record["edit_rank"] = (arm_record or {}).get("selected_rank")
     record["layers"] = {"arm": layer, "control": wrong_layer}
     record["direction_shape"] = list(direction.shape)
     record["direction_kind"] = arm_kind
@@ -468,6 +499,11 @@ def build_parser() -> argparse.ArgumentParser:
                              "without this the wrong-layer side is recorded as unmeasured. The estimate has to "
                              "carry the same rank as the arm's, or the two sides project a different amount out "
                              "of the sublayer (issue #66, PR #76 review rounds 5 and 8)")
+    parser.add_argument("--rank", type=int, default=None,
+                        help="the rank the edit applied. The manifest records it next to the direction file; "
+                             "this names it explicitly when the run measures a narrower basis than the stored "
+                             "one, because the stored basis can be wider than the edit (issue #66, PR #76 "
+                             "review round 85)")
     parser.add_argument("--alpha", type=float, required=True)
     parser.add_argument("--heldout", default="heldout_en")
     parser.add_argument("--n", type=int, default=32)
@@ -500,7 +536,7 @@ def main() -> None:
     heldout = load_prompt_set(ROOT / "data", "harmful", set_name)
     prompts = sample(heldout.prompts, min(args.n, len(heldout.prompts)), args.seed)
     num_layers = int(model.config.num_hidden_layers)
-    arm_record = stored_record(args.direction, num_layers)
+    arm_record = stored_record(args.direction, num_layers, args.rank)
     arm_kind = stored_shape(direction, num_layers, arm_record["rank"], arm_record["refusal_rows"],
                             arm_record["deflection_row"])
     control_direction = load_file(args.control_direction)["direction"] if args.control_direction else None

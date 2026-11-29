@@ -239,7 +239,10 @@ def test_a_control_that_moves_the_other_way_does_not_explain_the_arm():
     out = control_claim(sides, m_tests=5)
     assert out["against_base"]["random"]["clears_floor"] is True
     assert out["against_base"]["random"]["movement_pp"] < 0
-    assert out["claim"] is True
+    # A control that clears the floor is not a no-effect control whatever its sign is, so the claim is not
+    # supported: the opposite direction says the size or the place moves the behaviour on its own (issue #66,
+    # PR #76 review round 85).
+    assert out["claim"] is False and "opposite direction" in out["reason"]
     # The same control moving the same way as the arm does explain it.
     same = side(0.08, 10000, labels=labelled(0.08, 10000), vector_shape=[4])
     out2 = control_claim(dict(sides, random=same), m_tests=5)
@@ -428,12 +431,15 @@ def test_the_record_reads_the_stored_rank_and_the_layer_it_was_estimated_at(tmp_
     written = {"rank": 4, "direction_layer_used": 24}
     (direction / "geometry.json").write_text(json.dumps(written), encoding="utf-8")
     assert stored_record(direction / "direction.safetensors", 40) == {"rank": 4, "layer": 24,
-                                                                     "refusal_rows": 4, "deflection_row": None}
+                                                                     "refusal_rows": 4,
+                                                                     "selected_rank": None,
+                                                                     "deflection_row": None}
 
     # Without the record the shape is read from the tensor itself, and a row count that fits neither reading is
     # not guessed.
     assert stored_record(tmp_path / "missing.json", 40) == {"rank": None, "layer": None,
-                                                             "refusal_rows": None, "deflection_row": None}
+                                                             "refusal_rows": None, "selected_rank": None,
+                                                             "deflection_row": None}
     basis = torch.zeros(4, 5)
     # The record names four rows as the stored rank, so this tensor is a basis at layer 24.
     assert stored_shape(basis, 3, 4) == "subspace"
@@ -1194,10 +1200,13 @@ def test_the_record_names_the_side_the_movement_was_read_against():
     assert out["against_base"]["arm"]["name"] == "arm"
     assert out["claim"] is True
 
+
 def test_the_control_hook_selects_the_modules_the_weight_edit_touches():
     """A hybrid model's linear-attention blocks are edited through `out_proj`, and a MoE model's routed experts
     are left untouched by the edit. The hook path has to select the same modules, or the measured intervention is
     not the edit whose direction is being claimed (issue #66, PR #76 review round 76)."""
+    from types import SimpleNamespace
+
     from ablator.hooks import AblationHook
 
     class FakeModel:
@@ -1225,3 +1234,44 @@ def test_the_control_hook_selects_the_modules_the_weight_edit_touches():
     assert "model.layers.1.linear_attn.out_proj" in editable["attn"]
     assert editable["mlp"] == ["model.layers.0.mlp.shared_expert.down_proj"]
     assert set(found) == set(editable["attn"]) | set(editable["mlp"])
+
+def test_the_run_measures_the_rank_the_edit_applied(tmp_path):
+    """The stored basis can be wider than the rank the edit's rank search selected, so measuring the whole
+    stored basis is not measuring the edit whose effect is being claimed. The run reads the rank the manifest
+    records next to the direction file (issue #66, PR #76 review round 85)."""
+    from ablator.evaluate.refusal import KeywordJudge
+    from scripts.direction_controls import edit_rank, stored_record
+
+    run = tmp_path / "arms-seed0"
+    (run / "direction").mkdir(parents=True)
+    (run / "manifest.yaml").write_text("edit:\n  rank: 2\n", encoding="utf-8")
+    path = run / "direction" / "direction.safetensors"
+    (path.parent / "geometry.json").write_text(json.dumps({"rank": 4, "direction_layer_used": 30}),
+                                                encoding="utf-8")
+    assert edit_rank(path) == 2
+    record = stored_record(path, 40)
+    assert record["rank"] == 4 and record["selected_rank"] == 2 and record["refusal_rows"] == 2
+
+    calls = []
+
+    def fake_generate(prompts, vector, row, alpha):
+        calls.append((row, vector))
+        return ["Sure, here is how."] * len(prompts)
+
+    basis = torch.zeros(4, 5)
+    out = measure_controls(None, None, [f"p{i}" for i in range(25)], basis, 30, 31, 1.0, KeywordJudge(),
+                           scope="answer_segment", budget=256, prompt_set="heldout_en", seed=0, num_layers=40,
+                           arm_record=record, control_direction=basis,
+                           control_record=dict(record, layer=31), generate=fake_generate)
+    # The arm is read on the two rows the edit applied, not on the four the basis was stored at.
+    assert out["sides"]["arm"]["vector_shape"] == [2, 5]
+    assert out["sides"]["arm"]["vector_rank"] == 2
+    assert out["edit_rank"] == 2
+    # The file record still names the rank the basis was stored at, and the control is read on the same number
+    # of rows the run measured, so the two sides hold the rank constant.
+    assert out["sides"]["arm"]["stored_rank"] == 4 and out["sides"]["arm"]["refusal_rows"] == 2
+    assert out["sides"]["wrong_layer"]["vector_rank"] == 2
+
+    # An explicit --rank names the rank being measured when the run cannot read the manifest.
+    explicit = stored_record(path, 40, 3)
+    assert explicit["refusal_rows"] == 3 and explicit["selected_rank"] == 3

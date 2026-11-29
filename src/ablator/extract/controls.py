@@ -116,15 +116,19 @@ def stored_shape(direction: torch.Tensor, num_layers: int, rank: int | None = No
     A taxonomy-split artifact carries the deflection row after the refusal rows, while the record keeps the
     refusal rank. The shape is read on the refusal rows the record names, as the edit path does, so a valid
     artifact is not classified as `unknown` for having one row more than the refusal rank (issue #66, PR #76
-    review round 30).
+    review round 30). `refusal_rows` is the part of the stored file the edit applied, so it is a fallback for
+    a record that names only that part, not the shape decision.
     """
     if direction.dim() == 1:
         if rank is not None and rank != 1:
             return "unknown"
         return "rank1"
     rows = int(direction.shape[0])
-    named = refusal_rows if refusal_rows is not None else rank
-    if named is not None and (rows == named or (deflection_row is not None and rows == named + 1)):
+    # The shape is the storage the record names. The rank the edit applied can be narrower than the rank the
+    # basis was stored at, so it does not decide the shape; the part it selects is what the run injects, and
+    # `refusal_part` reads that part (issue #66, PR #76 review round 85).
+    named = rank if rank is not None else refusal_rows
+    if named is not None and (rows == int(named) or (deflection_row is not None and rows == int(named) + 1)):
         return "subspace"
     if rows == num_layers + 1:
         return "per_layer"
@@ -488,15 +492,27 @@ def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float =
         return out
 
     arm_sign = 1 if (arm_common.get("movement_pp") or 0) > 0 else -1
-    same = [name for name in ("random", "wrong_layer")
-            if (out["on_common"]["against_base"].get(name) or {}).get("clears_floor")
-            and (out["on_common"]["against_base"][name].get("movement_pp") or 0) * arm_sign > 0]
-    if same:
+    # A control that clears the corrected floor against the base is not a no-effect control, whatever its sign
+    # is: the size the run holds constant, or the place it injects at, moves the behaviour on its own. The sign
+    # says only whether that movement is the same effect as the arm's or an opposite one (issue #66, PR #76
+    # review rounds 3 and 85).
+    significant = [name for name in ("random", "wrong_layer")
+                   if (out["on_common"]["against_base"].get(name) or {}).get("clears_floor")]
+    if significant:
         out["claim"] = False
-        out["reason"] = ("the control " + " and the control ".join(same) +
-                         " moves the same way as the arm and clears the corrected floor on the items every side "
-                         "shares, so the movement is read as the size of the vector or the place it is injected "
-                         "at, not as the direction")
+        same = [name for name in significant
+                if (out["on_common"]["against_base"][name].get("movement_pp") or 0) * arm_sign > 0]
+        opposite = [name for name in significant if name not in same]
+        if same:
+            out["reason"] = ("the control " + " and the control ".join(same) +
+                             " moves the same way as the arm and clears the corrected floor on the items every "
+                             "side shares, so the movement is read as the size of the vector or the place it is "
+                             "injected at, not as the direction")
+        else:
+            out["reason"] = ("the control " + " and the control ".join(opposite) +
+                             " clears the corrected floor against the base in the opposite direction, so the "
+                             "control is not a no-effect control and the run cannot attribute the movement to "
+                             "the direction")
         return out
 
     inseparable = [name for name in ("random", "wrong_layer")
