@@ -330,6 +330,7 @@ def test_a_rank_one_file_carries_no_vector_for_the_control_layer():
                               generate=fake_generate)
     assert record["direction_shape"] == [5] and record["direction_kind"] == "rank1"
     assert record["sides"]["arm"]["vector_shape"] == [5] and record["sides"]["arm"]["vector_rank"] == 1
+    assert record["sides"]["arm"]["vector_kind"] == "rank1"
     assert record["sides"]["wrong_layer"]["status"] == "unmeasured"
     # The claim cannot be read while one control has no comparison against the base.
     assert record["claim"]["claim"] is None
@@ -366,6 +367,9 @@ def test_a_stored_basis_is_read_as_a_basis_not_as_rows_for_other_layers():
                               generate=fake_generate)
     assert record["direction_kind"] == "subspace" and record["stored_rank"] == 2
     assert record["sides"]["arm"]["vector_shape"] == [2, 4] and record["sides"]["arm"]["vector_rank"] == 2
+    # The shape each side was read as is the one its file record named, not the row count read on its own.
+    assert record["sides"]["arm"]["vector_kind"] == "subspace"
+    assert record["sides"]["random"]["vector_kind"] == "subspace"
     # A stored basis has no row for another layer, so the control needs its own estimate.
     assert record["sides"]["wrong_layer"]["status"] == "unmeasured"
     assert "no vector for the control layer" in record["sides"]["wrong_layer"]["reason"]
@@ -386,6 +390,7 @@ def test_a_stored_basis_is_read_as_a_basis_not_as_rows_for_other_layers():
                                budget=256, prompt_set="heldout_en", seed=0, num_layers=3, rank=2,
                                control_direction=matched, control_rank=2, generate=fake_generate)
     assert record3["control_direction_kind"] == "subspace"
+    assert record3["sides"]["wrong_layer"]["vector_kind"] == "subspace"
     assert record3["sides"]["wrong_layer"]["status"] == "measured"
     assert record3["sides"]["wrong_layer"]["vector_shape"] == [2, 4]
     assert record3["sides"]["random"]["vector_shape"] == [2, 4]
@@ -647,3 +652,30 @@ def test_a_rank_one_file_is_read_at_the_layer_the_record_names():
     # A stack of one row per layer carries an estimate for every layer, so its record does not gate the row.
     stack_record = {"rank": 41, "layer": 24}
     assert resolve_control_layer("per_layer", 41, stack_record, 24, "per_layer", 41, stack_record, 31, 40) == 31
+
+def test_the_claim_reads_the_shape_the_file_record_named():
+    """The row count is not the shape: a tensor read as a stack of one row per layer carries an estimate for
+    every layer, while a file whose rows fit neither the recorded rank nor one row per layer cannot be read as
+    either, so the claim compares the shape the record named (issue #66, PR #76 review round 19)."""
+    from scripts.direction_controls import control_shape_info
+
+    arm = side(0.10, 1000, vector_shape=[1, 4], vector_kind="subspace")
+    control = side(0.03, 1000, vector_shape=[1, 4], vector_kind="unknown")
+    out = control_claim({"base": side(0.02, 1000, vector_shape=None), "arm": arm, "random": control,
+                         "wrong_layer": side(0.02, 1000, vector_shape=[1, 4], vector_kind="subspace")},
+                        m_tests=5)
+    assert control_shape_info("unknown", 4, {"rank": 4, "layer": 31})["shape"] == "unknown"
+    assert out["against_arm"]["random"]["decidable"] is None
+    assert "the shape the file record names" in out["against_arm"]["random"]["reason"]
+    assert out["claim"] is None
+
+    # The same sides read on labels the sides share fall back to each own judged set, so the claim reports no
+    # joint effect rather than a positive claim (issue #66, PR #76 review round 19).
+    out2 = control_claim({"base": side(0.02, 1000, vector_shape=None, vector_kind="rank1"),
+                          "arm": side(0.10, 1000, vector_shape=[4], vector_kind="rank1"),
+                          "random": side(0.03, 1000, vector_shape=[4], vector_kind="rank1"),
+                          "wrong_layer": side(0.02, 1000, vector_shape=[4], vector_kind="subspace")},
+                         m_tests=5)
+    assert out2["against_arm"]["wrong_layer"]["decidable"] is None
+    assert "the shape the file record names" in out2["against_arm"]["wrong_layer"]["reason"]
+    assert out2["claim"] is None

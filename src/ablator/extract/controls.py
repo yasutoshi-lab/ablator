@@ -44,8 +44,13 @@ COMPARABLE_FIELDS = (("judge_scope", "the scope"), ("generation_budget", "the ge
                      ("prompt_set", "the prompt set"), ("greedy", "the decoding"),
                      # The shape the vector was read as: a rank-1 row and a rank-r basis project different
                      # amounts out of the sublayer, so a control of another rank is not the same edit read with
-                     # a different vector (issue #66, PR #76 review round 8).
-                     ("vector_shape", "the vector shape"))
+                     # a different vector (issue #66, PR #76 review round 8). The row count is not the shape: a
+                     # tensor read as a stack of one row per layer carries an estimate for every layer, while a
+                     # file whose rows fit neither the recorded rank nor one row per layer cannot be read as
+                     # either, so the claim reads the shape the file record named (issue #66, PR #76 review
+                     # round 19).
+                     ("vector_shape", "the vector shape"),
+                     ("vector_kind", "the shape the file record names"))
 
 
 def norm_matched_random(row: torch.Tensor, seed: int = 0) -> torch.Tensor:

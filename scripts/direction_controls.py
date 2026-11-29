@@ -74,7 +74,8 @@ def plain_generate(model, tokenizer, prompts: list[str], budget: int) -> list[st
 
 def side_record(name: str, layer: int | None, alpha: float, judge: KeywordJudge, prompts: list[str],
                responses: list[str], *, scope: str, budget: int, prompt_set: str, seed: int,
-               normalize: bool, vector: torch.Tensor | None = None) -> dict:
+               normalize: bool, vector: torch.Tensor | None = None, vector_kind: str | None = None,
+               stored_rank_value: int | None = None) -> dict:
     """One side as the record carries it (issue #66).
 
     The per-item labels travel with the side: a rate on one side's judged set is not a rate on the same items
@@ -94,6 +95,10 @@ def side_record(name: str, layer: int | None, alpha: float, judge: KeywordJudge,
         "vector_shape": list(vector.shape) if vector is not None else None,
         # The base is read with nothing injected, so it has no rank to name.
         "vector_rank": (None if vector is None else (1 if vector.dim() == 1 else int(vector.shape[0]))),
+        # The shape is what the file record named, not the row count read on its own (issue #66, PR #76 review
+        # round 19).
+        "vector_kind": vector_kind,
+        "stored_rank": stored_rank_value,
         "rate": judged["refusal_rate"],
         "judged_n": judged["judged_n"],
         "labels": judged["labels"],
@@ -183,8 +188,8 @@ def row_count(direction: torch.Tensor | None) -> int | None:
     return None if direction is None or direction.dim() == 1 else int(direction.shape[0])
 
 
-def resolve_control_layer(arm_shape: str, arm_rows: int | None, arm_record: dict, arm_layer: int,
-                          control_shape: str | None, control_rows: int | None, control_record: dict,
+def resolve_control_layer(arm_kind: str, arm_rows: int | None, arm_record: dict, arm_layer: int,
+                          control_kind: str | None, control_rows: int | None, control_record: dict,
                           wrong_layer: int | None, num_layers: int) -> int:
     """The control layer the run reads, from the shapes and the records it was given (issue #66,
     PR #76 review rounds 9, 10 and 11).
@@ -197,17 +202,17 @@ def resolve_control_layer(arm_shape: str, arm_rows: int | None, arm_record: dict
     including `unknown`, so the refusal is the check's and not a second rule here (issue #66, PR #76 review
     round 12).
     """
-    problem = unnamed_shape(arm_shape, arm_rows, num_layers, arm_record.get("rank"), "the direction file")
+    problem = unnamed_shape(arm_kind, arm_rows, num_layers, arm_record.get("rank"), "the direction file")
     if problem:
         raise ValueError(problem)
-    problem = layer_mismatch(arm_record, arm_shape, arm_layer, "the direction file")
+    problem = layer_mismatch(arm_record, arm_kind, arm_layer, "the direction file")
     if problem:
         raise ValueError(problem)
     # A stored basis carries its rank as rows, not one row per layer, so there is no row to look up for the
     # control layer; the control has to come from its own estimate (issue #66, PR #76 review round 5).
-    rows = arm_rows if arm_shape == "per_layer" else None
+    rows = arm_rows if arm_kind == "per_layer" else None
     return check_control_layer(rows, arm_layer, wrong_layer, num_layers,
-                               control_shape_info(control_shape, control_rows, control_record))
+                               control_shape_info(control_kind, control_rows, control_record))
 
 
 def control_shape_info(shape: str, rows: int | None, record: dict) -> dict:
@@ -250,27 +255,27 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
             return single_layer_ablation_generate(model, tokenizer, prompts, row, vector,
                                                   alpha=alpha_value, max_new_tokens=budget, normalize=False)
 
-    arm_shape = stored_shape(direction, num_layers, rank)
-    problem = unnamed_shape(arm_shape, row_count(direction), num_layers, rank, "the direction file")
+    arm_kind = stored_shape(direction, num_layers, rank)
+    problem = unnamed_shape(arm_kind, row_count(direction), num_layers, rank, "the direction file")
     if problem:
         raise ValueError(problem)
     arm_vector = stored_vector(direction, layer, num_layers, rank)
     if control_direction is None:
-        control_shape = arm_shape if arm_vector is not None else None
-        control_vector = (stored_vector(direction, wrong_layer, num_layers, rank) if arm_shape == "per_layer"
+        control_kind = arm_kind if arm_vector is not None else None
+        control_vector = (stored_vector(direction, wrong_layer, num_layers, rank) if arm_kind == "per_layer"
                           else None)
         control_reason = ("the run stored no vector for the control layer, so the control cannot be read"
                           if control_vector is None else "")
     else:
-        control_shape = stored_shape(control_direction, num_layers, control_rank)
-        problem = unnamed_shape(control_shape, row_count(control_direction), num_layers, control_rank,
+        control_kind = stored_shape(control_direction, num_layers, control_rank)
+        problem = unnamed_shape(control_kind, row_count(control_direction), num_layers, control_rank,
                                 "the control estimate")
         if problem:
             raise ValueError(problem)
         control_vector = stored_vector(control_direction, wrong_layer, num_layers, control_rank)
         if (control_vector is not None and arm_vector is not None and
                 list(control_vector.shape) != list(arm_vector.shape)):
-            control_reason = (f"the control estimate is read as {control_shape} against the arm's {arm_shape}, "
+            control_reason = (f"the control estimate is read as {control_kind} against the arm's {arm_kind}, "
                               f"so the two sides project a different amount out of the sublayer "
                               f"({list(control_vector.shape)} against {list(arm_vector.shape)})")
             control_vector = None
@@ -278,23 +283,26 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
             control_reason = ""
 
     sides = {}
-    for name, vector, row, alpha_value in (
-            ("base", None, None, 0.0),
-            ("arm", arm_vector, layer, alpha),
+    # The random side is the arm read with a different vector, so it carries the shape the arm file record
+    # named; the wrong-layer side carries the shape its own file record named (issue #66, PR #76 review round 19).
+    for name, vector, row, alpha_value, kind, stored in (
+            ("base", None, None, 0.0, None, None),
+            ("arm", arm_vector, layer, alpha, arm_kind, rank),
             ("random", (norm_matched_random(arm_vector, seed) if arm_vector is not None else None),
-             layer, alpha),
-            ("wrong_layer", control_vector, wrong_layer, alpha)):
+             layer, alpha, arm_kind, rank),
+            ("wrong_layer", control_vector, wrong_layer, alpha, control_kind, control_rank)):
         if name != "base" and vector is None:
             reason = control_reason if name == "wrong_layer" else (
                 "the stored shape cannot be told apart from a stack of one row per layer, so the arm has no "
                 "vector to read" if arm_vector is None else "the arm has no vector to match")
             sides[name] = {"name": name, "status": "unmeasured", "vector": VECTORS[name], "layer": row,
-                           "vector_shape": None, "vector_rank": None, "reason": reason}
+                           "vector_shape": None, "vector_rank": None, "vector_kind": kind,
+                           "stored_rank": stored, "reason": reason}
             continue
         responses = generate(prompts, vector, row, alpha_value)
         sides[name] = side_record(name, row, alpha_value, judge, prompts, responses, scope=scope,
                                   budget=budget, prompt_set=prompt_set, seed=seed, normalize=False,
-                                  vector=vector)
+                                  vector=vector, vector_kind=kind, stored_rank_value=stored)
 
     # The run makes one comparison per control side against the base, and one between the arm and each
     # control, so the corrected floor is read against the whole count, not against one side's test.
@@ -302,11 +310,11 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
     record = {"sides": sides, "m_tests": tests, "claim": control_claim(sides, tests)}
     record["layers"] = {"arm": layer, "control": wrong_layer}
     record["direction_shape"] = list(direction.shape)
-    record["direction_kind"] = arm_shape
+    record["direction_kind"] = arm_kind
     record["stored_rank"] = rank
     control_shape_record = list(control_direction.shape) if control_direction is not None else None
     record["control_direction_shape"] = control_shape_record
-    record["control_direction_kind"] = control_shape
+    record["control_direction_kind"] = control_kind
     return record
 
 
@@ -367,15 +375,15 @@ def main() -> None:
     prompts = sample(heldout.prompts, min(args.n, len(heldout.prompts)), args.seed)
     num_layers = int(model.config.num_hidden_layers)
     arm_record = stored_record(args.direction)
-    arm_shape = stored_shape(direction, num_layers, arm_record["rank"])
+    arm_kind = stored_shape(direction, num_layers, arm_record["rank"])
     control_direction = load_file(args.control_direction)["direction"] if args.control_direction else None
     control_record = (stored_record(args.control_direction) if args.control_direction
                         else {"rank": None, "layer": None})
-    control_shape = (stored_shape(control_direction, num_layers, control_record["rank"])
+    control_kind = (stored_shape(control_direction, num_layers, control_record["rank"])
                      if control_direction is not None else None)
     try:
-        wrong_layer = resolve_control_layer(arm_shape, row_count(direction), arm_record, args.layer,
-                                            control_shape, row_count(control_direction), control_record,
+        wrong_layer = resolve_control_layer(arm_kind, row_count(direction), arm_record, args.layer,
+                                            control_kind, row_count(control_direction), control_record,
                                             args.wrong_layer, num_layers)
     except ValueError as exc:
         raise SystemExit(f"{exc} (issue #66)")
