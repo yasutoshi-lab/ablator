@@ -1163,6 +1163,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
             # section has to be attributable to the set it was judged on, not to whatever set the later
             # call loaded (issue #14).
             "prompt_set_id": heldout_sha,
+            # The call that measured this section, written next to the rate. A run interrupted after this write
+            # never appends the eval event that would have recorded its producer, so the section's own record is
+            # what a later report can read (issue #70, PR #95 review round 1).
+            "measured_by": {"arm": args.arm, "weights_source": weights_source},
         }
         (eval_dir / "refusal.json").write_text(json.dumps(results["refusal"], ensure_ascii=False, indent=2), "utf-8")
 

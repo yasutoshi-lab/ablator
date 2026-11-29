@@ -284,7 +284,7 @@ def test_a_refusal_file_with_no_producer_event_stays_unmeasured(tmp_path):
 
     kinds = claim_types(load(run_dir), "ours", load_eval_results(run_dir))
     assert kinds["necessity"]["status"] == "unmeasured"
-    assert "no eval event recorded the refusal section" in kinds["necessity"]["reason"]
+    assert "no record names the call that computed the refusal section" in kinds["necessity"]["reason"]
     assert "issue #50" in render_model_card(run_dir, None, "ours")
 
 
@@ -494,3 +494,28 @@ def test_a_single_named_edit_with_an_unlabelled_evaluation_is_reportable(tmp_pat
     kinds = claim_types(load(run_dir), "ours", load_eval_results(run_dir))
     assert kinds["necessity"]["status"] == "measured" and kinds["necessity"]["arm"] == "ours"
     assert "measured by the removal arm (`ours`)" in render_model_card(run_dir, None, "ours")
+
+
+def test_the_section_s_own_record_names_the_interrupted_writer(tmp_path):
+    """A run interrupted after writing the refusal section never appends the event that would have recorded its
+    producer. The section's own record names the call that measured it, so an earlier eval event naming another
+    arm is not read as this file's producer (issue #70, PR #95 review round 1)."""
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="tiny", config="default")
+    update(manifest, edit={"arm": "A", "op": "removal"})
+    _event(manifest, "edit", "2026-11-30T00:00:00+00:00", arm="A", op="removal")
+    eval_dir = run_dir / "eval"
+    eval_dir.mkdir(parents=True)
+    # Arm A's call measured the section and was interrupted before its event was appended. The section's own
+    # record is the only place that names it; the later call for arm B only resumed the section.
+    (eval_dir / "refusal.json").write_text(json.dumps({
+        "scope": "answer_segment", "base": {"refusal_rate": 0.9, "judged_n": 10},
+        "refusal_rate": 0.1, "judged_n": 10,
+        "measured_by": {"arm": "A", "weights_source": "reconstruction"}}), encoding="utf-8")
+    _event(manifest, "edit", "2026-11-30T00:10:00+00:00", arm="B", op="removal")
+    _event(manifest, "eval", "2026-11-30T00:20:00+00:00", arm="B", sections=[],
+           resumed_sections=["refusal"], weights_source="reconstruction")
+    write(run_dir, manifest)
+
+    kinds = claim_types(load(run_dir), "A", load_eval_results(run_dir))
+    assert kinds["necessity"]["status"] == "measured" and kinds["necessity"]["arm"] == "A"

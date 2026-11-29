@@ -168,14 +168,17 @@ def _behavioural_reading(manifest: dict, evals: dict, arm_name: str | None,
     if arm_side is None:
         return None, "the record carries no rate for the arm being reported"
 
-    # The reading belongs to the event that computed the refusal section, not to the last call that touched the
-    # file (issue #70, review round 6). A record whose event names no producer cannot say which call produced
-    # the rate it carries, and stays unmeasured (issue #70, review round 7).
+    # The reading belongs to the call that computed the refusal section, not to the last call that touched the
+    # file (issue #70, review round 6). A run interrupted after the section was written never appends the event
+    # that would have recorded its producer, so the section's own record is read first and the event is the
+    # fallback for records written before that (issue #70, PR #95 review round 1). A record that names the
+    # producer nowhere cannot say which measurement produced the rate it carries (issue #70, review round 7).
+    own = payload.get("measured_by") or {}
     producer = _refusal_producer(manifest)
-    if producer is None:
-        return None, ("no eval event recorded the refusal section as one it computed, so the record cannot say "
-                      "which call produced the rate it carries")
-    evaluated = (producer.get("details") or {}).get("arm")
+    if not own and producer is None:
+        return None, ("no record names the call that computed the refusal section, so the record cannot say "
+                      "which measurement produced the rate it carries")
+    evaluated = own.get("arm") or ((producer.get("details") or {}).get("arm") if producer else None)
     edits = [event for event in manifest.get("events", []) if event.get("event") == "edit"]
     named_arms = sorted({(event.get("details") or {}).get("arm") for event in edits} - {None})
     if evaluated is None:
@@ -197,13 +200,20 @@ def _behavioural_reading(manifest: dict, evals: dict, arm_name: str | None,
     # The order the events were appended is what the reading uses: a manifest time has second precision, so an
     # event appended after the evaluation can carry the same time as it (issue #70, review round 11).
     events = manifest.get("events", [])
-    producer_index = events.index(producer)
+    producer_index = events.index(producer) if producer in events else len(events)
     edits_before = [event for event in events[:producer_index] if event.get("event") == "edit"]
     artifacts_before = [event for event in events[:producer_index] if event.get("event") in ("save", "export")]
-    source = (producer.get("details") or {}).get("weights_source")
+    source = own.get("weights_source") or ((producer.get("details") or {}).get("weights_source")
+                                           if producer else None)
     reported = _edit_event(manifest, arm_name, named)
     weights_arm, loaded_edit = None, None
-    if source == "artifact" or (source is None and artifacts_before):
+    if own.get("arm"):
+        # The section's own record names the call that measured it. The edit that call reconstructed from was its
+        # own record, so the reading is attributed to that call's edit and not to the edit current when a later
+        # call only resumed the section (issue #70, PR #95 review round 1).
+        loaded_edit = next((event for event in events if event.get("event") == "edit"
+                            and (event.get("details") or {}).get("arm") == own["arm"]), None)
+    elif source == "artifact" or (source is None and artifacts_before):
         if not artifacts_before:
             # An artifact restored or copied into a run carries no event that produced it, so the record cannot
             # say which edit its rate measured (issue #70, review round 12).
