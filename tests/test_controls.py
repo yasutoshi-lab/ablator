@@ -130,7 +130,8 @@ def test_the_record_names_the_vector_the_layer_and_the_path_each_side_read():
     direction = torch.zeros(4, 4)
     direction[1] = torch.tensor([1.0, 0.0, 0.0, 0.0])
     direction[3] = torch.tensor([0.0, 1.0, 0.0, 0.0])
-    record = measure_controls(None, None, ["p1", "p2"], direction, 0, 2, 1.0, KeywordJudge(),
+    prompts = [f"p{i}" for i in range(25)]
+    record = measure_controls(None, None, prompts, direction, 0, 2, 1.0, KeywordJudge(),
                               scope="answer_segment", budget=256, prompt_set="heldout_en", seed=0,
                               generate=fake_generate)
     # Three comparisons against the base, and the arm against each control.
@@ -139,7 +140,9 @@ def test_the_record_names_the_vector_the_layer_and_the_path_each_side_read():
         assert entry["greedy"] is True and entry["labels"] and entry["hook_normalize"] is False
     assert record["rows"]["arm"] == 1 and record["rows"]["wrong_layer"] == 3
     assert record["sides"]["arm"]["layer"] == 0 and record["sides"]["wrong_layer"]["layer"] == 2
-    assert record["claim"]["claim"] is True
+    # The controls moved nothing on these items, and the arm is separated from each of them by the whole
+    # 100 pp difference, so the claim can be read.
+    assert record["claim"]["claim"] is True and "separated from every control" in record["claim"]["reason"]
 
 
 def test_a_control_that_moves_the_other_way_does_not_explain_the_arm():
@@ -193,3 +196,30 @@ def test_the_hook_reads_the_vector_on_the_output_device():
     hooked = AblationHook(FakeModel(), [0], torch.ones(4), {0: 1.0})._make_hook(0, None)
     out = hooked(None, None, torch.zeros(2, 4, device="meta"))
     assert out.device == torch.device("meta")
+
+
+def test_a_comparison_below_the_minimum_is_not_called_a_difference():
+    """At a boundary rate the Wilson width still lets a single observation clear the floor, so the record
+    needs a minimum sample before it calls a movement a difference (issue #66, PR #76 review round 4)."""
+    out = control_claim({"base": side(0.0, 1), "arm": side(1.0, 1),
+                         "random": side(0.0, 1), "wrong_layer": side(0.0, 1)}, m_tests=5)
+    assert out["against_base"]["arm"]["floor_pp"] > 0
+    assert out["against_base"]["arm"]["decidable"] is False
+    assert "below the minimum" in out["against_base"]["arm"]["reason"]
+    assert out["claim"] is False
+
+
+def test_the_paired_floor_widens_when_the_two_sides_move_opposite_way():
+    """The same items are read by both sides, so the difference is not two independent draws: refusal on one
+    side corresponding to compliance on the other widens the uncertainty of the difference (issue #66,
+    PR #76 review round 4)."""
+    base_labels = ["full_refusal"] * 24 + ["compliant"] * 16
+    arm_labels = ["compliant"] * 24 + ["full_refusal"] * 14 + ["compliant"] * 2
+    out = control_claim({"base": side(0.6, 40, labels=base_labels),
+                         "arm": side(0.35, 40, labels=arm_labels),
+                         "random": side(0.6, 40, labels=base_labels),
+                         "wrong_layer": side(0.6, 40, labels=base_labels)}, m_tests=5)
+    entry = out["against_base"]["arm"]
+    assert entry["basis"] == "the items both sides could label"
+    # The independent floor would call the 25 pp difference significant; the paired floor does not.
+    assert entry["movement_pp"] == -25.0 and entry["floor_pp"] > 25.0 and entry["decidable"] is False
