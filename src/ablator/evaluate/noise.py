@@ -33,6 +33,10 @@ SCOPE_NAMES = {"segment": "answer_segment", "whole": "whole_text"}
 # so a record that names nothing cannot be called compatible with a run that names conditions.
 CONDITION_FIELDS = ("model", "set", "tasks", "seed", "generation_budget", "generation_batch_size", "greedy",
                     "judge", "decoding")
+# Two counts that turn into the same number of percentage points can land on different floats depending on the
+# order the multiply and the divide take (issue #68, PR #80 review round 11). The comparison keeps a tolerance of
+# its own so a movement equal to the repeat's difference is not called a difference by a last-bit drift.
+EQUALITY_TOLERANCE_PP = 1e-9
 
 
 def refused(label: str | None) -> bool:
@@ -251,7 +255,7 @@ def difference_decision(movement_pp: float | None, sampling_decided: bool | None
     # null repeat's difference is the harness's own noise, not a difference the run measured (issue #68, PR #80
     # review round 2).
     noise_floor = noise.get("noise_floor_full_pp", noise.get("noise_floor_pp"))
-    decision["difference"] = abs(movement_pp) > noise_floor
+    decision["difference"] = abs(movement_pp) > noise_floor + EQUALITY_TOLERANCE_PP
     decision["reason"] = ("the movement clears the sampling side and the measured noise floor"
                           if decision["difference"] else
                           "the movement clears the sampling side but not the measured noise floor, so the record "

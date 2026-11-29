@@ -36,7 +36,7 @@ import math
 
 import torch
 
-from ..evaluate.noise import conditions_mismatch, decision_floor, sample_mismatch
+from ..evaluate.noise import (EQUALITY_TOLERANCE_PP, conditions_mismatch, decision_floor, sample_mismatch)
 from ..evaluate.refusal import REFUSAL_LABELS
 from ..evaluate.stats import two_proportion_floor, wilson
 
@@ -385,7 +385,7 @@ def _compare(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: f
     # the difference the harness produced on its own is that difference and not a measurement (issue #68,
     # PR #80 review round 2).
     entry["decidable"] = bool(movement) and abs(movement) >= floor and (
-        noise.get("status") != "measured" or abs(movement) > noise_floor)
+            noise.get("status") != "measured" or abs(movement) > noise_floor + EQUALITY_TOLERANCE_PP)
     entry["clears_floor"] = entry["decidable"]
     entry["reason"] = ("the movement clears the corrected floor" if entry["decidable"]
                        else "the movement is inside the corrected floor, so the sample cannot decide it")

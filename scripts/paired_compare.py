@@ -174,7 +174,9 @@ def run_labels(args, rules: dict) -> None:
             f"{args.a}_refused": sum(1 for k in judged if refused(la[k])),
             f"{args.b}_refused": sum(1 for k in judged if refused(lb[k])),
             "only_" + args.a: only_a, "only_" + args.b: only_b,
-            "delta_pp": (only_b - only_a) / len(judged) * 100,
+            # The same arithmetic order as the null repeat, so a movement equal to the repeat's difference is
+            # not read past equality by a last-bit drift (issue #68, PR #80 review round 11).
+            "delta_pp": 100.0 * (only_b - only_a) / len(judged),
             "method": rules["benchmark_deltas"],
             "seed": args.bootstrap_seed,
             "n_resamples": args.n_resamples or rules["n_resamples"],
@@ -309,7 +311,7 @@ def main() -> None:
                 "n": len(common),
                 "base_acc": sum(base_items[k] for k in common) / max(len(common), 1),
                 "arm_acc": sum(items[k] for k in common) / max(len(common), 1),
-                "delta_pp": (c - b) / max(len(common), 1) * 100,
+                "delta_pp": 100.0 * (c - b) / max(len(common), 1),
                 "method": rules["benchmark_deltas"],
                 "seed": args.bootstrap_seed,
                 "n_resamples": args.n_resamples or rules["n_resamples"],

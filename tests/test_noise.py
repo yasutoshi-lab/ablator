@@ -737,3 +737,22 @@ def test_the_harness_decision_reads_the_model_from_the_arm_record(tmp_path):
     assert read["status"] == "unmeasured" and "decoding" in read["reason"]
     read = null_repeat_record(str(path), "gsm8k", dict(conditions, names=[str(i) for i in range(20)]))
     assert read["status"] == "measured"
+
+
+def test_an_equal_movement_is_not_called_a_difference_by_last_bit_drift():
+    """A movement equal to the repeat's difference is the harness's own noise, not something the run measured.
+    Two arithmetic orders can land on different last bits for the same counts, so the comparison keeps a
+    tolerance of its own, and both sides compute percentage points the same way
+    (issue #68, PR #80 review round 11)."""
+    from ablator.evaluate.noise import EQUALITY_TOLERANCE_PP, flags_repeat
+
+    names = [f"p{i}" for i in range(11)]
+    noise = flags_repeat("answer_segment", [1] * 2 + [0] * 9, [1] * 11, {}, {"paired_by": "prompt",
+                                                                            "items": 11, "names": names}, names)
+    assert noise["movement_pp"] == 81.82
+    drift = 9 / 11 * 100
+    assert drift != noise["noise_floor_full_pp"]
+    assert noise["noise_floor_full_pp"] - drift < EQUALITY_TOLERANCE_PP
+    assert difference_decision(drift, True, noise)["difference"] is False
+    # A movement past the tolerance is still a difference.
+    assert difference_decision(drift + 1e-6, True, noise)["difference"] is True
