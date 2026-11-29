@@ -65,7 +65,10 @@ class AblationHook:
         device = next(self.model.parameters()).device
         d = self.direction
         if self.normalize:
-            d = (d / d.norm().clamp_min(1e-12)) if d.dim() == 1 else d / d.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+            if d.dim() == 1:
+                d = d / d.norm().clamp_min(1e-12)
+            else:
+                d = d / d.norm(dim=-1, keepdim=True).clamp_min(1e-12)
         r = d.to(device, torch.float32)
         g = gamma.to(device, torch.float32) if gamma is not None else None
 
