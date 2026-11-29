@@ -69,25 +69,31 @@ class AblationHook:
         r = d.to(device, torch.float32)
         g = gamma.to(device, torch.float32) if gamma is not None else None
 
-        def project_out(y_eff: torch.Tensor) -> torch.Tensor:
-            # rank-1: alpha (y.r) r ; subspace: alpha (y.R^T) R
-            if r.dim() == 1:
-                return alpha * (y_eff @ r).unsqueeze(-1) * r
-            return alpha * (y_eff @ r.T) @ r
-
         def hook(_module, _inputs, output):
+            # A sharded model puts different layers on different cards, so the vector has to be read on the
+            # device the hooked output comes back on, not on the first parameter's device (issue #66).
+            first = output[0] if isinstance(output, tuple) else output
+            r_local = r.to(first.device) if r.device != first.device else r
+            g_local = g.to(first.device) if g is not None else None
+
+            def project_out(y_eff: torch.Tensor) -> torch.Tensor:
+                # rank-1: alpha (y.r) r ; subspace: alpha (y.R^T) R
+                if r_local.dim() == 1:
+                    return alpha * (y_eff @ r_local).unsqueeze(-1) * r_local
+                return alpha * (y_eff @ r_local.T) @ r_local
+
             if isinstance(output, tuple):
                 y = output[0].float()
-                y_eff = g * y if g is not None else y
+                y_eff = g_local * y if g_local is not None else y
                 delta = project_out(y_eff)
-                if g is not None:
-                    delta = delta / g.clamp_min(1e-12)
+                if g_local is not None:
+                    delta = delta / g_local.clamp_min(1e-12)
                 return (y - delta).to(output[0].dtype), *output[1:]
             y = output.float()
-            y_eff = g * y if g is not None else y
+            y_eff = g_local * y if g_local is not None else y
             delta = project_out(y_eff)
-            if g is not None:
-                delta = delta / g.clamp_min(1e-12)
+            if g_local is not None:
+                delta = delta / g_local.clamp_min(1e-12)
             return (y - delta).to(output.dtype)
 
         return hook

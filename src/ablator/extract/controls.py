@@ -233,12 +233,16 @@ def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float =
         out["against_arm"][name] = _compare(arm_side, side, m_tests, alpha)
         out["against_arm"][name]["name"] = name
 
-    clearing = [c["name"] for c in controls if c.get("clears_floor")]
-    if clearing:
+    # A control explains the arm only when it moves the same way. A control that moves significantly the other
+    # way does not account for the arm's movement, and the arm still has to be separated from it.
+    arm_sign = 1 if (arm_entry.get("movement_pp") or 0) > 0 else -1
+    same_direction = [c["name"] for c in controls
+                      if c.get("clears_floor") and (c.get("movement_pp") or 0) * arm_sign > 0]
+    if same_direction:
         out["claim"] = False
-        out["reason"] = ("the control " + " and the control ".join(clearing) +
-                         " clears the corrected floor against the base, so the movement is read as the size of "
-                         "the vector or the place it is injected at, not as the direction")
+        out["reason"] = ("the control " + " and the control ".join(same_direction) +
+                         " moves the same way as the arm and clears the corrected floor, so the movement is "
+                         "read as the size of the vector or the place it is injected at, not as the direction")
         return out
 
     inseparable = [name for name in ("random", "wrong_layer")

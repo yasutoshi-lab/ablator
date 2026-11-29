@@ -79,7 +79,7 @@ def test_the_claim_needs_the_arm_separated_from_each_control():
 
     # A control that clears the floor against the base says the movement is the size or the place.
     out2 = control_claim(dict(sides, random=side(0.09, 1000)), m_tests=5)
-    assert out2["claim"] is False and "the control random clears" in out2["reason"]
+    assert out2["claim"] is False and "the control random moves the same way" in out2["reason"]
 
     # A control inside its own floor is not evidence that it had no effect: the arm and the control cannot be
     # separated on a 1.2 pp difference against a floor of about 3.3 pp.
@@ -140,3 +140,56 @@ def test_the_record_names_the_vector_the_layer_and_the_path_each_side_read():
     assert record["rows"]["arm"] == 1 and record["rows"]["wrong_layer"] == 3
     assert record["sides"]["arm"]["layer"] == 0 and record["sides"]["wrong_layer"]["layer"] == 2
     assert record["claim"]["claim"] is True
+
+
+def test_a_control_that_moves_the_other_way_does_not_explain_the_arm():
+    """A significant control movement in the opposite direction is not the same effect (issue #66,
+    PR #76 review round 3)."""
+    sides = {"base": side(0.02, 10000), "arm": side(0.10, 10000),
+             "random": side(0.00, 10000), "wrong_layer": side(0.02, 10000)}
+    out = control_claim(sides, m_tests=5)
+    assert out["against_base"]["random"]["clears_floor"] is True
+    assert out["against_base"]["random"]["movement_pp"] < 0
+    assert out["claim"] is True
+    # The same control moving the same way as the arm does explain it.
+    out2 = control_claim(dict(sides, random=side(0.055, 1000)), m_tests=5)
+    assert out2["claim"] is False and "moves the same way as the arm" in out2["reason"]
+
+
+def test_the_padding_token_is_set_before_any_side_is_batched():
+    """The EOS fallback reaches generate, not the tokenizer, so a tokenizer without a pad token raises on the
+    first batched call (issue #66, PR #76 review round 3)."""
+    from scripts.direction_controls import ensure_pad_token
+
+    class FakeTokenizer:
+        pad_token = None
+        eos_token = "<eos>"
+
+    tokenizer = FakeTokenizer()
+    assert ensure_pad_token(tokenizer) is tokenizer
+    assert tokenizer.pad_token == "<eos>"
+
+    class Configured(FakeTokenizer):
+        pad_token = "<pad>"
+
+    kept = Configured()
+    ensure_pad_token(kept)
+    assert kept.pad_token == "<pad>"
+
+
+def test_the_hook_reads_the_vector_on_the_output_device():
+    """A sharded model puts different layers on different cards, so the vector has to be cast to the device the
+    hooked output arrives on, not to the first parameter's device (issue #66, PR #76 review round 3)."""
+    from ablator.hooks import AblationHook
+
+    class FakeParam:
+        def __init__(self, device):
+            self.device = torch.device(device)
+
+    class FakeModel:
+        def parameters(self):
+            yield FakeParam("cpu")
+
+    hooked = AblationHook(FakeModel(), [0], torch.ones(4), {0: 1.0})._make_hook(0, None)
+    out = hooked(None, None, torch.zeros(2, 4, device="meta"))
+    assert out.device == torch.device("meta")

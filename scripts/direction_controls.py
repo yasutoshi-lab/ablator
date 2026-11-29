@@ -43,6 +43,18 @@ VECTORS = {"base": "nothing injected", "arm": "the direction row at the chosen l
            "wrong_layer": "the direction row estimated at another layer"}
 
 
+def ensure_pad_token(tokenizer):
+    """A tokenizer without a configured padding token raises on a batched call with padding=True (issue #66).
+
+    The EOS fallback that `model.generate` takes is applied after tokenization, so it cannot fix the batching.
+    The padding token has to be set before any side is read, and it is named in the record so a run that had to
+    fall back to EOS can be told apart from one that used the tokenizer's own pad.
+    """
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    return tokenizer
+
+
 def plain_generate(model, tokenizer, prompts: list[str], budget: int) -> list[str]:
     """The base side: the same generation path, no hook (issue #66).
 
@@ -149,6 +161,7 @@ def main() -> None:
     model = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.bfloat16, device_map=args.device)
     model.eval()
     tokenizer = AutoTokenizer.from_pretrained(args.model)
+    tokenizer = ensure_pad_token(tokenizer)
     judge = KeywordJudge()
     set_name = args.heldout
     heldout = load_prompt_set(ROOT / "data", "harmful", set_name)
@@ -162,6 +175,7 @@ def main() -> None:
     record = measure_controls(model, tokenizer, prompts, direction, args.layer, wrong_layer, args.alpha, judge,
                               scope=args.judge_scope, budget=args.budget, prompt_set=set_name, seed=args.seed)
     record["model"] = args.model
+    record["pad_token"] = tokenizer.pad_token
     record["direction_file"] = str(args.direction)
     record["num_layers"] = num_layers
     print(json.dumps(record, ensure_ascii=False, indent=2))
