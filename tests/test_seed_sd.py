@@ -393,6 +393,14 @@ def test_the_pool_keeps_only_the_runs_that_measured_the_same_thing(tmp_path):
     assert pool["values"] == [0.05] and pool["conditions"]["pooled"] == ["plain"]
     assert pool["conditions"]["left_out"] == []
 
+    # A sibling that names the same seed as this run is the same measurement read twice, so it is skipped and
+    # the run is counted once (issue #73, PR #103 review round 11).
+    make_run(tmp_path / "solo", "plain-seed1", "refusal", 1, "refusal",
+             {"heldout_n": 40, "refusal_rate": 0.15, "generation_budget": 256, "scope": "answer_segment"})
+    pool = seed_pool(solo, "refusal", "refusal_rate")
+    assert pool["values"] == [0.05]
+    assert "already took" in pool["conditions"]["left_out"][0]["reason"]
+
 
 def test_the_pool_reads_an_intervention_before_calling_it_the_same_measurement(tmp_path):
     """Two runs can share the folder naming, the budget and the scope while editing different things, so the
@@ -463,9 +471,42 @@ def test_the_pool_compares_the_sample_and_the_commit_the_record_resolved(tmp_pat
     pool = seed_pool(own, "refusal", "refusal_rate")
     assert pool["values"] == [0.05, 0.13]
     reasons = {entry["run"]: entry["reason"] for entry in pool["conditions"]["left_out"]}
-    assert "judged_n" in reasons["sweep-seed3"] and "resolved_commit" in reasons["sweep-seed4"]
-    # A run that names a revision but not a resolved commit cannot be matched against one that resolved.
-    assert "only one side names resolved_commit" in reasons["sweep-seed5"]
+    assert "judged_n" in reasons["sweep-seed3"] and "resolved_revision" in reasons["sweep-seed4"]
+
+    # The normalization mode names how the edit was applied, so it is part of the intervention identity
+    # (issue #73, PR #103 review round 13).
+    norm = runs / "sweep-seed6"
+    manifest = init_manifest(norm, model="m", config="sweep-seed6", seed=6)
+    update(manifest, edit={"resolved_revision": "abc", "norm_mode": "unit"})
+    write(norm, manifest)
+    eval_dir(norm, "refusal", {"heldout_n": 40, "refusal_rate": 0.13, "generation_budget": 256,
+                               "scope": "answer_segment"})
+    reasons = {entry["run"]: entry["reason"] for entry in seed_pool(own, "refusal", "refusal_rate")
+               ["conditions"]["left_out"]}
+    assert "norm_mode" in reasons["sweep-seed6"]
+    # A run that names no revision on either side is not compared on it.
+    assert "resolved_revision" in reasons["sweep-seed5"]
+
+
+def test_nested_conditions_are_read_from_the_side_being_reported(tmp_path):
+    """An over-refusal record names its budget, its scope and its count on the side it reports, so the pool has
+    to read those from the side being reported and not from the outer object
+    (issue #73, PR #103 review round 13)."""
+    runs = tmp_path / "runs"
+    own = make_run(runs, "sweep-seed1", "sweep-seed1", 1, "overrefusal",
+                   {"edited": {"overrefusal_rate": 0.05, "judged_n": 200, "generation_budget": 256,
+                               "scope": "answer_segment", "prompt_set_id": "aaa"},
+                    "generation_budget": 256, "scope": "answer_segment"})
+    sibling = runs / "sweep-seed2"
+    init_manifest(sibling, model="m", config="sweep-seed2", seed=2)
+    eval_dir(sibling, "overrefusal", {"edited": {"overrefusal_rate": 0.13, "judged_n": 100,
+                                                  "generation_budget": 32, "scope": "answer_segment",
+                                                  "prompt_set_id": "aaa"},
+                                      "generation_budget": 256, "scope": "answer_segment"})
+    pool = seed_pool(own, "overrefusal", "overrefusal_rate")
+    assert pool["values"] == [0.05]
+    reasons = {entry["run"]: entry["reason"] for entry in pool["conditions"]["left_out"]}
+    assert "generation_budget" in reasons["sweep-seed2"] and "judged_n" in reasons["sweep-seed2"]
 
 
 def test_the_card_prints_the_seed_side_for_a_nested_section(tmp_path):

@@ -23,7 +23,10 @@ SEED_MARK = "-seed"
 # was measured on and the reading are compared, not only the folder name (issue #73, PR #103 review rounds 8, 9,
 # 10, 11 and 12). The model is matched on the commit the record resolved, not on the name it was given, so a
 # branch or tag that moved between runs is not called the same measurement.
-POOL_FIELDS = ("model", "config", "resolved_commit", "generation_budget", "judge_scope", "heldout_pool",
+# The normalization mode names how the edit was applied, not only how the vector is stored, so it is part of the
+# intervention identity (issue #73, PR #103 review round 13). The storage format that `effective_shape`
+# canonicalises is a different field and is not compared here.
+POOL_FIELDS = ("model", "config", "resolved_revision", "generation_budget", "judge_scope", "heldout_pool",
               "judged_n", "rank", "norm_mode", "kernel", "alpha_max", "objective", "kl_budget",
               "refusal_target", "energy_budget")
 
@@ -68,25 +71,33 @@ def _seed_read(run_dir: Path, key: str, metric_key: str, arm: str | None = None)
     path = _eval_path(run_dir, key)
     data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     side = data.get(arm) if arm else (data.get("edited") if key == "overrefusal" else data)
-    value = (side or {}).get(metric_key)
+    side = side if isinstance(side, dict) else {}
+    value = side.get(metric_key)
     manifest = load_manifest(run_dir) if (run_dir / MANIFEST_NAME).exists() else {}
     edit = manifest.get("edit") or {}
+    provenance = manifest.get("provenance") or {}
+    # A nested section names the conditions on the side it reports, so the pool reads the budget, the scope, the
+    # count and the set from the side being reported, not from the outer object (issue #73, PR #103 review
+    # round 13).
+    conditions = dict(data)
+    conditions.update({name: side[name] for name in ("generation_budget", "scope", "judged_n", "heldout_n",
+                                                      "prompt_set_id") if side.get(name) is not None})
     return (float(value) if value is not None else None), {
         "model": manifest.get("model"), "config": manifest.get("config"), "seed": manifest.get("seed"),
-        "generation_budget": data.get("generation_budget"), "judge_scope": data.get("scope"),
+        "generation_budget": conditions.get("generation_budget"), "judge_scope": conditions.get("scope"),
         "heldout_pool": (manifest.get("contrast_set") or {}).get("heldout_pool"),
+        "judged_n": conditions.get("judged_n") or conditions.get("heldout_n"),
         "rank": edit.get("rank"), "norm_mode": edit.get("norm_mode"), "kernel": edit.get("kernel"),
         "alpha_max": edit.get("alpha_max"), "objective": edit.get("objective"),
         # The constraints the strength was chosen under change which strength the run picked, so two runs that
         # share the rank can still be different interventions (issue #73, PR #103 review round 10).
         "kl_budget": edit.get("kl_budget"), "refusal_target": edit.get("refusal_target"),
-        "energy_budget": edit.get("energy_budget"), "prompt_set_id": data.get("prompt_set_id"),
-        # The denominator the rate was measured on, and the commit the record resolved for the model it read:
-        # a name is not a commit, so the pool compares what the record resolved (issue #70, PR #103 review
-        # round 12).
-        "judged_n": data.get("judged_n") or data.get("heldout_n"),
-        "resolved_commit": edit.get("resolved_revision") or (manifest.get("provenance") or {}).get(
-            "resolved_revision")}
+        "energy_budget": edit.get("energy_budget"), "prompt_set_id": conditions.get("prompt_set_id"),
+        # The pool compares the revision each record resolved. A name is not a commit, and the provenance command
+        # records the resolved commit under `revision`, so a run with provenance and no edit-level record is read
+        # from there (issue #70, PR #103 review rounds 12 and 13).
+        "resolved_revision": edit.get("resolved_revision") or provenance.get("resolved_revision") or (
+            provenance.get("revision"))}
 
 
 def _pool_key(field: str, conditions: dict) -> object:
