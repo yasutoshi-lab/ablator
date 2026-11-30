@@ -162,11 +162,10 @@ def test_the_record_names_what_came_back_and_what_it_cannot_decide():
 def test_a_movement_the_sample_cannot_show_inside_the_margin_is_not_called_no_effect():
     """A control the sample cannot show inside the margin is not a no-effect control, so the record cannot write
     that the behaviour did not come back on that reading (issue #66, PR #80 review round 87; issue #98)."""
-    before = side(0.10, 30, name="arm", names=[f"h{i}" for i in range(30)],
-                  labels=labelled(0.10, 30))
-    control = side(0.10, 30, name="restore-random-1", names=[f"h{i}" for i in range(30)],
-                   labels=labelled(0.10, 30))
-    reference = side(0.70, 30, name="base", names=HARMFUL, labels=labelled(0.70, 30))
+    small = [f"h{i}" for i in range(30)]
+    before = side(0.10, 30, name="arm", names=small, labels=labelled(0.10, 30))
+    control = side(0.10, 30, name="restore-random-1", names=small, labels=labelled(0.10, 30))
+    reference = side(0.70, 30, name="base", names=small, labels=labelled(0.70, 30))
     entry = restore_line(before, control, reference, 21, 0.05, None, None, 10.0)
     assert entry["status"] == "cannot decide" and entry["decidable"] is False
     assert "floor" in entry["reason"]
@@ -186,6 +185,43 @@ def test_a_movement_the_sample_cannot_show_inside_the_margin_is_not_called_no_ef
     entry = restore_line(unreachable, big_control, big_reference, 21, 0.05, None, None, 10.0)
     assert entry["status"] == "cannot decide" and "same population" in entry["reason"]
     assert entry["restoration_items"] == 0
+    # The population named nothing, so the numbers the pair alone would have produced are not written as the
+    # population's: a record cannot report a movement and a floor for items every side could not read
+    # (issue #98, PR #108 review round 3).
+    assert entry["joint_n"] is None and entry["movement_pp"] is None and entry["decidable"] is None
+
+
+def test_an_index_counts_as_one_observation_only_when_every_side_names_the_same_prompt():
+    """The sides carry the same number of labels but the reference read different prompts, or the same prompts in
+    another order, so the index is not the same observation on every side. Reading it as one would put a distance
+    on items the sides never read together (issue #98, PR #108 review round 3)."""
+    before = side(0.10, 3, name="arm", names=["p0", "p1", "p2"], labels=labelled(0.33, 3))
+    control = side(0.33, 3, name="restore-1", names=["p0", "p1", "p2"], labels=labelled(0.33, 3))
+    other = side(0.67, 3, name="base", names=["p2", "p1", "p0"], labels=labelled(0.33, 3))
+    assert shared_observations([before, control, other]) == ([1], "")
+    entry = restore_line(before, control, other, 1, 0.05, None, None, 10.0)
+    # Only the index where every side names the same prompt is read, so the distance is named on that one
+    # observation and not on the three positions.
+    assert entry["restoration_items"] == 1 and entry["joint_n"] == 1 and entry["joint_names"] == ["p1"]
+    assert entry["status"] == "cannot decide"
+
+    # Nothing aligns, so there is no population to name, and the record cannot write a movement or a floor as
+    # belonging to one.
+    shifted = side(0.67, 3, name="base", names=["q0", "q1", "q2"], labels=labelled(0.33, 3))
+    nothing, why = shared_observations([before, control, shifted])
+    assert nothing == [] and "named the same prompt" in why
+    entry = restore_line(before, control, shifted, 1, 0.05, None, None, 10.0)
+    assert entry["status"] == "cannot decide" and entry["reason"] == why
+    assert entry["joint_n"] is None and entry["restoration_items"] == 0
+
+    # A side that named no prompts cannot be read against the others, so the record says the population is
+    # missing instead of pairing the labels by position alone.
+    unnamed = side(0.67, 3, name="base", labels=labelled(0.33, 3))
+    nothing, why = shared_observations([before, control, unnamed])
+    assert nothing == [] and "named no prompts" in why
+    entry = restore_line(before, control, unnamed, 1, 0.05, None, None, 10.0)
+    assert entry["status"] == "cannot decide" and entry["reason"] == why
+    assert entry["restoration_items"] == 0 and entry["joint_n"] is None
 
 
 def test_the_movement_and_the_floor_are_read_on_the_same_population_as_the_distance():

@@ -663,22 +663,23 @@ def shared_observations(sides: list[dict[str, Any]]) -> tuple[list[int], str]:
 
     The same prompt text can be read twice, so each reading is its own observation: an intersection built from the
     text folds two readings into one item, counts a labelable reading for an unlabelable one, and can put a rate
-    over 1. The sides carry their labels in the order the run read the prompts, so the intersection is built by
-    index. The second half of the answer names why there are no observations to read on.
+    over 1. An index is the same observation on two sides only when both sides name the same prompt at it, so an
+    index where the sides name different prompts, or read the same prompts in a different order, is not put in the
+    population. The second half of the answer names why there is nothing to read on.
     """
-    if any(side.get("labels") is None for side in sides):
-        return [], "no side named its labels, so there is no population the distance can be read on"
-    if len({len(side["labels"]) for side in sides}) != 1:
+    if any(side.get("labels") is None or side.get("names") is None for side in sides):
+        return [], ("a side named no prompts or no labels, so the records do not name the same observations and "
+                    "there is no population the distance can be read on")
+    if len({len(side["labels"]) for side in sides}) != 1 or len({len(side["names"]) for side in sides}) != 1:
         return [], ("the sides carry different numbers of labels, so the records do not name the same "
                     "observations")
-    common = None
-    for side in sides:
-        labelable = {i for i, label in enumerate(side["labels"]) if label is not None}
-        common = labelable if common is None else (common & labelable)
-    if not common:
-        return [], ("no observation was labelable on every side, so the distance cannot be read on the same "
-                    "population the movement was read on")
-    return sorted(common), ""
+    shared = [i for i in range(len(sides[0]["labels"]))
+              if all(side["labels"][i] is not None for side in sides)
+              and len({side["names"][i] for side in sides}) == 1]
+    if not shared:
+        return [], ("no observation was named the same prompt and labeled on every side, so the distance cannot "
+                    "be read on the same population the movement was read on")
+    return shared, ""
 
 
 def common_rates(sides: list[dict[str, Any]], indices: list[int]) -> dict[str, float]:
@@ -712,7 +713,7 @@ def restore_line(before: dict[str, Any], after: dict[str, Any], reference: dict[
     """
     indices, why = shared_observations([before, after, reference])
     entry = _pair(before, after, m_tests, alpha, basis="the observations every side could label", noise=noise,
-                  run=run, restrict=indices or None)
+                  run=run, restrict=indices)
     entry["read_against"] = before.get("name")
     entry["addition_site"] = after.get("layer")
     entry["added_alpha"] = after.get("alpha")
@@ -724,6 +725,11 @@ def restore_line(before: dict[str, Any], after: dict[str, Any], reference: dict[
         return entry
     if entry.get("decidable") is None:
         entry["status"] = "cannot decide"
+        # `_pair` reads the conditions first, so a refused reading keeps its own reason. When the shared
+        # population named nothing, the record says that instead, and the numbers it wrote are not read as the
+        # population's (issue #98, PR #108 review round 3).
+        if not indices and why and "not the same reading" not in entry.get("reason", ""):
+            entry["reason"] = why
         return entry
     if equivalent(entry, equivalence_pp):
         entry["status"] = ("did not return at the alpha and the site this run read" if reference.get("name") !=
