@@ -325,6 +325,11 @@ def test_a_control_that_applies_less_energy_is_not_the_matched_comparison_it_nam
     # (issue #87, PR #105 review round 1).
     bf16 = torch.tensor((2.0 / 4) ** 0.5, dtype=torch.bfloat16)
     assert energy_tolerance(bf16) == 1e-2
+    # The energy is read at full precision, so the sum is not rounded by the storage dtype. Only the scale the
+    # dense control can hold is limited by it (issue #87, PR #105 review round 2).
+    bf16_rows = torch.tensor([[0.1, 0.2, 0.3]], dtype=torch.bfloat16)
+    full = sum(float(part.to(torch.float64).norm()) ** 2 for part in bf16_rows)
+    assert side_energy(bf16_rows) == full and side_energy(bf16_rows) != float(bf16_rows[0].norm() ** 2)
     stored = dense(0.0, 25, matched_budget=side_energy(bf16, 4), energy_tolerance=energy_tolerance(bf16),
                    labels=labelled(0.0, 25))
     assert abs(stored["matched_budget"] - 2.0) / 2.0 > 1e-6

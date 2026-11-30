@@ -176,11 +176,12 @@ def side_energy(vector: torch.Tensor | None, hidden: int | None = None) -> float
     scale = applied_scale(vector)
     if scale is not None:
         return None if hidden is None else scale * hidden
+    # The energy is the squared norm the rows carry, read at full precision. Accumulating in the storage dtype
+    # would round the sum itself, and the record would name a number the run never measured (issue #87, PR #105
+    # review round 2). The storage precision is what the dense control's scale can only reach, so it stays the
+    # width the comparison is read on.
     rows = vector if vector.dim() > 1 else vector.reshape(1, -1)
-    total = torch.zeros((), dtype=rows.dtype)
-    for part in rows:
-        total = total + part.norm() ** 2
-    return float(total)
+    return sum(float(part.to(torch.float64).norm()) ** 2 for part in rows)
 
 
 def stored_shape(direction: torch.Tensor, num_layers: int, rank: int | None = None,
