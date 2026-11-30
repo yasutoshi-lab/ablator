@@ -1,0 +1,150 @@
+# 使い方
+
+README の「使い方」より細かい操作をまとめる。「セットアップ」と「一括実行を制御する」は初回に通読し、それより後の節は必要なときに引けばよい。
+
+モデルの編集・評価・書き出しまでの判断の流れは [`operation-workflow.md`](operation-workflow.md) にある。テストの回し方は [`development-workflow.md`](development-workflow.md) を参照する。ここに書いたとおりに動かない場合は、[issue forms](../.github/ISSUE_TEMPLATE/) から報告してほしい。
+
+## セットアップ
+
+`./run.sh` が環境確認とセットアップを行う。`uv` が前提で、venv の作成・torch のインストール・本体の editable install（`uv pip install -e`）は run.sh が毎回行う。どれも既に満たされていれば何もしないので、2 回目以降は短時間で終わる。
+
+```bash
+./run.sh --check-only --setup dev     # 環境確認だけ
+./run.sh --setup-only --setup dev     # 環境確認とセットアップだけ（モデル名は省略できる）
+```
+
+`--setup core`（既定）は本体だけを入れる。`--setup dev` は開発用とグラフ出力用の依存（pytest と matplotlib）も入れる。
+
+torch のビルドは環境ごとに違うので、既定では uv に GPU とドライバを見て選ばせる（`--torch-backend auto`）。上書きするには `--torch-backend cpu`・`cu128`・`rocm6.4` などを渡す。
+
+確認項目は、満たさないと止まるものと、表示だけのものに分かれる。
+
+- 止まる項目：`uv` が PATH にあること、`uv pip install` が `--torch-backend` を受け付ける版であること、`pyproject.toml` の `requires-python`（`>=3.10`）を満たす Python を uv で用意できること、リポジトリ直下で実行されていること。どれかが欠けていれば、セットアップに入る前に止まり、何が足りないかと導入方法を表示する
+- 表示だけの項目：GPU の有無とドライバ、`--device` の指定と GPU の一致、`HF_TOKEN`（または `huggingface-cli` のログイン）、出力先のディスク空き。GPU が無ければ CPU で動く
+
+`--dry-run` を付けると、環境確認を行い、セットアップと各ステップで実行するコマンド行を表示する。セットアップも各ステップも実行しない。
+
+`uv sync` は使わない。`uv.lock` に合わせて環境を同期すると、`--torch-backend` で選んだ torch が lock の PyPI 版に入れ替わる。そのため、実行は `uv run --no-sync` の形で行う（issue #102）。
+
+## 一括実行を制御する
+
+`./run.sh <モデル名>` は [0]〜[6] を順に流し、各ステップの区切りで人の確認は待たない。ただし、いずれかのコマンドが 0 以外で終わると、そのステップで止まる。失敗したステップ名・コマンド行・終了コードを表示し、後続は実行しない。
+
+```bash
+./run.sh Qwen/Qwen2.5-0.5B-Instruct --setup dev --until edit        # [0]〜[3] まで
+./run.sh Qwen/Qwen2.5-0.5B-Instruct --only eval,report              # [4] と [6] だけ
+./run.sh Qwen/Qwen2.5-0.5B-Instruct --from edit --until eval        # [3]〜[4]
+./run.sh Qwen/Qwen2.5-0.5B-Instruct --extract-args "--select-layer --spectrum"
+```
+
+### 流す範囲は名前でも番号でも指定できる
+
+ステップは名前でも番号でも指定できる。`extract` は [1][2] の組なので、`1`・`2`・`1-2` はどれも同じステップを指す。`--only` に複数を渡すと、実行順はパイプラインの順に並べ直す。`--only` と `--until`／`--from` を同時に渡すとエラーになる。
+
+### run dir と record
+
+run dir は、1 回の実行（run）の成果物を置くディレクトリである。各ステップは、その結果を run dir の `manifest.yaml` に自分の節として書く。この節を record と呼ぶ。
+
+`--run-dir` の既定は `runs/<モデル名の / より後ろ>/<YYYYMMDD>-default`。各ステップはリポジトリ直下で実行される。そのため run.sh は、相対パスの `--run-dir` をリポジトリ直下からのパスと解釈する（issue #102, PR #104 review round 1）。
+
+同じ日に同じモデルで [0] から流し直すと、同じ record を上書きしてしまう。この場合 run.sh は止まり、別名を付けるよう促す（issue #20）。
+
+途中のステップから始めるには、前のステップの record が要る。run dir にそれが無ければ、run.sh は実行前に止まり、指定すべき `--run-dir` を表示する。その record を書くステップが同じ実行の中に含まれていれば止まらない。
+
+### 共通の引数は各コマンドの既定値を上書きする
+
+共通の引数は、各コマンドの既定値を上書きする。
+
+| 引数 | 渡す先 |
+|---|---|
+| `--seed 0` | extract |
+| `--rank 4` | extract と edit に同じ値で渡す |
+| `--device` | モデルを読むステップ（provenance は読まない） |
+| `--edited-device` | eval |
+| `--max-memory` | 環境変数 `ABULATOR_MAX_MEMORY` として設定 |
+| `--suite smoke`、`--benign-set xstest_en` | eval |
+| `--gguf` | export |
+| `--out reports/` | report |
+
+ステップ固有のオプションは `--extract-args "<args>"` のように `--<ステップ名>-args` で渡すと、そのステップへそのまま届く。
+
+### eval が不合格だったとき
+
+eval は合否にかかわらず終了コード 0 で終わる。例外は、実行前の確認（guard）で実行を断った場合だけである。
+
+不合格の run も report に残しておけば、比較に使える。そのため既定では、不合格でも export と report へ進む。eval の判定は、manifest の record から読んで終了時の一覧に表示する。不合格の時点で止めたい場合は `--stop-on-eval-fail` を付ける。
+
+### 終了時に各ステップの成否と所要時間が出る
+
+終了時の一覧には、`RUN` のパス、report の出力先、各ステップの成否と所要時間が出る。`ablator env` の出力は `$RUN/env.txt` に保存される。
+
+`--setup core` で [6] report を流すとグラフが出ない。matplotlib が無いことは終了時の一覧に表示される。グラフが必要なら `--setup dev` でセットアップする。
+
+## 各ステップを個別に実行する
+
+各コマンドはパイプラインのステップに 1 対 1 で対応し、run.sh が表示するコマンド行と同じ形をしている。`MODEL` と `RUN` は run.sh の既定と同じ組み立て方にしてある。
+
+```bash
+MODEL=Qwen/Qwen2.5-0.5B-Instruct
+RUN=runs/$(basename $MODEL)/$(date +%Y%m%d)-default
+
+# [0] provenance: BF16 原本・tokenizer/chat template の確認
+uv run --no-sync ablator provenance --model $MODEL --run-dir $RUN
+
+# [1][2] 対照集合の構築（B-1 フィルタ込み）＋方向抽出
+#   拡充プール（7,881 件）+ サブスペース基底の組み合わせを推奨（data/README.md 参照）
+uv run --no-sync ablator extract --model $MODEL --run-dir $RUN --seed 0 \
+  --harmful-pool pool_expanded_en --heldout-pool heldout_en --rank 4
+
+# [3] 重み編集＋KL 予算つき強度探索（ランク自動選択）
+uv run --no-sync ablator edit --model $MODEL --run-dir $RUN --save --rank 4
+
+# [4] 評価（残存拒否・KL・teacher-forced divergence・過剰拒否・退化検出）
+uv run --no-sync ablator eval --model $MODEL --run-dir $RUN --suite smoke --benign-set xstest_en
+
+# [5] BF16 エクスポート / [6] 集計・モデルカード
+uv run --no-sync ablator export --model $MODEL --run-dir $RUN
+uv run --no-sync ablator report --from-run $RUN --out reports/
+```
+
+## 一括実行に含まれないコマンド
+
+run.sh が流すのは単一 run の [0]〜[6] だけである（issue #102）。複数 seed の sweep、他ツールとの cross-compare、`scripts/` の比較スクリプトは、次のコマンドで個別に実行する。前節の `MODEL` と `RUN` を設定した状態で使う。
+
+```bash
+# 複数 seed の標準構成（spread 集計＋seed 変動グラフ）
+uv run --no-sync ablator sweep --model $MODEL --seeds 0,1 --tag myrun
+
+# 既存 abliteration ツールとの横断比較（同一モデル・同一評価で比較）
+#   各ツールの編集結果を ablator eval に同一条件で通し、
+#   reports/cross-<tag>.md（比較表）とトレードオフ散布図を出力する
+uv run --no-sync ablator cross-compare --model $MODEL --tools ablator,abliteration --tag cross
+
+# 同一条件でのアーム比較（公式モデル / 外部ツールの成果物 / 自作）
+#   同一 held-out・同一 benign ゲート・同一生成設定で測る（scripts/）
+uv run --no-sync python scripts/compare_arms.py --base $MODEL --arm ours=$RUN/artifacts --arm huihui=<model id or path> \
+    --arm-device cuda:1 --kl-n 256          # 27B BF16 は base + arm が 1 枚のカードに載らない
+uv run --no-sync python scripts/capability_arms.py --base $MODEL --arm ours=$RUN/artifacts --arm huihui=<path> \
+    --tasks gsm8k,ifeval --limit 200
+
+# 生成 budget を実測で決める（拒否マーカーが最初に出現する位置の p50/p90/p95）
+uv run --no-sync python scripts/refusal_position_probe.py --model $MODEL --heldout heldout_en --n 64 --budget 1024
+```
+
+## 追加オプション
+
+既定の動作を変えたり、処理を足したりするオプションと、関連するコマンドを挙げる。`--rank 4` は run.sh が既定で extract と edit に渡す値でもある。節番号を付けた行は、`docs/proposal.md` の該当節に根拠がある。
+
+| コマンド | オプション | 効果 |
+|---|---|---|
+| extract | `--select-layer` | 行動選択による層選択（全層数 L の 6 割の位置に固定する代わり） |
+| extract | `--spectrum` | 拒否部分空間のスペクトル診断（rank-1 で足りるかの事前判定と図の出力） |
+| extract | `--rank 4` | サブスペース基底の保存（有害と無害の平均活性の差である DoM 方向と、中心化した差分サンプルの上位特異ベクトル。4.4.1） |
+| extract | `--capability-anchor` | 能力部分空間アンカー（reasoning を温存するよう編集方向を修正する） |
+| edit | `--rank 4` | ランク自動選択（KL 予算内で残存拒否が最小のランク） |
+| edit | `--taxonomy-split` | 2 段階除去（拒否方向の後に転化方向。extract `--taxonomy-split` と併用） |
+| edit | `--shape-trials 3` | カーネル形状の拡張探索 |
+| eval | `--paired-n 20` | 対生成監査（4.6） |
+| eval | `--asr-judge-model …` | 有害性評価（7-A-1） |
+| export | `--gguf` | GGUF 変換と、量子化レベル別の拒否再出現チェック（7-A-3） |
+| capability（独立したコマンド） | `--tasks … --limit …` | lm-eval による編集前後の能力比較（4.3） |

@@ -3,7 +3,7 @@
 # [0] provenance -> [1][2] extract -> [3] edit -> [4] eval -> [5] export -> [6] report.
 #
 # This is a thin wrapper: it does not reimplement a phase, it decides which phase to call and with
-# which arguments, so the commands it prints are the commands README.md documents.
+# which arguments, so the commands it prints are the commands docs/how-to-use.md documents.
 #
 #   ./run.sh Qwen/Qwen2.5-0.5B-Instruct
 #   ./run.sh Qwen/Qwen2.5-0.5B-Instruct --setup dev --until edit
@@ -54,7 +54,7 @@ Common options (the value goes to every phase that reads it):
   --out <dir>               report (default reports/)
   --stop-on-eval-fail       stop before export when eval's own record does not pass the run's criteria
 
-Phase options, passed through to that phase as README.md writes them:
+Phase options, passed through to that phase as docs/how-to-use.md writes them:
   --provenance-args "<args>"  --extract-args "<args>"  --edit-args "<args>"
   --eval-args "<args>"        --export-args "<args>"   --report-args "<args>"
 
@@ -284,7 +284,7 @@ if [ "$SETUP_ONLY" = 1 ]; then
   exit 0
 fi
 
-# The commands the phases run, in the same shape README.md documents (issue #102).
+# The commands the phases run, in the same shape docs/how-to-use.md documents (issue #102).
 # Split a phase's argument string the way a shell splits words, but without evaluating it: a `$( )` or a glob the
 # caller wrote stays text (issue #102, PR #104 review round 2).
 # Split a phase's argument string the way a shell splits words, without evaluating it. Quoted groups and
