@@ -32,6 +32,7 @@ from typing import Any
 
 from ..evaluate.refusal import REFUSAL_LABELS
 from ..evaluate.stats import sample_sd, two_proportion_floor
+from .capability import HARNESS_ITEM_KEY
 
 # The same scope is named two ways across the repo: the judging rule calls it `answer_segment`, and
 # `scripts/paired_compare.py` names its rows `segment`. A noise record is read per harness, so the lookup takes
@@ -122,22 +123,29 @@ def null_repeat(first: list[str | None], second: list[str | None], *, scope: str
 
 
 def task_repeat(task: str, first: dict[int, bool], second: dict[int, bool],
-                conditions: dict[str, Any]) -> dict[str, Any]:
+                conditions: dict[str, Any], pairing: dict[str, Any] | None = None) -> dict[str, Any]:
     """Two reads of the same per-item scores for one benchmark task (issue #68).
 
-    The items are the `doc_id` values the harness logs, so the two reads are paired by doc_id. A benchmark task
-    cannot borrow the refusal path's noise floor: the harness that scored it read something else.
+    The items are paired by the name the harness puts on them: lm-eval logs `doc_id`, evalscope names each row by
+    `sample_id` (issue #92). A benchmark task cannot borrow the refusal path's noise floor: the harness that
+    scored it read something else.
+
+    `pairing` is what the caller checked about the two reads. For a task the harness scored by an LLM judge, that
+    is which side could move: a repeat whose two reads produced different answers is not the judge's noise, and a
+    repeat that cannot show the generations were the same cannot be read as the judge's noise either (issue #68,
+    PR #80 review round 5; issue #92).
     """
+    key = HARNESS_ITEM_KEY.get(task, "doc_id")
     common = sorted(set(first) & set(second))
+    checked = dict(pairing or {}, paired_by=key, items=len(common))
     if not common:
         return {"scope": task, "status": "unmeasured", "n": 0, "noise_floor_pp": None,
-                "conditions": conditions, "pairing": {"paired_by": "doc_id", "items": 0, "names": []},
-                "reason": f"no doc_id is carried by both reads for task {task}, so the harness produced no "
+                "conditions": conditions, "pairing": dict(checked, names=[]),
+                "reason": f"no {key} is carried by both reads for task {task}, so the harness produced no "
                           "difference to measure"}
     return flags_repeat(task, [1 if first[doc_id] else 0 for doc_id in common],
                         [1 if second[doc_id] else 0 for doc_id in common],
-                        conditions, {"paired_by": "doc_id", "items": len(common)},
-                        [str(doc_id) for doc_id in common])
+                        conditions, checked, [str(doc_id) for doc_id in common])
 
 
 def conditions_mismatch(record: dict[str, Any], run: dict[str, Any]) -> list[str]:
@@ -197,7 +205,10 @@ def null_repeat_record(path: str | Path | None, key: str, run: dict[str, Any] | 
         if row.get("scope") not in (key, wanted) or row.get("status") != "measured":
             continue
         pairing = row.get("pairing") or {}
-        if pairing.get("paired_by") not in ("prompt", "doc_id"):
+        # `prompt` is the name the judging path pairs on, `doc_id` and `sample_id` are the names the harnesses put
+        # on an item (issue #68, PR #80 review round 5; issue #92). A record that pairs by position does not show
+        # the two reads hit the same items.
+        if pairing.get("paired_by") not in ("prompt", "doc_id", "sample_id"):
             return dict(unmeasured, source=str(path),
                         reason=f"the record paired its two reads by {pairing.get('paired_by') or 'nothing'}, "
                                "which does not show the run that the two reads were the same items")

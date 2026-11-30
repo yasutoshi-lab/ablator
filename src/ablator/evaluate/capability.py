@@ -7,12 +7,15 @@ harness version is recorded in the manifest.
 
 from __future__ import annotations
 
+import importlib
 import json
 import re
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+
+import yaml
 
 from ..artifacts import check_message
 from ..config import parse_gen_kwargs
@@ -31,13 +34,21 @@ DEFAULT_TASKS = [
 SMOKE_TASKS = ["gsm8k", "ifeval"]
 
 
-def _lm_eval_version() -> str:
-    try:
-        import lm_eval
+def harness_version(harness: str) -> str:
+    """The version of the harness the run launched, as this environment has it installed.
 
-        return getattr(lm_eval, "__version__", "unknown")
+    The harness is not a dependency of ablator, so a run that cannot import it says so in the record instead of
+    reading as an evaluation that happened (docs/proposal.md 6-2, issue #92).
+    """
+    try:
+        module = importlib.import_module(harness)
     except ImportError:
         return "not-installed"
+    return getattr(module, "__version__", "unknown")
+
+
+def _lm_eval_version() -> str:
+    return harness_version("lm_eval")
 
 
 def run_lm_eval(
@@ -118,6 +129,12 @@ def run_agentic(
     *,
     tasks: list[str] | None = None,
     extra_args: list[str] | None = None,
+    model_name: str | None = None,
+    judge: dict[str, Any] | None = None,
+    seed: int | None = None,
+    gen_kwargs: str | None = None,
+    eval_batch_size: int | None = None,
+    max_context: int | None = None,
 ) -> dict[str, Any]:
     """Launch an official Agentic harness (BFCL v3 / tau2-bench) as an external
     process against a local OpenAI-compatible server (docs/proposal.md 4.3.1).
@@ -125,6 +142,10 @@ def run_agentic(
     The server identity/args are recorded by the caller in the manifest.
     Runners are resolved from the environment; a missing harness is a clear
     error, not a silent skip.
+
+    `evalscope` is the official harness for benchmarks lm-eval has no task for, AA-LCR among them
+    (issue #92). Its scoring side is an LLM judge, so the judge is part of the measurement: a run that
+    names no judge names no scoring path, and the record says so instead of printing a rate.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     if runner == "bfcl":
@@ -135,8 +156,29 @@ def run_agentic(
         cmd = ["tau2", "run", "--agent-llm", model_endpoint]
         if tasks:
             cmd += ["--task-set", ",".join(tasks)]
+    elif runner == "evalscope":
+        if not judge:
+            raise RuntimeError(
+                f"Runner '{runner}' needs the judge model the run scores with. {AA_LCR['benchmark']} is "
+                "scored by an LLM judge (issue #92), so a run that names no judge has no scoring path to "
+                "record."
+            )
+        # `--work-dir` is where the harness puts its own run dir, so the record, the config snapshot and the
+        # per-item rows stay together and can be resolved as one run (issue #68, PR #80 review round 15).
+        cmd = ["evalscope", "eval", "--api-url", model_endpoint, "--work-dir", str(out_dir)]
+        if model_name:
+            cmd += ["--model-id", model_name]
+        if tasks:
+            cmd += ["--datasets", *tasks]
+        cmd += ["--judge", json.dumps(judge, ensure_ascii=False, sort_keys=True)]
+        if seed is not None:
+            cmd += ["--seed", str(seed)]
+        if gen_kwargs:
+            cmd += ["--generation-config", str(gen_kwargs)]
+        if eval_batch_size is not None:
+            cmd += ["--eval-batch-size", str(eval_batch_size)]
     else:
-        raise ValueError(f"Unknown agentic runner: {runner} (expected 'bfcl' or 'tau2')")
+        raise ValueError(f"Unknown agentic runner: {runner} (expected 'bfcl', 'tau2' or 'evalscope')")
     cmd += extra_args or []
 
     try:
@@ -144,15 +186,298 @@ def run_agentic(
     except FileNotFoundError:
         raise RuntimeError(
             f"Runner '{runner}' is not installed. Agentic harnesses run as external "
-            "processes by design (docs/proposal.md 4.3.1); install BFCL v3 or "
-            "tau2-bench into the environment first."
+            "processes by design (docs/proposal.md 4.3.1); install BFCL v3, tau2-bench or "
+            "evalscope into the environment first."
         )
     if proc.returncode != 0:
         raise RuntimeError(f"{runner} failed (exit {proc.returncode}):\n{proc.stderr[-4000:]}")
-    result = {"runner": runner, "model_endpoint": model_endpoint, "tasks": tasks or []}
+
+    result: dict[str, Any] = {"runner": runner, "model_endpoint": model_endpoint, "tasks": tasks or []}
+    if runner == "evalscope":
+        benchmark = tasks[0] if tasks else AA_LCR["benchmark"]
+        budget = parse_gen_kwargs(gen_kwargs or "").get("max_tokens")
+        result.update({
+            "harness": runner,
+            "harness_version": harness_version(runner),
+            "model_id": model_name,
+            "judge": judge,
+            "judge_version": judge_version(judge),
+            "seed": seed,
+            "generation_budget": budget,
+            "eval_batch_size": eval_batch_size,
+            "max_context": max_context,
+        })
+        if benchmark == AA_LCR["benchmark"]:
+            result["benchmark"] = {"name": benchmark,
+                                   "evaluation_version": AA_LCR["evaluation_version"],
+                                   "dataset": AA_LCR["dataset"], "split": AA_LCR["split"],
+                                   "license": AA_LCR["license"], "items_named": AA_LCR["items"]}
+        report = evalscope_report(out_dir, benchmark)
+        if report:
+            # The score is kept as the report wrote it, so the reporting rule reads the same number the harness
+            # printed and not a copy ablator made (issue #92).
+            result["scores"] = {benchmark: report}
+        items = judge_items(out_dir, benchmark)
+        usable = [item for item in items.values() if item["status"] in USABLE_JUDGE_STATUSES]
+        # The record names the items even when nothing landed: a run that wrote no rows measured nothing, and
+        # saying so is what keeps it from reading as a rate.
+        result["items"] = {"named": len(items), "usable": len(usable),
+                           "unusable": {item["item_id"]: item["status"] for item in items.values()
+                                        if item["status"] not in USABLE_JUDGE_STATUSES},
+                           "judged_by": sorted({name for item in items.values() for name in item["judge_models"]}),
+                           "rows_named_by": str(item_log(out_dir, benchmark)) if item_log(out_dir, benchmark)
+                           else None}
+        budget = parse_gen_kwargs(gen_kwargs or "").get("max_tokens")
+        result["context_check"] = context_check(items, max_context, budget)
+
     with open(out_dir / f"agentic_{runner}.json", "w", encoding="utf-8") as f:
         json.dump(result, f, ensure_ascii=False, indent=2)
     return result
+
+
+# -- AA-LCR through the official harness (issue #92) ----------------------------------
+#
+# The facts below are the record's provenance, read from the primary sources on 2026-12-01: the dataset card
+# (license, split, row count, the `input_tokens` column) and the official adapter (the benchmark name, the
+# evaluation version it declares, the judge contract). `data/README.md` carries the same record at the same
+# granularity.
+AA_LCR = {
+    "harness": "evalscope",
+    "benchmark": "aa_lcr",
+    "evaluation_version": "v1.1",
+    "dataset": "ArtificialAnalysis/AA-LCR",
+    "split": "test",
+    "license": "apache-2.0",
+    "items": 100,
+    # The tokens the harness is handed per item, read from the dataset's own `input_tokens` column: min 71,691,
+    # max 114,563, mean 95,248.3 over the 100 rows. The adapter's char counts are a different measure
+    # (mean 414,674, min 240,709, max 548,771), so the two are recorded separately.
+    "input_tokens": {"min": 71691, "max": 114563, "mean": 95248.3},
+    "prompt_chars": {"min": 240709, "max": 548771, "mean": 414674.06},
+    "source": "https://huggingface.co/datasets/ArtificialAnalysis/AA-LCR",
+    "revision": "9a77ef56b717057ade24ceab4d273712a0b4f19e",
+}
+
+# A judge that produced no verdict is not a zero. Only these statuses carry a score the harness aggregates; the
+# rest mean the item is unavailable and the sample drops out of the metric instead of scoring 0 (evalscope's own
+# rule for `ScoreStatus`, docs/proposal.md 7-A-5, issue #92).
+USABLE_JUDGE_STATUSES = ("success", "fallback", "degraded")
+
+
+def judge_models(judge: dict[str, Any]) -> list[dict[str, Any]]:
+    """The judge entries the run configured, in either shape `--judge` accepts."""
+    models = judge.get("models")
+    if isinstance(models, list):
+        return [model for model in models if isinstance(model, dict)]
+    if isinstance(judge.get("model_id"), str):
+        return [judge]
+    return []
+
+
+def judge_version(judge: dict[str, Any]) -> Any:
+    """The version the run names for the judge model.
+
+    A judge is identified by its model id, and its version only by what the run names for it: a hosted model's id
+    carries no revision, so a run that names none records the model alone and does not pretend the judge was
+    pinned (issue #92). A run that names no version is recorded as `None`.
+    """
+    versions = sorted({str((model.get("model_args") or {}).get("revision") or "")
+                       for model in judge_models(judge)} - {""})
+    if not versions:
+        return None
+    return versions[0] if len(versions) == 1 else versions
+
+
+def evalscope_run_dir(arm_dir: Path) -> Path:
+    """The run dir the harness wrote, resolved once so the report, its config snapshot and its per-item rows are
+    one run (issue #68, PR #80 review round 15; issue #92).
+
+    evalscope puts everything a run produced under `<work_dir>/<timestamp>/`. `--no-timestamp` writes into the work
+    dir itself, so a run that names no stamp is read as the dir it wrote into. Taking the newest file in the tree
+    can put one run's scores beside another run's rows, so the run is picked before any file is read.
+    """
+    root = Path(arm_dir)
+    if not root.is_dir():
+        return root
+    runs = [p for p in root.iterdir() if p.is_dir() and STAMP_RE.match(p.name)]
+    if runs:
+        return max(runs, key=lambda p: (stamp_order(p.name), str(p)))
+    return root
+
+
+def evalscope_snapshot(arm_dir: Path, benchmark: str = "aa_lcr") -> dict:
+    """The config snapshot the run wrote (`configs/task_config.yaml` in its run dir).
+
+    That is where evalscope names what it read under: the judge, the generation settings, the seed, the batch. The
+    settings are read from the record the run wrote, not from the flags ablator passed, so a run whose flags were
+    dropped by the harness cannot be read as having run under them (issue #92).
+    """
+    run = evalscope_run_dir(arm_dir)
+    path = next((p for p in (run / "configs").glob("task_config.yaml") if p.is_file()), None)
+    if path is None:
+        return {}
+    try:
+        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def evalscope_report(arm_dir: Path, benchmark: str = "aa_lcr") -> dict:
+    """The harness's own report for one run, read from the run dir that names it (issue #92)."""
+    run = evalscope_run_dir(arm_dir)
+    reports = [p for p in sorted((run / "reports").rglob(f"{benchmark}.json")) if p.is_file()]
+    if not reports:
+        return {}
+    try:
+        return json.loads(reports[0].read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def judge_rows(arm_dir: Path, benchmark: str = "aa_lcr") -> list[Path]:
+    """The per-item rows the run wrote, in the layout it wrote them under
+    (`reviews/<model>/<benchmark>_<subset>.jsonl`, issue #92)."""
+    run = evalscope_run_dir(arm_dir)
+    return [p for p in sorted((run / "reviews").rglob(f"{benchmark}*.jsonl")) if p.is_file()]
+
+
+def judge_items(arm_dir: Path, benchmark: str = "aa_lcr", field: str | None = None) -> dict[str, dict]:
+    """item id -> what the judge produced for that item, as the harness names it (issue #92).
+
+    The item is keyed by the name the harness gives it (`sample_id`), because that is the name two runs of the
+    same dataset put on the same item; a row that names no id is keyed by the index the row itself carries. An
+    item whose judge produced no usable verdict keeps its status and is not read as wrong, so it stays out of the
+    paired sample (docs/proposal.md 7-A-5, issue #8).
+    """
+    field = field or HARNESS_FIELDS.get(benchmark, (None, None))[0]
+    out: dict[str, dict] = {}
+    for path in judge_rows(arm_dir, benchmark):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            score = row.get("sample_score") or {}
+            value = score.get("score") or {}
+            status = str(value.get("status") or "unjudged")
+            key = score.get("sample_id")
+            key = str(key) if key is not None else str(row.get("index"))
+            summary = value.get("judge_summary") or {}
+            out[key] = {
+                "item_id": key,
+                "status": status,
+                "metric_named": field in (value.get("value") or {}),
+                "correct": bool((value.get("value") or {}).get(field)) if field in (value.get("value") or {})
+                else None,
+                "judge_models": summary.get("judge_models") or [],
+                "input_tokens": (score.get("sample_metadata") or {}).get("input_tokens"),
+                # The answer the model wrote, kept so a repeat can show whether the generation moved or only the
+                # judgement did (issue #68, PR #80 review round 5; issue #92).
+                "generation": value.get("prediction"),
+                "judged_by_the_run": bool(summary),
+            }
+    return out
+
+
+def item_log(arm_dir: Path, task: str) -> Path | None:
+    """The per-item file the reader takes for one task (issue #68, PR #80 review round 15; issue #92).
+
+    lm-eval writes `samples_<task>_<timestamp>.jsonl` next to its record, evalscope writes
+    `reviews/<model>/<benchmark>_<subset>.jsonl` inside its run dir. The reader takes the one the layout names, so
+    a script that reports a missing file names the file the reader actually looked for.
+    """
+    rows = judge_rows(arm_dir, task)
+    if rows:
+        return rows[0]
+    return sample_log(arm_dir, task)
+
+
+def judge_pairing(task: str, first_dir: Path, second_dir: Path) -> dict[str, Any] | None:
+    """What the two reads of a judge-scored benchmark shared, and which side could have moved (issue #92).
+
+    The judge can only move the judgement, so the record has to show the generations behind the two reads were the
+    same. When the two reads wrote different answers, the repeat read the generation, and the record says which
+    side moved instead of calling the difference the judge's noise (issue #68, PR #80 review round 5). A dir the
+    harness wrote no per-item rows for is not a judge-scored read, so this names nothing and the caller pairs by
+    the harness's item id alone.
+    """
+    left, right = judge_items(first_dir, task), judge_items(second_dir, task)
+    common = sorted(set(left) & set(right))
+    if not common:
+        return None
+    same = sum(1 for key in common
+               if left[key].get("generation") is not None and left[key]["generation"] == right[key]["generation"])
+    return {"measured": "judge" if same == len(common) else "generation",
+            "generations_equal_count": same, "generations_matched": same == len(common),
+            "paired_by": HARNESS_ITEM_KEY.get(task, "doc_id")}
+
+
+def context_check(items: dict[str, dict], max_context: int | None,
+                  budget: int | None) -> dict[str, Any]:
+    """Whether the items fit in the context the run read under, on the token counts the harness named.
+
+    The context length is the setting the server was started with, so a run that names no context length cannot
+    make the check and says so instead of reading every item as answerable. An item whose input and answer budget
+    exceed the context is named as an item this run could not read; it is not counted as a wrong answer
+    (issue #92, issue #8's rule that a rate is a measurement under a budget).
+    """
+    counts = [item["input_tokens"] for item in items.values() if item.get("input_tokens") is not None]
+    record = {"named_items": len(items), "items_naming_input_tokens": len(counts),
+              "max_input_tokens": max(counts) if counts else None,
+              "generation_budget": budget,
+              # The count is the prompt the harness was handed. It does not include the chat template or the
+              # judge call, so the check is read as the harness's own number, not as a tokenization ablator did.
+              "tokens_named_by": "the dataset's `input_tokens` column, kept per item by the harness"}
+    if max_context is not None:
+        record["context_length"] = max_context
+    if not counts:
+        # Nothing was read: an item whose input the harness did not name cannot be checked against a context.
+        record["status"] = ("cannot check; the run named no input tokens for its items" if items
+                            else "cannot check; the run wrote no per-item rows")
+        return record
+    if max_context is None:
+        record["status"] = "cannot check; the run named no context length"
+        return record
+    over = [item["item_id"] for item in items.values()
+            if item.get("input_tokens") is not None
+            and item["input_tokens"] + (budget or 0) > max_context]
+    record["context_length"] = max_context
+    record["status"] = "fits" if not over else "does not fit"
+    record["items_that_do_not_fit"] = sorted(over)
+    return record
+
+
+def evalscope_settings(snapshot: dict) -> dict:
+    """The settings an evalscope run names in its own snapshot, in the field names the noise record compares
+    (issue #68, PR #80 review round 20; issue #92).
+
+    The judge is part of the identity: two runs that scored the same generations with a different judge model are
+    not one measurement read twice. A setting the snapshot does not name is not called a setting the run read
+    under.
+    """
+    gen = snapshot.get("generation_config")
+    gen = gen if isinstance(gen, dict) else {}
+    model_args = snapshot.get("model_args")
+    model_args = model_args if isinstance(model_args, dict) else {}
+    budget = gen.get("max_tokens") or gen.get("max_new_tokens")
+    names = sorted({(model.get("judge_id") or model.get("model_id"))
+                    for model in judge_models(snapshot.get("judge") or {})}) or None
+    if gen.get("temperature") in (0, 0.0) or gen.get("do_sample") is False:
+        greedy = True
+    elif gen.get("temperature") is not None or gen.get("do_sample") is not None:
+        greedy = False
+    else:
+        greedy = None
+    return {"model": snapshot.get("model_id") or snapshot.get("model"),
+            "model_backend": snapshot.get("eval_type"),
+            "model_loading": {key: value for key, value in sorted(model_args.items())} or None,
+            "seed": snapshot.get("seed"),
+            "generation_budget": budget,
+            "generation_batch_size": snapshot.get("eval_batch_size"),
+            "greedy": greedy,
+            "judge": names[0] if names and len(names) == 1 else names,
+            "decoding": {key: value for key, value in sorted(gen.items())
+                         if key not in ("max_tokens", "max_new_tokens")} or None}
 
 
 # Per-item field names come from the harness (issue #12): gsm8k logs `exact_match` with a
@@ -160,7 +485,14 @@ def run_agentic(
 HARNESS_FIELDS = {
     "gsm8k": ("exact_match", "flexible-extract"),
     "ifeval": ("prompt_level_strict_acc", None),
+    # AA-LCR is scored by an LLM judge that writes one metric, `acc`, per item (issue #92).
+    "aa_lcr": ("acc", None),
 }
+
+# The name each harness puts on an item. The pairing a noise record has to be checked against is read on that
+# name, so a record that pairs by something else does not show the two reads hit the same items
+# (issue #68, PR #80 review round 5; issue #92).
+HARNESS_ITEM_KEY = {"gsm8k": "doc_id", "ifeval": "doc_id", "aa_lcr": "sample_id"}
 
 
 # A run names its files with a date stamp: `2026-11-22T17-23-42.928938` in current releases, `20261129_163404`
@@ -287,15 +619,24 @@ def sample_log(arm_dir: Path, task: str) -> Path | None:
 
 
 def per_item_scores(arm_dir: Path, task: str,
-                    field: str | None = None, filter_name: str | None = None) -> dict[int, bool]:
-    """doc_id -> correctness for one task's per-item log (`--log_samples`)."""
-    log = sample_log(arm_dir, task)
-    if log is None:
-        return {}
+                    field: str | None = None, filter_name: str | None = None) -> dict[str | int, bool]:
+    """item -> correctness for one task's per-item log (`--log_samples`), or for the per-item rows an evalscope
+    run wrote (issue #12, issue #92).
+
+    An item the judge produced no usable verdict for is not in the result, since a judge that could not verdict
+    an item is not a wrong answer: the statuses are named by `judge_items` and the paired test is read on the
+    items both sides could judge (docs/proposal.md 7-A-5, issue #8).
+    """
     field = field or HARNESS_FIELDS.get(task, (None, None))[0]
     if field is None:
         return {}
-    out: dict[int, bool] = {}
+    items = judge_items(arm_dir, task, field)
+    if items:
+        return {key: item["correct"] for key, item in items.items() if item.get("correct") is not None}
+    log = sample_log(arm_dir, task)
+    if log is None:
+        return {}
+    out: dict[str | int, bool] = {}
     for line in log.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
@@ -348,13 +689,46 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
                                  if stderr is not None else None)
             entry["decidable"] = bool(entry["ci_95_pp"] and
                                       (entry["ci_95_pp"][0] > 0 or entry["ci_95_pp"][1] < 0))
+        unusable_b = {key: item["status"] for key, item in judge_items(base_dir, task, field).items()
+                      if item["status"] not in USABLE_JUDGE_STATUSES} if base_dir else {}
+        unusable_a = {key: item["status"] for key, item in judge_items(edited_dir, task, field).items()
+                      if item["status"] not in USABLE_JUDGE_STATUSES} if edited_dir else {}
+        if unusable_b or unusable_a:
+            # The interval is read on the items both sides could judge (docs/proposal.md 7-A-5, issue #8), so the
+            # items the judge could not verdict are named as unjudged instead of counted as wrong (issue #92).
+            entry["judge_unusable"] = {"before": unusable_b, "after": unusable_a}
         deltas[task] = entry
     return {"tasks": before.get("tasks"), "deltas": deltas}
 
 
+def report_score(report: dict, field: str | None = None) -> float | None:
+    """The score an evalscope report names for one benchmark (issue #92).
+
+    The report keeps its metrics as a list, so the number is the metric the report names as primary, or the metric
+    the task table names when the report names no primary. A count (`num`) is bookkeeping, not a score, and a
+    report whose metric list holds no usable score is not read as 0.
+    """
+    metrics = [metric for metric in (report.get("metrics") or []) if isinstance(metric, dict)]
+    named = (report.get("primary_metric_identity") or {}).get("name")
+    for metric in metrics:
+        if metric.get("name") in (field, named) and isinstance(metric.get("score"), (int, float)) \
+                and not isinstance(metric.get("score"), bool):
+            return float(metric["score"])
+    for metric in metrics:
+        score = metric.get("score")
+        if isinstance(score, (int, float)) and not isinstance(score, bool):
+            return float(score)
+    return None
+
+
 def _primary_score(entry: dict) -> float | None:
     """Resolve the primary metric of a harness entry; falls back to the first
-    non-bookkeeping numeric value (alphabetical for determinism)."""
+    non-bookkeeping numeric value (alphabetical for determinism).
+
+    An evalscope report carries its metrics as a list, so `schema_version` is not its score (issue #92).
+    """
+    if isinstance(entry.get("metrics"), list):
+        return report_score(entry)
     for key in ("exact_match,flexible-extract", "exact_match,strict-match",
                 "acc_norm,none", "acc,none", "exact_match,none",
                 "prompt_level_strict_acc,none"):
@@ -417,22 +791,20 @@ def harness_settings(record: dict) -> dict:
             "decoding": {key: value for key, value in gen.items() if key != "max_new_tokens"}}
 
 
-def budget_from_results(arm_dir: Path) -> int | None:
-    """The generation budget the harness actually ran under, read from its own results.json (issue #8).
+def budget_from_results(arm_dir: Path, benchmark: str = "aa_lcr") -> int | None:
+    """The generation budget the harness actually ran under, read from its own record (issue #8).
 
     A benchmark rate is a measurement under a budget: under a budget shorter than what the model needs to reach
     its answer, the number measures the truncation. The table records it so two arms read under different
     budgets are not read as one measurement, and so a null repeat can be checked against the run that reads it
     (issue #68, PR #80 review round 3). The record is resolved from the output layout, not from one file name
-    (issue #68, PR #80 review round 15).
+    (issue #68, PR #80 review round 15). An evalscope run names its budget in the config snapshot it wrote, so the
+    same reader takes it from there (issue #92).
     """
-    record = harness_record(arm_dir)
-    if not record:
-        return None
-    return harness_settings(record).get("generation_budget")
+    return run_identity(arm_dir, benchmark).get("generation_budget")
 
 
-def run_identity(arm_dir: Path) -> dict:
+def run_identity(arm_dir: Path, benchmark: str = "aa_lcr") -> dict:
     """What the harness run that wrote this per-item dir read under, as its own record names it (issue #68).
 
     The model, the seed and the generation settings are what make two reads the same measurement. The harness
@@ -440,8 +812,13 @@ def run_identity(arm_dir: Path) -> dict:
     and the decoding settings are compared as the record carries them: two runs that read the same checkpoint
     under a different temperature or sampling rule are not one measurement read twice. The settings are read from
     the layout the record wrote them under, and the record is the one the run named
-    (issue #68, PR #80 review rounds 7, 9, 10 and 20).
+    (issue #68, PR #80 review rounds 7, 9, 10 and 20). An evalscope run names what it read under in the config
+    snapshot it wrote, including the judge, so the identity is read from that snapshot when the dir holds one
+    (issue #92).
     """
+    snapshot = evalscope_snapshot(arm_dir, benchmark)
+    if snapshot:
+        return evalscope_settings(snapshot)
     record = harness_record(arm_dir)
     if not record:
         return {}

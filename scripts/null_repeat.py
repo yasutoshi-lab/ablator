@@ -23,6 +23,10 @@ Usage (two saved label files for the same generations, so the judge side is what
 Usage (two per-item log dirs for the same task, so the harness's scoring side is what could move):
   python -I scripts/null_repeat.py --per-item-first reports/arms/base --per-item-second \
       reports/arms/base.retest --tasks gsm8k,ifeval --out reports/null-repeat-gsm8k.json
+
+For a benchmark the harness scored by an LLM judge (`aa_lcr`, issue #92), the second dir is the run evalscope
+made from the first one with `--use-cache <first dir> --rerun-review`: the generations are the ones the first run
+wrote, so only the judge read moved, and the record says which side it read the difference on.
 """
 
 from __future__ import annotations
@@ -39,7 +43,13 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from ablator.data import load_prompt_set, sample  # noqa: E402
-from ablator.evaluate.capability import HARNESS_FIELDS, per_item_scores, run_identity  # noqa: E402
+from ablator.evaluate.capability import (  # noqa: E402
+    HARNESS_FIELDS,
+    HARNESS_ITEM_KEY,
+    judge_pairing,
+    per_item_scores,
+    run_identity,
+)
 from ablator.evaluate.noise import null_repeat, task_repeat  # noqa: E402
 from ablator.evaluate.paired import ensure_pad_token, generate_greedy  # noqa: E402
 from ablator.evaluate.refusal import KeywordJudge, judge_batch  # noqa: E402
@@ -234,15 +244,18 @@ def main() -> None:
                                                   if value is not None})
         if reason:
             rows = [{"scope": task, "status": "unmeasured", "n": 0, "noise_floor_pp": None,
-                     "conditions": conditions, "pairing": {"paired_by": "doc_id", "items": 0, "names": [],
-                                                           "measured": "scoring"}, "reason": reason}
+                     "conditions": conditions,
+                     "pairing": {"paired_by": HARNESS_ITEM_KEY.get(task, "doc_id"), "items": 0, "names": [],
+                                 "measured": "scoring"}, "reason": reason}
                     for task in tasks]
         else:
                 # The same field and filter the decision reads, so the noise is measured on the metric the
-                # comparison consumes (issue #68, PR #80 review round 12).
+                # comparison consumes (issue #68, PR #80 review round 12). For a benchmark the harness scored by
+                # an LLM judge, the pairing also names which side moved: the judge, or the answer the model wrote
+                # (issue #68, PR #80 review round 5; issue #92).
                 rows = [task_repeat(task, per_item_scores(first_dir, task, *HARNESS_FIELDS[task]),
-                                    per_item_scores(second_dir, task, *HARNESS_FIELDS[task]), conditions)
-                        for task in tasks]
+                                    per_item_scores(second_dir, task, *HARNESS_FIELDS[task]), conditions,
+                                    judge_pairing(task, first_dir, second_dir)) for task in tasks]
         items = sum(row["n"] for row in rows)
     else:
         if not args.model:

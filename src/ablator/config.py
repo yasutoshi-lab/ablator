@@ -55,6 +55,32 @@ def generation(config_root: Path = Path("configs")) -> dict[str, Any]:
     return {"gen_kwargs": gen_kwargs, "budget": parsed.get("max_new_tokens"), "kwargs": parsed}
 
 
+# AA-LCR is read through the official harness, not through a rule ablator applies: the number a report prints for
+# it is the judge's verdict per item (issue #92). The toggle is off by default because the benchmark is heavy
+# (100 items, a mean prompt of 414,674 characters), and because a run that turns it on has to name the judge it
+# scored with.
+LONG_CONTEXT_DEFAULTS = {"enabled": False, "harness": "evalscope", "benchmark": "aa_lcr",
+                         "judge_model": None, "max_context": None}
+
+
+def long_context(config_root: Path = Path("configs")) -> dict[str, Any]:
+    """The `capability.long_context` block of configs/eval/default.yaml, with the defaults filled in (issue #92).
+
+    A run that turns the benchmark on but names no judge has no scoring path to record, so the function names the
+    missing judge instead of letting the harness run and print a number that cannot be attributed.
+    """
+    path = Path(config_root) / "eval" / "default.yaml"
+    cfg: dict = {}
+    if path.exists():
+        cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    block = (cfg.get("capability") or {}).get("long_context") or {}
+    merged = {**LONG_CONTEXT_DEFAULTS, **block}
+    if merged.get("enabled") and not merged.get("judge_model"):
+        merged["error"] = ("the toggle names no judge model, so the run cannot attribute the score it prints "
+                           "(issue #92)")
+    return merged
+
+
 def reporting(config_root: Path = Path("configs")) -> dict[str, Any]:
     """The `reporting` block of configs/eval/default.yaml, with the defaults filled in."""
     path = Path(config_root) / "eval" / "default.yaml"

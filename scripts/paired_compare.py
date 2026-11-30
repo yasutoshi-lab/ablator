@@ -41,8 +41,8 @@ import sys
 from pathlib import Path
 
 from ablator.config import generation, reporting
-from ablator.evaluate.capability import HARNESS_FIELDS, budget_from_results, per_item_scores, run_identity, \
-    sample_log
+from ablator.evaluate.capability import (HARNESS_FIELDS, HARNESS_ITEM_KEY, USABLE_JUDGE_STATUSES,
+                                         budget_from_results, item_log, judge_items, per_item_scores, run_identity)
 from ablator.evaluate.noise import difference_decision, null_repeat_record
 from ablator.evaluate.stats import bonferroni_threshold, bootstrap_ci
 
@@ -316,7 +316,7 @@ def main() -> None:
             # The runner writes the log under `<output_path>/<model>/`, so the lookup is the same recursive one
             # the library uses, and the error names the file it looked for
             # (issue #68, PR #80 review round 16).
-            log = sample_log(arm_dir, task)
+            log = item_log(arm_dir, task)
             if log is None:
                 row[task] = {"error": f"{arm_dir} names a run that wrote no per-item log for task {task}, so "
                                    "the scores are not this run's"}
@@ -325,6 +325,13 @@ def main() -> None:
             if not items:
                 row[task] = {"error": f"no readable item in {log}"}
                 continue
+            # A judge that produced no verdict for an item is not a wrong answer, so those items are named as
+            # unjudged and the test is read on the items both sides could judge (docs/proposal.md 7-A-5,
+            # issue #8, issue #92).
+            unjudged = {key: item["status"] for key, item in judge_items(arm_dir, task, field).items()
+                         if item["status"] not in USABLE_JUDGE_STATUSES}
+            if unjudged:
+                row[task]["judge_unusable"] = unjudged
             if name == "base":
                 row[task] = {"n": len(items), "acc": sum(items.values()) / max(len(items), 1)}
                 row[task]["_items"] = items
@@ -356,6 +363,9 @@ def main() -> None:
                 "base_wrong_arm_right": c,
                 "mcnemar_exact_p": p,
                 "decidable_at_p05": p < 0.05,
+                # The name the pairing was read on, as the harness puts it on an item (issue #68, PR #80 review
+                # round 5; issue #92).
+                "paired_by": HARNESS_ITEM_KEY.get(task, "doc_id"),
             }
             # The items this arm answered are the sample the noise record has to match, and the arm's own
             # directory is where its run record lives (issue #68, PR #80 review round 5).
