@@ -711,3 +711,23 @@ def test_the_export_is_attributed_to_the_edit_it_reconstructed(tmp_path):
     kinds = claim_types(load(run_dir), "B", load_eval_results(run_dir))
     assert kinds["necessity"]["status"] == "unmeasured"
     assert "read the weights arm `A` had produced" in kinds["necessity"]["reason"]
+
+
+def test_a_failed_write_does_not_produce_the_artifact_the_evaluation_read(tmp_path):
+    """A save that failed leaves the older, loadable artifact in the directory. The error event is not the
+    producer, so the evaluation is attributed to the write that succeeded (issue #70, PR #95 review round 8)."""
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="tiny", config="default")
+    update(manifest, edit={"arm": "B", "op": "removal"})
+    _event(manifest, "edit", "2026-11-30T00:00:00+00:00", arm="A", op="removal")
+    _event(manifest, "save", "2026-11-30T00:05:00+00:00", path="artifacts", sizes={}, empty=[], missing=[])
+    entry = {"time": "2026-11-30T00:08:00+00:00", "event": "save", "status": "error",
+             "details": {"arm": "B", "path": "artifacts", "error": "disk full", "sizes": {}, "empty": [],
+                         "missing": []}}
+    manifest.setdefault("events", []).append(entry)
+    _eval(manifest, run_dir, arm="A", time="2026-11-30T00:20:00+00:00", source="artifact",
+          writer_position=4, artifact_arm="A")
+    write(run_dir, manifest)
+
+    kinds = claim_types(load(run_dir), "A", load_eval_results(run_dir))
+    assert kinds["necessity"]["status"] == "measured" and kinds["necessity"]["arm"] == "A"

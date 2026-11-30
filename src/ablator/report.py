@@ -189,7 +189,10 @@ def _behavioural_reading(manifest: dict, evals: dict, arm_name: str | None,
     # Only the edits that existed when the section was written can be the source. An arm edited later did not
     # produce the weights that evaluation read (issue #70, PR #95 review round 3).
     edits_before = [event for event in events[:writer_position] if event.get("event") == "edit"]
-    artifacts_before = [event for event in events[:writer_position] if event.get("event") in ("save", "export")]
+    # A failed write does not produce the artifact a later evaluation reads: an older successful write remains, so
+    # producer candidates are filtered to the writes the event says succeeded (issue #70, PR #95 review round 8).
+    artifacts_before = [event for event in events[:writer_position] if event.get("event") in ("save", "export")
+                        and event.get("status") == "ok"]
     named_before = sorted({(event.get("details") or {}).get("arm") for event in edits_before} - {None})
     if evaluated is None:
         # An evaluation that named no arm is attributable only when the record held a single edit at the time it
