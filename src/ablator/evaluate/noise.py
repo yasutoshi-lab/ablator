@@ -240,8 +240,10 @@ def seed_record(values: list[float], metric: str, conditions: dict[str, Any] | N
     """
     if percent is None:
         # The caller names the unit when it knows one. A metric that is not a proportion has no percentage point,
-        # so its spread stays in the metric's own units (PR #103 review round 1).
-        percent = metric.endswith("_rate") or metric == "rate"
+        # so its spread stays in the metric's own units (PR #103 review round 1). An accuracy is a share of the
+        # items it was scored on, so the record reads its spread in percentage points as well (PR #103 review
+        # round 4).
+        percent = metric.endswith(("_rate", "_acc", "rate"))
     out = {"metric": metric, "status": "unmeasured", "n": len(values),
            "units": "percentage points" if percent else "the metric's own units", "seed_sd_pp": None,
            "seed_sd": None, "reference_only": False, "values": [round(v, 6) for v in values],

@@ -511,7 +511,7 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
     return record
 
 
-CONTROL_IDENTITY = ("model", "set", "layer", "control_layer", "rank", "alpha", "generation_budget",
+CONTROL_IDENTITY = ("model", "set", "n", "layer", "control_layer", "rank", "alpha", "generation_budget",
                     "judge_scope", "judge")
 
 
@@ -519,9 +519,9 @@ def control_pool(records: list[dict], own: dict) -> dict:
     """The control movements the sibling records measured on the same comparison (issue #73).
 
     A control comparison is the same reading only when nothing but the seed changed. A record read under another
-    model, layer, control layer, rank, alpha, budget, prompt set, scope or judging rule is another experiment,
-    and the rates the CLI's weight-edit evaluation produced are not this script's activation ablation, so the
-    pool names what it took and what it left out (PR #103 review round 2).
+    model, layer, control layer, rank, alpha, prompt count, budget, prompt set, scope or judging rule is another
+    experiment, and the rates the CLI's weight-edit evaluation produced are not this script's activation
+    ablation, so the pool names what it took and what it left out (PR #103 review rounds 2 and 4).
 
     A record this script wrote carries its own conditions and its comparison under `claim`, so the pool reads
     the shape the script writes (issue #73, PR #103 review round 3). The movement this run produces is added by
@@ -679,7 +679,7 @@ def main() -> None:
 
     # The record is read as this run's noise only when the two reads were the same items under the conditions
     # this run read them under, so the run hands the lookup what it named (issue #68, PR #80 review round 2).
-    run_conditions = {"model": args.model, "set": set_name, "seed": args.seed,
+    run_conditions = {"model": args.model, "set": set_name, "seed": args.seed, "n": len(prompts),
                        "generation_budget": args.budget, "generation_batch_size": args.batch_size,
                        "greedy": True, "judge": getattr(judge, "name", "keyword")}
     # The seed side is the spread this comparison's own readings produced at other seeds (docs/proposal.md 3.2,

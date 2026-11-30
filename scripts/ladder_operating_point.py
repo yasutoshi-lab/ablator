@@ -456,6 +456,9 @@ def main(argv=None) -> int:
     out.write_text(json.dumps({
         "question": "where on the strength ladder does the degeneration curve decide",
         "heldout": args.heldout,
+        # The prompt limit the curve read (0 is the whole set). A record read on another count is another
+        # sample, so the pool cannot read it as a second seed of this row (issue #73, PR #103 review round 4).
+        "n": args.n,
         # The direction is the intervention, and the generation budget is part of what the rates
         # measure: both have to be in the record for the curve to be reproducible or comparable to
         # an existing arm (issue #8, #45).

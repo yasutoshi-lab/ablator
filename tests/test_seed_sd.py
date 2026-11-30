@@ -119,6 +119,13 @@ def test_the_floor_names_the_side_that_decided():
     assert floor == 3.02 and "sampling floor only" in by and "seed spread was not measured" in by
 
     wide = seed_record([0.5, 0.7], "refusal_rate")
+    # An accuracy is a share of the items it was scored on, so its spread is read in percentage points too
+    # (PR #103 review round 4).
+    acc = seed_record([0.62, 0.66, 0.71, 0.75], "gsm8k_acc")
+    assert acc["units"] == "percentage points" and acc["seed_sd_pp"] == 5.69
+    floor, by = decision_floor(4.0, NOISE, acc)
+    assert round(floor, 2) == 5.69 and "measured seed spread is wider than the sampling floor" in by
+
     # The decision reads the unrounded side; the rounded field is what the record reports (issue #68).
     floor, by = decision_floor(3.02, NOISE, wide)
     assert round(floor, 2) == 14.14 and "measured seed spread is wider than the sampling floor" in by
@@ -231,6 +238,10 @@ def test_the_ladder_pool_reads_gate_rates_from_the_same_reading():
     assert "has no row at strength 2.0" in reasons["other-alpha.json"]
     assert "measured no rate" in reasons["no-rate.json"]
     assert "already took" in reasons["again-seed1.json"]
+    # The script writes the prompt limit into its record, so a record that names none is not this row read at
+    # another seed (PR #103 review round 4).
+    assert "n" in ladder_pool([{"name": "no-n.json", "seed": 8, "rows": [{"alpha": 2.0, "rate": 0.2}]}],
+                              own, 2.0)["conditions"]["left_out"][0]["reason"]
 
     # The row names the records the pool read, so a row that read its own rate alone is not read as a spread.
     row = gate_row(0.06, 200, 0.10, 1, 0.02, seed_values=[0.06, 0.20], seed_conditions=pool["conditions"])
