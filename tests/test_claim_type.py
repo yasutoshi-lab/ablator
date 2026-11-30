@@ -794,3 +794,19 @@ def test_an_export_after_the_direction_was_rewritten_is_not_the_recorded_edit(tm
     kinds = claim_types(load(run_dir), "ours", load_eval_results(run_dir))
     assert kinds["necessity"]["status"] == "unmeasured"
     assert "does not establish that the rank and the stages it applied" in kinds["necessity"]["reason"]
+
+
+def test_an_arm_named_like_a_section_key_is_read_at_the_edited_side(tmp_path):
+    """An arm called `base` is not the base side: the top level carries the edited model's rate, and that is what
+    the arm's measurement reads (issue #70, PR #95 review round 12)."""
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="tiny", config="default")
+    update(manifest, edit={"arm": "base", "op": "removal"})
+    _event(manifest, "edit", "2026-11-30T00:00:00+00:00", arm="base", op="removal")
+    _eval(manifest, run_dir, arm="base", time="2026-11-30T00:20:00+00:00")
+    write(run_dir, manifest)
+
+    kinds = claim_types(load(run_dir), "base", load_eval_results(run_dir))
+    assert kinds["necessity"]["status"] == "measured" and kinds["necessity"]["arm"] == "base"
+    card = render_model_card(run_dir, None, "base")
+    assert "the reading it answers: arm `base` 0.1 on 10 judged" in card

@@ -159,7 +159,10 @@ def _behavioural_reading(manifest: dict, evals: dict, arm_name: str | None,
         return None, ("the arm performed the operation but the record carries no behavioural reading for it, "
                       "so the card cannot say what happened to the behaviour")
     sides = {name: side for name, side in payload.items() if isinstance(side, dict) and _rate_key(side)}
-    arm_side = sides.get(arm_name or "edited")
+    # The keys the section record itself writes are not arms: `base` is the base side and `degeneration` is the
+    # degeneracy block. An arm named `base` is read at the top level, where the edited model's result is recorded,
+    # not as the base rate (issue #70, PR #95 review round 12).
+    arm_side = sides.get(arm_name) if arm_name not in ("base", "degeneration") else sides.get("edited")
     read_on = "the arm's nested side"
     arm_key = _rate_key(payload)
     if arm_side is None and arm_key is not None:
