@@ -43,7 +43,15 @@ def write_gguf(path: Path, tensors: list[tuple[str, list[int], int, bytes]], met
     head += np.uint64(len(metadata)).tobytes()
     for key, value in metadata.items():
         head += np.uint64(len(key)).tobytes() + key.encode("utf-8")
-        head += np.uint32(4).tobytes() + np.uint32(value).tobytes()
+        if isinstance(value, list):
+            # A string array carries its own length per element, which is what a model file's tokenizer metadata
+            # holds (issue #97, PR #110 review round 2).
+            # The array record names its element type before the count (issue #97, PR #110 review round 2).
+            head += np.uint32(9).tobytes() + np.uint32(8).tobytes() + np.uint64(len(value)).tobytes()
+            for item in value:
+                head += np.uint64(len(item)).tobytes() + item.encode("utf-8")
+        else:
+            head += np.uint32(4).tobytes() + np.uint32(value).tobytes()
     records = len(head)
     pos = records
     offsets, running = {}, 0
@@ -243,3 +251,95 @@ def test_the_checkpoint_is_read_one_tensor_at_a_time(tmp_path):
     assert single.named() == [KEY]
     assert torch.allclose(single.get(KEY), torch.ones(4, 8).double())
     single.close()
+
+
+def test_a_string_array_in_the_metadata_does_not_stop_the_tensors(tmp_path):
+    """A model gguf commonly carries `tokenizer.ggml.tokens` as a string array before the tensor table. Reading
+    the array as a fixed-width block stops the run before any tensor is named (issue #97, PR #110 review round
+    2)."""
+    d = tmp_path / "model.gguf"
+    write_gguf(d, [("blk.3.ffn_down.weight", [2, 2], 1, np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float16).tobytes())],
+               {"tokenizer.ggml.tokens": ["alpha", "refusal"]})
+    gguf = delta.parse_gguf(d.read_bytes(), d)
+    assert gguf["metadata"]["tokenizer.ggml.tokens"] == ["alpha", "refusal"]
+    assert gguf["tensors"][0]["type"] == "F16"
+    rows = delta.gguf_rows(d, {}, BASIS, HIDDEN)
+    assert rows[0]["status"] == "cannot be read" and "does not name" in rows[0]["reason"]
+
+
+def test_a_format_the_reader_lists_but_cannot_decode_is_named_before_the_read(tmp_path):
+    """A type can have a block size in the format while this reader has no decoder for it. Reading the block and
+    then finding nothing to decode raises instead of recording the tensor as unreadable (issue #97, PR #110
+    review round 2)."""
+    d = tmp_path / "q41.gguf"
+    write_gguf(d, [("blk.3.ffn_down.weight", [32, 1], 3, bytes(20))], {})
+    rows = delta.gguf_rows(d, {}, BASIS, HIDDEN)
+    assert rows[0]["format"] == "Q4_1" and rows[0]["status"] == "cannot be dequantized by this reader"
+    assert delta.block_size("Q4_1", [32, 1]) == 20 and delta.dequantize(bytes(20), "Q4_1", [32, 1]) is None
+
+
+def test_the_control_is_matched_on_the_format_the_row_reads(tmp_path):
+    """A gguf mixes formats: the matrices are quantized while the norm weights are often carried as F32. Naming a
+    control for one level and putting it beside every row assigns the wrong format to the rows and can report a
+    supplied control as unmeasured, so the record matches each row against the control named for its own format
+    (issue #97, PR #110 review round 2)."""
+    base_dir = tmp_path / "base"
+    base_dir.mkdir()
+    norm_key = "model.layers.3.input_layernorm.weight"
+    save_file({KEY: torch.zeros(4, 8), norm_key: torch.zeros(4)}, base_dir / "model.safetensors")
+    basis = tmp_path / "basis.safetensors"
+    save_file({"direction": BASIS}, basis)
+
+    d = tmp_path / "level.gguf"
+    # The format names F32 as type 0, so a file that mixes a quantized matrix with an F32 norm is read as two
+    # formats (issue #97, PR #110 review round 2).
+    write_gguf(d, [("blk.3.ffn_down.weight", [8, 4], 8, np.float16(1.0).tobytes() + bytes([20] * 32)),
+                   ("blk.3.attn_norm.weight", [4], 0, np.float32([0.2, 0.4, 0.6, 0.8]).tobytes())], {})
+    control_q8 = tmp_path / "control_q8.gguf"
+    write_gguf(control_q8, [("blk.3.ffn_down.weight", [8, 4], 8, np.float16(1.0).tobytes() + bytes([16] * 32))], {})
+    control_f32 = tmp_path / "control_f32.gguf"
+    write_gguf(control_f32, [("blk.3.attn_norm.weight", [4], 0, np.float32([0.2, 0.4, 0.6, 0.8]).tobytes())], {})
+
+    args = argparse.Namespace(model="m", base=str(base_dir), basis=str(basis), artifact=None, gguf=[str(d)],
+                              control=[f"Q8_0={control_q8}", f"F32={control_f32}"], top_k=2)
+    record = build_record(args)
+    rows = {row["checkpoint_key"]: row for row in record["rows"]}
+    assert rows[KEY]["format"] == "Q8_0" and rows[KEY]["rms"] == 20.0
+    assert rows[KEY]["control"]["kind"] == "control" and rows[KEY]["control"]["rms"] == 16.0
+    # The F32 row is read against the control named for F32, not against the quantized one.
+    assert rows[norm_key]["format"] == "F32" and rows[norm_key]["control"]["artifact"] == str(control_f32)
+
+    # A control that carries another format on the same tensor is not the same error to separate, even when the
+    # file as a whole carries the format the run named it as.
+    mixed = tmp_path / "mixed.gguf"
+    write_gguf(mixed, [("blk.3.attn_norm.weight", [4], 8, bytes(34)),
+                       ("token_embd.weight", [1], 0, np.float32([0.5]).tobytes())], {})
+    args.control = [f"Q8_0={control_q8}", f"F32={mixed}"]
+    record = build_record(args)
+    row = {r["checkpoint_key"]: r for r in record["rows"]}[norm_key]
+    assert row["control"]["status"] == "cannot be read" and "not the same error to separate" in row["control"]["reason"]
+    args.control = [f"Q8_0={control_q8}"]
+    record = build_record(args)
+    assert {r["checkpoint_key"]: r for r in record["rows"]}[norm_key]["control"]["status"] == "unmeasured"
+
+
+def test_an_absent_key_in_a_single_file_checkpoint_names_the_row(tmp_path):
+    """`get_tensor` raises on a key the file does not name, so a single-file base that lacks an artifact's key
+    aborts the whole record instead of naming that row as unreadable (issue #97, PR #110 review round 2)."""
+    d = tmp_path / "single"
+    d.mkdir()
+    save_file({KEY: torch.zeros(4, 8)}, d / "model.safetensors")
+    cp = Checkpoint(str(d / "model.safetensors"))
+    assert cp.get("model.layers.9.mlp.down_proj.weight") is None
+    cp.close()
+
+
+def test_an_unchanged_one_dimensional_weight_names_no_direction():
+    """A weight that reads as zero has no direction to name. Normalizing it would give a NaN, and the record
+    would put a NaN cosine on the row instead of saying there is nothing to read (issue #97, PR #110 review
+    round 2)."""
+    row = delta.delta_reading("model.norm.weight", torch.zeros(4), torch.zeros(4), BASIS, HIDDEN, top_k=2)
+    assert not row["top_directions"] and "cosine_with_direction" not in row
+    row = delta.delta_reading("model.norm.weight", torch.tensor([0.0, 0.0, 3.0, 0.0]), torch.zeros(4), BASIS,
+                              HIDDEN, top_k=2)
+    assert row["top_directions"] and abs(row["cosine_with_direction"]) <= 1.0 + 1e-9

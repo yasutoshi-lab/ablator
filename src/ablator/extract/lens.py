@@ -185,7 +185,10 @@ def top_directions(matrix: torch.Tensor, hidden: int, k: int = TOP_K, iters: int
         # A one-dimensional weight has no singular directions: the change already sits on the residual axis, so
         # the direction the reading names is the change itself (issue #71, #99).
         # The direction is named as a unit vector, so comparing it with a direction cannot scale with the size of
-        # the change and fall outside [-1, 1] (issue #97, PR #110 review round 1).
+        # the change and fall outside [-1, 1]. An unchanged weight has no norm to divide by, so it names no
+        # direction instead of a NaN one (issue #97, PR #110 review rounds 1 and 2).
+        if energy <= 0:
+            return []
         return [{"singular_value": float(a.norm()), "direction": a / float(a.norm()), "energy_share": 1.0}]
     n = int(a.shape[1])
     block = min(k + OVERSAMPLE, n)

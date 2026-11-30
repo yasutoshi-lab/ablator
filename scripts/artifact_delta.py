@@ -76,14 +76,24 @@ class Checkpoint:
             return {info["type"] for info in self.gguf["tensors"]}
         return set()
 
+    def type_of(self, key: str) -> str | None:
+        """The format the file carries for a key, so a control is checked against the row it is put beside
+        (issue #97, PR #110 review round 2)."""
+        if self.gguf is None:
+            return None
+        for info in self.gguf["tensors"]:
+            if delta.hf_key(info["name"]) == key:
+                return info["type"]
+        return None
+
     def get(self, key: str) -> torch.Tensor | None:
-        """One tensor, read as the file stores it (issue #97)."""
+        """One tensor, read as the file stores it (issue #97, PR #110 review round 2)."""
         if self.gguf is not None:
             for info in self.gguf["tensors"]:
                 if delta.hf_key(info["name"]) != key:
                     continue
                 size = delta.block_size(info["type"], info["dims"])
-                if not size:
+                if not size or info["type"] not in delta.DEQUANTIZABLE:
                     return None
                 start = self.gguf["data_start"] + info["offset"]
                 block = self.data[start:start + size]
@@ -95,8 +105,13 @@ class Checkpoint:
             if file is None:
                 return None
         else:
+            # A single-file checkpoint has no index, so the record has to ask whether the file names the key
+            # before reading it: `get_tensor` on an absent key raises and stops the whole record (issue #97,
+            # PR #110 review round 2).
             file = self.path.name
         with safe_open(self.dir / file, framework="pt") as f:
+            if key not in f.keys():  # noqa: SIM118
+                return None
             return f.get_tensor(key).double()
 
     def gguf_info(self, key: str) -> dict[str, Any] | None:
@@ -153,8 +168,6 @@ def build_record(args) -> dict[str, Any]:
 
     for path in ([args.artifact] if args.artifact else []) + list(args.gguf):
         artifact = Checkpoint(path)
-        level = next(iter(artifact.formats()), None)
-        control = controls.get(level) if level is not None else None
         if artifact.gguf is not None:
             rows = delta.gguf_rows(Path(path), base, basis, hidden, args.top_k, data=artifact.data)
         else:
@@ -167,11 +180,24 @@ def build_record(args) -> dict[str, Any]:
                     for key in artifact.named()]
         for row in rows:
             row["artifact"] = str(path)
-            if level is not None:
-                row["format"] = level
+            # A gguf mixes formats: the matrices are quantized while the norm weights are often carried as F32,
+            # so the control has to be the one named for the format this row reads, and it has to carry that
+            # format on the same tensor (issue #97, PR #110 review round 2).
+            ggtype = row.get("format")
+            if ggtype is not None:
+                control = controls.get(ggtype)
                 key = row.get("checkpoint_key") or row.get("tensor")
-                row["control"] = ({"status": CONTROL_UNMEASURED, "reason": CONTROL_REASON} if control is None
-                                  else _control_row(control, key, base, basis, hidden, args.top_k, path, level))
+                if control is None:
+                    row["control"] = {"status": CONTROL_UNMEASURED, "reason": CONTROL_REASON}
+                elif control.type_of(key) != ggtype:
+                    row["control"] = {"status": "cannot be read", "kind": "control",
+                                      "row_kind": delta.ROW_KIND["control"], "artifact": str(control.path),
+                                      "format": ggtype,
+                                      "reason": (f"the control named for {ggtype} carries {key} as "
+                                                 f"{control.type_of(key)}, not as the format this row reads, so the "
+                                                 "two are not the same error to separate")}
+                else:
+                    row["control"] = _control_row(control, key, base, basis, hidden, args.top_k, path, ggtype)
             record["rows"].append(row)
         artifact.close()
 

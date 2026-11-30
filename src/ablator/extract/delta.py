@@ -146,6 +146,16 @@ def _read_value(data: bytes, pos: int, kind: int, version: int) -> tuple[Any, in
     if kind == 9:
         array_type = int(np.frombuffer(data[pos:pos + 4], dtype=np.uint32)[0])
         count, step = versioned_size(data, pos + 4, version)
+        if array_type == 8:
+            # A string array carries a length per element, so it cannot be read as a fixed-width block. Files
+            # such as `tokenizer.ggml.tokens` put one of these in the metadata before the tensor table (issue
+            # #97, PR #110 review round 2).
+            out, at = [], pos + 4 + step
+            for _ in range(count):
+                length, size = versioned_size(data, at, version)
+                out.append(data[at + size:at + size + length].decode("utf-8"))
+                at += size + length
+            return out, 4 + step + (at - pos - 4 - step)
         element, width = VALUE_WIDTHS.get(array_type, (None, 0))
         if element is None:
             raise SystemExit(f"the reader cannot read an array of gguf value type {array_type}")
@@ -201,11 +211,16 @@ def dequantize(block: bytes, ggtype: str, dims: list[int]) -> np.ndarray | None:
     A format the reader does not implement is named as None so the record can say it could not be read, rather
     than reporting the level as a tensor that changed nothing.
     """
+    if ggtype not in DEQUANTIZABLE:
+        return None
     elements = int(np.prod(dims))
+    # `np.frombuffer` reads the mapping without copying, so the array it hands back is not writable. The tensor
+    # is built from a copy so the caller can compare it without a warning about writing to shared memory (issue
+    # #97, PR #110 review round 2).
     if ggtype == "F32":
-        return np.frombuffer(block, dtype=np.float32).reshape(dims)
+        return np.frombuffer(block, dtype=np.float32).reshape(dims).copy()
     if ggtype == "F16":
-        return np.frombuffer(block, dtype=np.float16).reshape(dims).astype(np.float32)
+        return np.frombuffer(block, dtype=np.float16).reshape(dims).astype(np.float32).copy()
     if ggtype == "Q8_0":
         data = np.frombuffer(block, dtype=np.uint8).reshape(elements // 32, 34)
         scales = data[:, :2].view(np.float16).astype(np.float32)
@@ -312,7 +327,7 @@ def gguf_rows(path: Path, base, basis: torch.Tensor | None, hidden: int, top_k: 
         row = {"tensor": info["name"], "checkpoint_key": key, "kind": kind, "row_kind": ROW_KIND[kind],
               "format": info["type"], "shape": info["dims"], "wording": WORDING}
         size = block_size(info["type"], info["dims"])
-        if not size:
+        if info["type"] not in DEQUANTIZABLE or not size:
             row["status"] = "cannot be dequantized by this reader"
             row["reason"] = (f"the file stores {info['name']} as {info['type']}, which this reader does not bring "
                              "back to float")
