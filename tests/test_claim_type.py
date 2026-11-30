@@ -810,3 +810,25 @@ def test_an_arm_named_like_a_section_key_is_read_at_the_edited_side(tmp_path):
     assert kinds["necessity"]["status"] == "measured" and kinds["necessity"]["arm"] == "base"
     card = render_model_card(run_dir, None, "base")
     assert "the reading it answers: arm `base` 0.1 on 10 judged" in card
+
+
+def test_a_staged_edit_is_not_reproduced_by_an_export_that_applied_one_alpha_set(tmp_path):
+    """A taxonomy run applied separate alphas to two stages. The export applies one set to the whole direction, so
+    its artifact is not that edit's weights even when the rank matches the stored basis (issue #70, PR #95 review
+    round 13)."""
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="tiny", config="default")
+    update(manifest, edit={"arm": "ours", "op": "removal", "rank": 4, "energy_at_choice_stage": "stage 1",
+                           "taxonomy_stages": [{"role": "refusal", "rows": [0, 3]},
+                                               {"role": "deflection", "rows": [3, 4]}]})
+    _event(manifest, "edit", "2026-11-30T00:00:00+00:00", arm="ours", op="removal", rank=4,
+           energy_at_choice_stage="stage 1")
+    _event(manifest, "export", "2026-11-30T00:05:00+00:00", arm="ours", path="artifacts", sizes={}, empty=[],
+           missing=[], reproduced_recorded_edit=False, applied_rows=4)
+    _eval(manifest, run_dir, arm="ours", time="2026-11-30T00:20:00+00:00", source="artifact",
+          writer_position=2, artifact_arm="ours")
+    write(run_dir, manifest)
+
+    kinds = claim_types(load(run_dir), "ours", load_eval_results(run_dir))
+    assert kinds["necessity"]["status"] == "unmeasured"
+    assert "does not establish that the rank and the stages it applied" in kinds["necessity"]["reason"]

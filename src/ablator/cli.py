@@ -1399,6 +1399,11 @@ def cmd_export(args: argparse.Namespace) -> int:
         recorded_rows = edit_cfg.get("energy_at_choice_rows")
         reproduced = edit_cfg.get("rank") in (None, stored_rows) and recorded_rows in (None,
                                                                                        list(range(stored_rows)))
+        # The export applies one set of alphas to the whole direction, while a taxonomy run applied separate alphas
+        # to each stage. An export of a staged edit does not reproduce the recorded edit, even when the rank
+        # matches the stored basis (issue #70, PR #95 review round 13).
+        if edit_cfg.get("taxonomy_stages") or edit_cfg.get("energy_at_choice_stage"):
+            reproduced = False
         # An extract that ran after the edit rewrote the direction file, so what the export applied is not the
         # direction the recorded edit chose, even when the shape and the rank match (issue #70, PR #95 review
         # round 11).
