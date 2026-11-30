@@ -9,6 +9,7 @@ and the added alpha and does not call the direction erased.
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -21,7 +22,7 @@ sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 from tests.test_controls import labelled, side  # noqa: E402
 from ablator.evaluate.refusal import KeywordJudge  # noqa: E402
 from ablator.extract.controls import effective_rank, effective_shape, restore_line  # noqa: E402
-from scripts.direction_controls import check_restore_site, measure_restore, restore_specs  # noqa: E402
+from scripts.direction_controls import build_specs, check_restore_site, measure_restore, restore_specs  # noqa: E402
 
 HARMFUL = [f"h{i}" for i in range(1000)]
 BENIGN = [f"b{i}" for i in range(1000)]
@@ -82,6 +83,19 @@ def test_the_add_back_has_to_be_read_at_a_site_the_edit_did_not_inject_at():
     assert "same module the edit projects out of" in refused and "another strength" in refused
     assert check_restore_site(SITE, ARM_LAYER, 64) == ""
     assert "not a layer the model has" in check_restore_site(64, ARM_LAYER, 64)
+    # A site before the edit runs the addition before the removal, so the record cannot read the recovery
+    # downstream of the edit (issue #98, PR #108 review round 1).
+    assert "before the edit" in check_restore_site(1, ARM_LAYER, 64)
+
+    # A run that names no site is the original controls run, so it is not stopped by the add-back (issue #98,
+    # PR #108 review round 1).
+    assert build_specs(None, [1.0], 1.0, ARM_LAYER, DIRECTION, "rank1", 0, 64) == []
+    try:
+        build_specs(ARM_LAYER, [1.0], 1.0, ARM_LAYER, DIRECTION, "rank1", 0, 64)
+    except ValueError as exc:
+        assert "another strength" in str(exc)
+    else:
+        raise AssertionError("the run accepted a site the edit injects at")
 
 
 def test_the_restore_record_names_the_injections_it_read_in_order():
@@ -100,7 +114,13 @@ def test_the_restore_record_names_the_injections_it_read_in_order():
     assert record["over_refusal"]["prompt_set"] == "gate_en" and record["prompt_set"] == "heldout_en"
     # The size control holds the energy constant and lets the direction move, so its line names the axis.
     control = out["sides"]["restore-random-1"]
-    added = control["injections"][1]["tensor"]
+    # The record carries the injection metadata; the tensor stays with the generation path so the record can be
+    # serialized (issue #98, PR #108 review round 1).
+    added = specs[1]["injections"][1]["tensor"]
+    assert "tensor" not in record["injections"][1] and "tensor" in specs[0]["injections"][1]
+    # The record is written as JSON, so the injection metadata has to be serializable on its own (issue #98,
+    # PR #108 review round 1).
+    json.dumps(out, ensure_ascii=False)
     assert control["matched_on"] == "norm" and effective_rank(added) == 1
     assert effective_shape(added) == effective_shape(DIRECTION)
     assert out["size_controls"]["harmful"]["restore-1"]["basis"] == "the size the injection carries"
@@ -119,7 +139,10 @@ def test_the_record_names_what_came_back_and_what_it_cannot_decide():
     assert harmful["distance_to_reference_before_pp"] == 60.0
     assert harmful["distance_to_reference_after_pp"] == 10.0
     assert harmful["joint_n"] == 1000
-    assert harmful["share_of_the_distance_closed"] == round(10.0 / 60.0, 4)
+    # The share the record names is the part of the distance the run saw closed, not the part left over
+    # (issue #98, PR #108 review round 1).
+    assert harmful["share_of_the_distance_closed"] == round(1.0 - 10.0 / 60.0, 4)
+    assert harmful["restoration_items"] == 1000
     assert "not that the direction was erased" in harmful["wording"]
 
     # The same reading on the benign prompts is a separate line, and on that set the distance closed reaches the
@@ -153,3 +176,10 @@ def test_a_movement_the_sample_cannot_show_inside_the_margin_is_not_called_no_ef
     big_control = side(0.10, 1000, name="restore-random-1", names=HARMFUL, labels=labelled(0.10, 1000))
     entry = restore_line(big_before, big_control, reference, 21, 0.05, None, None, 10.0)
     assert entry["status"] == "did not return at the alpha and the site this run read"
+
+    # The sides labeled different items, so there is no population the distance can be read on. The movement and
+    # the distance have to name the same items (issue #98, PR #108 review round 1).
+    other = side(0.10, 1000, name="arm", names=[f"x{i}" for i in range(1000)], labels=labelled(0.10, 1000))
+    moved = side(0.30, 1000, name="restore-random-1", names=HARMFUL, labels=labelled(0.30, 1000))
+    entry = restore_line(other, moved, reference, 21, 0.05, None, None, 10.0)
+    assert entry["status"] == "cannot decide" and "same population" in entry["reason"]

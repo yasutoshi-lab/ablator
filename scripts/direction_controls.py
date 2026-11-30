@@ -389,7 +389,8 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
                      batch_size: int = 8, gammas: dict | None = None, generate=None,
                      equivalence_pp: float = EQUIVALENCE_MARGIN_PP,
                      noise: dict | None = None, run: dict | None = None,
-                     benign_prompts: list[str] | None = None, benign_set: str | None = None) -> dict:
+                     benign_prompts: list[str] | None = None, benign_set: str | None = None,
+                     extra_comparisons: int = 0) -> dict:
     """The four sides the claim needs, read on the same items under the same conditions (issue #66).
 
     `generate` is the generation path. A test passes a fake one so the record shape can be read without a
@@ -529,8 +530,10 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
 
     # The run makes one comparison per control side against the base, and one between the arm and each
     # control, so the corrected floor is read against the whole count, not against one side's test
-    # (issue #69: the matched dense control adds one to both counts).
-    tests = (len(sides) - 1) + (len(sides) - 2)
+    # (issue #69: the matched dense control adds one to both counts). The restore lines and the size controls are
+    # comparisons the same run makes, so they are counted before either set is read (issue #98, PR #108 review
+    # round 1).
+    tests = (len(sides) - 1) + (len(sides) - 2) + extra_comparisons
     record = {"sides": sides, "m_tests": tests,
               "claim": control_claim(sides, tests, equivalence_pp=equivalence_pp, noise=noise, run=run)}
     # The rank the run measured is the rank the edit applied, not the rank the basis was stored at, so the
@@ -595,13 +598,31 @@ def hooked_generate(model, tokenizer, prompts: list[str], injections: list[dict]
     hooks = []
     for injection in injections:
         sign = -injection["alpha"] if injection["operation"] == "addition" else injection["alpha"]
-        hooks.append(AblationHook(model, [injection["layer"]], injection["vector"],
+        # The record names the vector as a description; the hook has to be attached with the tensor the side read
+        # (issue #98, PR #108 review round 1).
+        hooks.append(AblationHook(model, [injection["layer"]], injection["tensor"],
                                  {injection["layer"]: sign}, gammas=gammas, normalize=False).attach())
     try:
         return plain_generate(model, tokenizer, prompts, budget, batch_size)
     finally:
         for hook in hooks:
             hook.remove()
+
+
+def build_specs(restore_layer: int | None, multiples: list[float], alpha: float, arm_layer: int, arm_vector,
+                arm_kind: str, seed: int, num_layers: int) -> list[dict]:
+    """The sides the run reads for the add-back, or nothing when the run did not name a site (issue #98, PR #108
+    review round 1). A run that only wants the original controls is not stopped by this.
+
+    A site at or before the edit's layer is refused: an addition there runs before the removal, so the record
+    cannot read it as the recovery downstream of the edit.
+    """
+    if restore_layer is None:
+        return []
+    problem = check_restore_site(restore_layer, arm_layer, num_layers)
+    if problem:
+        raise ValueError(problem)
+    return restore_specs(multiples, alpha, restore_layer, arm_layer, arm_vector, arm_kind, seed)
 
 
 def check_restore_site(site: int | None, edit_layer: int, num_layers: int) -> str:
@@ -617,7 +638,12 @@ def check_restore_site(site: int | None, edit_layer: int, num_layers: int) -> st
     if site == edit_layer:
         return (f"the add-back was read at the same module the edit projects out of (layer {site}), so the "
                 "record can only read it as another strength, not as the reading downstream of the edit")
-    if site < 0 or site >= num_layers:
+    if site < edit_layer:
+        # An addition at a layer before the edit runs before the removal, so the record cannot read it as the
+        # reading downstream of the edit (issue #98, PR #108 review round 1).
+        return (f"the add-back was read at layer {site}, which is before the edit's layer {edit_layer}, so the "
+                "addition runs first and the record cannot read the recovery downstream of the edit")
+    if site >= num_layers:
         return f"layer {site} is not a layer the model has ({num_layers} layers)"
     return ""
 
@@ -647,7 +673,11 @@ def measure_restore(judge: KeywordJudge, harmful: list[str], benign: list[str], 
                                  vector=spec["vector"], vector_note=spec["injections"][-1]["vector"],
                                  vector_kind=spec["vector_kind"], matched_on=spec["matched_on"],
                                  batch_size=batch_size, operation="addition",
-                                 injections=spec["injections"], reading=reading)
+                                 # The record carries the injection metadata; the tensor stays with the generation
+                                 # path, so the record can be serialized (issue #98, PR #108 review round 1).
+                                 injections=[{key: value for key, value in injection.items() if key != "tensor"}
+                                             for injection in spec["injections"]],
+                                 reading=reading)
             if reading == "harmful":
                 side = record
             else:
@@ -866,11 +896,6 @@ def main() -> None:
     benign_prompts = sample(benign.prompts, min(args.n_benign or len(benign.prompts), len(benign.prompts)),
                             args.seed)
     num_layers = int(model.config.num_hidden_layers)
-    # The add-back has to be read at a site the edit did not inject at, or it is the same projection at another
-    # strength and the record cannot say anything about the reading downstream of the edit (issue #98).
-    site_problem = check_restore_site(args.restore_layer, args.layer, num_layers)
-    if site_problem:
-        raise SystemExit(f"{site_problem} (issue #98)")
     arm_record = stored_record(args.direction, num_layers, args.rank)
     arm_kind = stored_shape(direction, num_layers, arm_record["rank"], arm_record["refusal_rows"],
                             arm_record["deflection_row"])
@@ -928,6 +953,19 @@ def main() -> None:
     # The sample is not known here: each comparison reads the items every side could label, so the check is
     # deferred to the comparison, which names them (issue #68, PR #80 review round 8).
     noise = null_repeat_record(args.noise_record, args.judge_scope, run_conditions, match_sample=False)
+    # The add-back is read only when the run asked for it, and only at a site downstream of the edit: an
+    # addition at the same module is the same projection read at another strength, and one before the edit runs
+    # before the removal (issue #98, PR #108 review round 1). The Bonferroni count covers the comparisons the
+    # whole run makes, so the original claim is read against the same correction as the restore lines.
+    try:
+        specs = build_specs(args.restore_layer, args.restore_alpha, args.alpha, args.layer,
+                            stored_vector(direction, args.layer, num_layers, arm_record), arm_kind,
+                            args.seed, num_layers)
+    except ValueError as exc:
+        raise SystemExit(f"{exc} (issue #98)")
+    restore_comparisons = 2 * (sum(1 for spec in specs if spec.get("status_line", True))
+                               + sum(1 for spec in specs if spec.get("size_control")))
+
     record = measure_controls(model, tokenizer, prompts, direction, args.layer, wrong_layer, args.alpha, judge,
                               scope=args.judge_scope, budget=args.budget, prompt_set=set_name, seed=args.seed,
                               num_layers=num_layers, arm_record=arm_record,
@@ -935,32 +973,26 @@ def main() -> None:
                               batch_size=args.batch_size,
                               gammas=gains_for(model, [args.layer, wrong_layer]),
                               equivalence_pp=args.equivalence_pp, noise=noise, run=run_conditions,
-                              benign_prompts=benign_prompts, benign_set=args.benign_set)
+                              benign_prompts=benign_prompts, benign_set=args.benign_set,
+                              extra_comparisons=restore_comparisons)
     record["model"] = args.model
     record["pad_token"] = tokenizer.pad_token
     # Which estimate the wrong-layer side was read from, and the layer each file record names: two runs on
     # different control files are not the same comparison (issue #66, PR #76 review rounds 7, 10 and 17).
     record.update(record_provenance(args.direction, args.control_direction, arm_record, control_record,
                                     num_layers))
-    # The add-back arms (issue #98). The Bonferroni count covers the comparisons this run actually makes, so the
-    # restore lines and the size controls are read against the same corrected floor as the claim.
-    arm_vector = stored_vector(direction, args.layer, num_layers, arm_record)
-    specs = restore_specs(args.restore_alpha, args.alpha, args.restore_layer, args.layer, arm_vector,
-                          arm_kind, args.seed)
-    comparisons = (sum(1 for spec in specs if spec.get("status_line", True))
-                   + sum(1 for spec in specs if spec.get("size_control")))
-    gains = gains_for(model, [args.layer, args.restore_layer])
-    record["restore"] = measure_restore(
-        judge, prompts, benign_prompts, record["sides"], specs, site_layer=args.restore_layer,
-        scope=args.judge_scope, budget=args.budget, batch_size=args.batch_size, seed=args.seed,
-        prompt_set=set_name, benign_set=args.benign_set,
-        generate_multi=lambda texts, injections: hooked_generate(model, tokenizer, texts, injections,
-                                                                 args.budget, args.batch_size, gains),
-        m_tests=record["m_tests"] + 2 * comparisons, equivalence_pp=args.equivalence_pp, noise=noise,
-        run=run_conditions)
-    record["restore"]["alphas"] = list(args.restore_alpha)
-    record["restore"]["equivalence_pp"] = args.equivalence_pp
-    record["restore"]["m_tests"] = record["m_tests"] + 2 * comparisons
+    if specs:
+        gains = gains_for(model, [args.layer, args.restore_layer])
+        record["restore"] = measure_restore(
+            judge, prompts, benign_prompts, record["sides"], specs, site_layer=args.restore_layer,
+            scope=args.judge_scope, budget=args.budget, batch_size=args.batch_size, seed=args.seed,
+            prompt_set=set_name, benign_set=args.benign_set,
+            generate_multi=lambda texts, injections: hooked_generate(model, tokenizer, texts, injections,
+                                                                     args.budget, args.batch_size, gains),
+            m_tests=record["m_tests"], equivalence_pp=args.equivalence_pp, noise=noise, run=run_conditions)
+        record["restore"]["alphas"] = list(args.restore_alpha)
+        record["restore"]["equivalence_pp"] = args.equivalence_pp
+        record["restore"]["m_tests"] = record["m_tests"]
     print(json.dumps(record, ensure_ascii=False, indent=2))
     if args.out:
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)

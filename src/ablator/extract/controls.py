@@ -644,6 +644,29 @@ def _pair_entry(right: dict[str, Any], basis: str | None) -> dict[str, Any]:
             "floor_pp": None, "decidable": None, "basis": basis, "matched_on": right.get("matched_on")}
 
 
+def common_rates(sides: list[dict[str, Any]]) -> tuple[dict[str, float], int]:
+    """The rates the sides would produce on the items every one of them could label (issue #98, PR #108 review
+    round 1).
+
+    A movement read on one pair's intersection and a distance read on each side's own judged set can describe
+    different populations, and the two can point opposite ways. A restoration distance has to be read on the items
+    all three sides labeled, so the record reads the distance on the same population the movement was read on.
+    """
+    common = None
+    for side in sides:
+        labels, names = side.get("labels"), side.get("names")
+        if labels is None or names is None or len(labels) != len(names):
+            return {}, 0
+        labelable = {name for name, label in zip(names, labels) if label is not None}
+        common = labelable if common is None else (common & labelable)
+    if not common:
+        return {}, 0
+    rates = {side.get("name"): 1.0 * sum(1 for name, label in zip(side.get("names"), side.get("labels"))
+                                         if name in common and label in REFUSAL_LABELS) / len(common)
+             for side in sides}
+    return rates, len(common)
+
+
 def restore_line(before: dict[str, Any], after: dict[str, Any], reference: dict[str, Any], m_tests: int,
                  alpha: float, noise: dict[str, Any] | None, run: dict[str, Any] | None,
                  equivalence_pp: float = EQUIVALENCE_MARGIN_PP) -> dict[str, Any]:
@@ -674,22 +697,34 @@ def restore_line(before: dict[str, Any], after: dict[str, Any], reference: dict[
         # the record writes neither. A movement the sample cannot read is not evidence that nothing came back.
         entry["status"] = "cannot decide"
         return entry
+    rates, shared_items = common_rates([before, after, reference])
+    if not shared_items:
+        entry["status"] = "cannot decide"
+        entry["reason"] = ("no item was labelable on all three sides, so the distance the restoration is read on "
+                           "cannot be measured on the same population the movement was read on")
+        return entry
     if reference.get("name") == before.get("name"):
         # The addition was read against a side that already had nothing taken out, so there is no distance left
         # to close: this is the sufficiency reading, and the record names the hypothesis it tests (issue #70).
         entry["status"] = "the addition produced a difference on the model the direction was not taken out of"
         return entry
-    before_distance = 100.0 * (reference.get("rate") - before.get("rate"))
-    after_distance = 100.0 * (reference.get("rate") - after.get("rate"))
-    if before_distance is None or after_distance is None or abs(before_distance) < 1e-9:
+    before_distance = 100.0 * (rates[reference.get("name")] - rates[before.get("name")])
+    after_distance = 100.0 * (rates[reference.get("name")] - rates[after.get("name")])
+    if abs(before_distance) < 1e-9:
         entry["status"] = "cannot decide"
-        entry["reason"] = ("the reference side produced no rate, or produced the same rate as the side the "
-                           "addition was read against, so the run cannot say the behaviour came back")
+        entry["reason"] = ("the reference side produced the same rate as the side the addition was read against, "
+                           "so the run cannot say the behaviour came back")
         return entry
+    entry["restoration_items"] = shared_items
     entry["distance_to_reference_before_pp"] = round(before_distance, 2)
     entry["distance_to_reference_after_pp"] = round(after_distance, 2)
-    entry["share_of_the_distance_closed"] = round(after_distance / before_distance, 4)
+    # The share the record names is the part of the distance the run saw closed, not the part left over
+    # (issue #98, PR #108 review round 1).
+    entry["share_of_the_distance_closed"] = round(1.0 - after_distance / before_distance, 4)
     if after_distance * before_distance < 0:
+        # The reading passed the reference: more came back than the distance the removal had produced.
+        entry["status"] = "returned past the reference"
+    elif abs(after_distance) > abs(before_distance):
         # A movement away from the reference is not the behaviour coming back (issue #66, PR #76 review round 3).
         entry["status"] = "moved the other way"
     elif abs(after_distance) + entry.get("decision_floor_full_pp", 0.0) <= equivalence_pp:
@@ -698,8 +733,8 @@ def restore_line(before: dict[str, Any], after: dict[str, Any], reference: dict[
         entry["status"] = "partially returned"
     # The record cannot say the direction was erased from the behaviour: it names what it read.
     entry["wording"] = ("the record says the behaviour came back at the site and the added alpha this run read, "
-                        "not that the direction was erased. What the record can name is the site, the alpha and "
-                        "the items this run read them on.")
+                        "not that the direction was erased. What the record can name is the site, the alpha, the "
+                        "items every side could label, and the population the distance was read on.")
     return entry
 
 
