@@ -541,7 +541,7 @@ def control_pool(records: list[dict], own: dict) -> dict:
     values: list[float] = []
     pooled: list[str] = []
     left_out: list[dict] = []
-    taken = {own.get("seed")}
+    taken, samples = {own.get("seed")}, {own.get("prompt_sample_sha256")}
     for entry in records:
         name = entry.get("name") or "a record"
         claim = entry.get("claim") or entry
@@ -570,6 +570,18 @@ def control_pool(records: list[dict], own: dict) -> dict:
                              "reason": f"names the seed {run.get('seed')} the pool already took, so it is the "
                                        "same measurement counted twice"})
             continue
+        # A sample the pool already took is the same measurement read again, even when the two records name
+        # different seeds (issue #73, PR #103 review round 17).
+        if run.get("prompt_sample_sha256") in samples:
+            left_out.append({"record": name,
+                             "reason": f"read the same sample {run.get('prompt_sample_sha256')} the pool already "
+                                       "took, so it is the same measurement counted twice"})
+            continue
+        values.append(float(movement))
+        pooled.append(name)
+        taken.add(run.get("seed"))
+        samples.add(run.get("prompt_sample_sha256"))
+        continue
         values.append(float(movement))
         pooled.append(name)
         taken.add(run.get("seed"))

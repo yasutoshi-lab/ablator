@@ -79,35 +79,44 @@ def _seed_read(run_dir: Path, key: str, metric_key: str, arm: str | None = None)
     data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     side = data.get(arm) if arm else (data.get("edited") if key == "overrefusal" else data)
     side = side if isinstance(side, dict) else {}
-    value = side.get(metric_key)
     manifest = load_manifest(run_dir) if (run_dir / MANIFEST_NAME).exists() else {}
+    value = side.get(metric_key)
+    return (float(value) if value is not None else None), seed_conditions(manifest, data, side)
+
+
+def seed_conditions(manifest: dict, data: dict, side: dict | None = None) -> dict:
+    """The conditions a record names for a read, taken from the section that reported them (issue #73).
+
+    A nested section names the budget, the scope and the count on the side it reports, so the pool reads those
+    from the side being reported and not from the outer object (PR #103 review round 13). The count is read from
+    whichever name the record carries, since a section that records it under a plain `n` is the same denominator
+    `decision_fields` uses (PR #103 review round 17).
+    """
+    side = side or {}
     edit = manifest.get("edit") or {}
+    contrast = manifest.get("contrast_set") or {}
     provenance = manifest.get("provenance") or {}
-    # A nested section names the conditions on the side it reports, so the pool reads the budget, the scope, the
-    # count and the set from the side being reported, not from the outer object (issue #73, PR #103 review
-    # round 13).
-    conditions = dict(data)
-    conditions.update({name: side[name] for name in ("generation_budget", "scope", "judged_n", "heldout_n",
-                                                      "prompt_set_id") if side.get(name) is not None})
-    return (float(value) if value is not None else None), {
+    # The side being reported names its own conditions; the section's own record is the fallback when the side
+    # names nothing (issue #73, PR #103 review round 13).
+    named = {name: (side.get(name) if side.get(name) is not None else data.get(name))
+             for name in ("generation_budget", "scope", "judged_n", "heldout_n", "n", "prompt_set_id")}
+    return {
         "model": manifest.get("model"), "config": manifest.get("config"), "seed": manifest.get("seed"),
-        "generation_budget": conditions.get("generation_budget"), "judge_scope": conditions.get("scope"),
-        "heldout_pool": (manifest.get("contrast_set") or {}).get("heldout_pool"),
-        "harmful_pool": (manifest.get("contrast_set") or {}).get("harmful_pool"),
+        "generation_budget": named.get("generation_budget"), "judge_scope": named.get("scope"),
+        "heldout_pool": contrast.get("heldout_pool"), "harmful_pool": contrast.get("harmful_pool"),
         "benign_set": data.get("benign_set"),
-        "judged_n": conditions.get("judged_n") or conditions.get("heldout_n"),
+        "judged_n": named.get("judged_n") or named.get("heldout_n") or named.get("n"),
         "rank": edit.get("rank"), "norm_mode": edit.get("norm_mode"), "kernel": edit.get("kernel"),
         "alpha_max": edit.get("alpha_max"), "objective": edit.get("objective"),
         # The constraints the strength was chosen under change which strength the run picked, so two runs that
         # share the rank can still be different interventions (issue #73, PR #103 review round 10).
         "kl_budget": edit.get("kl_budget"), "refusal_target": edit.get("refusal_target"),
-        "energy_budget": edit.get("energy_budget"), "prompt_set_id": conditions.get("prompt_set_id"),
+        "energy_budget": edit.get("energy_budget"), "prompt_set_id": named.get("prompt_set_id"),
         # The pool compares the revision each record resolved. A name is not a commit, and the provenance command
         # records the resolved commit under `revision`, so a run with provenance and no edit-level record is read
         # from there (issue #70, PR #103 review rounds 12 and 13).
         "resolved_revision": edit.get("resolved_revision") or provenance.get("resolved_revision") or (
             provenance.get("revision"))}
-
 
 def _pool_key(field: str, conditions: dict) -> object:
     """The part of a condition that names the experiment (issue #73, PR #103 review round 5).
@@ -155,58 +164,73 @@ def seed_pool(run_dir: Path, key: str, metric_key: str, arm: str | None = None) 
     A run with nothing matching leaves the pool with its own single value, which the record reads as unmeasured
     with the reason instead of printing 0 (issue #50's shape).
     """
-    own_value, own = _seed_read(run_dir, key, metric_key, arm)
-    values: list[float] = []
-    pooled: list[str] = []
-    left_out: list[dict] = []
-    taken: set = set()
-    if own_value is not None:
-        values.append(own_value)
-        pooled.append(run_dir.name)
-        taken.add(own.get("seed"))
+    value, conditions = _seed_read(run_dir, key, metric_key, arm)
+    entries = [{"run": run_dir.name, "value": value, "conditions": conditions}]
     for sibling in sorted(run_dir.parent.glob(f"*{SEED_MARK}*")):
         if not sibling.is_dir() or sibling == run_dir:
             continue
         value, conditions = _seed_read(sibling, key, metric_key, arm)
+        entries.append({"run": sibling.name, "value": value, "conditions": conditions})
+    return pool_runs(entries, key)
+
+
+def pool_runs(entries: list[dict], key: str) -> dict:
+    """The runs that measured the same thing as the first entry, as the record names them (issue #73).
+
+    Each entry names a run, the value it measured on the key, and the conditions its record names. A run that
+    measured on another set, another sample size, another reading or another seed is not the same measurement,
+    and a run whose seed or sample the pool already took is the same measurement counted twice. The pool names
+    what it took and what it left out (PR #103 review round 17).
+    """
+    if not entries:
+        return {"values": [], "conditions": {"pooled": [], "left_out": []}}
+    own = entries[0]
+    values, pooled, left_out = [], [], []
+    taken, samples = set(), set()
+    set_field = SET_FIELD_BY_KEY.get(key, "heldout_pool")
+    for entry in entries:
+        name, conditions, value = entry["run"], entry["conditions"], entry["value"]
         if value is None:
-            left_out.append({"run": sibling.name,
-                             "reason": "the dir named no read on this key, or measured nothing on this metric"})
+            left_out.append({"run": name,
+                             "reason": "the run named no read on this key, or measured nothing on this metric"})
             continue
-        if _experiment(sibling.name) != _experiment(run_dir.name):
-            left_out.append({"run": sibling.name, "reason": "belongs to another sweep"})
+        if name != own["run"] and _experiment(name) != _experiment(own["run"]):
+            left_out.append({"run": name, "reason": "belongs to another sweep"})
             continue
-        differs = _pool_differs(own, conditions)
+        differs = _pool_differs(own["conditions"], conditions)
         # The set the metric was measured on is compared when the record names it. The default held-out pool is
         # split by the seed, so the runs of one sweep land on different prompt sets, and that split is part of
-        # the sweep: a run that names no set cannot be called a different experiment by its id alone. A run that
-        # names a fixed set has to be read on that same set (issue #73, PR #103 review rounds 6 and 15).
-        set_field = SET_FIELD_BY_KEY.get(key, "heldout_pool")
-        # The set is compared in both directions: a run that measures on a fixed pool and a run that measures on
-        # the seed split read different populations, so a sibling that names a set this run does not name is not
-        # the same measurement read at another seed (issue #73, PR #103 review round 16).
-        names_set = own.get(set_field) is not None or conditions.get(set_field) is not None
-        names_id = own.get("prompt_set_id") is not None or conditions.get("prompt_set_id") is not None
-        if names_set and own.get(set_field) != conditions.get(set_field):
+        # the sweep. The check runs in both directions: a run that measures on a fixed pool and a run that
+        # measures on the seed split read different populations (issue #73, PR #103 review rounds 6, 15 and 16).
+        names_set = own["conditions"].get(set_field) is not None or conditions.get(set_field) is not None
+        if names_set and own["conditions"].get(set_field) != conditions.get(set_field):
             differs.append(set_field)
-        if names_set and names_id and own.get("prompt_set_id") != conditions.get("prompt_set_id"):
+        if names_set and own["conditions"].get("prompt_set_id") != conditions.get("prompt_set_id"):
             differs.append("prompt_set_id")
         if differs:
-            named = [field for field in differs if own.get(field) is not None and conditions.get(field) is not None]
-            one_side = [field for field in differs if own.get(field) is None or conditions.get(field) is None]
+            named = [f for f in differs if own["conditions"].get(f) is not None and conditions.get(f) is not None]
+            one_side = [f for f in differs if own["conditions"].get(f) is None or conditions.get(f) is None]
             reason = ("measured the same metric under another " + ", ".join(named) if named else "") + (
                 ("; only one side names " + ", ".join(one_side)) if one_side else "")
-            left_out.append({"run": sibling.name, "reason": reason})
+            left_out.append({"run": name, "reason": reason})
             continue
-        if conditions.get("seed") in taken:
-            left_out.append({"run": sibling.name,
-                             "reason": f"names the seed {conditions.get('seed')} the pool already took, so it is "
-                                       "the same measurement counted twice"})
+        seed, sample = conditions.get("seed"), conditions.get("prompt_set_id")
+        if seed in taken:
+            left_out.append({"run": name,
+                             "reason": f"names the seed {seed} the pool already took, so it is the same "
+                                       "measurement counted twice"})
             continue
-        values.append(value)
-        pooled.append(sibling.name)
-        taken.add(conditions.get("seed"))
-    return {"values": values, "conditions": dict(own, pooled=pooled, left_out=left_out)}
-
+        if sample is not None and sample in samples:
+            left_out.append({"run": name,
+                             "reason": f"read the same sample {sample} the pool already took, so it is the same "
+                                       "measurement counted twice"})
+            continue
+        values.append(float(value))
+        pooled.append(name)
+        taken.add(seed)
+        if sample is not None:
+            samples.add(sample)
+    return {"values": values, "conditions": dict(own["conditions"], pooled=pooled, left_out=left_out)}
 
 def edit_record(manifest: dict, arm: str | None = None) -> dict:
     """The gates the numbers were produced under, for one arm (issue #20).

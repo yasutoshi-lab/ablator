@@ -1828,7 +1828,13 @@ def cmd_sweep(args: argparse.Namespace) -> int:
     """
     from .config import reporting
     from .evaluate.stats import bootstrap_ci
-    from .report import criteria, decision_fields, plot_seed_variation
+    from .report import (
+        criteria,
+        decision_fields,
+        plot_seed_variation,
+        pool_runs,
+        seed_conditions,
+    )
 
     rules = reporting()
     seeds = [int(s) for s in args.seeds.split(",")]
@@ -1889,6 +1895,7 @@ def cmd_sweep(args: argparse.Namespace) -> int:
     criterion_key = {"refusal": "refusal_rate", "overrefusal": "overrefusal_rate",
                      "divergence": "first_token_kl"}
     rows: list[tuple[dict, str, dict, float | None]] = []
+    info: list[dict] = []
     for run_dir in run_dirs:
         manifest = manifest_mod.load(run_dir)
         entry: dict = {"run": str(run_dir), "seed": manifest.get("seed")}
@@ -1919,6 +1926,9 @@ def cmd_sweep(args: argparse.Namespace) -> int:
             # The interval next to the number, read against the criterion this run searched
             # against (7-A-5). A spread of point estimates is what issue #12 is about: with the
             # interval the reader can see that a 2-item difference on 8 prompts decides nothing.
+            info.append({"run": run_dir.name, "key": criterion_key[name],
+                         "value": payload.get(criterion_key[name]),
+                         "conditions": seed_conditions(manifest, data, payload)})
             rows.append((entry, name, payload, crit.get(criterion_key[name])))
         summary["runs"].append(entry)
 
@@ -1927,15 +1937,21 @@ def cmd_sweep(args: argparse.Namespace) -> int:
     # measurement, so the spread is recorded next to that floor and named as the side it was read against:
     # a movement that clears the sampling bound but sits inside what the seeds produced is not called a
     # difference. A sweep that ran one seed recorded no spread, so the row says so instead of printing 0.
+    # The pool is read on the runs that measured the same thing, and the runs it left out are recorded, so a
+    # sweep that reused run dirs measured under other conditions cannot mix them into the seed spread
+    # (issue #73, PR #103 review round 17).
     for entry, name, payload, criterion in rows:
         key = criterion_key[name]
-        values = [r[key] for r in summary["runs"] if r.get(key) is not None]
-        d = decision_fields(payload, criterion, values)
+        pool = pool_runs([i for i in info if i["key"] == key], key)
+        d = decision_fields(payload, criterion, pool["values"], pool["conditions"])
         if d:
             entry[f"{name}_decision"] = d
 
     def spread(key: str) -> dict | None:
-        values = [r[key] for r in summary["runs"] if r.get(key) is not None]
+        # Only the runs that measured the same thing are pooled, and a seed or a sample the pool already took is
+        # not counted twice (issue #73, PR #103 review round 17).
+        pool = pool_runs([i for i in info if i["key"] == key], key)
+        values = pool["values"]
         if not values:
             return None
         out = {"min": min(values), "max": max(values), "mean": sum(values) / len(values),
@@ -1958,7 +1974,7 @@ def cmd_sweep(args: argparse.Namespace) -> int:
                   for name in ("refusal", "divergence", "overrefusal")
                   if isinstance(r.get(f"{name}_decision"), dict)
                   and r[f"{name}_decision"].get("two_se_floor") is not None and criterion_key[name] == key]
-        out["seed_spread"] = seed_record(values, key)
+        out["seed_spread"] = seed_record(values, key, pool["conditions"])
         floor_pp, decided_by = decision_floor(max(floors) if floors else None, None, out["seed_spread"])
         # A divergence metric is not a proportion, so its spread is named in the metric's own units and the
         # record does not call the field a percentage point (issue #73, PR #103 review round 1).

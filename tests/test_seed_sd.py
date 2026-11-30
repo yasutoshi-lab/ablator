@@ -644,6 +644,33 @@ def test_the_control_comparison_requires_the_seed_side_too():
     assert arm["seed_sd_pp"] is None
 
 
+def test_the_sweep_pools_only_the_runs_that_measured_the_same_thing(tmp_path, monkeypatch):
+    """A sweep can reuse run dirs, so its pool has to check the conditions each run recorded and name the runs it
+    left out (issue #73, PR #103 review round 17)."""
+    from ablator import cli
+
+    monkeypatch.setattr(cli, "main", lambda cmd: 0)
+    monkeypatch.setattr("ablator.report.plot_seed_variation", lambda *a, **k: None)
+    reports = tmp_path / "reports"
+    runs = tmp_path / "runs" / "m"
+    for name, seed, budget in (("sweep-seed0", 0, 256), ("sweep-seed1", 1, 256), ("sweep-seed2", 2, 32)):
+        make_run(runs, name, "sweep", seed, "refusal",
+                 {"heldout_n": 200, "refusal_rate": 0.05, "generation_budget": budget,
+                  "scope": "answer_segment"})
+    args = cli.build_parser().parse_args(["sweep", "--model", "m", "--seeds", "0,1,2",
+                                          "--runs-root", str(tmp_path / "runs"),
+                                          "--reports-dir", str(reports), "--device", "cpu"])
+    assert cli.cmd_sweep(args) == 0
+    summary = json.loads((reports / "sweep-sweep.json").read_text(encoding="utf-8"))
+    spread = summary["spread"]["refusal_rate"]
+    assert spread["seed_spread"]["conditions"]["pooled"] == ["sweep-seed0", "sweep-seed1"]
+    assert "generation_budget" in spread["seed_spread"]["conditions"]["left_out"][0]["reason"]
+    # The row's own decision is read against the pool, not against every dir the sweep walked.
+    row = next(r for r in summary["runs"] if r.get("refusal_decision", {}).get("seed_spread"))
+    assert row["refusal_decision"]["seed_spread"]["conditions"]["pooled"] == ["sweep-seed0", "sweep-seed1"]
+    assert row["refusal_decision"]["seed_spread"]["n"] == 2
+
+
 def test_the_sweep_records_the_seed_side_next_to_the_sampling_floor(tmp_path, monkeypatch):
     """The sweep is the shape the proposal makes standard (3.2), so the run-to-run spread has to be readable
     from its record and not only from the table the card prints (issue #73)."""
