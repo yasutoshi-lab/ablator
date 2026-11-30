@@ -19,10 +19,10 @@ from .provenance import same_base_as_recorded
 
 SEED_MARK = "-seed"
 # The conditions the pool has to see as the same before two runs are one measurement read at another seed. The
-# model, the intervention the record names and the reading are compared, not only the folder name
-# (issue #73, PR #103 review rounds 8 and 9).
+# model, the intervention the record names, the constraints the strength was chosen under and the reading are
+# compared, not only the folder name (issue #73, PR #103 review rounds 8, 9 and 10).
 POOL_FIELDS = ("model", "config", "generation_budget", "judge_scope", "heldout_pool", "rank", "norm_mode",
-              "kernel", "alpha_max", "objective")
+              "kernel", "alpha_max", "objective", "kl_budget", "refusal_target", "energy_budget")
 
 
 def _experiment(name: str) -> str:
@@ -74,7 +74,10 @@ def _seed_read(run_dir: Path, key: str, metric_key: str, arm: str | None = None)
         "heldout_pool": (manifest.get("contrast_set") or {}).get("heldout_pool"),
         "rank": edit.get("rank"), "norm_mode": edit.get("norm_mode"), "kernel": edit.get("kernel"),
         "alpha_max": edit.get("alpha_max"), "objective": edit.get("objective"),
-        "prompt_set_id": data.get("prompt_set_id")}
+        # The constraints the strength was chosen under change which strength the run picked, so two runs that
+        # share the rank can still be different interventions (issue #73, PR #103 review round 10).
+        "kl_budget": edit.get("kl_budget"), "refusal_target": edit.get("refusal_target"),
+        "energy_budget": edit.get("energy_budget"), "prompt_set_id": data.get("prompt_set_id")}
 
 
 def _pool_key(field: str, conditions: dict) -> object:

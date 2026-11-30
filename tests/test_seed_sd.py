@@ -191,26 +191,36 @@ def test_the_criterion_pass_names_the_side_it_was_read_against():
     assert "pass_decided_by" not in solo
 
 
-def test_a_ladder_row_is_read_against_the_wider_side():
-    seed_values = [0.02, 0.20]
-    row = gate_row(0.13, 200, 0.10, 1, 0.06, seed_values=seed_values)
-    assert row["seed_spread"]["seed_sd_pp"] == 12.73
-    # The gate movement clears the sampling floor but not the seed side, so the row is not decidable.
-    assert row["decidable"] is False and row["status"] == "not decidable"
+def test_the_gate_is_read_against_the_rates_and_the_movement_against_the_pairs():
+    """The row answers two comparisons on different quantities: the rate against the limit, and the pair each
+    seed read against its own base. A common shift moves the rates and leaves the pairs level, so the movement
+    has to be read against the pairs, not against the spread of the rates (issue #73, PR #103 review round 10).
+    """
+    row = gate_row(0.13, 200, 0.10, 1, 0.06, seed_values=[0.02, 0.20, 0.13],
+                   movement_values=[0.04, 0.10, 0.07],
+                   seed_conditions={"pooled": ["seed1.json", "seed2.json"]})
+    assert row["seed_spread"]["seed_sd_pp"] == 9.07
+    assert row["movement_seed_spread"]["seed_sd_pp"] == 3.0
+    # The gate movement is inside the rate side, so the row is not decidable. The movement against the base
+    # clears the pair side, where the sampling floor is the wider side.
+    assert row["decidable"] is False and row["movement_decidable"] is True
     assert "measured seed spread is wider than the sampling floor" in row["floor_decided_by"]
-    assert row["movement_decidable"] is False and "seed spread" in row["movement_floor_decided_by"]
+    assert "the sampling floor is wider than the measured seed spread" in row["movement_floor_decided_by"]
 
-    # A row that clears both sides reads as a difference, and the floor still names the side that decided it.
-    wider = gate_row(0.25, 200, 0.10, 1, 0.06, seed_values=seed_values)
-    assert wider["decidable"] is True and wider["status"] == "failed"
-    assert wider["movement_decidable"] is True
-    assert "measured seed spread is wider than the sampling floor" in wider["floor_decided_by"]
-    assert "measured seed spread is wider than the sampling floor" in wider["movement_floor_decided_by"]
-
-    # A row read on one seed names the seed side as unmeasured instead of printing 0.
-    single = gate_row(0.13, 200, 0.10, 1, 0.06, seed_values=[0.13])
+    # A row read on one seed measured no pair and no spread, and the record says so instead of printing 0.
+    single = gate_row(0.13, 200, 0.10, 1, 0.06, seed_values=[0.13], movement_values=[0.07],
+                      seed_conditions={"pooled": ["only.json"]})
     assert single["seed_spread"]["status"] == "unmeasured"
+    assert single["movement_seed_spread"]["status"] == "unmeasured"
     assert single["floor_decided_by"] == "sampling floor only; the seed spread was not measured"
+    assert single["movement_floor_decided_by"] == (
+        "sampling floor only; the seed spread was not measured")
+
+    # A row with no base has no pair to read, so the movement side is not decided at all.
+    no_base = gate_row(0.13, 200, 0.10, 1, None, seed_values=[0.13],
+                       seed_conditions={"pooled": ["only.json"]})
+    assert no_base["movement_decidable"] is False
+    assert no_base["movement_floor_decided_by"] is None
 
 
 def test_the_ladder_pool_reads_gate_rates_from_the_same_reading():
@@ -224,21 +234,22 @@ def test_the_ladder_pool_reads_gate_rates_from_the_same_reading():
            "kernel": {"position": 0.55, "half_width": 0.3},
            "direction": {"sha256": "aaa", "rank": 4}, "prompt_sample_sha256": "own", "seed": 0}
 
-    def record(name, seed, alpha, rate, sample="other", **changes):
+    def record(name, seed, alpha, rate, sample="other", base=0.02, **changes):
         # The ladder record names the conditions the curve was read under, so a record read under another
         # reading is not a second seed of this row.
-        return dict(own, name=name, seed=seed, prompt_sample_sha256=sample,
+        return dict(own, name=name, seed=seed, prompt_sample_sha256=sample, base_reference_rate=base,
                     rows=[{"alpha": alpha, "rate": rate}], **changes)
 
-    records = [record("seed1.json", 1, 2.0, 0.06),
-               record("other-gate.json", 2, 2.0, 0.20, degeneration_gate=0.15),
-               record("other-alpha.json", 3, 1.5, 0.02),
-               record("no-rate.json", 4, 2.0, None),
-               record("other-direction.json", 5, 2.0, 0.20, direction={"sha256": "bbb", "rank": 4}),
-               record("same-sample.json", 6, 2.0, 0.10, sample="own"),
-               record("again-seed1.json", 1, 2.0, 0.10)]
-    pool = ladder_pool(records, own, 2.0)
-    assert pool["values"] == [0.06]
+    pool = ladder_pool([record("seed1.json", 1, 2.0, 0.06),
+                        record("other-gate.json", 2, 2.0, 0.20, degeneration_gate=0.15),
+                        record("other-alpha.json", 3, 1.5, 0.02),
+                        record("no-rate.json", 4, 2.0, None),
+                        record("other-direction.json", 5, 2.0, 0.20, direction={"sha256": "bbb", "rank": 4}),
+                        record("same-sample.json", 6, 2.0, 0.10, sample="own"),
+                        record("no-base.json", 7, 2.0, 0.12, base=None),
+                        record("again-seed1.json", 1, 2.0, 0.10)], own, 2.0)
+    # The record is read for the gate side, but it gives no pair, so the movement side names it as unreadable.
+    assert pool["rates"] == [0.06, 0.12]
     reasons = {entry["record"]: entry["reason"] for entry in pool["conditions"]["left_out"]}
     assert "degeneration_gate" in reasons["other-gate.json"] and "direction" in reasons["other-direction.json"]
     assert "has no row at strength 2.0" in reasons["other-alpha.json"]
@@ -246,9 +257,16 @@ def test_the_ladder_pool_reads_gate_rates_from_the_same_reading():
     # The ladder's seed names the resample, not the items the gate measured, so a record that read the same
     # prompts is the same measurement read again, not a second seed.
     assert "same prompts" in reasons["same-sample.json"]
+    # A record that names no base rate gives no pair, so the movement side cannot be read from it
+    # (issue #73, PR #103 review round 10).
+    assert [round(v, 6) for v in pool["movements"]] == [0.04]
+    assert "no base rate" in pool["conditions"]["movement_left_out"][0]["reason"]
 
-    # The row names the records the pool read, so a row that read its own rate alone is not read as a spread.
-    row = gate_row(0.06, 200, 0.10, 1, 0.02, seed_values=[0.06, 0.20], seed_conditions=pool["conditions"])
+    # A record that read its own base produced its own pair, and the row names the records the pool read.
+    pool = ladder_pool([record("seed1.json", 1, 2.0, 0.06)], own, 2.0)
+    assert [round(v, 6) for v in pool["movements"]] == [0.04]
+    row = gate_row(0.06, 200, 0.10, 1, 0.02, seed_values=[0.06, 0.20], movement_values=[0.04, 0.04],
+                   seed_conditions=pool["conditions"])
     assert row["seed_spread"]["conditions"]["pooled"] == ["seed1.json"]
     assert row["seed_spread"]["seed_sd_pp"] == 9.90
 

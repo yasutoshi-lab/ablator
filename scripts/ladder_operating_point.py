@@ -76,9 +76,11 @@ def ladder_pool(records: list[dict], own: dict, alpha: float) -> dict:
     The rate this run measured is added by the caller, so a row read on one seed keeps the seed side unmeasured
     with the reason instead of printing 0 (issue #50's shape).
     """
-    values: list[float] = []
+    rates: list[float] = []
+    movements: list[float] = []
     pooled: list[str] = []
     left_out: list[dict] = []
+    movement_left_out: list[dict] = []
     taken = {own.get("seed")}
     for entry in records:
         name = entry.get("name") or "a record"
@@ -116,14 +118,26 @@ def ladder_pool(records: list[dict], own: dict, alpha: float) -> dict:
                              "reason": f"names the seed {entry.get('seed')} the pool already took, so it is the "
                                        "same measurement counted twice"})
             continue
-        values.append(float(row["rate"]))
+        rate = float(row["rate"])
+        rates.append(rate)
         pooled.append(name)
         taken.add(entry.get("seed"))
-    return {"values": values, "conditions": dict(own, pooled=pooled, left_out=left_out)}
+        # The movement a seed produced is read as the pair that seed measured: the rate against its own base.
+        # A record that names no base rate gives no pair, so the movement side cannot be read from it
+        # (issue #73, PR #103 review round 10).
+        base = entry.get("base_reference_rate")
+        if base is None:
+            movement_left_out.append({"record": name, "reason": "names no base rate, so the movement against "
+                                                                 "the base cannot be read from it"})
+            continue
+        movements.append(rate - float(base))
+    return {"rates": rates, "movements": movements,
+            "conditions": dict(own, pooled=pooled, left_out=left_out, movement_left_out=movement_left_out)}
 
 
 def gate_row(rate: float | None, n: int, gate: float, m_tests: int, base_rate: float | None,
-            seed_values: list[float] | None = None, seed_conditions: dict | None = None) -> dict:
+            seed_values: list[float] | None = None, movement_values: list[float] | None = None,
+            seed_conditions: dict | None = None) -> dict:
     """The two readings a ladder row needs: the rate against the limit, and the movement against
     the base. They are different comparisons and the record has to keep them apart (issue #45).
 
@@ -132,10 +146,16 @@ def gate_row(rate: float | None, n: int, gate: float, m_tests: int, base_rate: f
     sampling floor but sits inside the spread the seeds produced is not called a difference. A row read on one
     seed has no spread, and a spread of two seeds is a reference value, so the row says which it is. The pool
     names the records it read, so a row that read its own rate alone is not read as a spread of one.
+
+    The gate is read against the spread of the rates, and the movement against the base is read against the
+    spread of the pairs each seed measured. The two are not the same quantity: a common shift in both rates
+    inflates the spread of the rates while the pairs stay level, and a change in the base alone moves the pair
+    without moving the gate rate (issue #73, PR #103 review round 10).
     """
     # The gate is read on a rate, so the spread the record names here is in percentage points (issue #73, PR
     # #103 review round 1). A divergence gate would be named in the metric's own units instead.
     seed = seed_record(seed_values or [], "the gate metric", seed_conditions, percent=True)
+    pair = seed_record(movement_values or [], "the movement against the base", seed_conditions, percent=True)
     if rate is None or n <= 0:
         return {"rate": None, "floor": None, "decidable": False, "status": "not measured",
                 "movement_vs_base": None, "movement_floor": None, "movement_decidable": False,
@@ -147,12 +167,14 @@ def gate_row(rate: float | None, n: int, gate: float, m_tests: int, base_rate: f
     out = {"rate": rate, "floor": round(floor, 6), "decidable": bool(decidable), "status": status,
            "seed_spread": seed, "decision_floor_pp": round(gate_floor_pp, 2), "floor_decided_by": gate_by}
     if base_rate is None:
-        out.update({"movement_vs_base": None, "movement_floor": None, "movement_decidable": False})
+        out.update({"movement_vs_base": None, "movement_floor": None, "movement_decidable": False,
+                    "movement_seed_spread": pair, "movement_floor_decided_by": None})
     else:
         mfloor = two_proportion_floor(base_rate, n, rate, n, m_tests)
-        move_floor_pp, move_by = decision_floor(100.0 * mfloor, None, seed)
+        move_floor_pp, move_by = decision_floor(100.0 * mfloor, None, pair)
         out.update({"movement_vs_base": round(rate - base_rate, 6),
                     "movement_floor": round(mfloor, 6),
+                    "movement_seed_spread": pair,
                     "movement_decidable": bool(100.0 * abs(rate - base_rate) > move_floor_pp),
                     "movement_floor_decided_by": move_by})
     return out
@@ -447,9 +469,14 @@ def main(argv=None) -> int:
                "answer_segment_missing": res["answer_segment_missing"]}
         # The rate this run measured is one of the readings the spread is read on, so it is added here and the
         # pool names the records it took from (issue #73, PR #103 review round 3).
+        # The rate this run measured, and the pair this run measured against its own base, are two of the
+        # readings the spreads are measured on (issue #73, PR #103 review round 10).
         pool = ladder_pool(records, own_identity, alpha)
         row.update(gate_row(rate, res["n"], args.degeneration_gate, m_tests, base_rate,
-                            seed_values=pool["values"] + ([rate] if rate is not None else []),
+                            seed_values=pool["rates"] + ([rate] if rate is not None else []),
+                            movement_values=pool["movements"] + ([rate - base_rate]
+                                                                 if rate is not None and base_rate is not None
+                                                                 else []),
                             seed_conditions=pool["conditions"]))
         # The capability reading on the same items the base was scored on. Without the capability
         # side the curve decides on one reading only, and the record has to say so.
