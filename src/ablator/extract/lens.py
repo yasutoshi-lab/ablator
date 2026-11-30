@@ -146,11 +146,13 @@ def removal_delta(base: torch.Tensor, basis: torch.Tensor, alpha: float, hidden:
     rows = normalized_rows(basis)
     gain = edit_gains.double() if edit_gains is not None else None
     if a.dim() == 1:
-        # A residual-sized vector is one row: `torch.outer` cannot take the scalar the row reads on it, so the
-        # projection is read on the vector itself (issue #99, PR #109 review round 2).
+        # A residual-sized vector is read as one row of the matrix path: `torch.outer` cannot take the scalar the
+        # row reads on it. The gain is applied to the whole vector before the projection and divided out after it,
+        # so a vector the basis does not read is left where it was, and every basis row contributes (issue #99,
+        # PR #109 review round 3).
         base_rows = a / a.norm().clamp_min(1e-12) if norm_mode == "pre" else a
-        read = (gain * rows[0]) @ base_rows if gain is not None else rows[0] @ base_rows
-        projected = base_rows - alpha * read * rows[0]
+        gain_read = gain * base_rows if gain is not None else base_rows
+        projected = gain_read - alpha * sum((row @ gain_read) * row for row in rows)
         if gain is not None:
             projected = projected / gain.clamp_min(1e-12)
         if norm_mode == "full":

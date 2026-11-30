@@ -22,7 +22,13 @@ sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 
 from ablator.edit.weights import normalize_direction, project_out_rows
 from ablator.extract import lens
-from scripts.weight_lens import gain_key, named_key, read_key, weight_map
+from scripts.weight_lens import (
+    gain_key,
+    named_key,
+    read_key,
+    resolve_edit_gain,
+    weight_map,
+)
 
 HIDDEN = 4
 VOCAB = {0: "alpha", 1: "beta", 2: "refusal", 3: "sorry", 4: "answer"}
@@ -146,8 +152,23 @@ def test_the_record_describes_the_edit_the_run_applied_not_a_projection_it_guess
     with_gain = lens.removal_delta(vector, stored, 1.0, HIDDEN, edit_gains=GAINS)
     # The gain is applied before the projection and divided out after it, so the delta is read against the base
     # the edit started from, not against the normalized vector.
+    # The gain is applied to the base vector before the projection, so the whole vector goes through D, the
+    # projection reads it there, and the result comes back through D^-1 (issue #99, PR #109 review round 3).
     read = (GAINS * stored) @ vector
-    assert torch.allclose(with_gain, ((vector - read * stored) / GAINS.clamp_min(1e-12)) - vector, atol=1e-9)
+    assert torch.allclose(with_gain, ((GAINS * vector - read * stored) / GAINS.clamp_min(1e-12)) - vector,
+                          atol=1e-9)
+    # The gain is applied to the whole vector before the projection and divided out after it, so a vector the
+    # basis does not read is left where it was. A shape that only divides would move it (issue #99, PR #109
+    # review round 3).
+    untouched = torch.tensor([1.0, 0.0, 0.0, 0.0]).double()
+    assert torch.allclose(lens.removal_delta(untouched, stored, 1.0, HIDDEN, edit_gains=GAINS),
+                          torch.zeros(4, dtype=torch.float64), atol=1e-12)
+    # Every basis row contributes on a vector, not only the first: a vector aligned with a later row is read as
+    # changed by that row.
+    two_rows = torch.tensor([[0.0, 0.0, 1.0, 0.0], [0.0, 1.0, 0.0, 0.0]]).double()
+    aligned = torch.tensor([0.0, 2.0, 0.0, 0.0]).double()
+    assert torch.allclose(lens.removal_delta(aligned, two_rows, 1.0, HIDDEN),
+                          torch.tensor([0.0, -2.0, 0.0, 0.0]).double(), atol=1e-12)
     # The edit's gain is not the norm the lens reads through: a pre-norm model applies no correction, so the
     # delta is read without it even when the checkpoint carries the final norm weights.
     assert torch.allclose(lens.removal_delta(vector, stored, 1.0, HIDDEN), -3.0 * stored, atol=1e-9)
@@ -316,3 +337,24 @@ def test_the_record_names_the_norm_the_reading_applied(tmp_path):
     save_file({"model.layers.3.mlp.down_proj.weight": torch.zeros(2, HIDDEN)}, only_norm / "model.safetensors")
     Args.layer_gain = False
     assert gain_key(only_norm, Args(), 3) is None
+
+
+def test_an_edit_gain_the_checkpoint_does_not_name_stops_the_run(tmp_path):
+    """A gain the run named has to be there. Reading an uncorrected delta while the record claims the named norm
+    was applied would report a different edit, so a missing key is not silently read as `none` (issue #99, PR #109
+    review round 3)."""
+    from safetensors.torch import save_file
+
+    d = tmp_path / "snap"
+    d.mkdir()
+    save_file({"model.layers.3.post_feedforward_layernorm.weight": torch.ones(HIDDEN)}, d / "model.safetensors")
+    assert resolve_edit_gain(d, "none") is None
+    assert resolve_edit_gain(d, None) is None
+    assert resolve_edit_gain(d, "model.layers.3.post_feedforward_layernorm.weight") == (
+        "model.layers.3.post_feedforward_layernorm.weight")
+    try:
+        resolve_edit_gain(d, "model.layers.9.post_feedforward_layernorm.weight")
+    except SystemExit as exc:
+        assert "does not name" in str(exc)
+    else:
+        raise AssertionError("the run read a gain the checkpoint did not name")

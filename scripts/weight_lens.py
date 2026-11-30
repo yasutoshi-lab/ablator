@@ -94,6 +94,22 @@ def read_basis(path: str) -> torch.Tensor:
     return torch.load(p, map_location="cpu")
 
 
+def resolve_edit_gain(d: Path, key: str | None) -> str | None:
+    """The norm weight the edit applied, checked against the checkpoint the run named (issue #99, PR #109 review
+    round 3).
+
+    A gain the run asked for has to be there. Reading an uncorrected delta while the record claims the named norm
+    was applied would report a different edit than the one the run applied, so a missing key stops the run instead
+    of becoming a silent `none`.
+    """
+    if key in (None, "none"):
+        return None
+    if key not in weight_map(d):
+        raise SystemExit(f"{d}: the run asked for the edit gain {key}, which the checkpoint does not name, so "
+                         "the delta cannot be read as the edit that used that gain")
+    return key
+
+
 def named_key(args) -> tuple[str, int]:
     """The tensor the run reads, and the layer its name carries (issue #99).
 
@@ -150,7 +166,8 @@ def build_record(args) -> dict:
         if name == "own":
             if args.basis is None:
                 raise SystemExit("the record needs --basis to name the directions its own edit used")
-            edit_gain = None if args.edit_gain in (None, "none") else read_key(base_dir, args.edit_gain)
+            gain_key_name = resolve_edit_gain(base_dir, args.edit_gain)
+            edit_gain = read_key(base_dir, gain_key_name) if gain_key_name else None
             delta = lens.removal_delta(base_t, read_basis(args.basis), args.alpha, hidden, edit_gains=edit_gain,
                                        norm_mode=args.norm_mode)
             if delta is None:
@@ -180,7 +197,7 @@ def build_record(args) -> dict:
 
     record = {"model": args.model, "key": key, "layer": layer, "num_layers": args.num_layers,
              "norm_mode": args.norm_mode,
-             "edit_gain_key": None if args.edit_gain in (None, "none") else args.edit_gain,
+             "edit_gain_key": resolve_edit_gain(base_dir, args.edit_gain),
              "edit_gain": "the norm the edit corrected at" if args.edit_gain not in (None, "none")
              else "no gain: the edit applied no post-norm correction on this model",
              "top_k": args.top_k, "hidden": hidden, "unembedding_key": unembedding_key,
