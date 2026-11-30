@@ -130,46 +130,55 @@ def build_record(args) -> dict:
     hidden = int(unembedding.shape[1])
     norm_key = gain_key(base_dir, args, layer)
     gains = read_key(base_dir, norm_key) if norm_key else None
-    vocab = json.loads((Path(args.tokenizer) / "vocab.json").read_text(encoding="utf-8")) if args.tokenizer else None
-    if vocab is None:
-        raise SystemExit("the run needs --tokenizer with a vocab.json, so the record can name the tokens by their "
-                         "vocabulary entries")
-    order = sorted(vocab, key=lambda token: vocab[token])
+    if args.tokenizer is None:
+        raise SystemExit("the run needs --tokenizer, so the record can name the vocabulary entries it ranked")
+    vocab = lens.read_vocab(args.tokenizer)
 
     sides: dict[str, dict] = {}
     deltas: dict[str, torch.Tensor] = {}
     artifacts = {"own": str(args.base), "reference": args.reference, "control": args.control}
+    causes: dict[str, str] = {}
     for name in ("own", "reference", "control"):
         path = artifacts[name]
         if path is None:
             continue
         other = base_t if name == "own" else read_key(resolve_snapshot(path), key)
         if other is None:
-            sides[name] = {"name": name, "key": key, "layer": layer, "artifact": str(path), "status": "cannot read",
-                           "reason": f"{path} does not name {key}, so the record has no delta to read there"}
+            causes[name] = f"{path} does not name {key}, so the record has no delta to read there"
+            deltas[name] = None
             continue
         if name == "own":
             if args.basis is None:
                 raise SystemExit("the record needs --basis to name the directions its own edit used")
-            deltas[name] = lens.removal_delta(base_t, read_basis(args.basis), args.alpha, hidden)
+            delta = lens.removal_delta(base_t, read_basis(args.basis), args.alpha, hidden, gains=gains,
+                                       norm_mode=args.norm_mode)
+            if delta is None:
+                causes[name] = f"{key} carries no residual axis, so the edit's delta cannot be oriented on it"
         else:
-            deltas[name] = lens.delta_between(base_t, other)
+            delta = lens.delta_between(base_t, other)
+            if delta is None:
+                causes[name] = (f"{path} names {key} with shape {list(other.shape)}, not {list(base_t.shape)}, "
+                                "so the two are not the same tensor to read a delta from")
+        deltas[name] = delta
 
     for name, delta in deltas.items():
-        sides[name] = lens.lens_side(name, key, layer, delta, hidden, unembedding, order, args.num_layers,
-                                     gains=gains, k=args.top_k, artifact=str(artifacts[name]))
+        entry = lens.lens_side(name, key, layer, delta, hidden, unembedding, vocab, args.num_layers, gains=gains,
+                               k=args.top_k, artifact=str(artifacts[name]))
+        if delta is None:
+            entry["status"] = lens.STATUS_UNREADABLE
+            entry["reason"] = causes[name]
+        sides[name] = entry
 
     if sides.get("own") and sides["own"].get("directions"):
         top = sides["own"]["directions"][0]
-        direction = torch.tensor(top["direction"], dtype=torch.float64) if isinstance(top.get("direction"),
-                                                                                        list) else None
-        if direction is not None:
-            matched = norm_matched_random(direction, seed=args.seed)
-            sides["random"] = lens.lens_side("random", key, layer, matched, hidden, unembedding, order,
-                                             args.num_layers, gains=gains, k=args.top_k,
-                                             artifact="the norm the direction the own side reads carries")
+        direction = torch.tensor(top["direction"], dtype=torch.float64)
+        matched = norm_matched_random(direction, seed=args.seed)
+        sides["random"] = lens.lens_side("random", key, layer, matched, hidden, unembedding, vocab,
+                                         args.num_layers, gains=gains, k=args.top_k,
+                                         artifact="the norm the direction the own side reads carries")
 
     record = {"model": args.model, "key": key, "layer": layer, "num_layers": args.num_layers,
+             "norm_mode": args.norm_mode,
              "top_k": args.top_k, "hidden": hidden, "unembedding_key": unembedding_key,
              "final_norm_key": norm_key, "tokenizer": args.tokenizer,
              "reading": "the same base tensor, the same final norm and the same unembedding for every side",
@@ -199,6 +208,9 @@ def main() -> None:
                         help="apply the post_feedforward_layernorm of the layer the delta was read at instead of "
                              "the final norm, so a middle layer is read through the norm the model applies there "
                              "(issue #66, #99)")
+    parser.add_argument("--norm-mode", choices=("none", "pre", "full"), default="none",
+                        help="the normalization the edit applied, so the record reads the delta the edit wrote "
+                             "instead of a plain projection of the basis span (issue #99, PR #109 review round 1)")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", default=None)
     args = parser.parse_args()
