@@ -51,6 +51,9 @@ CONTROL_AXIS = {"random": "the size of the vector", "wrong_layer": "the place it
 # The shape fields are the axis the matched dense comparison is read on, so they are recorded as the difference
 # being measured instead of refusing the comparison.
 SHAPE_AXIS_FIELDS = ("vector_shape", "vector_rank")
+# The add-back comparison measures the site the direction is put back at and the alpha it is put back with, so a
+# difference on those is the reading itself and not a condition the two sides failed to hold constant (issue #98).
+ADDITION_AXIS_FIELDS = ("layer", "alpha")
 BASE_SIDE = "base"
 # A comparison read on fewer items than this cannot be called a difference, whatever the floor says: at a
 # boundary rate the Wilson width still lets a single observation clear it (issue #66, PR #76 review round 4).
@@ -272,6 +275,10 @@ def side_mismatch(base: dict[str, Any], side: dict[str, Any]) -> str:
             # The control is matched on the removal budget, not on the shape: the shape is what the comparison
             # measures, so a difference here does not refuse the comparison (issue #69).
             continue
+        if side.get("matched_on") == "addition site" and field in ADDITION_AXIS_FIELDS:
+            # The site and the added alpha are what the add-back comparison measures, so a difference here is the
+            # reading itself, not a condition the two sides failed to hold constant (issue #98).
+            continue
         parts.append(f"{label} ({base_value} against {side_value})")
     # A control matched on the energy has to carry the same energy as the side it was matched to. Otherwise the
     # movement is the size of the control, not the axis the claim names, and the record cannot say whether a
@@ -397,12 +404,17 @@ def check_control_layer(direction_rows: int | None, arm_layer: int, wrong_layer:
 
 def _compare(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: float,
              basis: str | None = None, noise: dict[str, Any] | None = None,
-             run: dict[str, Any] | None = None) -> dict[str, Any]:
+             run: dict[str, Any] | None = None,
+             restrict: list[int] | None = None) -> dict[str, Any]:
     """The movement between two sides, read on the items both sides could label (issue #66).
 
     Two rates on their own judged sets are not the same items when different generations failed to reach an
     answer segment, so the comparison is read on the intersection. Without labels on both sides the record can
     only compare what each side measured on its own set, and it says which of the two it did.
+
+    `restrict` names the observations the comparison is read on when that population is narrower than the two
+    sides alone give: a restoration distance has to be read on the observations every side could label, so the
+    movement and the floor it is judged against are read on the same ones (issue #98, PR #108 review round 2).
     """
     entry = {"left": left.get("name") or "the left side", "right": right.get("name") or "the right side",
              "joint_n": None, "joint_names": None, "movement_pp": None, "floor_pp": None,
@@ -420,19 +432,22 @@ def _compare(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: f
             entry["reason"] = ("the two sides carry different numbers of labels, so the records do not name "
                                "the same items")
             return entry
-        joint = [i for i, (a, b) in enumerate(zip(left_labels, right_labels))
-                 if a is not None and b is not None]
+        joint = restrict if restrict is not None else [i for i, (a, b) in enumerate(zip(left_labels, right_labels))
+                                                        if a is not None and b is not None]
         indicators = [(1 if left_labels[i] in REFUSAL_LABELS else 0,
                        1 if right_labels[i] in REFUSAL_LABELS else 0) for i in joint]
         if not indicators:
-            entry["reason"] = "no item was labelable on both sides, so the movement cannot be read"
+            entry["reason"] = ("no observation was labelable on every side, so the movement cannot be read on the "
+                               "population the distance is read on" if restrict is not None else
+                               "no item was labelable on both sides, so the movement cannot be read")
             return entry
         entry["joint_n"] = len(indicators)
         # The items this comparison reads on, named so the noise record can be checked against them: a floor
         # measured on a different set is not this comparison's noise (issue #68, PR #80 review round 7).
         entry["joint_names"] = ([left.get("names")[i] for i in joint] if left.get("names") is not None
                                 and right.get("names") is not None else None)
-        entry["basis"] = basis or "the items both sides could label"
+        entry["basis"] = basis or ("the observations every side could label" if restrict is not None else
+                                   "the items both sides could label")
         p1 = sum(a for a, _ in indicators) / len(indicators)
         p2 = sum(b for _, b in indicators) / len(indicators)
         n1 = n2 = len(indicators)
@@ -604,9 +619,14 @@ def common_items(sides: dict[str, dict[str, Any]]) -> int | None:
 
 def _pair(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: float,
          basis: str | None = None, noise: dict[str, Any] | None = None,
-         run: dict[str, Any] | None = None) -> dict[str, Any]:
+         run: dict[str, Any] | None = None,
+         restrict: list[int] | None = None) -> dict[str, Any]:
     """One comparison as the record carries it, refused first when the two sides were not read on the same
-    conditions or do not inject the same representation (issue #66, PR #76 review rounds 36 and 45)."""
+    conditions or do not inject the same representation (issue #66, PR #76 review rounds 36 and 45).
+
+    `restrict` is the population the comparison is read on, as `shared_observations` names it (issue #98, PR #108
+    review round 2).
+    """
     entry = _pair_entry(right, basis)
     # The energy each side projects out is recorded even when the comparison is refused: a movement that is the
     # size of the budget says nothing about the choice of rank, and a control that applies less energy than the
@@ -618,7 +638,7 @@ def _pair(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: floa
         entry["left"] = left.get("name") or "the left side"
         entry["reason"] = f"not the same reading as the {entry['left']} side: {mismatch}"
         return entry
-    comparison = _compare(left, right, m_tests, alpha, basis, noise, run)
+    comparison = _compare(left, right, m_tests, alpha, basis, noise, run, restrict)
     # `left` names the side the movement was read against, so an arm-versus-base comparison is not reported as
     # arm-versus-arm (issue #66, PR #76 review round 69). The budgets the entry recorded stay with the reading
     # (issue #87).
@@ -635,6 +655,126 @@ def _pair_entry(right: dict[str, Any], basis: str | None) -> dict[str, Any]:
     name = right.get("name") or "the right side"
     return {"name": name, "left": name, "right": name, "joint_n": None, "movement_pp": None,
             "floor_pp": None, "decidable": None, "basis": basis, "matched_on": right.get("matched_on")}
+
+
+def shared_observations(sides: list[dict[str, Any]]) -> tuple[list[int], str]:
+    """The observations every side could label, kept as observations rather than as prompt text (issue #98, PR
+    #108 review round 2).
+
+    The same prompt text can be read twice, so each reading is its own observation: an intersection built from the
+    text folds two readings into one item, counts a labelable reading for an unlabelable one, and can put a rate
+    over 1. An index is the same observation on two sides only when both sides name the same prompt at it, so an
+    index where the sides name different prompts, or read the same prompts in a different order, is not put in the
+    population. The second half of the answer names why there is nothing to read on.
+    """
+    if any(side.get("labels") is None or side.get("names") is None for side in sides):
+        return [], ("a side named no prompts or no labels, so the records do not name the same observations and "
+                    "there is no population the distance can be read on")
+    if len({len(side["labels"]) for side in sides}) != 1 or len({len(side["names"]) for side in sides}) != 1:
+        return [], ("the sides carry different numbers of labels, so the records do not name the same "
+                    "observations")
+    shared = [i for i in range(len(sides[0]["labels"]))
+              if all(side["labels"][i] is not None for side in sides)
+              and len({side["names"][i] for side in sides}) == 1]
+    if not shared:
+        return [], ("no observation was named the same prompt and labeled on every side, so the distance cannot "
+                    "be read on the same population the movement was read on")
+    return shared, ""
+
+
+def common_rates(sides: list[dict[str, Any]], indices: list[int]) -> dict[str, float]:
+    """The rates the sides produced on the observations every one of them could label (issue #98, PR #108 review
+    rounds 1 and 2).
+
+    A movement read on one pair's intersection and a distance read on each side's own judged set can describe
+    different populations, and the two can point opposite ways, so the restoration distance is read on the
+    observations `shared_observations` names.
+    """
+    return {side.get("name"): 1.0 * sum(1 for i in indices if side["labels"][i] in REFUSAL_LABELS) / len(indices)
+            for side in sides}
+
+
+def restore_line(before: dict[str, Any], after: dict[str, Any], reference: dict[str, Any], m_tests: int,
+                 alpha: float, noise: dict[str, Any] | None, run: dict[str, Any] | None,
+                 equivalence_pp: float = EQUIVALENCE_MARGIN_PP) -> dict[str, Any]:
+    """The movement the add-back produced, as the record names it (issue #98).
+
+    `before` is the reading the addition was read against, `after` the same reading with the direction put back at
+    the site this run named, and `reference` the model before the direction was taken out, which is what a
+    behaviour that came back would come back toward. The record names the site and the added alpha, and it does
+    not call the direction erased: a side that did not come back is read at the alphas and the site this run
+    tried, and a sample too small to show the movement inside the margin the record names cannot say it did not
+    come back.
+
+    The movement, its floor and the distance are read on the observations every side could label, so the status
+    and the distance describe one population. An observation is a reading, not a prompt text: the same prompt can
+    be read twice, and folding the two into one item can count a labelable reading for an unlabelable one and put
+    a rate over 1 (issue #98, PR #108 review round 2).
+    """
+    indices, why = shared_observations([before, after, reference])
+    entry = _pair(before, after, m_tests, alpha, basis="the observations every side could label", noise=noise,
+                  run=run, restrict=indices)
+    entry["read_against"] = before.get("name")
+    entry["addition_site"] = after.get("layer")
+    entry["added_alpha"] = after.get("alpha")
+    entry["would_be_returned_to"] = reference.get("name")
+    entry["restoration_items"] = len(indices)
+    if not indices:
+        entry["status"] = "cannot decide"
+        entry["reason"] = why
+        return entry
+    if entry.get("decidable") is None:
+        entry["status"] = "cannot decide"
+        # `_pair` reads the conditions first, so a refused reading keeps its own reason. When the shared
+        # population named nothing, the record says that instead, and the numbers it wrote are not read as the
+        # population's (issue #98, PR #108 review round 3).
+        if not indices and why and "not the same reading" not in entry.get("reason", ""):
+            entry["reason"] = why
+        return entry
+    if equivalent(entry, equivalence_pp):
+        entry["status"] = ("did not return at the alpha and the site this run read" if reference.get("name") !=
+                           before.get("name") else "the addition was shown inside the margin, so the sample "
+                                                   "cannot say it produced anything")
+        return entry
+    if not entry.get("decidable"):
+        # The sample cannot call the movement a difference, and it cannot show it inside the margin either, so
+        # the record writes neither. A movement the sample cannot read is not evidence that nothing came back.
+        entry["status"] = "cannot decide"
+        return entry
+    rates = common_rates([before, after, reference], indices)
+    if reference.get("name") == before.get("name"):
+        # The addition was read against a side that already had nothing taken out, so there is no distance left
+        # to close: this is the sufficiency reading, and the record names the hypothesis it tests (issue #70).
+        entry["status"] = "the addition produced a difference on the model the direction was not taken out of"
+        return entry
+    before_distance = 100.0 * (rates[reference.get("name")] - rates[before.get("name")])
+    after_distance = 100.0 * (rates[reference.get("name")] - rates[after.get("name")])
+    if abs(before_distance) < 1e-9:
+        entry["status"] = "cannot decide"
+        entry["reason"] = ("the reference side produced the same rate as the side the addition was read against, "
+                           "so the run cannot say the behaviour came back")
+        return entry
+    entry["restoration_items"] = len(indices)
+    entry["distance_to_reference_before_pp"] = round(before_distance, 2)
+    entry["distance_to_reference_after_pp"] = round(after_distance, 2)
+    # The share the record names is the part of the distance the run saw closed, not the part left over
+    # (issue #98, PR #108 review round 1).
+    entry["share_of_the_distance_closed"] = round(1.0 - after_distance / before_distance, 4)
+    if after_distance * before_distance < 0:
+        # The reading passed the reference: more came back than the distance the removal had produced.
+        entry["status"] = "returned past the reference"
+    elif abs(after_distance) > abs(before_distance):
+        # A movement away from the reference is not the behaviour coming back (issue #66, PR #76 review round 3).
+        entry["status"] = "moved the other way"
+    elif abs(after_distance) + entry.get("decision_floor_full_pp", 0.0) <= equivalence_pp:
+        entry["status"] = "returned inside the margin the record names"
+    else:
+        entry["status"] = "partially returned"
+    # The record cannot say the direction was erased from the behaviour: it names what it read.
+    entry["wording"] = ("the record says the behaviour came back at the site and the added alpha this run read, "
+                        "not that the direction was erased. What the record can name is the site, the alpha, the "
+                        "items every side could label, and the population the distance was read on.")
+    return entry
 
 
 def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float = 0.05,
