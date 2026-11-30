@@ -118,6 +118,18 @@ def test_run_sh_keeps_a_quoted_group_in_a_phase_argument_list(tmp_path):
     assert "--arm main" in commands(plain)["report"]
 
 
+def test_run_sh_splits_a_phase_argument_string_without_evaluating_it(tmp_path):
+    """The caller's string is split into words, but a command substitution in it stays text and a quoted group
+    stays one argument (issue #102, PR #104 review round 2)."""
+    proc = run_sh("--dry-run", MODEL, "--run-dir", records_dir(tmp_path, missing=("provenance",)),
+                  "--eval-args", '--paired-n $(echo 20) --suite "standard beta"')
+    assert proc.returncode == 0
+    line = commands(proc)["eval"]
+    assert "--paired-n \\$\\(echo 20\\)" in line
+    assert "--suite standard\\ beta" in line
+    assert "--paired-n 20" not in line
+
+
 def test_run_sh_passes_phase_options_to_that_phase_only(tmp_path):
     proc = run_sh("--dry-run", MODEL, "--extract-args", "--select-layer --spectrum",
                   "--eval-args", "--paired-n 20", "--run-dir", records_dir(tmp_path, missing=("provenance",)))

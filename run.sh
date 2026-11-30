@@ -285,6 +285,26 @@ if [ "$SETUP_ONLY" = 1 ]; then
 fi
 
 # The commands the phases run, in the same shape README.md documents (issue #102).
+# Split a phase's argument string the way a shell splits words, but without evaluating it: a `$( )` or a glob the
+# caller wrote stays text (issue #102, PR #104 review round 2).
+split_args() {
+  local s="$1" cur="" quote="" char
+  local i
+  for ((i = 0; i < ${#s}; i++)); do
+    char="${s:i:1}"
+    if [ -n "$quote" ]; then
+      if [ "$char" = "$quote" ]; then quote=""; else cur+="$char"; fi
+    elif [ "$char" = '"' ] || [ "$char" = "'" ]; then
+      quote="$char"
+    elif [ "$char" = " " ] || [ "$char" = $'\t' ]; then
+      if [ -n "$cur" ]; then echo "$cur"; cur=""; fi
+    else
+      cur+="$char"
+    fi
+  done
+  [ -n "$cur" ] && echo "$cur"
+}
+
 command_line() {
   local phase="$1"
   local -a cmd=(uv run --no-sync ablator "$phase")
@@ -306,10 +326,10 @@ command_line() {
   fi
   extra="${EXTRA[$phase]:-}"
   if [ -n "$extra" ]; then
-    # The caller wrote the value as a shell argument list, so split it the way a shell would: a quoted group
-    # with spaces inside stays one argument (issue #102, PR #104 review round 1).
-    eval "set -- $extra"
-    cmd+=("$@")
+    # A quoted group with spaces inside stays one argument, and nothing in it is evaluated.
+    local -a words
+    mapfile -t words < <(split_args "$extra")
+    cmd+=("${words[@]}")
   fi
   local line=""
   for word in "${cmd[@]}"; do line+="${line:+ }$(printf '%q' "$word")"; done
