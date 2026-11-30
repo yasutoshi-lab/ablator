@@ -181,11 +181,15 @@ def seed_pool(run_dir: Path, key: str, metric_key: str, arm: str | None = None) 
         # the sweep: a run that names no set cannot be called a different experiment by its id alone. A run that
         # names a fixed set has to be read on that same set (issue #73, PR #103 review rounds 6 and 15).
         set_field = SET_FIELD_BY_KEY.get(key, "heldout_pool")
-        if own.get(set_field) is not None:
-            if conditions.get(set_field) is None or conditions.get(set_field) != own.get(set_field):
-                differs.append(set_field)
-            if conditions.get("prompt_set_id") != own.get("prompt_set_id"):
-                differs.append("prompt_set_id")
+        # The set is compared in both directions: a run that measures on a fixed pool and a run that measures on
+        # the seed split read different populations, so a sibling that names a set this run does not name is not
+        # the same measurement read at another seed (issue #73, PR #103 review round 16).
+        names_set = own.get(set_field) is not None or conditions.get(set_field) is not None
+        names_id = own.get("prompt_set_id") is not None or conditions.get("prompt_set_id") is not None
+        if names_set and own.get(set_field) != conditions.get(set_field):
+            differs.append(set_field)
+        if names_set and names_id and own.get("prompt_set_id") != conditions.get("prompt_set_id"):
+            differs.append("prompt_set_id")
         if differs:
             named = [field for field in differs if own.get(field) is not None and conditions.get(field) is not None]
             one_side = [field for field in differs if own.get(field) is None or conditions.get(field) is None]

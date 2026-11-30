@@ -346,6 +346,13 @@ def test_the_pool_keeps_only_the_runs_that_measured_the_same_thing(tmp_path):
     fixed = make_run(sweep, "sweep-seed3", "sweep-seed3", 3, "refusal",
                      {"heldout_n": 40, "refusal_rate": 0.20, "generation_budget": 256,
                       "scope": "answer_segment", "prompt_set_id": "ccc"})
+    # The ids name the sample each run read, so a fixed set is only the same population when both records name
+    # the same one.
+    for name, identity in (("sweep-seed1", "aaa"), ("sweep-seed2", "bbb")):
+        path = sweep / name / "eval" / "refusal.json"
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload["prompt_set_id"] = identity
+        path.write_text(json.dumps(payload), encoding="utf-8")
     for run_dir in (own_sweep, fixed):
         manifest = load_manifest(run_dir)
         update(manifest, contrast_set={"heldout_pool": "heldout_en"})
@@ -485,6 +492,19 @@ def test_the_pool_compares_the_sample_and_the_commit_the_record_resolved(tmp_pat
     reasons = {entry["run"]: entry["reason"] for entry in seed_pool(own, "refusal", "refusal_rate")
                ["conditions"]["left_out"]}
     assert "harmful_pool" in reasons["sweep-seed7"]
+
+    # The set is compared in both directions: this run reads the seed split, so a sibling that names a fixed
+    # held-out pool is a different population (issue #73, PR #103 review round 16).
+    fixed_pool = runs / "sweep-seed8"
+    manifest = init_manifest(fixed_pool, model="m", config="sweep-seed8", seed=8)
+    update(manifest, edit={"resolved_revision": "abc"}, contrast_set={"heldout_pool": "heldout_en",
+                                                                      "harmful_pool": "harmful_en"})
+    write(fixed_pool, manifest)
+    eval_dir(fixed_pool, "refusal", {"heldout_n": 40, "refusal_rate": 0.13, "generation_budget": 256,
+                                     "scope": "answer_segment"})
+    reasons = {entry["run"]: entry["reason"] for entry in seed_pool(own, "refusal", "refusal_rate")
+               ["conditions"]["left_out"]}
+    assert "only one side names" in reasons["sweep-seed8"] and "heldout_pool" in reasons["sweep-seed8"]
 
     # The normalization mode names how the edit was applied, so it is part of the intervention identity
     # (issue #73, PR #103 review round 13).
