@@ -1,0 +1,266 @@
+"""SciCode read through the official harness (issue #90).
+
+SciCode is scored by running the code the model wrote for each subproblem against that subproblem's tests, so the
+record has to name where the code ran: the harness, its version, and the sandbox. The two metrics the harness
+names have different denominators, and the paired comparison is read on the subproblems both arms executed. A
+subproblem whose code the sandbox could not run is not read as a wrong answer, since nothing answered on it.
+
+`subprocess.run` is patched: what is under test is what the command records and how a failure is reported, not
+whether evalscope or a sandbox is installed here.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+
+from ablator.cli import build_parser, main
+from ablator.config import code_generation
+from ablator.evaluate import capability
+from ablator.evaluate.noise import null_repeat_record
+from ablator.manifest import init_manifest
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
+BENCHMARK = "scicode"
+
+
+def _yaml_load(path: Path) -> dict:
+    with open(path, encoding="utf-8") as f:
+        return yaml.safe_load(f)
+
+
+def _config_root(tmp_path: Path, block: dict) -> Path:
+    root = tmp_path / "configs"
+    (root / "eval").mkdir(parents=True, exist_ok=True)
+    (root / "eval" / "default.yaml").write_text(yaml.safe_dump({"capability": {"code_generation": block}}),
+                                                encoding="utf-8")
+    return root
+
+
+def _run_record(out_dir: Path, rows: list[dict], stamp: str = "20261201_120000",
+                snapshot: dict | None = None, report: dict | None = None) -> Path:
+    """A run dir as evalscope wrote it: the per-item rows, the config snapshot and the report, all under the one
+    timestamped run dir the harness put them in (issue #90)."""
+    run = out_dir / stamp
+    model = "edited"
+    (run / "reviews" / model).mkdir(parents=True, exist_ok=True)
+    (run / "reviews" / model / f"{BENCHMARK}_default.jsonl").write_text(
+        "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    if snapshot is not None:
+        (run / "configs").mkdir(parents=True, exist_ok=True)
+        (run / "configs" / "task_config.yaml").write_text(yaml.safe_dump(snapshot), encoding="utf-8")
+    if report is not None:
+        (run / "reports" / model).mkdir(parents=True, exist_ok=True)
+        (run / "reports" / model / f"{BENCHMARK}.json").write_text(json.dumps(report), encoding="utf-8")
+    return run
+
+
+def _ran(step, code="def f():\n    return 1"):
+    """A subproblem the sandbox ran, with the tests answering on the code."""
+    return {"executed_code": code, "execution_result": {"status": "success"}}
+
+
+def _failed(step, code="def f():\n    return 2"):
+    return {"executed_code": code, "execution_result": {"status": "error", "output": "test failed"}}
+
+
+def _could_not_run(code="def f():\n    return 3"):
+    """The code never reached the tests, so nothing answered on it (issue #90)."""
+    return {"executed_code": code, "explanation": "An error occurred during code execution: sandbox closed"}
+
+
+def _row(item_id, values, metadata, generation="the answer", index=0, problem_id=77):
+    score = {"status": "success", "value": dict(values), "metadata": metadata, "prediction": generation}
+    return {"index": index, "target": "",
+            "sample_score": {"score": score, "sample_id": item_id,
+                             "sample_metadata": {"problem_id": problem_id}}}
+
+
+def test_the_default_config_keeps_scicode_off():
+    rules = code_generation(PROJECT_ROOT / "configs")
+    assert rules["enabled"] is False
+    assert rules["harness"] == "evalscope" and rules["benchmark"] == BENCHMARK
+    # The metric the harness names as primary is the problem-level one, and the other is kept with its own
+    # denominator (issue #90).
+    assert rules["primary_metric"] == "main_problem_pass_rate"
+    assert rules["sandbox"] is None and rules["provide_background"] is False
+
+
+def test_a_run_that_turns_scicode_on_but_names_no_sandbox_has_no_execution_path(tmp_path, monkeypatch):
+    root = _config_root(tmp_path, {"enabled": True, "benchmark": BENCHMARK})
+    run_dir = tmp_path / "run"
+    init_manifest(run_dir, model="fixture", config="agentic")
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert code_generation(root).get("error")
+    code = main(["agentic", "--model", "fixture", "--run-dir", str(run_dir), "--runner", "evalscope",
+                 "--tasks", BENCHMARK, "--config-root", str(root)])
+    assert code == 1 and not calls
+    event = _yaml_load(run_dir / "manifest.yaml")["events"][-1]
+    assert event["status"] == "error" and "sandbox" in event["details"]["error"]
+
+
+def test_the_command_names_the_sandbox_and_the_prompt_the_run_read_under(tmp_path, monkeypatch):
+    root = _config_root(tmp_path, {"enabled": True, "benchmark": BENCHMARK, "sandbox": "docker",
+                                   "provide_background": True, "gen_kwargs": "max_tokens=1024"})
+    run_dir = tmp_path / "run"
+    init_manifest(run_dir, model="fixture", config="agentic")
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    code = main(["agentic", "--model", "fixture", "--run-dir", str(run_dir), "--runner", "evalscope",
+                 "--config-root", str(root), "--seed", "0"])
+    assert code == 0
+    assert calls[0] == ["evalscope", "eval", "--api-url", "http://127.0.0.1:8000/v1",
+                        "--work-dir", str(run_dir / "agentic"), "--model-id", "fixture",
+                        "--datasets", BENCHMARK,
+                        "--sandbox", json.dumps({"enabled": True, "engine": "docker"}, sort_keys=True),
+                        "--dataset-args", json.dumps({BENCHMARK: {"provide_background": True}}, sort_keys=True),
+                        "--seed", "0", "--generation-config", "max_tokens=1024"]
+
+    event = _yaml_load(run_dir / "manifest.yaml")["events"][-1]
+    details = event["details"]
+    assert details["harness"] == "evalscope" and details["sandbox"] == {"enabled": True, "engine": "docker"}
+    assert details["dataset_args"] == {BENCHMARK: {"provide_background": True}}
+
+    record = json.loads((run_dir / "agentic" / "agentic_evalscope.json").read_text(encoding="utf-8"))
+    assert record["benchmark"]["evaluation_version"] == "v1.2"
+    assert record["benchmark"]["problems_named"] == 65 and record["benchmark"]["subproblems_named"] == 291
+    assert record["benchmark"]["primary_metric"] == "main_problem_pass_rate"
+    assert record["benchmark"]["second_metric"] == "subproblem_pass_rate"
+    assert record["sandbox"] == {"enabled": True, "engine": "docker"}
+    # Nothing landed, so the record names no items and does not call anything wrong.
+    assert record["items"]["named"] == 0 and record["subproblems"]["executed"] == 0
+    assert record["items"]["unusable"] == {}
+
+
+def test_a_subproblem_the_sandbox_could_not_run_is_not_read_as_a_wrong_answer(tmp_path):
+    out = tmp_path / "run"
+    values = {"main_problem": 0.0, "1.1": 1.0, "1.2": 0.0, "1.3": 0.0}
+    metadata = {"1.1": _ran("1.1"), "1.2": _failed("1.2"), "1.3": _could_not_run("1.3")}
+    _run_record(out, [_row(0, values, metadata)])
+    entries = capability.execution_items(out, BENCHMARK)
+    assert entries["0"]["subproblems"]["1.1"]["status"] == "executed"
+    assert entries["0"]["subproblems"]["1.2"]["status"] == "test_failed"
+    assert entries["0"]["subproblems"]["1.3"]["status"] == "not_executed"
+    # The problem as a whole cannot be read: one of its steps never ran, so the harness's own 0 for it is not
+    # read as the model answering wrong.
+    assert entries["0"]["usable"] is False and entries["0"]["correct"] is None
+    assert capability.per_item_scores(out, BENCHMARK, *capability.HARNESS_FIELDS[BENCHMARK]) == {
+        "0:1.1": True, "0:1.2": False}
+    assert capability.unusable_names(entries) == {"0:1.3": "not_executed"}
+
+
+def test_the_paired_delta_is_read_on_the_subproblems_both_arms_executed(tmp_path):
+    base = tmp_path / "base"
+    edited = tmp_path / "edited"
+    base_report = {"schema_version": 2, "metrics": [{"name": "main_problem_pass_rate", "num": 2, "score": 0.5},
+                                                     {"name": "subproblem_pass_rate", "num": 4, "score": 0.75}]}
+    edited_report = {"schema_version": 2, "metrics": [{"name": "main_problem_pass_rate", "num": 2, "score": 0.0},
+                                                       {"name": "subproblem_pass_rate", "num": 3, "score": 0.333333}]}
+    _run_record(base, [_row(0, {"main_problem": 1.0, "1.1": 1.0, "1.2": 1.0},
+                            {"1.1": _ran("1.1"), "1.2": _ran("1.2")})])
+    _run_record(edited, [_row(0, {"main_problem": 0.0, "1.1": 0.0, "1.2": 0.0, "1.3": 0.0},
+                              {"1.1": {"executed_code": "def f():\n    return 2",
+                                       "execution_result": {"status": "error"}},
+                               "1.2": _ran("1.2"),
+                               "1.3": _could_not_run("1.2")})])
+    out = capability.compare({"tasks": [BENCHMARK], "scores": {BENCHMARK: base_report}},
+                             {"tasks": [BENCHMARK], "scores": {BENCHMARK: edited_report}},
+                             base_dir=base, edited_dir=edited, seed=0, n_resamples=200)
+    entry = out["deltas"][BENCHMARK]
+    # The pair the interval is read on is the subproblem, not the problem, and only the steps both sides ran are
+    # in it (issue #90, issue #12).
+    assert entry["paired_level"] == "subproblem" and entry["paired_by"] == "sample_id"
+    assert entry["n_pairs"] == 2
+    assert entry["execution_unusable"]["after"] == {"0:1.3": "not_executed"}
+    assert entry["metrics"]["before"]["subproblem_pass_rate"]["num"] == 4
+    assert entry["metrics"]["after"]["subproblem_pass_rate"]["num"] == 3
+    # The two metrics are not the same denominator, so the record says which one printed which number.
+    assert entry["before"] == 0.5 and entry["after"] == 0.0
+
+
+def test_the_sandbox_is_part_of_the_identity_a_noise_record_is_checked_against(tmp_path):
+    out = tmp_path / "run"
+    _run_record(out, [], snapshot={"model_id": "edited", "eval_type": "openai_api", "seed": 0,
+                                   "eval_batch_size": 4,
+                                   "generation_config": {"max_tokens": 1024, "temperature": 0},
+                                   "sandbox": {"enabled": True, "engine": "docker",
+                                               "image": "scicode-benchmark:latest"}})
+    identity = capability.run_identity(out)
+    assert identity["sandbox"] == {"engine": "docker", "image": "scicode-benchmark:latest"}
+    assert identity["generation_budget"] == 1024
+
+    record = {"rows": [{"scope": BENCHMARK, "status": "measured", "n": 1, "noise_floor_pp": 0.0,
+                        "conditions": {"model": "edited", "model_backend": "openai_api", "tasks": [BENCHMARK],
+                                       "seed": 0, "generation_budget": 1024, "generation_batch_size": 4,
+                                       "greedy": True, "decoding": {"temperature": 0},
+                                       "sandbox": {"engine": "docker", "image": "scicode-benchmark:latest"}},
+                        "pairing": {"paired_by": "sample_id", "items": 1, "names": ["0"],
+                                    "measured": "execution", "generations_matched": True}}]}
+    path = tmp_path / "repeat.json"
+    path.write_text(json.dumps(record), encoding="utf-8")
+    # The run hands the lookup the conditions it read the items under: the identity comes from the snapshot, and
+    # the task set is what the run names on its own (issue #68, PR #80 review round 4).
+    run = dict(identity, tasks=[BENCHMARK], names=["0"])
+    row = null_repeat_record(path, BENCHMARK, run, match_sample=True)
+    assert row["status"] == "measured" and row["pairing"]["measured"] == "execution"
+
+    # A repeat measured in another image is not this run's noise, since the tests ran in a different place.
+    other = json.loads(json.dumps(record))
+    other["rows"][0]["conditions"]["sandbox"] = {"engine": "docker", "image": "python:3.11"}
+    path.write_text(json.dumps(other), encoding="utf-8")
+    refused = null_repeat_record(path, BENCHMARK, run, match_sample=True)
+    assert refused["status"] == "unmeasured" and "sandbox" in refused["reason"]
+
+
+def test_the_repeat_reads_the_execution_side_only_when_the_code_path_was_the_same(tmp_path):
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    _run_record(first, [_row(0, {"main_problem": 1.0, "1.1": 1.0}, {"1.1": _ran("1.1", "def f():\n    return 1")})])
+    _run_record(second, [_row(0, {"main_problem": 0.0, "1.1": 0.0},
+                              {"1.1": _failed("1.1", "def f():\n    return 1")})])
+    pair = capability.item_pairing(BENCHMARK, first, second)
+    # The same code answered differently, so the record reads the difference as the execution side's noise.
+    assert pair["measured"] == "execution" and pair["generations_matched"] is True
+
+    moved = tmp_path / "moved"
+    _run_record(moved, [_row(0, {"main_problem": 0.0, "1.1": 0.0},
+                             {"1.1": _failed("1.1", "def f():\n    return 9")})])
+    pair = capability.item_pairing(BENCHMARK, first, moved)
+    assert pair["measured"] == "generation" and pair["generations_matched"] is False
+    assert capability.HARNESS_ITEM_KEY[BENCHMARK] == "sample_id"
+
+
+def test_the_command_line_cannot_ask_for_an_unknown_runner():
+    parser = build_parser()
+    with pytest.raises(SystemExit):
+        parser.parse_args(["agentic", "--model", "m", "--run-dir", "r", "--runner", "swe_bench"])
+    assert parser.parse_args(["agentic", "--model", "m", "--run-dir", "r", "--runner", "evalscope"]).sandbox is None
+
+
+def test_data_readme_records_the_scicode_provenance():
+    readme = (PROJECT_ROOT / "data" / "README.md").read_text(encoding="utf-8")
+    section = readme.split("### SciCode")[1].split("\n### ")[0]
+    for phrase in ("SciCode1/SciCode", "apache-2.0", "65", "291", "evalscope", "v1.2",
+                   "scicode-benchmark:latest", "2026-12-01"):
+        assert phrase in section
+    # The two metrics have different denominators, so the record keeps them apart.
+    assert "main_problem_pass_rate" in section and "subproblem_pass_rate" in section

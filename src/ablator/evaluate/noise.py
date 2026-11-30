@@ -39,9 +39,11 @@ from .capability import HARNESS_ITEM_KEY
 # either name and records the one the decision read on.
 SCOPE_NAMES = {"segment": "answer_segment", "whole": "whole_text"}
 # What a null repeat has to share with the run that reads it. A field the record does not name is not compared,
-# so a record that names nothing cannot be called compatible with a run that names conditions.
+# so a record that names nothing cannot be called compatible with a run that names conditions. The judge is a
+# condition because it produced the number, and the sandbox is one because running code in another image can
+# turn the same answer into a different result (issue #68, PR #80 review round 2; issue #90).
 CONDITION_FIELDS = ("model", "model_backend", "model_loading", "set", "tasks", "seed", "generation_budget",
-                    "generation_batch_size", "greedy", "judge", "decoding")
+                    "generation_batch_size", "greedy", "judge", "sandbox", "decoding")
 # Two counts that turn into the same number of percentage points can land on different floats depending on the
 # order the multiply and the divide take (issue #68, PR #80 review round 11). The comparison keeps a tolerance of
 # its own so a movement equal to the repeat's difference is not called a difference by a last-bit drift.

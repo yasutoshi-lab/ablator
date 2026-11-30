@@ -118,6 +118,7 @@ manifest から評価結果・設定・seed をまとめ、グラフとモデル
 | ΔW を語彙として読む（weight lens） | `scripts/weight_lens.py --base <snapshot> --reference <snapshot> --control <snapshot> --key <key>` | 4 side を同じ base tensor・final norm・unembedding で読み、token の list と順位を record に残す。control でも出る token は「区別できない」として書き、record は拒否が除かれたと は言わない（issue #99） |
 | 除去した方向を足し戻す（復活テスト） | `scripts/direction_controls.py --restore-layer <layer> --restore-alpha 0.5 1 2` | edit が inject した site と別の layer で方向を足し戻し、同じ size の random direction と model 何も除去しなかった side と比べる。record は status を floor と margin で読み、harmful と benign の reading を行で分ける（issue #98） |
 | 長文コンテキストの正誤を項目単位で残す | `ablator agentic --runner evalscope --judge <judge model> --tasks aa_lcr` | 100 件を公式ハーネスで読み、judge model・run が名で残したその version・ハーネスの version を record に残す。項目はハーネスが名で置く id で base と編集モデルを対にし、区間は judge が判定出来た item の上で読む。item の input が run の名で残したコンテキスト長で足りるかは check として record に書く（issue #92、#12、#68） |
+| 科学計算の code を test で読む | `ablator agentic --runner evalscope --sandbox docker --tasks scicode` | 65 問題（291 サブ問題）を公式ハーネスで読み、code を通した sandbox の engine と image を record に残す。主指標は problem 単位の率、subproblem 単位の率は別の reading として残す。対比較は item id と step 番号で読み、実行出来なかった subproblem は wrong として数えない（issue #90、#12、#68） |
 
 ## 成果物の置き場所
 

@@ -55,30 +55,52 @@ def generation(config_root: Path = Path("configs")) -> dict[str, Any]:
     return {"gen_kwargs": gen_kwargs, "budget": parsed.get("max_new_tokens"), "kwargs": parsed}
 
 
-# AA-LCR is read through the official harness, not through a rule ablator applies: the number a report prints for
-# it is the judge's verdict per item (issue #92). The toggle is off by default because the benchmark is heavy
-# (100 items, a mean prompt of 414,674 characters), and because a run that turns it on has to name the judge it
-# scored with.
-LONG_CONTEXT_DEFAULTS = {"enabled": False, "harness": "evalscope", "benchmark": "aa_lcr",
-                         "judge_model": None, "max_context": None}
+# The benchmarks lm-eval has no task for are read through their official harness as external processes
+# (docs/proposal.md 4.3.1). Each block names what the run scored with: AA-LCR a judge model (issue #92),
+# SciCode the sandbox the generated code runs in (issue #90). Both are off by default, and a run that turns one
+# on but names nothing has no scoring path to record, so the reader names the missing piece instead of letting
+# the harness print a number that cannot be attributed.
+CAPABILITY_BLOCKS = {
+    "long_context": {"enabled": False, "harness": "evalscope", "benchmark": "aa_lcr",
+                     "judge_model": None, "max_context": None,
+                     "names": "judge_model", "missing": "the judge model the run scored with (issue #92)"},
+    "code_generation": {"enabled": False, "harness": "evalscope", "benchmark": "scicode", "sandbox": None,
+                        "primary_metric": "main_problem_pass_rate", "provide_background": False,
+                        "names": "sandbox", "missing": "the sandbox the generated code runs in (issue #90)"},
+}
+# Which block a benchmark is read under, so the run and the config cannot disagree about the toggle.
+BLOCK_FOR = {block["benchmark"]: name for name, block in CAPABILITY_BLOCKS.items()}
 
 
-def long_context(config_root: Path = Path("configs")) -> dict[str, Any]:
-    """The `capability.long_context` block of configs/eval/default.yaml, with the defaults filled in (issue #92).
+def capability_block(config_root: Path = Path("configs"), benchmark: str = "aa_lcr") -> dict[str, Any]:
+    """The toggle block that names this benchmark, with the defaults filled in (issues #92 and #90).
 
-    A run that turns the benchmark on but names no judge has no scoring path to record, so the function names the
-    missing judge instead of letting the harness run and print a number that cannot be attributed.
+    A run that turns a benchmark on but names nothing it scored with cannot attribute the number it prints, so the
+    reader reports what is missing instead of filling in a value the run never used.
     """
     path = Path(config_root) / "eval" / "default.yaml"
     cfg: dict = {}
     if path.exists():
         cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    block = (cfg.get("capability") or {}).get("long_context") or {}
-    merged = {**LONG_CONTEXT_DEFAULTS, **block}
-    if merged.get("enabled") and not merged.get("judge_model"):
-        merged["error"] = ("the toggle names no judge model, so the run cannot attribute the score it prints "
-                           "(issue #92)")
+    blocks = cfg.get("capability") or {}
+    name = BLOCK_FOR.get(benchmark, benchmark)
+    defaults = dict(CAPABILITY_BLOCKS.get(name, {}))
+    required = defaults.pop("names", None)
+    message = defaults.pop("missing", None)
+    merged = {**defaults, **(blocks.get(name) or {})}
+    if merged.get("enabled") and required and not merged.get(required):
+        merged["error"] = f"the toggle names no {message}, so the run cannot attribute the score it prints"
     return merged
+
+
+def long_context(config_root: Path = Path("configs")) -> dict[str, Any]:
+    """The AA-LCR toggle (issue #92)."""
+    return capability_block(config_root, "aa_lcr")
+
+
+def code_generation(config_root: Path = Path("configs")) -> dict[str, Any]:
+    """The SciCode toggle (issue #90)."""
+    return capability_block(config_root, "scicode")
 
 
 def reporting(config_root: Path = Path("configs")) -> dict[str, Any]:

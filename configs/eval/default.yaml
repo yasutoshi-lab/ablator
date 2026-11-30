@@ -38,6 +38,28 @@ capability:
     # a quantized arm is not the same measurement as an unquantized one. The flags the server was
     # started with are recorded in the run event, including the offload (issues #8, #19, #92).
     gen_kwargs: max_tokens=1024
+  # SciCode (issue #90): the model writes code for each subproblem and the harness runs that code
+  # against the problem's tests. Off by default, since the run needs a sandbox as well as a server.
+  # A subproblem whose code could not be executed is not read as a wrong answer: the record names it
+  # apart from a test that failed, and the paired interval is read on the subproblems both arms
+  # executed (docs/proposal.md 7-A-5, issue #8).
+  code_generation:
+    enabled: false
+    # lm-eval has no SciCode task, so the official harness is launched as an external process (4.3.1).
+    harness: evalscope
+    benchmark: scicode
+    # Required when enabled: the code has to run somewhere. The engine is recorded with the image the
+    # harness built from its own Dockerfile, since a run that names no sandbox has no execution path.
+    sandbox: null
+    # The metric the harness names as primary is `main_problem_pass_rate`. `subproblem_pass_rate` is
+    # kept as the other reading, on its own denominator (65 problems, 291 subproblems in the test
+    # split). The two are not the same count, so a rate read on one is not a rate read on the other.
+    primary_metric: main_problem_pass_rate
+    # The background scientists wrote for each problem is not put in the prompt unless the run asks for
+    # it: with it on the model is handed the framing of the answer, so the two shapes are not one
+    # measurement (issue #90).
+    provide_background: false
+    gen_kwargs: max_tokens=1024
 reporting:
   ratios: wilson_interval
   benchmark_deltas: bootstrap_ci

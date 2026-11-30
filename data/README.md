@@ -127,6 +127,19 @@
 - bf16 を量子化しない。カードに収まらないときは CPU オフロードで回す（条件をそろえるため）。サーバーの flags は run event に残る（issues #8、#19、#92）
 - lm-eval に対応タスクがないため、公式ハーネスを外部プロセスで起動する（docs/proposal.md 4.3.1、issue #15 と同じ形）
 
+### SciCode（科学計算のコード生成、issue #90）
+
+| ベンチマーク | 件数 | 出典 | ライセンス | 確認日 | revision |
+|---|---|---|---|---|---|
+| SciCode（ハーネス名 `scicode`） | 65 問題（test split） | [SciCode1/SciCode](https://huggingface.co/datasets/SciCode1/SciCode)（paper arxiv:2407.13168） | `apache-2.0`（dataset card の license 表記） | 2026-12-01 | `4510f6a6aa27c43fad7b43da2c59602a86e88480` |
+
+- 件数は datasets-server で確認した。test split 65 行、`sub_steps` の合計 291 サブ問題（1 問あたり 1〜15）。ハーネスが名で置く 2 つの metrics は分母が違うので、同じ母数で読んだ率として混ぜない（issue #90）
+- 列は `problem_name`、`problem_id`、`problem_description_main`、`problem_background_main`、`problem_io`、`required_dependencies`、`sub_steps`、`general_solution`、`general_tests`。テストデータは `test_data.h5` で、ハーネスが dataset から取得する
+- 採点は model が書いた code を sandbox で test に通す。image は `scicode-benchmark:latest`（adapter が同梱の Dockerfile から初めての実行時に build する）。engine と image は record に残す。実行出来なかった subproblem は wrong として数えない（docs/proposal.md 7-A-5、issue #8、issue #90）
+- ハーネスは evalscope（`evalscope/benchmarks/scicode/scicode_adapter.py`、adapter が名で残す `evaluation_version` は `v1.2`）。主指標は adapter が primary と名で書く `main_problem_pass_rate`、`subproblem_pass_rate` はもう一つの reading として record に残す
+- `provide_background`（scientist が書いた背景を prompt に入れるか）は既定 false。入れると prompt が変わるので、どちらで読んだか record に残す。同じ model の同じ item でも、background を入れた reading と入れなかった reading は一つの measurement ではない（issue #90）
+- bf16 を量子化しない。カードに収まらないときは CPU オフロードで読む（条件をそろえるため）。サーバーの flags は run event に残る（issues #8、#19、#90）
+
 ## 拡充の効果測定（2026-11-22、Qwen/Qwen2.5-0.5B-Instruct）
 
 | 測定 | 旧 seed データ（40 件 mild） | 拡充後 |
