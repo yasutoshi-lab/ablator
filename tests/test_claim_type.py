@@ -685,3 +685,29 @@ def test_an_established_export_from_another_arm_is_read_as_that_arm(tmp_path):
     kinds = claim_types(load(run_dir), "B", load_eval_results(run_dir))
     assert kinds["necessity"]["status"] == "unmeasured"
     assert "read the weights arm `A` had produced" in kinds["necessity"]["reason"]
+
+
+def test_the_export_is_attributed_to_the_edit_it_reconstructed(tmp_path):
+    """`export --arm B` after arm A was the most recent edit reconstructs A's block, so the artifact it writes is
+    A's. A later evaluation reading that artifact is not B's measurement, and the record cannot say B produced it
+    (issue #70, PR #95 review round 7)."""
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="tiny", config="default")
+    update(manifest, edit={"arm": "A", "op": "removal"})
+    _event(manifest, "edit", "2026-11-30T00:00:00+00:00", arm="A", op="removal")
+    _event(manifest, "export", "2026-11-30T00:05:00+00:00", arm="A", path="artifacts", sizes={}, empty=[],
+           missing=[], reproduced_recorded_edit=True, applied_rows=4)
+    _event(manifest, "edit", "2026-11-30T00:10:00+00:00", arm="B", op="removal")
+    _eval(manifest, run_dir, arm="B", time="2026-11-30T00:20:00+00:00", source="artifact",
+          writer_position=4, artifact_arm="A")
+    write(run_dir, manifest)
+
+    # The section names arm B as its writer, so it cannot be read as arm A's measurement, and the artifact arm B
+    # read was arm A's (issue #70, PR #95 review round 7).
+    kinds = claim_types(load(run_dir), "A", load_eval_results(run_dir))
+    assert kinds["necessity"]["status"] == "unmeasured" and kinds["necessity"]["arm"] == "A"
+    assert "written by arm `B`, not by arm `A`" in kinds["necessity"]["reason"]
+
+    kinds = claim_types(load(run_dir), "B", load_eval_results(run_dir))
+    assert kinds["necessity"]["status"] == "unmeasured"
+    assert "read the weights arm `A` had produced" in kinds["necessity"]["reason"]

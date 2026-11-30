@@ -1399,8 +1399,11 @@ def cmd_export(args: argparse.Namespace) -> int:
         recorded_rows = edit_cfg.get("energy_at_choice_rows")
         reproduced = edit_cfg.get("rank") in (None, stored_rows) and recorded_rows in (None,
                                                                                        list(range(stored_rows)))
-        info = save_and_verify(model, tokenizer, out, run_dir, manifest, event="export", arm=args.arm,
-                               reproduced_recorded_edit=reproduced, applied_rows=stored_rows)
+        # The export reconstructs the edit block, so the artifact's producer is the arm that block records, not
+        # the label this command was given (issue #70, PR #95 review round 7).
+        info = save_and_verify(model, tokenizer, out, run_dir, manifest, event="export",
+                               arm=edit_cfg.get("arm") or args.arm, reproduced_recorded_edit=reproduced,
+                               applied_rows=stored_rows)
         print(f"exported BF16 weights to {out}")
         if not info["ok"]:
             print(f"INCOMPLETE: {check_message(out)} (issue #26)")
