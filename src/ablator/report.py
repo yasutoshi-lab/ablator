@@ -186,15 +186,18 @@ def _behavioural_reading(manifest: dict, evals: dict, arm_name: str | None,
     evaluated = own.get("arm") if own is not None else (producer.get("details") or {}).get("arm")
     source = own.get("weights_source") if own is not None else (producer.get("details") or {}).get("weights_source")
     artifact_arm = own.get("artifact_arm") if own is not None else None
-    edits = [event for event in events if event.get("event") == "edit"]
-    named_arms = sorted({(event.get("details") or {}).get("arm") for event in edits} - {None})
+    # Only the edits that existed when the section was written can be the source. An arm edited later did not
+    # produce the weights that evaluation read (issue #70, PR #95 review round 3).
+    edits_before = [event for event in events[:writer_position] if event.get("event") == "edit"]
+    artifacts_before = [event for event in events[:writer_position] if event.get("event") in ("save", "export")]
+    named_before = sorted({(event.get("details") or {}).get("arm") for event in edits_before} - {None})
     if evaluated is None:
-        # An evaluation that named no arm is attributable only when the record holds a single edit (issue #70,
-        # review round 7). With more than one edit, or more than one named arm, the rate cannot be tied to an arm.
-        if len(edits) > 1 or len(named_arms) > 1:
-            return None, ("the evaluation named no arm while the record holds more than one edit, so the rate "
-                          "cannot be attributed to an arm")
-        evaluated = named_arms[0] if named_arms else arm_name
+        # An evaluation that named no arm is attributable only when the record held a single edit at the time it
+        # ran (issue #70, review rounds 7 and 13). With more than one, the rate cannot be tied to an arm.
+        if len(edits_before) > 1 or len(named_before) > 1:
+            return None, ("the evaluation named no arm while the record held more than one edit when it ran, so "
+                          "the rate cannot be attributed to an arm")
+        evaluated = named_before[0] if named_before else arm_name
     if evaluated != arm_name:
         return None, (f"the refusal section was written by arm `{evaluated}`, not by arm `{arm_name}`")
     # `eval` does not select an arm's edit: it loads the artifacts directory, or reconstructs the edit that was
@@ -206,11 +209,12 @@ def _behavioural_reading(manifest: dict, evals: dict, arm_name: str | None,
     #
     # The order the events were appended is what the reading uses: a manifest time has second precision, so an
     # event appended after the evaluation can carry the same time as it (issue #70, review round 11).
-    edits_before = [event for event in events[:writer_position] if event.get("event") == "edit"]
-    artifacts_before = [event for event in events[:writer_position] if event.get("event") in ("save", "export")]
     reported = _edit_event(manifest, arm_name, named)
     weights_arm, loaded_edit = None, None
-    if source == "artifact":
+    if source == "artifact" or (source is None and artifacts_before):
+        # A record written before the source was recorded cannot say which source the call read. The evaluator
+        # loads an artifact when one exists, so the preceding save or export history is the reading (issue #70,
+        # PR #95 review round 3).
         if artifacts_before:
             artifact = artifacts_before[-1]
             producing = [event for event in edits_before if events.index(event) < events.index(artifact)]
@@ -232,7 +236,7 @@ def _behavioural_reading(manifest: dict, evals: dict, arm_name: str | None,
         # position the writer recorded (issue #70, PR #95 review round 2).
         loaded_edit = edits_before[-1] if edits_before else None
         weights_arm = (loaded_edit.get("details") or {}).get("arm") if loaded_edit else None
-    if weights_arm is None and len(edits) > 1:
+    if weights_arm is None and len(edits_before) > 1:
         return None, ("the weights the evaluation read are not tied to an edit that named an arm, so the rate "
                       "cannot be attributed to an arm")
     if weights_arm is not None and arm_name is not None and weights_arm != arm_name:
