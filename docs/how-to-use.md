@@ -127,6 +127,11 @@ uv run --no-sync python scripts/compare_arms.py --base $MODEL --arm ours=$RUN/ar
 uv run --no-sync python scripts/capability_arms.py --base $MODEL --arm ours=$RUN/artifacts --arm huihui=<path> \
     --tasks gsm8k,ifeval --limit 200
 
+# ΔW を語彙として読む（weight lens、issue #99）
+#   同じ base tensor・final norm・unembedding で 4 side を読み、token と順位を record に残す
+uv run --no-sync python scripts/weight_lens.py --base <base snapshot> --reference <huihui snapshot> \
+    --control <control snapshot> --basis $RUN/direction/direction.safetensors --alpha 1.0 \
+    --key model.layers.38.mlp.down_proj.weight --tokenizer <tokenizer dir> --num-layers 64
 # 生成 budget を実測で決める（拒否マーカーが最初に出現する位置の p50/p90/p95）
 uv run --no-sync python scripts/refusal_position_probe.py --model $MODEL --heldout heldout_en --n 64 --budget 1024
 ```

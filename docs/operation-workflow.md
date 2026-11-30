@@ -114,6 +114,7 @@ manifest から評価結果・設定・seed をまとめ、グラフとモデル
 | seed による結論のぶれを見る | `ablator sweep --seeds 0,1 --tag <tag>` | seed ごとに extract → edit → eval を回し、ばらつきを集計 |
 | 既存ツールとの横断比較 | `ablator cross-compare --tools ablator,abliteration` | 各ツールの編集結果を同じ `ablator eval` に通して比較表を出力 |
 | 公式モデル・外部成果物との比較 | `scripts/compare_arms.py`、`scripts/capability_arms.py` | 同じ held-out・同じ生成設定でアームごとに測る |
+| ΔW を語彙として読む（weight lens） | `scripts/weight_lens.py --base <snapshot> --reference <snapshot> --control <snapshot> --key <key>` | 4 side を同じ base tensor・final norm・unembedding で読み、token の list と順位を record に残す。control でも出る token は「区別できない」として書き、record は拒否が除かれたと は言わない（issue #99） |
 | 除去した方向を足し戻す（復活テスト） | `scripts/direction_controls.py --restore-layer <layer> --restore-alpha 0.5 1 2` | edit が inject した site と別の layer で方向を足し戻し、同じ size の random direction と model 何も除去しなかった side と比べる。record は status を floor と margin で読み、harmful と benign の reading を行で分ける（issue #98） |
 
 ## 成果物の置き場所
