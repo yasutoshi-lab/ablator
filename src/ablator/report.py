@@ -143,9 +143,9 @@ def _behavioural_reading(manifest: dict, evals: dict, arm_name: str | None,
     The operation is not an outcome. The hypothesis is answered by the rate the arm produced beside the base on
     the items each side could label, so a run that edited the weights but evaluated nothing leaves the claim
     unmeasured. The two sides are read on their own counts here: the record names no items both share, so the
-    reading says which counts it used. The base the reading is compared against has to be the base the edit was
-    made from, and a run that records no base cannot be read as comparing against one (issue #70, PR #95 review
-    round 18).
+    reading says which counts it used. The base the reading is compared against is the base of the record the
+    measurement read — the event that produced an artifact, not the block a later call overwrote — and a run that
+    records no base cannot be read as comparing against one (issue #70, PR #95 review rounds 18 and 19).
 
     `cmd_evaluate` stores the edited model's result at the top level of the refusal record and nests only the
     base, so the top level is read as the arm's own side when the record names no side for it (issue #70, review

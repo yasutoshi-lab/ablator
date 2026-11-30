@@ -955,16 +955,67 @@ def test_a_branch_name_is_verified_against_the_commit_it_resolves_to(monkeypatch
 
     provenance = {"source": "Qwen/A", "revision": "sha1", "requested_revision": "main"}
     edit = {"arm": "ours", "model": "Qwen/A", "requested_revision": "main", "resolved_revision": "sha1"}
-    manifest = {"provenance": provenance, "edit": edit}
 
     monkeypatch.setattr(cli, "resolved_commit", lambda source, revision: "sha1")
-    assert cli._base_commit(manifest, "Qwen/A", "main") == "sha1"
+    assert cli._base_commit(edit, provenance, "Qwen/A", "main") == "sha1"
     assert same_base_as_recorded(provenance, "Qwen/A", "main", edit, "sha1")
 
     monkeypatch.setattr(cli, "resolved_commit", lambda source, revision: None)
-    assert not cli._base_commit(manifest, "Qwen/A", "main")
+    assert not cli._base_commit(edit, provenance, "Qwen/A", "main")
     assert not same_base_as_recorded(provenance, "Qwen/A", "main", edit, None)
-    assert cli._base_commit(manifest, "Qwen/A", "sha1") == "sha1"
+    assert cli._base_commit(edit, provenance, "Qwen/A", "sha1") == "sha1"
+
+
+def test_an_artifact_is_verified_against_the_record_that_produced_it(tmp_path):
+    """A later edit records its own base, but an artifact carries the call that saved it. Evaluating the artifact
+    compares the base side against the model that call loaded, so a base recorded by a different call cannot
+    verify a rate read from the artifact (issue #70, PR #95 review round 19)."""
+    from ablator import cli
+    from ablator.cli import same_base_as_recorded
+
+    provenance = {"source": "Qwen/A", "revision": "sha1"}
+    producer = {"arm": "A", "path": "artifacts", "model": "Qwen/A", "resolved_revision": "sha1"}
+    later = {"arm": "B", "model": "Qwen/B", "resolved_revision": "sha2"}
+    assert same_base_as_recorded(provenance, "Qwen/A", "sha1", producer)
+    # The later edit verifies against its own record, not against the record that produced the artifact.
+    assert same_base_as_recorded(provenance, "Qwen/B", "sha2", later)
+    assert not same_base_as_recorded(provenance, "Qwen/B", "sha2", producer)
+
+    # `cmd_eval` reads the producer's record, not the block a later call overwrote, so the section record carries
+    # the answer the report reads.
+    verified = same_base_as_recorded(provenance, "Qwen/B", "sha2", producer,
+                                     cli._base_commit(producer, provenance, "Qwen/B", "sha2"))
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="tiny", config="default")
+    update(manifest, edit={"arm": "A", "op": "removal"})
+    update(manifest, provenance=provenance)
+    _event(manifest, "edit", "2026-11-30T00:00:00+00:00", arm="A", op="removal")
+    _event(manifest, "save", "2026-11-30T00:05:00+00:00", arm="A", path="artifacts", sizes={}, empty=[],
+           missing=[])
+    _eval(manifest, run_dir, arm="A", time="2026-11-30T00:20:00+00:00", source="artifact",
+          writer_position=2, artifact_arm="A", verified_base=verified)
+    write(run_dir, manifest)
+
+    kinds = claim_types(load(run_dir), "A", load_eval_results(run_dir))
+    assert verified is False
+    assert kinds["necessity"]["status"] == "unmeasured"
+    assert "cannot tie to the edit" in kinds["necessity"]["reason"]
+
+
+def test_an_unresolved_revision_is_not_verified_by_borrowing_the_provenance():
+    """A record that names a base but could not resolve its revision established no commit, and the provenance can
+    describe an earlier commit of the same moving branch, so the identity stays unverified instead of falling back
+    to the provenance (issue #70, PR #95 review round 19).
+
+    A record that names no base of its own is read against the provenance, because the provenance is then the
+    only record of the base.
+    """
+    from ablator.cli import same_base_as_recorded
+
+    provenance = {"source": "Qwen/A", "revision": "sha1", "requested_revision": "main"}
+    edit = {"arm": "ours", "model": "Qwen/A", "requested_revision": "main"}
+    assert not same_base_as_recorded(provenance, "Qwen/A", "main", edit)
+    assert same_base_as_recorded(provenance, "Qwen/A", "sha1", {})
 
 
 def test_a_local_model_with_omitted_revision_is_the_same_base(tmp_path):
