@@ -171,16 +171,21 @@ def seed_pool(run_dir: Path, key: str, metric_key: str, arm: str | None = None) 
             continue
         value, conditions = _seed_read(sibling, key, metric_key, arm)
         entries.append({"run": sibling.name, "value": value, "conditions": conditions})
-    return pool_runs(entries, key)
+    return pool_runs(entries, key, arm=arm)
 
 
-def pool_runs(entries: list[dict], key: str, reference: dict | None = None) -> dict:
-    """The runs that measured the same thing as the first entry, as the record names them (issue #73).
+def pool_runs(entries: list[dict], key: str, reference: dict | None = None, arm: str | None = None) -> dict:
+    """The runs that measured the same thing as the entry being reported, as the record names them (issue #73).
 
     Each entry names a run, the value it measured on the key, and the conditions its record names. A run that
     measured on another set, another sample size, another reading or another seed is not the same measurement,
     and a run whose seed the pool already took is the same measurement counted twice. The pool names what it
     took and what it left out (PR #103 review rounds 17 and 18).
+
+    The entry being reported is taken before the others, so another run that recorded the same seed cannot take
+    that seed away from its own pool (issue #73, PR #103 review round 19). `arm` names the side of a nested
+    section the values were read on, which decides whether the same fixed prompts are two readings or one
+    reading counted twice (issue #73, PR #103 review rounds 18 and 19).
     """
     if not entries:
         return {"values": [], "conditions": {"pooled": [], "left_out": []}}
@@ -188,9 +193,10 @@ def pool_runs(entries: list[dict], key: str, reference: dict | None = None) -> d
     # first run's cannot be decided against a pool it was excluded from (issue #73, PR #103 review round 18).
     own = reference or entries[0]
     values, pooled, left_out = [], [], []
-    taken = set()
+    taken, samples = set(), set()
     set_field = SET_FIELD_BY_KEY.get(key, "heldout_pool")
-    for entry in entries:
+    # The anchor enters its own pool first (issue #73, PR #103 review round 19).
+    for entry in [own] + [e for e in entries if e is not own]:
         name, conditions, value = entry["run"], entry["conditions"], entry["value"]
         if value is None:
             left_out.append({"run": name,
@@ -216,19 +222,27 @@ def pool_runs(entries: list[dict], key: str, reference: dict | None = None) -> d
                 ("; only one side names " + ", ".join(one_side)) if one_side else "")
             left_out.append({"run": name, "reason": reason})
             continue
-        # Two seeds that edit different models can read the same fixed prompts, and that is still two readings
-        # of the experiment. Deduplicating on the sample alone would drop every run after the first
-        # (issue #73, PR #103 review round 18); the control pool deduplicates samples because it reads the same
-        # model deterministically.
         seed = conditions.get("seed")
         if seed in taken:
             left_out.append({"run": name,
                              "reason": f"names the seed {seed} the pool already took, so it is the same "
                                        "measurement counted twice"})
             continue
+        # Two seeds that edit different models can read the same fixed prompts, and that is still two readings
+        # of the experiment. Deduplicating on the sample alone would drop every run after the first
+        # (issue #73, PR #103 review round 18). The base arm edits nothing, so a seed that reads the same model
+        # on the same fixed prompts is that same model read again, and the pool deduplicates it the way the
+        # control pool does (issue #73, PR #103 review round 19).
+        sample = conditions.get("prompt_set_id")
+        if arm == "base" and sample is not None and sample in samples:
+            left_out.append({"run": name,
+                             "reason": f"reads the unedited model on the sample {sample} the pool already took, "
+                                       "so it is the same measurement counted twice"})
+            continue
         values.append(float(value))
         pooled.append(name)
         taken.add(seed)
+        samples.add(sample)
     return {"values": values, "conditions": dict(own["conditions"], pooled=pooled, left_out=left_out)}
 
 def edit_record(manifest: dict, arm: str | None = None) -> dict:

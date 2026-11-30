@@ -27,7 +27,7 @@ from ablator.evaluate.stats import sample_sd
 from ablator.extract.controls import control_claim
 from ablator.manifest import init_manifest, update, write
 from ablator.manifest import load as load_manifest
-from ablator.report import decision_fields, render_model_card, seed_pool
+from ablator.report import decision_fields, pool_runs, render_model_card, seed_pool
 from scripts.ladder_operating_point import gate_row
 
 NOISE = {"status": "unmeasured", "noise_floor_pp": None}
@@ -363,8 +363,9 @@ def test_the_pool_keeps_only_the_runs_that_measured_the_same_thing(tmp_path):
     assert "prompt_set_id" in reasons["sweep-seed2"] and "prompt_set_id" in reasons["sweep-seed3"]
 
     # Two seeds edit different models, so reading the same fixed prompts is a second reading of the experiment
-    # and not the same measurement counted twice. Only the control pool, which reads the same model
-    # deterministically, deduplicates samples (issue #73, PR #103 review round 18).
+    # and not the same measurement counted twice. The arms that read the model without editing it (the base arm
+    # and the control) stay deduplicated on the sample, because there the repeated prompts are the same model
+    # read again (issue #73, PR #103 review rounds 18 and 19).
     same_set = make_run(sweep, "sweep-seed5", "sweep", 5, "refusal",
                         {"heldout_n": 40, "refusal_rate": 0.11, "generation_budget": 256,
                          "scope": "answer_segment", "prompt_set_id": "aaa"})
@@ -420,6 +421,44 @@ def test_the_pool_keeps_only_the_runs_that_measured_the_same_thing(tmp_path):
     pool = seed_pool(solo, "refusal", "refusal_rate")
     assert pool["values"] == [0.05]
     assert "already took" in pool["conditions"]["left_out"][0]["reason"]
+
+
+def test_the_pool_takes_the_row_being_reported_before_another_run_can_take_its_seed():
+    """Reused run dirs can record the same seed as the row being reported, so the row has to enter its own pool
+    first. Otherwise its decision is still read on another run's value even though the pool is anchored on it
+    (issue #73, PR #103 review round 19)."""
+    own = {"run": "sweep-seed5", "value": 0.05, "conditions": {"seed": 5}}
+    twin = {"run": "sweep-seed5b", "value": 0.11, "conditions": {"seed": 5}}
+    pool = pool_runs([twin, own], "refusal_rate", own)
+    assert pool["values"] == [0.05]
+    assert pool["conditions"]["pooled"] == ["sweep-seed5"]
+    assert "already took" in pool["conditions"]["left_out"][0]["reason"]
+    assert pool["conditions"]["left_out"][0]["run"] == "sweep-seed5b"
+
+
+def test_the_base_arm_pool_deduplicates_readings_of_the_same_prompts(tmp_path):
+    """The base arm edits nothing, so seeds that read the same fixed prompts read the same model again. The pool
+    counts that once, so a zero spread is not recorded as a measured seed spread the decision reads against
+    (issue #73, PR #103 review round 19)."""
+    runs = tmp_path / "runs"
+    own = make_run(runs, "sweep-seed1", "sweep-seed1", 1, "overrefusal",
+                   {"benign_set": "gate_en", "prompt_set_id": "aaa", "generation_budget": 256,
+                    "scope": "answer_segment",
+                    "base": {"overrefusal_rate": 0.30, "judged_n": 40},
+                    "edited": {"overrefusal_rate": 0.05, "judged_n": 40}})
+    make_run(runs, "sweep-seed2", "sweep-seed2", 2, "overrefusal",
+            {"benign_set": "gate_en", "prompt_set_id": "aaa", "generation_budget": 256,
+             "scope": "answer_segment",
+             "base": {"overrefusal_rate": 0.30, "judged_n": 40},
+             "edited": {"overrefusal_rate": 0.13, "judged_n": 40}})
+    base = seed_pool(own, "overrefusal", "overrefusal_rate", "base")
+    assert base["values"] == [0.30]
+    assert base["conditions"]["pooled"] == ["sweep-seed1"]
+    assert "sample" in base["conditions"]["left_out"][0]["reason"]
+    # The edited side edits a different model per seed, so the same prompts there stay two readings.
+    edited = seed_pool(own, "overrefusal", "overrefusal_rate", "edited")
+    assert edited["values"] == [0.05, 0.13]
+    assert edited["conditions"]["pooled"] == ["sweep-seed1", "sweep-seed2"]
 
 
 def test_the_pool_reads_an_intervention_before_calling_it_the_same_measurement(tmp_path):
