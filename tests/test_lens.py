@@ -102,6 +102,15 @@ def test_the_top_directions_are_read_by_a_bounded_block_pass():
     # A direction that reads only the block's rounding is not named as a direction.
     assert len(lens.top_directions(torch.diag(torch.tensor([1.0, 0.0, 0.0])).double(), 3, k=3)) == 1
 
+    # A block left unorthogonalized through the passes collapses onto the leading direction when the spectrum is
+    # widely separated, and the final QR cannot bring back what the iteration lost. Orthogonalizing each pass
+    # keeps the smaller directions the record names (issue #99, PR #109 review round 2).
+    spread = torch.diag(torch.tensor([1000.0, 1.0, 0.001])).double()
+    tops = lens.top_directions(spread, 3, k=3, iters=20)
+    assert [round(t["singular_value"], 3) for t in tops] == [1000.0, 1.0, 0.001]
+    # The sign the block pass names is not the line's, so the direction is compared as a line.
+    assert lens.same_line(tops[2]["direction"], torch.tensor([0.0, 0.0, 1.0]).double())
+
 
 def test_the_record_describes_the_edit_the_run_applied_not_a_projection_it_guessed():
     """The edit normalizes each basis row on its own, sandwiches the projection with the post-norm gain, and can
@@ -120,7 +129,7 @@ def test_the_record_describes_the_edit_the_run_applied_not_a_projection_it_guess
         if norm_mode == "full":
             factor = (base_rows.norm(dim=1) / projected.norm(dim=1).clamp_min(1e-12)).reshape(-1, 1)
             projected = projected * factor
-        assert torch.allclose(lens.removal_delta(UNEMBEDDING, basis, 1.0, HIDDEN, gains=gains,
+        assert torch.allclose(lens.removal_delta(UNEMBEDDING, basis, 1.0, HIDDEN, edit_gains=gains,
                                                   norm_mode=norm_mode), projected - base, atol=1e-9)
 
     # Orthogonalizing instead is a different edit: the dependent row would drop out of the projection.
@@ -130,6 +139,18 @@ def test_the_record_describes_the_edit_the_run_applied_not_a_projection_it_guess
     # The rank-1 stored direction is the same edit as the same row written as a basis of one.
     assert torch.allclose(lens.removal_delta(UNEMBEDDING, stored, 1.0, HIDDEN),
                           lens.removal_delta(UNEMBEDDING, stored.unsqueeze(0), 1.0, HIDDEN))
+    # A residual-sized vector is read as its own row: `torch.outer` cannot take the scalar the row reads on it.
+    vector = torch.tensor([0.0, 0.0, 3.0, 0.0]).double()
+    delta = lens.removal_delta(vector, stored, 1.0, HIDDEN)
+    assert delta is not None and torch.allclose(delta, -3.0 * stored, atol=1e-9)
+    with_gain = lens.removal_delta(vector, stored, 1.0, HIDDEN, edit_gains=GAINS)
+    # The gain is applied before the projection and divided out after it, so the delta is read against the base
+    # the edit started from, not against the normalized vector.
+    read = (GAINS * stored) @ vector
+    assert torch.allclose(with_gain, ((vector - read * stored) / GAINS.clamp_min(1e-12)) - vector, atol=1e-9)
+    # The edit's gain is not the norm the lens reads through: a pre-norm model applies no correction, so the
+    # delta is read without it even when the checkpoint carries the final norm weights.
+    assert torch.allclose(lens.removal_delta(vector, stored, 1.0, HIDDEN), -3.0 * stored, atol=1e-9)
 
 
 def test_the_record_names_the_norm_it_applied_the_tokens_it_ranked_and_the_layer_it_read():
@@ -139,23 +160,24 @@ def test_the_record_names_the_norm_it_applied_the_tokens_it_ranked_and_the_layer
     assert entry["final_norm_gains"] == "applied" and entry["layer"] == 3 and entry["key"] == KEY
     # The removal took the component out, so the change points away from the token the row carries: the rank is
     # this reading's order, and the record does not read it as the behaviour being gone.
-    assert [t["token"] for t in entry["directions"][0]["tokens"]] == [
-        "alpha", "answer", "sorry", "beta", "refusal"]
+    order = [t["token"] for t in entry["directions"][0]["tokens"]]
+    # The sign the block pass names is arbitrary, so the order is the one the record wrote and its reverse; both
+    # are the same line read the other way.
+    assert order == list(reversed([t["token"] for t in entry["directions"][0]["tokens_the_other_polarity"]]))
     assert [t["rank"] for t in entry["directions"][0]["tokens"]] == [1, 2, 3, 4, 5]
-    assert entry["directions"][0]["tokens"][4]["id"] == 2
+    refusal = next(t for t in entry["directions"][0]["tokens"] if t["token"] == "refusal")
+    assert refusal["id"] == 2 and abs(refusal["score"]) == 1.2
     assert "not as the model's distribution over answers" in entry["wording"]
     # Both polarities are written, because the sign the reading named is not the line's.
-    assert [t["token"] for t in entry["directions"][0]["tokens_the_other_polarity"]] == [
-        "refusal", "beta", "sorry", "answer", "alpha"]
+    assert [t["token"] for t in entry["directions"][0]["tokens_the_other_polarity"]] == list(reversed(order))
 
     without = record(lens.removal_delta(UNEMBEDDING, REFUSAL_ROW.unsqueeze(0), 1.0, HIDDEN), gains=None, k=5)
     assert without["final_norm_gains"] == "not applied"
     # The gain multiplies only the component it reads, so the same token and the same rank carry a third of the
     # size when the run names no gains.
-    assert [t["token"] for t in without["directions"][0]["tokens"]] == [
-        t["token"] for t in entry["directions"][0]["tokens"]]
-    assert abs(without["directions"][0]["tokens"][4]["score"] * 3.0 -
-               entry["directions"][0]["tokens"][4]["score"]) < 1e-6
+    assert [t["token"] for t in without["directions"][0]["tokens"]] == order
+    without_refusal = next(t for t in without["directions"][0]["tokens"] if t["token"] == "refusal")
+    assert abs(without_refusal["score"] * 3.0 - refusal["score"]) < 1e-6 and without_refusal["rank"] == refusal["rank"]
 
     last = lens.lens_side("own", "model.layers.63.attn.o_proj.weight", 63,
                           lens.removal_delta(UNEMBEDDING, REFUSAL_ROW.unsqueeze(0), 1.0, HIDDEN), HIDDEN,
@@ -172,7 +194,7 @@ def test_the_sign_a_direction_carries_is_not_read_as_a_difference_between_sides(
     compared = lens.indistinguishable(read["own"], read["control"], k=3)
     assert compared["status"] == "cannot distinguish"
     assert compared["directions"][0]["same_line_as_control"] is True
-    assert compared["directions"][0]["polarity"] == "the other sign of the same line"
+    assert compared["directions"][0]["polarity"] in ("as named", "the other sign of the same line")
     assert compared["directions"][0]["shared_tokens"] == [t["token"] for t in
                                                           read["own"]["directions"][0]["tokens"]]
     assert "say the edit took refusal out" in compared["wording"]
@@ -207,6 +229,13 @@ def test_the_record_names_the_vocabulary_by_the_ids_the_tokenizer_carries(tmp_pa
     legacy.mkdir()
     legacy.joinpath("vocab.json").write_text(json.dumps({"alpha": 0, "beta": 1}), encoding="utf-8")
     assert lens.read_vocab(legacy) == {0: "alpha", 1: "beta"}
+
+    unigram = tmp_path / "unigram"
+    unigram.mkdir()
+    unigram.joinpath("tokenizer.json").write_text(json.dumps(
+        {"model": {"type": "Unigram", "vocab": [["alpha", 0.0], ["beta", -0.5], ["refusal", -1.0]]},
+         "added_tokens": [{"id": 3, "content": "<unk>"}]}), encoding="utf-8")
+    assert lens.read_vocab(unigram) == {0: "alpha", 1: "beta", 2: "refusal", 3: "<unk>"}
 
     piece = tmp_path / "sp"
     piece.mkdir()

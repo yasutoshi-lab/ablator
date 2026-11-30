@@ -22,6 +22,8 @@ from typing import Any
 
 import torch
 
+from ablator.edit.weights import project_out_rows
+
 TOP_K = 10
 # The block a randomized SVD reads: k directions plus the columns the iteration oversamples, so the top k are
 # reached without restarting the power iteration once per direction (issue #99, PR #109 review round 1).
@@ -87,7 +89,12 @@ def read_vocab(tokenizer_dir: str | Path) -> dict[int, str]:
     tokenizer_json = d / "tokenizer.json"
     if tokenizer_json.exists():
         data = json.loads(tokenizer_json.read_text(encoding="utf-8"))
-        vocab = {int(id): token for token, id in (data.get("model", {}).get("vocab") or {}).items()}
+        model_vocab = data.get("model", {}).get("vocab") or {}
+        # A Unigram model writes its vocabulary as [token, score] pairs, so the id is the position in the list.
+        if isinstance(model_vocab, list):
+            vocab = {position: token for position, (token, _score) in enumerate(model_vocab)}
+        else:
+            vocab = {int(id): token for token, id in model_vocab.items()}
         for added in data.get("added_tokens") or []:
             vocab[int(added["id"])] = added["content"]
         return vocab
@@ -122,28 +129,35 @@ def normalized_rows(basis: torch.Tensor) -> torch.Tensor:
 
 
 def removal_delta(base: torch.Tensor, basis: torch.Tensor, alpha: float, hidden: int,
-                  gains: torch.Tensor | None = None, norm_mode: str = "none") -> torch.Tensor | None:
+                  edit_gains: torch.Tensor | None = None, norm_mode: str = "none") -> torch.Tensor | None:
     """The delta the edit writes on a matrix read with the residual axis as dim 0 (issue #99, #66).
 
     This is the math `apply_edit` applies: the rows are normalized on their own, the projection is sandwiched by
     the post-norm gain when the architecture has one, `pre` normalizes the base rows first, and `full` rescales
-    the rows back to their base norms. Orthogonalizing the basis instead is a different edit: a dependent row is
-    not a second direction there, and the record has to describe the edit the run applied, not a projection it
-    guessed.
+    the rows back to their base norms. The gain here is the one the **edit** applied for this sublayer, which is
+    not the norm the lens reads tokens through: a pre-norm model applies no correction to the edit, and a
+    post-norm model corrects at the sublayer's own norm. Reading the delta with the final norm's weights
+    reconstructs a different edit (issue #99, PR #109 review round 2). Orthogonalizing the basis instead is a
+    different edit: a dependent row is not a second direction there.
     """
     a = oriented(base, hidden)
     if a is None:
         return None
     rows = normalized_rows(basis)
-    gain = gains.double() if gains is not None else None
+    gain = edit_gains.double() if edit_gains is not None else None
+    if a.dim() == 1:
+        # A residual-sized vector is one row: `torch.outer` cannot take the scalar the row reads on it, so the
+        # projection is read on the vector itself (issue #99, PR #109 review round 2).
+        base_rows = a / a.norm().clamp_min(1e-12) if norm_mode == "pre" else a
+        read = (gain * rows[0]) @ base_rows if gain is not None else rows[0] @ base_rows
+        projected = base_rows - alpha * read * rows[0]
+        if gain is not None:
+            projected = projected / gain.clamp_min(1e-12)
+        if norm_mode == "full":
+            projected = projected * (float(base_rows.norm()) / max(float(projected.norm()), 1e-12))
+        return projected - a
     base_rows = a / a.norm(dim=1, keepdim=True).clamp_min(1e-12) if norm_mode == "pre" else a
-    if rows.shape[0] == 1:
-        row = rows[0]
-        left = row / gain.clamp_min(1e-12) if gain is not None else row
-        read = (gain * row) @ base_rows if gain is not None else row @ base_rows
-        projected = base_rows - alpha * torch.outer(left, read)
-    else:
-        projected = base_rows - alpha * (rows.T @ (rows @ base_rows))
+    projected = project_out_rows(base_rows, rows, alpha, gain)
     if norm_mode == "full":
         factor = (base_rows.norm(dim=1) / projected.norm(dim=1).clamp_min(1e-12)).reshape(-1, 1)
         projected = projected * factor
@@ -173,9 +187,12 @@ def top_directions(matrix: torch.Tensor, hidden: int, k: int = TOP_K, iters: int
     block = min(k + OVERSAMPLE, n)
     generator = torch.Generator().manual_seed(seed)
     q = a @ torch.randn(n, block, generator=generator, dtype=torch.float64)
-    for _ in range(iters):
-        q = a @ (a.T @ q)
+    # The block is orthogonalized between passes: columns left alone collapse onto the leading direction on a
+    # delta whose spectrum is widely separated, and the final QR cannot bring back what the iteration lost
+    # (issue #99, PR #109 review round 2).
     q, _ = torch.linalg.qr(q)
+    for _ in range(iters):
+        q, _ = torch.linalg.qr(a @ (a.T @ q))
     left, values, _ = torch.linalg.svd(q.T @ a, full_matrices=False)
     out: list[dict[str, Any]] = []
     for position in range(min(k, len(values))):

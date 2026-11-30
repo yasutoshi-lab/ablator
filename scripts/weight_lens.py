@@ -150,7 +150,8 @@ def build_record(args) -> dict:
         if name == "own":
             if args.basis is None:
                 raise SystemExit("the record needs --basis to name the directions its own edit used")
-            delta = lens.removal_delta(base_t, read_basis(args.basis), args.alpha, hidden, gains=gains,
+            edit_gain = None if args.edit_gain in (None, "none") else read_key(base_dir, args.edit_gain)
+            delta = lens.removal_delta(base_t, read_basis(args.basis), args.alpha, hidden, edit_gains=edit_gain,
                                        norm_mode=args.norm_mode)
             if delta is None:
                 causes[name] = f"{key} carries no residual axis, so the edit's delta cannot be oriented on it"
@@ -179,6 +180,9 @@ def build_record(args) -> dict:
 
     record = {"model": args.model, "key": key, "layer": layer, "num_layers": args.num_layers,
              "norm_mode": args.norm_mode,
+             "edit_gain_key": None if args.edit_gain in (None, "none") else args.edit_gain,
+             "edit_gain": "the norm the edit corrected at" if args.edit_gain not in (None, "none")
+             else "no gain: the edit applied no post-norm correction on this model",
              "top_k": args.top_k, "hidden": hidden, "unembedding_key": unembedding_key,
              "final_norm_key": norm_key, "tokenizer": args.tokenizer,
              "reading": "the same base tensor, the same final norm and the same unembedding for every side",
@@ -208,6 +212,11 @@ def main() -> None:
                         help="apply the post_feedforward_layernorm of the layer the delta was read at instead of "
                              "the final norm, so a middle layer is read through the norm the model applies there "
                              "(issue #66, #99)")
+    parser.add_argument("--edit-gain", default="none",
+                        help="the norm weight the edit applied for this sublayer, e.g. "
+                             "model.layers.38.mlp.post_feedforward_layernorm.weight. The edit's gain is not the "
+                             "norm the lens reads tokens through: a pre-norm model applies no correction to the "
+                             "edit, so `none` reads the delta the edit wrote (issue #99, PR #109 review round 2)")
     parser.add_argument("--norm-mode", choices=("none", "pre", "full"), default="none",
                         help="the normalization the edit applied, so the record reads the delta the edit wrote "
                              "instead of a plain projection of the basis span (issue #99, PR #109 review round 1)")
