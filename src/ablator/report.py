@@ -191,8 +191,11 @@ def _behavioural_reading(manifest: dict, evals: dict, arm_name: str | None,
     edits_before = [event for event in events[:writer_position] if event.get("event") == "edit"]
     # A failed write does not produce the artifact a later evaluation reads: an older successful write remains, so
     # producer candidates are filtered to the writes the event says succeeded (issue #70, PR #95 review round 8).
-    artifacts_before = [event for event in events[:writer_position] if event.get("event") in ("save", "export")
-                        and event.get("status") == "ok"]
+    # A failed write after the last successful one does not establish that the earlier artifact is intact:
+    # `save_pretrained` can have replaced files before raising, so the provenance becomes uncertain (issue #70,
+    # PR #95 review round 9).
+    writes_before = [event for event in events[:writer_position] if event.get("event") in ("save", "export")]
+    artifacts_before = [event for event in writes_before if event.get("status") == "ok"]
     named_before = sorted({(event.get("details") or {}).get("arm") for event in edits_before} - {None})
     if evaluated is None:
         # An evaluation that named no arm is attributable only when the record held a single edit at the time it
@@ -220,6 +223,10 @@ def _behavioural_reading(manifest: dict, evals: dict, arm_name: str | None,
         # PR #95 review round 3).
         if artifacts_before:
             artifact_event = artifact = artifacts_before[-1]
+            if any(events.index(event) > events.index(artifact) and event.get("status") != "ok"
+                   for event in writes_before):
+                return None, ("a write failed after the last successful write, so the artifact the evaluation "
+                              "read cannot be traced to the edit that produced it")
             producing = [event for event in edits_before if events.index(event) < events.index(artifact)]
             loaded_edit = producing[-1] if producing else None
             weights_arm = (artifact.get("details") or {}).get("arm") or (

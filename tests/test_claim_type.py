@@ -720,14 +720,39 @@ def test_a_failed_write_does_not_produce_the_artifact_the_evaluation_read(tmp_pa
     manifest = init_manifest(run_dir, model="tiny", config="default")
     update(manifest, edit={"arm": "B", "op": "removal"})
     _event(manifest, "edit", "2026-11-30T00:00:00+00:00", arm="A", op="removal")
-    _event(manifest, "save", "2026-11-30T00:05:00+00:00", path="artifacts", sizes={}, empty=[], missing=[])
-    entry = {"time": "2026-11-30T00:08:00+00:00", "event": "save", "status": "error",
-             "details": {"arm": "B", "path": "artifacts", "error": "disk full", "sizes": {}, "empty": [],
-                         "missing": []}}
-    manifest.setdefault("events", []).append(entry)
+    # The failed write comes first, so the later successful write is the producer the record can name.
+    manifest.setdefault("events", []).append({"time": "2026-11-30T00:05:00+00:00", "event": "save",
+                                              "status": "error",
+                                              "details": {"arm": "B", "path": "artifacts", "error": "disk full",
+                                                          "sizes": {}, "empty": [], "missing": []}})
+    _event(manifest, "save", "2026-11-30T00:08:00+00:00", arm="A", path="artifacts", sizes={}, empty=[],
+           missing=[])
     _eval(manifest, run_dir, arm="A", time="2026-11-30T00:20:00+00:00", source="artifact",
           writer_position=4, artifact_arm="A")
     write(run_dir, manifest)
 
     kinds = claim_types(load(run_dir), "A", load_eval_results(run_dir))
     assert kinds["necessity"]["status"] == "measured" and kinds["necessity"]["arm"] == "A"
+
+
+def test_a_failed_overwrite_after_a_successful_write_leaves_the_artifact_uncertain(tmp_path):
+    """A write that fails halfway can have replaced files in a directory that is still loadable. The earlier
+    successful write cannot be read as the producer of what the evaluation then read (issue #70, PR #95 review
+    round 9)."""
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="tiny", config="default")
+    update(manifest, edit={"arm": "A", "op": "removal"})
+    _event(manifest, "edit", "2026-11-30T00:00:00+00:00", arm="A", op="removal")
+    _event(manifest, "save", "2026-11-30T00:05:00+00:00", arm="A", path="artifacts", sizes={}, empty=[],
+           missing=[])
+    manifest.setdefault("events", []).append({"time": "2026-11-30T00:08:00+00:00", "event": "save",
+                                              "status": "error",
+                                              "details": {"arm": "A", "path": "artifacts", "error": "disk full",
+                                                          "sizes": {}, "empty": [], "missing": []}})
+    _eval(manifest, run_dir, arm="A", time="2026-11-30T00:20:00+00:00", source="artifact",
+          writer_position=4, artifact_arm="A")
+    write(run_dir, manifest)
+
+    kinds = claim_types(load(run_dir), "A", load_eval_results(run_dir))
+    assert kinds["necessity"]["status"] == "unmeasured"
+    assert "cannot be traced to the edit that produced it" in kinds["necessity"]["reason"]
