@@ -343,3 +343,37 @@ def test_an_unchanged_one_dimensional_weight_names_no_direction():
     row = delta.delta_reading("model.norm.weight", torch.tensor([0.0, 0.0, 3.0, 0.0]), torch.zeros(4), BASIS,
                               HIDDEN, top_k=2)
     assert row["top_directions"] and abs(row["cosine_with_direction"]) <= 1.0 + 1e-9
+
+
+def test_a_control_read_from_a_checkpoint_is_matched_on_the_dtype_it_carries(tmp_path):
+    """A safetensors control names no ggml type, but its tensor has a dtype. Refusing every checkpoint control
+    would take away a comparison the run already accepted: the control is matched on the dtype its tensor carries
+    (issue #97, PR #110 review round 3)."""
+    base_dir = tmp_path / "base"
+    base_dir.mkdir()
+    norm_key = "model.layers.3.input_layernorm.weight"
+    save_file({norm_key: torch.zeros(4)}, base_dir / "model.safetensors")
+    basis = tmp_path / "basis.safetensors"
+    save_file({"direction": BASIS}, basis)
+
+    level = tmp_path / "level.gguf"
+    write_gguf(level, [("blk.3.attn_norm.weight", [4], 0, np.float32([0.2, 0.4, 0.6, 0.8]).tobytes())], {})
+
+    control = tmp_path / "control"
+    control.mkdir()
+    save_file({norm_key: torch.zeros(4) + 0.25}, control / "model.safetensors")
+    args = argparse.Namespace(model="m", base=str(base_dir), basis=str(basis), artifact=None, gguf=[str(level)],
+                              control=[f"F32={control / 'model.safetensors'}"], top_k=2)
+    record = build_record(args)
+    row = record["rows"][0]
+    assert row["format"] == "F32" and row["control"]["kind"] == "control"
+    assert row["control"]["rms"] == 0.25
+
+    # A control carrying another dtype is not the same error to separate.
+    half = tmp_path / "half"
+    half.mkdir()
+    save_file({norm_key: (torch.zeros(4) + 0.25).half()}, half / "model.safetensors")
+    args.control = [f"F32={half / 'model.safetensors'}"]
+    record = build_record(args)
+    assert record["rows"][0]["control"]["status"] == "cannot be read"
+    assert "not the same error to separate" in record["rows"][0]["control"]["reason"]

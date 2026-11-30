@@ -31,6 +31,9 @@ from ablator.extract import delta
 from scripts.huihui_delta import snapshot_dir, weight_map
 
 CONTROL_UNMEASURED = "unmeasured"
+# The format names the record uses for a control read from a checkpoint, so a safetensors control is matched on the
+# dtype its tensor carries (issue #97, PR #110 review round 3).
+DTYPE_NAMES = {torch.float32: "F32", torch.float16: "F16", torch.bfloat16: "BF16"}
 CONTROL_REASON = ("the run read no control on the same base through the same format, so the record cannot tell "
                   "the error the format adds from the part the edit contributed (issue #97, #50)")
 
@@ -78,16 +81,38 @@ class Checkpoint:
 
     def type_of(self, key: str) -> str | None:
         """The format the file carries for a key, so a control is checked against the row it is put beside
-        (issue #97, PR #110 review round 2)."""
+        (issue #97, PR #110 review rounds 2 and 3).
+
+        A safetensors control names no ggml type, but its tensor has a dtype: a control that carries the same
+        dtype as the row reads is the same error to separate, so it is not refused for being a checkpoint.
+        """
         if self.gguf is None:
-            return None
+            tensor = self.get_raw(key)
+            return DTYPE_NAMES.get(tensor.dtype) if tensor is not None else None
         for info in self.gguf["tensors"]:
             if delta.hf_key(info["name"]) == key:
                 return info["type"]
         return None
 
+    def get_raw(self, key: str) -> torch.Tensor | None:
+        """One tensor as the file stores it, without widening it: the dtype the file carries is what a control is
+        matched on (issue #97, PR #110 review round 3)."""
+        if self.gguf is not None:
+            return self._gguf_tensor(key)
+        file = self.map.get(key) if self.map is not None else self.path.name
+        if self.map is not None and file is None:
+            return None
+        with safe_open(self.dir / file, framework="pt") as f:
+            if key not in f.keys():  # noqa: SIM118
+                return None
+            return f.get_tensor(key)
+
     def get(self, key: str) -> torch.Tensor | None:
-        """One tensor, read as the file stores it (issue #97, PR #110 review round 2)."""
+        """One tensor as float64, read for a comparison (issue #97, PR #110 review round 2)."""
+        tensor = self.get_raw(key)
+        return tensor.double() if tensor is not None else None
+
+    def _gguf_tensor(self, key: str) -> torch.Tensor | None:
         if self.gguf is not None:
             for info in self.gguf["tensors"]:
                 if delta.hf_key(info["name"]) != key:
@@ -97,7 +122,7 @@ class Checkpoint:
                     return None
                 start = self.gguf["data_start"] + info["offset"]
                 block = self.data[start:start + size]
-                return torch.from_numpy(delta.dequantize(block, info["type"], info["dims"])).double().reshape(
+                return torch.from_numpy(delta.dequantize(block, info["type"], info["dims"])).reshape(
                     delta.hf_shape(info["dims"]))
             return None
         if self.map is not None:
