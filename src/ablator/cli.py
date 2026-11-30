@@ -1393,7 +1393,9 @@ def cmd_export(args: argparse.Namespace) -> int:
         # The export applies the whole stored direction in one pass, so it does not reproduce an edit that ran on
         # a narrower rank or on a slice of the basis. An artifact written that way is not the weights the report's
         # edit describes (issue #70, PR #95 review round 4).
-        stored_rows = direction.shape[0]
+        # A one-dimensional direction is a single row: its first axis is the hidden size, not a count of basis
+        # rows, so a rank-one edit is reproduced by applying it (issue #70, PR #95 review round 5).
+        stored_rows = direction.shape[0] if direction.dim() == 2 else 1
         recorded_rows = edit_cfg.get("energy_at_choice_rows")
         reproduced = edit_cfg.get("rank") in (None, stored_rows) and recorded_rows in (None,
                                                                                        list(range(stored_rows)))

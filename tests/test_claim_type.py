@@ -648,3 +648,21 @@ def test_a_legacy_export_event_that_cannot_say_what_it_applied_is_unattributable
     kinds = claim_types(load(run_dir), "ours", load_eval_results(run_dir))
     assert kinds["necessity"]["status"] == "unmeasured"
     assert "does not say whether it reproduced the edit" in kinds["necessity"]["reason"]
+
+
+def test_a_one_dimensional_direction_counts_as_one_row(tmp_path):
+    """A rank-one weight has one direction row, and its first axis is the hidden size. The export applying that
+    direction reproduces the edit, so a later evaluation of its artifact is attributable (issue #70, PR #95
+    review round 5)."""
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="tiny", config="default")
+    update(manifest, edit={"arm": "ours", "op": "removal", "rank": 1})
+    _event(manifest, "edit", "2026-11-30T00:00:00+00:00", arm="ours", op="removal", rank=1)
+    _event(manifest, "export", "2026-11-30T00:05:00+00:00", arm="ours", path="artifacts", sizes={}, empty=[],
+           missing=[], reproduced_recorded_edit=True, applied_rows=1)
+    _eval(manifest, run_dir, arm="ours", time="2026-11-30T00:20:00+00:00", source="artifact",
+          writer_position=2, artifact_arm="ours")
+    write(run_dir, manifest)
+
+    kinds = claim_types(load(run_dir), "ours", load_eval_results(run_dir))
+    assert kinds["necessity"]["status"] == "measured"
