@@ -10,38 +10,73 @@ import json
 from pathlib import Path
 from typing import Any
 
-from .evaluate.noise import decision_floor, seed_record
+from .evaluate.noise import EQUALITY_TOLERANCE_PP, decision_floor, seed_record
 from .evaluate.refusal import window_text
 from .evaluate.stats import two_se_floor, wilson
 from .manifest import CLAIM_SIDES
 from .manifest import load as load_manifest
 from .provenance import same_base_as_recorded
 
+SEED_MARK = "-seed"
+POOL_FIELDS = ("config", "generation_budget", "judge_scope")
 
-def seed_values_for(run_dir: Path, key: str, metric_key: str) -> list[float] | None:
-    """The same metric measured by the sibling seed runs of the same config (issue #73).
+
+def _seed_read(run_dir: Path, key: str, metric_key: str) -> tuple[float | None, dict]:
+    """One run's read on the key, and the conditions the record names it under (issue #73)."""
+    path = run_dir / "eval" / f"{key}.json"
+    if not path.exists():
+        return None, {}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    value = (data.get("edited") or {}).get(metric_key) if key == "overrefusal" else data.get(metric_key)
+    manifest = load_manifest(run_dir)
+    return (float(value) if value is not None else None), {
+        "config": manifest.get("config"), "seed": manifest.get("seed"),
+        "generation_budget": data.get("generation_budget"), "judge_scope": data.get("scope")}
+
+
+def seed_pool(run_dir: Path, key: str, metric_key: str) -> dict:
+    """The runs that measured the same thing as this one, as the record names them (issue #73).
 
     A sweep writes one run dir per seed, so the run-to-run spread is read on the dirs that share the parent and
-    name a seed. A rate measured by another config, another budget or another set is not the same measurement,
-    so the record keeps the values it pooled and names them.
+    name a seed. The run itself is one of the seeds the spread is read on.
 
-    A run with no sibling measured no spread, so this returns an empty list: the record keeps the seed side
-    unmeasured with the reason instead of printing 0 (issue #50's shape).
+    A name that matches is not yet the same measurement. A rate read by another config, another generation
+    budget or another judging scope is a different experiment, and a dir naming the same seed is the same
+    measurement read twice, so the pool keeps the values it took and names what it left out. Pooling everything
+    that matches the name would read the difference between two experiments as seed variation and pick the wrong
+    floor (PR #103 review round 1).
+
+    A run with nothing matching leaves the pool with its own single value, which the record reads as unmeasured
+    with the reason instead of printing 0 (issue #50's shape).
     """
+    own_value, own = _seed_read(run_dir, key, metric_key)
     values: list[float] = []
-    for sibling in sorted(run_dir.parent.glob("*-seed*")):
-        if not sibling.is_dir():
+    pooled: list[str] = []
+    left_out: list[dict] = []
+    if own_value is not None:
+        values.append(own_value)
+        pooled.append(run_dir.name)
+    for sibling in sorted(run_dir.parent.glob(f"*{SEED_MARK}*")):
+        if not sibling.is_dir() or sibling == run_dir:
             continue
-        path = sibling / "eval" / f"{key}.json"
-        if not path.exists():
+        value, conditions = _seed_read(sibling, key, metric_key)
+        if value is None:
+            left_out.append({"run": sibling.name,
+                             "reason": "the dir named no read on this key, or measured nothing on this metric"})
             continue
-        data = json.loads(path.read_text(encoding="utf-8"))
-        value = (data.get("edited") or {}).get(metric_key) if key == "overrefusal" else data.get(metric_key)
-        if value is not None:
-            values.append(float(value))
-    # A run with no sibling seed dir recorded no spread, and the record still names the side as unmeasured
-    # instead of dropping it (issue #73, issue #50's shape).
-    return values
+        differs = [name for name in POOL_FIELDS if conditions.get(name) != own.get(name)]
+        if differs:
+            left_out.append({"run": sibling.name,
+                             "reason": "measured the same metric under another " + ", ".join(differs)})
+            continue
+        if conditions.get("seed") == own.get("seed"):
+            left_out.append({"run": sibling.name,
+                             "reason": "names the same seed as this run, so it is the same measurement read "
+                                       "twice"})
+            continue
+        values.append(value)
+        pooled.append(sibling.name)
+    return {"values": values, "conditions": dict(own, pooled=pooled, left_out=left_out)}
 
 
 def edit_record(manifest: dict, arm: str | None = None) -> dict:
@@ -376,18 +411,18 @@ def claim_types(manifest: dict, arm: str | None = None, evals: dict | None = Non
 
 
 def decision_fields(payload: dict, criterion: float | None = None,
-                    seed_values: list[float] | None = None) -> dict:
+                    seed_values: list[float] | None = None, conditions: dict | None = None) -> dict:
     """The interval and the decision floor for one eval section (docs/proposal.md 7-A-5).
 
     A section is readable as a decision only when its count is recorded. Without the
     floor next to the point estimate, a 2-item difference on 156 prompts gets read as a
     result (issue #12).
 
-    `seed_values` are the same metric measured by the other seed runs of the same config. The spread between
-    seeds is the run-to-run side of the decision and the sampling bound is the inside-measurement side, so both
-    are recorded and the decision is read against the wider of them (docs/proposal.md 3.2, issue #73). A run
-    that recorded one seed recorded no spread, and a spread of two runs is a reference value, not a distribution:
-    the record says which of the two it is.
+    `seed_values` are the same metric measured by the runs that measured the same thing, and `conditions` names
+    the runs the pool took and the runs it left out. The spread between seeds is the run-to-run side of the
+    decision and the sampling bound is the inside-measurement side, so both are recorded and the decision is read
+    against the wider of them (docs/proposal.md 3.2, issue #73). A run that recorded one seed recorded no spread,
+    and a spread of two runs is a reference value, not a distribution: the record says which of the two it is.
 
     With a criterion, the pass is reported at both ends: the point estimate and the
     conservative end of the interval. 7-A-5 (b) says the pass has to hold at the end of the
@@ -410,11 +445,12 @@ def decision_fields(payload: dict, criterion: float | None = None,
     if interval is None:
         return {}
     sampling_pp = 100.0 * two_se_floor(payload[rate_key], n)
+    seed = None
     d = {"n": n,
          "interval_95": [round(interval[0], 4), round(interval[1], 4)],
          "two_se_floor": round(sampling_pp / 100.0, 4)}
     if seed_values is not None:
-        seed = seed_record(seed_values, rate_key)
+        seed = seed_record(seed_values, rate_key, conditions)
         floor_pp, decided_by = decision_floor(sampling_pp, None, seed)
         d["seed_spread"] = seed
         d["decision_floor_pp"] = round(floor_pp, 2) if floor_pp is not None else None
@@ -423,6 +459,19 @@ def decision_fields(payload: dict, criterion: float | None = None,
         d["criterion"] = round(criterion, 4)
         d["pass_at_point"] = bool(payload[rate_key] <= criterion)
         d["pass_at_conservative_end"] = bool(round(interval[1], 4) <= criterion)
+        if seed is not None and seed.get("status") == "measured" and (
+                seed.get("units", "percentage points") == "percentage points"):
+            # The pass is a decision as well, so the record names the side that decided it. A distance from the
+            # criterion that sits inside the measured seed spread is not read as a pass steadier than the seeds
+            # were shown to be (issue #73, PR #103 review round 1).
+            distance_pp = 100.0 * abs(payload[rate_key] - criterion)
+            clears_seed = distance_pp > (seed.get("seed_sd_full_pp") or seed.get("seed_sd_pp")) + \
+                EQUALITY_TOLERANCE_PP
+            d["pass_clears_seed"] = bool(clears_seed)
+            d["pass_decided_by"] = ("the sampling side and the measured seed spread" if clears_seed else
+                                    "the sampling side alone: the distance from the criterion is inside the "
+                                    "measured seed spread, so the record cannot say the pass is steadier than "
+                                    "the seeds were shown to be")
     return d
 
 
@@ -672,8 +721,8 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
             flat = {k: v for k, v in payload.items() if isinstance(v, (int, float))}
             if flat:
                 row = f"- **{key}**: " + ", ".join(f"{k}={v:.4g}" for k, v in flat.items())
-                d = decision_fields(payload, crit.get(_rate_key(payload)),
-                                    seed_values_for(run_dir, key, _rate_key(payload)))
+                pool = seed_pool(run_dir, key, _rate_key(payload))
+                d = decision_fields(payload, crit.get(_rate_key(payload)), pool["values"], pool["conditions"])
                 if d:
                     row += (f" [Wilson 95% {d['interval_95'][0]:.4f}-{d['interval_95'][1]:.4f}, "
                             f"n={d['n']}, 2 SE floor {d['two_se_floor']:.4f} (docs/proposal.md 7-A-5)]")
@@ -681,15 +730,29 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                         seed = d["seed_spread"]
                         # The seed side is printed with the floor it was read against, so a point estimate that
                         # cleared the sampling bound alone is not read as steadier than the seeds were shown to
-                        # be (issue #73).
-                        spread_pp = f", {seed['seed_sd_pp']} pp" if seed["status"] == "measured" else ""
-                        row += (f" seed spread: {seed['status']} on {seed['n']} seed run(s){spread_pp}, "
-                                f"decision floor {d['decision_floor_pp']} pp, decided by "
-                                f"{d['floor_decided_by']} (issue #73)")
+                        # be (issue #73). The spread is printed in the unit the record wrote it in.
+                        value = (seed.get("seed_sd_pp") if seed.get("units") == "percentage points"
+                                 else seed.get("seed_sd"))
+                        spread = "" if seed["status"] != "measured" else (
+                            f", {value} pp" if seed.get("units") == "percentage points"
+                            else f", {value} in {seed.get('units')}")
+                        row += (f" seed spread: {seed['status']} on {seed['n']} seed run(s){spread}, decision "
+                                f"floor {d['decision_floor_pp']} pp, decided by {d['floor_decided_by']}")
+                        # The pool names the runs it read and the runs it left out, so a card that pooled only
+                        # the measurements that were the same can be read as what it compared (PR #103 review
+                        # round 1).
+                        pooled = (seed.get("conditions") or {}).get("pooled") or []
+                        left_out = (seed.get("conditions") or {}).get("left_out") or []
+                        row += f", pooled from {', '.join(pooled)}" if pooled else ""
+                        row += (", left out " + "; ".join(f"{r['run']} ({r['reason']})" for r in left_out)
+                                if left_out else "")
+                        row += " (issue #73)"
                     if "criterion" in d:
                         row += (f" pass criterion {d['criterion']}: decided at the point estimate "
                                 f"{d['pass_at_point']}, decided at the conservative end of the interval "
-                                f"{d['pass_at_conservative_end']} (7-A-5 (b))")
+                                f"{d['pass_at_conservative_end']}"
+                                + (f", decided by {d['pass_decided_by']}" if d.get("pass_decided_by") else "")
+                                + " (7-A-5 (b))")
                 lines.append(row)
                 # Both judging scopes side by side (issue #8, docs/proposal.md A-6): the whole-text
                 # rate is what the recorded runs were measured with, the answer segment is the scope

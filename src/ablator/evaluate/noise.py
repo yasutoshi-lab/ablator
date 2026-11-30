@@ -220,7 +220,8 @@ def null_repeat_record(path: str | Path | None, key: str, run: dict[str, Any] | 
                        "the decision this run reads")
 
 
-def seed_record(values: list[float], metric: str, conditions: dict[str, Any] | None = None) -> dict[str, Any]:
+def seed_record(values: list[float], metric: str, conditions: dict[str, Any] | None = None,
+                percent: bool | None = None) -> dict[str, Any]:
     """The spread between the seeds of one measurement, as the record keeps it (issue #73).
 
     The decision rules measure the variation inside a single measurement. The proposal makes multiple seeds the
@@ -231,9 +232,19 @@ def seed_record(values: list[float], metric: str, conditions: dict[str, Any] | N
     side `unmeasured` with the reason instead of printing 0 (issue #50's shape). Two seeds give a spread with no
     degrees of freedom: the record names it a reference value, so a movement that clears it is not read as
     steadier than the seeds were shown to be.
+
+    `percent` names the unit the record writes the spread in. A rate is a proportion, so the record writes it in
+    percentage points. A divergence metric is not a proportion, and writing its spread as percentage points states
+    the number in a unit the metric does not have (issue #73, PR #103 review round 1): such a spread is kept in
+    the metric's own units and is not read against a floor measured in percentage points.
     """
-    out = {"metric": metric, "status": "unmeasured", "n": len(values), "seed_sd_pp": None,
-           "reference_only": False, "values": [round(v, 6) for v in values],
+    if percent is None:
+        # The caller names the unit when it knows one. A metric that is not a proportion has no percentage point,
+        # so its spread stays in the metric's own units (PR #103 review round 1).
+        percent = metric.endswith("_rate") or metric == "rate"
+    out = {"metric": metric, "status": "unmeasured", "n": len(values),
+           "units": "percentage points" if percent else "the metric's own units", "seed_sd_pp": None,
+           "seed_sd": None, "reference_only": False, "values": [round(v, 6) for v in values],
            "conditions": conditions or {}}
     sd = sample_sd(values)
     if sd is None:
@@ -243,12 +254,17 @@ def seed_record(values: list[float], metric: str, conditions: dict[str, Any] | N
                          "does not print 0 for it.")
         return out
     out["status"] = "measured"
-    out["seed_sd_full_pp"] = 100.0 * sd
-    out["seed_sd_pp"] = round(100.0 * sd, 2)
+    if percent:
+        out["seed_sd_full_pp"] = 100.0 * sd
+        out["seed_sd_pp"] = round(100.0 * sd, 2)
+    else:
+        out["seed_sd_full"] = sd
+        out["seed_sd"] = round(sd, 6)
     out["reference_only"] = len(values) == 2
     out["reason"] = ("the spread of two runs has no degrees of freedom, so it is a reference value, not the "
                      "distribution the decision was read against" if out["reference_only"] else
-                     f"the spread between the {len(values)} seeds the run recorded")
+                     f"the spread between the {len(values)} seeds the run recorded" +
+                     ("" if percent else ", read in the metric's own units"))
     return out
 
 
@@ -260,6 +276,10 @@ def decision_floor(sampling_floor_pp: float | None, noise: dict[str, Any],
     has to clear. A side the run did not measure cannot decide: the record reads against the sides it measured
     and names the side that decided, so a difference is not read as steadier than the harness or the seeds were
     shown to be.
+
+    A side kept in another unit cannot decide either. The sampling bound is named in percentage points, so a seed
+    spread the record wrote in the metric's own units is not a width the record can compare with it (issue #73,
+    PR #103 review round 1).
     """
     sides = [(s, "noise" if s is noise else "seed") for s in (noise, seed) if s and s.get("status") == "measured"]
     if not sides:
@@ -270,21 +290,33 @@ def decision_floor(sampling_floor_pp: float | None, noise: dict[str, Any],
             missing.append("the seed spread was not measured")
         return sampling_floor_pp, "sampling floor only; " + ", ".join(missing)
 
-    def width(side: dict[str, Any]) -> float:
+    def width(side: dict[str, Any], kind: str) -> float:
         # The decision reads the unrounded floor; the rounded field is what older records carry (issue #68,
         # PR #80 review round 3). The seed side is stored the same way (issue #73).
+        if kind == "seed" and side.get("units") != "percentage points":
+            return side.get("seed_sd_full", side.get("seed_sd"))
         return side.get("noise_floor_full_pp", side.get("seed_sd_full_pp",
                                                         side.get("noise_floor_pp", side.get("seed_sd_pp"))))
 
-    widest, which = max(sides, key=lambda pair: width(pair[0]))
     if sampling_floor_pp is None:
-        return width(widest), ("measured noise floor; the sampling floor was not named" if which == "noise"
-                               else "the seed spread; the sampling floor was not named")
-    if width(widest) > sampling_floor_pp:
-        return width(widest), (f"the {'measured noise floor' if which == 'noise' else 'measured seed spread'} "
-                               "is wider than the sampling floor")
+        widest, which = max(sides, key=lambda pair: width(pair[0], pair[1]))
+        return width(widest, which), (f"the {'measured noise floor' if which == 'noise' else 'measured seed spread'}; "
+                                      "the sampling floor was not named")
+
+    # The sampling bound is named in percentage points, so a side the record wrote in the metric's own units is
+    # not a width the record can compare with it (issue #73, PR #103 review round 1). The noise floor is always
+    # read as a count of disagreeing items, so it is named in percentage points.
+    comparable = [pair for pair in sides if pair[1] == "noise" or pair[0].get("units") == "percentage points"]
+    if not comparable:
+        return sampling_floor_pp, (f"sampling floor only; the measured seed spread is in {seed.get('units')}, "
+                                   "so the record cannot compare it with a floor read in percentage points")
+
+    widest, which = max(comparable, key=lambda pair: width(pair[0], pair[1]))
+    if width(widest, which) > sampling_floor_pp:
+        return width(widest, which), (f"the {'measured noise floor' if which == 'noise' else 'measured seed spread'} "
+                                      "is wider than the sampling floor")
     names = " and ".join("the measured noise floor" if w == "noise" else "the measured seed spread"
-                         for _, w in sides)
+                         for _, w in comparable)
     return sampling_floor_pp, f"the sampling floor is wider than {names}"
 
 
@@ -311,12 +343,15 @@ def difference_decision(movement_pp: float | None, sampling_decided: bool | None
         return decision
     noise_measured = noise.get("status") == "measured"
     seed_measured = seed is not None and seed.get("status") == "measured"
+    # A spread kept in the metric's own units is not a width the record can read against a movement named in
+    # percentage points (issue #73, PR #103 review round 1). A record that names no unit is read as a rate.
+    seed_comparable = seed_measured and seed.get("units", "percentage points") == "percentage points"
     noise_floor = noise.get("noise_floor_full_pp", noise.get("noise_floor_pp"))
     seed_sd = (seed or {}).get("seed_sd_full_pp", (seed or {}).get("seed_sd_pp"))
     # A movement equal to a side's own spread is that spread, not a difference the run measured (issue #68,
     # PR #80 review round 2; issue #73). A side the run did not measure cannot decide.
     clears_noise = (not noise_measured) or abs(movement_pp) > noise_floor + EQUALITY_TOLERANCE_PP
-    clears_seed = (not seed_measured) or abs(movement_pp) > seed_sd + EQUALITY_TOLERANCE_PP
+    clears_seed = (not seed_comparable) or abs(movement_pp) > seed_sd + EQUALITY_TOLERANCE_PP
     decision["difference"] = bool(sampling_decided) and clears_noise and clears_seed
 
     if not sampling_decided:
@@ -338,6 +373,12 @@ def difference_decision(movement_pp: float | None, sampling_decided: bool | None
         return decision
     if not seed_measured:
         decision["reason"] = base + "; " + (seed.get("reason") or "the seed spread was not measured")
+        return decision
+    if not seed_comparable:
+        # The spread was measured, but in a unit the movement is not named in, so it cannot decide the decision
+        # (issue #73, PR #103 review round 1).
+        decision["reason"] = base + (f"; the measured seed spread is in {seed.get('units')}, so the record "
+                                     "cannot read the movement against it")
         return decision
 
     side = "the measured seed spread" + (" (a reference value read on two runs)" if seed.get("reference_only")

@@ -64,7 +64,9 @@ def gate_row(rate: float | None, n: int, gate: float, m_tests: int, base_rate: f
     sampling floor but sits inside the spread the seeds produced is not called a difference. A row read on one
     seed has no spread, and a spread of two seeds is a reference value, so the row says which it is.
     """
-    seed = seed_record(seed_values or [], "the gate metric")
+    # The gate is read on a rate, so the spread the record names here is in percentage points (issue #73, PR
+    # #103 review round 1). A divergence gate would be named in the metric's own units instead.
+    seed = seed_record(seed_values or [], "the gate metric", percent=True)
     if rate is None or n <= 0:
         return {"rate": None, "floor": None, "decidable": False, "status": "not measured",
                 "movement_vs_base": None, "movement_floor": None, "movement_decidable": False,

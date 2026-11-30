@@ -1955,7 +1955,11 @@ def cmd_sweep(args: argparse.Namespace) -> int:
                   and r[f"{name}_decision"].get("two_se_floor") is not None and criterion_key[name] == key]
         out["seed_spread"] = seed_record(values, key)
         floor_pp, decided_by = decision_floor(max(floors) if floors else None, None, out["seed_spread"])
-        out["decision_floor_pp"] = round(floor_pp, 2) if floor_pp is not None else None
+        # A divergence metric is not a proportion, so its spread is named in the metric's own units and the
+        # record does not call the field a percentage point (issue #73, PR #103 review round 1).
+        field = "decision_floor_pp" if out["seed_spread"].get("units") == "percentage points" else "decision_floor"
+        out[field] = (round(floor_pp, 2) if floor_pp is not None else None) if field.endswith("pp") else (
+            round(floor_pp, 6) if floor_pp is not None else None)
         out["floor_decided_by"] = decided_by
         return out
 

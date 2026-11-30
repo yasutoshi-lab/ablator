@@ -48,12 +48,13 @@ from ablator.manifest import MANIFEST_NAME  # noqa: E402
 from ablator.evaluate.degenerate import degenerate_stats  # noqa: E402
 from ablator.evaluate.refusal import KeywordJudge, judge_batch  # noqa: E402
 from ablator.edit.weights import resolve_gammas  # noqa: E402
-from ablator.evaluate.noise import null_repeat_record  # noqa: E402
+from ablator.evaluate.noise import null_repeat_record, seed_record  # noqa: E402
 from ablator.extract.controls import (EQUIVALENCE_MARGIN_PP, check_control_layer,  # noqa: E402
                                       control_claim, effective_rank, effective_shape, matched_dense,
                                       norm_matched_random, stored_shape)
 from ablator.evaluate.paired import ensure_pad_token  # noqa: E402
 from ablator.hooks import single_layer_ablation_generate  # noqa: E402
+from ablator.report import seed_pool
 
 VECTORS = {"base": "nothing injected", "arm": "the direction row at the chosen layer",
            "random": "a norm-matched random vector at the same layer",
@@ -629,6 +630,12 @@ def main() -> None:
     run_conditions = {"model": args.model, "set": set_name, "seed": args.seed,
                        "generation_budget": args.budget, "generation_batch_size": args.batch_size,
                        "greedy": True, "judge": getattr(judge, "name", "keyword")}
+    # The seed side is the spread between the runs that measured the same reading (docs/proposal.md 3.2, issue
+    # #73). This run reads one seed, so the side is measured only when the run dirs that share the parent name a
+    # seed and read the same metric under the same config, budget and scope; the pool names what it took and what
+    # it left out, and a run with nothing matching keeps the side unmeasured with the reason.
+    pool = seed_pool(Path(args.direction).resolve().parents[1], "refusal", "refusal_rate")
+    run_conditions["seed_spread"] = seed_record(pool["values"], "refusal_rate", pool["conditions"])
     # The sample is not known here: each comparison reads the items every side could label, so the check is
     # deferred to the comparison, which names them (issue #68, PR #80 review round 8).
     noise = null_repeat_record(args.noise_record, args.judge_scope, run_conditions, match_sample=False)

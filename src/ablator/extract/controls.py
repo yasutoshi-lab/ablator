@@ -419,9 +419,21 @@ def _compare(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: f
     noise_floor = entry["noise_floor_full_pp"]
     entry["noise_floor_pp"] = round(noise_floor, 2) if noise_floor is not None else None
     # The run-to-run side is the spread between the seeds of the same reading, not a wider item count (issue
-    # #73). A comparison reads it only when the run named the seeds it measured the spread on.
-    entry["seed_spread"] = (run or {}).get("seed_spread")
+    # #73). A comparison reads it only when the run named the seeds it measured the spread on. The pool names one
+    # side's measurement, so a comparison that does not read that side cannot take the pool as its own, and a
+    # spread written in the metric's own units cannot be read against a movement named in percentage points
+    # (issue #73, PR #103 review round 1).
+    seed = (run or {}).get("seed_spread")
+    if seed is not None and "arm" not in (left.get("name"), right.get("name")):
+        entry["seed_spread"] = dict(seed, status="unmeasured",
+                                    reason="the run pooled the arm's measurement across seeds, so this "
+                                           "comparison's seed side was not measured")
+    else:
+        entry["seed_spread"] = seed
     entry["seed_sd_pp"] = (entry["seed_spread"] or {}).get("seed_sd_pp")
+    entry["seed_sd"] = (entry["seed_spread"] or {}).get("seed_sd")
+    seed_comparable = bool(entry["seed_spread"]) and entry["seed_spread"].get("status") == "measured" and (
+        entry["seed_spread"].get("units", "percentage points") == "percentage points")
     decision, which = decision_floor(floor, noise, entry["seed_spread"])
     entry["decision_floor_full_pp"] = decision
     entry["decision_floor_pp"] = round(decision, 2) if decision is not None else None
@@ -437,8 +449,9 @@ def _compare(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: f
     # The sampling side decides at its boundary; the noise side has to be exceeded, since a movement equal to
     # the difference the harness produced on its own is that difference and not a measurement (issue #68,
     # PR #80 review round 2).
-    clears_seed = entry["seed_spread"] is None or entry["seed_spread"].get("status") != "measured" or (
-        abs(movement) > entry["seed_spread"].get("seed_sd_full_pp", entry["seed_sd_pp"]) + EQUALITY_TOLERANCE_PP)
+    clears_seed = (not seed_comparable) or (
+        abs(movement) > (entry["seed_spread"].get("seed_sd_full_pp") or entry["seed_spread"].get("seed_sd_pp"))
+        + EQUALITY_TOLERANCE_PP)
     entry["decidable"] = bool(movement) and abs(movement) >= floor and (
             noise.get("status") != "measured" or abs(movement) > noise_floor + EQUALITY_TOLERANCE_PP) and (
             clears_seed)
@@ -449,6 +462,9 @@ def _compare(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: f
         if entry["seed_spread"].get("status") != "measured":
             # An unmeasured side cannot be named as a side the movement cleared (issue #73, issue #50's shape).
             entry["reason"] += "; " + (entry["seed_spread"].get("reason") or "the seed spread was not measured")
+        elif not seed_comparable:
+            entry["reason"] += (f"; the measured seed spread is in {entry['seed_spread'].get('units')}, so the "
+                                "record cannot read the movement against it")
         elif not clears_seed:
             entry["reason"] += ", but not the measured seed spread"
         elif entry["decidable"]:

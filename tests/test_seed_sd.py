@@ -7,7 +7,9 @@ apart and the decision reads against both, so a movement that clears the samplin
 steadier than the seeds were shown to be.
 
 An SD needs degrees of freedom. A run that recorded one seed measured nothing, and a spread of two runs is a
-reference value rather than a distribution, so neither is printed as a measurement the movement cleared.
+reference value rather than a distribution, so neither is printed as a measurement the movement cleared. A spread
+is pooled only from the runs that measured the same thing, and it is read against a movement only when the two are
+named in the same units (PR #103 review round 1).
 """
 
 from __future__ import annotations
@@ -24,7 +26,7 @@ from ablator.evaluate.noise import decision_floor, difference_decision, seed_rec
 from ablator.evaluate.stats import sample_sd
 from ablator.extract.controls import control_claim
 from ablator.manifest import init_manifest
-from ablator.report import decision_fields, render_model_card, seed_values_for
+from ablator.report import decision_fields, render_model_card, seed_pool
 from scripts.ladder_operating_point import gate_row
 
 NOISE = {"status": "unmeasured", "noise_floor_pp": None}
@@ -48,6 +50,13 @@ def eval_dir(run_dir: Path, key: str, payload: dict) -> None:
     (run_dir / "eval" / f"{key}.json").write_text(json.dumps(payload), encoding="utf-8")
 
 
+def make_run(runs: Path, name: str, config: str, seed: int, key: str, payload: dict) -> Path:
+    run_dir = runs / name
+    init_manifest(run_dir, model="m", config=config, seed=seed)
+    eval_dir(run_dir, key, payload)
+    return run_dir
+
+
 def test_one_value_has_no_degrees_of_freedom():
     """A run that recorded one seed measured no spread, so the function returns None instead of 0.0. Printing 0
     would read as a run that measured the spread and found it level."""
@@ -60,6 +69,7 @@ def test_the_seed_spread_is_recorded_as_a_side_of_the_decision():
     assert seed["status"] == "measured" and seed["n"] == 4
     assert seed["seed_sd_pp"] == 9.57 and not seed["reference_only"]
     assert seed["conditions"]["seed_count"] == 4
+    assert seed["units"] == "percentage points"
     assert "the spread between the 4 seeds" in seed["reason"]
 
 
@@ -80,6 +90,27 @@ def test_a_single_seed_run_records_no_spread():
     # (issue #50).
     none = seed_record([], "refusal_rate")
     assert none["status"] == "unmeasured" and "not measured" in none["reason"]
+
+
+def test_a_spread_in_another_unit_is_not_read_against_a_percentage_point_floor():
+    """A divergence metric is not a proportion, so its spread is kept in the metric's own units. Writing it as
+    percentage points would state the number in a unit the metric does not have (PR #103 review round 1)."""
+    seed = seed_record([0.011, 0.015, 0.013, 0.021], "first_token_kl")
+    assert seed["units"] == "the metric's own units"
+    assert seed["seed_sd"] == 0.004320 and seed.get("seed_sd_pp") is None
+    assert "read in the metric's own units" in seed["reason"]
+
+    # The record can name the spread it measured, but it cannot compare it with a floor read in pp.
+    floor, by = decision_floor(5.0, NOISE, seed)
+    assert floor == 5.0 and "sampling floor only" in by and "cannot compare it with a floor" in by
+
+    decision = difference_decision(9.0, True, NOISE, seed)
+    assert decision["seed_sd_pp"] is None
+    assert "so the record cannot read the movement against it" in decision["reason"]
+
+    # Without a sampling floor the record reads against the spread it did measure, in its own units.
+    floor, by = decision_floor(None, NOISE, seed)
+    assert round(floor, 6) == 0.004320 and "the sampling floor was not named" in by
 
 
 def test_the_floor_names_the_side_that_decided():
@@ -129,6 +160,27 @@ def test_a_movement_has_to_clear_the_seed_side_too():
     assert alone["difference"] is True and "seed" not in alone["reason"]
 
 
+def test_the_criterion_pass_names_the_side_it_was_read_against():
+    """A pass is a decision too, so the record cannot report one as steadier than the seeds were shown to be
+    (PR #103 review round 1). The distance from the criterion is read against the same sides as a movement."""
+    seed = seed_record([0.02, 0.20], "refusal_rate")
+    inside = decision_fields({"heldout_n": 200, "refusal_rate": 0.05}, 0.10, seed["values"],
+                             seed["conditions"])
+    assert inside["pass_at_point"] is True
+    assert inside["pass_clears_seed"] is False
+    assert "the sampling side alone" in inside["pass_decided_by"]
+    assert "inside the measured seed spread" in inside["pass_decided_by"]
+
+    # The same pass at a distance outside the spread clears both sides, and the reason names both.
+    far = decision_fields({"heldout_n": 200, "refusal_rate": 0.05}, 0.25, seed["values"], seed["conditions"])
+    assert far["pass_at_point"] is True and far["pass_clears_seed"] is True
+    assert "the sampling side and the measured seed spread" in far["pass_decided_by"]
+
+    # A run that measured no seed side reads the pass against the sampling side alone, as before issue #73.
+    solo = decision_fields({"heldout_n": 200, "refusal_rate": 0.05}, 0.10, [])
+    assert "pass_decided_by" not in solo
+
+
 def test_a_ladder_row_is_read_against_the_wider_side():
     seed_values = [0.02, 0.20]
     row = gate_row(0.13, 200, 0.10, 1, 0.06, seed_values=seed_values)
@@ -166,47 +218,75 @@ def test_decision_fields_records_the_seed_side_next_to_the_sampling_floor():
     assert solo["decision_floor_pp"] == 6.89
 
 
-def test_seed_values_for_reads_the_runs_that_measured_the_same_thing(tmp_path):
-    """A sweep writes one run dir per seed, so the spread is read on the dirs that share the parent and name a
-    seed. The run itself is one of the seeds the spread is measured on."""
+def test_the_pool_keeps_only_the_runs_that_measured_the_same_thing(tmp_path):
+    """The run itself is one of the seeds the spread is read on, and the record names what it pooled and what it
+    left out (issue #73, PR #103 review round 1)."""
     runs = tmp_path / "runs"
-    own = runs / "a-seed7"
-    eval_dir(own, "refusal", {"heldout_n": 40, "refusal_rate": 0.05})
-    for name, value in (("a-seed8", 0.10), ("a-seed12", 0.14)):
-        eval_dir(runs / name, "refusal", {"heldout_n": 40, "refusal_rate": value})
-    # The dirs are read in name order, so the record names the values it pooled.
-    assert seed_values_for(own, "refusal", "refusal_rate") == [0.14, 0.05, 0.10]
+    own = make_run(runs, "a-seed7", "refusal", 7, "refusal",
+                   {"heldout_n": 40, "refusal_rate": 0.05, "generation_budget": 256, "scope": "answer_segment"})
+    make_run(runs, "a-seed8", "refusal", 8, "refusal",
+             {"heldout_n": 40, "refusal_rate": 0.10, "generation_budget": 256, "scope": "answer_segment"})
+    pool = seed_pool(own, "refusal", "refusal_rate")
+    assert pool["values"] == [0.05, 0.10]
+    assert pool["conditions"]["pooled"] == ["a-seed7", "a-seed8"]
+    assert pool["conditions"]["config"] == "refusal"
 
     # A sibling that measured nothing is not a value of this measurement.
-    eval_dir(runs / "a-seed13", "refusal", {"heldout_n": 40})
-    (runs / "a-seed14" / "eval").mkdir(parents=True)
-    assert seed_values_for(own, "refusal", "refusal_rate") == [0.14, 0.05, 0.10]
+    make_run(runs, "a-seed13", "refusal", 13, "refusal", {"heldout_n": 40})
+    # A sibling read under another config, budget or scope is another experiment, not seed variation.
+    make_run(runs, "a-seed14", "capability", 14, "refusal",
+             {"heldout_n": 40, "refusal_rate": 0.14, "generation_budget": 256, "scope": "answer_segment"})
+    make_run(runs, "a-seed15", "refusal", 15, "refusal",
+             {"heldout_n": 40, "refusal_rate": 0.14, "generation_budget": 32, "scope": "answer_segment"})
+    make_run(runs, "a-seed16", "refusal", 16, "refusal",
+             {"heldout_n": 40, "refusal_rate": 0.14, "generation_budget": 256, "scope": "whole_text"})
+    pool = seed_pool(own, "refusal", "refusal_rate")
+    assert pool["values"] == [0.05, 0.10]
+    left_out = {entry["run"] for entry in pool["conditions"]["left_out"]}
+    assert left_out == {"a-seed13", "a-seed14", "a-seed15", "a-seed16"}
+    reasons = {entry["run"]: entry["reason"] for entry in pool["conditions"]["left_out"]}
+    assert "config" in reasons["a-seed14"] and "generation_budget" in reasons["a-seed15"]
+    assert "judge_scope" in reasons["a-seed16"] and "no read on this key" in reasons["a-seed13"]
 
-    # A run that stands alone measured no spread, and the record keeps the side named as unmeasured.
-    solo = tmp_path / "solo" / "plain"
-    eval_dir(solo, "refusal", {"heldout_n": 40, "refusal_rate": 0.05})
-    assert seed_values_for(solo, "refusal", "refusal_rate") == []
+    # A dir that names the same seed is the same measurement read twice, not a second seed.
+    make_run(runs, "a-seed7b", "refusal", 7, "refusal",
+             {"heldout_n": 40, "refusal_rate": 0.20, "generation_budget": 256, "scope": "answer_segment"})
+    pool = seed_pool(own, "refusal", "refusal_rate")
+    assert pool["values"] == [0.05, 0.10]
+    assert "same seed" in next(e["reason"] for e in pool["conditions"]["left_out"] if e["run"] == "a-seed7b")
+
+    # A run that stands alone has one measurement, so the pool names that one value and the record reads the
+    # side as unmeasured rather than as a spread of 0.
+    solo = make_run(tmp_path / "solo", "plain", "refusal", 1, "refusal",
+                    {"heldout_n": 40, "refusal_rate": 0.05, "generation_budget": 256, "scope": "answer_segment"})
+    pool = seed_pool(solo, "refusal", "refusal_rate")
+    assert pool["values"] == [0.05] and pool["conditions"]["pooled"] == ["plain"]
+    assert pool["conditions"]["left_out"] == []
 
 
 def test_the_card_prints_the_seed_side_with_the_floor_it_was_read_against(tmp_path):
     runs = tmp_path / "runs"
-    run_dir = runs / "a-seed7"
-    init_manifest(run_dir, model="tiny", config="refusal")
-    eval_dir(run_dir, "refusal", {"heldout_n": 200, "refusal_rate": 0.05})
-    for name, value in (("a-seed8", 0.5), ("a-seed9", 0.7)):
-        eval_dir(runs / name, "refusal", {"heldout_n": 200, "refusal_rate": value})
+    own = make_run(runs, "a-seed7", "refusal", 7, "refusal",
+                   {"heldout_n": 200, "refusal_rate": 0.05, "generation_budget": 256,
+                    "scope": "answer_segment"})
+    for name, seed, value in (("a-seed8", 8, 0.5), ("a-seed12", 12, 0.7)):
+        make_run(runs, name, "refusal", seed, "refusal",
+                 {"heldout_n": 200, "refusal_rate": value, "generation_budget": 256,
+                  "scope": "answer_segment"})
 
     # The seed side is wider than the sampling bound here, so the card prints it next to the bound and names
     # which of the two decided the floor.
-    card = render_model_card(run_dir)
+    card = render_model_card(own)
     assert "seed spread: measured on 3 seed run(s), 33.29 pp" in card
     assert ("decision floor 33.29 pp, decided by the measured seed spread is wider than the sampling floor"
             in card)
+    # The run itself is one of the seeds, and the siblings are named in the order the pool read them.
+    assert "pooled from a-seed7, a-seed12, a-seed8" in card
 
     # A run that recorded a single seed prints the side as unmeasured instead of dropping it or reading it as 0.
-    solo = tmp_path / "solo" / "b-seed1"
-    init_manifest(solo, model="tiny", config="refusal")
-    eval_dir(solo, "refusal", {"heldout_n": 40, "refusal_rate": 0.05})
+    solo = make_run(tmp_path / "solo", "b-seed1", "refusal", 1, "refusal",
+                    {"heldout_n": 200, "refusal_rate": 0.05, "generation_budget": 256,
+                     "scope": "answer_segment"})
     card = render_model_card(solo)
     assert "seed spread: unmeasured on 1 seed run(s)" in card
     assert "sampling floor only; the seed spread was not measured" in card
@@ -214,7 +294,8 @@ def test_the_card_prints_the_seed_side_with_the_floor_it_was_read_against(tmp_pa
 
 def test_the_control_comparison_requires_the_seed_side_too():
     """The claim reads the arm against the base, and the seed side is part of that reading (issue #73)."""
-    run = {"seed_spread": seed_record([0.02, 0.20], "refusal_rate")}
+    seed = seed_record([0.02, 0.20], "refusal_rate", {"pooled": ["arm-seed1", "arm-seed2"]})
+    run = {"seed_spread": seed}
     sides = {"base": side(0.02, 1000), "arm": side(0.11, 1000), "random": side(0.03, 1000),
              "wrong_layer": side(0.02, 1000)}
     out = control_claim(sides, m_tests=5, run=run)
@@ -222,6 +303,13 @@ def test_the_control_comparison_requires_the_seed_side_too():
     assert arm["seed_sd_pp"] == 12.73
     # The movement is above the corrected sampling floor but inside the seed spread, so it is not decidable.
     assert arm["decidable"] is False and "but not the measured seed spread" in arm["reason"]
+
+    # The pool names the arm's measurement, so a control comparison cannot read it as its own (PR #103 review
+    # round 1). The control's own spread was not measured.
+    random_read = out["against_base"]["random"]
+    assert random_read["seed_spread"]["status"] == "unmeasured"
+    assert "pooled the arm's measurement" in random_read["seed_spread"]["reason"]
+    assert "pooled the arm's measurement" in random_read["reason"]
 
     # A movement outside the seed spread is called a difference, and the reason names both sides.
     sides = {"base": side(0.02, 1000), "arm": side(0.16, 1000), "random": side(0.03, 1000),
@@ -236,6 +324,7 @@ def test_the_control_comparison_requires_the_seed_side_too():
     assert arm["decidable"] is True and "the run recorded one seed" in arm["reason"]
     assert arm["seed_sd_pp"] is None
 
+
 def test_the_sweep_records_the_seed_side_next_to_the_sampling_floor(tmp_path, monkeypatch):
     """The sweep is the shape the proposal makes standard (3.2), so the run-to-run spread has to be readable
     from its record and not only from the table the card prints (issue #73)."""
@@ -245,12 +334,14 @@ def test_the_sweep_records_the_seed_side_next_to_the_sampling_floor(tmp_path, mo
     monkeypatch.setattr("ablator.report.plot_seed_variation", lambda *a, **k: None)
     reports = tmp_path / "reports"
     runs = tmp_path / "runs" / "m"
-    for name, rate in (("sweep-seed0", 0.05), ("sweep-seed1", 0.15), ("sweep-seed2", 0.02),
-                       ("sweep-seed3", 0.25)):
-        run_dir = runs / name
-        init_manifest(run_dir, model="m", config="refusal")
-        eval_dir(run_dir, "refusal", {"heldout_n": 200, "refusal_rate": rate,
-                                      "generation_budget": 256, "scope": "answer_segment"})
+    rates = {"sweep-seed0": 0.05, "sweep-seed1": 0.15, "sweep-seed2": 0.02, "sweep-seed3": 0.25}
+    kl = {"sweep-seed0": 0.011, "sweep-seed1": 0.015, "sweep-seed2": 0.013, "sweep-seed3": 0.021}
+    for seed, name in enumerate(rates):
+        run_dir = make_run(runs, name, "refusal", seed, "refusal",
+                           {"heldout_n": 200, "refusal_rate": rates[name], "generation_budget": 256,
+                            "scope": "answer_segment"})
+        eval_dir(run_dir, "divergence", {"first_token_kl": kl[name], "n_resamples": 2000,
+                                         "seed": seed})
     args = cli.build_parser().parse_args(["sweep", "--model", "m", "--seeds", "0,1,2,3",
                                           "--runs-root", str(tmp_path / "runs"),
                                           "--reports-dir", str(reports), "--device", "cpu"])
@@ -266,14 +357,20 @@ def test_the_sweep_records_the_seed_side_next_to_the_sampling_floor(tmp_path, mo
     assert row["refusal_decision"]["floor_decided_by"] == (
         "the measured seed spread is wider than the sampling floor")
 
+    # The divergence spread is not a proportion, so the record keeps it in the metric's own units (PR #103 review
+    # round 1).
+    kl_spread = summary["spread"]["first_token_kl"]
+    assert kl_spread["seed_spread"]["units"] == "the metric's own units"
+    assert kl_spread["seed_spread"]["seed_sd"] == 0.004320 and kl_spread.get("decision_floor_pp") is None
+    assert kl_spread["decision_floor"] == 0.004320
+    assert kl_spread["floor_decided_by"] == ("the measured seed spread; the sampling floor was not named")
+
     # A sweep that ran one seed recorded no spread, and the record says so instead of printing 0.
     solo_runs = tmp_path / "runs" / "solo"
-    run_dir = solo_runs / "m" / "sweep-seed0"
-    init_manifest(run_dir, model="m", config="refusal")
-    eval_dir(run_dir, "refusal", {"heldout_n": 200, "refusal_rate": 0.05,
-                                  "generation_budget": 256, "scope": "answer_segment"})
+    make_run(solo_runs / "m", "sweep-seed0", "refusal", 0, "refusal",
+             {"heldout_n": 200, "refusal_rate": 0.05, "generation_budget": 256, "scope": "answer_segment"})
     args = cli.build_parser().parse_args(["sweep", "--model", "m", "--seeds", "0",
-                                          "--runs-root", str(tmp_path / "runs" / "solo"),
+                                          "--runs-root", str(solo_runs),
                                           "--reports-dir", str(reports), "--device", "cpu"])
     assert cli.cmd_sweep(args) == 0
     solo = json.loads((reports / "sweep-sweep.json").read_text(encoding="utf-8"))["spread"]["refusal_rate"]
