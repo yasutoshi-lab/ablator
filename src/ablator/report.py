@@ -19,10 +19,13 @@ from .provenance import same_base_as_recorded
 
 SEED_MARK = "-seed"
 # The conditions the pool has to see as the same before two runs are one measurement read at another seed. The
-# model, the intervention the record names, the constraints the strength was chosen under and the reading are
-# compared, not only the folder name (issue #73, PR #103 review rounds 8, 9 and 10).
-POOL_FIELDS = ("model", "config", "generation_budget", "judge_scope", "heldout_pool", "rank", "norm_mode",
-              "kernel", "alpha_max", "objective", "kl_budget", "refusal_target", "energy_budget")
+# model, the intervention the record names, the constraints the strength was chosen under, the sample the rate
+# was measured on and the reading are compared, not only the folder name (issue #73, PR #103 review rounds 8, 9,
+# 10, 11 and 12). The model is matched on the commit the record resolved, not on the name it was given, so a
+# branch or tag that moved between runs is not called the same measurement.
+POOL_FIELDS = ("model", "config", "resolved_commit", "generation_budget", "judge_scope", "heldout_pool",
+              "judged_n", "rank", "norm_mode", "kernel", "alpha_max", "objective", "kl_budget",
+              "refusal_target", "energy_budget")
 
 
 def _experiment(name: str) -> str:
@@ -77,7 +80,13 @@ def _seed_read(run_dir: Path, key: str, metric_key: str, arm: str | None = None)
         # The constraints the strength was chosen under change which strength the run picked, so two runs that
         # share the rank can still be different interventions (issue #73, PR #103 review round 10).
         "kl_budget": edit.get("kl_budget"), "refusal_target": edit.get("refusal_target"),
-        "energy_budget": edit.get("energy_budget"), "prompt_set_id": data.get("prompt_set_id")}
+        "energy_budget": edit.get("energy_budget"), "prompt_set_id": data.get("prompt_set_id"),
+        # The denominator the rate was measured on, and the commit the record resolved for the model it read:
+        # a name is not a commit, so the pool compares what the record resolved (issue #70, PR #103 review
+        # round 12).
+        "judged_n": data.get("judged_n") or data.get("heldout_n"),
+        "resolved_commit": edit.get("resolved_revision") or (manifest.get("provenance") or {}).get(
+            "resolved_revision")}
 
 
 def _pool_key(field: str, conditions: dict) -> object:

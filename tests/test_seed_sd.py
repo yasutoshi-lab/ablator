@@ -440,6 +440,34 @@ def test_the_pool_reads_an_intervention_before_calling_it_the_same_measurement(t
     assert "only one side names" in reasons["sweep-seed1"] and "rank" in reasons["sweep-seed1"]
 
 
+def test_the_pool_compares_the_sample_and_the_commit_the_record_resolved(tmp_path):
+    """A rate read on a different count is a different sample, and a model that resolved to a different commit
+    is not the same model read at another seed (issue #73, PR #103 review round 12)."""
+    runs = tmp_path / "runs"
+
+    def seeded(name, seed, rate, count=40, commit=None):
+        run_dir = runs / name
+        manifest = init_manifest(run_dir, model="m", config=name, seed=seed)
+        if commit is not None:
+            update(manifest, edit={"resolved_revision": commit})
+        write(run_dir, manifest)
+        eval_dir(run_dir, "refusal", {"heldout_n": count, "refusal_rate": rate, "generation_budget": 256,
+                                      "scope": "answer_segment"})
+        return run_dir
+
+    own = seeded("sweep-seed1", 1, 0.05, commit="abc")
+    seeded("sweep-seed2", 2, 0.13, commit="abc")
+    seeded("sweep-seed3", 3, 0.19, count=20, commit="abc")
+    seeded("sweep-seed4", 4, 0.13, commit="def")
+    seeded("sweep-seed5", 5, 0.13)
+    pool = seed_pool(own, "refusal", "refusal_rate")
+    assert pool["values"] == [0.05, 0.13]
+    reasons = {entry["run"]: entry["reason"] for entry in pool["conditions"]["left_out"]}
+    assert "judged_n" in reasons["sweep-seed3"] and "resolved_commit" in reasons["sweep-seed4"]
+    # A run that names a revision but not a resolved commit cannot be matched against one that resolved.
+    assert "only one side names resolved_commit" in reasons["sweep-seed5"]
+
+
 def test_the_card_prints_the_seed_side_for_a_nested_section(tmp_path):
     """An over-refusal record keeps its base and edited readings nested, so the card's nested loop has to read
     the seed side the same way the flat loop does (issue #73, PR #103 review round 8)."""
