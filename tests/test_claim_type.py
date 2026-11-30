@@ -33,7 +33,7 @@ def _event(manifest: dict, event: str, time: str, **details) -> dict:
 def _eval(manifest: dict, run_dir: Path, arm: str | None = None, time: str = "2026-11-30T01:00:00+00:00",
           sections: tuple[str, ...] = ("refusal",), source: str = "reconstruction",
           writer_position: int | None = None, artifact_arm: str | None = None,
-          reproduced: bool | None = True) -> None:
+          reproduced: bool | None = True, verified_base: bool = True) -> None:
     """The refusal record, and the event that wrote it.
 
     `cmd_evaluate` puts the edited model's result at the top level and nests only the base, so the fixture writes
@@ -44,7 +44,8 @@ def _eval(manifest: dict, run_dir: Path, arm: str | None = None, time: str = "20
     eval_dir.mkdir(parents=True, exist_ok=True)
     record = {"arm": arm, "weights_source": source,
               "events_before": writer_position if writer_position is not None else len(manifest["events"]),
-              "artifact_arm": artifact_arm, "reproduced_recorded_edit": reproduced}
+              "artifact_arm": artifact_arm, "reproduced_recorded_edit": reproduced,
+              "verified_base": verified_base}
     (eval_dir / "refusal.json").write_text(json.dumps({
         "scope": "answer_segment", "base": {"refusal_rate": 0.9, "judged_n": 10},
         "refusal_rate": 0.1, "judged_n": 10, "measured_by": record}, ensure_ascii=False), encoding="utf-8")
@@ -882,3 +883,43 @@ def test_a_reconstruction_or_export_from_other_than_the_recorded_edit_is_not_ver
     assert not reproduced_recorded_edit({"rank": 1}, provenance, 4, "Qwen/Qwen3.8-27B", "abc123", events)
     assert not reproduced_recorded_edit({"rank": 4, "taxonomy_stages": [{"role": "refusal"}]}, provenance, 4,
                                         "Qwen/Qwen3.8-27B", "abc123", events)
+
+
+def test_a_local_model_with_omitted_revision_is_the_same_base(tmp_path):
+    """A local model directory records the sentinel revision, and the loader is given the same directory. A
+    reconstruction from it is the run's own base, so its measurement is attributable (issue #70, PR #95 review
+    round 17)."""
+    from ablator.cli import same_base_as_recorded
+
+    provenance = {"source": "/models/tiny", "revision": "local"}
+    assert same_base_as_recorded(provenance, "/models/tiny", None)
+    assert not same_base_as_recorded(provenance, "/models/other", None)
+
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="tiny", config="default")
+    update(manifest, edit={"arm": "ours", "op": "removal"})
+    update(manifest, provenance={"source": "/models/tiny", "revision": "local"})
+    _event(manifest, "edit", "2026-11-30T00:00:00+00:00", arm="ours", op="removal")
+    _eval(manifest, run_dir, arm="ours", time="2026-11-30T00:20:00+00:00", writer_position=1)
+    write(run_dir, manifest)
+    kinds = claim_types(load(run_dir), "ours", load_eval_results(run_dir))
+    assert kinds["necessity"]["status"] == "measured" and kinds["necessity"]["arm"] == "ours"
+
+
+def test_an_artifact_compared_against_a_different_base_is_not_the_edit(tmp_path):
+    """The artifact carries the edit, but the base side can be loaded from a different model. The comparison then
+    differs by more than the edit, so the rate cannot be attributed to the recorded edit (issue #70, PR #95 review
+    round 17)."""
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="tiny", config="default")
+    update(manifest, edit={"arm": "ours", "op": "removal"})
+    _event(manifest, "edit", "2026-11-30T00:00:00+00:00", arm="ours", op="removal")
+    _event(manifest, "save", "2026-11-30T00:05:00+00:00", arm="ours", path="artifacts", sizes={}, empty=[],
+           missing=[])
+    _eval(manifest, run_dir, arm="ours", time="2026-11-30T00:20:00+00:00", source="artifact",
+          writer_position=2, artifact_arm="ours", verified_base=False)
+    write(run_dir, manifest)
+
+    kinds = claim_types(load(run_dir), "ours", load_eval_results(run_dir))
+    assert kinds["necessity"]["status"] == "unmeasured"
+    assert "differ by more than the edit" in kinds["necessity"]["reason"]

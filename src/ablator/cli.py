@@ -1180,6 +1180,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 "events_before": len(manifest.get("events", [])),
                 # A failed write is not evidence of the artifact's producer: it can have left a partial directory,
                 # or the directory can still carry an older write's weights (issue #70, PR #95 review round 14).
+                # The base side was loaded independently, so the comparison can be against a different model than
+                # the one the artifact was built from. The record names what it loaded (issue #70, PR #95 review
+                # round 17).
+                "verified_base": same_base_as_recorded(manifest.get("provenance", {}), args.model, args.revision),
                 "reproduced_recorded_edit": reconstructed,
                 "artifact_arm": (next(((event.get("details") or {}).get("arm") for event in
                                        reversed(manifest.get("events", []))
@@ -1385,6 +1389,25 @@ def cmd_eval(args: argparse.Namespace) -> int:
 # -- [5] export -------------------------------------------------------------------
 
 
+def same_base_as_recorded(provenance: dict, model: str, revision: str | None) -> bool:
+    """Whether the model the evaluation loaded is the base the run recorded (issue #70, PR #95 review round 17).
+
+    A local model directory records the sentinel revision, and the loader is given the same directory, so the same
+    path is the same base. For a pinned model, a revision left out takes the model's current default, which can
+    have moved since the edit was recorded.
+    """
+    if not provenance.get("source"):
+        return True
+    if model != provenance.get("source"):
+        return False
+    recorded = provenance.get("revision")
+    if recorded == "local":
+        return True
+    if revision and revision != recorded:
+        return False
+    return not (recorded and not revision)
+
+
 def reproduced_recorded_edit(edit_cfg: dict, provenance: dict, stored_rows: int, model: str,
                              revision: str | None, events: list[dict]) -> bool:
     """Whether the export applied the edit the record describes (issue #70, PR #95 review rounds 4, 5, 11, 13
@@ -1405,13 +1428,7 @@ def reproduced_recorded_edit(edit_cfg: dict, provenance: dict, stored_rows: int,
         ok = False
     if edit_cfg.get("taxonomy_stages") or edit_cfg.get("energy_at_choice_stage"):
         ok = False
-    if provenance.get("source") and (model != provenance.get("source") or
-                                     (revision and revision != provenance.get("revision"))):
-        ok = False
-    # A revision left out means the loader takes the model's current default, which can have moved since the edit
-    # was recorded, so the weights cannot be verified as the ones that edit produced (issue #70, PR #95 review
-    # round 16).
-    if provenance.get("revision") and not revision:
+    if not same_base_as_recorded(provenance, model, revision):
         ok = False
     edit_index = max((n for n, event in enumerate(events) if event.get("event") == "edit"), default=None)
     if edit_index is not None and any(n > edit_index and event.get("event") == "extract"

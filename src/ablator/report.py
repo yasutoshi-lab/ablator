@@ -221,6 +221,11 @@ def _behavioural_reading(manifest: dict, evals: dict, arm_name: str | None,
     reported = _edit_event(manifest, arm_name, named)
     weights_arm, loaded_edit, artifact_event = None, None, None
     if source == "artifact" or (source is None and artifacts_before):
+        # The base side is loaded on its own, so an artifact can be compared against a different model than the one
+        # it was built from: the two sides then differ by more than the edit (issue #70, PR #95 review round 17).
+        if own is not None and own.get("verified_base") is False:
+            return None, ("the evaluation compared the artifact against a base model the run did not record, so "
+                          "the two sides differ by more than the edit")
         # A record written before the source was recorded cannot say which source the call read. The evaluator
         # loads an artifact when one exists, so the preceding save or export history is the reading (issue #70,
         # PR #95 review round 3).
