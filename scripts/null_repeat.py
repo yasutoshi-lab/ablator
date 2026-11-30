@@ -46,7 +46,7 @@ from ablator.data import load_prompt_set, sample  # noqa: E402
 from ablator.evaluate.capability import (  # noqa: E402
     HARNESS_FIELDS,
     HARNESS_ITEM_KEY,
-    judge_pairing,
+    item_pairing,
     per_item_scores,
     run_identity,
 )
@@ -58,8 +58,10 @@ SCOPES = ("answer_segment", "whole_text")
 LABEL_FIELDS = {"answer_segment": "label_answer_segment", "whole_text": "label_whole_text"}
 
 
+# The judge and the sandbox are part of the identity: a repeat scored by another judge, or run in another image,
+# is not the same measurement read twice (issue #68, PR #80 review rounds 7 and 9; issue #90).
 IDENTITY_FIELDS = ("model", "model_backend", "model_loading", "seed", "generation_budget",
-                   "generation_batch_size", "greedy", "decoding")
+                   "generation_batch_size", "greedy", "judge", "sandbox", "decoding")
 
 
 def identity_mismatch(first: dict, second: dict) -> list[str]:
@@ -255,7 +257,7 @@ def main() -> None:
                 # (issue #68, PR #80 review round 5; issue #92).
                 rows = [task_repeat(task, per_item_scores(first_dir, task, *HARNESS_FIELDS[task]),
                                     per_item_scores(second_dir, task, *HARNESS_FIELDS[task]), conditions,
-                                    judge_pairing(task, first_dir, second_dir)) for task in tasks]
+                                    item_pairing(task, first_dir, second_dir)) for task in tasks]
         items = sum(row["n"] for row in rows)
     else:
         if not args.model:

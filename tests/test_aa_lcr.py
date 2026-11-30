@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -25,6 +26,7 @@ from ablator.evaluate.noise import null_repeat_record
 from ablator.manifest import init_manifest
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 BENCHMARK = "aa_lcr"
 
 
@@ -134,16 +136,17 @@ def test_the_run_names_the_harness_its_version_and_the_judge_it_scored_with(tmp_
     assert details["server"]["model_id"] == "fixture"
 
     record = json.loads((run_dir / "agentic" / "agentic_evalscope.json").read_text(encoding="utf-8"))
-    assert record["benchmark"]["evaluation_version"] == "v1.1"
-    assert record["benchmark"]["license"] == "apache-2.0" and record["benchmark"]["items_named"] == 100
+    assert record["benchmarks"][BENCHMARK]["evaluation_version"] == "v1.1"
+    assert record["benchmarks"][BENCHMARK]["license"] == "apache-2.0"
+    assert record["benchmarks"][BENCHMARK]["items_named"] == 100
     # The run named no version for the judge, so the record names none instead of inventing one.
     assert record["judge_version"] is None
     # No harness output landed here, so the record names no items and says the check read nothing. The context
     # length the run named is still recorded, since naming it is what the check would have read against.
-    assert record["items"]["named"] == 0 and record["items"]["usable"] == 0
-    assert record["items"]["rows_named_by"] is None
-    assert record["context_check"]["status"] == "cannot check; the run wrote no per-item rows"
-    assert record["context_check"]["context_length"] == 131072
+    assert record["items"][BENCHMARK]["named"] == 0 and record["items"][BENCHMARK]["usable"] == 0
+    assert record["items"][BENCHMARK]["rows_named_by"] is None
+    assert record["checks"][BENCHMARK]["status"] == "cannot check; the run wrote no per-item rows"
+    assert record["checks"][BENCHMARK]["context_length"] == 131072
 
 
 def test_the_record_keeps_the_version_the_run_named_for_the_judge(tmp_path, monkeypatch):

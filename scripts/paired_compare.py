@@ -41,8 +41,20 @@ import sys
 from pathlib import Path
 
 from ablator.config import generation, reporting
-from ablator.evaluate.capability import (HARNESS_FIELDS, HARNESS_ITEM_KEY, USABLE_JUDGE_STATUSES,
-                                         budget_from_results, item_log, judge_items, per_item_scores, run_identity)
+from ablator.evaluate.capability import (
+    HARNESS_FIELDS,
+    HARNESS_ITEM_KEY,
+    PAIR_LEVEL,
+    UNUSABLE_FIELD,
+    EXECUTION_BENCHMARKS,
+    budget_from_results,
+    item_entries,
+    item_log,
+    per_item_scores,
+    run_identity,
+    subproblem_pairs,
+    unusable_names,
+)
 from ablator.evaluate.noise import difference_decision, null_repeat_record
 from ablator.evaluate.stats import bonferroni_threshold, bootstrap_ci
 
@@ -92,15 +104,29 @@ def run_conditions(args, budget: int | None, tasks: list[str] | None = None,
     return {key: value for key, value in conditions.items() if value is not None}
 
 
-def _keep_unjudged(row: dict, task: str, unjudged: dict[str, str]) -> None:
-    """Attach the items the judge could not verdict, after the row names them.
+def _keep_step_pairs(row: dict, task: str, base_dir: Path, arm_dir: Path, args, rules, name: str) -> None:
+    """Write the step-level reading for an arm, on the steps both arms executed (issue #90, issue #12).
 
-    A run whose readable items are all unjudged still has to keep those items in the record, so the names cannot
-    be written before the cell exists. The denominator the interval is read on stays the items both sides could
-    judge (docs/proposal.md 7-A-5, issue #8, issue #92).
+    A SciCode run can have nothing to pair at the problem level while both arms still ran the same steps, so the
+    step-level reading is written on every arm row and not only on the path that reached the paired test. The base
+    row is not paired against itself: a zero delta and a zero-width interval on the base alone would read as a
+    comparison between arms (issue #90).
     """
-    if unjudged:
-        row[task]["judge_unusable"] = unjudged
+    if task in EXECUTION_BENCHMARKS and name != "base":
+        row[task]["subproblem_pairs"] = subproblem_pairs(base_dir, arm_dir, task, args.bootstrap_seed,
+                                                          args.n_resamples or rules["n_resamples"])
+
+
+def _keep_unusable(row: dict, task: str, unusable: dict[str, str]) -> None:
+    """Attach the items the run could not read, after the row names them.
+
+    A judge that produced no verdict for an item, or code the sandbox could not run, is not a wrong answer: those
+    items are named as unreadable and the test is read on the items both sides could read (docs/proposal.md
+    7-A-5, issue #8, issues #92 and #90). The names cannot be written before the cell exists, since an arm whose
+    readable items are all unreadable still has to keep them in the record.
+    """
+    if unusable:
+        row[task][UNUSABLE_FIELD.get(task, "judge_unusable")] = unusable
 
 
 def _load_labels(jsonl_path: Path) -> dict[str, dict]:
@@ -337,25 +363,33 @@ def main() -> None:
                                    "the scores are not this run's"}
                 continue
             items = per_item_scores(arm_dir, task, field, filt)
-            # A judge that produced no verdict for an item is not a wrong answer, so those items are named as
-            # unjudged and the test is read on the items both sides could judge (docs/proposal.md 7-A-5,
-            # issue #8, issue #92). The names are attached after the cell is written, so an arm whose readable
-            # items are all unjudged still keeps them in the record.
-            unjudged = {key: item["status"] for key, item in judge_items(arm_dir, task, field).items()
-                        if item["status"] not in USABLE_JUDGE_STATUSES}
+            # A judge that produced no verdict for an item, or code the sandbox could not run, is not a wrong
+            # answer, so those items are named as unreadable and the test is read on the items both sides could
+            # read (docs/proposal.md 7-A-5, issue #8, issues #92 and #90).
+            unusable = unusable_names(item_entries(arm_dir, task, field))
             if not items:
                 row[task] = {"error": f"no readable item in {log}"}
-                _keep_unjudged(row, task, unjudged)
+                _keep_unusable(row, task, unusable)
+                _keep_step_pairs(row, task, base_dir, arm_dir, args, rules, name)
                 continue
             if name == "base":
                 row[task] = {"n": len(items), "acc": sum(items.values()) / max(len(items), 1)}
                 row[task]["_items"] = items
-                _keep_unjudged(row, task, unjudged)
+                _keep_unusable(row, task, unusable)
                 continue
-            base_items = rows[0][task].get("_items") if rows and "error" not in rows[0][task] else None
+            base_cell = rows[0][task] if rows else None
+            base_items = base_cell.get("_items") if base_cell else None
             if base_items is None:
-                row[task] = {"error": "base has no per-item log for this task"}
-                _keep_unjudged(row, task, unjudged)
+                # The base row is read first, so its own diagnostic is kept: a base that wrote no per-item file is
+                # a different input from a base whose file holds nothing readable (issue #90, issue #8).
+                if base_cell and "error" in base_cell:
+                    row[task] = {"error": f"the base was not readable for task {task}, so this arm has no pair to "
+                                          f"be read against: {base_cell['error']}"}
+                else:
+                    row[task] = {"error": f"the base names no readable item for task {task}, so this arm has no "
+                                          "pair to be read against"}
+                _keep_unusable(row, task, unusable)
+                _keep_step_pairs(row, task, base_dir, arm_dir, args, rules, name)
                 continue
             common = sorted(set(items) & set(base_items))
             b = sum(1 for k in common if base_items[k] and not items[k])
@@ -380,11 +414,14 @@ def main() -> None:
                 "base_wrong_arm_right": c,
                 "mcnemar_exact_p": p,
                 "decidable_at_p05": p < 0.05,
-                # The name the pairing was read on, as the harness puts it on an item (issue #68, PR #80 review
-                # round 5; issue #92).
+                # The name the pairing was read on, as the harness puts it on an item, and the level the pair is
+                # read at: a benchmark scored a subproblem at a time pairs on the step, not on the problem
+                # (issue #68, PR #80 review round 5; issues #92 and #90).
                 "paired_by": HARNESS_ITEM_KEY.get(task, "doc_id"),
+                "paired_level": PAIR_LEVEL.get(task, "item"),
             }
-            _keep_unjudged(row, task, unjudged)
+            _keep_step_pairs(row, task, base_dir, arm_dir, args, rules, name)
+            _keep_unusable(row, task, unusable)
             # The items this arm answered are the sample the noise record has to match, and the arm's own
             # directory is where its run record lives (issue #68, PR #80 review round 5).
             row[task]["_names"] = cell_names

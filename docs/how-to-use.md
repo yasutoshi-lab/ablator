@@ -138,6 +138,16 @@ uv run --no-sync ablator agentic --model $MODEL --run-dir $RUN --runner evalscop
 uv run --no-sync python scripts/paired_compare.py --base-dir <base の run dir> --arm ours=$RUN/agentic \
     --tasks aa_lcr --noise-record <null repeat record>
 
+# SciCode（科学計算の code を test で読む、issue #90）。既定は off。toggle が on のときだけ読む
+#   code は sandbox で実行するので、engine を名で残す。image は harness が自前の Dockerfile から build する
+#   もので、record に残るのは run が snapshot に書いた engine と image
+uv run --no-sync ablator agentic --model $MODEL --run-dir $RUN --runner evalscope \
+    --tasks scicode --sandbox docker --endpoint http://127.0.0.1:8000/v1 --seed 0
+#   problem 単位の率と subproblem 単位の率は分母が違う（65 と 291）ので、record は両方を別の reading として
+#   残す。実行出来なかった subproblem は母数に入らず、`execution_unusable` として名前が残る
+uv run --no-sync python scripts/paired_compare.py --base-dir <base の run dir> --arm ours=$RUN/agentic \
+    --tasks scicode --noise-record <null repeat record>
+
 # 自前 artifact の重み差を tensor ごとに読む（issue #97）
 #   RMS、top-k の energy share、edit basis の span に入る share、自前の direction との cosine を record に残す
 uv run --no-sync python scripts/artifact_delta.py --model $MODEL --base <base snapshot> \

@@ -229,6 +229,7 @@ Agentic・ツール呼び出し系は lm-evaluation-harness の対象範囲が�
 - **シミュレータモデルの記録**: τ²-bench のユーザシミュレータ（および judge 的な役割を持つ構成要素）に使うモデル名・リビジョン・プロンプト・サンプリング設定を manifest に記録し、編集前後で同一にする。シミュレータモデルの選択自体が成功率を動かしうる（LLM ジャッジの選択が結果を動かす κ 0.01 の例と同型の問題。推測）ため、モデルを固定・記録しないと編集前後の比較の信頼性が損なわれる
 - **実装の優先順位**: Agentic 系はフェーズ 4 後半に置く。まず BFCL v3（静的に近く軽量）を通し、τ²-bench は運用が固まってから追加する
 - 検討段階の代替: AgentBench・GAIA も候補だが、ランナーの重さと環境構築コストを考え、初版は BFCL v3＋τ²-bench の 2 本に絞る（推測）
+- 決定（2026-12-01, issue #90）: SciCode（65 問題、291 サブ問題、test split、`apache-2.0`）は公式ハーネス evalscope を外部プロセスで呼んで測る。採点は model が書いた code を sandbox の test に通した結果なので、engine と image を record に残す。主指標は adapter が primary と名で書く `main_problem_pass_rate`（65 問題を分母とする）で、`subproblem_pass_rate`（291 サブ問題）は別の reading として record に残す。分母が違う二つの率を、同じ母数で読んだ率として混ぜない。対比較はハーネスが名で置く item id と step 番号で読み、実行出来なかった subproblem は wrong として数えない（7-A-5 の母数規則、issue #8）。sandbox を名で残していない run は実行 path を名前残さずに走れない
 
 ### 4.4 heal（任意拡張・フェーズ 5 以降）
 

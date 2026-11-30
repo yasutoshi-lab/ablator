@@ -1573,38 +1573,52 @@ def cmd_agentic(args: argparse.Namespace) -> int:
     a differently-configured server is a different measurement (sampling settings, context length, the
     model actually served), so both are recorded here even though ablator did not start the server.
 
-    The `evalscope` runner is the official harness for benchmarks lm-eval has no task for, AA-LCR among
-    them (issue #92). That benchmark is read only when `configs/eval/default.yaml` turns it on, and the run
-    has to name the judge it scores with: the number is the judge's verdict, so a run that names no judge
-    has no measurement to record.
+    The `evalscope` runner is the official harness for benchmarks lm-eval has no task for: AA-LCR, scored by an
+    LLM judge (issue #92), and SciCode, scored by running the model's code in a sandbox (issue #90). Each is read
+    only when `configs/eval/default.yaml` turns it on, and the run has to name what it scored with. A number the
+    record prints is the judge's verdict or the test's answer, so a run that names no judge or no sandbox names no
+    way the number could have been produced.
     """
-    from .config import generation, long_context
+    from .config import BLOCK_FOR, CAPABILITY_BLOCKS, capability_block, generation
     from .evaluate.capability import run_agentic
 
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
     config_root = Path(args.config_root or "configs")
-    lc = long_context(config_root)
-    tasks = [t.strip() for t in str(args.tasks).split(",") if t.strip()]
-    # With no tasks named, the run reads what the toggle names.
-    if not tasks and args.runner == "evalscope" and lc.get("benchmark"):
-        tasks = [lc["benchmark"]]
+    asked = [t.strip() for t in str(args.tasks).split(",") if t.strip()]
+    # Only the benchmarks a toggle names are gated by it, so a run that asks for another evalscope benchmark is
+    # not refused for a block it never had (issues #92 and #90). The block is found through the benchmark name the
+    # run asked for, not through the block's own name, so an explicit `--tasks` reads the same toggle the config
+    # names (issue #90, issue #92).
+    blocks = {benchmark: capability_block(config_root, benchmark) for benchmark in asked if benchmark in BLOCK_FOR}
+    tasks = asked
+    if not tasks and args.runner == "evalscope":
+        benchmarks = [block["benchmark"] for block in CAPABILITY_BLOCKS.values()]
+        blocks = {benchmark: capability_block(config_root, benchmark) for benchmark in benchmarks}
+        tasks = [benchmark for benchmark in blocks if blocks[benchmark].get("enabled")]
     served = args.server_model or args.model
     # Quoted strings rather than nargs="*": argparse would stop at the first flag-looking token and the
     # record would lose the server's sampling settings that made the number.
     server = {"model_id": served, "args": shlex.split(args.server_args or "")}
-    judge_model = args.judge or lc.get("judge_model")
+    judge_model = args.judge or (blocks.get("aa_lcr") or {}).get("judge_model")
     # A judge named as a model id is reached through the endpoint the run names; a judge named as JSON is
     # passed to the harness unchanged, since the harness owns the judge's own settings.
     judge = None
     if judge_model:
         judge = (json.loads(judge_model) if str(judge_model).strip().startswith("{")
                  else {"models": [{"model_id": judge_model, "api_url": args.judge_api_url or args.endpoint}]})
-    max_context = args.max_context if args.max_context is not None else lc.get("max_context")
-    gen_kwargs = args.gen_kwargs or lc.get("gen_kwargs") or generation(config_root)["gen_kwargs"]
+    engine = args.sandbox or (blocks.get("scicode") or {}).get("sandbox")
+    sandbox = {"enabled": True, "engine": engine} if engine else None
+    dataset_args = {benchmark: {"provide_background": True} for benchmark, block in blocks.items()
+                    if block.get("provide_background")} or None
+    max_context = args.max_context if args.max_context is not None else (blocks.get("aa_lcr") or {}).get("max_context")
+    # A benchmark the config has no block for names no settings, so the run falls back to the pipeline's own
+    # budget instead of reading a block that is not there (issues #92 and #90).
+    gen_kwargs = (args.gen_kwargs or ((blocks.get(tasks[0]) or {}) if tasks else {}).get("gen_kwargs")
+                  or generation(config_root)["gen_kwargs"])
     record = {"runner": args.runner, "endpoint": args.endpoint, "tasks": tasks, "server": server,
-              "judge": judge, "max_context": max_context, "seed": args.seed,
-              "gen_kwargs": gen_kwargs, "eval_batch_size": args.eval_batch_size}
+              "judge": judge, "sandbox": sandbox, "dataset_args": dataset_args, "max_context": max_context,
+              "seed": args.seed, "gen_kwargs": gen_kwargs, "eval_batch_size": args.eval_batch_size}
 
     # The harness writes its result into the run dir, so a rerun of the same runner replaces the measurement a
     # committed report reads. The check is read before the harness is invoked: a check read after its result
@@ -1615,17 +1629,34 @@ def cmd_agentic(args: argparse.Namespace) -> int:
         return _refuse(args, run_dir, manifest, "agentic", guard)
 
     try:
-        benchmark = lc.get("benchmark")
-        if benchmark in tasks and not lc.get("enabled"):
-            raise RuntimeError(
-                f"configs/eval/default.yaml keeps {benchmark} off, so this run does not read it. The toggle "
-                "has to name the judge the run scores with, since the number the record prints is that "
-                "judge's verdict (issue #92)."
-            )
+        if args.runner == "evalscope":
+            if not tasks:
+                raise RuntimeError(
+                    "the run names no benchmark: every external benchmark stays off in "
+                    "configs/eval/default.yaml and the flags name none (issues #92 and #90)."
+                )
+            off = [benchmark for benchmark in tasks if blocks.get(benchmark) and not blocks[benchmark].get("enabled")]
+            if off:
+                raise RuntimeError(
+                    f"configs/eval/default.yaml keeps {', '.join(off)} off, so this run does not read it. The "
+                    "toggle has to name what the run scored with, since the number is the judge's verdict or "
+                    "the test's answer (issues #92 and #90)."
+                )
+            # The block names what the run has to score with, but a judge or a sandbox named on the command line is
+            # what the run actually read with, so the block's missing-name check does not refuse a run that named
+            # it there (issues #92 and #90).
+            named_by_flag = {"judge_model": judge, "sandbox": sandbox}
+            unreadable = []
+            for benchmark, block in blocks.items():
+                field = (CAPABILITY_BLOCKS.get(BLOCK_FOR.get(benchmark, benchmark)) or {}).get("names")
+                if benchmark in tasks and block.get("error") and not named_by_flag.get(field):
+                    unreadable.append(block["error"])
+            if unreadable:
+                raise RuntimeError("; ".join(unreadable))
         result = run_agentic(args.runner, args.endpoint, run_dir / "agentic", tasks=tasks,
                              extra_args=shlex.split(args.harness_args or ""), model_name=served, judge=judge,
-                             seed=args.seed, gen_kwargs=gen_kwargs, eval_batch_size=args.eval_batch_size,
-                             max_context=max_context)
+                             sandbox=sandbox, dataset_args=dataset_args, seed=args.seed, gen_kwargs=gen_kwargs,
+                             eval_batch_size=args.eval_batch_size, max_context=max_context)
     except RuntimeError as exc:
         # A harness that is not installed is an error, not a silent skip (docs/proposal.md 6-2). The
         # event still records what was asked for, so a run cannot read as an evaluation that happened.
@@ -1641,15 +1672,27 @@ def cmd_agentic(args: argparse.Namespace) -> int:
           f"({len(tasks)} tasks requested, {result.get('tasks') or 'the runner default'})")
     print(f"server: {server['model_id']} {' '.join(server['args'])} (recorded, not started by ablator)")
     if args.runner == "evalscope":
-        # The harness and the judge are the measurement here: the score is what the judge answered, so both have
-        # to be named in the record for the number to be attributable (issue #92).
+        # The harness and the scoring path are the measurement here: the score is what the judge answered, or what
+        # the tests answered about the code the model wrote, so both have to be named in the record for the number
+        # to be attributable (issues #92 and #90). The record keeps each benchmark the run submitted apart, so the
+        # print reads it per benchmark instead of reading one field for the first task it was handed.
         print(f"harness: evalscope {result.get('harness_version')}")
-        print(f"judge: {judge_model or 'not named'} version "
-              f"{result.get('judge_version') or 'not named by the run'}")
-        check = result.get("context_check")
-        if check:
-            print(f"context: {check['status']}, largest input the run named {check['max_input_tokens']} tokens "
-                  f"against {check.get('context_length') or 'a context length the run named nothing'}")
+        if judge:
+            print(f"judge: {judge_model or 'not named'} version "
+                  f"{result.get('judge_version') or 'not named by the run'}")
+        checks = result.get("checks") or {}
+        for benchmark, facts in (result.get("benchmarks") or {}).items():
+            check = checks.get(benchmark) or {}
+            if sandbox and facts.get("sandbox_image_named"):
+                print(f"sandbox ({benchmark}): {sandbox['engine']}, image named by the harness "
+                      f"{facts['sandbox_image_named']}")
+            if "executed" in check:
+                print(f"subproblems ({benchmark}): {check['named']} named, {check['executed']} executed, "
+                      f"{len(check['not_executed'])} could not be run")
+            elif check:
+                print(f"context ({benchmark}): {check['status']}, largest input the run named "
+                      f"{check['max_input_tokens']} tokens against "
+                      f"{check.get('context_length') or 'a context length the run named nothing'}")
     print(f"written {run_dir / 'agentic'}")
     return 0
 
@@ -2391,6 +2434,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--judge-api-url", default=None,
                    help="the endpoint the judge is reached through. Defaults to the endpoint the model was "
                         "answered from, so a run that scored with another server says so")
+    p.add_argument("--sandbox", default=None,
+                   help="the engine the generated code runs in for SciCode (e.g. docker). The harness names the "
+                        "image it built from its own Dockerfile, and that is recorded with the run: a run that "
+                        "names no sandbox has no execution path (issue #90)")
     p.add_argument("--max-context", type=int, default=None,
                    help="the context length the server was started with. The check names the items whose input "
                         "and answer budget do not fit it; a run that names no context length cannot make the "
