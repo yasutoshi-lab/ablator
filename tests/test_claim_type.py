@@ -859,30 +859,112 @@ def test_a_failed_write_alone_is_not_the_artifact_s_producer(tmp_path):
 
 
 def test_a_reconstruction_or_export_from_other_than_the_recorded_edit_is_not_verified():
-    """The reproduction check reads the rank and rows the edit recorded, the stage split, an extract that rewrote
-    the direction after the edit, and the base model and revision the run recorded (issue #70, PR #95 review
-    rounds 13, 15 and 16).
+    """The reproduction check reads the rows each path applies, the stage split, an extract that rewrote the
+    direction after the edit, and the base the edit was made from (issue #70, PR #95 review rounds 13, 15, 16
+    and 18).
 
-    A revision left out takes the model's current default, which can have moved since the edit was recorded. An
-    edit that ran without a rank search applied the whole stored direction while its record defaults the rank to
-    one row, so a reconstruction that slices to that default did not apply what the edit applied.
+    The two paths apply different things: the reconstruction takes the rank, the stages and the alphas from the
+    record, so a choice narrower than the stored basis is still the recorded edit, while the export applies the
+    whole stored direction in one pass and cannot be read as reproducing a narrower choice. A record that cannot
+    say what the edit applied — an edit that ran without a rank search, whose record defaults the rank to one
+    row — is not reproduced by either path. A revision left out takes the model's current default, which can
+    have moved since the edit was recorded.
     """
     from ablator.cli import reproduced_recorded_edit
 
     edit_cfg = {"rank": 4, "energy_at_choice_rows": [0, 1, 2, 3], "rank_trials": [4]}
-    provenance = {"source": "Qwen/Qwen3.8-27B", "revision": "abc123"}
+    provenance = {"source": "Qwen/Qwen3.8-27B", "revision": "abc123", "requested_revision": "abc123"}
     events = [{"time": "2026-11-30T00:00:00+00:00", "event": "edit", "details": {"arm": "ours"}}]
+    model, commit = "Qwen/Qwen3.8-27B", "abc123"
 
-    assert reproduced_recorded_edit(edit_cfg, provenance, 4, "Qwen/Qwen3.8-27B", "abc123", events)
-    assert not reproduced_recorded_edit(edit_cfg, provenance, 4, "Qwen/Other-7B", "abc123", events)
-    assert not reproduced_recorded_edit(edit_cfg, provenance, 4, "Qwen/Qwen3.8-27B", "other", events)
-    assert not reproduced_recorded_edit(edit_cfg, provenance, 4, "Qwen/Qwen3.8-27B", None, events)
+    assert reproduced_recorded_edit(edit_cfg, provenance, 4, model, commit, events)
+    assert reproduced_recorded_edit(edit_cfg, provenance, 4, model, commit, events, path="reconstruction")
+    assert not reproduced_recorded_edit(edit_cfg, provenance, 4, "Qwen/Other-7B", commit, events,
+                                        path="reconstruction")
+    assert not reproduced_recorded_edit(edit_cfg, provenance, 4, model, "other", events,
+                                        path="reconstruction")
+    assert not reproduced_recorded_edit(edit_cfg, provenance, 4, model, None, events, path="reconstruction")
     assert not reproduced_recorded_edit(
-        edit_cfg, provenance, 4, "Qwen/Qwen3.8-27B", "abc123",
-        events + [{"time": "2026-11-30T00:05:00+00:00", "event": "extract", "details": {}}])
-    assert not reproduced_recorded_edit({"rank": 1}, provenance, 4, "Qwen/Qwen3.8-27B", "abc123", events)
-    assert not reproduced_recorded_edit({"rank": 4, "taxonomy_stages": [{"role": "refusal"}]}, provenance, 4,
-                                        "Qwen/Qwen3.8-27B", "abc123", events)
+        edit_cfg, provenance, 4, model, commit,
+        events + [{"time": "2026-11-30T00:05:00+00:00", "event": "extract", "details": {}}],
+        path="reconstruction")
+    assert not reproduced_recorded_edit({"rank": 1}, provenance, 4, model, commit, events,
+                                        path="reconstruction")
+
+    # A rank search that chose fewer rows than the stored basis is what the reconstruction applies (issue #70,
+    # PR #95 review round 18). The same record is not reproduced by the export's single pass.
+    narrower = {"rank": 2, "energy_at_choice_rows": [0, 1], "rank_trials": [1, 2]}
+    assert reproduced_recorded_edit(narrower, provenance, 4, model, commit, events, path="reconstruction")
+    assert not reproduced_recorded_edit(narrower, provenance, 4, model, commit, events)
+
+    # The reconstruction applies each stage's recorded rows with the recorded alphas, so a staged edit is
+    # reproduced by it. The stage rows are read from the record, so the choice's energy rows, which belong to
+    # one stage only, cannot be read as the whole set the reconstruction touches.
+    staged = {"rank": 2, "energy_at_choice_rows": [4], "rank_trials": [1, 2],
+              "taxonomy_stages": [{"role": "refusal", "rows": [0, 4]}, {"role": "deflection", "rows": [4, 5]}]}
+    assert reproduced_recorded_edit(staged, provenance, 5, model, commit, events, path="reconstruction")
+    assert not reproduced_recorded_edit(staged, provenance, 5, model, commit, events)
+
+
+def test_a_run_that_records_no_base_verifies_nothing(tmp_path):
+    """A run with no provenance cannot say which model the edit was made from, so a later call cannot be read as
+    loading the run's own base: accepting every model would let a rate from unrelated weights stand as a
+    measurement of the recorded edit (issue #70, PR #95 review round 18)."""
+    from ablator.cli import reproduced_recorded_edit, same_base_as_recorded
+
+    assert not same_base_as_recorded({}, "Qwen/Qwen3.8-27B", "abc123")
+    assert not reproduced_recorded_edit({"rank": 1}, {}, 1, "Qwen/Qwen3.8-27B", "abc123", [],
+                                        path="reconstruction")
+
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="tiny", config="default")
+    update(manifest, edit={"arm": "ours", "op": "removal"})
+    _event(manifest, "edit", "2026-11-30T00:00:00+00:00", arm="ours", op="removal")
+    _eval(manifest, run_dir, arm="ours", time="2026-11-30T00:20:00+00:00", source="artifact",
+          writer_position=1, verified_base=False)
+    write(run_dir, manifest)
+    kinds = claim_types(load(run_dir), "ours", load_eval_results(run_dir))
+    assert kinds["necessity"]["status"] == "unmeasured"
+    assert "cannot tie to the edit" in kinds["necessity"]["reason"]
+
+
+def test_the_base_the_edit_loaded_is_the_base_a_measurement_is_read_against():
+    """Provenance can name a different model than the one the edit ran on, so comparing only against the
+    provenance block does not establish the edit's base. The edit records the model it loaded, and a
+    reconstruction is read against that (issue #70, PR #95 review round 18).
+
+    An edit block written before this records no base of its own, so the run's provenance is the record.
+    """
+    from ablator.cli import same_base_as_recorded
+
+    provenance = {"source": "Qwen/A", "revision": "sha1"}
+    edit = {"arm": "ours", "model": "Qwen/B", "requested_revision": "main", "resolved_revision": "sha2"}
+    assert not same_base_as_recorded(provenance, "Qwen/A", "sha1", edit)
+    assert same_base_as_recorded(provenance, "Qwen/B", "sha2", edit)
+    assert same_base_as_recorded(provenance, "Qwen/A", "sha1", {})
+
+
+def test_a_branch_name_is_verified_against_the_commit_it_resolves_to(monkeypatch):
+    """Provenance records the commit a revision resolved to, not the name it was asked for, so a branch or a tag
+    is compared after resolving (issue #70, PR #95 review round 18). A name that still points at the recorded
+    commit is the same base; a lookup that cannot answer leaves the identity unverified. A request that already
+    names the recorded commit needs no lookup.
+    """
+    from ablator import cli
+    from ablator.cli import same_base_as_recorded
+
+    provenance = {"source": "Qwen/A", "revision": "sha1", "requested_revision": "main"}
+    edit = {"arm": "ours", "model": "Qwen/A", "requested_revision": "main", "resolved_revision": "sha1"}
+    manifest = {"provenance": provenance, "edit": edit}
+
+    monkeypatch.setattr(cli, "resolved_commit", lambda source, revision: "sha1")
+    assert cli._base_commit(manifest, "Qwen/A", "main") == "sha1"
+    assert same_base_as_recorded(provenance, "Qwen/A", "main", edit, "sha1")
+
+    monkeypatch.setattr(cli, "resolved_commit", lambda source, revision: None)
+    assert not cli._base_commit(manifest, "Qwen/A", "main")
+    assert not same_base_as_recorded(provenance, "Qwen/A", "main", edit, None)
+    assert cli._base_commit(manifest, "Qwen/A", "sha1") == "sha1"
 
 
 def test_a_local_model_with_omitted_revision_is_the_same_base(tmp_path):

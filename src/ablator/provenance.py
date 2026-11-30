@@ -69,6 +69,22 @@ def _resolve_revision(source: str, revision: str | None) -> str:
     return info.sha or "unknown"
 
 
+def resolved_commit(source: str, revision: str | None) -> str | None:
+    """The commit a requested revision resolves to, or None when nothing can be resolved (issue #70, PR #95
+    review round 18).
+
+    A branch or a tag names a moving target, so the identity of a base can only be read from the commit it
+    resolves to. A lookup that answers nothing — an HTTP error, a cache miss while offline, a network that
+    cannot be reached — leaves the base unverified instead of guessing from the name it was given; those are the
+    failures the hub raises as OSError, and a missing library is not a failed lookup but a broken environment.
+    A local model directory is the sentinel the record uses.
+    """
+    try:
+        return _resolve_revision(source, revision)
+    except OSError:
+        return None
+
+
 def load_model_and_tokenizer(
     source: str,
     revision: str | None = None,

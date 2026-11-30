@@ -143,7 +143,9 @@ def _behavioural_reading(manifest: dict, evals: dict, arm_name: str | None,
     The operation is not an outcome. The hypothesis is answered by the rate the arm produced beside the base on
     the items each side could label, so a run that edited the weights but evaluated nothing leaves the claim
     unmeasured. The two sides are read on their own counts here: the record names no items both share, so the
-    reading says which counts it used.
+    reading says which counts it used. The base the reading is compared against has to be the base the edit was
+    made from, and a run that records no base cannot be read as comparing against one (issue #70, PR #95 review
+    round 18).
 
     `cmd_evaluate` stores the edited model's result at the top level of the refusal record and nests only the
     base, so the top level is read as the arm's own side when the record names no side for it (issue #70, review
@@ -222,10 +224,11 @@ def _behavioural_reading(manifest: dict, evals: dict, arm_name: str | None,
     weights_arm, loaded_edit, artifact_event = None, None, None
     if source == "artifact" or (source is None and artifacts_before):
         # The base side is loaded on its own, so an artifact can be compared against a different model than the one
-        # it was built from: the two sides then differ by more than the edit (issue #70, PR #95 review round 17).
+        # its edit was made from — a different commit behind the same name, or a run that records no base at all.
+        # The two sides then differ by more than the edit (issue #70, PR #95 review rounds 17 and 18).
         if own is not None and own.get("verified_base") is False:
-            return None, ("the evaluation compared the artifact against a base model the run did not record, so "
-                          "the two sides differ by more than the edit")
+            return None, ("the evaluation compared the artifact against a base the record cannot tie to the edit, "
+                          "so the two sides differ by more than the edit")
         # A record written before the source was recorded cannot say which source the call read. The evaluator
         # loads an artifact when one exists, so the preceding save or export history is the reading (issue #70,
         # PR #95 review round 3).
@@ -252,8 +255,8 @@ def _behavioural_reading(manifest: dict, evals: dict, arm_name: str | None,
     else:
         # The evaluation reconstructed the edit that was current when it ran: the last edit event before the
         # position the writer recorded (issue #70, PR #95 review round 2). The reconstruction is that edit's
-        # weights only when the record established that it applied what the edit applied, from the base the run
-        # recorded (issue #70, PR #95 review round 16).
+        # weights only when the record established that the rows it applied were the rows the edit chose, from
+        # the base the edit was made from (issue #70, PR #95 review rounds 16 and 18).
         # The reconstruction applies the direction the file carries at that moment, so an extract run that
         # overwrote the file after the edit being reported means the rate measured a different direction than that
         # edit chose (issue #70, PR #95 review rounds 10 and 16).

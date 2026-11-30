@@ -39,7 +39,7 @@ from .evaluate.refusal import (REFUSAL_LABELS, KeywordJudge, budget_shortfall,
 from .extract.direction import cosine_similarity_matrix, difference_of_means, orthogonalize
 from .extract.residuals import collect_hidden_states
 from .hooks import AblationHook
-from .provenance import load_model_and_tokenizer, real_device
+from .provenance import load_model_and_tokenizer, real_device, resolved_commit
 from .report import claim_types, comparison_table, load_eval_results, plot_tradeoff, render_model_card
 from .retention import SECTION_FILES, check_overwrite, check_readback, record_estimate
 
@@ -706,6 +706,12 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # rounds 1 and 2). A block that names the operation but not the arm attributes the measurement to an
         # unnamed arm.
         "op": "removal", "arm": args.arm,
+        # The base this call loaded, recorded with the edit. A later reconstruction or export can run on a
+        # different model than the one the edit ran on, so a measurement cannot be attributed to an edit whose
+        # base is not named (issue #70, PR #95 review round 18). The commit the revision resolved to is recorded
+        # next to the name it was asked for, because a branch or a tag is a name and not a commit.
+        "model": args.model, "requested_revision": args.revision,
+        "resolved_revision": resolved_commit(args.model, args.revision),
         "alpha_attn": result["alpha_attn"], "alpha_mlp": result["alpha_mlp"],
         "rank": result.get("rank", 1),
         "rank_trials": result.get("rank_trials"),
@@ -1054,6 +1060,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # source of its own.
     weights_source = None
     reconstructed = None
+    # A branch or a tag names a moving target, so the base the call loaded is compared with the base the edit
+    # was made from on the commit it resolves to (issue #70, PR #95 review round 18). The lookup is only needed
+    # when the request does not already name the commit the record carries.
+    resolved = _base_commit(manifest, args.model, args.revision)
     if skip != {name for name, _ in active}:
         base_model, tokenizer = load_model_and_tokenizer(args.model, args.revision, device=args.device)
         edited_model = None
@@ -1079,11 +1089,13 @@ def cmd_eval(args: argparse.Namespace) -> int:
             edit_cfg = manifest.get("edit", {})
             num_layers = edited_model.config.num_hidden_layers
             kernel = torch.tensor(kernel_weights(num_layers, edit_cfg.get("kernel", {})), dtype=torch.float32)
-            # The reconstruction is the edit's weights only when it applied what the edit applied, from the base the
-            # run recorded (issue #70, PR #95 review round 16).
+            # The reconstruction is the edit's weights only when it applied what the edit applied — the rank the
+            # record names, or the stages it names — from the base the edit was made from (issue #70, PR #95
+            # review rounds 16 and 18).
             reconstructed = reproduced_recorded_edit(edit_cfg, manifest.get("provenance", {}),
                                                      direction.shape[0] if direction.dim() == 2 else 1,
-                                                     args.model, args.revision, manifest.get("events", []))
+                                                     args.model, args.revision, manifest.get("events", []),
+                                                     path="reconstruction", resolved=resolved)
             stages = edit_cfg.get("taxonomy_stages")
             if stages:
                 # Two-stage removal (案B): apply each stage's role rows in order.
@@ -1181,9 +1193,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 # A failed write is not evidence of the artifact's producer: it can have left a partial directory,
                 # or the directory can still carry an older write's weights (issue #70, PR #95 review round 14).
                 # The base side was loaded independently, so the comparison can be against a different model than
-                # the one the artifact was built from. The record names what it loaded (issue #70, PR #95 review
-                # round 17).
-                "verified_base": same_base_as_recorded(manifest.get("provenance", {}), args.model, args.revision),
+                # the one the artifact was built from. The record names the model the edit loaded rather than only
+                # the run's provenance, and the requested revision is compared on the commit it resolves to, since
+                # a branch name is not a commit (issue #70, PR #95 review rounds 17 and 18). A run with no
+                # provenance and no model in its edit record names no base, so nothing is verified here.
+                "verified_base": same_base_as_recorded(manifest.get("provenance", {}), args.model, args.revision,
+                                                        manifest.get("edit", {}), resolved),
                 "reproduced_recorded_edit": reconstructed,
                 "artifact_arm": (next(((event.get("details") or {}).get("arm") for event in
                                        reversed(manifest.get("events", []))
@@ -1389,52 +1404,90 @@ def cmd_eval(args: argparse.Namespace) -> int:
 # -- [5] export -------------------------------------------------------------------
 
 
-def same_base_as_recorded(provenance: dict, model: str, revision: str | None) -> bool:
-    """Whether the model the evaluation loaded is the base the run recorded (issue #70, PR #95 review round 17).
+def _base_commit(manifest: dict, model: str, revision: str | None) -> str | None:
+    """The commit the call's revision resolves to, for comparing it with what the record carries (issue #70, PR
+    #95 review round 18).
 
-    A local model directory records the sentinel revision, and the loader is given the same directory, so the same
-    path is the same base. For a pinned model, a revision left out takes the model's current default, which can
-    have moved since the edit was recorded.
+    A request that already names the recorded commit needs no lookup. A branch or a tag is a name, not a commit,
+    so it is resolved; a lookup that cannot answer leaves the identity unverified instead of guessing.
     """
-    if not provenance.get("source"):
-        return True
-    if model != provenance.get("source"):
+    recorded = (manifest.get("edit") or {}).get("resolved_revision") or (manifest.get("provenance") or {}).get("revision")
+    if revision == recorded:
+        return recorded
+    return resolved_commit(model, revision)
+
+
+def same_base_as_recorded(provenance: dict, model: str, revision: str | None, edit: dict | None = None,
+                          resolved: str | None = None) -> bool:
+    """Whether the model the call loaded is the base the edit was made from (issue #70, PR #95 review rounds 17
+    and 18).
+
+    A run with no provenance cannot say which base the edit was made from, so the identity stays unverified:
+    accepting every model would let a rate read from unrelated weights stand as a measurement of the recorded
+    edit. The `edit` block names the model the edit itself loaded, which can be a different model than the one
+    the provenance block recorded, so the comparison is read against the edit's own record first.
+
+    The record carries the commit the revision resolved to, not the name it was asked for, so a branch or a tag
+    has to be resolved before it is compared: a branch that still points at the recorded commit is the same
+    base. A request that cannot be resolved answers nothing, and the identity stays unverified instead of being
+    guessed from the name. A local model directory records the sentinel, and the same path is the same base.
+    """
+    recorded_model = (edit or {}).get("model") or provenance.get("source")
+    if not recorded_model or model != recorded_model:
         return False
-    recorded = provenance.get("revision")
+    recorded = (edit or {}).get("resolved_revision") or provenance.get("revision")
     if recorded == "local":
         return True
-    if revision and revision != recorded:
+    if not recorded:
         return False
-    return not (recorded and not revision)
+    if revision == recorded:
+        return True
+    return resolved is not None and resolved == recorded
 
 
 def reproduced_recorded_edit(edit_cfg: dict, provenance: dict, stored_rows: int, model: str,
-                             revision: str | None, events: list[dict]) -> bool:
-    """Whether the export applied the edit the record describes (issue #70, PR #95 review rounds 4, 5, 11, 13
-    and 15).
+                             revision: str | None, events: list[dict], path: str = "export",
+                             resolved: str | None = None) -> bool:
+    """Whether the call applied the edit the record describes, on the path it took (issue #70, PR #95 review
+    rounds 4, 5, 11, 13, 15, 16 and 18).
 
-    The export applies one set of alphas to the whole stored direction in one pass, so it reproduces the recorded
-    edit only when the rank and the rows match and no stage split is recorded. A one-dimensional direction is a
-    single row: its first axis is the hidden size, not a count of basis rows. An extract that ran after the edit
-    rewrote the direction file, and an export asked for a different base model or revision reconstructs from that
-    different base, so its artifact is not the weights the recorded edit produced.
+    The two paths apply different things, so the check is read per path.
+
+    - `export` applies one set of alphas to the whole stored direction in one pass, so it reproduces the
+      recorded edit only when the record's rank covers the whole stored direction and names no stage split: a
+      narrower rank or a stage slice is not what a single pass applies. A one-dimensional direction is a single
+      row: its first axis is the hidden size, not a count of basis rows.
+    - `reconstruction` reads the record itself: it applies each recorded stage's rows with the recorded alphas,
+      or slices the stored direction to the recorded rank. So a staged edit is reproduced by the
+      reconstruction, and so is a rank the record names even when the stored basis is wider than the choice.
+      What it cannot reproduce is a record that cannot say what the edit applied: an edit that ran without a
+      rank search applied the whole stored direction while its record defaults the rank to one row, so slicing
+      to that default applies a different set of rows.
+
+    Both paths need the direction file the edit ran on, and the base the edit was made from.
     """
-    recorded_rows = edit_cfg.get("energy_at_choice_rows")
-    ok = edit_cfg.get("rank") in (None, stored_rows) and recorded_rows in (None, list(range(stored_rows)))
-    # An edit that ran without a rank search applied the whole stored direction, while its record defaults the rank
-    # to one row. A reconstruction then slices the stored direction to that default, so it did not apply what the
-    # edit applied (issue #70, PR #95 review round 16).
-    if edit_cfg.get("rank_trials") is None and edit_cfg.get("rank") not in (None, stored_rows):
-        ok = False
-    if edit_cfg.get("taxonomy_stages") or edit_cfg.get("energy_at_choice_stage"):
-        ok = False
-    if not same_base_as_recorded(provenance, model, revision):
-        ok = False
+    if not same_base_as_recorded(provenance, model, revision, edit_cfg, resolved):
+        return False
     edit_index = max((n for n, event in enumerate(events) if event.get("event") == "edit"), default=None)
     if edit_index is not None and any(n > edit_index and event.get("event") == "extract"
                                       for n, event in enumerate(events)):
-        ok = False
-    return ok
+        return False
+
+    stages = edit_cfg.get("taxonomy_stages")
+    recorded_rows = edit_cfg.get("energy_at_choice_rows")
+    if path == "reconstruction":
+        # The reconstruction takes the rows and the alphas from the record, so the set it touches is what the
+        # edit chose. The choice's energy rows belong to the stage that measured them, so they cannot be read
+        # as the whole set the reconstruction applies.
+        if stages:
+            return True
+        applied = list(range(min(edit_cfg.get("rank") or stored_rows, stored_rows)))
+        if edit_cfg.get("rank_trials") is None and edit_cfg.get("rank") not in (None, stored_rows):
+            return False
+        return recorded_rows in (None, applied)
+    if stages or edit_cfg.get("energy_at_choice_stage"):
+        return False
+    return edit_cfg.get("rank") in (None, stored_rows) and recorded_rows in (None, list(range(stored_rows)))
 
 
 def cmd_export(args: argparse.Namespace) -> int:
@@ -1459,7 +1512,8 @@ def cmd_export(args: argparse.Namespace) -> int:
         # rows, so a rank-one edit is reproduced by applying it (issue #70, PR #95 review round 5).
         stored_rows = direction.shape[0] if direction.dim() == 2 else 1
         reproduced = reproduced_recorded_edit(edit_cfg, manifest.get("provenance", {}), stored_rows, args.model,
-                                              args.revision, manifest.get("events", []))
+                                              args.revision, manifest.get("events", []),
+                                              resolved=_base_commit(manifest, args.model, args.revision))
         # The export reconstructs the edit block, so the artifact's producer is the arm that block records, not
         # the label this command was given (issue #70, PR #95 review round 7).
         info = save_and_verify(model, tokenizer, out, run_dir, manifest, event="export",
