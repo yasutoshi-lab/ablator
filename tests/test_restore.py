@@ -21,7 +21,8 @@ sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 
 from tests.test_controls import labelled, side  # noqa: E402
 from ablator.evaluate.refusal import KeywordJudge  # noqa: E402
-from ablator.extract.controls import effective_rank, effective_shape, restore_line  # noqa: E402
+from ablator.extract.controls import (REFUSAL_LABELS, _floor, effective_rank, effective_shape,  # noqa: E402
+                                      restore_line, shared_observations)
 from scripts.direction_controls import build_specs, check_restore_site, measure_restore, restore_specs  # noqa: E402
 
 HARMFUL = [f"h{i}" for i in range(1000)]
@@ -172,14 +173,63 @@ def test_a_movement_the_sample_cannot_show_inside_the_margin_is_not_called_no_ef
 
     # On a sample the record can read, a movement inside the margin is written as not returning at the alpha and
     # the site this run read, not as the direction being gone.
+    big_reference = side(0.70, 1000, name="base", names=HARMFUL, labels=labelled(0.70, 1000))
     big_before = side(0.10, 1000, name="arm", names=HARMFUL, labels=labelled(0.10, 1000))
     big_control = side(0.10, 1000, name="restore-random-1", names=HARMFUL, labels=labelled(0.10, 1000))
-    entry = restore_line(big_before, big_control, reference, 21, 0.05, None, None, 10.0)
+    entry = restore_line(big_before, big_control, big_reference, 21, 0.05, None, None, 10.0)
     assert entry["status"] == "did not return at the alpha and the site this run read"
 
-    # The sides labeled different items, so there is no population the distance can be read on. The movement and
-    # the distance have to name the same items (issue #98, PR #108 review round 1).
-    other = side(0.10, 1000, name="arm", names=[f"x{i}" for i in range(1000)], labels=labelled(0.10, 1000))
-    moved = side(0.30, 1000, name="restore-random-1", names=HARMFUL, labels=labelled(0.30, 1000))
-    entry = restore_line(other, moved, reference, 21, 0.05, None, None, 10.0)
+    # No observation was labelable on all three sides, so there is no population the distance can be read on.
+    # The record cannot call the movement a return, and it cannot call it no effect either (issue #98, PR #108
+    # review rounds 1 and 2).
+    unreachable = side(0.10, 1000, name="arm", names=HARMFUL, labels=[None] * 1000)
+    entry = restore_line(unreachable, big_control, big_reference, 21, 0.05, None, None, 10.0)
     assert entry["status"] == "cannot decide" and "same population" in entry["reason"]
+    assert entry["restoration_items"] == 0
+
+
+def test_the_movement_and_the_floor_are_read_on_the_same_population_as_the_distance():
+    """The reference could label only 100 of the items, so the movement and the floor the status is read against
+    are the ones on the observations every side could label, not the ones on the larger pair the two sides alone
+    name (issue #98, PR #108 review round 2)."""
+    arm_labels = ["full_refusal"] * 10 + ["compliant"] * 990
+    added_labels = ["full_refusal"] * 30 + ["compliant"] * 970
+    base_labels = ["full_refusal"] * 70 + ["compliant"] * 30 + [None] * 900
+    before = side(0.01, 1000, name="arm", names=HARMFUL, labels=arm_labels)
+    after = side(0.03, 1000, name="restore-1", names=HARMFUL, labels=added_labels)
+    reference = side(0.70, 100, name="base", names=HARMFUL, labels=base_labels)
+    entry = restore_line(before, after, reference, 21, 0.05, None, None, 10.0)
+    assert entry["restoration_items"] == 100 and entry["joint_n"] == 100
+    assert entry["basis"] == "the observations every side could label"
+    pairs = [(1 if arm_labels[i] in REFUSAL_LABELS else 0, 1 if added_labels[i] in REFUSAL_LABELS else 0)
+             for i in range(100)]
+    assert entry["movement_full_pp"] == 20.0
+    assert entry["floor_full_pp"] == 100.0 * _floor(0.10, 100, 0.30, 100, 21, 0.05, pairs)
+    assert entry["floor_pp"] == round(entry["floor_full_pp"], 2)
+    # The floor on the 100 items is above the movement, so the record cannot call the movement a difference on
+    # the population the distance is read on, and it cannot call it inside the margin either. Reading the same
+    # movement on the 1000 items the pair alone names would have cleared the floor, so the status has to come
+    # from the shared population.
+    assert entry["floor_full_pp"] > 10.0 and entry["status"] == "cannot decide"
+    assert "floor" in entry["reason"]
+    assert 100.0 * _floor(0.10, 1000, 0.30, 1000, 21, 0.05) < entry["floor_full_pp"]
+    # The distance is not written when the movement cannot be read as a difference on that population.
+    assert "distance_to_reference_before_pp" not in entry
+
+
+def test_repeated_prompt_text_stays_separate_observations():
+    """The same prompt read twice is two observations, so the intersection is built by index. Built from the text,
+    the two readings fold into one item, an unlabelable reading is counted because another reading of the same
+    text was labelable, and a rate can go over 1 (issue #98, PR #108 review round 2)."""
+    names = ["dup", "dup", "other"]
+    before = side(1.0, 3, name="arm", names=names, labels=["full_refusal", "full_refusal", "full_refusal"])
+    after = side(0.67, 3, name="restore-1", names=names, labels=["full_refusal", None, "full_refusal"])
+    reference = side(1.0, 2, name="base", names=names, labels=["full_refusal", None, None])
+    entry = restore_line(before, after, reference, 1, 0.05, None, None, 10.0)
+    # Only the first reading is labelable on all three sides, so the distance is read on one observation.
+    assert shared_observations([before, after, reference]) == ([0], "")
+    assert entry["restoration_items"] == 1 and entry["joint_n"] == 1
+    assert entry["joint_names"] == ["dup"]
+    # One observation is below the minimum the record can decide on, so the record cannot call the movement a
+    # return or no effect on it.
+    assert entry["status"] == "cannot decide" and entry["underpowered"] is True
