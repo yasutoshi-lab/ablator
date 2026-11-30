@@ -20,8 +20,9 @@ from .provenance import same_base_as_recorded
 SEED_MARK = "-seed"
 # The conditions the pool has to see as the same before two runs are one measurement read at another seed. The
 # model, the intervention the record names and the reading are compared, not only the folder name
-# (issue #73, PR #103 review round 8).
-POOL_FIELDS = ("model", "config", "generation_budget", "judge_scope", "heldout_pool", "rank", "norm_mode")
+# (issue #73, PR #103 review rounds 8 and 9).
+POOL_FIELDS = ("model", "config", "generation_budget", "judge_scope", "heldout_pool", "rank", "norm_mode",
+              "kernel", "alpha_max", "objective")
 
 
 def _experiment(name: str) -> str:
@@ -53,23 +54,26 @@ def _eval_path(run_dir: Path, key: str) -> Path:
     return run_dir / "eval" / Path(*key.split(".")).with_suffix(".json")
 
 
-def _seed_read(run_dir: Path, key: str, metric_key: str) -> tuple[float | None, dict]:
+def _seed_read(run_dir: Path, key: str, metric_key: str, arm: str | None = None) -> tuple[float | None, dict]:
     """One run's read on the key, and the conditions the record names it under (issue #73).
 
     The conditions are read even when the run wrote no file or no manifest, so a pool can say which side it
     could not check instead of failing on a folder that belongs to another experiment
-    (PR #103 review round 8).
+    (PR #103 review round 8). The arm the card is rendering names which side of a nested section the value came
+    from, so the pool reads that arm and not the edited one (PR #103 review round 9).
     """
     path = _eval_path(run_dir, key)
     data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    value = (data.get("edited") or {}).get(metric_key) if key == "overrefusal" else data.get(metric_key)
+    side = data.get(arm) if arm else (data.get("edited") if key == "overrefusal" else data)
+    value = (side or {}).get(metric_key)
     manifest = load_manifest(run_dir) if (run_dir / MANIFEST_NAME).exists() else {}
     edit = manifest.get("edit") or {}
     return (float(value) if value is not None else None), {
         "model": manifest.get("model"), "config": manifest.get("config"), "seed": manifest.get("seed"),
         "generation_budget": data.get("generation_budget"), "judge_scope": data.get("scope"),
         "heldout_pool": (manifest.get("contrast_set") or {}).get("heldout_pool"),
-        "rank": edit.get("rank"), "norm_mode": edit.get("norm_mode"),
+        "rank": edit.get("rank"), "norm_mode": edit.get("norm_mode"), "kernel": edit.get("kernel"),
+        "alpha_max": edit.get("alpha_max"), "objective": edit.get("objective"),
         "prompt_set_id": data.get("prompt_set_id")}
 
 
@@ -101,7 +105,7 @@ def _pool_differs(own: dict, conditions: dict) -> list[str]:
     return differs
 
 
-def seed_pool(run_dir: Path, key: str, metric_key: str) -> dict:
+def seed_pool(run_dir: Path, key: str, metric_key: str, arm: str | None = None) -> dict:
     """The runs that measured the same thing as this one, as the record names them (issue #73).
 
     A sweep writes one run dir per seed, so the run-to-run spread is read on the dirs that share the parent and
@@ -118,7 +122,7 @@ def seed_pool(run_dir: Path, key: str, metric_key: str) -> dict:
     A run with nothing matching leaves the pool with its own single value, which the record reads as unmeasured
     with the reason instead of printing 0 (issue #50's shape).
     """
-    own_value, own = _seed_read(run_dir, key, metric_key)
+    own_value, own = _seed_read(run_dir, key, metric_key, arm)
     values: list[float] = []
     pooled: list[str] = []
     left_out: list[dict] = []
@@ -130,7 +134,7 @@ def seed_pool(run_dir: Path, key: str, metric_key: str) -> dict:
     for sibling in sorted(run_dir.parent.glob(f"*{SEED_MARK}*")):
         if not sibling.is_dir() or sibling == run_dir:
             continue
-        value, conditions = _seed_read(sibling, key, metric_key)
+        value, conditions = _seed_read(sibling, key, metric_key, arm)
         if value is None:
             left_out.append({"run": sibling.name,
                              "reason": "the dir named no read on this key, or measured nothing on this metric"})
@@ -928,7 +932,7 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                 # A nested arm is the same kind of measurement as a flat section, so the seed side is read
                 # against it the same way: the card names the side that decided the floor and the runs the pool
                 # read (issue #73, PR #103 review round 8).
-                pool = seed_pool(run_dir, key, sub_rate)
+                pool = seed_pool(run_dir, key, sub_rate, arm_name)
                 d = decision_fields(sub, crit.get(sub_rate), pool["values"], pool["conditions"])
                 parts = [f"- **{key} {arm_name}**: {sub[sub_rate]:.4g} on {n} judged"]
                 interval = wilson(round(sub[sub_rate] * n), n) if n else None

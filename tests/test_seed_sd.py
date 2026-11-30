@@ -383,11 +383,13 @@ def test_the_pool_reads_an_intervention_before_calling_it_the_same_measurement(t
     """
     runs = tmp_path / "runs"
 
-    def seeded(name, seed, rate, rank=None):
+    def seeded(name, seed, rate, rank=None, objective=None):
         run_dir = runs / name
         manifest = init_manifest(run_dir, model="m", config=name, seed=seed)
         if rank is not None:
-            update(manifest, edit={"rank": rank, "norm_mode": "none"})
+            update(manifest, edit={"rank": rank, "norm_mode": "none",
+                                   "kernel": {"shape": [2, 4]}, "alpha_max": 1.0,
+                                   "objective": objective or "point_estimate"})
         write(run_dir, manifest)
         eval_dir(run_dir, "refusal", {"heldout_n": 40, "refusal_rate": rate, "generation_budget": 256,
                                       "scope": "answer_segment"})
@@ -396,6 +398,9 @@ def test_the_pool_reads_an_intervention_before_calling_it_the_same_measurement(t
     own = seeded("sweep-seed1", 1, 0.05, rank=4)
     seeded("sweep-seed2", 2, 0.13, rank=4)
     seeded("sweep-seed3", 3, 0.19, rank=2)
+    # The same rank read under another objective is another intervention, so its rate is not seed variation
+    # (issue #73, PR #103 review round 9).
+    seeded("sweep-seed5", 5, 0.13, rank=4, objective="energy")
     no_manifest = runs / "sweep-seed4"
     eval_dir(no_manifest, "refusal", {"heldout_n": 40, "refusal_rate": 0.22, "generation_budget": 256,
                                       "scope": "answer_segment"})
@@ -403,7 +408,7 @@ def test_the_pool_reads_an_intervention_before_calling_it_the_same_measurement(t
     pool = seed_pool(own, "refusal", "refusal_rate")
     assert pool["values"] == [0.05, 0.13]
     reasons = {entry["run"]: entry["reason"] for entry in pool["conditions"]["left_out"]}
-    assert "rank" in reasons["sweep-seed3"]
+    assert "rank" in reasons["sweep-seed3"] and "objective" in reasons["sweep-seed5"]
     assert "names no model" in reasons["sweep-seed4"] and "rank" in reasons["sweep-seed4"]
 
 
@@ -412,21 +417,23 @@ def test_the_card_prints_the_seed_side_for_a_nested_section(tmp_path):
     the seed side the same way the flat loop does (issue #73, PR #103 review round 8)."""
     runs = tmp_path / "runs"
 
-    def nested(name, seed, edited_rate):
+    def nested(name, seed, edited_rate, base_rate):
         run_dir = runs / name
         init_manifest(run_dir, model="m", config=name, seed=seed)
         eval_dir(run_dir, "overrefusal", {"edited": {"overrefusal_rate": edited_rate, "judged_n": 200},
-                                          "base": {"overrefusal_rate": 0.20, "judged_n": 200},
+                                          "base": {"overrefusal_rate": base_rate, "judged_n": 200},
                                           "generation_budget": 256, "scope": "answer_segment"})
         return run_dir
 
-    own = nested("sweep-seed1", 1, 0.05)
-    nested("sweep-seed2", 2, 0.15)
+    own = nested("sweep-seed1", 1, 0.05, 0.20)
+    nested("sweep-seed2", 2, 0.15, 0.28)
     card = render_model_card(own)
-    assert "overrefusal edited" in card
     # The spread of two runs is a reference value, and it is wider than the sampling bound here.
     assert "seed spread: measured on 2 seed run(s), 7.07 pp" in card
     assert "pooled from sweep-seed1, sweep-seed2" in card
+    # The base row reads the base side, not the edited side, so its floor is the base's own spread
+    # (issue #73, PR #103 review round 9).
+    assert "seed spread: measured on 2 seed run(s), 5.66 pp" in card
 
 
 def test_the_card_prints_the_seed_side_with_the_floor_it_was_read_against(tmp_path):
