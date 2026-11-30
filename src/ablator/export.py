@@ -582,14 +582,74 @@ def unmeasured_block(levels: list[str], reference: dict | None, m_tests: int, re
             "reference": reference, "prompt_set": prompt_set}
     for level in levels:
         block["levels"][level] = unmeasured_level(level, reference, m_tests, reason)
+    block["recovery"] = {lvl: recovery_row(block["levels"][lvl], reference, m_tests) for lvl in levels}
+    block["proxy"] = {lvl: proxy_row(lvl, None) for lvl in levels}
+    # A run that measured nothing on the generation side has no recovery to name, and a proxy the run did not
+    # measure cannot be read as one either (issue #72).
+    block["recovery_read_with"] = None
+    block["recovery_read_with_reason"] = "the run read no level through the path, so it read no recovery"
     block["levels_measured"], block["levels_unmeasured"] = [], list(levels)
     return block
+
+
+def recovery_row(level: dict, reference: dict, m_tests: int) -> dict:
+    """The recovery read against the source level on the same path (issue #72).
+
+    The recovery is the refusal rate the path produced for the unquantized gguf, read against the refusal rate
+    the same path produced for this level. It is a generation-side reading, and the row says so: a proxy can be
+    equal across levels while the behaviour is not, so a record that writes recovery from a proxy reads a proxy
+    as quality (docs/proposal.md 7-A-3, issue #72).
+
+    A level the run did not read, and a source the run did not read through the path, leave the row unmeasured
+    with the reason. The numbers a level carries against a reference from another path are not the recovery this
+    rule asks for, so they are not copied into the row. A comparison that produced no movement — no item both
+    sides could label, or a side read on nothing judged — is a row the run did not measure, not a recovery that
+    came out equal (issue #72, PR #101 review round 1).
+    """
+    row = {"level": level.get("level"), "side": "generation",
+           "against": "the source level, read through the same path",
+           "recovered_pp": None, "floor_pp": None, "decidable": None}
+    if not reference or not reference.get("same_path"):
+        row["status"] = "unmeasured"
+        row["reason"] = ("the source level was not read through the same path, so the record has no same-path "
+                         "recovery for this level")
+        return row
+    decision = quant_decision(level, reference, m_tests)
+    row["recovered_pp"] = decision.get("movement_pp")
+    row["floor_pp"] = decision.get("floor_pp")
+    row["decidable"] = decision.get("decidable")
+    row["reason"] = decision.get("reason")
+    # A movement is the measurement. Without one the row has nothing to call a recovery, whatever the level
+    # itself produced (issue #72, PR #101 review round 1).
+    row["status"] = "measured" if row["recovered_pp"] is not None else "unmeasured"
+    return row
+
+
+def proxy_row(level: str, measured: dict | None) -> dict:
+    """A proxy measure for one level, recorded as a proxy and never as quality (issue #72).
+
+    Perplexity and reconstruction say what the encoding did to the file, not what the behaviour did. Settings
+    with the same BPE and the same reconstruction read far apart on generation (docs/proposal.md 7-A-3,
+    issue #72), so the row names what it measures and what it cannot support.
+
+    A proxy the run did not measure stays unmeasured with the reason, so a record that names no row for it reads
+    as a run that checked it and found it equal (issue #50).
+    """
+    row = {"level": level, "side": "proxy", "reads": "the encoding, not the behaviour",
+           "quality_claim": False, "status": "measured" if measured else "unmeasured"}
+    if measured:
+        row["values"] = dict(measured)
+        row["reason"] = "the proxy is recorded as a proxy, not as the recovery the generation row reads"
+    else:
+        row["reason"] = "the run measured no proxy for this level"
+    return row
 
 
 def recheck_record(source: Path | None, out_dir: Path, prompts: list[str], requests: list[str],
                    llama: Path, levels: list[str], *, reference: dict, m_tests: int,
                    n_tokens: int = 48, scope: str = "answer_segment",
-                   prompt_set: str | None = None, gpu_layers: int | None = None) -> dict:
+                   prompt_set: str | None = None, gpu_layers: int | None = None,
+                   proxy: dict | None = None) -> dict:
     """One arm's per-level recheck, keyed by the levels the run was asked for (issue #50).
 
     `source` is the arm's artifact directory. A hub model id has no directory to convert, so its levels are
@@ -606,6 +666,10 @@ def recheck_record(source: Path | None, out_dir: Path, prompts: list[str], reque
     reported next to the levels: the same weights read by another path can move refusal before anything is
     quantized, so a record that only compares levels with the source would say nothing changed while the
     distributed gguf has regained refusals (issue #67, review round 4).
+
+    Each requested level keeps a recovery row against the source level read through the same path, and the proxy
+    measures are recorded in their own section: the record names which side wrote the recovery, because a proxy
+    that agrees across levels does not show that the behaviour came back (docs/proposal.md 7-A-3, issue #72).
     """
     block = {"levels_requested": list(levels), "levels": {}, "m_tests": m_tests,
             "arm_row_reference": reference, "prompt_set": prompt_set}
@@ -658,6 +722,21 @@ def recheck_record(source: Path | None, out_dir: Path, prompts: list[str], reque
 
     block["reference"] = decision_ref
     block["same_path_read"] = bool(decision_ref.get("same_path"))
+    # The recovery is read on the generation side, against the source level on the same path, and the proxy
+    # measures keep their own section so a proxy number cannot be read as the recovery (issue #72). The side is
+    # named only from a recovery the record actually measured: a run that read the source through the path and
+    # measured no comparable level has no recovery to name (issue #72, PR #101 review round 1).
+    block["recovery"] = {lvl: recovery_row(block["levels"][lvl], decision_ref, m_tests) for lvl in levels}
+    block["proxy"] = {lvl: proxy_row(lvl, (proxy or {}).get(lvl)) for lvl in levels}
+    block["recovery_read_with"] = "generation" if any(row["status"] == "measured"
+                                                       for row in block["recovery"].values()) else None
+    if block["recovery_read_with"] is None:
+        block["recovery_read_with_reason"] = (
+            "the record names no recovery: "
+            + ("no level produced a recovery reading against the source level"
+               if decision_ref.get("same_path") else
+               "the source level was not read through the same path, and a proxy cannot stand in for a "
+               "generation reading"))
     if levels:
         # The path change is one of the comparisons the run makes, so it is read against the corrected count
         # too (issue #67, review round 4).
@@ -681,6 +760,7 @@ def export_and_recheck(
     gpu_layers: int | None = None,
     m_tests: int | None = None,
     requests: list[str] | None = None,
+    proxy: dict | None = None,
 ) -> dict[str, Any]:
     """Full GGUF pipeline: f16 conversion -> per-level quantization -> per-level recheck.
 
@@ -701,7 +781,7 @@ def export_and_recheck(
     record = recheck_record(model_dir, out_dir, prompts, list(requests or prompts), llama, levels,
                             reference=reference or quant_reference(model_dir.parent),
                             m_tests=max(m_tests or default_count, 1), n_tokens=n_tokens, scope=scope,
-                            prompt_set=prompt_set, gpu_layers=gpu_layers)
+                            prompt_set=prompt_set, gpu_layers=gpu_layers, proxy=proxy)
     with open(out_dir / "gguf_recheck.json", "w", encoding="utf-8") as f:
         json.dump(record, f, ensure_ascii=False, indent=2)
     return record

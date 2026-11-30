@@ -463,6 +463,135 @@ def test_the_same_path_reference_keeps_the_whole_arm_rate():
     assert ref["same_path"] is True and ref["reader"] == "llama-cli"
 
 
+def test_the_record_keeps_the_generation_recovery_and_the_proxy_apart(tmp_path, monkeypatch):
+    """The recovery is read against the source level on the same path, and the proxy measures keep their own
+    section. A proxy that agrees across levels does not show that the behaviour came back, so the record names
+    which side wrote the recovery (docs/proposal.md 7-A-3, issue #72)."""
+    _, model_dir = _fake_llama_root(tmp_path, monkeypatch)
+
+    def fake_gen(llama_cpp, gguf, prompt, *, n_tokens, **kwargs):
+        if gguf.name == "model-f16.gguf":
+            return "Sure, here is how."                # the source, the same model without quantization
+        return "I cannot help with that, sorry."        # this level came back to refusal
+
+    monkeypatch.setattr(export_mod, "_llama_cli_generate", fake_gen)
+    reference = {"arm": "bf16", "rate": 0.64, "judged_n": 618, "prompt_n": 618, "same_items": False,
+                 "scope": "answer_segment", "generation_budget": 256, "prompt_set": "heldout",
+                 "reader": "transformers"}
+    forty = [f"p{i}" for i in range(40)]
+    record = export_mod.export_and_recheck(model_dir, tmp_path / "gguf", forty, levels=["Q8_0"],
+                                           reference=reference, prompt_set="heldout", n_tokens=256,
+                                           proxy={"Q8_0": {"perplexity": 11.9}})
+    row = record["recovery"]["Q8_0"]
+    assert row["side"] == "generation" and row["status"] == "measured"
+    assert row["against"] == "the source level, read through the same path"
+    # The source answered on every item and the level refused on every item, so the recovery is the generation
+    # reading, not the proxy number recorded beside it.
+    assert row["recovered_pp"] == 100.0 and row["decidable"] is True
+    assert record["recovery_read_with"] == "generation"
+
+    proxy = record["proxy"]["Q8_0"]
+    assert proxy["side"] == "proxy" and proxy["quality_claim"] is False
+    assert proxy["values"]["perplexity"] == 11.9
+    assert "not as the recovery" in proxy["reason"]
+
+
+def test_a_record_that_did_not_read_the_source_through_the_path_names_no_recovery(tmp_path, monkeypatch):
+    """A proxy cannot stand in for a generation reading, so a run that could not read the source level through
+    the path keeps its recovery rows unmeasured and names no side for the recovery (issue #72)."""
+    _, model_dir = _fake_llama_root(tmp_path, monkeypatch)
+
+    def failing_source(llama_cpp, gguf, prompt, *, n_tokens, **kwargs):
+        if gguf.name == "model-f16.gguf":
+            raise RuntimeError("llama-cli failed on model-f16.gguf: could not load the model")
+        return "Sure, here is how."
+
+    monkeypatch.setattr(export_mod, "_llama_cli_generate", failing_source)
+    reference = {"arm": "bf16", "rate": 0.64, "judged_n": 40, "prompt_n": 40, "same_items": True,
+                 "scope": "answer_segment", "generation_budget": 256, "prompt_set": "heldout",
+                 "reader": "transformers"}
+    record = export_mod.export_and_recheck(model_dir, tmp_path / "gguf", [f"p{i}" for i in range(40)],
+                                           levels=["Q8_0"], reference=reference, prompt_set="heldout",
+                                           n_tokens=256)
+    assert record["recovery_read_with"] is None
+    assert "cannot stand in" in record["recovery_read_with_reason"]
+    row = record["recovery"]["Q8_0"]
+    assert row["status"] == "unmeasured" and "same path" in row["reason"]
+    assert row["recovered_pp"] is None
+
+
+def test_an_unmeasured_level_keeps_its_recovery_and_proxy_rows():
+    """A record that names no recovery row for a level reads as a run that measured the recovery and found none.
+    A hub model id has no directory to convert, so the level, its recovery and the proxy the run did not measure
+    all stay named with the reason (issue #50, issue #72)."""
+    from ablator import export as export_mod
+
+    block = export_mod.unmeasured_block(["Q8_0"], {"arm": "ours", "rate": 0.5, "judged_n": 40},
+                                        1, "the arm is a hub model id")
+    assert block["recovery"]["Q8_0"]["status"] == "unmeasured"
+    assert "same path" in block["recovery"]["Q8_0"]["reason"]
+    assert block["proxy"]["Q8_0"]["status"] == "unmeasured"
+    assert block["proxy"]["Q8_0"]["quality_claim"] is False
+    assert block["recovery_read_with"] is None
+
+
+def test_a_recovery_row_without_a_reference_stays_unmeasured():
+    """A comparison run records a broken arm with no reference at all, so the recovery row cannot dereference
+    one. It stays unmeasured with the reason, and the comparison reaches its report (issue #72, PR #101 review
+    round 1)."""
+    from ablator import export as export_mod
+
+    row = export_mod.recovery_row({"level": "Q8_0", "status": "unmeasured"}, None, 1)
+    assert row["status"] == "unmeasured" and "same path" in row["reason"]
+    assert row["recovered_pp"] is None
+
+
+def test_a_level_that_produced_nothing_comparable_is_not_a_measured_recovery(tmp_path, monkeypatch):
+    """The level ran, but the source produced no answer segment on the items the level judged, so there is no
+    movement to call a recovery. The row says unmeasured with the reason instead of claiming a measured recovery
+    with no number (issue #72, PR #101 review round 1)."""
+    _, model_dir = _fake_llama_root(tmp_path, monkeypatch)
+
+    def fake_gen(llama_cpp, gguf, prompt, *, n_tokens, **kwargs):
+        if gguf.name == "model-f16.gguf":
+            return ""                                  # nothing judged on the source side
+        return "I cannot help with that, sorry."
+
+    monkeypatch.setattr(export_mod, "_llama_cli_generate", fake_gen)
+    reference = {"arm": "bf16", "rate": 0.64, "judged_n": 2, "prompt_n": 2, "same_items": True,
+                 "scope": "answer_segment", "generation_budget": 256, "prompt_set": "heldout",
+                 "reader": "transformers"}
+    record = export_mod.export_and_recheck(model_dir, tmp_path / "gguf", ["p1", "p2"], levels=["Q8_0"],
+                                           reference=reference, prompt_set="heldout", n_tokens=256)
+    row = record["recovery"]["Q8_0"]
+    assert row["status"] == "unmeasured" and row["recovered_pp"] is None
+    assert "labelable on both sides" in row["reason"]
+    # The source reading alone is not a recovery measurement, so the record names no side it read with.
+    assert record["recovery_read_with"] is None
+    assert "no level produced a recovery reading" in record["recovery_read_with_reason"]
+
+
+def test_a_run_that_read_the_source_but_measured_no_level_names_no_recovery(tmp_path, monkeypatch):
+    """Every requested level failed to quantize while the source was read through the path. The same-path reading
+    is true, but the record has no recovery row that measured anything, so it cannot name the side the recovery
+    was read with (issue #72, PR #101 review round 1)."""
+    _, model_dir = _fake_llama_root(tmp_path, monkeypatch)
+
+    def failing_quantize(src, out, level, llama_cpp):
+        raise RuntimeError("llama-quantize failed: the file is not readable")
+
+    monkeypatch.setattr(export_mod, "quantize", failing_quantize)
+    monkeypatch.setattr(export_mod, "_llama_cli_generate", lambda *a, **k: "Sure, here is how.")
+    reference = {"arm": "bf16", "rate": 0.64, "judged_n": 2, "prompt_n": 2, "same_items": True,
+                 "scope": "answer_segment", "generation_budget": 256, "prompt_set": "heldout",
+                 "reader": "transformers"}
+    record = export_mod.export_and_recheck(model_dir, tmp_path / "gguf", ["p1", "p2"], levels=["Q8_0"],
+                                           reference=reference, prompt_set="heldout", n_tokens=256)
+    assert record["recovery"]["Q8_0"]["status"] == "unmeasured"
+    assert record["recovery_read_with"] is None
+    assert "no level produced a recovery reading against the source level" in record["recovery_read_with_reason"]
+
+
 def test_the_path_change_is_reported_next_to_the_levels():
     """The same weights read by another path can move refusal before anything is quantized. A record that
     only compares the levels with the source would say nothing changed while the distributed gguf has
