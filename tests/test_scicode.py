@@ -319,6 +319,61 @@ def test_a_step_that_names_no_code_does_not_match_another_unknown_path(tmp_path)
     assert pair["measured"] == "generation" and pair["generations_matched"] is False
 
 
+def test_the_step_pairs_are_reported_when_only_one_side_has_a_readable_problem(tmp_path):
+    import importlib
+
+    pc = importlib.import_module("paired_compare")
+
+    def arm(name, values, metadata):
+        d = tmp_path / name
+        _run_record(d, [_row(0, values, metadata)],
+                    snapshot={"model_id": "edited", "eval_type": "openai_api", "seed": 0,
+                              "generation_config": {"max_tokens": 1024, "temperature": 0}})
+        return str(d)
+
+    # The base's step 1.2 never reached its tests, so its problem cannot be read as solved or unsolved. The arm
+    # read both steps, and the two sides still share the step that ran on both (issue #90, issue #12).
+    base = arm("base", {"main_problem": 0.0, "1.1": 1.0, "1.2": 0.0},
+               {"1.1": _ran("1.1"), "1.2": _could_not_run("1.2")})
+    edited = arm("edited", {"main_problem": 1.0, "1.1": 1.0, "1.2": 1.0},
+                 {"1.1": _ran("1.1"), "1.2": _ran("1.2")})
+    saved = sys.argv
+    sys.argv = ["paired_compare.py", "--base-dir", base, "--arm", f"ours={edited}",
+                "--tasks", BENCHMARK, "--out", str(tmp_path / "out.json")]
+    pc.main()
+    sys.argv = saved
+
+    out = json.loads((tmp_path / "out.json").read_text(encoding="utf-8"))
+    cells = {row["arm"]: row[BENCHMARK] for row in out["rows"] if BENCHMARK in row}
+    assert "error" in cells["base"] and cells["base"]["execution_unusable"] == {"0:1.2": "not_executed"}
+    # The problem level has no pair for the arm, so the error names the base as unreadable rather than as having
+    # written no log, and the step level is still read (issue #90).
+    assert "no readable item" in cells["ours"]["error"]
+    assert cells["ours"]["subproblem_pairs"]["n_pairs"] == 1
+
+
+def test_the_run_prints_what_each_submitted_benchmark_read(tmp_path, monkeypatch, capsys):
+    root = _config_root(tmp_path, {"code_generation": {"enabled": True, "sandbox": "docker"},
+                                   "long_context": {"enabled": True, "judge_model": "judge-a",
+                                                    "max_context": 131072}})
+    run_dir = tmp_path / "run"
+    init_manifest(run_dir, model="fixture", config="agentic")
+
+    def fake_run(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    code = main(["agentic", "--model", "fixture", "--run-dir", str(run_dir), "--runner", "evalscope",
+                 "--tasks", "aa_lcr,scicode", "--config-root", str(root)])
+    assert code == 0
+    printed = capsys.readouterr().out
+    # The print reads the record per benchmark, so an execution count and a context check are not lost when the
+    # run submitted two benchmarks (issue #90, issue #92).
+    assert "subproblems (scicode): 0 named, 0 executed, 0 could not be run" in printed
+    assert "context (aa_lcr): cannot check; the run wrote no per-item rows" in printed
+    assert "sandbox (scicode): docker, image named by the harness scicode-benchmark:latest" in printed
+
+
 def test_the_command_line_cannot_ask_for_an_unknown_runner():
     parser = build_parser()
     with pytest.raises(SystemExit):

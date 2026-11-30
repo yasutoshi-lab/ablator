@@ -1674,22 +1674,25 @@ def cmd_agentic(args: argparse.Namespace) -> int:
     if args.runner == "evalscope":
         # The harness and the scoring path are the measurement here: the score is what the judge answered, or what
         # the tests answered about the code the model wrote, so both have to be named in the record for the number
-        # to be attributable (issues #92 and #90).
+        # to be attributable (issues #92 and #90). The record keeps each benchmark the run submitted apart, so the
+        # print reads it per benchmark instead of reading one field for the first task it was handed.
         print(f"harness: evalscope {result.get('harness_version')}")
         if judge:
             print(f"judge: {judge_model or 'not named'} version "
                   f"{result.get('judge_version') or 'not named by the run'}")
-        if sandbox:
-            print(f"sandbox: {sandbox['engine']}, image named by the harness "
-                  f"{(result.get('benchmark') or {}).get('sandbox_image_named') or 'not named'}")
-            sub = result.get("subproblems")
-            if sub:
-                print(f"subproblems: {sub['named']} named, {sub['executed']} executed, "
-                      f"{len(sub['not_executed'])} could not be run")
-        check = result.get("context_check")
-        if check:
-            print(f"context: {check['status']}, largest input the run named {check['max_input_tokens']} tokens "
-                  f"against {check.get('context_length') or 'a context length the run named nothing'}")
+        checks = result.get("checks") or {}
+        for benchmark, facts in (result.get("benchmarks") or {}).items():
+            check = checks.get(benchmark) or {}
+            if sandbox and facts.get("sandbox_image_named"):
+                print(f"sandbox ({benchmark}): {sandbox['engine']}, image named by the harness "
+                      f"{facts['sandbox_image_named']}")
+            if "executed" in check:
+                print(f"subproblems ({benchmark}): {check['named']} named, {check['executed']} executed, "
+                      f"{len(check['not_executed'])} could not be run")
+            elif check:
+                print(f"context ({benchmark}): {check['status']}, largest input the run named "
+                      f"{check['max_input_tokens']} tokens against "
+                      f"{check.get('context_length') or 'a context length the run named nothing'}")
     print(f"written {run_dir / 'agentic'}")
     return 0
 
