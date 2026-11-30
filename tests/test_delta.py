@@ -2,8 +2,8 @@
 
 The record has to keep what the edit family can express apart from what a quantization or a trained merge adds
 outside it, and it keeps the weight-side rows apart from the behaviour rows: a small change in the weights is not
-a small change in refusal. The tests build a small gguf file and read it back, so the format is checked without a
-model (issue #94).
+a small change in refusal. The tests build a small gguf file the way the format writes one, so the reader is
+checked against the format rather than against its own fixture (issue #94, PR #110 review round 1).
 """
 
 from __future__ import annotations
@@ -22,81 +22,107 @@ sys.path.insert(0, str(PROJECT_ROOT / "src"))
 sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 
 from ablator.extract import delta
-from scripts.artifact_delta import build_record, read_tensors
+from scripts.artifact_delta import Checkpoint, build_record, match_controls
 
 HIDDEN = 4
 BASIS = torch.tensor([[0.0, 0.0, 1.0, 0.0]]).double()
+KEY = "model.layers.3.mlp.down_proj.weight"
 
 
-def write_gguf(path: Path, tensors: list[tuple[str, list[int], int, bytes]], metadata: dict[str, int]) -> Path:
-    """A gguf file with the records the format carries, then the data section at the aligned position (issue #97)."""
-    out = bytearray(b"GGUF")
-    out += np.uint32(3).tobytes()
-    out += np.uint32(len(tensors)).tobytes()
-    out += np.uint32(len(metadata)).tobytes()
+def write_gguf(path: Path, tensors: list[tuple[str, list[int], int, bytes]], metadata: dict,
+              alignment: int = delta.GGUF_DEFAULT_ALIGNMENT) -> Path:
+    """A gguf written the way the format puts it on disk: 64-bit counts, 64-bit dims, an aligned data section.
+
+    `metadata` entries are written as string keys with uint32 values (value type 4), which is the kind the test
+    needs to name. Tensor offsets are relative to the data section, not to the start of the file (issue #97, PR
+    #110 review round 1).
+    """
+    head = bytearray(b"GGUF")
+    head += np.uint32(3).tobytes()
+    head += np.uint64(len(tensors)).tobytes()
+    head += np.uint64(len(metadata)).tobytes()
     for key, value in metadata.items():
-        out += np.uint64(len(key)).tobytes() + key.encode("utf-8")
-        out += np.uint32(0).tobytes() + np.uint32(value).tobytes()
-    records = 16 + sum(np.dtype(np.uint64).itemsize + len(k) + 4 + 4 for k in metadata)
+        head += np.uint64(len(key)).tobytes() + key.encode("utf-8")
+        head += np.uint32(4).tobytes() + np.uint32(value).tobytes()
+    records = len(head)
     pos = records
-    offsets = {}
+    offsets, running = {}, 0
     for name, dims, ggtype, data in tensors:
-        offsets[name] = sum(len(t[3]) for t in tensors[:tensors.index((name, dims, ggtype, data))])
-        pos += np.dtype(np.uint64).itemsize + len(name) + 4 + 4 * len(dims) + 4 + 8
-    start = (pos + delta.ALIGNMENT - 1) // delta.ALIGNMENT * delta.ALIGNMENT
+        # Offsets are relative to the data section, so they count the bytes the earlier tensors hold, not the
+        # length of the records.
+        offsets[name] = running
+        running += len(data)
+        pos += np.dtype(np.uint64).itemsize + len(name) + 4 + 8 * len(dims) + 4 + 8
+    start = (pos + alignment - 1) // alignment * alignment
     for name, dims, ggtype, data in tensors:
-        out += np.uint64(len(name)).tobytes() + name.encode("utf-8")
-        out += np.uint32(len(dims)).tobytes()
+        head += np.uint64(len(name)).tobytes() + name.encode("utf-8")
+        head += np.uint32(len(dims)).tobytes()
         for dim in dims:
-            out += np.uint32(dim).tobytes()
-        out += np.uint32(ggtype).tobytes()
-        out += np.uint64(offsets[name]).tobytes()
-    out += bytes(start - pos)
+            head += np.uint64(dim).tobytes()
+        head += np.uint32(ggtype).tobytes()
+        head += np.uint64(offsets[name]).tobytes()
+    head += bytes(start - pos)
     for _name, _dims, _ggtype, data in tensors:
-        out += data
-    path.write_bytes(bytes(out))
+        head += data
+    path.write_bytes(bytes(head))
     return path
 
 
-def test_a_gguf_is_read_back_through_the_records_it_carries(tmp_path):
-    """Tensor offsets are relative to the data section, which the format aligns after the records: reading the
-    header alone would report a quantized file as a model with no tensors (issue #97)."""
+def test_a_gguf_is_read_through_the_widths_the_format_writes(tmp_path):
+    """Reading n_tensors and n_kv as 32-bit on a v3 file puts the metadata count on the upper half of the tensor
+    count and starts the tensor table at the wrong position, so the tensors are named at the wrong bytes (issue
+    #97, PR #110 review round 1)."""
     f16 = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float16).tobytes()
-    # One Q4_0 block: a half precision scale and eight packed bytes, so sixteen values of scale * (nibble - 8).
-    scale = np.float16(0.5).tobytes()
-    packed = bytes([0x10, 0x23, 0x00, 0x0F, 0x00, 0x00, 0x00, 0x00])
-    q40 = scale + packed
+    # One Q4_0 block: a half precision scale and sixteen packed bytes, so thirty-two values. The low nibble of
+    # each byte carries the first half of the block and the high nibble the second half.
+    packed = bytes([0x10, 0x23, 0x00, 0x0F, 0x00, 0x00, 0x00, 0x00] * 2)
+    q40 = np.float16(0.5).tobytes() + packed
     d = tmp_path / "level.gguf"
-    write_gguf(d, [("layer.weight", [2, 2], 1, f16), ("block.q", [2, 8], 6, q40)], {"general.file_type": 1})
+    # A gguf writes dims in the order it reads them, so a checkpoint tensor of shape (4, 8) is declared as
+    # [8, 4] in the file (issue #97, PR #110 review round 1).
+    write_gguf(d, [("blk.3.ffn_down.weight", [2, 2], 1, f16), ("blk.1.attn_q.weight", [32, 1], 2, q40)],
+               {"general.architecture": 3, "general.alignment": 32})
 
-    gguf = delta.read_gguf(d)
-    assert gguf["metadata"]["general.file_type"] == 1
+    raw = d.read_bytes()
+    gguf = delta.parse_gguf(raw, d)
     assert [t["type"] for t in gguf["tensors"]] == ["F16", "Q4_0"]
-    assert gguf["data_start"] % delta.ALIGNMENT == 0
+    assert gguf["data_start"] % delta.GGUF_DEFAULT_ALIGNMENT == 0
+    assert delta.hf_key("blk.3.ffn_down.weight") == KEY
+    assert delta.hf_key("blk.1.attn_q.weight") == "model.layers.1.self_attn.q_proj.weight"
+    assert delta.hf_shape([32, 1]) == [1, 32]
 
-    read = delta.dequantize(gguf["raw"][gguf["data_start"] + gguf["tensors"][0]["offset"]:
-                             gguf["data_start"] + gguf["tensors"][0]["offset"] + delta.block_size("F16", [2, 2])],
-                            "F16", [2, 2])
+    first = gguf["tensors"][0]
+    read = delta.dequantize(raw[gguf["data_start"] + first["offset"]:
+                             gguf["data_start"] + first["offset"] + delta.block_size("F16", [2, 2])], "F16", [2, 2])
     assert np.allclose(read, np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32))
-    read = delta.dequantize(gguf["raw"][gguf["data_start"] + gguf["tensors"][1]["offset"]:
-                             gguf["data_start"] + gguf["tensors"][1]["offset"] + delta.block_size("Q4_0", [2, 8])],
-                            "Q4_0", [2, 8])
-    codes = np.frombuffer(packed, dtype=np.uint8).reshape(1, 8)
-    values = np.empty((1, 16), dtype=np.float32)
-    values[:, 0::2] = (codes & 0x0F).astype(np.float32) - 8.0
-    values[:, 1::2] = (codes >> 4).astype(np.float32) - 8.0
-    assert np.allclose(0.5 * values.reshape(2, 8), read)
+
+    second = gguf["tensors"][1]
+    assert delta.block_size("Q4_0", [32, 1]) == 18
+    read = delta.dequantize(raw[gguf["data_start"] + second["offset"]:
+                             gguf["data_start"] + second["offset"] + delta.block_size("Q4_0", [32, 1])], "Q4_0",
+                            [32, 1])
+    codes = np.frombuffer(packed, dtype=np.uint8)
+    expected = np.empty(32, dtype=np.float32)
+    expected[:16] = (codes & 0x0F).astype(np.float32) - 8.0
+    expected[16:] = (codes >> 4).astype(np.float32) - 8.0
+    assert np.allclose(0.5 * expected, read.reshape(32))
 
 
 def test_a_level_the_reader_cannot_bring_back_to_float_is_named_as_a_format(tmp_path):
     """A tensor stored as Q4_K is not reported as a tensor that changed nothing: the record names the format it
-    carries (issue #97, #50)."""
+    carries (issue #97, #50, PR #110 review round 1)."""
     d = tmp_path / "q4k.gguf"
-    write_gguf(d, [("layer.weight", [2, 2], 9, bytes(26))], {})
+    write_gguf(d, [("blk.3.ffn_down.weight", [2, 2], 12, bytes(288))], {})
     rows = delta.gguf_rows(d, {}, BASIS, HIDDEN)
     assert rows[0]["format"] == "Q4_K" and rows[0]["status"] == "cannot be dequantized by this reader"
     assert "does not bring back to float" in rows[0]["reason"]
     assert delta.block_size("Q4_K", [2, 2]) == 0
+
+    # A gguf name the mapping does not carry is not read as the same tensor.
+    unmapped = tmp_path / "other.gguf"
+    write_gguf(unmapped, [("blk.3.attn_norm.weight.b", [2, 2], 1, bytes(8))], {})
+    rows = delta.gguf_rows(unmapped, {}, BASIS, HIDDEN)
+    assert rows[0]["status"] == "cannot be mapped to a checkpoint key"
 
 
 def test_the_record_keeps_the_family_share_and_the_outside_part_apart():
@@ -108,15 +134,12 @@ def test_the_record_keeps_the_family_share_and_the_outside_part_apart():
     inside[2, 0] = 3.0
     outside = torch.zeros(4, 2, dtype=torch.float64)
     outside[0, 0] = 4.0
-    row = delta.delta_reading("model.layers.3.mlp.down_proj.weight", inside, torch.zeros(4, 2), BASIS, HIDDEN,
-                              top_k=2)
-    assert row["basis_span_share"] == 1.0 and row["cosine_with_direction"] in (1.0, -1.0)
-    assert row["rms"] and row["top_directions"][0]["energy_share"] == 1.0
+    row = delta.delta_reading(KEY, inside, torch.zeros(4, 2), BASIS, HIDDEN, top_k=2)
+    assert row["status"] == "measured" and row["basis_span_share"] == 1.0
+    assert row["cosine_with_direction"] in (1.0, -1.0) and row["top_directions"][0]["energy_share"] == 1.0
 
-    row = delta.delta_reading("model.layers.3.mlp.down_proj.weight", outside, torch.zeros(4, 2), BASIS, HIDDEN,
-                              top_k=2)
-    assert row["basis_span_share"] == 0.0
-    assert row["cosine_with_direction"] not in (1.0, -1.0)
+    row = delta.delta_reading(KEY, outside, torch.zeros(4, 2), BASIS, HIDDEN, top_k=2)
+    assert row["basis_span_share"] == 0.0 and row["cosine_with_direction"] not in (1.0, -1.0)
 
     # A tensor the artifact did not change is named as no change, not as a row with numbers.
     row = delta.delta_reading("model.layers.3.attn.q_proj.weight", torch.ones(4, 2), torch.ones(4, 2), BASIS,
@@ -129,64 +152,94 @@ def test_the_record_keeps_the_family_share_and_the_outside_part_apart():
     assert row["status"] == "cannot be read" and "no delta" in row["reason"]
     assert "does not use them as evidence" in row["wording"]
 
+    # A one-dimensional tensor whose length is not the hidden size has no residual axis to read on: a per-head
+    # norm or a bias is named as what it is instead of being multiplied against the basis (issue #97, PR #110
+    # review round 1).
+    row = delta.delta_reading("model.layers.3.attn_q_norm", torch.zeros(3), torch.ones(3), BASIS, HIDDEN)
+    assert row["status"] == "cannot be oriented on the residual axis" and "not the hidden size" in row["reason"]
 
-def test_a_quantized_level_names_its_control_and_a_bf16_row_does_not(tmp_path):
-    """The control for a level is the same base put through the same format without the edit. Without it the
-    record cannot tell the format's own error from the part the edit contributed, and it says so instead of
-    putting the level's numbers on the behaviour side (issue #97, #50)."""
+    # The direction the record names for a one-dimensional weight is a unit vector, so the cosine stays inside
+    # [-1, 1] instead of scaling with the size of the change (issue #97, PR #110 review round 1).
+    row = delta.delta_reading("model.norm.weight", torch.tensor([0.0, 0.0, 3.0, 0.0]), torch.zeros(4), BASIS,
+                              HIDDEN, top_k=2)
+    assert abs(row["cosine_with_direction"]) <= 1.0 + 1e-9
+
+
+def test_each_level_is_read_beside_a_control_that_carries_its_own_format(tmp_path):
+    """Different levels add different format errors, so one control cannot stand in for several levels. The run
+    names a control per level, and a control carrying another format is refused instead of being put beside a
+    level it does not match (issue #97, #50, PR #110 review round 1)."""
     base_dir = tmp_path / "base"
     base_dir.mkdir()
-    save_file({"model.layers.3.mlp.down_proj.weight": torch.zeros(4, 8)}, base_dir / "model.safetensors")
+    save_file({KEY: torch.zeros(4, 8)}, base_dir / "model.safetensors")
     basis_dir = tmp_path / "basis.safetensors"
     save_file({"direction": BASIS}, basis_dir)
 
-    level = tmp_path / "q8.gguf"
-    # One Q8_0 block: a float scale and 32 int8 codes, so the tensor is 32 elements wide. The level the artifact
-    # carries reads 20, and the control reads the same base through the same format at 16: the two rows are what
-    # separates the edit's part from the error the format adds (issue #97, #50).
-    level_block = np.float32(1.0).tobytes() + bytes([20] * 32)
-    control_block = np.float32(1.0).tobytes() + bytes([16] * 32)
-    write_gguf(level, [("model.layers.3.mlp.down_proj.weight", [4, 8], 2, level_block)], {})
+    def level_file(stem: str, codes: bytes) -> Path:
+        d = tmp_path / f"{stem}.gguf"
+        # The format stores the block scale as a half, not as a float (issue #97, PR #110 review round 1).
+        write_gguf(d, [("blk.3.ffn_down.weight", [8, 4], 8, np.float16(1.0).tobytes() + bytes(codes))], {})
+        return d
 
-    args = argparse.Namespace(model="Qwen/Qwen3.8-27B", base=str(base_dir), basis=str(basis_dir),
-                              artifact=None, gguf=[str(level)], quantized_base=None, top_k=2)
+    level = level_file("level", [20] * 32)
+    control = level_file("control", [16] * 32)
+
+    args = argparse.Namespace(model="Qwen/Qwen3.8-27B", base=str(base_dir), basis=str(basis_dir), artifact=None,
+                              gguf=[str(level)], control=[f"Q8_0={control}"], top_k=2)
     record = build_record(args)
     row = record["rows"][0]
-    assert row["kind"] == "artifact" and row["control"]["status"] == "unmeasured"
-    assert "cannot tell the error the format adds" in row["control"]["reason"]
+    assert row["kind"] == "artifact" and row["format"] == "Q8_0" and row["status"] == "measured"
+    assert row["rms"] == 20.0 and row["checkpoint_key"] == KEY
+    # The control row is the same base through the same format: the error the format adds, read apart from the
+    # artifact's.
+    assert row["control"]["kind"] == "control" and row["control"]["rms"] == 16.0
 
-    # The same base through the same level, read as the control, separates the format from the edit.
-    control_dir = tmp_path / "quantized_base.gguf"
-    write_gguf(control_dir, [("model.layers.3.mlp.down_proj.weight", [4, 8], 2, control_block)], {})
-    args.quantized_base = str(control_dir)
+    # A level with no control named beside it cannot be read against the format's own error.
+    args.control = []
     record = build_record(args)
-    control = record["rows"][0]["control"]
-    assert control["kind"] == "control" and control["row_kind"] == delta.ROW_KIND["control"]
-    # The control row is the format's own error against the base it was quantized from; the artifact row is the
-    # level the artifact carries. The record keeps the two apart instead of calling the level's numbers the edit.
-    assert record["rows"][0]["rms"] == 20.0 and control["rms"] == 16.0
+    assert record["rows"][0]["control"]["status"] == "unmeasured"
+    assert "cannot tell the error the format adds" in record["rows"][0]["control"]["reason"]
+
+    # A control written in another format is refused, not put beside the level.
+    args.control = [f"Q4_0={level_file('other', [16] * 32)}"]
+    try:
+        match_controls(args)
+    except SystemExit as exc:
+        assert "not the same format" in str(exc)
+    else:
+        raise AssertionError("the run put a control of another format beside a level")
 
     # A BF16 artifact row is already the delta against the base, so it names no control.
     artifact_dir = tmp_path / "artifact"
     artifact_dir.mkdir()
-    save_file({"model.layers.3.mlp.down_proj.weight": torch.zeros(4, 8) + 0.5},
-              artifact_dir / "model.safetensors")
-    args.gguf = []
-    args.gguf, args.quantized_base, args.artifact = [], None, str(artifact_dir)
+    save_file({KEY: torch.zeros(4, 8) + 0.5}, artifact_dir / "model.safetensors")
+    args.gguf, args.control, args.artifact = [], [], str(artifact_dir)
     record = build_record(args)
     row = record["rows"][0]
     assert "control" not in row and row["rms"] > 0.0
     assert json.dumps(record, ensure_ascii=False)
 
 
-def test_a_single_file_artifact_is_read_through_the_same_path_as_a_sharded_one(tmp_path):
-    """A directory that saves a single shard writes no index, so the map has to be built from the file itself, or
-    a single-file artifact fails before any row is recorded (issue #71, #97)."""
+def test_the_checkpoint_is_read_one_tensor_at_a_time(tmp_path):
+    """Reading a whole 27B checkpoint as float64 holds two copies before the first comparison, which is tens of
+    gigabytes. The reader keeps the key-to-file map and materializes one tensor at a time (issue #97, PR #110
+    review round 1)."""
     d = tmp_path / "snap"
     d.mkdir()
-    save_file({"model.layers.3.mlp.down_proj.weight": torch.ones(4, 2)}, d / "model.safetensors")
-    tensors = read_tensors(str(d))
-    assert list(tensors) == ["model.layers.3.mlp.down_proj.weight"]
-    again = read_tensors(str(d / "model.safetensors"))
-    key = next(iter(tensors))
-    assert list(again) == [key] and torch.allclose(again[key], tensors[key])
+    save_file({KEY: torch.ones(4, 8)}, d / "shard-1.safetensors")
+    save_file({"model.layers.4.mlp.down_proj.weight": torch.ones(4, 8)}, d / "shard-2.safetensors")
+    (d / "model.safetensors.index.json").write_text(json.dumps({"metadata": {}, "weight_map": {
+        KEY: "shard-1.safetensors", "model.layers.4.mlp.down_proj.weight": "shard-2.safetensors"}}),
+        encoding="utf-8")
+    cp = Checkpoint(str(d))
+    assert cp.named() == [KEY, "model.layers.4.mlp.down_proj.weight"]
+    # The map names the file each key lives in; no tensor is held while the run decides what to read.
+    assert not any(isinstance(value, torch.Tensor) for value in cp.__dict__.values())
+    assert cp.get("model.layers.4.mlp.down_proj.weight") is not None
+    assert cp.get("model.layers.9.mlp.down_proj.weight") is None
+    cp.close()
+
+    single = Checkpoint(str(d / "shard-1.safetensors"))
+    assert single.named() == [KEY]
+    assert torch.allclose(single.get(KEY), torch.ones(4, 8).double())
+    single.close()

@@ -184,7 +184,9 @@ def top_directions(matrix: torch.Tensor, hidden: int, k: int = TOP_K, iters: int
     if a.dim() == 1:
         # A one-dimensional weight has no singular directions: the change already sits on the residual axis, so
         # the direction the reading names is the change itself (issue #71, #99).
-        return [{"singular_value": float(a.norm()), "direction": a, "energy_share": 1.0}]
+        # The direction is named as a unit vector, so comparing it with a direction cannot scale with the size of
+        # the change and fall outside [-1, 1] (issue #97, PR #110 review round 1).
+        return [{"singular_value": float(a.norm()), "direction": a / float(a.norm()), "energy_share": 1.0}]
     n = int(a.shape[1])
     block = min(k + OVERSAMPLE, n)
     generator = torch.Generator().manual_seed(seed)

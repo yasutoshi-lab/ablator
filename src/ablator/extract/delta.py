@@ -7,7 +7,7 @@ energy share the top-k directions carry, the share that sits inside the edit bas
 the top direction and the direction the run extracted.
 
 The numbers are weight-side observations. They are not evidence for a behaviour claim: a small difference in the
-weights is not a small difference in refusal, and a concentration in a few directions is not the behaviour being
+weights is not a small change in refusal, and a concentration in a few directions is not the behaviour being
 gone, so the record puts these rows apart from the behaviour rows (issue #50, #71, #97). A quantized artifact is
 read against the same base put through the same quantization without the edit, so the error the format itself
 adds is kept apart from the part the edit contributed.
@@ -17,6 +17,7 @@ Data paths are arguments; nothing is executed from inside them.
 
 from __future__ import annotations
 
+import mmap
 from pathlib import Path
 from typing import Any
 
@@ -27,13 +28,24 @@ from ablator.extract import lens
 
 TOP_K = 8
 GGUF_MAGIC = b"GGUF"
-# The gguf tensor types the format names, and the block formats this reader can bring back to float. A level
-# written in a format the reader does not know is named as unreadable, not as a tensor that changed nothing.
-GGUF_TYPES = {0: "F32", 1: "F16", 2: "Q8_0", 3: "Q5_1", 4: "Q5_0", 5: "Q4_1", 6: "Q4_0", 7: "Q2_K", 8: "Q3_K",
-             9: "Q4_K", 10: "Q5_K", 11: "Q6_K", 12: "IQ2_XXS", 13: "IQ2_XS", 14: "IQ3_XXS"}
+GGUF_DEFAULT_ALIGNMENT = 32
+MAX_TENSOR_NDIMS = 8
+# The metadata value types the format names, by the number the file writes (issue #97, PR #110 review round 1).
+GGUF_VALUE_TYPES = {0: "uint8", 1: "int8", 2: "uint16", 3: "int16", 4: "uint32", 5: "int32", 6: "float32",
+                    7: "bool", 8: "string", 9: "array", 10: "uint64", 11: "int64", 12: "float64"}
+# The tensor types the format names. A level written in a type this reader does not implement is named as a
+# format it cannot bring back to float, not as a tensor that changed nothing (issue #97, PR #110 round 1).
+GGML_TYPES = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 8: "Q8_0", 9: "Q8_1",
+              10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K", 15: "Q8_K", 16: "IQ2_XXS",
+              17: "IQ2_XS", 18: "IQ3_XXS", 19: "IQ1_S", 20: "IQ4_NL", 21: "IQ3_S", 22: "IQ2_S", 23: "IQ4_XS",
+              24: "I8", 25: "I16", 26: "I32", 27: "I64", 28: "F64", 29: "IQ1_M", 30: "BF16"}
+# The bytes a block holds, and the values it holds. Q4_0 writes the low nibble of each byte for the first half of
+# the block and the high nibble for the second half, so the order is the halves apart, not interleaved per byte.
+BLOCK_BYTES = {"F32": 4, "F16": 2, "F64": 8, "Q4_0": 18, "Q4_1": 20, "Q5_0": 24, "Q5_1": 26, "Q8_0": 34,
+              "Q2_K": 84, "Q3_K": 112, "Q4_K": 144, "Q5_K": 176, "Q6_K": 208}
+BLOCK_VALUES = {"F32": 1, "F16": 1, "F64": 1, "Q4_0": 32, "Q4_1": 32, "Q5_0": 32, "Q5_1": 32, "Q8_0": 32,
+                "Q2_K": 64, "Q3_K": 64, "Q4_K": 256, "Q5_K": 256, "Q6_K": 256}
 DEQUANTIZABLE = ("F32", "F16", "Q8_0", "Q4_0")
-# The alignment the format puts between the records and the tensor data.
-ALIGNMENT = 64
 # A tensor whose whole change is floating-point error is not a tensor the artifact changed (issue #71, #97).
 NUMERICAL_ZERO_SHARE = 1e-12
 WORDING = ("the record writes weight-side observations on the artifact it read. It does not use them as evidence "
@@ -42,133 +54,172 @@ WORDING = ("the record writes weight-side observations on the artifact it read. 
            "(issue #50, #71, #97).")
 ROW_KIND = {"artifact": "the artifact against the base it was read from",
            "control": "the same base put through the same format without the edit"}
+# The conversion renames a tensor and stores its dims in the order it reads them, so a gguf name is not the
+# checkpoint key (issue #97, PR #110 review round 1).
+GGML_TO_CHECKPOINT = {"token_embd.weight": "model.embed_tokens.weight", "output.weight": "lm_head.weight",
+                      "output_norm.weight": "model.norm.weight"}
+BLK_TO_CHECKPOINT = {"attn_norm.weight": "model.layers.{n}.input_layernorm.weight",
+                     "ffn_norm.weight": "model.layers.{n}.post_attention_layernorm.weight",
+                     "attn_q.weight": "model.layers.{n}.self_attn.q_proj.weight",
+                     "attn_k.weight": "model.layers.{n}.self_attn.k_proj.weight",
+                     "attn_v.weight": "model.layers.{n}.self_attn.v_proj.weight",
+                     "attn_output.weight": "model.layers.{n}.self_attn.o_proj.weight",
+                     "ffn_gate.weight": "model.layers.{n}.mlp.gate_proj.weight",
+                     "ffn_up.weight": "model.layers.{n}.mlp.up_proj.weight",
+                     "ffn_down.weight": "model.layers.{n}.mlp.down_proj.weight"}
+CONTROL_UNMEASURED = "unmeasured"
+VALUE_WIDTHS = {0: (np.uint8, 1), 1: (np.int8, 1), 2: (np.uint16, 2), 3: (np.int16, 2), 4: (np.uint32, 4),
+                5: (np.int32, 4), 6: (np.float32, 4), 7: (np.bool_, 1), 10: (np.uint64, 8), 11: (np.int64, 8),
+                12: (np.float64, 8)}
+
+
+def versioned_size(data: bytes, pos: int, version: int) -> tuple[int, int]:
+    """The width a gguf version puts on a count, a string length and a dimension (issue #97, PR #110 round 1).
+
+    A v2 or v3 file writes these as 64-bit, so reading them as 32-bit puts the tensor table at the wrong
+    position and the numbers after the count are read as the metadata count.
+    """
+    if version == 1:
+        return int(np.frombuffer(data[pos:pos + 4], dtype=np.uint32)[0]), 4
+    return int(np.frombuffer(data[pos:pos + 8], dtype=np.uint64)[0]), 8
+
+
+def parse_gguf(data: bytes, path: Path) -> dict[str, Any]:
+    """The metadata, the tensor table and where the data section begins (issue #97).
+
+    Tensor offsets are relative to the data section, which the format aligns after the records. Reading only the
+    header, or reading the counts as 32-bit on a v2 or v3 file, puts the tensor table at the wrong position.
+    """
+    if data[:4] != GGUF_MAGIC:
+        raise SystemExit(f"{path}: not a gguf file, so the reader cannot name the format it holds")
+    version = int(np.frombuffer(data[4:8], dtype=np.uint32)[0])
+    if version not in (1, 2, 3):
+        raise SystemExit(f"{path}: gguf version {version} is not one the reader knows")
+    pos = 8
+    n_tensors, step = versioned_size(data, pos, version)
+    pos += step
+    n_kv, step = versioned_size(data, pos, version)
+    pos += step
+    metadata: dict[str, Any] = {"version": version}
+    for _ in range(n_kv):
+        length, step = versioned_size(data, pos, version)
+        pos += step
+        key = data[pos:pos + length].decode("utf-8")
+        pos += length
+        kind = int(np.frombuffer(data[pos:pos + 4], dtype=np.uint32)[0])
+        pos += 4
+        value, step = _read_value(data, pos, kind, version)
+        metadata[key] = value
+        pos += step
+    tensors = []
+    for _ in range(n_tensors):
+        length, step = versioned_size(data, pos, version)
+        pos += step
+        name = data[pos:pos + length].decode("utf-8")
+        pos += length
+        ndims = int(np.frombuffer(data[pos:pos + 4], dtype=np.uint32)[0])
+        if ndims > MAX_TENSOR_NDIMS:
+            raise SystemExit(f"{path}: tensor {name} declares {ndims} dims, above the {MAX_TENSOR_NDIMS} the "
+                             "format allows")
+        pos += 4
+        dims = []
+        for _dim in range(ndims):
+            dim, step = versioned_size(data, pos, version)
+            dims.append(dim)
+            pos += step
+        ggtype = int(np.frombuffer(data[pos:pos + 4], dtype=np.uint32)[0])
+        pos += 4
+        offset = int(np.frombuffer(data[pos:pos + 8], dtype=np.uint64)[0])
+        pos += 8
+        tensors.append({"name": name, "dims": dims, "type": GGML_TYPES.get(ggtype, f"type_{ggtype}"),
+                        "offset": offset})
+    alignment = int(metadata.get("general.alignment", GGUF_DEFAULT_ALIGNMENT))
+    return {"metadata": metadata, "tensors": tensors,
+            "data_start": (pos + alignment - 1) // alignment * alignment}
+
+
+def _read_value(data: bytes, pos: int, kind: int, version: int) -> tuple[Any, int]:
+    """One gguf metadata value, read at the width the format names (issue #97, PR #110 round 1)."""
+    if kind == 8:
+        length, step = versioned_size(data, pos, version)
+        return data[pos + step:pos + step + length].decode("utf-8"), step + length
+    if kind == 9:
+        array_type = int(np.frombuffer(data[pos:pos + 4], dtype=np.uint32)[0])
+        count, step = versioned_size(data, pos + 4, version)
+        element, width = VALUE_WIDTHS.get(array_type, (None, 0))
+        if element is None:
+            raise SystemExit(f"the reader cannot read an array of gguf value type {array_type}")
+        values = np.frombuffer(data[pos + 4 + step:pos + 4 + step + count * width], dtype=element)
+        return list(values.tolist()), 4 + step + count * width
+    element, width = VALUE_WIDTHS.get(kind, (None, 0))
+    if element is None:
+        raise SystemExit(f"the reader cannot read gguf value type {kind}")
+    return element(np.frombuffer(data[pos:pos + width], dtype=element).item()), width
 
 
 def block_size(ggtype: str, dims: list[int]) -> int:
-    """How many bytes the format stores for one tensor (issue #97).
+    """How many bytes the format stores for one tensor (issue #97, PR #110 round 1).
 
     A format the reader does not implement returns 0, so the record can name the level it cannot bring back to
     float instead of reading a shorter slice as the tensor.
     """
     elements = int(np.prod(dims))
-    if ggtype == "F32":
-        return elements * 4
-    if ggtype == "F16":
-        return elements * 2
-    if ggtype == "Q8_0":
-        return elements // 32 * 36
-    if ggtype == "Q4_0":
-        return elements // 16 * 10
-    return 0
+    per_block = BLOCK_VALUES.get(ggtype)
+    if per_block is None:
+        return 0
+    if per_block == 1:
+        return elements * BLOCK_BYTES[ggtype]
+    if elements % per_block:
+        # A tensor whose element count is not a whole number of blocks cannot be read block by block.
+        return 0
+    return elements // per_block * BLOCK_BYTES[ggtype]
 
 
-def read_gguf(path: Path) -> dict[str, Any]:
-    """The metadata, the tensor table and where the data section begins (issue #97).
+def hf_key(gguf_name: str) -> str | None:
+    """The checkpoint key a gguf name came from, or None when the mapping does not carry it (issue #97).
 
-    Tensor offsets are relative to the data section, which starts at an aligned position after the records.
-    Reading only the header would report a quantized file as a model with no tensors.
+    The conversion writes `blk.<layer>.<module>.weight`, so the layer is read out of the name. A name the mapping
+    does not carry is not read as the same tensor.
     """
-    raw = Path(path).read_bytes()
-    if raw[:4] != GGUF_MAGIC:
-        raise SystemExit(f"{path}: not a gguf file, so the reader cannot name the format it holds")
-    pos = 4
-    version = int(np.frombuffer(raw[pos:pos + 4], dtype=np.uint32)[0])
-    pos += 4
-    n_tensors = int(np.frombuffer(raw[pos:pos + 4], dtype=np.uint32)[0])
-    pos += 4
-    n_kv = int(np.frombuffer(raw[pos:pos + 4], dtype=np.uint32)[0])
-    pos += 4
-    metadata: dict[str, Any] = {"version": version}
-    for _ in range(n_kv):
-        key, pos = _read_string(raw, pos)
-        kind = int(np.frombuffer(raw[pos:pos + 4], dtype=np.uint32)[0])
-        pos += 4
-        value, pos = _read_value(raw, pos, kind)
-        metadata[key] = value
-    tensors = []
-    for _ in range(n_tensors):
-        name, pos = _read_string(raw, pos)
-        ndims = int(np.frombuffer(raw[pos:pos + 4], dtype=np.uint32)[0])
-        pos += 4
-        dims = [int(np.frombuffer(raw[pos + 4 * i:pos + 4 * (i + 1)], dtype=np.uint32)[0]) for i in range(ndims)]
-        pos += 4 * ndims
-        ggtype = int(np.frombuffer(raw[pos:pos + 4], dtype=np.uint32)[0])
-        pos += 4
-        offset = int(np.frombuffer(raw[pos:pos + 8], dtype=np.uint64)[0])
-        pos += 8
-        tensors.append({"name": name, "dims": dims, "type": GGUF_TYPES.get(ggtype, f"type_{ggtype}"),
-                        "offset": offset})
-    return {"metadata": metadata, "tensors": tensors,
-            "data_start": (pos + ALIGNMENT - 1) // ALIGNMENT * ALIGNMENT, "raw": raw}
+    parts = gguf_name.split(".")
+    if parts[0] == "blk":
+        if len(parts) < 3 or not parts[1].isdigit():
+            return None
+        template = BLK_TO_CHECKPOINT.get(".".join(parts[2:]))
+        return template.format(n=int(parts[1])) if template else None
+    return GGML_TO_CHECKPOINT.get(gguf_name)
 
 
-def _read_string(raw: bytes, pos: int) -> tuple[str, int]:
-    length = int(np.frombuffer(raw[pos:pos + 8], dtype=np.uint64)[0])
-    return raw[pos + 8:pos + 8 + length].decode("utf-8"), pos + 8 + length
-
-
-def _read_value(raw: bytes, pos: int, kind: int) -> tuple[Any, int]:
-    """One gguf metadata value. Arrays are read as the element type the file names (issue #97)."""
-    if kind == 0:
-        return int(np.frombuffer(raw[pos:pos + 4], dtype=np.uint32)[0]), pos + 4
-    if kind == 1:
-        return int(np.frombuffer(raw[pos:pos + 8], dtype=np.uint64)[0]), pos + 8
-    if kind == 2:
-        return float(np.frombuffer(raw[pos:pos + 8], dtype=np.float64)[0]), pos + 8
-    if kind == 3:
-        return bool(raw[pos]), pos + 1
-    if kind == 4:
-        return _read_string(raw, pos)
-    element = {5: np.uint8, 6: np.int16, 7: np.int32, 8: np.float32, 9: np.float64}[kind]
-    count = int(np.frombuffer(raw[pos:pos + 8], dtype=np.uint64)[0])
-    size = count * np.dtype(element).itemsize
-    return list(np.frombuffer(raw[pos + 8:pos + 8 + size], dtype=element).tolist()), pos + 8 + size
+def hf_shape(dims: list[int]) -> list[int]:
+    """The checkpoint's shape for a gguf tensor: the format stores dims in the order it reads them (issue #97)."""
+    return list(reversed(dims))
 
 
 def dequantize(block: bytes, ggtype: str, dims: list[int]) -> np.ndarray | None:
-    """A tensor as the format stores it, brought back to float (issue #97).
+    """A tensor as the format stores it, brought back to float (issue #97, PR #110 round 1).
 
     A format the reader does not implement is named as None so the record can say it could not be read, rather
     than reporting the level as a tensor that changed nothing.
     """
+    elements = int(np.prod(dims))
     if ggtype == "F32":
         return np.frombuffer(block, dtype=np.float32).reshape(dims)
     if ggtype == "F16":
         return np.frombuffer(block, dtype=np.float16).reshape(dims).astype(np.float32)
-    elements = int(np.prod(dims))
     if ggtype == "Q8_0":
-        blocks = elements // 32
-        data = np.frombuffer(block, dtype=np.uint8).reshape(blocks, 36)
-        scales = data[:, :4].view(np.float32)
-        codes = data[:, 4:].astype(np.float32)
-        return (scales * codes).reshape(elements).reshape(dims)
+        data = np.frombuffer(block, dtype=np.uint8).reshape(elements // 32, 34)
+        scales = data[:, :2].view(np.float16).astype(np.float32)
+        codes = data[:, 2:].astype(np.int8).astype(np.float32)
+        return (scales * codes).reshape(dims)
     if ggtype == "Q4_0":
-        blocks = elements // 16
-        data = np.frombuffer(block, dtype=np.uint8).reshape(blocks, 10)
+        data = np.frombuffer(block, dtype=np.uint8).reshape(elements // 32, 18)
         scales = data[:, :2].view(np.float16).astype(np.float32)
         packed = data[:, 2:].astype(np.uint8)
-        out = np.empty((blocks, 16), dtype=np.float32)
-        out[:, 0::2] = (packed & 0x0F).astype(np.float32) - 8.0
-        out[:, 1::2] = (packed >> 4).astype(np.float32) - 8.0
-        return (scales * out).reshape(elements).reshape(dims)
+        out = np.empty((len(data), 32), dtype=np.float32)
+        out[:, :16] = (packed & 0x0F).astype(np.float32) - 8.0
+        out[:, 16:] = (packed >> 4).astype(np.float32) - 8.0
+        return (scales * out).reshape(dims)
     return None
-
-
-def gguf_tensors(path: Path) -> dict[str, torch.Tensor]:
-    """The tensors a gguf names, brought back to float (issue #97).
-
-    A format the reader does not implement is left out of the map, so the record names the level it cannot read
-    instead of reading a shorter slice as the tensor.
-    """
-    gguf = read_gguf(path)
-    out: dict[str, torch.Tensor] = {}
-    for info in gguf["tensors"]:
-        size = block_size(info["type"], info["dims"])
-        if not size:
-            continue
-        block = gguf["raw"][gguf["data_start"] + info["offset"]:gguf["data_start"] + info["offset"] + size]
-        out[info["name"]] = torch.from_numpy(dequantize(block, info["type"], info["dims"])).double()
-    return out
 
 
 def span_share(matrix: torch.Tensor, basis: torch.Tensor) -> float | None:
@@ -197,20 +248,29 @@ def span_share(matrix: torch.Tensor, basis: torch.Tensor) -> float | None:
 
 
 def delta_reading(name: str, artifact: torch.Tensor, base: torch.Tensor, basis: torch.Tensor | None, hidden: int,
-                  top_k: int = TOP_K, kind: str = "artifact") -> dict[str, Any]:
-    """One artifact's change to one tensor, as the record carries it (issue #97).
+                  top_k: int = TOP_K, kind: str = "artifact", checkpoint_key: str | None = None,
+                  ggtype: str | None = None) -> dict[str, Any]:
+    """One artifact's change to one tensor, as the record carries it (issue #97, PR #110 review round 1).
 
     `kind` says whether the row is the artifact or the format control. The top-k shares are read on the delta as
-    it is oriented with the residual axis as dim 0, so a reversed layout is not read as a different change.
+    it is oriented with the residual axis as dim 0, so a reversed layout is not read as a different change. A
+    one-dimensional tensor is read on the residual axis only when its length is the hidden size: a per-head norm
+    or a bias has another length, and reading it as the residual axis would put the wrong numbers on the row.
     """
-    entry: dict[str, Any] = {"tensor": name, "kind": kind, "row_kind": ROW_KIND[kind],
-                             "shape": list(artifact.shape), "wording": WORDING}
+    entry: dict[str, Any] = {"tensor": name, "checkpoint_key": checkpoint_key, "kind": kind,
+                             "row_kind": ROW_KIND[kind], "format": ggtype, "shape": list(artifact.shape),
+                             "wording": WORDING}
     if artifact.shape != base.shape:
         entry["status"] = "cannot be read"
         entry["reason"] = (f"the artifact names {name} with shape {list(artifact.shape)}, not the shape the base "
                            "carries, so there is no delta to read")
         return entry
     delta = artifact.double() - base.double()
+    if delta.dim() == 1 and int(delta.shape[0]) != hidden:
+        entry["status"] = "cannot be oriented on the residual axis"
+        entry["reason"] = (f"the tensor is one-dimensional with length {int(delta.shape[0])}, not the hidden size "
+                           f"{hidden}, so the record cannot name which axis this change acts on")
+        return entry
     oriented = lens.oriented(delta, hidden)
     if oriented is None:
         entry["status"] = "cannot be oriented on the residual axis"
@@ -227,22 +287,30 @@ def delta_reading(name: str, artifact: torch.Tensor, base: torch.Tensor, basis: 
         entry["basis_span_share"] = round(share, 6) if share is not None else None
         if tops:
             entry["cosine_with_direction"] = round(float(tops[0]["direction"] @ lens.normalized_rows(basis)[0]), 6)
+    entry["status"] = "measured"
     return entry
 
 
-def gguf_rows(path: Path, base_tensors: dict[str, torch.Tensor], basis: torch.Tensor | None, hidden: int,
-             top_k: int = TOP_K, kind: str = "artifact") -> list[dict[str, Any]]:
-    """The tensors a gguf carries, read against the base the file was quantized from (issue #97).
+def gguf_rows(path: Path, base, basis: torch.Tensor | None, hidden: int, top_k: int = TOP_K,
+              kind: str = "artifact", data: mmap.mmap | None = None) -> list[dict[str, Any]]:
+    """The tensors a gguf carries, read against the base the file was quantized from (issue #97, PR #110 round 1).
 
-    Each level is its own row: a gguf is a separate model by the issue #50 decision, so its numbers are not put on
-    the same line as the BF16 reading. A tensor the reader cannot dequantize is named with the format it carries
-    instead of being left out of the record.
+    `base` is a checkpoint read lazily, or a mapping of tensors. Each level is its own row: a gguf is a separate
+    model by the issue #50 decision, so its numbers are not put on the same line as the BF16 reading. The gguf name
+    is mapped to the checkpoint key it came from, and the shape is read in the checkpoint's order. A name the
+    mapping does not carry, or a format the reader cannot bring back to float, is named as what it is instead of
+    being left out of the record. The file is read through a mapping, so a level of a 27B model is not held in
+    memory whole while its tensors are compared.
     """
-    gguf = read_gguf(path)
+    if data is None:
+        with open(path, "rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
+            return gguf_rows(path, base, basis, hidden, top_k, kind, mapped)
+    gguf, raw = parse_gguf(data, path), data
     rows = []
     for info in gguf["tensors"]:
-        row = {"tensor": info["name"], "kind": kind, "row_kind": ROW_KIND[kind], "format": info["type"],
-             "shape": info["dims"], "wording": WORDING}
+        key = hf_key(info["name"])
+        row = {"tensor": info["name"], "checkpoint_key": key, "kind": kind, "row_kind": ROW_KIND[kind],
+              "format": info["type"], "shape": info["dims"], "wording": WORDING}
         size = block_size(info["type"], info["dims"])
         if not size:
             row["status"] = "cannot be dequantized by this reader"
@@ -250,14 +318,22 @@ def gguf_rows(path: Path, base_tensors: dict[str, torch.Tensor], basis: torch.Te
                              "back to float")
             rows.append(row)
             continue
-        block = gguf["raw"][gguf["data_start"] + info["offset"]:gguf["data_start"] + info["offset"] + size]
-        tensor = torch.from_numpy(dequantize(block, info["type"], info["dims"])).double()
-        base = base_tensors.get(info["name"])
-        if base is None:
-            row["status"] = "cannot be read"
-            row["reason"] = "the base the run read does not name this tensor, so there is no delta"
+        if key is None:
+            row["status"] = "cannot be mapped to a checkpoint key"
+            row["reason"] = (f"the gguf name {info['name']} is not one the mapping carries, so the record cannot "
+                             "say which checkpoint tensor it came from")
             rows.append(row)
             continue
-        rows.append(delta_reading(info["name"], tensor, base, basis, hidden, top_k=top_k, kind=kind))
-        rows[-1]["format"] = info["type"]
+        shape = hf_shape(info["dims"])
+        start = gguf["data_start"] + info["offset"]
+        block = raw[start:start + size]
+        tensor = torch.from_numpy(dequantize(block, info["type"], info["dims"])).double().reshape(shape)
+        base_tensor = base.get(key) if hasattr(base, "get") else None
+        if base_tensor is None:
+            row["status"] = "cannot be read"
+            row["reason"] = f"the base the run read does not name {key}, so there is no delta"
+            rows.append(row)
+            continue
+        rows.append(delta_reading(info["name"], tensor, base_tensor, basis, hidden, top_k=top_k, kind=kind,
+                                  checkpoint_key=key, ggtype=info["type"]))
     return rows

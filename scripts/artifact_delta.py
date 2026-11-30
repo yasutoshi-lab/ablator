@@ -16,13 +16,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import mmap
 import sys
 from pathlib import Path
 from typing import Any
 
 import torch
 from safetensors import safe_open
-from safetensors.torch import load_file
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -35,72 +35,165 @@ CONTROL_REASON = ("the run read no control on the same base through the same for
                   "the error the format adds from the part the edit contributed (issue #97, #50)")
 
 
+class Checkpoint:
+    """The tensors a checkpoint names, read one at a time (issue #97, PR #110 review round 1).
+
+    Reading every weight as float64 holds two full copies of a 27B checkpoint at once, which is tens of gigabytes
+    before the first comparison. A gguf of the same size is several gigabytes on its own. Both are read through a
+    mapping or an open file, so one tensor is materialized at a time.
+    """
+
+    def __init__(self, path: str):
+        self.path = Path(path)
+        self.gguf = None
+        self.data = None
+        self.handle = None
+        self.dir = None
+        self.map = None
+        if self.path.suffix == ".gguf":
+            self.handle = open(self.path, "rb")  # noqa: SIM115  # the mapping needs the file open while it is read
+            self.data = mmap.mmap(self.handle.fileno(), 0, access=mmap.ACCESS_READ)
+            self.gguf = delta.parse_gguf(self.data, self.path)
+        elif self.path.is_file():
+            # A single-file checkpoint writes no index, so the map is the file itself (issue #71, #97).
+            self.dir, self.map = self.path.parent, None
+        else:
+            self.dir = snapshot_dir(self.path)
+            self.map = weight_map(self.dir)
+
+    def named(self) -> list[str]:
+        """The checkpoint keys the file names, in the order the record reads them (issue #97)."""
+        if self.gguf is not None:
+            return [delta.hf_key(info["name"]) for info in self.gguf["tensors"]]
+        if self.map is not None:
+            return sorted(self.map)
+        with safe_open(self.path, framework="pt") as f:
+            return sorted(f.keys())
+
+    def formats(self) -> set[str]:
+        """The tensor formats the file carries, so a control can be checked against the level it is put beside."""
+        if self.gguf is not None:
+            return {info["type"] for info in self.gguf["tensors"]}
+        return set()
+
+    def get(self, key: str) -> torch.Tensor | None:
+        """One tensor, read as the file stores it (issue #97)."""
+        if self.gguf is not None:
+            for info in self.gguf["tensors"]:
+                if delta.hf_key(info["name"]) != key:
+                    continue
+                size = delta.block_size(info["type"], info["dims"])
+                if not size:
+                    return None
+                start = self.gguf["data_start"] + info["offset"]
+                block = self.data[start:start + size]
+                return torch.from_numpy(delta.dequantize(block, info["type"], info["dims"])).double().reshape(
+                    delta.hf_shape(info["dims"]))
+            return None
+        if self.map is not None:
+            file = self.map.get(key)
+            if file is None:
+                return None
+        else:
+            file = self.path.name
+        with safe_open(self.dir / file, framework="pt") as f:
+            return f.get_tensor(key).double()
+
+    def gguf_info(self, key: str) -> dict[str, Any] | None:
+        """The gguf record that carries a checkpoint key, so a row can name the format it read (issue #97)."""
+        if self.gguf is None:
+            return None
+        for info in self.gguf["tensors"]:
+            if delta.hf_key(info["name"]) == key:
+                return info
+        return None
+
+    def close(self) -> None:
+        if self.data is not None:
+            self.data.close()
+        if self.handle is not None:
+            self.handle.close()
+
+
 def read_basis(path: str) -> torch.Tensor:
     """The directions the run recorded, read as the artifact stores them (issue #71, #97)."""
     p = Path(path)
     if p.suffix == ".safetensors":
-        return load_file(p)["direction"].double()
+        with safe_open(p, framework="pt") as f:
+            return f.get_tensor("direction").double()
     return torch.load(p, map_location="cpu").double()
 
 
-def read_tensors(path: str) -> dict[str, torch.Tensor]:
-    """Every tensor a checkpoint names, read as the file stores it (issue #97, #71).
+def match_controls(args) -> dict[str, Checkpoint]:
+    """Each level is put beside a control that carries the same format (issue #97, PR #110 review round 1).
 
-    A gguf path is read through the format's own records, so a quantized control is not sent to the safetensors
-    reader. A directory holding one file is read through the same path as a sharded one, so a single-file
-    artifact is not treated as having no tensors.
+    Different levels add different format errors, so one control cannot stand in for several levels: the run names
+    each control as `level=path`, and a control whose file carries another format is refused instead of being put
+    beside a level it does not match.
     """
-    d = Path(path)
-    if d.suffix == ".gguf":
-        return delta.gguf_tensors(d)
-    if d.suffix == ".safetensors":
-        return {key: tensor.double() for key, tensor in load_file(d).items()}
-    snap = snapshot_dir(d)
-    map_ = weight_map(snap)
-    out: dict[str, torch.Tensor] = {}
-    for file in sorted(set(map_.values())):
-        with safe_open(snap / file, framework="pt") as f:
-            for key in f.keys():  # noqa: SIM118
-                out[key] = f.get_tensor(key).double()
-    return out
+    controls: dict[str, Checkpoint] = {}
+    for entry in args.control:
+        level, path = entry.split("=", 1)
+        control = Checkpoint(path)
+        formats = control.formats()
+        if formats and level not in formats:
+            raise SystemExit(f"{path}: the run named the control as {level}, but the file carries "
+                             f"{sorted(formats)}, so it is not the same format as that level")
+        controls[level] = control
+    return controls
 
 
 def build_record(args) -> dict[str, Any]:
-    base = read_tensors(args.base)
+    base = Checkpoint(args.base)
     basis = read_basis(args.basis)
     hidden = int(basis.shape[-1])
+    controls = match_controls(args)
     record: dict[str, Any] = {"model": args.model, "base": str(args.base), "basis": args.basis,
                               "hidden": hidden, "top_k": args.top_k, "wording": delta.WORDING, "rows": []}
 
-    if args.artifact:
-        artifact = read_tensors(args.artifact)
-        for key, tensor in sorted(artifact.items()):
-            row = delta.delta_reading(key, tensor, base[key], basis, hidden, args.top_k) if key in base else {
-                "tensor": key, "kind": "artifact", "row_kind": delta.ROW_KIND["artifact"],
-                "shape": list(tensor.shape), "artifact": str(args.artifact), "wording": delta.WORDING,
-                "status": "cannot be read",
-                "reason": f"the base the run read does not name {key}, so there is no delta"}
-            row["artifact"] = str(args.artifact)
-            record["rows"].append(row)
-
-    control_base = read_tensors(args.quantized_base) if args.quantized_base else None
-    for path in args.gguf:
-        for row in delta.gguf_rows(Path(path), base, basis, hidden, args.top_k):
+    for path in ([args.artifact] if args.artifact else []) + list(args.gguf):
+        artifact = Checkpoint(path)
+        level = next(iter(artifact.formats()), None)
+        control = controls.get(level) if level is not None else None
+        if artifact.gguf is not None:
+            rows = delta.gguf_rows(Path(path), base, basis, hidden, args.top_k, data=artifact.data)
+        else:
+            rows = [delta.delta_reading(key, artifact.get(key), base.get(key), basis, hidden, args.top_k)
+                    if artifact.get(key) is not None and base.get(key) is not None
+                    else {"tensor": key, "kind": "artifact", "row_kind": delta.ROW_KIND["artifact"],
+                          "wording": delta.WORDING, "status": "cannot be read",
+                          "reason": (f"{path} does not name {key} in a format this reader can read, or the base "
+                                     "does not name it, so there is no delta")}
+                    for key in artifact.named()]
+        for row in rows:
             row["artifact"] = str(path)
-            key = row["tensor"]
-            if control_base is None:
-                row["control"] = {"status": CONTROL_UNMEASURED, "reason": CONTROL_REASON}
-            elif key not in control_base or key not in base:
-                row["control"] = {"status": "cannot be read",
-                                  "reason": (f"{args.quantized_base} or the base does not name {key}, so the "
-                                             "level cannot be read against the format's own error")}
-            else:
-                control = delta.delta_reading(key, control_base[key], base[key], basis, hidden, args.top_k,
-                                             kind="control")
-                control["artifact"] = str(args.quantized_base)
-                row["control"] = control
+            if level is not None:
+                row["format"] = level
+                key = row.get("checkpoint_key") or row.get("tensor")
+                row["control"] = ({"status": CONTROL_UNMEASURED, "reason": CONTROL_REASON} if control is None
+                                  else _control_row(control, key, base, basis, hidden, args.top_k, path, level))
             record["rows"].append(row)
+        artifact.close()
+
+    base.close()
+    for control in controls.values():
+        control.close()
     return record
+
+
+def _control_row(control: Checkpoint, key: str, base: Checkpoint, basis: torch.Tensor, hidden: int, top_k: int,
+                 level_path: str, level: str) -> dict[str, Any]:
+    """The control's row for the same tensor, read through the same format (issue #97, PR #110 round 1)."""
+    tensor, base_tensor = control.get(key), base.get(key)
+    if tensor is None or base_tensor is None:
+        return {"status": "cannot be read", "kind": "control", "row_kind": delta.ROW_KIND["control"],
+                "artifact": str(control.path),
+                "reason": (f"the control named for {level} does not name {key} in a format this reader can read, "
+                           f"so the level {level_path} cannot be read against it")}
+    row = delta.delta_reading(key, tensor, base_tensor, basis, hidden, top_k, kind="control")
+    row["artifact"] = str(control.path)
+    row["format"] = level
+    return row
 
 
 def main() -> None:
@@ -111,9 +204,10 @@ def main() -> None:
     parser.add_argument("--artifact", default=None, help="the edited artifact (a safetensors file or directory)")
     parser.add_argument("--gguf", action="append", default=[],
                         help="a gguf level to read. Each level is its own row (issue #50, #97)")
-    parser.add_argument("--quantized-base", default=None,
-                        help="the same base put through the same quantization without the edit, as the control "
-                             "for a gguf level (issue #97)")
+    parser.add_argument("--control", action="append", default=[],
+                        help="a control as `level=path`: the same base put through the same quantization without "
+                             "the edit. Each level is read beside the control that carries its format (issue #97, "
+                             "PR #110 review round 1)")
     parser.add_argument("--top-k", type=int, default=delta.TOP_K)
     parser.add_argument("--out", default=None)
     args = parser.parse_args()
