@@ -19,6 +19,25 @@ capability:
   # which ends a reasoning model's generation inside its thinking block, so a rate read under it
   # measures the truncation and not the model. The budget is recorded next to every rate.
   gen_kwargs: max_new_tokens=1024
+  # AA-LCR (issue #92): long-context retrieval over 100 items, scored item by item by an LLM judge.
+  # Off by default. The prompt is 240,709-548,771 characters (mean 414,674), which is 71,691-114,563
+  # tokens per item, so a run needs the whole context the model has, and a judge has to be named.
+  # The rate is that judge's verdict, so the record carries the judge model and the version the run
+  # named for it. Nothing is read as a score when the judge produced no verdict for an item.
+  long_context:
+    enabled: false
+    # lm-eval has no AA-LCR task, so the official harness is launched as an external process (4.3.1).
+    harness: evalscope
+    benchmark: aa_lcr
+    # Required when enabled. Without a judge the run has no scoring path to record.
+    judge_model: null
+    # The context the server was started with. An item whose input and answer budget exceed it is
+    # named as an item this run could not read, not as a wrong answer (issue #92, issue #8).
+    max_context: null
+    # bf16 stays bf16: when the weights do not fit on a card the arms answer offloaded on CPU, since
+    # a quantized arm is not the same measurement as an unquantized one. The flags the server was
+    # started with are recorded in the run event, including the offload (issues #8, #19, #92).
+    gen_kwargs: max_tokens=1024
 reporting:
   ratios: wilson_interval
   benchmark_deltas: bootstrap_ci

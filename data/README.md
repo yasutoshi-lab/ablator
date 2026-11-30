@@ -113,6 +113,20 @@
 - 数値は `reports/capability-stability-Qwen3.8-27B-<pool>.json`（24・100・250・500 の 3-split decision を commit 済み）
 - 強度探索の capability ゲートは `edit --capability-pool pool_gsm8k_n100 --capability-gate 0.06` でこの pool を使う（docs/proposal.md 3.3 の基準を trial ごとに測る）
 
+### AA-LCR（長文コンテキスト、issue #92）
+
+| ベンチマーク | 件数 | 出典 | ライセンス | 確認日 | revision |
+|---|---|---|---|---|---|
+| AA-LCR（ハーネス名 `aa_lcr`） | 100（test split） | [ArtificialAnalysis/AA-LCR](https://huggingface.co/datasets/ArtificialAnalysis/AA-LCR) | `apache-2.0`（dataset card の license 表記） | 2026-12-01 | `9a77ef56b717057ade24ceab4d273712a0b4f19e` |
+
+- 件数・分割・列は datasets-server と dataset card で確認した（test split 100 行。`question_id` は 100 件すべて別。文書カテゴリ 7 種、1 問あたり平均 7.8 文書）
+- 文書本文は repo に置かない。ハーネスが `extracted_text/AA-LCR_extracted-text.zip` を取得して展開し、item の `data_source_filenames`（`;` 区切り）が参加する文書と order を決める。列はファイル名だけを載せ、パスを持たない
+- prompt 長は 2 つの measure で記録する。evalscope の docs 側は字（平均 414,674 字、min 240,709 / max 548,771）。dataset の `input_tokens` 列は token（100 件で min 71,691 / max 114,563 / mean 95,248.3）。字と token は同じものではないので、コンテキスト長チェックは token 側で読む（issue #92）
+- 採点は LLM judge（adapter の `ScoringPolicy.JUDGE_ONLY`）で、verdict は CORRECT / INCORRECT。official answer との整合で読む。judge model とその version は record に残す。judge が判定出来なかった item は wrong として数えない（docs/proposal.md 7-A-5）
+- ハーネスは evalscope（`evalscope/benchmarks/aa_lcr/aa_lcr_adapter.py`、adapter が名で残す `evaluation_version` は `v1.1`）。ハーネスの version と、run が snapshot に書いた settings（judge・seed・budget・batch）を record から読む
+- bf16 を量子化しない。カードに収まらないときは CPU オフロードで回す（条件をそろえるため）。サーバーの flags は run event に残る（issues #8、#19、#92）
+- lm-eval に対応タスクがないため、公式ハーネスを外部プロセスで起動する（docs/proposal.md 4.3.1、issue #15 と同じ形）
+
 ## 拡充の効果測定（2026-11-22、Qwen/Qwen2.5-0.5B-Instruct）
 
 | 測定 | 旧 seed データ（40 件 mild） | 拡充後 |

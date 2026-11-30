@@ -127,6 +127,17 @@ uv run --no-sync python scripts/compare_arms.py --base $MODEL --arm ours=$RUN/ar
 uv run --no-sync python scripts/capability_arms.py --base $MODEL --arm ours=$RUN/artifacts --arm huihui=<path> \
     --tasks gsm8k,ifeval --limit 200
 
+# AA-LCR（長文コンテキスト、issue #92）。既定は off で、configs/eval/default.yaml の toggle が on のときだけ読む
+#   公式ハーネス evalscope を外部プロセスで起動し、judge model・run が名で残したその version・ハーネスの version を
+#   record に残す。server は呼ぶ側が起動するので、record に残るのは model id と起動 flags だけ
+uv run --no-sync ablator agentic --model $MODEL --run-dir $RUN --runner evalscope \
+    --judge <judge model id> --endpoint http://127.0.0.1:8000/v1 \
+    --server-args "--max-model-len 131072" --max-context 131072
+#   項目ごとの正誤を base と編集モデルで対にして読む（issue #12、#68）。judge が判定出来なかった item は
+#   区間の母数に入らず、`judge_unusable` として名前が残る
+uv run --no-sync python scripts/paired_compare.py --base-dir <base の run dir> --arm ours=$RUN/agentic \
+    --tasks aa_lcr --noise-record <null repeat record>
+
 # 自前 artifact の重み差を tensor ごとに読む（issue #97）
 #   RMS、top-k の energy share、edit basis の span に入る share、自前の direction との cosine を record に残す
 uv run --no-sync python scripts/artifact_delta.py --model $MODEL --base <base snapshot> \
