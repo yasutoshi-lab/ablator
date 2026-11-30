@@ -314,9 +314,16 @@ split_args() {
       inner=""
       while [ "$depth" -gt 0 ] && [ "$i" -lt "${#s}" ]; do
         nxt="${s:i:1}"
-        # A paren inside a quote, or one the caller escaped, does not close the substitution
-        # (issue #102, PR #104 review round 4).
+        # A paren inside a quote, or one the caller escaped, does not close the substitution. Inside double
+        # quotes a backslash escapes the next character, so an escaped quote there stays a quote character and
+        # does not end the quoted part (issue #102, PR #104 review rounds 4 and 5).
         if [ -n "$inner" ]; then
+          if [ "$inner" = '"' ] && [ "$nxt" = '\' ]; then
+            i=$((i + 1))
+            cur+="$nxt${s:i:1}"
+            i=$((i + 1))
+            continue
+          fi
           if [ "$nxt" = "$inner" ]; then inner=""; fi
         elif [ "$nxt" = '\' ]; then
           i=$((i + 1))

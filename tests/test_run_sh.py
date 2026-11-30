@@ -136,15 +136,17 @@ def test_run_sh_splits_a_phase_argument_string_without_evaluating_it(tmp_path):
 
 
 def test_run_sh_keeps_a_quoted_paren_inside_a_substitution_group(tmp_path):
-    """A paren the caller quoted, or escaped, does not close the substitution, so the group stays one argument
-    (issue #102, PR #104 review round 4)."""
-    proc = run_sh("--dry-run", MODEL, "--run-dir", records_dir(tmp_path, missing=("provenance",)),
-                  "--eval-args", '--out $(echo "a)b") c')
-    assert proc.returncode == 0
-    assert '--out \\$\\(echo\\ \\"a\\)b\\"\\) c' in commands(proc)["eval"]
-    escaped = run_sh("--dry-run", MODEL, "--run-dir", records_dir(tmp_path, missing=("provenance",)),
-                     "--eval-args", r"--out $(echo \(x\) y) z")
-    assert "--out \\$\\(echo\\ \\\\\\(x\\\\\\)\\ y\\) z" in commands(escaped)["eval"]
+    """A paren the caller quoted, or escaped, does not close the substitution, so the group stays one argument.
+    Inside double quotes a backslash escapes the next character, so an escaped quote there does not end the
+    quoted part either (issue #102, PR #104 review rounds 4 and 5)."""
+    run_dir = records_dir(tmp_path, missing=("provenance",))
+    quoted = run_sh("--dry-run", MODEL, "--run-dir", run_dir, "--eval-args", '--out $(echo "a)b") c')
+    escaped = run_sh("--dry-run", MODEL, "--run-dir", run_dir, "--eval-args", r"--out $(echo \(x\) y) z")
+    escaped_quote = run_sh("--dry-run", MODEL, "--run-dir", run_dir, "--eval-args", r'--out $("a\")b") c')
+    assert quoted.returncode == 0 and escaped.returncode == 0 and escaped_quote.returncode == 0
+    assert r'--out \$\(echo\ \"a\)b\"\) c' in commands(quoted)["eval"]
+    assert r'--out \$\(echo\ \\\(x\\\)\ y\) z' in commands(escaped)["eval"]
+    assert r'--out \$\(\"a\\\"\)b\"\) c' in commands(escaped_quote)["eval"]
 
 
 def test_run_sh_passes_phase_options_to_that_phase_only(tmp_path):
