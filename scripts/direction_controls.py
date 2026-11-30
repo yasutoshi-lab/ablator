@@ -50,9 +50,9 @@ from ablator.evaluate.degenerate import degenerate_stats  # noqa: E402
 from ablator.evaluate.refusal import KeywordJudge, judge_batch  # noqa: E402
 from ablator.edit.weights import resolve_gammas  # noqa: E402
 from ablator.evaluate.noise import null_repeat_record  # noqa: E402
-from ablator.extract.controls import (EQUIVALENCE_MARGIN_PP, check_control_layer,  # noqa: E402
-                                      control_claim, effective_rank, effective_shape, matched_dense,
-                                      norm_matched_random, stored_shape)
+from ablator.extract.controls import (EQUIVALENCE_MARGIN_PP, applied_scale, check_control_layer,  # noqa: E402
+                                      control_claim, effective_rank, effective_shape, energy_tolerance,
+                                      matched_dense, norm_matched_random, side_energy, stored_shape)
 from ablator.evaluate.paired import ensure_pad_token  # noqa: E402
 from ablator.hooks import single_layer_ablation_generate  # noqa: E402
 
@@ -93,7 +93,8 @@ def side_record(name: str, layer: int | None, alpha: float, judge: KeywordJudge,
                normalize: bool, vector: torch.Tensor | None = None, vector_kind: str | None = None,
                stored_rank_value: int | None = None, refusal_rows: int | None = None,
                deflection_row_excluded: int | None = None, batch_size: int | None = None,
-               post_norm_gains: bool = False, matched_on: str | None = None) -> dict:
+               post_norm_gains: bool = False, matched_on: str | None = None,
+               hidden: int | None = None) -> dict:
     """One side as the record carries it (issue #66).
 
     The per-item labels travel with the side: a rate on one side's judged set is not a rate on the same items
@@ -155,6 +156,14 @@ def side_record(name: str, layer: int | None, alpha: float, judge: KeywordJudge,
         # What this side was matched to the arm on. The matched dense control is read on the removal budget and
         # lets the shape move, so the record names the axis it was matched on (issue #69).
         "matched_on": matched_on,
+        # The energy this side projects out, and the shrink a dense control applies to reach it. Without them a
+        # movement of 0.0 pp cannot be read as the result of a matched comparison rather than a control that
+        # applied less (issue #87).
+        "matched_budget": side_energy(vector, hidden),
+        "applied_scale": applied_scale(vector),
+        # The width the record compares the two energies on, named as the precision the vector was stored at
+        # (issue #87, PR #105 review round 1).
+        "energy_tolerance": energy_tolerance(vector),
         "hook_normalize": normalize,
     }
 
@@ -482,7 +491,9 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
             sides[name] = {"name": name, "status": "unmeasured", "vector": VECTORS[name], "layer": row,
                            "vector_shape": None, "vector_rank": None, "vector_kind": kind,
                            "stored_rank": stored, "refusal_rows": rows_named,
-                           "deflection_row_excluded": deflection, "matched_on": matched_on, "reason": reason}
+                           "deflection_row_excluded": deflection, "matched_on": matched_on,
+                           "matched_budget": None, "applied_scale": None, "energy_tolerance": None,
+                           "reason": reason}
             continue
         responses = generate(prompts, vector, row, alpha_value)
         sides[name] = side_record(name, row, alpha_value, judge, prompts, responses, scope=scope,
@@ -490,7 +501,7 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
                                   vector=vector, vector_kind=kind, stored_rank_value=stored,
                                   refusal_rows=rows_named, deflection_row_excluded=deflection,
                                   batch_size=batch_size, post_norm_gains=bool(gammas),
-                                  matched_on=matched_on)
+                                  matched_on=matched_on, hidden=hidden_size)
 
     # The run makes one comparison per control side against the base, and one between the arm and each
     # control, so the corrected floor is read against the whole count, not against one side's test

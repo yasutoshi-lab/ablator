@@ -133,13 +133,57 @@ def matched_dense(row: torch.Tensor, seed: int = 0) -> torch.Tensor:
     """
     rows = row if row.dim() > 1 else row.reshape(1, -1)
     hidden = int(rows.shape[-1])
-    budget = sum(float(part.norm()) ** 2 for part in rows)
+    # The budget is read at the same precision the record names it at, so the scale and the recorded energy come
+    # from the same measurement (issue #87, PR #105 review round 3).
+    budget = side_energy(rows)
     if not hidden or not budget:
         return torch.zeros((), dtype=row.dtype)
     # The control is kept as the scale it applies. Materializing `s * I` costs hidden squared per hooked module,
     # which at hidden 8192 is 256 MB for one float32 copy, and the hook then does two dense multiplications for a
     # projection that is a scalar multiplication on the same output (issue #69, PR #86 review round 1).
     return torch.tensor((budget / hidden) ** 0.5, dtype=row.dtype)
+
+
+def applied_scale(vector: torch.Tensor | None) -> float | None:
+    """The shrink the hook applies for a dense control (issue #87).
+
+    The hook reads `R.T @ R`, so a dense `R = s * I` applies `s ** 2 * I`. A side that injects a row applies no
+    shrink, so it has no scale to name.
+    """
+    if vector is None or vector.dim() != 0:
+        return None
+    return float(vector) ** 2
+
+
+# The scale is stored at the vector's own precision, so the energy it reproduces matches the arm's only within
+# that precision. The record names the width it compares on, so a difference inside it is not called a control
+# that applied less (issue #87, PR #105 review round 1).
+STORAGE_PRECISION = {torch.bfloat16: 1e-2, torch.float16: 1e-3, torch.float32: 1e-6, torch.float64: 1e-12}
+
+
+def energy_tolerance(vector: torch.Tensor | None) -> float:
+    if vector is None:
+        return STORAGE_PRECISION[torch.float32]
+    return STORAGE_PRECISION.get(vector.dtype, STORAGE_PRECISION[torch.float32])
+
+
+def side_energy(vector: torch.Tensor | None, hidden: int | None = None) -> float | None:
+    """The energy a side projects out, as the record names it (issue #87).
+
+    For the dense control that is the scale spread over the hidden size the run read, which is the budget the
+    arm's row group carries. A side with no vector injects nothing, so it has no energy to name.
+    """
+    if vector is None:
+        return None
+    scale = applied_scale(vector)
+    if scale is not None:
+        return None if hidden is None else scale * hidden
+    # The energy is the squared norm the rows carry, read at full precision. Accumulating in the storage dtype
+    # would round the sum itself, and the record would name a number the run never measured (issue #87, PR #105
+    # review round 2). The storage precision is what the dense control's scale can only reach, so it stays the
+    # width the comparison is read on.
+    rows = vector if vector.dim() > 1 else vector.reshape(1, -1)
+    return sum(float(part.to(torch.float64).norm()) ** 2 for part in rows)
 
 
 def stored_shape(direction: torch.Tensor, num_layers: int, rank: int | None = None,
@@ -229,6 +273,19 @@ def side_mismatch(base: dict[str, Any], side: dict[str, Any]) -> str:
             # measures, so a difference here does not refuse the comparison (issue #69).
             continue
         parts.append(f"{label} ({base_value} against {side_value})")
+    # A control matched on the energy has to carry the same energy as the side it was matched to. Otherwise the
+    # movement is the size of the control, not the axis the claim names, and the record cannot say whether a
+    # 0.0 pp movement is the result of a matched comparison or of a control that applied less (issue #87).
+    matched_on = side.get("matched_on")
+    if matched_on in ("norm", "budget"):
+        left_energy, right_energy = base.get("matched_budget"), side.get("matched_budget")
+        if left_energy is not None and right_energy is not None:
+            # The scale is stored at the vector's own precision, so the energy it reproduces is equal to the arm's
+            # within that width. A difference wider than it is a control that applied less (issue #87, PR #105
+            # review round 1).
+            width = max(base.get("energy_tolerance") or 0.0, side.get("energy_tolerance") or 0.0)
+            if abs(left_energy - right_energy) > max(abs(left_energy), abs(right_energy)) * (width or 1e-6):
+                parts.append(f"the energy it was matched on ({right_energy} against {left_energy})")
     if not side.get("same_items") and base.get("prompt_n") and side.get("prompt_n") and \
             base["prompt_n"] != side["prompt_n"]:
         parts.append(f"the items ({side['prompt_n']} read against {base['prompt_n']} the base was read on)")
@@ -551,6 +608,11 @@ def _pair(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: floa
     """One comparison as the record carries it, refused first when the two sides were not read on the same
     conditions or do not inject the same representation (issue #66, PR #76 review rounds 36 and 45)."""
     entry = _pair_entry(right, basis)
+    # The energy each side projects out is recorded even when the comparison is refused: a movement that is the
+    # size of the budget says nothing about the choice of rank, and a control that applies less energy than the
+    # arm is not the matched comparison it names (issue #87).
+    entry["left_budget"] = left.get("matched_budget")
+    entry["right_budget"] = right.get("matched_budget")
     mismatch = side_mismatch(left, right)
     if mismatch:
         entry["left"] = left.get("name") or "the left side"
@@ -558,8 +620,9 @@ def _pair(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: floa
         return entry
     comparison = _compare(left, right, m_tests, alpha, basis, noise, run)
     # `left` names the side the movement was read against, so an arm-versus-base comparison is not reported as
-    # arm-versus-arm (issue #66, PR #76 review round 69).
-    comparison["name"] = entry["name"]
+    # arm-versus-arm (issue #66, PR #76 review round 69). The budgets the entry recorded stay with the reading
+    # (issue #87).
+    comparison.update({field: entry[field] for field in ("name", "left_budget", "right_budget")})
     return comparison
 
 
