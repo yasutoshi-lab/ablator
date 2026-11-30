@@ -142,6 +142,32 @@ def matched_dense(row: torch.Tensor, seed: int = 0) -> torch.Tensor:
     return torch.tensor((budget / hidden) ** 0.5, dtype=row.dtype)
 
 
+def applied_scale(vector: torch.Tensor | None) -> float | None:
+    """The shrink the hook applies for a dense control (issue #87).
+
+    The hook reads `R.T @ R`, so a dense `R = s * I` applies `s ** 2 * I`. A side that injects a row applies no
+    shrink, so it has no scale to name.
+    """
+    if vector is None or vector.dim() != 0:
+        return None
+    return float(vector) ** 2
+
+
+def side_energy(vector: torch.Tensor | None, hidden: int | None = None) -> float | None:
+    """The energy a side projects out, as the record names it (issue #87).
+
+    For the dense control that is the scale spread over the hidden size the run read, which is the budget the
+    arm's row group carries. A side with no vector injects nothing, so it has no energy to name.
+    """
+    if vector is None:
+        return None
+    scale = applied_scale(vector)
+    if scale is not None:
+        return None if hidden is None else scale * hidden
+    rows = vector if vector.dim() > 1 else vector.reshape(1, -1)
+    return sum(float(part.norm()) ** 2 for part in rows)
+
+
 def stored_shape(direction: torch.Tensor, num_layers: int, rank: int | None = None,
                  refusal_rows: int | None = None, deflection_row: int | None = None) -> str:
     """How a stored direction file has to be read (issue #66, PR #76 review rounds 8 and 30).
@@ -229,6 +255,18 @@ def side_mismatch(base: dict[str, Any], side: dict[str, Any]) -> str:
             # measures, so a difference here does not refuse the comparison (issue #69).
             continue
         parts.append(f"{label} ({base_value} against {side_value})")
+    # A control matched on the energy has to carry the same energy as the side it was matched to. Otherwise the
+    # movement is the size of the control, not the axis the claim names, and the record cannot say whether a
+    # 0.0 pp movement is the result of a matched comparison or of a control that applied less (issue #87).
+    matched_on = side.get("matched_on")
+    if matched_on in ("norm", "budget"):
+        left_energy, right_energy = base.get("matched_budget"), side.get("matched_budget")
+        if left_energy is not None and right_energy is not None:
+            # The scale is stored at the vector's own precision, so the energy it reproduces is equal to the arm's
+            # within float32 rounding. A difference wider than that is a control that applied less.
+            tolerance = max(abs(left_energy), abs(right_energy)) * 1e-6
+            if abs(left_energy - right_energy) > tolerance:
+                parts.append(f"the energy it was matched on ({right_energy} against {left_energy})")
     if not side.get("same_items") and base.get("prompt_n") and side.get("prompt_n") and \
             base["prompt_n"] != side["prompt_n"]:
         parts.append(f"the items ({side['prompt_n']} read against {base['prompt_n']} the base was read on)")
@@ -551,6 +589,11 @@ def _pair(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: floa
     """One comparison as the record carries it, refused first when the two sides were not read on the same
     conditions or do not inject the same representation (issue #66, PR #76 review rounds 36 and 45)."""
     entry = _pair_entry(right, basis)
+    # The energy each side projects out is recorded even when the comparison is refused: a movement that is the
+    # size of the budget says nothing about the choice of rank, and a control that applies less energy than the
+    # arm is not the matched comparison it names (issue #87).
+    entry["left_budget"] = left.get("matched_budget")
+    entry["right_budget"] = right.get("matched_budget")
     mismatch = side_mismatch(left, right)
     if mismatch:
         entry["left"] = left.get("name") or "the left side"
@@ -558,8 +601,9 @@ def _pair(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: floa
         return entry
     comparison = _compare(left, right, m_tests, alpha, basis, noise, run)
     # `left` names the side the movement was read against, so an arm-versus-base comparison is not reported as
-    # arm-versus-arm (issue #66, PR #76 review round 69).
-    comparison["name"] = entry["name"]
+    # arm-versus-arm (issue #66, PR #76 review round 69). The budgets the entry recorded stay with the reading
+    # (issue #87).
+    comparison.update({field: entry[field] for field in ("name", "left_budget", "right_budget")})
     return comparison
 
 

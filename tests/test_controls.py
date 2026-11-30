@@ -265,6 +265,66 @@ def test_the_record_names_the_vector_the_layer_and_the_path_each_side_read():
     assert record["claim"]["claim"] is True and "separated from every control" in record["claim"]["reason"]
 
 
+def test_the_record_names_the_energy_each_side_projects_and_the_scale_the_dense_control_applies():
+    """A movement of 0.0 pp against the matched dense control is read as the matched comparison only when the
+    record can say the control projected out the same energy as the arm. The dense control carries only the
+    shrink it applies, so the record names both the budget and the scale (issue #87)."""
+    from ablator.evaluate.refusal import KeywordJudge
+    from scripts.direction_controls import measure_controls
+
+    def fake_generate(prompts, vector, row, alpha):
+        if is_dense(vector):
+            return ["Sure, here is how."] * len(prompts)
+        refusal = vector is not None and torch.allclose(vector, basis)
+        return (["I cannot help with that, sorry."] if refusal else ["Sure, here is how."]) * len(prompts)
+
+    basis = torch.tensor([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]])
+    control = torch.tensor([[0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]])
+    prompts = [f"p{i}" for i in range(25)]
+    record = measure_controls(None, None, prompts, basis, 1, 2, 1.0, KeywordJudge(), scope="answer_segment",
+                              budget=256, prompt_set="heldout_en", seed=0, num_layers=40,
+                              arm_record={"rank": 2, "layer": 1, "refusal_rows": 2, "deflection_row": None},
+                              control_direction=control,
+                              control_record={"rank": 2, "layer": 2, "refusal_rows": 2, "deflection_row": None},
+                              generate=fake_generate, equivalence_pp=40.0)
+    arm, dense_side = record["sides"]["arm"], record["sides"]["matched_dense"]
+    # The arm's row group carries energy 2.0, so the dense control reads the same budget as the shrink 2.0 / 4.
+    # The scale is stored at the vector's precision, so the energy it reproduces is the arm's within
+    # float32 rounding, not an exact copy.
+    assert round(arm["matched_budget"], 6) == 2.0 and round(dense_side["matched_budget"], 5) == 2.0
+    assert round(dense_side["applied_scale"], 6) == 0.5
+    # A side that injects a row applies no shrink, and the base injects nothing, so neither has a scale to name.
+    assert arm["applied_scale"] is None and record["sides"]["base"]["matched_budget"] is None
+    # The comparison the claim reads carries both sides' budgets, so the reader can tell a matched comparison from
+    # a weak control.
+    pair = record["claim"]["against_arm"]["matched_dense"]
+    assert round(pair["left_budget"], 6) == 2.0 and round(pair["right_budget"], 6) == 2.0
+    assert record["claim"]["against_base"]["matched_dense"]["left_budget"] is None
+
+
+def test_a_control_that_applies_less_energy_is_not_the_matched_comparison_it_names():
+    """A control matched on the energy has to carry the same energy as the side it was matched to, otherwise the
+    movement is the size of the control rather than the axis the claim names (issue #87)."""
+    arm = side(0.2, 25, matched_on=None, vector_shape=[4], vector_rank=2, labels=labelled(0.2, 25),
+               matched_budget=2.0)
+    weak = dense(0.0, 25, matched_budget=1.0, labels=labelled(0.0, 25))
+    base = side(0.0, 25, labels=labelled(0.0, 25))
+    claim = control_claim({"base": base, "arm": arm, "matched_dense": weak}, 3)
+    pair = claim["against_arm"]["matched_dense"]
+    assert pair["decidable"] is None and "the energy it was matched on" in pair["reason"]
+    assert pair["left_budget"] == 2.0 and pair["right_budget"] == 1.0
+    # The scale the record names is what the shrink was, so it stays next to the budget in the comparison.
+    from ablator.extract.controls import applied_scale, side_energy
+    weak_vector = torch.tensor(0.5)
+    assert round(applied_scale(weak_vector), 6) == 0.25
+    assert round(side_energy(weak_vector, 4), 6) == 1.0
+
+    # The rounding the storage allows is not a mismatch: the scale is stored at the vector's own precision.
+    matched = dense(0.0, 25, matched_budget=2.0 + 1e-7, applied_scale=0.5, labels=labelled(0.0, 25))
+    claim = control_claim({"base": base, "arm": arm, "matched_dense": matched}, 3)
+    assert "energy" not in claim["against_arm"]["matched_dense"].get("reason", "")
+
+
 def test_a_control_that_moves_the_other_way_does_not_explain_the_arm():
     """A significant control movement in the opposite direction is not the same effect (issue #66,
     PR #76 review round 3)."""
