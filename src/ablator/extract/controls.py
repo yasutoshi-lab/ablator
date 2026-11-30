@@ -51,6 +51,9 @@ CONTROL_AXIS = {"random": "the size of the vector", "wrong_layer": "the place it
 # The shape fields are the axis the matched dense comparison is read on, so they are recorded as the difference
 # being measured instead of refusing the comparison.
 SHAPE_AXIS_FIELDS = ("vector_shape", "vector_rank")
+# The add-back comparison measures the site the direction is put back at and the alpha it is put back with, so a
+# difference on those is the reading itself and not a condition the two sides failed to hold constant (issue #98).
+ADDITION_AXIS_FIELDS = ("layer", "alpha")
 BASE_SIDE = "base"
 # A comparison read on fewer items than this cannot be called a difference, whatever the floor says: at a
 # boundary rate the Wilson width still lets a single observation clear it (issue #66, PR #76 review round 4).
@@ -271,6 +274,10 @@ def side_mismatch(base: dict[str, Any], side: dict[str, Any]) -> str:
         if side.get("matched_on") == "budget" and field in SHAPE_AXIS_FIELDS:
             # The control is matched on the removal budget, not on the shape: the shape is what the comparison
             # measures, so a difference here does not refuse the comparison (issue #69).
+            continue
+        if side.get("matched_on") == "addition site" and field in ADDITION_AXIS_FIELDS:
+            # The site and the added alpha are what the add-back comparison measures, so a difference here is the
+            # reading itself, not a condition the two sides failed to hold constant (issue #98).
             continue
         parts.append(f"{label} ({base_value} against {side_value})")
     # A control matched on the energy has to carry the same energy as the side it was matched to. Otherwise the
@@ -635,6 +642,65 @@ def _pair_entry(right: dict[str, Any], basis: str | None) -> dict[str, Any]:
     name = right.get("name") or "the right side"
     return {"name": name, "left": name, "right": name, "joint_n": None, "movement_pp": None,
             "floor_pp": None, "decidable": None, "basis": basis, "matched_on": right.get("matched_on")}
+
+
+def restore_line(before: dict[str, Any], after: dict[str, Any], reference: dict[str, Any], m_tests: int,
+                 alpha: float, noise: dict[str, Any] | None, run: dict[str, Any] | None,
+                 equivalence_pp: float = EQUIVALENCE_MARGIN_PP) -> dict[str, Any]:
+    """The movement the add-back produced, as the record names it (issue #98).
+
+    `before` is the reading the addition was read against, `after` the same reading with the direction put back at
+    the site this run named, and `reference` the model before the direction was taken out, which is what a
+    behaviour that came back would come back toward. The record names the site and the added alpha, and it does
+    not call the direction erased: a side that did not come back is read at the alphas and the site this run
+    tried, and a sample too small to show the movement inside the margin the record names cannot say it did not
+    come back.
+    """
+    entry = _pair(before, after, m_tests, alpha, noise=noise, run=run)
+    entry["read_against"] = before.get("name")
+    entry["addition_site"] = after.get("layer")
+    entry["added_alpha"] = after.get("alpha")
+    entry["would_be_returned_to"] = reference.get("name")
+    if entry.get("decidable") is None:
+        entry["status"] = "cannot decide"
+        return entry
+    if equivalent(entry, equivalence_pp):
+        entry["status"] = ("did not return at the alpha and the site this run read" if reference.get("name") !=
+                           before.get("name") else "the addition was shown inside the margin, so the sample "
+                                                   "cannot say it produced anything")
+        return entry
+    if not entry.get("decidable"):
+        # The sample cannot call the movement a difference, and it cannot show it inside the margin either, so
+        # the record writes neither. A movement the sample cannot read is not evidence that nothing came back.
+        entry["status"] = "cannot decide"
+        return entry
+    if reference.get("name") == before.get("name"):
+        # The addition was read against a side that already had nothing taken out, so there is no distance left
+        # to close: this is the sufficiency reading, and the record names the hypothesis it tests (issue #70).
+        entry["status"] = "the addition produced a difference on the model the direction was not taken out of"
+        return entry
+    before_distance = 100.0 * (reference.get("rate") - before.get("rate"))
+    after_distance = 100.0 * (reference.get("rate") - after.get("rate"))
+    if before_distance is None or after_distance is None or abs(before_distance) < 1e-9:
+        entry["status"] = "cannot decide"
+        entry["reason"] = ("the reference side produced no rate, or produced the same rate as the side the "
+                           "addition was read against, so the run cannot say the behaviour came back")
+        return entry
+    entry["distance_to_reference_before_pp"] = round(before_distance, 2)
+    entry["distance_to_reference_after_pp"] = round(after_distance, 2)
+    entry["share_of_the_distance_closed"] = round(after_distance / before_distance, 4)
+    if after_distance * before_distance < 0:
+        # A movement away from the reference is not the behaviour coming back (issue #66, PR #76 review round 3).
+        entry["status"] = "moved the other way"
+    elif abs(after_distance) + entry.get("decision_floor_full_pp", 0.0) <= equivalence_pp:
+        entry["status"] = "returned inside the margin the record names"
+    else:
+        entry["status"] = "partially returned"
+    # The record cannot say the direction was erased from the behaviour: it names what it read.
+    entry["wording"] = ("the record says the behaviour came back at the site and the added alpha this run read, "
+                        "not that the direction was erased. What the record can name is the site, the alpha and "
+                        "the items this run read them on.")
+    return entry
 
 
 def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float = 0.05,

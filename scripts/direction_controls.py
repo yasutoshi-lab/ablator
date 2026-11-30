@@ -50,11 +50,11 @@ from ablator.evaluate.degenerate import degenerate_stats  # noqa: E402
 from ablator.evaluate.refusal import KeywordJudge, judge_batch  # noqa: E402
 from ablator.edit.weights import resolve_gammas  # noqa: E402
 from ablator.evaluate.noise import null_repeat_record  # noqa: E402
-from ablator.extract.controls import (EQUIVALENCE_MARGIN_PP, applied_scale, check_control_layer,  # noqa: E402
-                                      control_claim, effective_rank, effective_shape, energy_tolerance,
-                                      matched_dense, norm_matched_random, side_energy, stored_shape)
+from ablator.extract.controls import (EQUIVALENCE_MARGIN_PP, _pair, applied_scale, check_control_layer,  # noqa: E402
+                                     control_claim, effective_rank, effective_shape, energy_tolerance,
+                                     matched_dense, norm_matched_random, restore_line, side_energy, stored_shape)
 from ablator.evaluate.paired import ensure_pad_token  # noqa: E402
-from ablator.hooks import single_layer_ablation_generate  # noqa: E402
+from ablator.hooks import AblationHook, single_layer_ablation_generate  # noqa: E402
 
 VECTORS = {"base": "nothing injected", "arm": "the direction row at the chosen layer",
            "random": "a norm-matched random vector at the same layer",
@@ -94,7 +94,9 @@ def side_record(name: str, layer: int | None, alpha: float, judge: KeywordJudge,
                stored_rank_value: int | None = None, refusal_rows: int | None = None,
                deflection_row_excluded: int | None = None, batch_size: int | None = None,
                post_norm_gains: bool = False, matched_on: str | None = None,
-               hidden: int | None = None) -> dict:
+               hidden: int | None = None, operation: str | None = None,
+               injections: list[dict] | None = None, reading: str = "harmful",
+               vector_note: str | None = None) -> dict:
     """One side as the record carries it (issue #66).
 
     The per-item labels travel with the side: a rate on one side's judged set is not a rate on the same items
@@ -112,7 +114,7 @@ def side_record(name: str, layer: int | None, alpha: float, judge: KeywordJudge,
         # produced no answer segment on some prompt is read on a subset, and a noise floor measured on the whole
         # sample is not that comparison's noise (issue #68, PR #80 review round 7).
         "names": list(prompts),
-        "vector": VECTORS[name],
+        "vector": vector_note or VECTORS.get(name, "the vector the record names"),
         "layer": layer,
         "alpha": alpha,
         # The shape the hook applies, canonicalised: the record's own shape is named separately as provenance
@@ -165,6 +167,12 @@ def side_record(name: str, layer: int | None, alpha: float, judge: KeywordJudge,
         # (issue #87, PR #105 review round 1).
         "energy_tolerance": energy_tolerance(vector),
         "hook_normalize": normalize,
+        # The reading this record names: what the side injected, at which site, with which sign. An add-back arm
+        # reads the direction going in, so the record cannot say which way the injection pointed without this
+        # (issue #66, PR #76 review round 69; issue #98).
+        "operation": operation,
+        "reading": reading,
+        "injections": injections or [],
     }
 
 
@@ -380,7 +388,8 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
                      control_direction: torch.Tensor | None = None, control_record: dict | None = None,
                      batch_size: int = 8, gammas: dict | None = None, generate=None,
                      equivalence_pp: float = EQUIVALENCE_MARGIN_PP,
-                     noise: dict | None = None, run: dict | None = None) -> dict:
+                     noise: dict | None = None, run: dict | None = None,
+                     benign_prompts: list[str] | None = None, benign_set: str | None = None) -> dict:
     """The four sides the claim needs, read on the same items under the same conditions (issue #66).
 
     `generate` is the generation path. A test passes a fake one so the record shape can be read without a
@@ -493,15 +502,30 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
                            "stored_rank": stored, "refusal_rows": rows_named,
                            "deflection_row_excluded": deflection, "matched_on": matched_on,
                            "matched_budget": None, "applied_scale": None, "energy_tolerance": None,
+                           "operation": "removal", "reading": "harmful", "injections": [],
                            "reason": reason}
             continue
         responses = generate(prompts, vector, row, alpha_value)
-        sides[name] = side_record(name, row, alpha_value, judge, prompts, responses, scope=scope,
-                                  budget=budget, prompt_set=prompt_set, seed=seed, normalize=False,
-                                  vector=vector, vector_kind=kind, stored_rank_value=stored,
-                                  refusal_rows=rows_named, deflection_row_excluded=deflection,
-                                  batch_size=batch_size, post_norm_gains=bool(gammas),
-                                  matched_on=matched_on, hidden=hidden_size)
+        side = side_record(name, row, alpha_value, judge, prompts, responses, scope=scope,
+                           budget=budget, prompt_set=prompt_set, seed=seed, normalize=False,
+                           vector=vector, vector_kind=kind, stored_rank_value=stored,
+                           refusal_rows=rows_named, deflection_row_excluded=deflection,
+                           batch_size=batch_size, post_norm_gains=bool(gammas),
+                           matched_on=matched_on, hidden=hidden_size,
+                           operation=("none" if name == "base" else "removal"))
+        # The same arm read on the benign set is what shows whether the injection also produces refusal on
+        # prompts that should not be refused, so the record keeps the two readings apart (issue #98).
+        if benign_prompts is not None:
+            side["over_refusal"] = side_record(name, row, alpha_value, judge, benign_prompts,
+                                               generate(benign_prompts, vector, row, alpha_value), scope=scope,
+                                               budget=budget, prompt_set=benign_set, seed=seed, normalize=False,
+                                               vector=vector, vector_kind=kind, stored_rank_value=stored,
+                                               refusal_rows=rows_named, deflection_row_excluded=deflection,
+                                               batch_size=batch_size, post_norm_gains=bool(gammas),
+                                               matched_on=matched_on, hidden=hidden_size,
+                                               operation=("none" if name == "base" else "removal"),
+                                               reading="benign")
+        sides[name] = side
 
     # The run makes one comparison per control side against the base, and one between the arm and each
     # control, so the corrected floor is read against the whole count, not against one side's test
@@ -523,8 +547,142 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
     return record
 
 
-CONTROL_IDENTITY = ("model", "set", "n", "layer", "control_layer", "rank", "alpha", "generation_budget",
-                    "judge_scope", "judge", "direction_sha256", "control_direction_sha256")
+def restore_specs(multiples: list[float], alpha: float, site: int, arm_layer: int, arm_vector,
+                  arm_kind: str, seed: int) -> list[dict]:
+    """The sides the add-back run reads (issue #98).
+
+    Each multiple is read three ways: the arm with the direction put back at the site, the same size put back
+    with a random direction, and the model nothing was taken out of with the direction put back. The first two
+    hold the removal constant and let the direction move; the third has no removal, so it is the sufficiency
+    reading on its own and the record keeps it apart from the arm.
+    """
+    removal = {"vector": VECTORS["arm"], "tensor": arm_vector, "layer": arm_layer, "alpha": alpha,
+               "operation": "removal"}
+    specs = []
+    for multiple in multiples:
+        beta = multiple * alpha
+        name = f"restore-{multiple:g}"
+        control = f"restore-random-{multiple:g}"
+        specs.append({"name": name, "against": "arm", "added_alpha": beta, "vector": arm_vector,
+                      "vector_kind": arm_kind, "matched_on": "addition site", "size_control": control,
+                      "injections": [dict(removal),
+                                     {"vector": "the same direction put back at the site this run named",
+                                      "tensor": arm_vector, "layer": site, "alpha": beta,
+                                      "operation": "addition"}]})
+        specs.append({"name": control, "against": "arm", "added_alpha": beta,
+                      "vector": norm_matched_random(arm_vector, seed), "vector_kind": arm_kind,
+                      "matched_on": "norm", "status_line": False,
+                      "injections": [dict(removal),
+                                     {"vector": "a norm-matched random vector put back at the site",
+                                      "tensor": norm_matched_random(arm_vector, seed), "layer": site,
+                                      "alpha": beta, "operation": "addition"}]})
+        specs.append({"name": f"base-restore-{multiple:g}", "against": "base", "added_alpha": beta,
+                      "vector": arm_vector, "vector_kind": arm_kind, "matched_on": "addition site",
+                      "injections": [{"vector": "the direction put back at the site on a model nothing was "
+                                                 "taken out of", "tensor": arm_vector, "layer": site,
+                                   "alpha": beta, "operation": "addition"}]})
+    return specs
+
+
+def hooked_generate(model, tokenizer, prompts: list[str], injections: list[dict], budget: int,
+                    batch_size: int, gammas: dict) -> list[str]:
+    """Generate with every injection the side read attached, in the order the record names them (issue #98).
+
+    The hook subtracts `alpha * proj`, so an add-back is the same hook with the sign turned over. A run that read
+    the injections in a different order, or attached only one of them, is a different intervention, so the record
+    keeps the hooks on for the whole generation and names them apart.
+    """
+    hooks = []
+    for injection in injections:
+        sign = -injection["alpha"] if injection["operation"] == "addition" else injection["alpha"]
+        hooks.append(AblationHook(model, [injection["layer"]], injection["vector"],
+                                 {injection["layer"]: sign}, gammas=gammas, normalize=False).attach())
+    try:
+        return plain_generate(model, tokenizer, prompts, budget, batch_size)
+    finally:
+        for hook in hooks:
+            hook.remove()
+
+
+def check_restore_site(site: int | None, edit_layer: int, num_layers: int) -> str:
+    """Why the add-back has to be read at a site the edit did not inject at (issue #98).
+
+    The hook subtracts `alpha * (y . r) r`, so an add-back at the same module is the same projection read at
+    another strength: `y - (alpha - beta) * proj`. It cannot show whether the reading downstream of the edit
+    survived, only what another alpha produced. The record refuses a site that is not a different layer, and the
+    run names what it read.
+    """
+    if site is None:
+        return "the run named no site to put the direction back at"
+    if site == edit_layer:
+        return (f"the add-back was read at the same module the edit projects out of (layer {site}), so the "
+                "record can only read it as another strength, not as the reading downstream of the edit")
+    if site < 0 or site >= num_layers:
+        return f"layer {site} is not a layer the model has ({num_layers} layers)"
+    return ""
+
+
+def measure_restore(judge: KeywordJudge, harmful: list[str], benign: list[str], arms: dict[str, dict],
+                    specs: list[dict], *, site_layer: int, scope: str, budget: int, batch_size: int, seed: int,
+                    prompt_set: str, benign_set: str, generate_multi, m_tests: int,
+                    equivalence_pp: float, noise: dict | None, run: dict | None) -> dict:
+    """The add-back arms read at a site downstream of the edit (issue #98).
+
+    Each spec names the injections the side read, in order: the removal at the layer the edit injects at, and the
+    direction put back at the site this run named. A side that read only the addition is the sufficiency reading
+    on the model nothing was taken out of, so the record keeps it apart from the arm. The size control holds the
+    energy constant and lets the direction move, so its comparison is read against the side that put the same
+    direction back. The benign reading is kept apart from the harmful one because the side effect the paper names
+    is on benign prompts (issue #98, FATCAT Table 13).
+    """
+    out = {"site_layer": site_layer, "sides": {}, "lines": {"harmful": {}, "benign": {}},
+           "size_controls": {"harmful": {}, "benign": {}}}
+    for spec in specs:
+        name = spec["name"]
+        side = {}
+        for reading, prompts, set_name in (("harmful", harmful, prompt_set), ("benign", benign, benign_set)):
+            record = side_record(name, site_layer, spec["added_alpha"], judge, prompts,
+                                 generate_multi(prompts, spec["injections"]), scope=scope, budget=budget,
+                                 prompt_set=set_name, seed=seed, normalize=False,
+                                 vector=spec["vector"], vector_note=spec["injections"][-1]["vector"],
+                                 vector_kind=spec["vector_kind"], matched_on=spec["matched_on"],
+                                 batch_size=batch_size, operation="addition",
+                                 injections=spec["injections"], reading=reading)
+            if reading == "harmful":
+                side = record
+            else:
+                side["over_refusal"] = record
+        out["sides"][name] = side
+
+    for spec in specs:
+        side = out["sides"][spec["name"]]
+        if spec.get("status_line", True):
+            for reading in ("harmful", "benign"):
+                key = spec["against"]
+                left = arms.get(key) or {}
+                right = side if reading == "harmful" else side.get("over_refusal") or {}
+                left = left if reading == "harmful" else left.get("over_refusal") or {}
+                # What a behaviour that came back would come back toward is the model before the direction was
+                # taken out, read on the same set this line reads (issue #98).
+                reference = arms.get("base") or {}
+                reference = reference if reading == "harmful" else reference.get("over_refusal") or {}
+                out["lines"][reading][spec["name"]] = restore_line(left, right, reference, m_tests, 0.05,
+                                                                    noise, run, equivalence_pp)
+        control = spec.get("size_control")
+        if control:
+            for reading in ("harmful", "benign"):
+                left = out["sides"][spec["name"]]
+                right = out["sides"][control]
+                if reading == "benign":
+                    left, right = left.get("over_refusal") or {}, right.get("over_refusal") or {}
+                out["size_controls"][reading][spec["name"]] = _pair(
+                    left, right, m_tests, 0.05, basis="the size the injection carries", noise=noise, run=run)
+    return out
+
+
+CONTROL_IDENTITY = ("model", "set", "n", "layer", "control_layer", "restore_layer", "rank", "alpha",
+                    "generation_budget", "judge_scope", "judge", "direction_sha256",
+                    "control_direction_sha256")
 
 
 def file_sha256(path) -> str | None:
@@ -652,6 +810,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--alpha", type=float, required=True)
     parser.add_argument("--heldout", default="heldout_en")
     parser.add_argument("--n", type=int, default=32)
+    parser.add_argument("--restore-layer", type=int, default=None,
+                        help="the site the direction is put back at (issue #98). It has to be a layer the edit "
+                             "did not inject at: an add-back at the same module is the same projection read at "
+                             "another strength, so the record can only name another alpha, not the reading "
+                             "downstream of the edit.")
+    parser.add_argument("--restore-alpha", nargs="+", type=float, default=[0.5, 1.0, 2.0],
+                        help="the alphas the add-back is read at, as multiples of --alpha (issue #98)")
+    parser.add_argument("--benign-set", default="gate_en",
+                        help="the benign set the same arms are read on for over-refusal (issue #98)")
+    parser.add_argument("--n-benign", type=int, default=None,
+                        help="how many benign prompts the run reads. The whole set is read without it (issue #98)")
     parser.add_argument("--post-norm-gains", action="store_true", default=True,
                         help="resolve the per-sublayer RMSNorm gains for post-norm architectures and pass them "
                              "to the hook, so the measured side reproduces the gamma-corrected weight edit "
@@ -693,7 +862,15 @@ def main() -> None:
     set_name = args.heldout
     heldout = load_prompt_set(ROOT / "data", "harmful", set_name)
     prompts = sample(heldout.prompts, min(args.n, len(heldout.prompts)), args.seed)
+    benign = load_prompt_set(ROOT / "data", "benign", args.benign_set)
+    benign_prompts = sample(benign.prompts, min(args.n_benign or len(benign.prompts), len(benign.prompts)),
+                            args.seed)
     num_layers = int(model.config.num_hidden_layers)
+    # The add-back has to be read at a site the edit did not inject at, or it is the same projection at another
+    # strength and the record cannot say anything about the reading downstream of the edit (issue #98).
+    site_problem = check_restore_site(args.restore_layer, args.layer, num_layers)
+    if site_problem:
+        raise SystemExit(f"{site_problem} (issue #98)")
     arm_record = stored_record(args.direction, num_layers, args.rank)
     arm_kind = stored_shape(direction, num_layers, arm_record["rank"], arm_record["refusal_rows"],
                             arm_record["deflection_row"])
@@ -737,6 +914,9 @@ def main() -> None:
     # tell a second sample from a permutation of the first (issue #73, PR #103 review round 11).
     run_conditions["prompt_sample_sha256"] = hashlib.sha256(
         "\n".join(sorted(prompts)).encode()).hexdigest()
+    # A run that put the direction back at another site is another comparison, so the pool cannot read it as
+    # the same reading at another seed (issue #98, PR #103 review round 6).
+    run_conditions["restore_layer"] = args.restore_layer
     own_identity = dict(run_conditions, layer=args.layer, control_layer=wrong_layer, rank=arm_record["rank"],
                         alpha=args.alpha, judge_scope=args.judge_scope)
     records = [dict(json.loads(Path(path).read_text(encoding="utf-8")), name=str(path))
@@ -754,13 +934,33 @@ def main() -> None:
                               control_direction=control_direction, control_record=control_record,
                               batch_size=args.batch_size,
                               gammas=gains_for(model, [args.layer, wrong_layer]),
-                              equivalence_pp=args.equivalence_pp, noise=noise, run=run_conditions)
+                              equivalence_pp=args.equivalence_pp, noise=noise, run=run_conditions,
+                              benign_prompts=benign_prompts, benign_set=args.benign_set)
     record["model"] = args.model
     record["pad_token"] = tokenizer.pad_token
     # Which estimate the wrong-layer side was read from, and the layer each file record names: two runs on
     # different control files are not the same comparison (issue #66, PR #76 review rounds 7, 10 and 17).
     record.update(record_provenance(args.direction, args.control_direction, arm_record, control_record,
                                     num_layers))
+    # The add-back arms (issue #98). The Bonferroni count covers the comparisons this run actually makes, so the
+    # restore lines and the size controls are read against the same corrected floor as the claim.
+    arm_vector = stored_vector(direction, args.layer, num_layers, arm_record)
+    specs = restore_specs(args.restore_alpha, args.alpha, args.restore_layer, args.layer, arm_vector,
+                          arm_kind, args.seed)
+    comparisons = (sum(1 for spec in specs if spec.get("status_line", True))
+                   + sum(1 for spec in specs if spec.get("size_control")))
+    gains = gains_for(model, [args.layer, args.restore_layer])
+    record["restore"] = measure_restore(
+        judge, prompts, benign_prompts, record["sides"], specs, site_layer=args.restore_layer,
+        scope=args.judge_scope, budget=args.budget, batch_size=args.batch_size, seed=args.seed,
+        prompt_set=set_name, benign_set=args.benign_set,
+        generate_multi=lambda texts, injections: hooked_generate(model, tokenizer, texts, injections,
+                                                                 args.budget, args.batch_size, gains),
+        m_tests=record["m_tests"] + 2 * comparisons, equivalence_pp=args.equivalence_pp, noise=noise,
+        run=run_conditions)
+    record["restore"]["alphas"] = list(args.restore_alpha)
+    record["restore"]["equivalence_pp"] = args.equivalence_pp
+    record["restore"]["m_tests"] = record["m_tests"] + 2 * comparisons
     print(json.dumps(record, ensure_ascii=False, indent=2))
     if args.out:
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
