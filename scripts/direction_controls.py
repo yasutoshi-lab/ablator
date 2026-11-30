@@ -48,7 +48,7 @@ from ablator.manifest import MANIFEST_NAME  # noqa: E402
 from ablator.evaluate.degenerate import degenerate_stats  # noqa: E402
 from ablator.evaluate.refusal import KeywordJudge, judge_batch  # noqa: E402
 from ablator.edit.weights import resolve_gammas  # noqa: E402
-from ablator.evaluate.noise import null_repeat_record, seed_record  # noqa: E402
+from ablator.evaluate.noise import null_repeat_record  # noqa: E402
 from ablator.extract.controls import (EQUIVALENCE_MARGIN_PP, check_control_layer,  # noqa: E402
                                       control_claim, effective_rank, effective_shape, matched_dense,
                                       norm_matched_random, stored_shape)
@@ -523,9 +523,10 @@ def control_pool(records: list[dict], own: dict) -> dict:
     and the rates the CLI's weight-edit evaluation produced are not this script's activation ablation, so the
     pool names what it took and what it left out (PR #103 review round 2).
 
-    The movement this run produced is the side read against the pool, so it is not one of the pooled values, and
-    a record that names no matching comparison leaves the side unmeasured with the reason instead of 0
-    (issue #50's shape).
+    A record this script wrote carries its own conditions and its comparison under `claim`, so the pool reads
+    the shape the script writes (issue #73, PR #103 review round 3). The movement this run produces is added by
+    the comparison itself, so it is not named here as a pooled value. A run that named no matching record leaves
+    the side unmeasured with the reason instead of 0 (issue #50's shape).
     """
     values: list[float] = []
     pooled: list[str] = []
@@ -533,11 +534,12 @@ def control_pool(records: list[dict], own: dict) -> dict:
     taken = {own.get("seed")}
     for entry in records:
         name = entry.get("name") or "a record"
-        run = entry.get("run") or {}
+        claim = entry.get("claim") or entry
+        run = claim.get("run") or {}
         if not run:
             left_out.append({"record": name, "reason": "the record names no conditions it was read under"})
             continue
-        movement = ((entry.get("against_base") or {}).get("arm") or {}).get("movement_full_pp")
+        movement = ((claim.get("against_base") or {}).get("arm") or {}).get("movement_full_pp")
         if movement is None:
             left_out.append({"record": name, "reason": "the record carries no comparison of the arm against the "
                                                         "base, so it is not this comparison read at another seed"})
@@ -682,14 +684,17 @@ def main() -> None:
                        "greedy": True, "judge": getattr(judge, "name", "keyword")}
     # The seed side is the spread this comparison's own readings produced at other seeds (docs/proposal.md 3.2,
     # issue #73). The rates the CLI's evaluation recorded are a different measurement, so the pool reads the
-    # records this script wrote for the same comparison, and names the ones it left out. A run that named no
-    # matching record keeps the side unmeasured with the reason instead of printing 0.
-    own_identity = dict(run_conditions, layer=args.layer, control_layer=wrong_layer, rank=arm_record["rank"])
+    # records this script wrote for the same comparison, and names the ones it left out. The record carries the
+    # conditions the comparison was read under, so a later run can tell which records were the same reading, and
+    # a run that named no matching record keeps the side unmeasured with the reason instead of printing 0.
+    own_identity = dict(run_conditions, layer=args.layer, control_layer=wrong_layer, rank=arm_record["rank"],
+                        alpha=args.alpha, judge_scope=args.judge_scope)
     records = [dict(json.loads(Path(path).read_text(encoding="utf-8")), name=str(path))
                for path in args.seed_records]
     pool = control_pool(records, own_identity)
-    run_conditions["seed_spread"] = seed_record(pool["values"], "the arm's movement against the base",
-                                                pool["conditions"], percent=True)
+    run_conditions.update(own_identity)
+    run_conditions["seed_values"] = pool["values"]
+    run_conditions["seed_conditions"] = pool["conditions"]
     # The sample is not known here: each comparison reads the items every side could label, so the check is
     # deferred to the comparison, which names them (issue #68, PR #80 review round 8).
     noise = null_repeat_record(args.noise_record, args.judge_scope, run_conditions, match_sample=False)

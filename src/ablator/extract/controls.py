@@ -36,7 +36,8 @@ import math
 
 import torch
 
-from ..evaluate.noise import (EQUALITY_TOLERANCE_PP, conditions_mismatch, decision_floor, sample_mismatch)
+from ..evaluate.noise import (EQUALITY_TOLERANCE_PP, conditions_mismatch, decision_floor, sample_mismatch,
+                              seed_record)
 from ..evaluate.refusal import REFUSAL_LABELS
 from ..evaluate.stats import two_proportion_floor, wilson
 
@@ -419,17 +420,29 @@ def _compare(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: f
     noise_floor = entry["noise_floor_full_pp"]
     entry["noise_floor_pp"] = round(noise_floor, 2) if noise_floor is not None else None
     # The run-to-run side is the spread between the seeds of the same reading, not a wider item count (issue
-    # #73). A comparison reads it only when the run named the seeds it measured the spread on. The pool names one
-    # side's measurement, so a comparison that does not read that side cannot take the pool as its own, and a
-    # spread written in the metric's own units cannot be read against a movement named in percentage points
-    # (issue #73, PR #103 review round 1).
-    seed = (run or {}).get("seed_spread")
-    if seed is not None and "arm" not in (left.get("name"), right.get("name")):
-        entry["seed_spread"] = dict(seed, status="unmeasured",
-                                    reason="the run pooled the arm's measurement across seeds, so this "
-                                           "comparison's seed side was not measured")
+    # #73). A comparison reads it only when the run named the values that comparison produced at other seeds,
+    # and the movement this comparison produced is one of the readings the spread is measured on
+    # (issue #73, PR #103 review round 3). A spread written in the metric's own units cannot be read against a
+    # movement named in percentage points (PR #103 review round 1).
+    pool = (run or {}).get("seed_values")
+    if pool is not None:
+        if {left.get("name"), right.get("name")} == {BASE_SIDE, "arm"}:
+            # The pool names percentage-point movements, and `seed_record` reads its values as proportions, so
+            # the two are put on the same scale before the spread is measured (issue #73, PR #103 review round
+            # 3). The movement this comparison produced is one of the readings the spread is measured on.
+            entry["seed_spread"] = seed_record([v / 100.0 for v in pool] + [movement / 100.0],
+                                                "the arm's movement against the base",
+                                                (run or {}).get("seed_conditions") or {}, percent=True)
+        else:
+            # The pool names one comparison, so another comparison cannot read its spread as its own.
+            entry["seed_spread"] = {"status": "unmeasured", "n": len(pool), "units": "percentage points",
+                                    "seed_sd_pp": None, "reference_only": False,
+                                    "values": [round(v, 6) for v in pool],
+                                    "conditions": (run or {}).get("seed_conditions") or {},
+                                    "reason": "the pool named the arm-versus-base comparison, so this "
+                                              "comparison's seed side was not measured"}
     else:
-        entry["seed_spread"] = seed
+        entry["seed_spread"] = None
     entry["seed_sd_pp"] = (entry["seed_spread"] or {}).get("seed_sd_pp")
     entry["seed_sd"] = (entry["seed_spread"] or {}).get("seed_sd")
     seed_comparable = bool(entry["seed_spread"]) and entry["seed_spread"].get("status") == "measured" and (
@@ -465,10 +478,15 @@ def _compare(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: f
         elif not seed_comparable:
             entry["reason"] += (f"; the measured seed spread is in {entry['seed_spread'].get('units')}, so the "
                                 "record cannot read the movement against it")
-        elif not clears_seed:
-            entry["reason"] += ", but not the measured seed spread"
-        elif entry["decidable"]:
-            entry["reason"] += ", and the measured seed spread"
+        else:
+            # A spread of two readings has no degrees of freedom, so the reason names it as a reference value
+            # rather than as the distribution the decision was read against (issue #73).
+            side = "the measured seed spread" + (
+                " (a reference value read on two runs)" if entry["seed_spread"].get("reference_only") else "")
+            if not clears_seed:
+                entry["reason"] += f", but not {side}"
+            elif entry["decidable"]:
+                entry["reason"] += f", and {side}"
     return entry
 
 

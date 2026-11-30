@@ -205,6 +205,39 @@ def test_a_ladder_row_is_read_against_the_wider_side():
     assert single["floor_decided_by"] == "sampling floor only; the seed spread was not measured"
 
 
+def test_the_ladder_pool_reads_gate_rates_from_the_same_reading():
+    """The ladder row is read against the rates the other seeds produced on the same strength and the same
+    reading. A record read under another gate, another strength or another kernel is another experiment, so the
+    pool names what it left out (issue #73, PR #103 review round 3)."""
+    from scripts.ladder_operating_point import ladder_pool
+
+    own = {"base": "m", "heldout": "heldout_en", "budget": 256, "n": 512, "degeneration_gate": 0.10,
+           "m_tests": 7, "mlp_ratio": 1.0, "norm_mode": "none",
+           "kernel": {"position": 0.55, "half_width": 0.3}, "seed": 0}
+
+    def record(name, seed, alpha, rate, **changes):
+        # The ladder record names the conditions the curve was read under, so a record read under another
+        # reading is not a second seed of this row.
+        return dict(own, name=name, seed=seed, rows=[{"alpha": alpha, "rate": rate}], **changes)
+
+    pool = ladder_pool([record("seed1.json", 1, 2.0, 0.06),
+                        record("other-gate.json", 2, 2.0, 0.20, degeneration_gate=0.15),
+                        record("other-alpha.json", 3, 1.5, 0.02),
+                        record("no-rate.json", 4, 2.0, None),
+                        record("again-seed1.json", 1, 2.0, 0.10)], own, 2.0)
+    assert pool["values"] == [0.06]
+    reasons = {entry["record"]: entry["reason"] for entry in pool["conditions"]["left_out"]}
+    assert "degeneration_gate" in reasons["other-gate.json"]
+    assert "has no row at strength 2.0" in reasons["other-alpha.json"]
+    assert "measured no rate" in reasons["no-rate.json"]
+    assert "already took" in reasons["again-seed1.json"]
+
+    # The row names the records the pool read, so a row that read its own rate alone is not read as a spread.
+    row = gate_row(0.06, 200, 0.10, 1, 0.02, seed_values=[0.06, 0.20], seed_conditions=pool["conditions"])
+    assert row["seed_spread"]["conditions"]["pooled"] == ["seed1.json"]
+    assert row["seed_spread"]["seed_sd_pp"] == 9.90
+
+
 def test_decision_fields_records_the_seed_side_next_to_the_sampling_floor():
     d = decision_fields({"heldout_n": 40, "refusal_rate": 0.05}, 0.05,
                         seed_values=[0.05, 0.15, 0.02, 0.25])
@@ -299,65 +332,40 @@ def test_the_card_prints_the_seed_side_with_the_floor_it_was_read_against(tmp_pa
 
 
 def test_the_control_comparison_requires_the_seed_side_too():
-    """The claim reads the arm against the base, and the seed side is part of that reading (issue #73)."""
-    seed = seed_record([0.02, 0.20], "refusal_rate", {"pooled": ["arm-seed1", "arm-seed2"]})
-    run = {"seed_spread": seed}
-    sides = {"base": side(0.02, 1000), "arm": side(0.11, 1000), "random": side(0.03, 1000),
+    """The claim reads the arm against the base, and the seed side is part of that reading (issue #73). The
+    movement this run produced is one of the readings the spread is measured on, so the pool is read together
+    with it (PR #103 review round 3)."""
+    run = {"seed_values": [30.0], "seed_conditions": {"pooled": ["seed1.json"]}}
+    sides = {"base": side(0.02, 1000), "arm": side(0.12, 1000), "random": side(0.03, 1000),
              "wrong_layer": side(0.02, 1000)}
     out = control_claim(sides, m_tests=5, run=run)
     arm = out["against_base"]["arm"]
-    assert arm["seed_sd_pp"] == 12.73
-    # The movement is above the corrected sampling floor but inside the seed spread, so it is not decidable.
+    # The arm's movement is 10.0 pp and the pool read 30.0 pp at another seed, so the spread of the two is
+    # 14.14 pp. The movement is above the corrected sampling floor but inside that spread.
+    assert arm["movement_pp"] == 10.0 and arm["seed_sd_pp"] == 14.14
     assert arm["decidable"] is False and "but not the measured seed spread" in arm["reason"]
 
-    # The pool names the arm's measurement, so a control comparison cannot read it as its own (PR #103 review
-    # round 1). The control's own spread was not measured.
+    # The pool names one comparison, so the control's own comparison cannot read it as its own (PR #103 review
+    # round 3). The control's spread was not measured.
     random_read = out["against_base"]["random"]
     assert random_read["seed_spread"]["status"] == "unmeasured"
-    assert "pooled the arm's measurement" in random_read["seed_spread"]["reason"]
-    assert "pooled the arm's measurement" in random_read["reason"]
+    assert "named the arm-versus-base comparison" in random_read["seed_spread"]["reason"]
+    assert "named the arm-versus-base comparison" in random_read["reason"]
 
-    # A movement outside the seed spread is called a difference, and the reason names both sides.
+    # A movement outside the spread is called a difference, and the reason names both sides.
     sides = {"base": side(0.02, 1000), "arm": side(0.16, 1000), "random": side(0.03, 1000),
              "wrong_layer": side(0.02, 1000)}
     out = control_claim(sides, m_tests=5, run=run)
     arm = out["against_base"]["arm"]
-    assert arm["decidable"] is True and "and the measured seed spread" in arm["reason"]
+    assert arm["movement_pp"] == 14.0 and arm["seed_sd_pp"] == 11.31
+    assert arm["decidable"] is True and "and the measured seed spread (a reference value read on two runs)" in (
+        arm["reason"])
 
     # A comparison that names no seed measurement keeps the side unmeasured rather than reading it as 0.
-    out = control_claim(sides, m_tests=5, run={"seed_spread": seed_record([0.16], "refusal_rate")})
+    out = control_claim(sides, m_tests=5, run={"seed_values": [], "seed_conditions": {}})
     arm = out["against_base"]["arm"]
     assert arm["decidable"] is True and "the run recorded one seed" in arm["reason"]
     assert arm["seed_sd_pp"] is None
-
-
-def test_the_control_pool_takes_only_records_of_the_same_comparison():
-    """A control comparison is the same reading only when nothing but the seed changed. The rates the CLI's
-    evaluation produced are another measurement, so they are not this comparison read at another seed
-    (PR #103 review round 2)."""
-    from scripts.direction_controls import control_pool
-
-    own = {"model": "m", "set": "heldout_en", "layer": 24, "control_layer": 3, "rank": 4, "alpha": 0.05,
-           "generation_budget": 256, "judge_scope": "answer_segment", "judge": "keyword", "seed": 0}
-
-    def record(name, seed, movement, **changes):
-        return {"name": name, "run": dict(own, seed=seed, **changes),
-                "against_base": {"arm": {"movement_full_pp": movement}}}
-
-    pool = control_pool([record("seed1.json", 1, 6.0), record("seed2.json", 2, 11.0),
-                         record("other-budget.json", 3, 40.0, generation_budget=32),
-                         record("other-layer.json", 4, 40.0, layer=20),
-                         {"name": "eval.json", "run": dict(own, seed=5), "edited": {"refusal_rate": 0.3}},
-                         record("again-seed1.json", 1, 9.0)], own)
-    assert pool["values"] == [6.0, 11.0]
-    assert pool["conditions"]["pooled"] == ["seed1.json", "seed2.json"]
-    reasons = {entry["record"]: entry["reason"] for entry in pool["conditions"]["left_out"]}
-    assert "generation_budget" in reasons["other-budget.json"] and "layer" in reasons["other-layer.json"]
-    assert "no comparison of the arm against the base" in reasons["eval.json"]
-    assert "already took" in reasons["again-seed1.json"]
-    # A run that named no matching record keeps the side unmeasured instead of reading 0.
-    assert seed_record(control_pool([], own)["values"], "the arm's movement against the base",
-                       control_pool([], own)["conditions"], percent=True)["status"] == "unmeasured"
 
 
 def test_the_sweep_records_the_seed_side_next_to_the_sampling_floor(tmp_path, monkeypatch):

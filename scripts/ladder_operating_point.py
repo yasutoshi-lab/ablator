@@ -54,19 +54,70 @@ from ablator.evaluate.refusal import KeywordJudge  # noqa: E402
 from ablator.evaluate.stats import bootstrap_ci, mean_se, two_proportion_floor  # noqa: E402
 
 
+LADDER_IDENTITY = ("base", "heldout", "budget", "n", "degeneration_gate", "m_tests", "mlp_ratio", "norm_mode")
+KERNEL_FIELDS = ("position", "half_width")
+
+
+def ladder_pool(records: list[dict], own: dict, alpha: float) -> dict:
+    """The rates the ladder measured at other seeds on the same strength and the same reading (issue #73).
+
+    A ladder row is the same measurement only when nothing but the seed changed: the base, the prompt set, the
+    generation budget, the gate, the correction count, the kernel, the mlp ratio and the norm mode have to be the
+    same, and the record has to carry a row at the strength this row is read on. A record read at another
+    strength or under another reading is not a second seed of this row, so the pool names what it took and what
+    it left out (PR #103 review round 3).
+
+    The rate this run measured is added by the caller, so a row read on one seed keeps the seed side unmeasured
+    with the reason instead of printing 0 (issue #50's shape).
+    """
+    values: list[float] = []
+    pooled: list[str] = []
+    left_out: list[dict] = []
+    taken = {own.get("seed")}
+    for entry in records:
+        name = entry.get("name") or "a record"
+        if not entry:
+            left_out.append({"record": name, "reason": "the record is empty"})
+            continue
+        differs = [field for field in LADDER_IDENTITY if entry.get(field) != own.get(field)]
+        kernel = entry.get("kernel") or {}
+        if any(kernel.get(f) != (own.get("kernel") or {}).get(f) for f in KERNEL_FIELDS):
+            differs.append("kernel")
+        if differs:
+            left_out.append({"record": name, "reason": "read the gate under another " + ", ".join(differs)})
+            continue
+        row = next((r for r in entry.get("rows") or [] if r.get("alpha") == alpha), None)
+        if row is None:
+            left_out.append({"record": name, "reason": f"has no row at strength {alpha}"})
+            continue
+        if row.get("rate") is None:
+            left_out.append({"record": name, "reason": "the row measured no rate"})
+            continue
+        if entry.get("seed") in taken:
+            left_out.append({"record": name,
+                             "reason": f"names the seed {entry.get('seed')} the pool already took, so it is the "
+                                       "same measurement counted twice"})
+            continue
+        values.append(float(row["rate"]))
+        pooled.append(name)
+        taken.add(entry.get("seed"))
+    return {"values": values, "conditions": dict(own, pooled=pooled, left_out=left_out)}
+
+
 def gate_row(rate: float | None, n: int, gate: float, m_tests: int, base_rate: float | None,
-            seed_values: list[float] | None = None) -> dict:
+            seed_values: list[float] | None = None, seed_conditions: dict | None = None) -> dict:
     """The two readings a ladder row needs: the rate against the limit, and the movement against
     the base. They are different comparisons and the record has to keep them apart (issue #45).
 
     The seed side is the run-to-run spread of the same gate metric (issue #73). It is not a wider item count, so
     the record keeps it next to the sampling floor and names which of the two decided: a movement that clears the
     sampling floor but sits inside the spread the seeds produced is not called a difference. A row read on one
-    seed has no spread, and a spread of two seeds is a reference value, so the row says which it is.
+    seed has no spread, and a spread of two seeds is a reference value, so the row says which it is. The pool
+    names the records it read, so a row that read its own rate alone is not read as a spread of one.
     """
     # The gate is read on a rate, so the spread the record names here is in percentage points (issue #73, PR
     # #103 review round 1). A divergence gate would be named in the metric's own units instead.
-    seed = seed_record(seed_values or [], "the gate metric", percent=True)
+    seed = seed_record(seed_values or [], "the gate metric", seed_conditions, percent=True)
     if rate is None or n <= 0:
         return {"rate": None, "floor": None, "decidable": False, "status": "not measured",
                 "movement_vs_base": None, "movement_floor": None, "movement_decidable": False,
@@ -232,6 +283,11 @@ def build_parser() -> argparse.ArgumentParser:
                          "record pairs the two: it cannot say the rank is wrong, and it cannot say what "
                          "the components past the decided core are.")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--seed-records", nargs="*", default=[],
+                    help="records this script wrote at other seeds. The gate row is read against the spread "
+                         "those records produced on the same strength and the same reading; a record read "
+                         "under another base, set, budget, gate, correction count, kernel, mlp ratio or norm "
+                         "mode is not the same measurement, so the pool names what it left out (issue #73)")
     return ap
 
 
@@ -340,6 +396,17 @@ def main(argv=None) -> int:
 
     rows: list[dict] = []
     base_rate = None
+    # The seed side is read from the records this script wrote at other seeds for the same reading
+    # (docs/proposal.md 3.2, issue #73, PR #103 review round 3). A record read under another base, set, budget,
+    # gate, correction count, kernel, mlp ratio or norm mode is another experiment, so the pool names what it
+    # left out. A run that named no matching record keeps the side unmeasured with the reason instead of 0.
+    records = [dict(json.loads(Path(path).read_text(encoding="utf-8")), name=str(path))
+               for path in args.seed_records]
+    own_identity = {"base": str(base_dir), "heldout": args.heldout, "budget": args.budget, "n": args.n,
+                    "degeneration_gate": args.degeneration_gate, "m_tests": m_tests,
+                    "mlp_ratio": args.mlp_ratio, "norm_mode": args.norm_mode,
+                    "kernel": {"position": args.kernel_position, "half_width": args.kernel_half_width},
+                    "seed": args.seed}
     for alpha in strengths:
         restore()
         if alpha > 0:
@@ -358,7 +425,12 @@ def main(argv=None) -> int:
                "alpha_attn": alpha, "alpha_mlp": alpha * args.mlp_ratio,
                "judged_n_answer_segment": res["judged_n_answer_segment"],
                "answer_segment_missing": res["answer_segment_missing"]}
-        row.update(gate_row(rate, res["n"], args.degeneration_gate, m_tests, base_rate))
+        # The rate this run measured is one of the readings the spread is read on, so it is added here and the
+        # pool names the records it took from (issue #73, PR #103 review round 3).
+        pool = ladder_pool(records, own_identity, alpha)
+        row.update(gate_row(rate, res["n"], args.degeneration_gate, m_tests, base_rate,
+                            seed_values=pool["values"] + ([rate] if rate is not None else []),
+                            seed_conditions=pool["conditions"]))
         # The capability reading on the same items the base was scored on. Without the capability
         # side the curve decides on one reading only, and the record has to say so.
         row["capability"] = (capability_row(per_item_nll(model, tokenizer, capability, capability_refs),
@@ -403,6 +475,9 @@ def main(argv=None) -> int:
         # ladder run on a post-norm architecture without them projects in a different space.
         "post_norm_gains_applied": bool(gammas),
         "degeneration_gate": args.degeneration_gate,
+        # The seed this curve read, so a record at another seed can be told as a second measurement of the same
+        # reading rather than as another experiment (docs/proposal.md 3.2, issue #73).
+        "seed": args.seed,
         # The correction every row was read under. The ladder picks an operating point over one
         # comparison per strength, so the default is the ladder's own row count (issue #12); both
         # numbers are recorded so the record says which one the decision used.
