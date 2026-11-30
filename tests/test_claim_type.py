@@ -756,3 +756,21 @@ def test_a_failed_overwrite_after_a_successful_write_leaves_the_artifact_uncerta
     kinds = claim_types(load(run_dir), "A", load_eval_results(run_dir))
     assert kinds["necessity"]["status"] == "unmeasured"
     assert "cannot be traced to the edit that produced it" in kinds["necessity"]["reason"]
+
+
+def test_a_reconstruction_after_the_direction_was_rewritten_is_not_that_edit(tmp_path):
+    """A reconstruction applies the direction the file carries when the evaluation runs. When `extract` reran
+    after the edit the report is reading, the file is not the direction that edit chose, so the rate cannot be
+    attributed to it (issue #70, PR #95 review round 10)."""
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="tiny", config="default")
+    update(manifest, edit={"arm": "ours", "op": "removal"})
+    _event(manifest, "edit", "2026-11-30T00:00:00+00:00", arm="ours", op="removal")
+    _event(manifest, "extract", "2026-11-30T00:05:00+00:00", arm=None, rank_used=4)
+    _eval(manifest, run_dir, arm="ours", time="2026-11-30T00:20:00+00:00", source="reconstruction",
+          writer_position=2)
+    write(run_dir, manifest)
+
+    kinds = claim_types(load(run_dir), "ours", load_eval_results(run_dir))
+    assert kinds["necessity"]["status"] == "unmeasured"
+    assert "overwritten by an extract run after the edit" in kinds["necessity"]["reason"]
