@@ -32,7 +32,8 @@ def _event(manifest: dict, event: str, time: str, **details) -> dict:
 
 def _eval(manifest: dict, run_dir: Path, arm: str | None = None, time: str = "2026-11-30T01:00:00+00:00",
           sections: tuple[str, ...] = ("refusal",), source: str = "reconstruction",
-          writer_position: int | None = None, artifact_arm: str | None = None) -> None:
+          writer_position: int | None = None, artifact_arm: str | None = None,
+          reproduced: bool | None = True) -> None:
     """The refusal record, and the event that wrote it.
 
     `cmd_evaluate` puts the edited model's result at the top level and nests only the base, so the fixture writes
@@ -43,7 +44,7 @@ def _eval(manifest: dict, run_dir: Path, arm: str | None = None, time: str = "20
     eval_dir.mkdir(parents=True, exist_ok=True)
     record = {"arm": arm, "weights_source": source,
               "events_before": writer_position if writer_position is not None else len(manifest["events"]),
-              "artifact_arm": artifact_arm}
+              "artifact_arm": artifact_arm, "reproduced_recorded_edit": reproduced}
     (eval_dir / "refusal.json").write_text(json.dumps({
         "scope": "answer_segment", "base": {"refusal_rate": 0.9, "judged_n": 10},
         "refusal_rate": 0.1, "judged_n": 10, "measured_by": record}, ensure_ascii=False), encoding="utf-8")
@@ -517,7 +518,7 @@ def test_the_section_s_own_record_names_the_interrupted_writer(tmp_path):
         "scope": "answer_segment", "base": {"refusal_rate": 0.9, "judged_n": 10},
         "refusal_rate": 0.1, "judged_n": 10,
         "measured_by": {"arm": "A", "weights_source": "reconstruction", "events_before": 1,
-                        "artifact_arm": None}}), encoding="utf-8")
+                        "artifact_arm": None, "reproduced_recorded_edit": True}}), encoding="utf-8")
     _event(manifest, "edit", "2026-11-30T00:10:00+00:00", arm="B", op="removal")
     _event(manifest, "eval", "2026-11-30T00:20:00+00:00", arm="B", sections=[],
            resumed_sections=["refusal"])
@@ -584,7 +585,7 @@ def test_a_later_edit_does_not_invalidate_an_unnamed_evaluation(tmp_path):
         "scope": "answer_segment", "base": {"refusal_rate": 0.9, "judged_n": 10},
         "refusal_rate": 0.1, "judged_n": 10,
         "measured_by": {"arm": None, "weights_source": "reconstruction", "events_before": 1,
-                        "artifact_arm": None}}), encoding="utf-8")
+                        "artifact_arm": None, "reproduced_recorded_edit": True}}), encoding="utf-8")
     _event(manifest, "eval", "2026-11-30T00:06:00+00:00", arm=None, sections=["refusal"])
     _event(manifest, "edit", "2026-11-30T00:10:00+00:00", arm="B", op="removal")
     write(run_dir, manifest)
@@ -856,26 +857,28 @@ def test_a_failed_write_alone_is_not_the_artifact_s_producer(tmp_path):
     assert "does not trace to a save or export event" in kinds["necessity"]["reason"]
 
 
-def test_an_export_from_a_different_base_did_not_reproduce_the_recorded_edit():
-    """The export reconstructs from the model it was given. Asked for a different base or revision, its artifact
-    is not the weights the recorded edit produced, even when the rank and the rows match (issue #70, PR #95 review
-    round 15)."""
-    import argparse
+def test_a_reconstruction_or_export_from_other_than_the_recorded_edit_is_not_verified():
+    """The reproduction check reads the rank and rows the edit recorded, the stage split, an extract that rewrote
+    the direction after the edit, and the base model and revision the run recorded (issue #70, PR #95 review
+    rounds 13, 15 and 16).
 
-    from ablator.cli import export_reproduced_recorded_edit
+    A revision left out takes the model's current default, which can have moved since the edit was recorded. An
+    edit that ran without a rank search applied the whole stored direction while its record defaults the rank to
+    one row, so a reconstruction that slices to that default did not apply what the edit applied.
+    """
+    from ablator.cli import reproduced_recorded_edit
 
-    edit_cfg = {"rank": 4, "energy_at_choice_rows": [0, 1, 2, 3]}
+    edit_cfg = {"rank": 4, "energy_at_choice_rows": [0, 1, 2, 3], "rank_trials": [4]}
     provenance = {"source": "Qwen/Qwen3.8-27B", "revision": "abc123"}
     events = [{"time": "2026-11-30T00:00:00+00:00", "event": "edit", "details": {"arm": "ours"}}]
 
-    assert export_reproduced_recorded_edit(edit_cfg, provenance, 4,
-                                           argparse.Namespace(model="Qwen/Qwen3.8-27B", revision="abc123"), events)
-    assert not export_reproduced_recorded_edit(edit_cfg, provenance, 4,
-                                               argparse.Namespace(model="Qwen/Other-7B", revision="abc123"), events)
-    assert not export_reproduced_recorded_edit(edit_cfg, provenance, 4,
-                                               argparse.Namespace(model="Qwen/Qwen3.8-27B", revision="other"),
-                                               events)
-    # An extract after the edit rewrote the direction the export applied (issue #70, PR #95 review round 11).
-    assert not export_reproduced_recorded_edit(
-        edit_cfg, provenance, 4, argparse.Namespace(model="Qwen/Qwen3.8-27B", revision="abc123"),
+    assert reproduced_recorded_edit(edit_cfg, provenance, 4, "Qwen/Qwen3.8-27B", "abc123", events)
+    assert not reproduced_recorded_edit(edit_cfg, provenance, 4, "Qwen/Other-7B", "abc123", events)
+    assert not reproduced_recorded_edit(edit_cfg, provenance, 4, "Qwen/Qwen3.8-27B", "other", events)
+    assert not reproduced_recorded_edit(edit_cfg, provenance, 4, "Qwen/Qwen3.8-27B", None, events)
+    assert not reproduced_recorded_edit(
+        edit_cfg, provenance, 4, "Qwen/Qwen3.8-27B", "abc123",
         events + [{"time": "2026-11-30T00:05:00+00:00", "event": "extract", "details": {}}])
+    assert not reproduced_recorded_edit({"rank": 1}, provenance, 4, "Qwen/Qwen3.8-27B", "abc123", events)
+    assert not reproduced_recorded_edit({"rank": 4, "taxonomy_stages": [{"role": "refusal"}]}, provenance, 4,
+                                        "Qwen/Qwen3.8-27B", "abc123", events)

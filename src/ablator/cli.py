@@ -1053,6 +1053,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # loaded (issue #70, review round 11). A call that read nothing because the section was resumed names no
     # source of its own.
     weights_source = None
+    reconstructed = None
     if skip != {name for name, _ in active}:
         base_model, tokenizer = load_model_and_tokenizer(args.model, args.revision, device=args.device)
         edited_model = None
@@ -1078,6 +1079,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
             edit_cfg = manifest.get("edit", {})
             num_layers = edited_model.config.num_hidden_layers
             kernel = torch.tensor(kernel_weights(num_layers, edit_cfg.get("kernel", {})), dtype=torch.float32)
+            # The reconstruction is the edit's weights only when it applied what the edit applied, from the base the
+            # run recorded (issue #70, PR #95 review round 16).
+            reconstructed = reproduced_recorded_edit(edit_cfg, manifest.get("provenance", {}),
+                                                     direction.shape[0] if direction.dim() == 2 else 1,
+                                                     args.model, args.revision, manifest.get("events", []))
             stages = edit_cfg.get("taxonomy_stages")
             if stages:
                 # Two-stage removal (案B): apply each stage's role rows in order.
@@ -1174,6 +1180,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 "events_before": len(manifest.get("events", [])),
                 # A failed write is not evidence of the artifact's producer: it can have left a partial directory,
                 # or the directory can still carry an older write's weights (issue #70, PR #95 review round 14).
+                "reproduced_recorded_edit": reconstructed,
                 "artifact_arm": (next(((event.get("details") or {}).get("arm") for event in
                                        reversed(manifest.get("events", []))
                                        if event.get("event") in ("save", "export") and
@@ -1378,8 +1385,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
 # -- [5] export -------------------------------------------------------------------
 
 
-def export_reproduced_recorded_edit(edit_cfg: dict, provenance: dict, stored_rows: int, args,
-                                    events: list[dict]) -> bool:
+def reproduced_recorded_edit(edit_cfg: dict, provenance: dict, stored_rows: int, model: str,
+                             revision: str | None, events: list[dict]) -> bool:
     """Whether the export applied the edit the record describes (issue #70, PR #95 review rounds 4, 5, 11, 13
     and 15).
 
@@ -1391,11 +1398,20 @@ def export_reproduced_recorded_edit(edit_cfg: dict, provenance: dict, stored_row
     """
     recorded_rows = edit_cfg.get("energy_at_choice_rows")
     ok = edit_cfg.get("rank") in (None, stored_rows) and recorded_rows in (None, list(range(stored_rows)))
+    # An edit that ran without a rank search applied the whole stored direction, while its record defaults the rank
+    # to one row. A reconstruction then slices the stored direction to that default, so it did not apply what the
+    # edit applied (issue #70, PR #95 review round 16).
+    if edit_cfg.get("rank_trials") is None and edit_cfg.get("rank") not in (None, stored_rows):
+        ok = False
     if edit_cfg.get("taxonomy_stages") or edit_cfg.get("energy_at_choice_stage"):
         ok = False
-    if provenance.get("source") and (getattr(args, "model", None) != provenance.get("source") or
-                                     (getattr(args, "revision", None) and
-                                      getattr(args, "revision", None) != provenance.get("revision"))):
+    if provenance.get("source") and (model != provenance.get("source") or
+                                     (revision and revision != provenance.get("revision"))):
+        ok = False
+    # A revision left out means the loader takes the model's current default, which can have moved since the edit
+    # was recorded, so the weights cannot be verified as the ones that edit produced (issue #70, PR #95 review
+    # round 16).
+    if provenance.get("revision") and not revision:
         ok = False
     edit_index = max((n for n, event in enumerate(events) if event.get("event") == "edit"), default=None)
     if edit_index is not None and any(n > edit_index and event.get("event") == "extract"
@@ -1425,8 +1441,8 @@ def cmd_export(args: argparse.Namespace) -> int:
         # A one-dimensional direction is a single row: its first axis is the hidden size, not a count of basis
         # rows, so a rank-one edit is reproduced by applying it (issue #70, PR #95 review round 5).
         stored_rows = direction.shape[0] if direction.dim() == 2 else 1
-        reproduced = export_reproduced_recorded_edit(edit_cfg, manifest.get("provenance", {}), stored_rows,
-                                                     args, manifest.get("events", []))
+        reproduced = reproduced_recorded_edit(edit_cfg, manifest.get("provenance", {}), stored_rows, args.model,
+                                              args.revision, manifest.get("events", []))
         # The export reconstructs the edit block, so the artifact's producer is the arm that block records, not
         # the label this command was given (issue #70, PR #95 review round 7).
         info = save_and_verify(model, tokenizer, out, run_dir, manifest, event="export",

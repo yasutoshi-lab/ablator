@@ -246,9 +246,15 @@ def _behavioural_reading(manifest: dict, evals: dict, arm_name: str | None,
             loaded_edit = producing[-1] if producing else None
     else:
         # The evaluation reconstructed the edit that was current when it ran: the last edit event before the
-        # position the writer recorded (issue #70, PR #95 review round 2). The reconstruction applies the direction
-        # the file carries at that moment, so an extract run that overwrote the file after the edit being reported
-        # means the rate measured a different direction than that edit chose (issue #70, PR #95 review round 10).
+        # position the writer recorded (issue #70, PR #95 review round 2). The reconstruction is that edit's
+        # weights only when the record established that it applied what the edit applied, from the base the run
+        # recorded (issue #70, PR #95 review round 16).
+        # The reconstruction applies the direction the file carries at that moment, so an extract run that
+        # overwrote the file after the edit being reported means the rate measured a different direction than that
+        # edit chose (issue #70, PR #95 review rounds 10 and 16).
+        if own is not None and own.get("reproduced_recorded_edit") is not True:
+            return None, ("the reconstruction cannot be verified as the edit the report describes, so the rate "
+                          "read from it cannot be attributed to that edit")
         loaded_edit = edits_before[-1] if edits_before else None
         if loaded_edit is not None:
             between = [event for event in events[events.index(loaded_edit):writer_position]
