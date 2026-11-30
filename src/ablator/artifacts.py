@@ -90,31 +90,39 @@ def check_message(path: Path, expected: dict[str, int] | None = None) -> str | N
     return f"artifact incomplete ({'; '.join(parts)}) — {info['path']}"
 
 
-def save_and_verify(model, tokenizer, out: Path, run_dir: Path | None = None,
-                    manifest: dict | None = None, event: str = "save") -> dict[str, Any]:
+def save_and_verify(model_obj, tokenizer, out: Path, run_dir: Path | None = None,
+                    manifest: dict | None = None, event: str = "save", arm: str | None = None,
+                    **extra) -> dict[str, Any]:
     """Write the artifact, verify it, and record the sizes with the event.
 
     The event is what makes a half-written artifact traceable later: the sizes the write produced are
     in it, so a file that is shorter than recorded can be told from a file that was never written. A
     disk that fills mid-write raises from `save_pretrained`, so the partial directory is verified and
     recorded before the exception is passed on.
+
+    The event names the arm whose edit produced the artifact. An evaluation reads the artifact as it stands, so
+    the arm it measured is the arm that saved it, not the arm that edited last (issue #70, review round 9). The
+    event names the base that call loaded as `model`, so the writer itself is not called `model` here: a later
+    evaluation reads the artifact against the record that produced it, not against the block a later call
+    overwrote (issue #70, PR #95 review round 19).
     """
     from .manifest import append_event
 
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     try:
-        model.save_pretrained(out, safe_serialization=True)
+        model_obj.save_pretrained(out, safe_serialization=True)
         tokenizer.save_pretrained(out)
     except Exception as exc:
         info = verify_artifact(out)
         if manifest is not None:
             append_event(run_dir, manifest, event, status="error", path=str(out), error=str(exc),
-                         sizes=info["sizes"], empty=info["empty"], missing=info["missing"])
+                         sizes=info["sizes"], empty=info["empty"], missing=info["missing"], arm=arm, **extra)
         raise
 
     info = verify_artifact(out)
     if manifest is not None:
         append_event(run_dir, manifest, event, status="ok" if info["ok"] else "error",
-                     path=str(out), sizes=info["sizes"], empty=info["empty"], missing=info["missing"])
+                     path=str(out), sizes=info["sizes"], empty=info["empty"], missing=info["missing"], arm=arm,
+                     **extra)
     return info

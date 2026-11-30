@@ -14,6 +14,7 @@ from .evaluate.refusal import window_text
 from .evaluate.stats import two_se_floor, wilson
 from .manifest import CLAIM_SIDES
 from .manifest import load as load_manifest
+from .provenance import same_base_as_recorded
 
 
 def edit_record(manifest: dict, arm: str | None = None) -> dict:
@@ -55,39 +56,296 @@ def criteria(manifest: dict, arm: str | None = None) -> dict[str, float]:
     return out
 
 
-# What each side of the direction claim supports, and which arm's operation records it (issue #70). The engine
+# What each side of the direction claim tests, and which arm's operation records it (issue #70). The engine
 # takes the basis rows out of the weights, so an arm comparison is a necessity reading; reading sufficiency
 # needs an arm that puts the same direction back in at the same alpha. One wording cannot cover both, so the
-# record names which side it read.
+# record names which side it read, and names the hypothesis that side answers rather than an outcome (issue #70,
+# review round 3).
 MEASURES = {"removal": "necessity", "addition": "sufficiency"}
-SUPPORTS = {"necessity": "the behaviour goes when the direction is taken out",
-            "sufficiency": "the behaviour appears when the same direction is put in at the same alpha"}
+HYPOTHESES = {"necessity": "the hypothesis this side tests: the behaviour goes when the direction is taken out",
+              "sufficiency": "the hypothesis this side tests: the behaviour appears when the same direction is "
+                             "put in at the same alpha"}
 
 
-def claim_types(manifest: dict, arm: str | None = None) -> dict[str, dict[str, Any]]:
+def _recorded_operation(manifest: dict, edit: dict, arm: str | None) -> tuple[str | None, str, str | None]:
+    """The operation the record names for the arm being reported, and where the reading got it (issue #70).
+
+    The card is rendered without an arm name by default, and that path reads the top-level `edit` block, which
+    is the last call's record. When an arm name is given, the read stays inside that arm's own event: an
+    operation recorded by a newer arm cannot be attributed to the arm the report was asked for (issue #70,
+    review round 2). A record written before issue #70 names no operation, so the alphas the record shows applied
+    are read as a removal — the engine has no addition path — and a record with nothing applied names nothing.
+    """
+    events = [event for event in manifest.get("events", []) if event.get("event") == "edit"]
+    if arm is not None:
+        events = [event for event in events if (event.get("details") or {}).get("arm") == arm]
+
+    def applied(details: dict) -> bool:
+        return details.get("alpha_attn") is not None or details.get("alpha_mlp") is not None
+
+    named = arm if arm is not None else edit.get("arm")
+    if edit.get("op") in MEASURES:
+        return edit["op"], "the record names it", named
+    for event in reversed(events):
+        details = event.get("details") or {}
+        if details.get("op") in MEASURES:
+            return details["op"], "the edit event that recorded this arm", details.get("arm")
+    if applied(edit) or (events and applied(events[-1].get("details") or {})):
+        # A record written before issue #70 carries the alphas in the block but names no arm there, so the arm is
+        # read from the edit event that produced them (issue #70, review round 8).
+        recovered = named or ((events[-1].get("details") or {}).get("arm") if events else None)
+        return "removal", "the alphas the record shows applied", recovered
+    return None, "", None
+
+
+def _unmeasured(reason: str, hypothesis: str) -> dict[str, Any]:
+    """A side the record cannot read: no number, and the hypothesis it would have answered (issue #70)."""
+    return {"status": "unmeasured", "reason": reason, "hypothesis": hypothesis}
+
+
+def _refusal_producer(manifest: dict) -> dict | None:
+    """The eval event that computed the refusal section (issue #70, review round 6).
+
+    A later call can resume the section without measuring it, so the last eval event is not always the producer.
+    The producer is the most recent event that named the section as one it computed.
+    """
+    producer = None
+    for event in manifest.get("events", []):
+        if event.get("event") != "eval":
+            continue
+        if "refusal" in ((event.get("details") or {}).get("sections") or []):
+            producer = event
+    return producer
+
+
+def _edit_event(manifest: dict, arm: str | None, named: bool) -> dict | None:
+    """The edit event the report reads for this arm (issue #70, review rounds 6, 11 and 12).
+
+    `edit_record()` reads the first event that names the arm, so the attribution has to use the same event: the
+    card reports that edit's settings and operation, and a rate measured by another edit of the same arm cannot
+    be attributed to the one being reported. A report requested without an arm name reads the block, which is
+    the last call's record, so its matching event is the last edit — recovering the arm name from it does not
+    move the selection back to that arm's first edit.
+    """
+    events = [event for event in manifest.get("events", []) if event.get("event") == "edit"]
+    if named and arm is not None:
+        for event in events:
+            if (event.get("details") or {}).get("arm") == arm:
+                return event
+        return None
+    return events[-1] if events else None
+
+
+def _behavioural_reading(manifest: dict, evals: dict, arm_name: str | None,
+                         named: bool) -> tuple[dict | None, str]:
+    """The arm's behavioural reading against the base, or None when the record carries none (issue #70, review
+    round 3).
+
+    The operation is not an outcome. The hypothesis is answered by the rate the arm produced beside the base on
+    the items each side could label, so a run that edited the weights but evaluated nothing leaves the claim
+    unmeasured. The two sides are read on their own counts here: the record names no items both share, so the
+    reading says which counts it used. The base the reading is compared against is the base of the record the
+    measurement read — the event that produced an artifact, not the block a later call overwrote — and a run that
+    records no base cannot be read as comparing against one (issue #70, PR #95 review rounds 18 and 19).
+
+    `cmd_evaluate` stores the edited model's result at the top level of the refusal record and nests only the
+    base, so the top level is read as the arm's own side when the record names no side for it (issue #70, review
+    round 4). That result belongs to the arm the evaluation recorded: `eval/refusal.json` holds only the most
+    recently written evaluation, so a run with several arms cannot be read as measuring the requested arm with
+    another arm's rate (issue #70, review rounds 5 and 6). A reading that predates the edit it is attributed to
+    measured weights the run did not report, and an evaluation that names no arm cannot be attributed when the
+    record holds more than one arm (issue #49, issue #70). A record that carries no base side cannot answer the
+    hypothesis, and stays unmeasured.
+    """
+    payload = evals.get("refusal") or {}
+    if not payload:
+        return None, ("the arm performed the operation but the record carries no behavioural reading for it, "
+                      "so the card cannot say what happened to the behaviour")
+    sides = {name: side for name, side in payload.items() if isinstance(side, dict) and _rate_key(side)}
+    # The keys the section record itself writes are not arms: `base` is the base side and `degeneration` is the
+    # degeneracy block. An arm named `base` is read at the top level, where the edited model's result is recorded,
+    # not as the base rate (issue #70, PR #95 review round 12).
+    arm_side = sides.get(arm_name) if arm_name not in ("base", "degeneration") else sides.get("edited")
+    read_on = "the arm's nested side"
+    arm_key = _rate_key(payload)
+    if arm_side is None and arm_key is not None:
+        arm_side = {arm_key: payload[arm_key], "judged_n": payload.get("judged_n")}
+        read_on = "the edited result at the top level of the record"
+    if arm_side is None:
+        return None, "the record carries no rate for the arm being reported"
+
+    # The reading belongs to the call that computed the refusal section, not to the last call that touched the
+    # file (issue #70, review round 6). A run interrupted after the section was written never appends the event
+    # that would have recorded its producer, so the section's own record is read first and the event is the
+    # fallback for records written before that (issue #70, PR #95 review round 1). A record that names the
+    # producer nowhere cannot say which measurement produced the rate it carries (issue #70, review round 7).
+    own = payload.get("measured_by")
+    producer = _refusal_producer(manifest)
+    if own is None and producer is None:
+        return None, ("no record names the call that computed the refusal section, so the record cannot say "
+                      "which measurement produced the rate it carries")
+    events = manifest.get("events", [])
+    # The section's own record is authoritative about which call produced the rate it carries, even when that call
+    # named no arm, and the position it recorded says which edit was current when the section was written (issue
+    # #70, PR #95 review round 2).
+    writer_position = own.get("events_before") if own is not None else events.index(producer)
+    evaluated = own.get("arm") if own is not None else (producer.get("details") or {}).get("arm")
+    source = own.get("weights_source") if own is not None else (producer.get("details") or {}).get("weights_source")
+    artifact_arm = own.get("artifact_arm") if own is not None else None
+    # Only the edits that existed when the section was written can be the source. An arm edited later did not
+    # produce the weights that evaluation read (issue #70, PR #95 review round 3).
+    edits_before = [event for event in events[:writer_position] if event.get("event") == "edit"]
+    # A failed write does not produce the artifact a later evaluation reads: an older successful write remains, so
+    # producer candidates are filtered to the writes the event says succeeded (issue #70, PR #95 review round 8).
+    # A failed write after the last successful one does not establish that the earlier artifact is intact:
+    # `save_pretrained` can have replaced files before raising, so the provenance becomes uncertain (issue #70,
+    # PR #95 review round 9).
+    writes_before = [event for event in events[:writer_position] if event.get("event") in ("save", "export")]
+    artifacts_before = [event for event in writes_before if event.get("status") == "ok"]
+    named_before = sorted({(event.get("details") or {}).get("arm") for event in edits_before} - {None})
+    if evaluated is None:
+        # An evaluation that named no arm is attributable only when the record held a single edit at the time it
+        # ran (issue #70, review rounds 7 and 13). With more than one, the rate cannot be tied to an arm.
+        if len(edits_before) > 1 or len(named_before) > 1:
+            return None, ("the evaluation named no arm while the record held more than one edit when it ran, so "
+                          "the rate cannot be attributed to an arm")
+        evaluated = named_before[0] if named_before else arm_name
+    if evaluated != arm_name:
+        return None, (f"the refusal section was written by arm `{evaluated}`, not by arm `{arm_name}`")
+    # `eval` does not select an arm's edit: it loads the artifacts directory, or reconstructs the edit that was
+    # current when it ran. The arm label on the eval event therefore does not say whose weights were measured
+    # (issue #70, review round 8), and an artifact is read as it stands whether `edit --save` or `export`
+    # produced it (issue #70, review rounds 9 and 10). The event names the source it read, so an artifact that
+    # was deleted before the evaluation ran is not read as the artifact it did not load (issue #70, review
+    # round 11).
+    #
+    # The order the events were appended is what the reading uses: a manifest time has second precision, so an
+    # event appended after the evaluation can carry the same time as it (issue #70, review round 11).
+    reported = _edit_event(manifest, arm_name, named)
+    weights_arm, loaded_edit, artifact_event = None, None, None
+    if source == "artifact" or (source is None and artifacts_before):
+        # A record written before the source was recorded cannot say which source the call read. The evaluator
+        # loads an artifact when one exists, so the preceding save or export history is the reading (issue #70,
+        # PR #95 review round 3).
+        if artifacts_before:
+            artifact_event = artifact = artifacts_before[-1]
+            if any(events.index(event) > events.index(artifact) and event.get("status") != "ok"
+                   for event in writes_before):
+                return None, ("a write failed after the last successful write, so the artifact the evaluation "
+                              "read cannot be traced to the edit that produced it")
+            producing = [event for event in edits_before if events.index(event) < events.index(artifact)]
+            loaded_edit = producing[-1] if producing else None
+            weights_arm = (artifact.get("details") or {}).get("arm") or (
+                (loaded_edit.get("details") or {}).get("arm") if loaded_edit else None)
+        else:
+            # An artifact restored or copied into a run carries no event that produced it. The writer's record
+            # names the producer when it could see one; without that the rate cannot be attributed to an edit
+            # (issue #70, PR #95 review round 2).
+            weights_arm = artifact_arm
+            if weights_arm is None:
+                return None, ("the evaluation loaded an artifact the record does not trace to a save or export "
+                              "event, so the rate cannot be attributed to an edit")
+            producing = [event for event in edits_before if (event.get("details") or {}).get("arm") == weights_arm]
+            loaded_edit = producing[-1] if producing else None
+    else:
+        # The evaluation reconstructed the edit that was current when it ran: the last edit event before the
+        # position the writer recorded (issue #70, PR #95 review round 2). The reconstruction is that edit's
+        # weights only when the record established that the rows it applied were the rows the edit chose, from
+        # the base the edit was made from (issue #70, PR #95 review rounds 16 and 18).
+        # The reconstruction applies the direction the file carries at that moment, so an extract run that
+        # overwrote the file after the edit being reported means the rate measured a different direction than that
+        # edit chose (issue #70, PR #95 review rounds 10 and 16).
+        if own is not None and own.get("reproduced_recorded_edit") is not True:
+            return None, ("the reconstruction cannot be verified as the edit the report describes, so the rate "
+                          "read from it cannot be attributed to that edit")
+        loaded_edit = edits_before[-1] if edits_before else None
+        if loaded_edit is not None:
+            between = [event for event in events[events.index(loaded_edit):writer_position]
+                       if event.get("event") == "extract"]
+            if between:
+                return None, ("the direction file was overwritten by an extract run after the edit the report is "
+                              "reading, so the reconstruction measured a different direction than that edit chose")
+        weights_arm = (loaded_edit.get("details") or {}).get("arm") if loaded_edit else None
+    if weights_arm is None and len(edits_before) > 1:
+        return None, ("the weights the evaluation read are not tied to an edit that named an arm, so the rate "
+                      "cannot be attributed to an arm")
+    if weights_arm is not None and arm_name is not None and weights_arm != arm_name:
+        return None, (f"the evaluation read the weights arm `{weights_arm}` had produced, so the rate cannot be "
+                      f"attributed to arm `{arm_name}`")
+    # The base the measurement read has to be the base the record it is attributed to was made from: a different
+    # commit behind the same name, or a run that records no base at all, means the two sides differ by more than
+    # the edit. A section record names the base the call read for runs the current code wrote; a legacy record
+    # names nothing, and then only the event that produced the rate can name it, because the provenance cannot
+    # stand in for a base the evaluation never named (issue #70, PR #95 review rounds 17, 18, 19 and 20). This is
+    # read after the arm attribution, which says whose weights were measured at all.
+    read_base = own if own is not None else (producer.get("details") or {})
+    attributed = (artifact_event or reported or loaded_edit or {}).get("details") or {}
+    if not (own.get("verified_base") if own is not None else
+            same_base_as_recorded(read_base, attributed, manifest.get("provenance", {}))):
+        return None, ("the evaluation compared the measurement against a base the record cannot tie to the edit, "
+                      "so the two sides differ by more than the edit")
+    # The export applies the whole stored direction in one pass, so its artifact is that edit's weights only when
+    # the event established that what it applied was the rank and the stages the report describes (issue #70, PR
+    # #95 review rounds 4 and 6). An event that cannot say so leaves the reading unattributed.
+    if artifact_event is not None and artifact_event.get("event") == "export" and \
+            (artifact_event.get("details") or {}).get("reproduced_recorded_edit") is not True:
+        return None, ("the export event does not establish that the rank and the stages it applied were the edit "
+                      "the report describes, so its artifact cannot be read as that edit's weights")
+    # The card reports one edit's settings and operation, so the rate has to come from that same edit. A later
+    # edit of the same arm, or an artifact an earlier edit produced, is a different measurement (issue #70,
+    # review rounds 10 and 11).
+    if loaded_edit is not None and reported is not None and loaded_edit is not reported:
+        return None, ("the evaluation read weights from a different edit than the one the report is reading, so "
+                      "the rate cannot be attributed to it")
+    # The reading has to belong to the edit it is attributed to, on both shapes: a refusal file that survived a
+    # later edit on the same arm measured the weights before that edit (issue #70, review rounds 6 and 7).
+    if reported is not None and events.index(reported) >= writer_position:
+        return None, ("the refusal reading predates the edit it is attributed to, so it measures weights the run "
+                      "did not report")
+    base_side = sides.get("base")
+    if base_side is None:
+        return None, "the record carries no base side beside the arm's rate, so the hypothesis is not answered"
+    arm_n, base_n = arm_side.get("judged_n"), base_side.get("judged_n")
+    if not arm_n or not base_n:
+        return None, "neither side recorded a count it could judge"
+    return ({"arm": arm_name or "edited", "rate": arm_side[_rate_key(arm_side)], "judged_n": arm_n,
+            "base_rate": base_side[_rate_key(base_side)], "base_judged_n": base_n, "read_on": read_on,
+            "note": "each side was judged on its own count; the record names no items both sides share"}, "")
+
+
+def claim_types(manifest: dict, arm: str | None = None, evals: dict | None = None) -> dict[str, dict[str, Any]]:
     """Which side of the claim this run measured, kept apart from the side it read nothing on (issue #70).
 
-    The side the run measured is named by the arm that produced it. The other side stays `unmeasured`: a number
-    there would read as a result, and a removal arm cannot show that the direction is sufficient (issue #50's
-    shape, kept the same for a side that was never measured).
+    A side is `measured` only when the record carries the arm that performed it and the behavioural reading that
+    answers the hypothesis on that side. The operation on its own is not an outcome, and an arm the report was
+    asked for cannot be read from another arm's edit (issue #70, review round 3). The other side stays
+    `unmeasured`: a number there would read as a result (issue #50's shape).
     """
     edit = edit_record(manifest, arm)
-    op = edit.get("op")
+    if arm is not None and edit.get("arm") != arm:
+        # `edit_record()` falls back to the top-level block, which is the last call's record. The requested arm
+        # has no record of its own here, so borrowing that block would name an arm that never ran (issue #70,
+        # review round 3).
+        return {side: _unmeasured(f"the record has no edit event for arm `{arm}`", HYPOTHESES[side])
+                for side in CLAIM_SIDES}
+    op, read_from, arm_name = _recorded_operation(manifest, edit, arm)
     if op not in MEASURES:
-        nothing = {"status": "unmeasured",
-                   "reason": "the run recorded no arm's operation, so neither side of the claim can be read "
-                             "from it",
-                   "would_show": dict(SUPPORTS)}
-        return {side: dict(nothing) for side in CLAIM_SIDES}
+        return {side: _unmeasured("the run recorded no arm's operation, so neither side of the claim can be "
+                                  "read from it", HYPOTHESES[side]) for side in CLAIM_SIDES}
+
     read = MEASURES[op]
     other = "sufficiency" if read == "necessity" else "necessity"
-    out = {read: {"status": "measured", "op": op, "arm": arm if arm is not None else edit.get("arm"),
-                  "supports": SUPPORTS[read]}}
-    out[other] = {"status": "unmeasured",
-                  "reason": f"the run ran only the {op} arm, so this reading cannot say the direction is "
-                            f"{'sufficient' if read == 'necessity' else 'necessary'}",
-                  "would_show": SUPPORTS[other]}
-    return out
+    reading, why_not = _behavioural_reading(manifest, evals or {}, arm_name, arm is not None)
+    entry = {"status": "measured" if reading else "unmeasured", "op": op, "arm": arm_name,
+            "read_from": read_from, "hypothesis": HYPOTHESES[read]}
+    if reading:
+        entry["measurement"] = reading
+    else:
+        entry["reason"] = why_not or ("the arm performed the operation but the record carries no behavioural "
+                                      "reading for it, so the card cannot say what happened to the behaviour")
+    entry_other = _unmeasured(f"the run ran only the {op} arm, so this reading cannot say the direction is "
+                              f"{'sufficient' if read == 'necessity' else 'necessary'}", HYPOTHESES[other])
+    return {read: entry, other: entry_other}
 
 
 def decision_fields(payload: dict, criterion: float | None = None) -> dict:
@@ -499,16 +757,29 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
     # The card names which side of the claim it read (issue #70). The numbers above come from one arm's
     # measurement, and a removal arm cannot support the sufficiency side, so the side the run measured nothing
     # on is printed as unmeasured rather than as a value.
-    kinds = claim_types(manifest, arm)
+    kinds = claim_types(manifest, arm, evals)
     lines += ["", "## Claim type this run measured (issue #70)"]
     for side in CLAIM_SIDES:
         entry = kinds[side]
         if entry["status"] == "measured":
-            lines.append(f"- **{side}**: measured by the {entry['op']} arm "
-                         f"(`{entry.get('arm') or 'unnamed arm'}`) — {entry['supports']}")
+            line = (f"- **{side}**: measured by the {entry['op']} arm "
+                    f"(`{entry.get('arm') or 'unnamed arm'}`) — {entry['hypothesis']}")
+            reading = entry.get("measurement")
+            if reading:
+                # The behavioural reading that answers the hypothesis, next to the hypothesis it answers. The
+                # card does not call a rate a support for the claim on its own (issue #70, review round 3).
+                line += (f"; the reading it answers: arm `{reading['arm']}` {reading['rate']:.4g} on "
+                         f"{reading['judged_n']} judged against base {reading['base_rate']:.4g} on "
+                         f"{reading['base_judged_n']} judged, {reading['read_on']} ({reading['note']})")
+            if entry.get("read_from") != "the record names it":
+                # The record itself names no operation, so the card says where the reading got it (issue #70,
+                # review round 1). A run read from what the record carries is not the same as one that recorded
+                # the operation.
+                line += f" (the operation was read from {entry['read_from']})"
+            lines.append(line)
         else:
             lines.append(f"- **{side}**: unmeasured ({entry['reason']}); the card writes no number for it "
-                         f"(issue #50). What an arm would have to show: {entry['would_show']}")
+                         f"(issue #50). {entry['hypothesis']}")
 
     lines += [
         "",

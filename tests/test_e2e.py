@@ -423,6 +423,11 @@ def test_full_cli_pipeline(tiny_model_and_tokenizer, tmp_path):
                  "--overrefusal-gate", "20", "--iterations", "2", "--multi-start", "3"]) == 0
     manifest = json.loads(json.dumps(_yaml_load(run_dir / "manifest.yaml")))
     assert "edit" in manifest and "alpha_attn" in manifest["edit"]
+    # issue #70, PR #95 review round 18: the edit names the base it loaded, so a later measurement can be read
+    # against that base rather than against a provenance block that names a different model. A local fixture
+    # resolves to the sentinel the record uses.
+    assert manifest["edit"]["model"] == model_dir
+    assert manifest["edit"]["resolved_revision"] == "local"
     assert len(manifest["edit"]["search_trace"]) > 0
     # issue #10: the manifest says which constraint bound the choice, and the trial carries it
     assert manifest["edit"].get("binding") in ("ceiling", "budget")
