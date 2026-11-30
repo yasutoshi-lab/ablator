@@ -135,6 +135,18 @@ def test_run_sh_splits_a_phase_argument_string_without_evaluating_it(tmp_path):
     assert "--note $'c\\nd'" in line
 
 
+def test_run_sh_keeps_a_quoted_paren_inside_a_substitution_group(tmp_path):
+    """A paren the caller quoted, or escaped, does not close the substitution, so the group stays one argument
+    (issue #102, PR #104 review round 4)."""
+    proc = run_sh("--dry-run", MODEL, "--run-dir", records_dir(tmp_path, missing=("provenance",)),
+                  "--eval-args", '--out $(echo "a)b") c')
+    assert proc.returncode == 0
+    assert '--out \\$\\(echo\\ \\"a\\)b\\"\\) c' in commands(proc)["eval"]
+    escaped = run_sh("--dry-run", MODEL, "--run-dir", records_dir(tmp_path, missing=("provenance",)),
+                     "--eval-args", r"--out $(echo \(x\) y) z")
+    assert "--out \\$\\(echo\\ \\\\\\(x\\\\\\)\\ y\\) z" in commands(escaped)["eval"]
+
+
 def test_run_sh_passes_phase_options_to_that_phase_only(tmp_path):
     proc = run_sh("--dry-run", MODEL, "--extract-args", "--select-layer --spectrum",
                   "--eval-args", "--paired-n 20", "--run-dir", records_dir(tmp_path, missing=("provenance",)))

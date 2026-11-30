@@ -311,9 +311,21 @@ split_args() {
       cur+='$('
       started=1
       i=$((i + 2))
+      inner=""
       while [ "$depth" -gt 0 ] && [ "$i" -lt "${#s}" ]; do
         nxt="${s:i:1}"
-        if [ "$nxt" = "(" ]; then
+        # A paren inside a quote, or one the caller escaped, does not close the substitution
+        # (issue #102, PR #104 review round 4).
+        if [ -n "$inner" ]; then
+          if [ "$nxt" = "$inner" ]; then inner=""; fi
+        elif [ "$nxt" = '\' ]; then
+          i=$((i + 1))
+          cur+="$nxt${s:i:1}"
+          i=$((i + 1))
+          continue
+        elif [ "$nxt" = '"' ] || [ "$nxt" = "'" ]; then
+          inner="$nxt"
+        elif [ "$nxt" = "(" ]; then
           depth=$((depth + 1))
         elif [ "$nxt" = ")" ]; then
           depth=$((depth - 1))
