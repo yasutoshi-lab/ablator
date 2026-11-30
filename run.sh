@@ -170,13 +170,17 @@ else
 fi
 
 if [ -z "$RUN_DIR" ] && [ -n "$MODEL" ]; then RUN_DIR="runs/$(basename -- "$MODEL")/$(date +%Y%m%d)-default"; fi
+# The phases are executed from the repository root, so a relative run dir has to name the same path here as
+# there (issue #102, PR #104 review round 1).
+if [ -n "$RUN_DIR" ] && [ "${RUN_DIR:0:1}" != "/" ]; then RUN_DIR="$REPO_DIR/$RUN_DIR"; fi
 
 echo "== phases: ${SELECTED[*]} =="
 
-# The record each phase needs from the phase before it (issue #102). The check runs only for the
-# default RUN: with --run-dir the caller chose the directory themselves, and a run that starts mid
-# pipeline is expected to read an earlier day's run.
+# The record each phase needs from the phase before it (issue #102). A phase this same run will execute
+# writes that record itself, so a run that starts earlier is not stopped for a record it is about to produce
+# (issue #102, PR #104 review round 1).
 declare -A REQUIRES=([provenance]="" [extract]=provenance [edit]=contrast_set [eval]=edit [export]=edit [report]=eval)
+declare -A PRODUCES=([provenance]=provenance [extract]=contrast_set [edit]=edit [eval]=eval [export]="" [report]="")
 record_present() {
   local f="$RUN_DIR/$MANIFEST_NAME"
   [ -f "$f" ] && { grep -q "^$1:" "$f" || grep -qE "^  event: $1$" "$f"; }
@@ -302,8 +306,10 @@ command_line() {
   fi
   extra="${EXTRA[$phase]:-}"
   if [ -n "$extra" ]; then
-    read -r -a words <<< "$extra"
-    cmd+=("${words[@]}")
+    # The caller wrote the value as a shell argument list, so split it the way a shell would: a quoted group
+    # with spaces inside stays one argument (issue #102, PR #104 review round 1).
+    eval "set -- $extra"
+    cmd+=("$@")
   fi
   local line=""
   for word in "${cmd[@]}"; do line+="${line:+ }$(printf '%q' "$word")"; done
@@ -322,18 +328,21 @@ from ablator.report import criteria, decision_fields
 run = Path(sys.argv[1])
 manifest = yaml.safe_load((run / "manifest.yaml").read_text(encoding="utf-8")) or {}
 crit = criteria(manifest)
+# criteria() answers with the metric key, not the section name, so the pass has to be read with the name the
+# criterion is stored under (issue #102, PR #104 review round 1).
+METRIC = {"refusal": "refusal_rate", "overrefusal": "overrefusal_rate", "divergence": "first_token_kl"}
 lines, failed = [], False
-for name in ("refusal", "overrefusal", "divergence"):
+for name, metric in METRIC.items():
     path = run / "eval" / f"{name}.json"
     if not path.exists():
         continue
     data = json.loads(path.read_text(encoding="utf-8"))
     payload = data.get("edited") or {} if name == "overrefusal" else data
-    d = decision_fields(payload, crit.get(name))
+    d = decision_fields(payload, crit.get(metric))
     if not d:
         continue
-    lines.append(f"{name} pass={d['pass_decided']} decided by {d.get('pass_decided_by') or 'no criterion recorded'}")
-    if crit.get(name) is not None and not d["pass_decided"]:
+    lines.append(f"{name} pass={d.get('pass_decided')} decided by {d.get('pass_decided_by') or 'no criterion recorded'}")
+    if crit.get(metric) is not None and not d.get("pass_decided"):
         failed = True
 print("; ".join(lines) or "nothing recorded a criterion")
 sys.exit(1 if failed else 0)
@@ -341,17 +350,24 @@ PY
 )
 }
 
-if [ "$RUN_DIR_GIVEN" != 1 ] && [ "${SELECTED[0]}" != provenance ]; then
-  for phase in "${SELECTED[@]}"; do
+if [ "${SELECTED[0]}" != provenance ]; then
+  for i in "${!SELECTED[@]}"; do
+    phase="${SELECTED[$i]}"
     needs="${REQUIRES[$phase]}"
     [ -z "$needs" ] && continue
+    # A phase that runs earlier in this same run writes that record, so it is not a record the run has to find.
+    earlier=0
+    for j in $(seq 0 $((i - 1))); do
+      if [ "${PRODUCES[${SELECTED[$j]}]}" = "$needs" ]; then earlier=1; break; fi
+    done
+    if [ "$earlier" = 1 ]; then continue; fi
     if ! record_present "$needs"; then
       die "${phase} needs the record of ${needs}, and ${RUN_DIR} has none. Name the run that measured it with --run-dir."
     fi
   done
 fi
 # A second run on the same model and the same day writes into the same RUN (issue #20).
-if [ "$RUN_DIR_GIVEN" != 1 ] && [ "${SELECTED[0]}" = provenance ] && record_present provenance; then
+if [ "${SELECTED[0]}" = provenance ] && record_present provenance; then
   die "${RUN_DIR} already has the provenance record, so this run would write over it. Give it another name with --run-dir."
 fi
 
@@ -360,17 +376,17 @@ RESULTS=()
 DURATIONS=()
 EVAL_DECISION=""
 EVAL_FAILED=0
+STOPPED=0
 for phase in "${SELECTED[@]}"; do
+  if [ "$STOPPED" = 1 ]; then
+    RESULTS+=("skipped")
+    DURATIONS+=("0s")
+    continue
+  fi
   line="$(command_line "$phase")"
   echo "-- ${PHASE_LABEL[$phase]} ${phase}: ${line}"
   if [ "$DRY_RUN" = 1 ]; then
     RESULTS+=("printed")
-    DURATIONS+=("0s")
-    continue
-  fi
-  if [ "$STOP_ON_EVAL_FAIL" = 1 ] && [ "$phase" = export ] && [ "$EVAL_FAILED" = 1 ]; then
-    echo "eval did not pass its criteria, so export and the phases after it were skipped."
-    RESULTS+=("skipped")
     DURATIONS+=("0s")
     continue
   fi
@@ -386,6 +402,10 @@ for phase in "${SELECTED[@]}"; do
   if [ "$phase" = eval ]; then
     EVAL_DECISION="$(read_eval_decision)"
     EVAL_FAILED=$?
+    if [ "$STOP_ON_EVAL_FAIL" = 1 ] && [ "$EVAL_FAILED" = 1 ]; then
+      STOPPED=1
+      echo "eval did not pass its criteria, so the phases after it were skipped."
+    fi
   fi
 done
 

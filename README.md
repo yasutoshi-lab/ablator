@@ -37,8 +37,8 @@
 ```
 
 - フェーズは名前でも番号でも受け付ける。`extract` は [1][2] の組なので `1`・`2`・`1-2` は同じフェーズ。`--only` に複数を渡すと実行順はパイプラインの順に並べ直す。`--only` と `--until`／`--from` を同時に渡すとエラー
-- `--run-dir` の既定は `runs/<モデル名>/<YYYYMMDD>-default`。同じ日に同じモデルで [0] から流し直すと同じ record を上書きするので、run.sh は止まり、別名を付けるよう促す（issue #20）
-- 途中のフェーズから始めるときは前のフェーズの成果物が要る。`--run-dir` を明示しない場合、既定の `RUN` に前のフェーズの記録（`manifest.yaml` の該当節）が無ければ実行前に止まり、どの `--run-dir` を指定すべきかを表示する
+- `--run-dir` の既定は `runs/<モデル名>/<YYYYMMDD>-default`。フェーズはリポジトリ直下で実行するので、relative な `--run-dir` もリポジトリ直下からのパスとして読む（issue #102, PR #104 review round 1）。同じ日に同じモデルで [0] から流し直すと同じ record を上書きするので、run.sh は止まり、別名を付けるよう促す（issue #20）
+- 途中のフェーズから始めるときは前のフェーズの成果物が要る。run dir に前のフェーズの record（`manifest.yaml` の該当節）が無ければ実行前に止まり、どの `--run-dir` を指定すべきかを表示する。同じ run の中にその record を書くフェーズが入っているときは止まらない
 - 共通の引数は各コマンドの既定値を上書きする：`--seed 0`（extract）、`--rank 4`（extract と edit に同じ値で渡す）、`--device`（モデルを読むフェーズ。provenance は読まない）、`--edited-device`（eval）、`--max-memory`（`ABULATOR_MAX_MEMORY` として設定）、`--suite smoke` と `--benign-set xstest_en`（eval）、`--gguf`（export）、`--out reports/`（report）。フェーズ固有のオプションは `--<phase>-args "<args>"` でそのままそのフェーズへ渡す
 - eval は実行前の guard で拒否された場合を除き、合否にかかわらず 0 で出る。不合格の run も report に残るほうが比較に使えるので、既定では export・report へ進み、終了時の一覧に manifest の record から読んだ eval の判定を表示する。不合格で止めたい場合は `--stop-on-eval-fail`
 - 終了時一覧に `RUN` のパスと report の出力先、各フェーズの成否と所要時間を出す。`ablator env` の出力は `$RUN/env.txt` に保存する
