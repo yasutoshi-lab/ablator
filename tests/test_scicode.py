@@ -352,6 +352,66 @@ def test_the_step_pairs_are_reported_when_only_one_side_has_a_readable_problem(t
     assert cells["ours"]["subproblem_pairs"]["n_pairs"] == 1
 
 
+def test_the_base_row_is_not_paired_against_itself(tmp_path):
+    import importlib
+
+    pc = importlib.import_module("paired_compare")
+
+    def arm(name, rows):
+        d = tmp_path / name
+        _run_record(d, rows, snapshot={"model_id": "edited", "eval_type": "openai_api", "seed": 0,
+                                       "generation_config": {"max_tokens": 1024, "temperature": 0}})
+        return str(d)
+
+    # The base's step 1.2 never ran, so its problem cannot be read as solved or unsolved, while the step that did
+    # run is shared with the arm. The arm is read against the base; the base is not read against itself
+    # (issue #90, issue #12).
+    base = arm("base", [_row(0, {"main_problem": 0.0, "1.1": 0.0, "1.2": 0.0},
+                             {"1.1": _failed("1.1"), "1.2": _could_not_run("1.2")})])
+    edited = arm("edited", [_row(0, {"main_problem": 1.0, "1.1": 1.0, "1.2": 1.0},
+                                 {"1.1": _ran("1.1"), "1.2": _ran("1.2")})])
+    saved = sys.argv
+    sys.argv = ["paired_compare.py", "--base-dir", base, "--arm", f"ours={edited}",
+                "--tasks", BENCHMARK, "--out", str(tmp_path / "out.json")]
+    pc.main()
+    sys.argv = saved
+
+    out = json.loads((tmp_path / "out.json").read_text(encoding="utf-8"))
+    cells = {row["arm"]: row[BENCHMARK] for row in out["rows"] if BENCHMARK in row}
+    assert "subproblem_pairs" not in cells["base"]
+    assert cells["base"]["execution_unusable"] == {"0:1.2": "not_executed"}
+    # The arm has a readable problem, but the base has none to pair against, so the row keeps that reason.
+    assert "the base was not readable for task scicode" in cells["ours"]["error"]
+    assert cells["ours"]["subproblem_pairs"]["n_pairs"] == 1
+
+
+def test_a_missing_base_log_is_kept_apart_from_an_unreadable_one(tmp_path):
+    import importlib
+
+    pc = importlib.import_module("paired_compare")
+
+    base = tmp_path / "base"
+    (base / "20261201_120000" / "reviews" / "edited").mkdir(parents=True)
+    edited = tmp_path / "edited"
+    _run_record(edited, [_row(0, {"main_problem": 1.0, "1.1": 1.0}, {"1.1": _ran("1.1")})],
+                snapshot={"model_id": "edited", "eval_type": "openai_api", "seed": 0,
+                          "generation_config": {"max_tokens": 1024, "temperature": 0}})
+
+    saved = sys.argv
+    sys.argv = ["paired_compare.py", "--base-dir", str(base), "--arm", f"ours={edited}",
+                "--tasks", BENCHMARK, "--out", str(tmp_path / "out.json")]
+    pc.main()
+    sys.argv = saved
+
+    out = json.loads((tmp_path / "out.json").read_text(encoding="utf-8"))
+    cells = {row["arm"]: row[BENCHMARK] for row in out["rows"] if BENCHMARK in row}
+    # The base wrote no per-item file, which is a missing input, not data that could not be read
+    # (issue #90, issue #68 PR #80 review round 16).
+    assert "wrote no per-item log for task scicode" in cells["base"]["error"]
+    assert "wrote no per-item log for task scicode" in cells["ours"]["error"]
+    assert cells["ours"]["subproblem_pairs"]["n_pairs"] == 0
+
+
 def test_the_run_prints_what_each_submitted_benchmark_read(tmp_path, monkeypatch, capsys):
     root = _config_root(tmp_path, {"code_generation": {"enabled": True, "sandbox": "docker"},
                                    "long_context": {"enabled": True, "judge_model": "judge-a",

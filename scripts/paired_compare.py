@@ -104,13 +104,15 @@ def run_conditions(args, budget: int | None, tasks: list[str] | None = None,
     return {key: value for key, value in conditions.items() if value is not None}
 
 
-def _keep_step_pairs(row: dict, task: str, base_dir: Path, arm_dir: Path, args, rules) -> None:
+def _keep_step_pairs(row: dict, task: str, base_dir: Path, arm_dir: Path, args, rules, name: str) -> None:
     """Write the step-level reading for an arm, on the steps both arms executed (issue #90, issue #12).
 
     A SciCode run can have nothing to pair at the problem level while both arms still ran the same steps, so the
-    step-level reading is written on every arm row and not only on the path that reached the paired test.
+    step-level reading is written on every arm row and not only on the path that reached the paired test. The base
+    row is not paired against itself: a zero delta and a zero-width interval on the base alone would read as a
+    comparison between arms (issue #90).
     """
-    if task in EXECUTION_BENCHMARKS:
+    if task in EXECUTION_BENCHMARKS and name != "base":
         row[task]["subproblem_pairs"] = subproblem_pairs(base_dir, arm_dir, task, args.bootstrap_seed,
                                                           args.n_resamples or rules["n_resamples"])
 
@@ -368,21 +370,26 @@ def main() -> None:
             if not items:
                 row[task] = {"error": f"no readable item in {log}"}
                 _keep_unusable(row, task, unusable)
-                _keep_step_pairs(row, task, base_dir, arm_dir, args, rules)
+                _keep_step_pairs(row, task, base_dir, arm_dir, args, rules, name)
                 continue
             if name == "base":
                 row[task] = {"n": len(items), "acc": sum(items.values()) / max(len(items), 1)}
                 row[task]["_items"] = items
                 _keep_unusable(row, task, unusable)
                 continue
-            base_items = rows[0][task].get("_items") if rows and "error" not in rows[0][task] else None
+            base_cell = rows[0][task] if rows else None
+            base_items = base_cell.get("_items") if base_cell else None
             if base_items is None:
-                # The base wrote a per-item log, but nothing in it could be read, so the pair is not there even
-                # though the file is (issue #90, issue #8).
-                row[task] = {"error": "the base names no readable item for this task, so this arm has no pair to "
-                                      "be read against"}
+                # The base row is read first, so its own diagnostic is kept: a base that wrote no per-item file is
+                # a different input from a base whose file holds nothing readable (issue #90, issue #8).
+                if base_cell and "error" in base_cell:
+                    row[task] = {"error": f"the base was not readable for task {task}, so this arm has no pair to "
+                                          f"be read against: {base_cell['error']}"}
+                else:
+                    row[task] = {"error": f"the base names no readable item for task {task}, so this arm has no "
+                                          "pair to be read against"}
                 _keep_unusable(row, task, unusable)
-                _keep_step_pairs(row, task, base_dir, arm_dir, args, rules)
+                _keep_step_pairs(row, task, base_dir, arm_dir, args, rules, name)
                 continue
             common = sorted(set(items) & set(base_items))
             b = sum(1 for k in common if base_items[k] and not items[k])
@@ -413,7 +420,7 @@ def main() -> None:
                 "paired_by": HARNESS_ITEM_KEY.get(task, "doc_id"),
                 "paired_level": PAIR_LEVEL.get(task, "item"),
             }
-            _keep_step_pairs(row, task, base_dir, arm_dir, args, rules)
+            _keep_step_pairs(row, task, base_dir, arm_dir, args, rules, name)
             _keep_unusable(row, task, unusable)
             # The items this arm answered are the sample the noise record has to match, and the arm's own
             # directory is where its run record lives (issue #68, PR #80 review round 5).
