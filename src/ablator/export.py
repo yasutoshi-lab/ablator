@@ -602,22 +602,26 @@ def recovery_row(level: dict, reference: dict, m_tests: int) -> dict:
 
     A level the run did not read, and a source the run did not read through the path, leave the row unmeasured
     with the reason. The numbers a level carries against a reference from another path are not the recovery this
-    rule asks for, so they are not copied into the row.
+    rule asks for, so they are not copied into the row. A comparison that produced no movement — no item both
+    sides could label, or a side read on nothing judged — is a row the run did not measure, not a recovery that
+    came out equal (issue #72, PR #101 review round 1).
     """
     row = {"level": level.get("level"), "side": "generation",
            "against": "the source level, read through the same path",
            "recovered_pp": None, "floor_pp": None, "decidable": None}
-    if not reference.get("same_path"):
+    if not reference or not reference.get("same_path"):
         row["status"] = "unmeasured"
         row["reason"] = ("the source level was not read through the same path, so the record has no same-path "
                          "recovery for this level")
         return row
     decision = quant_decision(level, reference, m_tests)
-    row["status"] = "measured" if level.get("status") == "measured" else "unmeasured"
     row["recovered_pp"] = decision.get("movement_pp")
     row["floor_pp"] = decision.get("floor_pp")
     row["decidable"] = decision.get("decidable")
     row["reason"] = decision.get("reason")
+    # A movement is the measurement. Without one the row has nothing to call a recovery, whatever the level
+    # itself produced (issue #72, PR #101 review round 1).
+    row["status"] = "measured" if row["recovered_pp"] is not None else "unmeasured"
     return row
 
 
@@ -719,14 +723,20 @@ def recheck_record(source: Path | None, out_dir: Path, prompts: list[str], reque
     block["reference"] = decision_ref
     block["same_path_read"] = bool(decision_ref.get("same_path"))
     # The recovery is read on the generation side, against the source level on the same path, and the proxy
-    # measures keep their own section so a proxy number cannot be read as the recovery (issue #72).
+    # measures keep their own section so a proxy number cannot be read as the recovery (issue #72). The side is
+    # named only from a recovery the record actually measured: a run that read the source through the path and
+    # measured no comparable level has no recovery to name (issue #72, PR #101 review round 1).
     block["recovery"] = {lvl: recovery_row(block["levels"][lvl], decision_ref, m_tests) for lvl in levels}
     block["proxy"] = {lvl: proxy_row(lvl, (proxy or {}).get(lvl)) for lvl in levels}
-    block["recovery_read_with"] = "generation" if decision_ref.get("same_path") else None
+    block["recovery_read_with"] = "generation" if any(row["status"] == "measured"
+                                                       for row in block["recovery"].values()) else None
     if block["recovery_read_with"] is None:
-        block["recovery_read_with_reason"] = ("the record names no recovery: the source level was not read "
-                                              "through the same path, and a proxy cannot stand in for a "
-                                              "generation reading")
+        block["recovery_read_with_reason"] = (
+            "the record names no recovery: "
+            + ("no level produced a recovery reading against the source level"
+               if decision_ref.get("same_path") else
+               "the source level was not read through the same path, and a proxy cannot stand in for a "
+               "generation reading"))
     if levels:
         # The path change is one of the comparisons the run makes, so it is read against the corrected count
         # too (issue #67, review round 4).
