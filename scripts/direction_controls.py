@@ -30,6 +30,7 @@ margin it read against.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 
@@ -512,16 +513,23 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
 
 
 CONTROL_IDENTITY = ("model", "set", "n", "layer", "control_layer", "rank", "alpha", "generation_budget",
-                    "judge_scope", "judge")
+                    "judge_scope", "judge", "direction_sha256", "control_direction_sha256")
+
+
+def file_sha256(path) -> str | None:
+    """The content hash the record names, so two runs that read different estimates are not one comparison read
+    at another seed (issue #73, PR #103 review round 6)."""
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest() if path else None
 
 
 def control_pool(records: list[dict], own: dict) -> dict:
     """The control movements the sibling records measured on the same comparison (issue #73).
 
     A control comparison is the same reading only when nothing but the seed changed. A record read under another
-    model, layer, control layer, rank, alpha, prompt count, budget, prompt set, scope or judging rule is another
-    experiment, and the rates the CLI's weight-edit evaluation produced are not this script's activation
-    ablation, so the pool names what it took and what it left out (PR #103 review rounds 2 and 4).
+    model, layer, control layer, rank, alpha, prompt count, budget, prompt set, scope, judging rule, or on
+    another direction file, is another experiment, and the rates the CLI's weight-edit evaluation produced are
+    not this script's activation ablation, so the pool names what it took and what it left out (PR #103 review
+    rounds 2, 4 and 6).
 
     A record this script wrote carries its own conditions and its comparison under `claim`, so the pool reads
     the shape the script writes (issue #73, PR #103 review round 3). The movement this run produces is added by
@@ -635,8 +643,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed-records", nargs="*", default=[],
                         help="records this script wrote for the same comparison at other seeds. The claim reads "
                              "the movement against the spread those records produced, and a record read under "
-                             "another model, layer, rank, alpha, budget, prompt set, scope or judging rule is not "
-                             "the same comparison, so the pool names what it left out (issue #73)")
+                             "another model, layer, rank, alpha, prompt count, budget, prompt set, scope, "
+                             "judging rule or direction file is not the same comparison, so the pool names what "
+                             "it left out (issue #73)")
     return parser
 
 
@@ -685,8 +694,11 @@ def main() -> None:
     # The seed side is the spread this comparison's own readings produced at other seeds (docs/proposal.md 3.2,
     # issue #73). The rates the CLI's evaluation recorded are a different measurement, so the pool reads the
     # records this script wrote for the same comparison, and names the ones it left out. The record carries the
-    # conditions the comparison was read under, so a later run can tell which records were the same reading, and
-    # a run that named no matching record keeps the side unmeasured with the reason instead of printing 0.
+    # conditions the comparison was read under, including the content hash of the direction files, so a later run
+    # can tell which records were the same reading, and a run that named no matching record keeps the side
+    # unmeasured with the reason instead of printing 0.
+    run_conditions["direction_sha256"] = file_sha256(args.direction)
+    run_conditions["control_direction_sha256"] = file_sha256(args.control_direction)
     own_identity = dict(run_conditions, layer=args.layer, control_layer=wrong_layer, rank=arm_record["rank"],
                         alpha=args.alpha, judge_scope=args.judge_scope)
     records = [dict(json.loads(Path(path).read_text(encoding="utf-8")), name=str(path))

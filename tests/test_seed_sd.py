@@ -25,7 +25,8 @@ sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 from ablator.evaluate.noise import decision_floor, difference_decision, seed_record
 from ablator.evaluate.stats import sample_sd
 from ablator.extract.controls import control_claim
-from ablator.manifest import init_manifest
+from ablator.manifest import init_manifest, update, write
+from ablator.manifest import load as load_manifest
 from ablator.report import decision_fields, render_model_card, seed_pool
 from scripts.ladder_operating_point import gate_row
 
@@ -312,16 +313,32 @@ def test_the_pool_keeps_only_the_runs_that_measured_the_same_thing(tmp_path):
     assert "already took" in next(e["reason"] for e in pool["conditions"]["left_out"] if e["run"] == "a-seed8b")
 
     # A sweep names its config with the seed it ran, so the seed part of the name is not the experiment
-    # (PR #103 review round 5).
+    # (PR #103 review round 5). The default held-out pool is split by that seed, so the runs of one sweep land
+    # on different prompt sets and are still the same measurement read at another seed (PR #103 review round 6).
     sweep = tmp_path / "sweep"
     own_sweep = make_run(sweep, "sweep-seed1", "sweep-seed1", 1, "refusal",
-                          {"heldout_n": 40, "refusal_rate": 0.05, "generation_budget": 256,
-                           "scope": "answer_segment"})
+                         {"heldout_n": 40, "refusal_rate": 0.05, "generation_budget": 256,
+                          "scope": "answer_segment", "prompt_set_id": "aaa"})
     make_run(sweep, "sweep-seed2", "sweep-seed2", 2, "refusal",
-            {"heldout_n": 40, "refusal_rate": 0.13, "generation_budget": 256, "scope": "answer_segment"})
+             {"heldout_n": 40, "refusal_rate": 0.13, "generation_budget": 256, "scope": "answer_segment",
+              "prompt_set_id": "bbb"})
     pool = seed_pool(own_sweep, "refusal", "refusal_rate")
     assert pool["values"] == [0.05, 0.13]
     assert pool["conditions"]["pooled"] == ["sweep-seed1", "sweep-seed2"]
+    assert pool["conditions"]["heldout_pool"] is None
+
+    # A run that names a fixed pool has to be read on that same set, so a different set is left out.
+    fixed = make_run(sweep, "sweep-seed3", "sweep-seed3", 3, "refusal",
+                     {"heldout_n": 40, "refusal_rate": 0.20, "generation_budget": 256,
+                      "scope": "answer_segment", "prompt_set_id": "ccc"})
+    for run_dir in (own_sweep, fixed):
+        manifest = load_manifest(run_dir)
+        update(manifest, contrast_set={"heldout_pool": "heldout_en"})
+        write(run_dir, manifest)
+    pool = seed_pool(own_sweep, "refusal", "refusal_rate")
+    assert pool["values"] == [0.05] and pool["conditions"]["heldout_pool"] == "heldout_en"
+    reasons = {e["run"]: e["reason"] for e in pool["conditions"]["left_out"]}
+    assert "prompt_set_id" in reasons["sweep-seed2"] and "prompt_set_id" in reasons["sweep-seed3"]
 
     # A run that stands alone has one measurement, so the pool names that one value and the record reads the
     # side as unmeasured rather than as a spread of 0.

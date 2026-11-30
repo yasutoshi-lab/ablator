@@ -18,7 +18,7 @@ from .manifest import load as load_manifest
 from .provenance import same_base_as_recorded
 
 SEED_MARK = "-seed"
-POOL_FIELDS = ("config", "generation_budget", "judge_scope", "prompt_set_id")
+POOL_FIELDS = ("config", "generation_budget", "judge_scope", "heldout_pool")
 
 
 def _experiment(name: str) -> str:
@@ -41,6 +41,7 @@ def _seed_read(run_dir: Path, key: str, metric_key: str) -> tuple[float | None, 
     return (float(value) if value is not None else None), {
         "config": manifest.get("config"), "seed": manifest.get("seed"),
         "generation_budget": data.get("generation_budget"), "judge_scope": data.get("scope"),
+        "heldout_pool": (manifest.get("contrast_set") or {}).get("heldout_pool"),
         "prompt_set_id": data.get("prompt_set_id")}
 
 
@@ -62,10 +63,11 @@ def seed_pool(run_dir: Path, key: str, metric_key: str) -> dict:
     name a seed. The run itself is one of the seeds the spread is read on.
 
     A name that matches is not yet the same measurement. A rate read by another sweep, another config, another
-    generation budget, another judging scope or another prompt set is a different experiment, and a seed the pool
-    already took is the same measurement counted twice, so the pool keeps the values it took and names what it
-    left out. The seed part of a sweep's config name names the seed, not the experiment, so it is read apart from
-    the config (PR #103 review round 5). Pooling everything that matches the name would read the difference
+    generation budget, another judging scope or another named prompt set is a different experiment, and a seed
+    the pool already took is the same measurement counted twice, so the pool keeps the values it took and names
+    what it left out. The seed part of a sweep's config name names the seed, not the experiment, and a sweep that
+    names no held-out pool splits the harmful pool by that seed, so both are read as the sweep itself
+    (PR #103 review rounds 2, 5 and 6). Pooling everything that matches the name would read the difference
     between two experiments as seed variation and pick the wrong floor (PR #103 review rounds 1 and 2).
 
     A run with nothing matching leaves the pool with its own single value, which the record reads as unmeasured
@@ -92,6 +94,12 @@ def seed_pool(run_dir: Path, key: str, metric_key: str) -> dict:
             left_out.append({"run": sibling.name, "reason": "belongs to another sweep"})
             continue
         differs = [name for name in POOL_FIELDS if _pool_key(name, conditions) != _pool_key(name, own)]
+        # The default held-out pool is split by the seed, so the runs of one sweep land on different prompt
+        # sets. The split is part of the sweep, not a different experiment, so the pool compares the named pool
+        # and reads the seed-dependent set as the same measurement. A run that names a fixed pool has to be read
+        # on that same set (issue #73, PR #103 review round 6).
+        if own.get("heldout_pool") is not None and conditions.get("prompt_set_id") != own.get("prompt_set_id"):
+            differs.append("prompt_set_id")
         if differs:
             left_out.append({"run": sibling.name,
                              "reason": "measured the same metric under another " + ", ".join(differs)})
