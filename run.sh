@@ -287,22 +287,54 @@ fi
 # The commands the phases run, in the same shape README.md documents (issue #102).
 # Split a phase's argument string the way a shell splits words, but without evaluating it: a `$( )` or a glob the
 # caller wrote stays text (issue #102, PR #104 review round 2).
+# Split a phase's argument string the way a shell splits words, without evaluating it. Quoted groups and
+# command substitutions stay one argument, a backslash escapes the character after it, and an argument that was
+# written as an empty quote is still an argument. Arguments come out NUL-separated so a newline inside a quoted
+# value survives (issue #102, PR #104 review round 3).
 split_args() {
-  local s="$1" cur="" quote="" char
-  local i
-  for ((i = 0; i < ${#s}; i++)); do
+  local s="$1" cur="" quote="" char nxt depth started i
+  started=0
+  i=0
+  while [ "$i" -lt "${#s}" ]; do
     char="${s:i:1}"
     if [ -n "$quote" ]; then
       if [ "$char" = "$quote" ]; then quote=""; else cur+="$char"; fi
     elif [ "$char" = '"' ] || [ "$char" = "'" ]; then
       quote="$char"
-    elif [ "$char" = " " ] || [ "$char" = $'\t' ]; then
-      if [ -n "$cur" ]; then echo "$cur"; cur=""; fi
+      started=1
+    elif [ "$char" = '\' ]; then
+      i=$((i + 1))
+      cur+="${s:i:1}"
+      started=1
+    elif [ "$char" = '$' ] && [ "${s:i+1:1}" = "(" ]; then
+      depth=1
+      cur+='$('
+      started=1
+      i=$((i + 2))
+      while [ "$depth" -gt 0 ] && [ "$i" -lt "${#s}" ]; do
+        nxt="${s:i:1}"
+        if [ "$nxt" = "(" ]; then
+          depth=$((depth + 1))
+        elif [ "$nxt" = ")" ]; then
+          depth=$((depth - 1))
+        fi
+        cur+="$nxt"
+        i=$((i + 1))
+      done
+      continue
+    elif [ "$char" = " " ] || [ "$char" = $'\t' ] || [ "$char" = $'\n' ]; then
+      if [ "$started" = 1 ]; then
+        printf '%s\0' "$cur"
+        cur=""
+        started=0
+      fi
     else
       cur+="$char"
+      started=1
     fi
+    i=$((i + 1))
   done
-  [ -n "$cur" ] && echo "$cur"
+  if [ "$started" = 1 ]; then printf '%s\0' "$cur"; fi
 }
 
 command_line() {
@@ -328,7 +360,7 @@ command_line() {
   if [ -n "$extra" ]; then
     # A quoted group with spaces inside stays one argument, and nothing in it is evaluated.
     local -a words
-    mapfile -t words < <(split_args "$extra")
+    mapfile -td '' words < <(split_args "$extra")
     cmd+=("${words[@]}")
   fi
   local line=""

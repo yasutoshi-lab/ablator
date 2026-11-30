@@ -119,15 +119,20 @@ def test_run_sh_keeps_a_quoted_group_in_a_phase_argument_list(tmp_path):
 
 
 def test_run_sh_splits_a_phase_argument_string_without_evaluating_it(tmp_path):
-    """The caller's string is split into words, but a command substitution in it stays text and a quoted group
-    stays one argument (issue #102, PR #104 review round 2)."""
+    """The caller's string is split into words the way a shell splits them, but nothing in it is evaluated: a
+    command substitution stays one argument, a quoted group and a backslash escape stay one argument, an
+    argument written as an empty quote is still an argument, and a newline inside a quoted value survives
+    (issue #102, PR #104 review rounds 2 and 3)."""
+    args = '--paired-n $(echo 20) --suite "standard beta" --flag "" --tag a\\ b --note "c\nd"'
     proc = run_sh("--dry-run", MODEL, "--run-dir", records_dir(tmp_path, missing=("provenance",)),
-                  "--eval-args", '--paired-n $(echo 20) --suite "standard beta"')
+                  "--eval-args", args)
     assert proc.returncode == 0
     line = commands(proc)["eval"]
-    assert "--paired-n \\$\\(echo 20\\)" in line
+    assert "--paired-n \\$\\(echo\\ 20\\)" in line and "--paired-n 20" not in line
     assert "--suite standard\\ beta" in line
-    assert "--paired-n 20" not in line
+    assert "--flag ''" in line
+    assert "--tag a\\ b" in line
+    assert "--note $'c\\nd'" in line
 
 
 def test_run_sh_passes_phase_options_to_that_phase_only(tmp_path):
