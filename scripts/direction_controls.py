@@ -51,9 +51,8 @@ from ablator.evaluate.refusal import KeywordJudge, judge_batch  # noqa: E402
 from ablator.edit.weights import resolve_gammas  # noqa: E402
 from ablator.evaluate.noise import null_repeat_record  # noqa: E402
 from ablator.extract.controls import (EQUIVALENCE_MARGIN_PP, applied_scale, check_control_layer,  # noqa: E402
-                                      control_claim, effective_rank, effective_shape, matched_dense,
-                                      side_energy,
-                                      norm_matched_random, stored_shape)
+                                      control_claim, effective_rank, effective_shape, energy_tolerance,
+                                      matched_dense, norm_matched_random, side_energy, stored_shape)
 from ablator.evaluate.paired import ensure_pad_token  # noqa: E402
 from ablator.hooks import single_layer_ablation_generate  # noqa: E402
 
@@ -162,6 +161,9 @@ def side_record(name: str, layer: int | None, alpha: float, judge: KeywordJudge,
         # applied less (issue #87).
         "matched_budget": side_energy(vector, hidden),
         "applied_scale": applied_scale(vector),
+        # The width the record compares the two energies on, named as the precision the vector was stored at
+        # (issue #87, PR #105 review round 1).
+        "energy_tolerance": energy_tolerance(vector),
         "hook_normalize": normalize,
     }
 
@@ -490,7 +492,8 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
                            "vector_shape": None, "vector_rank": None, "vector_kind": kind,
                            "stored_rank": stored, "refusal_rows": rows_named,
                            "deflection_row_excluded": deflection, "matched_on": matched_on,
-                           "matched_budget": None, "applied_scale": None, "reason": reason}
+                           "matched_budget": None, "applied_scale": None, "energy_tolerance": None,
+                           "reason": reason}
             continue
         responses = generate(prompts, vector, row, alpha_value)
         sides[name] = side_record(name, row, alpha_value, judge, prompts, responses, scope=scope,

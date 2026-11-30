@@ -153,6 +153,18 @@ def applied_scale(vector: torch.Tensor | None) -> float | None:
     return float(vector) ** 2
 
 
+# The scale is stored at the vector's own precision, so the energy it reproduces matches the arm's only within
+# that precision. The record names the width it compares on, so a difference inside it is not called a control
+# that applied less (issue #87, PR #105 review round 1).
+STORAGE_PRECISION = {torch.bfloat16: 1e-2, torch.float16: 1e-3, torch.float32: 1e-6, torch.float64: 1e-12}
+
+
+def energy_tolerance(vector: torch.Tensor | None) -> float:
+    if vector is None:
+        return STORAGE_PRECISION[torch.float32]
+    return STORAGE_PRECISION.get(vector.dtype, STORAGE_PRECISION[torch.float32])
+
+
 def side_energy(vector: torch.Tensor | None, hidden: int | None = None) -> float | None:
     """The energy a side projects out, as the record names it (issue #87).
 
@@ -165,7 +177,10 @@ def side_energy(vector: torch.Tensor | None, hidden: int | None = None) -> float
     if scale is not None:
         return None if hidden is None else scale * hidden
     rows = vector if vector.dim() > 1 else vector.reshape(1, -1)
-    return sum(float(part.norm()) ** 2 for part in rows)
+    total = torch.zeros((), dtype=rows.dtype)
+    for part in rows:
+        total = total + part.norm() ** 2
+    return float(total)
 
 
 def stored_shape(direction: torch.Tensor, num_layers: int, rank: int | None = None,
@@ -263,9 +278,10 @@ def side_mismatch(base: dict[str, Any], side: dict[str, Any]) -> str:
         left_energy, right_energy = base.get("matched_budget"), side.get("matched_budget")
         if left_energy is not None and right_energy is not None:
             # The scale is stored at the vector's own precision, so the energy it reproduces is equal to the arm's
-            # within float32 rounding. A difference wider than that is a control that applied less.
-            tolerance = max(abs(left_energy), abs(right_energy)) * 1e-6
-            if abs(left_energy - right_energy) > tolerance:
+            # within that width. A difference wider than it is a control that applied less (issue #87, PR #105
+            # review round 1).
+            width = max(base.get("energy_tolerance") or 0.0, side.get("energy_tolerance") or 0.0)
+            if abs(left_energy - right_energy) > max(abs(left_energy), abs(right_energy)) * (width or 1e-6):
                 parts.append(f"the energy it was matched on ({right_energy} against {left_energy})")
     if not side.get("same_items") and base.get("prompt_n") and side.get("prompt_n") and \
             base["prompt_n"] != side["prompt_n"]:

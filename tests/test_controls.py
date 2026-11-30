@@ -314,15 +314,26 @@ def test_a_control_that_applies_less_energy_is_not_the_matched_comparison_it_nam
     assert pair["decidable"] is None and "the energy it was matched on" in pair["reason"]
     assert pair["left_budget"] == 2.0 and pair["right_budget"] == 1.0
     # The scale the record names is what the shrink was, so it stays next to the budget in the comparison.
-    from ablator.extract.controls import applied_scale, side_energy
+    from ablator.extract.controls import applied_scale, energy_tolerance, side_energy
     weak_vector = torch.tensor(0.5)
     assert round(applied_scale(weak_vector), 6) == 0.25
     assert round(side_energy(weak_vector, 4), 6) == 1.0
+    assert weak_vector.dtype == torch.float32 and energy_tolerance(weak_vector) == 1e-6
 
-    # The rounding the storage allows is not a mismatch: the scale is stored at the vector's own precision.
-    matched = dense(0.0, 25, matched_budget=2.0 + 1e-7, applied_scale=0.5, labels=labelled(0.0, 25))
-    claim = control_claim({"base": base, "arm": arm, "matched_dense": matched}, 3)
+    # The rounding the storage allows is not a mismatch, and the width it allows is the precision the vector was
+    # stored at, not float32. A bf16 scale reproduces the arm's energy within 1e-2 relative, not within 1e-6
+    # (issue #87, PR #105 review round 1).
+    bf16 = torch.tensor((2.0 / 4) ** 0.5, dtype=torch.bfloat16)
+    assert energy_tolerance(bf16) == 1e-2
+    stored = dense(0.0, 25, matched_budget=side_energy(bf16, 4), energy_tolerance=energy_tolerance(bf16),
+                   labels=labelled(0.0, 25))
+    assert abs(stored["matched_budget"] - 2.0) / 2.0 > 1e-6
+    claim = control_claim({"base": base, "arm": arm, "matched_dense": stored}, 3)
     assert "energy" not in claim["against_arm"]["matched_dense"].get("reason", "")
+
+    wider = dense(0.0, 25, matched_budget=2.0 - 0.05, energy_tolerance=1e-2, labels=labelled(0.0, 25))
+    claim = control_claim({"base": base, "arm": arm, "matched_dense": wider}, 3)
+    assert "the energy it was matched on" in claim["against_arm"]["matched_dense"].get("reason", "")
 
 
 def test_a_control_that_moves_the_other_way_does_not_explain_the_arm():
