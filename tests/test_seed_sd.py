@@ -171,8 +171,11 @@ def test_a_movement_has_to_clear_the_seed_side_too():
 def test_the_criterion_pass_names_the_side_it_was_read_against():
     """A pass is a decision too, so the record cannot report one as steadier than the seeds were shown to be
     (PR #103 review round 1). The distance from the criterion is read against the same sides as a movement."""
-    seed = seed_record([0.02, 0.20], "refusal_rate")
-    inside = decision_fields({"heldout_n": 200, "refusal_rate": 0.05}, 0.10, seed["values"],
+    proportions = [0.02, 0.20]
+    seed = seed_record(proportions, "refusal_rate")
+    # The values the record writes are in the unit the record declares (issue #87, PR #105 review round 5).
+    assert seed["units"] == "percentage points" and seed["values"] == [2.0, 20.0]
+    inside = decision_fields({"heldout_n": 200, "refusal_rate": 0.05}, 0.10, proportions,
                              seed["conditions"])
     assert inside["pass_at_point"] is True and inside["pass_at_conservative_end"] is True
     assert inside["pass_clears_seed"] is False
@@ -182,7 +185,7 @@ def test_the_criterion_pass_names_the_side_it_was_read_against():
     assert "inside the measured seed spread" in inside["pass_decided_by"]
 
     # The same pass at a distance outside the spread clears both sides, and the reason names both.
-    far = decision_fields({"heldout_n": 200, "refusal_rate": 0.05}, 0.25, seed["values"], seed["conditions"])
+    far = decision_fields({"heldout_n": 200, "refusal_rate": 0.05}, 0.25, proportions, seed["conditions"])
     assert far["pass_at_point"] is True and far["pass_clears_seed"] is True and far["pass_decided"] is True
     assert "the sampling side and the measured seed spread" in far["pass_decided_by"]
 
@@ -679,6 +682,10 @@ def test_the_control_comparison_requires_the_seed_side_too():
     assert random_read["seed_spread"]["status"] == "unmeasured"
     assert "named the arm-versus-base comparison" in random_read["seed_spread"]["reason"]
     assert "named the arm-versus-base comparison" in random_read["reason"]
+    # The seed values are written in the unit the record declares, so the same numbers read against another
+    # percentage point measurement without a 100-fold error (issue #87, PR #105 review round 5).
+    assert arm["seed_spread"]["units"] == "percentage points"
+    assert arm["seed_spread"]["values"] == [30.0, 10.0] and random_read["seed_spread"]["values"] == [30.0]
 
     # A movement outside the spread is called a difference, and the reason names both sides.
     sides = {"base": side(0.02, 1000), "arm": side(0.16, 1000), "random": side(0.03, 1000),

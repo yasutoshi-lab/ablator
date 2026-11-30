@@ -244,9 +244,12 @@ def seed_record(values: list[float], metric: str, conditions: dict[str, Any] | N
         # items it was scored on, so the record reads its spread in percentage points as well (PR #103 review
         # round 4).
         percent = metric.endswith(("_rate", "_acc", "rate"))
+    # The values are written in the unit the record declares, so a reader who compares them with another
+    # percentage point measurement does not get a 100-fold error (issue #87, PR #105 review round 5).
+    shown = [round(100.0 * v, 4) for v in values] if percent else [round(v, 6) for v in values]
     out = {"metric": metric, "status": "unmeasured", "n": len(values),
            "units": "percentage points" if percent else "the metric's own units", "seed_sd_pp": None,
-           "seed_sd": None, "reference_only": False, "values": [round(v, 6) for v in values],
+           "seed_sd": None, "reference_only": False, "values": shown,
            "conditions": conditions or {}}
     sd = sample_sd(values)
     if sd is None:
