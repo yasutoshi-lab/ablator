@@ -36,7 +36,8 @@ import math
 
 import torch
 
-from ..evaluate.noise import (EQUALITY_TOLERANCE_PP, conditions_mismatch, decision_floor, sample_mismatch)
+from ..evaluate.noise import (EQUALITY_TOLERANCE_PP, conditions_mismatch, decision_floor, sample_mismatch,
+                              seed_record)
 from ..evaluate.refusal import REFUSAL_LABELS
 from ..evaluate.stats import two_proportion_floor, wilson
 
@@ -348,7 +349,7 @@ def _compare(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: f
     """
     entry = {"left": left.get("name") or "the left side", "right": right.get("name") or "the right side",
              "joint_n": None, "joint_names": None, "movement_pp": None, "floor_pp": None,
-             "noise_floor_pp": None,
+             "noise_floor_pp": None, "seed_spread": None,
              "decision_floor_pp": None, "decidable": None, "basis": None, "underpowered": False}
     if left.get("matched_on") == "budget" or right.get("matched_on") == "budget":
         # The shape is the axis this comparison measures, so the record keeps the two sides' shapes apart from
@@ -418,7 +419,35 @@ def _compare(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: f
     entry["noise_floor_full_pp"] = noise.get("noise_floor_full_pp", noise.get("noise_floor_pp"))
     noise_floor = entry["noise_floor_full_pp"]
     entry["noise_floor_pp"] = round(noise_floor, 2) if noise_floor is not None else None
-    decision, which = decision_floor(floor, noise)
+    # The run-to-run side is the spread between the seeds of the same reading, not a wider item count (issue
+    # #73). A comparison reads it only when the run named the values that comparison produced at other seeds,
+    # and the movement this comparison produced is one of the readings the spread is measured on
+    # (issue #73, PR #103 review round 3). A spread written in the metric's own units cannot be read against a
+    # movement named in percentage points (PR #103 review round 1).
+    pool = (run or {}).get("seed_values")
+    if pool is not None:
+        if {left.get("name"), right.get("name")} == {BASE_SIDE, "arm"}:
+            # The pool names percentage-point movements, and `seed_record` reads its values as proportions, so
+            # the two are put on the same scale before the spread is measured (issue #73, PR #103 review round
+            # 3). The movement this comparison produced is one of the readings the spread is measured on.
+            entry["seed_spread"] = seed_record([v / 100.0 for v in pool] + [movement / 100.0],
+                                                "the arm's movement against the base",
+                                                (run or {}).get("seed_conditions") or {}, percent=True)
+        else:
+            # The pool names one comparison, so another comparison cannot read its spread as its own.
+            entry["seed_spread"] = {"status": "unmeasured", "n": len(pool), "units": "percentage points",
+                                    "seed_sd_pp": None, "reference_only": False,
+                                    "values": [round(v, 6) for v in pool],
+                                    "conditions": (run or {}).get("seed_conditions") or {},
+                                    "reason": "the pool named the arm-versus-base comparison, so this "
+                                              "comparison's seed side was not measured"}
+    else:
+        entry["seed_spread"] = None
+    entry["seed_sd_pp"] = (entry["seed_spread"] or {}).get("seed_sd_pp")
+    entry["seed_sd"] = (entry["seed_spread"] or {}).get("seed_sd")
+    seed_comparable = bool(entry["seed_spread"]) and entry["seed_spread"].get("status") == "measured" and (
+        entry["seed_spread"].get("units", "percentage points") == "percentage points")
+    decision, which = decision_floor(floor, noise, entry["seed_spread"])
     entry["decision_floor_full_pp"] = decision
     entry["decision_floor_pp"] = round(decision, 2) if decision is not None else None
     entry["floor_decided_by"] = which
@@ -433,11 +462,31 @@ def _compare(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: f
     # The sampling side decides at its boundary; the noise side has to be exceeded, since a movement equal to
     # the difference the harness produced on its own is that difference and not a measurement (issue #68,
     # PR #80 review round 2).
+    clears_seed = (not seed_comparable) or (
+        abs(movement) > (entry["seed_spread"].get("seed_sd_full_pp") or entry["seed_spread"].get("seed_sd_pp"))
+        + EQUALITY_TOLERANCE_PP)
     entry["decidable"] = bool(movement) and abs(movement) >= floor and (
-            noise.get("status") != "measured" or abs(movement) > noise_floor + EQUALITY_TOLERANCE_PP)
+            noise.get("status") != "measured" or abs(movement) > noise_floor + EQUALITY_TOLERANCE_PP) and (
+            clears_seed)
     entry["clears_floor"] = entry["decidable"]
     entry["reason"] = ("the movement clears the corrected floor" if entry["decidable"]
                        else "the movement is inside the corrected floor, so the sample cannot decide it")
+    if entry["seed_spread"] is not None:
+        if entry["seed_spread"].get("status") != "measured":
+            # An unmeasured side cannot be named as a side the movement cleared (issue #73, issue #50's shape).
+            entry["reason"] += "; " + (entry["seed_spread"].get("reason") or "the seed spread was not measured")
+        elif not seed_comparable:
+            entry["reason"] += (f"; the measured seed spread is in {entry['seed_spread'].get('units')}, so the "
+                                "record cannot read the movement against it")
+        else:
+            # A spread of two readings has no degrees of freedom, so the reason names it as a reference value
+            # rather than as the distribution the decision was read against (issue #73).
+            side = "the measured seed spread" + (
+                " (a reference value read on two runs)" if entry["seed_spread"].get("reference_only") else "")
+            if not clears_seed:
+                entry["reason"] += f", but not {side}"
+            elif entry["decidable"]:
+                entry["reason"] += f", and {side}"
     return entry
 
 

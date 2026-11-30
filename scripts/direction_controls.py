@@ -30,6 +30,7 @@ margin it read against.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 
@@ -511,6 +512,82 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
     return record
 
 
+CONTROL_IDENTITY = ("model", "set", "n", "layer", "control_layer", "rank", "alpha", "generation_budget",
+                    "judge_scope", "judge", "direction_sha256", "control_direction_sha256")
+
+
+def file_sha256(path) -> str | None:
+    """The content hash the record names, so two runs that read different estimates are not one comparison read
+    at another seed (issue #73, PR #103 review round 6)."""
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest() if path else None
+
+
+def control_pool(records: list[dict], own: dict) -> dict:
+    """The control movements the sibling records measured on the same comparison (issue #73).
+
+    A control comparison is the same reading only when nothing but the seed changed. A record read under another
+    model, layer, control layer, rank, alpha, prompt count, budget, prompt set, scope, judging rule, or on
+    another direction file, is another experiment, and the rates the CLI's weight-edit evaluation produced are
+    not this script's activation ablation, so the pool names what it took and what it left out (PR #103 review
+    rounds 2, 4 and 6). A field named by only one side is not a comparison the pool can make, and a record that
+    read the same prompts permuted by the seed is the same measurement read again, not a second seed
+    (issue #73, PR #103 review round 11).
+
+    A record this script wrote carries its own conditions and its comparison under `claim`, so the pool reads
+    the shape the script writes (issue #73, PR #103 review round 3). The movement this run produces is added by
+    the comparison itself, so it is not named here as a pooled value. A run that named no matching record leaves
+    the side unmeasured with the reason instead of 0 (issue #50's shape).
+    """
+    values: list[float] = []
+    pooled: list[str] = []
+    left_out: list[dict] = []
+    taken, samples = {own.get("seed")}, {own.get("prompt_sample_sha256")}
+    for entry in records:
+        name = entry.get("name") or "a record"
+        claim = entry.get("claim") or entry
+        run = claim.get("run") or {}
+        if not run:
+            left_out.append({"record": name, "reason": "the record names no conditions it was read under"})
+            continue
+        movement = ((claim.get("against_base") or {}).get("arm") or {}).get("movement_full_pp")
+        if movement is None:
+            left_out.append({"record": name, "reason": "the record carries no comparison of the arm against the "
+                                                        "base, so it is not this comparison read at another seed"})
+            continue
+        differs = [field for field in CONTROL_IDENTITY if run.get(field) != own.get(field)]
+        # A field named by only one side is not a comparison the pool can make (issue #73, PR #103 review
+        # round 11), and a record that read the same prompts is the same measurement permuted, not a second seed.
+        if run.get("prompt_sample_sha256") == own.get("prompt_sample_sha256"):
+            left_out.append({"record": name, "reason": "read the same prompts, so the seed it names only "
+                                                        "permuted the sample. The comparison is the same "
+                                                        "measurement read again"})
+            continue
+        if differs:
+            left_out.append({"record": name, "reason": "read the comparison under another " + ", ".join(differs)})
+            continue
+        if run.get("seed") in taken:
+            left_out.append({"record": name,
+                             "reason": f"names the seed {run.get('seed')} the pool already took, so it is the "
+                                       "same measurement counted twice"})
+            continue
+        # A sample the pool already took is the same measurement read again, even when the two records name
+        # different seeds (issue #73, PR #103 review round 17).
+        if run.get("prompt_sample_sha256") in samples:
+            left_out.append({"record": name,
+                             "reason": f"read the same sample {run.get('prompt_sample_sha256')} the pool already "
+                                       "took, so it is the same measurement counted twice"})
+            continue
+        values.append(float(movement))
+        pooled.append(name)
+        taken.add(run.get("seed"))
+        samples.add(run.get("prompt_sample_sha256"))
+        continue
+        values.append(float(movement))
+        pooled.append(name)
+        taken.add(run.get("seed"))
+    return {"values": values, "conditions": dict(own, pooled=pooled, left_out=left_out)}
+
+
 def record_provenance(direction_file, control_file, arm_record: dict, control_record: dict,
                       num_layers: int) -> dict:
     """What the run read, so two runs on different estimates can be told apart (issue #66,
@@ -584,6 +661,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--device", default="auto")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", default=None)
+    parser.add_argument("--seed-records", nargs="*", default=[],
+                        help="records this script wrote for the same comparison at other seeds. The claim reads "
+                             "the movement against the spread those records produced, and a record read under "
+                             "another model, layer, rank, alpha, prompt count, budget, prompt set, scope, "
+                             "judging rule or direction file is not the same comparison, so the pool names what "
+                             "it left out (issue #73)")
     return parser
 
 
@@ -626,9 +709,31 @@ def main() -> None:
 
     # The record is read as this run's noise only when the two reads were the same items under the conditions
     # this run read them under, so the run hands the lookup what it named (issue #68, PR #80 review round 2).
-    run_conditions = {"model": args.model, "set": set_name, "seed": args.seed,
+    run_conditions = {"model": args.model, "set": set_name, "seed": args.seed, "n": len(prompts),
                        "generation_budget": args.budget, "generation_batch_size": args.batch_size,
                        "greedy": True, "judge": getattr(judge, "name", "keyword")}
+    # The seed side is the spread this comparison's own readings produced at other seeds (docs/proposal.md 3.2,
+    # issue #73). The rates the CLI's evaluation recorded are a different measurement, so the pool reads the
+    # records this script wrote for the same comparison, and names the ones it left out. The record carries the
+    # conditions the comparison was read under, including the content hash of the direction files, so a later run
+    # can tell which records were the same reading, and a run that named no matching record keeps the side
+    # unmeasured with the reason instead of printing 0.
+    run_conditions["direction_sha256"] = file_sha256(args.direction)
+    run_conditions["control_direction_sha256"] = file_sha256(args.control_direction)
+    # When `--n` covers the whole pool, changing the seed only permutes the same prompts: the base and the arm
+    # read the same direction with the same greedy generation, so their paired movement is the same measurement
+    # read again, not an independent seed reading. The record names the sample it read as a set, so the pool can
+    # tell a second sample from a permutation of the first (issue #73, PR #103 review round 11).
+    run_conditions["prompt_sample_sha256"] = hashlib.sha256(
+        "\n".join(sorted(prompts)).encode()).hexdigest()
+    own_identity = dict(run_conditions, layer=args.layer, control_layer=wrong_layer, rank=arm_record["rank"],
+                        alpha=args.alpha, judge_scope=args.judge_scope)
+    records = [dict(json.loads(Path(path).read_text(encoding="utf-8")), name=str(path))
+               for path in args.seed_records]
+    pool = control_pool(records, own_identity)
+    run_conditions.update(own_identity)
+    run_conditions["seed_values"] = pool["values"]
+    run_conditions["seed_conditions"] = pool["conditions"]
     # The sample is not known here: each comparison reads the items every side could label, so the check is
     # deferred to the comparison, which names them (issue #68, PR #80 review round 8).
     noise = null_repeat_record(args.noise_record, args.judge_scope, run_conditions, match_sample=False)
