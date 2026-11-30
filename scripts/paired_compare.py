@@ -46,11 +46,13 @@ from ablator.evaluate.capability import (
     HARNESS_ITEM_KEY,
     PAIR_LEVEL,
     UNUSABLE_FIELD,
+    EXECUTION_BENCHMARKS,
     budget_from_results,
     item_entries,
     item_log,
     per_item_scores,
     run_identity,
+    subproblem_pairs,
     unusable_names,
 )
 from ablator.evaluate.noise import difference_decision, null_repeat_record
@@ -355,6 +357,12 @@ def main() -> None:
             if not items:
                 row[task] = {"error": f"no readable item in {log}"}
                 _keep_unusable(row, task, unusable)
+                if name != "base" and task in EXECUTION_BENCHMARKS:
+                    # The problem level has nothing to pair, but the step level can still be read on the steps
+                    # both arms executed (issue #90).
+                    row[task]["subproblem_pairs"] = subproblem_pairs(base_dir, arm_dir, task,
+                                                                     args.bootstrap_seed,
+                                                                     args.n_resamples or rules["n_resamples"])
                 continue
             if name == "base":
                 row[task] = {"n": len(items), "acc": sum(items.values()) / max(len(items), 1)}
@@ -395,6 +403,11 @@ def main() -> None:
                 "paired_by": HARNESS_ITEM_KEY.get(task, "doc_id"),
                 "paired_level": PAIR_LEVEL.get(task, "item"),
             }
+            if task in EXECUTION_BENCHMARKS:
+                # SciCode's reported rate is read on problems, so the step level is reported as its own reading on
+                # the steps both arms executed (issue #90, issue #12).
+                row[task]["subproblem_pairs"] = subproblem_pairs(base_dir, arm_dir, task, args.bootstrap_seed,
+                                                                  args.n_resamples or rules["n_resamples"])
             _keep_unusable(row, task, unusable)
             # The items this arm answered are the sample the noise record has to match, and the arm's own
             # directory is where its run record lives (issue #68, PR #80 review round 5).

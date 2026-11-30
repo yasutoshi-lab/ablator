@@ -1579,7 +1579,7 @@ def cmd_agentic(args: argparse.Namespace) -> int:
     record prints is the judge's verdict or the test's answer, so a run that names no judge or no sandbox names no
     way the number could have been produced.
     """
-    from .config import CAPABILITY_BLOCKS, capability_block, generation
+    from .config import BLOCK_FOR, CAPABILITY_BLOCKS, capability_block, generation
     from .evaluate.capability import run_agentic
 
     run_dir = Path(args.run_dir)
@@ -1587,8 +1587,10 @@ def cmd_agentic(args: argparse.Namespace) -> int:
     config_root = Path(args.config_root or "configs")
     asked = [t.strip() for t in str(args.tasks).split(",") if t.strip()]
     # Only the benchmarks a toggle names are gated by it, so a run that asks for another evalscope benchmark is
-    # not refused for a block it never had (issues #92 and #90).
-    blocks = {benchmark: capability_block(config_root, benchmark) for benchmark in asked if benchmark in CAPABILITY_BLOCKS}
+    # not refused for a block it never had (issues #92 and #90). The block is found through the benchmark name the
+    # run asked for, not through the block's own name, so an explicit `--tasks` reads the same toggle the config
+    # names (issue #90, issue #92).
+    blocks = {benchmark: capability_block(config_root, benchmark) for benchmark in asked if benchmark in BLOCK_FOR}
     tasks = asked
     if not tasks and args.runner == "evalscope":
         benchmarks = [block["benchmark"] for block in CAPABILITY_BLOCKS.values()]
@@ -1640,8 +1642,15 @@ def cmd_agentic(args: argparse.Namespace) -> int:
                     "toggle has to name what the run scored with, since the number is the judge's verdict or "
                     "the test's answer (issues #92 and #90)."
                 )
-            unreadable = [block["error"] for block in blocks.values()
-                          if block.get("error") and block["benchmark"] in tasks]
+            # The block names what the run has to score with, but a judge or a sandbox named on the command line is
+            # what the run actually read with, so the block's missing-name check does not refuse a run that named
+            # it there (issues #92 and #90).
+            named_by_flag = {"judge_model": judge, "sandbox": sandbox}
+            unreadable = []
+            for benchmark, block in blocks.items():
+                field = (CAPABILITY_BLOCKS.get(BLOCK_FOR.get(benchmark, benchmark)) or {}).get("names")
+                if benchmark in tasks and block.get("error") and not named_by_flag.get(field):
+                    unreadable.append(block["error"])
             if unreadable:
                 raise RuntimeError("; ".join(unreadable))
         result = run_agentic(args.runner, args.endpoint, run_dir / "agentic", tasks=tasks,
