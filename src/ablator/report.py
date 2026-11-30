@@ -29,9 +29,13 @@ SEED_MARK = "-seed"
 # The held-out set is taken from the harmful pool the run extracted from, so two runs that read the default
 # seed-split set from different source pools are different populations, not the same measurement read at
 # another seed (issue #73, PR #103 review round 14).
-POOL_FIELDS = ("model", "config", "resolved_revision", "generation_budget", "judge_scope", "heldout_pool",
-              "harmful_pool", "judged_n", "rank", "norm_mode", "kernel", "alpha_max", "objective", "kl_budget",
+POOL_FIELDS = ("model", "config", "resolved_revision", "generation_budget", "judge_scope", "harmful_pool",
+              "judged_n", "rank", "norm_mode", "kernel", "alpha_max", "objective", "kl_budget",
               "refusal_target", "energy_budget")
+# The prompt set a metric was measured on is the set that names it, not the held-out pool of the run: the
+# over-refusal rate is read on the benign set, chosen independently of the harmful pool
+# (issue #73, PR #103 review round 15).
+SET_FIELD_BY_KEY = {"overrefusal": "benign_set"}
 
 
 def _experiment(name: str) -> str:
@@ -90,6 +94,7 @@ def _seed_read(run_dir: Path, key: str, metric_key: str, arm: str | None = None)
         "generation_budget": conditions.get("generation_budget"), "judge_scope": conditions.get("scope"),
         "heldout_pool": (manifest.get("contrast_set") or {}).get("heldout_pool"),
         "harmful_pool": (manifest.get("contrast_set") or {}).get("harmful_pool"),
+        "benign_set": data.get("benign_set"),
         "judged_n": conditions.get("judged_n") or conditions.get("heldout_n"),
         "rank": edit.get("rank"), "norm_mode": edit.get("norm_mode"), "kernel": edit.get("kernel"),
         "alpha_max": edit.get("alpha_max"), "objective": edit.get("objective"),
@@ -171,12 +176,16 @@ def seed_pool(run_dir: Path, key: str, metric_key: str, arm: str | None = None) 
             left_out.append({"run": sibling.name, "reason": "belongs to another sweep"})
             continue
         differs = _pool_differs(own, conditions)
-        # The default held-out pool is split by the seed, so the runs of one sweep land on different prompt
-        # sets. The split is part of the sweep, not a different experiment, so the pool compares the named pool
-        # and reads the seed-dependent set as the same measurement. A run that names a fixed pool has to be read
-        # on that same set (issue #73, PR #103 review round 6).
-        if own.get("heldout_pool") is not None and conditions.get("prompt_set_id") != own.get("prompt_set_id"):
-            differs.append("prompt_set_id")
+        # The set the metric was measured on is compared when the record names it. The default held-out pool is
+        # split by the seed, so the runs of one sweep land on different prompt sets, and that split is part of
+        # the sweep: a run that names no set cannot be called a different experiment by its id alone. A run that
+        # names a fixed set has to be read on that same set (issue #73, PR #103 review rounds 6 and 15).
+        set_field = SET_FIELD_BY_KEY.get(key, "heldout_pool")
+        if own.get(set_field) is not None:
+            if conditions.get(set_field) is None or conditions.get(set_field) != own.get(set_field):
+                differs.append(set_field)
+            if conditions.get("prompt_set_id") != own.get("prompt_set_id"):
+                differs.append("prompt_set_id")
         if differs:
             named = [field for field in differs if own.get(field) is not None and conditions.get(field) is not None]
             one_side = [field for field in differs if own.get(field) is None or conditions.get(field) is None]

@@ -1242,7 +1242,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
     if "overrefusal" not in skip:
         over = overrefusal_rate_full(edited_model, tokenizer, benign, judge, max_new_tokens=args.max_new_tokens)
         base_over = overrefusal_rate_full(base_model, tokenizer, benign, judge, max_new_tokens=args.max_new_tokens)
+        from .heal import prompt_set_id
+        # The benign set is chosen on its own, independently of the harmful held-out pool, so the over-refusal
+        # number is attributable to the set this run read. Without the identity in its own section, two runs of
+        # the same size from different sets read as one measurement (issue #73, PR #103 review round 15).
         results["overrefusal"] = {
+            "benign_set": args.benign_set, "prompt_set_id": prompt_set_id(benign.prompts),
             "edited": {k: v for k, v in over.items() if k != "responses"},
             "base": {k: v for k, v in base_over.items() if k != "responses"},
         }

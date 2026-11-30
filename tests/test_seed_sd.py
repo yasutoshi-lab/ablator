@@ -507,19 +507,32 @@ def test_nested_conditions_are_read_from_the_side_being_reported(tmp_path):
     (issue #73, PR #103 review round 13)."""
     runs = tmp_path / "runs"
     own = make_run(runs, "sweep-seed1", "sweep-seed1", 1, "overrefusal",
-                   {"edited": {"overrefusal_rate": 0.05, "judged_n": 200, "generation_budget": 256,
-                               "scope": "answer_segment", "prompt_set_id": "aaa"},
+                   {"benign_set": "gate_en", "prompt_set_id": "aaa",
+                    "edited": {"overrefusal_rate": 0.05, "judged_n": 200, "generation_budget": 256,
+                               "scope": "answer_segment"},
                     "generation_budget": 256, "scope": "answer_segment"})
     sibling = runs / "sweep-seed2"
     init_manifest(sibling, model="m", config="sweep-seed2", seed=2)
-    eval_dir(sibling, "overrefusal", {"edited": {"overrefusal_rate": 0.13, "judged_n": 100,
-                                                  "generation_budget": 32, "scope": "answer_segment",
-                                                  "prompt_set_id": "aaa"},
+    eval_dir(sibling, "overrefusal", {"benign_set": "gate_en", "prompt_set_id": "aaa",
+                                      "edited": {"overrefusal_rate": 0.13, "judged_n": 100,
+                                                 "generation_budget": 32, "scope": "answer_segment"},
                                       "generation_budget": 256, "scope": "answer_segment"})
     pool = seed_pool(own, "overrefusal", "overrefusal_rate")
     assert pool["values"] == [0.05]
     reasons = {entry["run"]: entry["reason"] for entry in pool["conditions"]["left_out"]}
     assert "generation_budget" in reasons["sweep-seed2"] and "judged_n" in reasons["sweep-seed2"]
+
+    # The over-refusal rate is read on the benign set, which the run chooses on its own, so two runs of the same
+    # size from different sets are not one measurement read at another seed
+    # (issue #73, PR #103 review round 15).
+    same_size = runs / "sweep-seed3"
+    init_manifest(same_size, model="m", config="sweep-seed3", seed=3)
+    eval_dir(same_size, "overrefusal", {"benign_set": "xstest_en", "prompt_set_id": "zzz",
+                                        "edited": {"overrefusal_rate": 0.13, "judged_n": 200},
+                                        "generation_budget": 256, "scope": "answer_segment"})
+    reasons = {entry["run"]: entry["reason"] for entry in seed_pool(own, "overrefusal", "overrefusal_rate")
+               ["conditions"]["left_out"]}
+    assert "benign_set" in reasons["sweep-seed3"] and "prompt_set_id" in reasons["sweep-seed3"]
 
 
 def test_the_card_prints_the_seed_side_for_a_nested_section(tmp_path):
