@@ -417,7 +417,7 @@ def test_a_repeated_arm_is_read_from_the_same_edit_by_the_report_and_the_attribu
 def test_an_export_produced_artifact_is_not_read_as_a_later_arm_s_measurement(tmp_path):
     """`export` writes the artifact from the edit block it reads. When arm B is edited after that without saving,
     the evaluation still loads arm A's artifact, so the rate cannot be attributed to arm B (issue #70, review
-    round 10)."""
+    round 10). The export event named no reproduction, so the producer check names arm A first."""
     run_dir = tmp_path / "run"
     manifest = init_manifest(run_dir, model="tiny", config="default")
     update(manifest, edit={"arm": "B", "op": "removal"})
@@ -610,7 +610,7 @@ def test_an_export_that_did_not_reproduce_the_recorded_edit_is_not_that_edit(tmp
 
     kinds = claim_types(load(run_dir), "ours", load_eval_results(run_dir))
     assert kinds["necessity"]["status"] == "unmeasured"
-    assert "applied the whole stored direction" in kinds["necessity"]["reason"]
+    assert "does not establish that the rank and the stages it applied" in kinds["necessity"]["reason"]
 
 
 def test_an_export_that_reproduced_the_recorded_edit_is_attributable(tmp_path):
@@ -647,7 +647,7 @@ def test_a_legacy_export_event_that_cannot_say_what_it_applied_is_unattributable
 
     kinds = claim_types(load(run_dir), "ours", load_eval_results(run_dir))
     assert kinds["necessity"]["status"] == "unmeasured"
-    assert "does not say whether it reproduced the edit" in kinds["necessity"]["reason"]
+    assert "does not establish that the rank and the stages it applied" in kinds["necessity"]["reason"]
 
 
 def test_a_one_dimensional_direction_counts_as_one_row(tmp_path):
@@ -666,3 +666,22 @@ def test_a_one_dimensional_direction_counts_as_one_row(tmp_path):
 
     kinds = claim_types(load(run_dir), "ours", load_eval_results(run_dir))
     assert kinds["necessity"]["status"] == "measured"
+
+
+def test_an_established_export_from_another_arm_is_read_as_that_arm(tmp_path):
+    """The export event established what it applied, so the reading is attributed through the producer: an
+    artifact arm A produced is not arm B's measurement (issue #70, PR #95 review round 6)."""
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="tiny", config="default")
+    update(manifest, edit={"arm": "B", "op": "removal"})
+    _event(manifest, "edit", "2026-11-30T00:00:00+00:00", arm="A", op="removal")
+    _event(manifest, "export", "2026-11-30T00:05:00+00:00", arm="A", path="artifacts", sizes={}, empty=[],
+           missing=[], reproduced_recorded_edit=True, applied_rows=4)
+    _event(manifest, "edit", "2026-11-30T00:10:00+00:00", arm="B", op="removal")
+    _eval(manifest, run_dir, arm="B", time="2026-11-30T00:20:00+00:00", source="artifact",
+          writer_position=4, artifact_arm="A")
+    write(run_dir, manifest)
+
+    kinds = claim_types(load(run_dir), "B", load_eval_results(run_dir))
+    assert kinds["necessity"]["status"] == "unmeasured"
+    assert "read the weights arm `A` had produced" in kinds["necessity"]["reason"]

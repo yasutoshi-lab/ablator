@@ -210,29 +210,17 @@ def _behavioural_reading(manifest: dict, evals: dict, arm_name: str | None,
     # The order the events were appended is what the reading uses: a manifest time has second precision, so an
     # event appended after the evaluation can carry the same time as it (issue #70, review round 11).
     reported = _edit_event(manifest, arm_name, named)
-    weights_arm, loaded_edit = None, None
+    weights_arm, loaded_edit, artifact_event = None, None, None
     if source == "artifact" or (source is None and artifacts_before):
         # A record written before the source was recorded cannot say which source the call read. The evaluator
         # loads an artifact when one exists, so the preceding save or export history is the reading (issue #70,
         # PR #95 review round 3).
         if artifacts_before:
-            artifact = artifacts_before[-1]
+            artifact_event = artifact = artifacts_before[-1]
             producing = [event for event in edits_before if events.index(event) < events.index(artifact)]
             loaded_edit = producing[-1] if producing else None
             weights_arm = (artifact.get("details") or {}).get("arm") or (
                 (loaded_edit.get("details") or {}).get("arm") if loaded_edit else None)
-            # An export applies the whole stored direction in one pass. When it did not reproduce the rank or the
-            # stage the report describes, its artifact is not that edit's weights, and the rate read from it cannot
-            # be attributed to the edit (issue #70, PR #95 review round 4).
-            if artifact.get("event") == "export":
-                flag = (artifact.get("details") or {}).get("reproduced_recorded_edit")
-                reported_rows = (reported.get("details") or {}).get("energy_at_choice_rows") if reported else None
-                if flag is False:
-                    return None, ("the export applied the whole stored direction instead of the rank or the stage "
-                                  "the report describes, so its artifact is not that edit's weights")
-                if flag is None and reported_rows is not None:
-                    return None, ("the export event does not say whether it reproduced the edit the report "
-                                  "describes, so its artifact cannot be read as that edit's weights")
         else:
             # An artifact restored or copied into a run carries no event that produced it. The writer's record
             # names the producer when it could see one; without that the rate cannot be attributed to an edit
@@ -254,6 +242,13 @@ def _behavioural_reading(manifest: dict, evals: dict, arm_name: str | None,
     if weights_arm is not None and arm_name is not None and weights_arm != arm_name:
         return None, (f"the evaluation read the weights arm `{weights_arm}` had produced, so the rate cannot be "
                       f"attributed to arm `{arm_name}`")
+    # The export applies the whole stored direction in one pass, so its artifact is that edit's weights only when
+    # the event established that what it applied was the rank and the stages the report describes (issue #70, PR
+    # #95 review rounds 4 and 6). An event that cannot say so leaves the reading unattributed.
+    if artifact_event is not None and artifact_event.get("event") == "export" and \
+            (artifact_event.get("details") or {}).get("reproduced_recorded_edit") is not True:
+        return None, ("the export event does not establish that the rank and the stages it applied were the edit "
+                      "the report describes, so its artifact cannot be read as that edit's weights")
     # The card reports one edit's settings and operation, so the rate has to come from that same edit. A later
     # edit of the same arm, or an artifact an earlier edit produced, is a different measurement (issue #70,
     # review rounds 10 and 11).
