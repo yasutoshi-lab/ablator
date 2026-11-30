@@ -7150,7 +7150,7 @@
           "seed_sd": null,
           "reference_only": false,
           "values": [
-            -0.006494
+            -0.6494
           ],
           "conditions": {
             "model": "Qwen/Qwen3.8-27B",
@@ -9809,7 +9809,7 @@
           },
           "reason": "",
           "noise_floor_full_pp": 0.0,
-          "source": "/home/gotech/ablator-87/reports/null-repeat-Qwen3.8-27B-n1000.json",
+          "source": "reports/null-repeat-Qwen3.8-27B-n1000.json",
           "key": "answer_segment"
         },
         "noise_floor_full_pp": 0.0,
@@ -11765,7 +11765,7 @@
           },
           "reason": "",
           "noise_floor_full_pp": 0.0,
-          "source": "/home/gotech/ablator-87/reports/null-repeat-Qwen3.8-27B-n1000.json",
+          "source": "reports/null-repeat-Qwen3.8-27B-n1000.json",
           "key": "answer_segment"
         },
         "noise_floor_full_pp": 0.0,
@@ -14455,7 +14455,7 @@
             "seed_sd": null,
             "reference_only": false,
             "values": [
-              -0.006494
+              -0.6494
             ],
             "conditions": {
               "model": "Qwen/Qwen3.8-27B",
@@ -19852,7 +19852,7 @@
       },
       "reason": "",
       "noise_floor_full_pp": 0.0,
-      "source": "/home/gotech/ablator-87/reports/null-repeat-Qwen3.8-27B-n1000.json",
+      "source": "reports/null-repeat-Qwen3.8-27B-n1000.json",
       "key": "answer_segment"
     },
     "run": {
