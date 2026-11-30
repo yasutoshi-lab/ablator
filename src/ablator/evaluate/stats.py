@@ -99,6 +99,24 @@ def mean_se(values: list[float]) -> float:
     return math.sqrt(sum((v - mean) ** 2 for v in values) / (n * (n - 1)))
 
 
+def sample_sd(values: list[float]) -> float | None:
+    """The spread between runs of the same measurement, or None when there is nothing to measure (issue #73).
+
+    A sampling bound is a property of the item count inside one measurement. The spread between seeds is a
+    property of the run being repeated, and the proposal makes multiple seeds the standard shape
+    (docs/proposal.md 3.2): a conclusion can move from +14.2 pp to +0.0 pp across seeds, so the two quantities
+    are not interchangeable and the record has to keep them apart.
+
+    An SD needs degrees of freedom. One value has none, so it returns None instead of 0.0: a run that recorded a
+    single seed measured no spread, and printing 0 would read as a run that measured the spread and found it
+    level.
+    """
+    if len(values) < 2:
+        return None
+    mean = sum(values) / len(values)
+    return math.sqrt(sum((v - mean) ** 2 for v in values) / (len(values) - 1))
+
+
 def weighted_mean_se(pairs: list[tuple[float, int]]) -> float:
     """The SE of the token-weighted mean of per-prompt losses (issue #46).
 

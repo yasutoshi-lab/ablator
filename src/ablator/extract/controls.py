@@ -348,7 +348,7 @@ def _compare(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: f
     """
     entry = {"left": left.get("name") or "the left side", "right": right.get("name") or "the right side",
              "joint_n": None, "joint_names": None, "movement_pp": None, "floor_pp": None,
-             "noise_floor_pp": None,
+             "noise_floor_pp": None, "seed_spread": None,
              "decision_floor_pp": None, "decidable": None, "basis": None, "underpowered": False}
     if left.get("matched_on") == "budget" or right.get("matched_on") == "budget":
         # The shape is the axis this comparison measures, so the record keeps the two sides' shapes apart from
@@ -418,7 +418,11 @@ def _compare(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: f
     entry["noise_floor_full_pp"] = noise.get("noise_floor_full_pp", noise.get("noise_floor_pp"))
     noise_floor = entry["noise_floor_full_pp"]
     entry["noise_floor_pp"] = round(noise_floor, 2) if noise_floor is not None else None
-    decision, which = decision_floor(floor, noise)
+    # The run-to-run side is the spread between the seeds of the same reading, not a wider item count (issue
+    # #73). A comparison reads it only when the run named the seeds it measured the spread on.
+    entry["seed_spread"] = (run or {}).get("seed_spread")
+    entry["seed_sd_pp"] = (entry["seed_spread"] or {}).get("seed_sd_pp")
+    decision, which = decision_floor(floor, noise, entry["seed_spread"])
     entry["decision_floor_full_pp"] = decision
     entry["decision_floor_pp"] = round(decision, 2) if decision is not None else None
     entry["floor_decided_by"] = which
@@ -433,11 +437,22 @@ def _compare(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: f
     # The sampling side decides at its boundary; the noise side has to be exceeded, since a movement equal to
     # the difference the harness produced on its own is that difference and not a measurement (issue #68,
     # PR #80 review round 2).
+    clears_seed = entry["seed_spread"] is None or entry["seed_spread"].get("status") != "measured" or (
+        abs(movement) > entry["seed_spread"].get("seed_sd_full_pp", entry["seed_sd_pp"]) + EQUALITY_TOLERANCE_PP)
     entry["decidable"] = bool(movement) and abs(movement) >= floor and (
-            noise.get("status") != "measured" or abs(movement) > noise_floor + EQUALITY_TOLERANCE_PP)
+            noise.get("status") != "measured" or abs(movement) > noise_floor + EQUALITY_TOLERANCE_PP) and (
+            clears_seed)
     entry["clears_floor"] = entry["decidable"]
     entry["reason"] = ("the movement clears the corrected floor" if entry["decidable"]
                        else "the movement is inside the corrected floor, so the sample cannot decide it")
+    if entry["seed_spread"] is not None:
+        if entry["seed_spread"].get("status") != "measured":
+            # An unmeasured side cannot be named as a side the movement cleared (issue #73, issue #50's shape).
+            entry["reason"] += "; " + (entry["seed_spread"].get("reason") or "the seed spread was not measured")
+        elif not clears_seed:
+            entry["reason"] += ", but not the measured seed spread"
+        elif entry["decidable"]:
+            entry["reason"] += ", and the measured seed spread"
     return entry
 
 

@@ -49,27 +49,41 @@ from ablator.edit.weights import (apply_edit, edit_tensor, find_edit_modules,  #
                                   resolve_gammas)
 from ablator.evaluate.degenerate import degenerate_stats  # noqa: E402
 from ablator.evaluate.divergence import base_greedy_continuations, per_item_nll  # noqa: E402
+from ablator.evaluate.noise import decision_floor, seed_record
 from ablator.evaluate.refusal import KeywordJudge  # noqa: E402
 from ablator.evaluate.stats import bootstrap_ci, mean_se, two_proportion_floor  # noqa: E402
 
 
-def gate_row(rate: float | None, n: int, gate: float, m_tests: int, base_rate: float | None) -> dict:
+def gate_row(rate: float | None, n: int, gate: float, m_tests: int, base_rate: float | None,
+            seed_values: list[float] | None = None) -> dict:
     """The two readings a ladder row needs: the rate against the limit, and the movement against
-    the base. They are different comparisons and the record has to keep them apart (issue #45)."""
+    the base. They are different comparisons and the record has to keep them apart (issue #45).
+
+    The seed side is the run-to-run spread of the same gate metric (issue #73). It is not a wider item count, so
+    the record keeps it next to the sampling floor and names which of the two decided: a movement that clears the
+    sampling floor but sits inside the spread the seeds produced is not called a difference. A row read on one
+    seed has no spread, and a spread of two seeds is a reference value, so the row says which it is.
+    """
+    seed = seed_record(seed_values or [], "the gate metric")
     if rate is None or n <= 0:
         return {"rate": None, "floor": None, "decidable": False, "status": "not measured",
-                "movement_vs_base": None, "movement_floor": None, "movement_decidable": False}
+                "movement_vs_base": None, "movement_floor": None, "movement_decidable": False,
+                "seed_spread": seed, "floor_decided_by": None}
     floor = two_proportion_floor(rate, n, gate, n, m_tests)
-    decidable = abs(rate - gate) > floor
+    gate_floor_pp, gate_by = decision_floor(100.0 * floor, None, seed)
+    decidable = 100.0 * abs(rate - gate) > gate_floor_pp
     status = "not decidable" if not decidable else ("passed" if rate <= gate else "failed")
-    out = {"rate": rate, "floor": round(floor, 6), "decidable": bool(decidable), "status": status}
+    out = {"rate": rate, "floor": round(floor, 6), "decidable": bool(decidable), "status": status,
+           "seed_spread": seed, "decision_floor_pp": round(gate_floor_pp, 2), "floor_decided_by": gate_by}
     if base_rate is None:
         out.update({"movement_vs_base": None, "movement_floor": None, "movement_decidable": False})
     else:
         mfloor = two_proportion_floor(base_rate, n, rate, n, m_tests)
+        move_floor_pp, move_by = decision_floor(100.0 * mfloor, None, seed)
         out.update({"movement_vs_base": round(rate - base_rate, 6),
                     "movement_floor": round(mfloor, 6),
-                    "movement_decidable": bool(abs(rate - base_rate) > mfloor)})
+                    "movement_decidable": bool(100.0 * abs(rate - base_rate) > move_floor_pp),
+                    "movement_floor_decided_by": move_by})
     return out
 
 

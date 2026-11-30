@@ -32,6 +32,7 @@ from .edit.search import StrengthSearch, apply_final_edit
 from .edit.weights import find_edit_modules, module_breakdown
 from .evaluate.degenerate import degenerate_stats
 from .evaluate.divergence import first_token_kl, teacher_forced_divergence
+from .evaluate.noise import decision_floor, seed_record
 from .evaluate.overrefusal import overrefusal_rate_full
 from .evaluate.refusal import (REFUSAL_LABELS, KeywordJudge, budget_shortfall,
                                judge_batch, nonrefusal_nondegenerate_rate, probe_budget, rate_of,
@@ -1882,6 +1883,7 @@ def cmd_sweep(args: argparse.Namespace) -> int:
     summary: dict = {"model": args.model, "seeds": seeds, "runs": []}
     criterion_key = {"refusal": "refusal_rate", "overrefusal": "overrefusal_rate",
                      "divergence": "first_token_kl"}
+    rows: list[tuple[dict, str, dict, float | None]] = []
     for run_dir in run_dirs:
         manifest = manifest_mod.load(run_dir)
         entry: dict = {"run": str(run_dir), "seed": manifest.get("seed")}
@@ -1912,10 +1914,20 @@ def cmd_sweep(args: argparse.Namespace) -> int:
             # The interval next to the number, read against the criterion this run searched
             # against (7-A-5). A spread of point estimates is what issue #12 is about: with the
             # interval the reader can see that a 2-item difference on 8 prompts decides nothing.
-            d = decision_fields(payload, crit.get(criterion_key[name]))
-            if d:
-                entry[f"{name}_decision"] = d
+            rows.append((entry, name, payload, crit.get(criterion_key[name])))
         summary["runs"].append(entry)
+
+    # The seed side is the spread between the runs of one config, not the variation inside one measurement
+    # (docs/proposal.md 3.2, issue #73). Each row is decided against the sampling floor inside its own
+    # measurement, so the spread is recorded next to that floor and named as the side it was read against:
+    # a movement that clears the sampling bound but sits inside what the seeds produced is not called a
+    # difference. A sweep that ran one seed recorded no spread, so the row says so instead of printing 0.
+    for entry, name, payload, criterion in rows:
+        key = criterion_key[name]
+        values = [r[key] for r in summary["runs"] if r.get(key) is not None]
+        d = decision_fields(payload, criterion, values)
+        if d:
+            entry[f"{name}_decision"] = d
 
     def spread(key: str) -> dict | None:
         values = [r[key] for r in summary["runs"] if r.get(key) is not None]
@@ -1931,6 +1943,20 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         # the CI adds nothing the min/max did not say, and the per-run interval above is what
         # decides (7-A-5).
         out["decidable"] = bool(ci and len(values) > rules["seeds_min"])
+        # The record keeps the spread between seeds apart from the sampling bound and names which side decided
+        # (issue #73). Two seeds give a reference value, not a distribution: an SD from two numbers has no
+        # degrees of freedom, so the record says the decision was read against a reference when it reads against
+        # the seed side.
+        # The sampling floor this record can name is the one each run measured on its own items, so the spread
+        # is read against the widest of those and not against a floor the record never measured (issue #73).
+        floors = [100.0 * r[f"{name}_decision"]["two_se_floor"] for r in summary["runs"]
+                  for name in ("refusal", "divergence", "overrefusal")
+                  if isinstance(r.get(f"{name}_decision"), dict)
+                  and r[f"{name}_decision"].get("two_se_floor") is not None and criterion_key[name] == key]
+        out["seed_spread"] = seed_record(values, key)
+        floor_pp, decided_by = decision_floor(max(floors) if floors else None, None, out["seed_spread"])
+        out["decision_floor_pp"] = round(floor_pp, 2) if floor_pp is not None else None
+        out["floor_decided_by"] = decided_by
         return out
 
     summary["spread"] = {k: spread(k) for k in

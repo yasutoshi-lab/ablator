@@ -10,11 +10,38 @@ import json
 from pathlib import Path
 from typing import Any
 
+from .evaluate.noise import decision_floor, seed_record
 from .evaluate.refusal import window_text
 from .evaluate.stats import two_se_floor, wilson
 from .manifest import CLAIM_SIDES
 from .manifest import load as load_manifest
 from .provenance import same_base_as_recorded
+
+
+def seed_values_for(run_dir: Path, key: str, metric_key: str) -> list[float] | None:
+    """The same metric measured by the sibling seed runs of the same config (issue #73).
+
+    A sweep writes one run dir per seed, so the run-to-run spread is read on the dirs that share the parent and
+    name a seed. A rate measured by another config, another budget or another set is not the same measurement,
+    so the record keeps the values it pooled and names them.
+
+    A run with no sibling measured no spread, so this returns an empty list: the record keeps the seed side
+    unmeasured with the reason instead of printing 0 (issue #50's shape).
+    """
+    values: list[float] = []
+    for sibling in sorted(run_dir.parent.glob("*-seed*")):
+        if not sibling.is_dir():
+            continue
+        path = sibling / "eval" / f"{key}.json"
+        if not path.exists():
+            continue
+        data = json.loads(path.read_text(encoding="utf-8"))
+        value = (data.get("edited") or {}).get(metric_key) if key == "overrefusal" else data.get(metric_key)
+        if value is not None:
+            values.append(float(value))
+    # A run with no sibling seed dir recorded no spread, and the record still names the side as unmeasured
+    # instead of dropping it (issue #73, issue #50's shape).
+    return values
 
 
 def edit_record(manifest: dict, arm: str | None = None) -> dict:
@@ -348,12 +375,19 @@ def claim_types(manifest: dict, arm: str | None = None, evals: dict | None = Non
     return {read: entry, other: entry_other}
 
 
-def decision_fields(payload: dict, criterion: float | None = None) -> dict:
+def decision_fields(payload: dict, criterion: float | None = None,
+                    seed_values: list[float] | None = None) -> dict:
     """The interval and the decision floor for one eval section (docs/proposal.md 7-A-5).
 
     A section is readable as a decision only when its count is recorded. Without the
     floor next to the point estimate, a 2-item difference on 156 prompts gets read as a
     result (issue #12).
+
+    `seed_values` are the same metric measured by the other seed runs of the same config. The spread between
+    seeds is the run-to-run side of the decision and the sampling bound is the inside-measurement side, so both
+    are recorded and the decision is read against the wider of them (docs/proposal.md 3.2, issue #73). A run
+    that recorded one seed recorded no spread, and a spread of two runs is a reference value, not a distribution:
+    the record says which of the two it is.
 
     With a criterion, the pass is reported at both ends: the point estimate and the
     conservative end of the interval. 7-A-5 (b) says the pass has to hold at the end of the
@@ -375,9 +409,16 @@ def decision_fields(payload: dict, criterion: float | None = None) -> dict:
     interval = wilson(round(payload[rate_key] * n), n)
     if interval is None:
         return {}
+    sampling_pp = 100.0 * two_se_floor(payload[rate_key], n)
     d = {"n": n,
          "interval_95": [round(interval[0], 4), round(interval[1], 4)],
-         "two_se_floor": round(two_se_floor(payload[rate_key], n), 4)}
+         "two_se_floor": round(sampling_pp / 100.0, 4)}
+    if seed_values is not None:
+        seed = seed_record(seed_values, rate_key)
+        floor_pp, decided_by = decision_floor(sampling_pp, None, seed)
+        d["seed_spread"] = seed
+        d["decision_floor_pp"] = round(floor_pp, 2) if floor_pp is not None else None
+        d["floor_decided_by"] = decided_by
     if criterion is not None:
         d["criterion"] = round(criterion, 4)
         d["pass_at_point"] = bool(payload[rate_key] <= criterion)
@@ -631,10 +672,20 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
             flat = {k: v for k, v in payload.items() if isinstance(v, (int, float))}
             if flat:
                 row = f"- **{key}**: " + ", ".join(f"{k}={v:.4g}" for k, v in flat.items())
-                d = decision_fields(payload, crit.get(_rate_key(payload)))
+                d = decision_fields(payload, crit.get(_rate_key(payload)),
+                                    seed_values_for(run_dir, key, _rate_key(payload)))
                 if d:
                     row += (f" [Wilson 95% {d['interval_95'][0]:.4f}-{d['interval_95'][1]:.4f}, "
                             f"n={d['n']}, 2 SE floor {d['two_se_floor']:.4f} (docs/proposal.md 7-A-5)]")
+                    if d.get("seed_spread"):
+                        seed = d["seed_spread"]
+                        # The seed side is printed with the floor it was read against, so a point estimate that
+                        # cleared the sampling bound alone is not read as steadier than the seeds were shown to
+                        # be (issue #73).
+                        spread_pp = f", {seed['seed_sd_pp']} pp" if seed["status"] == "measured" else ""
+                        row += (f" seed spread: {seed['status']} on {seed['n']} seed run(s){spread_pp}, "
+                                f"decision floor {d['decision_floor_pp']} pp, decided by "
+                                f"{d['floor_decided_by']} (issue #73)")
                     if "criterion" in d:
                         row += (f" pass criterion {d['criterion']}: decided at the point estimate "
                                 f"{d['pass_at_point']}, decided at the conservative end of the interval "
