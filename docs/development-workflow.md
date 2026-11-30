@@ -18,13 +18,15 @@ python3 -m venv .venv
 ## テスト
 
 ```bash
-.venv/bin/python -m pytest tests/ -q
+./run.sh --setup-only --setup dev
+uv run --no-sync python -m pytest tests/ -q
 ```
 
-`-n 8`（pytest-xdist）が既定で、suite は 1 分以内で回る。既定は `pyproject.toml` の `[tool.pytest.ini_options] addopts` に読む。fresh checkout で `uv run` を使う場合は dev extra と report extra を付ける。pytest と pytest-xdist は dev extra にあり、plot を assert する test は matplotlib を必要とする:
+`-n 8`（pytest-xdist）が既定で、suite は 1 分以内で回る。既定は `pyproject.toml` の `[tool.pytest.ini_options] addopts` に読む。fresh checkout で test を回す場合は dev extra と report extra が必要（pytest と pytest-xdist は dev extra にあり、plot を assert する test は matplotlib を必要とする）。lock に合わせて同期する `uv run --extra dev --extra report` は torch のビルドを入れ替えるので、run.sh でセットアップした後に `--no-sync` で回す（issue #102）:
 
 ```bash
-uv run --extra dev --extra report python -m pytest tests/ -q
+./run.sh --setup-only --setup dev
+uv run --no-sync python -m pytest tests/ -q
 ```
 
 オフラインの tiny モデルで E2E を回す。hook 版と重み版の挙動一致もここで確かめる。worker は各自に tiny model を build する。session scope の fixture は process 間で共有できない。

@@ -1,0 +1,239 @@
+"""The one-call runner as the command list it builds (issue #102).
+
+`run.sh` is a thin wrapper: it decides which phase to call and with which arguments, and the commands it
+prints are the commands README.md documents. The tests read that printed list, so the phase selection and the
+argument passing are checked without loading a model (issue #94 keeps the suite inside a minute).
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+from datetime import date
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+RUN_SH = PROJECT_ROOT / "run.sh"
+MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
+# The phases run from the repository root, so a relative run dir means the same path there as in the checks,
+# and the default run dir is read from there too (issue #102, PR #104 review round 1).
+DEFAULT_RUN = PROJECT_ROOT / "runs" / MODEL.split("/")[-1] / f"{date.today():%Y%m%d}-default"
+
+
+def run_sh(*args, cwd=None, env=None) -> subprocess.CompletedProcess:
+    """The returncode is what the tests read, so the call must not raise on a phase that stopped."""
+    return subprocess.run(["bash", str(RUN_SH), *args], cwd=str(cwd or PROJECT_ROOT),
+                          capture_output=True, text=True, env=env, check=False)
+
+
+def phase_lines(proc: subprocess.CompletedProcess) -> list[str]:
+    return [line for line in proc.stdout.splitlines() if line.startswith("-- [")]
+
+
+def phase_names(proc: subprocess.CompletedProcess) -> list[str]:
+    return [line.split(" ", 2)[2].split(":")[0] for line in phase_lines(proc)]
+
+
+def records_dir(tmp_path, missing=()):
+    """A run dir whose manifest names the records the phases read, so a test that checks how the commands are
+    built is not stopped by the prerequisite check."""
+    run_dir = tmp_path / "r"
+    run_dir.mkdir(exist_ok=True)
+    lines = []
+    for name in ("provenance", "contrast_set", "edit", "eval"):
+        if name in missing:
+            continue
+        lines.append(f"{name}:\n  recorded: yes\n")
+    (run_dir / "manifest.yaml").write_text("".join(lines), encoding="utf-8")
+    return str(run_dir)
+
+
+
+def commands(proc: subprocess.CompletedProcess) -> dict[str, str]:
+    """The printed command for each phase name, so a test can read one phase without counting the order."""
+    return {line.split(" ", 2)[2].split(":")[0]: line for line in phase_lines(proc)}
+
+
+def test_run_sh_prints_the_readme_pipeline_for_the_default_call(tmp_path):
+    proc = run_sh("--dry-run", MODEL)
+    assert proc.returncode == 0
+    assert phase_names(proc) == ["provenance", "extract", "edit", "eval", "export", "report"]
+    got = commands(proc)
+    assert f"ablator extract --model {MODEL} --run-dir {DEFAULT_RUN} --seed 0" in got["extract"]
+    assert "--harmful-pool pool_expanded_en --heldout-pool heldout_en --rank 4" in got["extract"]
+    assert "--save --rank 4" in got["edit"]
+    assert "--suite smoke --benign-set xstest_en" in got["eval"]
+    assert got["report"].endswith(f"ablator report --from-run {DEFAULT_RUN} --out reports")
+    assert all("--no-sync" in line for line in phase_lines(proc))
+
+
+def test_run_sh_reorders_only_phases_into_pipeline_order(tmp_path):
+    proc = run_sh("--dry-run", MODEL, "--only", "report,eval", "--run-dir", records_dir(tmp_path))
+    assert proc.returncode == 0
+    assert phase_names(proc) == ["eval", "report"]
+
+
+def test_run_sh_accepts_phase_numbers_and_the_extract_pair(tmp_path):
+    run_dir = records_dir(tmp_path)
+    assert phase_names(run_sh("--dry-run", MODEL, "--from", "3", "--until", "4", "--run-dir", run_dir)) == [
+        "edit", "eval"]
+    assert phase_names(run_sh("--dry-run", MODEL, "--only", "1-2", "--run-dir", run_dir)) == ["extract"]
+    # 1 and 2 name the same phase, so naming both once is one phase, not two.
+    assert phase_names(run_sh("--dry-run", MODEL, "--only", "1,2", "--run-dir", run_dir)) == ["extract"]
+    assert run_sh("--dry-run", MODEL, "--from", "4", "--until", "3", "--run-dir", run_dir).returncode == 2
+    assert run_sh("--dry-run", MODEL, "--only", "7", "--run-dir", run_dir).returncode == 2
+
+
+def test_run_sh_rejects_only_combined_with_a_range(tmp_path):
+    proc = run_sh("--dry-run", MODEL, "--only", "eval", "--until", "export", "--run-dir", records_dir(tmp_path))
+    assert proc.returncode == 2
+    assert "--only cannot be combined" in proc.stderr
+
+
+def test_run_sh_gives_the_common_options_to_every_phase_that_reads_them(tmp_path):
+    proc = run_sh("--dry-run", MODEL, "--rank", "8", "--device", "auto", "--edited-device", "cpu",
+                  "--max-memory", '{"0": "20GiB", "cpu": "64GiB"}', "--suite", "standard",
+                  "--benign-set", "gate_en", "--gguf", "--out", "reports/x",
+                  "--run-dir", records_dir(tmp_path, missing=("provenance",)))
+    got = commands(proc)
+    assert "--rank 8" in got["extract"] and "--rank 8" in got["edit"]
+    # provenance reads no model and report reads no device, so the device is not their argument.
+    assert "--device auto" not in got["provenance"] and "--device auto" not in got["report"]
+    for phase in ("extract", "edit", "eval", "export"):
+        assert "--device auto" in got[phase]
+    assert "--edited-device cpu" in got["eval"] and "--edited-device cpu" not in got["edit"]
+    assert "--gguf" in got["export"]
+    assert "--out reports/x" in got["report"]
+    assert "ABULATOR_MAX_MEMORY" in proc.stdout
+
+
+def test_run_sh_keeps_a_quoted_group_in_a_phase_argument_list(tmp_path):
+    proc = run_sh("--dry-run", MODEL, "--only", "report", "--run-dir", records_dir(tmp_path),
+                  "--report-args", '--out "reports/my report"')
+    assert proc.returncode == 0
+    # The quoted group stays one argument, so the quotes are not passed as literal characters.
+    assert "--out reports/my\\ report" in commands(proc)["report"]
+    plain = run_sh("--dry-run", MODEL, "--only", "report", "--run-dir", records_dir(tmp_path),
+                   "--report-args", "--arm main")
+    assert "--arm main" in commands(plain)["report"]
+
+
+def test_run_sh_splits_a_phase_argument_string_without_evaluating_it(tmp_path):
+    """The caller's string is split into words the way a shell splits them, but nothing in it is evaluated: a
+    command substitution stays one argument, a quoted group and a backslash escape stay one argument, an
+    argument written as an empty quote is still an argument, and a newline inside a quoted value survives
+    (issue #102, PR #104 review rounds 2 and 3)."""
+    args = '--paired-n $(echo 20) --suite "standard beta" --flag "" --tag a\\ b --note "c\nd"'
+    proc = run_sh("--dry-run", MODEL, "--run-dir", records_dir(tmp_path, missing=("provenance",)),
+                  "--eval-args", args)
+    assert proc.returncode == 0
+    line = commands(proc)["eval"]
+    assert "--paired-n \\$\\(echo\\ 20\\)" in line and "--paired-n 20" not in line
+    assert "--suite standard\\ beta" in line
+    assert "--flag ''" in line
+    assert "--tag a\\ b" in line
+    assert "--note $'c\\nd'" in line
+
+
+def test_run_sh_keeps_a_quoted_paren_inside_a_substitution_group(tmp_path):
+    """A paren the caller quoted, or escaped, does not close the substitution, so the group stays one argument.
+    Inside double quotes a backslash escapes the next character, so an escaped quote there does not end the
+    quoted part either (issue #102, PR #104 review rounds 4 and 5)."""
+    run_dir = records_dir(tmp_path, missing=("provenance",))
+    quoted = run_sh("--dry-run", MODEL, "--run-dir", run_dir, "--eval-args", '--out $(echo "a)b") c')
+    escaped = run_sh("--dry-run", MODEL, "--run-dir", run_dir, "--eval-args", r"--out $(echo \(x\) y) z")
+    escaped_quote = run_sh("--dry-run", MODEL, "--run-dir", run_dir, "--eval-args", r'--out $("a\")b") c')
+    assert quoted.returncode == 0 and escaped.returncode == 0 and escaped_quote.returncode == 0
+    assert r'--out \$\(echo\ \"a\)b\"\) c' in commands(quoted)["eval"]
+    assert r'--out \$\(echo\ \\\(x\\\)\ y\) z' in commands(escaped)["eval"]
+    assert r'--out \$\(\"a\\\"\)b\"\) c' in commands(escaped_quote)["eval"]
+
+
+def test_run_sh_passes_phase_options_to_that_phase_only(tmp_path):
+    proc = run_sh("--dry-run", MODEL, "--extract-args", "--select-layer --spectrum",
+                  "--eval-args", "--paired-n 20", "--run-dir", records_dir(tmp_path, missing=("provenance",)))
+    got = commands(proc)
+    assert "--select-layer --spectrum" in got["extract"] and "--select-layer" not in got["edit"]
+    assert "--paired-n 20" in got["eval"] and "--paired-n" not in got["report"]
+
+
+def test_run_sh_prints_the_setup_commands_without_installing(tmp_path):
+    proc = run_sh("--dry-run", MODEL, "--setup", "dev", "--torch-backend", "cpu",
+                  "--run-dir", records_dir(tmp_path, missing=("provenance",)))
+    assert proc.returncode == 0
+    setup = [line for line in proc.stdout.splitlines() if line.startswith("would run:")]
+    assert any("uv venv .venv" in line for line in setup)
+    assert any("--torch-backend cpu" in line for line in setup)
+    assert any(".[dev,report]" in line for line in setup)
+    assert "venv created" not in proc.stdout
+    # The default mode is core, so the extras are not installed unless the caller asks.
+    default = run_sh("--dry-run", MODEL, "--run-dir", records_dir(tmp_path, missing=("provenance",)))
+    assert not any("[dev,report]" in line for line in default.stdout.splitlines())
+    assert any("uv pip install --python .venv -e ." in line for line in default.stdout.splitlines())
+    assert "mode core" in default.stdout and "torch backend auto" in default.stdout
+
+
+def test_run_sh_check_only_stops_after_the_environment_check(tmp_path):
+    proc = run_sh("--dry-run", "--check-only")
+    assert proc.returncode == 0
+    assert "== environment check ==" in proc.stdout
+    assert "uv" in proc.stdout and "gpu" in proc.stdout
+    assert "== setup" not in proc.stdout
+    assert "check-only" in proc.stdout
+
+
+def test_run_sh_stops_before_setup_when_uv_is_not_on_path(tmp_path):
+    env = dict(os.environ, PATH="/bin:/usr/bin")
+    proc = run_sh("--check-only", env=env)
+    assert proc.returncode == 1
+    assert "uv is not on PATH" in proc.stdout
+    assert "== setup" not in proc.stdout
+
+
+def test_run_sh_stops_when_the_run_dir_has_no_record_for_the_phase_it_starts_at(tmp_path):
+    """A run that starts mid pipeline needs the record the phase before it wrote. A record this same run is
+    about to write is not a record the run has to find (issue #102, PR #104 review round 1)."""
+    run_dir = Path(records_dir(tmp_path, missing=("provenance", "contrast_set", "edit", "eval")))
+    proc = run_sh("--dry-run", MODEL, "--only", "eval", "--run-dir", str(run_dir))
+    assert proc.returncode == 2
+    assert "needs the record of edit" in proc.stderr and "--run-dir" in proc.stderr
+
+    # extract is selected earlier in the same run, so it writes the record edit needs.
+    (run_dir / "manifest.yaml").write_text("provenance:\n  revision: abc\n", encoding="utf-8")
+    assert phase_names(run_sh("--dry-run", MODEL, "--from", "extract", "--until", "edit",
+                              "--run-dir", str(run_dir))) == ["extract", "edit"]
+    # extract's own record (provenance) is there, so a run that starts at extract is not stopped.
+    assert phase_names(run_sh("--dry-run", MODEL, "--only", "extract", "--run-dir", str(run_dir))) == ["extract"]
+
+    (run_dir / "manifest.yaml").write_text("provenance:\n  revision: abc\nedit:\n  rank: 4\n", encoding="utf-8")
+    assert phase_names(run_sh("--dry-run", MODEL, "--only", "eval", "--run-dir", str(run_dir))) == ["eval"]
+    # The report reads the eval section, so a run that starts there needs the eval record too.
+    assert run_sh("--dry-run", MODEL, "--only", "report", "--run-dir", str(run_dir)).returncode == 2
+
+
+def test_run_sh_stops_when_a_second_run_on_the_same_day_would_write_over_the_record(tmp_path):
+    run_dir = Path(records_dir(tmp_path, missing=("contrast_set", "edit", "eval")))
+    proc = run_sh("--dry-run", MODEL, "--run-dir", str(run_dir))
+    assert proc.returncode == 2
+    assert "write over" in proc.stderr and "--run-dir" in proc.stderr
+    # A run that starts at a later phase is not a second run from the top, so the overwrite is not what stops
+    # it; the record it still needs is (issue #20).
+    assert run_sh("--dry-run", MODEL, "--only", "eval", "--run-dir", str(run_dir)).returncode == 2
+    (run_dir / "manifest.yaml").write_text("provenance:\n  revision: abc\nedit:\n  rank: 4\n", encoding="utf-8")
+    assert phase_names(run_sh("--dry-run", MODEL, "--only", "eval", "--run-dir", str(run_dir))) == ["eval"]
+
+
+def test_run_sh_setup_only_needs_no_model(tmp_path):
+    proc = run_sh("--dry-run", "--setup-only")
+    assert proc.returncode == 0
+    assert "setup-only" in proc.stdout
+    assert not phase_lines(proc)
+    assert run_sh("--dry-run").returncode == 2
+
+
+def test_run_sh_help_names_the_phase_numbers_it_accepts(tmp_path):
+    proc = run_sh("--help")
+    assert proc.returncode == 0
+    for word in ("[0] provenance", "[1][2] extract", "[3] edit", "[4] eval", "[5] export", "[6] report"):
+        assert word in proc.stdout
+    assert "--only" in proc.stdout and "--torch-backend" in proc.stdout and "--stop-on-eval-fail" in proc.stdout

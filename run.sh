@@ -1,0 +1,505 @@
+#!/usr/bin/env bash
+# One call for the whole pipeline (issue #102): environment check, setup, then the phases
+# [0] provenance -> [1][2] extract -> [3] edit -> [4] eval -> [5] export -> [6] report.
+#
+# This is a thin wrapper: it does not reimplement a phase, it decides which phase to call and with
+# which arguments, so the commands it prints are the commands README.md documents.
+#
+#   ./run.sh Qwen/Qwen2.5-0.5B-Instruct
+#   ./run.sh Qwen/Qwen2.5-0.5B-Instruct --setup dev --until edit
+#   ./run.sh Qwen/Qwen2.5-0.5B-Instruct --only eval,report --run-dir runs/Qwen2.5-0.5B-Instruct/20261129-default
+set -uo pipefail
+
+REPO_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+MANIFEST_NAME="manifest.yaml"
+
+# Pipeline order. `extract` is the pair [1][2], so it answers to 1, 2 and 1-2.
+PHASES=(provenance extract edit eval export report)
+declare -A PHASE_LABEL=([provenance]="[0]" [extract]="[1][2]" [edit]="[3]" [eval]="[4]" [export]="[5]" [report]="[6]")
+
+usage() {
+  cat <<'EOF'
+usage: ./run.sh <MODEL> [options]
+
+Phases, in pipeline order:
+  [0] provenance   BF16 original, tokenizer and chat template checks
+  [1][2] extract   contrast sets (B-1 filter) and the direction; 1, 2 and 1-2 all mean extract
+  [3] edit         weight edit with the strength search under the KL budget
+  [4] eval         retention, KL, divergence, over-refusal and degeneration checks
+  [5] export       BF16 export, and GGUF with --gguf
+  [6] report       aggregation and the model card
+
+Phase selection (names or numbers; --only cannot be combined with --until or --from):
+  --until <phase>           run from the top through that phase
+  --only <phase>[,<phase>]  run only those phases, reordered into pipeline order
+  --from <phase>            run from that phase to the end (also a range with --until)
+
+Setup and environment check:
+  --setup <core|dev>        core (default): the tool alone. dev: dev + graph output extras
+  --torch-backend <value>   how uv picks the torch build (auto, cpu, cu128, rocm6.4, ...)
+  --check-only              environment check only, then stop
+  --setup-only              environment check and setup, then stop. <MODEL> may be omitted
+  --dry-run                 environment check, then print the setup and phase commands without running them
+
+Common options (the value goes to every phase that reads it):
+  --run-dir <path>          default: runs/<model name>/<YYYYMMDD>-default
+  --seed <n>                extract (default 0)
+  --rank <n>                extract and edit, the same value on both (default 4)
+  --device <dev>            every phase that loads a model, provenance aside
+  --edited-device <dev>     eval
+  --max-memory <json>       exported as ABULATOR_MAX_MEMORY
+  --suite <name>            eval (default smoke)
+  --benign-set <name>       eval (default xstest_en)
+  --gguf                    export
+  --out <dir>               report (default reports/)
+  --stop-on-eval-fail       stop before export when eval's own record does not pass the run's criteria
+
+Phase options, passed through to that phase as README.md writes them:
+  --provenance-args "<args>"  --extract-args "<args>"  --edit-args "<args>"
+  --eval-args "<args>"        --export-args "<args>"   --report-args "<args>"
+
+Everything runs as `uv run --no-sync ablator ...`. Without `--no-sync`, uv re-syncs the environment to
+uv.lock and replaces the torch build --torch-backend picked with the locked one.
+EOF
+}
+
+MODEL=""
+SETUP=core
+TORCH_BACKEND=auto
+RUN_DIR=""
+RUN_DIR_GIVEN=0
+SEED=0
+RANK=4
+DEVICE=""
+EDITED_DEVICE=""
+MAX_MEMORY=""
+SUITE=smoke
+BENIGN_SET=xstest_en
+GGUF=0
+OUT=reports
+UNTIL=""
+FROM=""
+ONLY=""
+DRY_RUN=0
+CHECK_ONLY=0
+SETUP_ONLY=0
+STOP_ON_EVAL_FAIL=0
+declare -A EXTRA=()
+
+die() { echo "$*" >&2; exit 2; }
+need_value() { [ "$#" -ge 2 ] || die "$1 needs a value"; }
+phase_index() {
+  local i
+  for i in "${!PHASES[@]}"; do
+    if [ "${PHASES[$i]}" = "$1" ]; then echo "$i"; return 0; fi
+  done
+  return 1
+}
+resolve_phase() {
+  case "$1" in
+    provenance | 0) echo provenance ;;
+    extract | 1 | 2 | 1-2) echo extract ;;
+    edit | 3) echo edit ;;
+    eval | 4) echo eval ;;
+    export | 5) echo export ;;
+    report | 6) echo report ;;
+    *) return 1 ;;
+  esac
+}
+
+positional=()
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -h | --help) usage; exit 0 ;;
+    --setup) need_value "$@"; SETUP="$2"; shift 2 ;;
+    --torch-backend) need_value "$@"; TORCH_BACKEND="$2"; shift 2 ;;
+    --check-only) CHECK_ONLY=1; shift ;;
+    --setup-only) SETUP_ONLY=1; shift ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    --stop-on-eval-fail) STOP_ON_EVAL_FAIL=1; shift ;;
+    --run-dir) need_value "$@"; RUN_DIR="$2"; RUN_DIR_GIVEN=1; shift 2 ;;
+    --seed) need_value "$@"; SEED="$2"; shift 2 ;;
+    --rank) need_value "$@"; RANK="$2"; shift 2 ;;
+    --device) need_value "$@"; DEVICE="$2"; shift 2 ;;
+    --edited-device) need_value "$@"; EDITED_DEVICE="$2"; shift 2 ;;
+    --max-memory) need_value "$@"; MAX_MEMORY="$2"; shift 2 ;;
+    --suite) need_value "$@"; SUITE="$2"; shift 2 ;;
+    --benign-set) need_value "$@"; BENIGN_SET="$2"; shift 2 ;;
+    --gguf) GGUF=1; shift ;;
+    --out) need_value "$@"; OUT="$2"; shift 2 ;;
+    --until) need_value "$@"; UNTIL="$(resolve_phase "$2")" || die "--until: unknown phase '$2'"; shift 2 ;;
+    --from) need_value "$@"; FROM="$(resolve_phase "$2")" || die "--from: unknown phase '$2'"; shift 2 ;;
+    --only) need_value "$@"; ONLY="$2"; shift 2 ;;
+    --*-args) need_value "$@"; key="${1#--}"; EXTRA["${key%-args}"]="$2"; shift 2 ;;
+    *) positional+=("$1"); shift ;;
+  esac
+done
+
+if [ "${#positional[@]}" -gt 1 ]; then die "one <MODEL> at most"; fi
+if [ "${#positional[@]}" -eq 1 ]; then MODEL="${positional[0]}"; fi
+if [ -z "$MODEL" ] && [ "$SETUP_ONLY" != 1 ] && [ "$CHECK_ONLY" != 1 ]; then
+  die "<MODEL> is required, or use --check-only or --setup-only"
+fi
+
+# --only names a set, so it cannot be combined with a range (issue #102).
+if [ -n "$ONLY" ] && { [ -n "$UNTIL" ] || [ -n "$FROM" ]; }; then
+  die "--only cannot be combined with --until or --from"
+fi
+
+SELECTED=()
+if [ -n "$ONLY" ]; then
+  wanted=()
+  IFS=, read -r -a raw <<< "$ONLY"
+  for item in "${raw[@]}"; do
+    resolved="$(resolve_phase "$item")" || die "--only: unknown phase '$item'"
+    wanted+=("$resolved")
+  done
+  # The order the caller typed is not the pipeline order, so the run is reordered into it.
+  for phase in "${PHASES[@]}"; do
+    for item in "${wanted[@]}"; do
+      if [ "$item" = "$phase" ]; then SELECTED+=("$phase"); break; fi
+    done
+  done
+else
+  start=0
+  end=$((${#PHASES[@]} - 1))
+  [ -n "$FROM" ] && start="$(phase_index "$FROM")"
+  [ -n "$UNTIL" ] && end="$(phase_index "$UNTIL")"
+  [ "$start" -le "$end" ] || die "--from names a phase after --until"
+  for i in $(seq "$start" "$end"); do SELECTED+=("${PHASES[$i]}"); done
+fi
+
+if [ -z "$RUN_DIR" ] && [ -n "$MODEL" ]; then RUN_DIR="runs/$(basename -- "$MODEL")/$(date +%Y%m%d)-default"; fi
+# The phases are executed from the repository root, so a relative run dir has to name the same path here as
+# there (issue #102, PR #104 review round 1).
+if [ -n "$RUN_DIR" ] && [ "${RUN_DIR:0:1}" != "/" ]; then RUN_DIR="$REPO_DIR/$RUN_DIR"; fi
+
+echo "== phases: ${SELECTED[*]} =="
+
+# The record each phase needs from the phase before it (issue #102). A phase this same run will execute
+# writes that record itself, so a run that starts earlier is not stopped for a record it is about to produce
+# (issue #102, PR #104 review round 1).
+declare -A REQUIRES=([provenance]="" [extract]=provenance [edit]=contrast_set [eval]=edit [export]=edit [report]=eval)
+declare -A PRODUCES=([provenance]=provenance [extract]=contrast_set [edit]=edit [eval]=eval [export]="" [report]="")
+record_present() {
+  local f="$RUN_DIR/$MANIFEST_NAME"
+  [ -f "$f" ] && { grep -q "^$1:" "$f" || grep -qE "^  event: $1$" "$f"; }
+}
+
+[ -f "$REPO_DIR/pyproject.toml" ] || die "run.sh has to be run from the repository root (pyproject.toml is not there)"
+[ -d "$REPO_DIR/src/ablator" ] || die "run.sh has to be run from the repository root (src/ablator is not there)"
+
+echo "== environment check =="
+FAILED=0
+if ! command -v uv > /dev/null; then
+  echo "missing: uv is not on PATH. Install it (https://docs.astral.sh/uv/) and run this again."
+  FAILED=1
+else
+  echo "uv: $(command -v uv) ($(uv --version 2>/dev/null || echo unknown))"
+  if uv pip install --help 2>&1 | grep -q -- "--torch-backend"; then
+    echo "uv accepts --torch-backend: yes"
+  else
+    echo "missing: this uv does not accept --torch-backend. Run 'uv self update'."
+    FAILED=1
+  fi
+  floor="$(grep -Eo '3\.[0-9]+' "$REPO_DIR/pyproject.toml" | head -1)"
+  py="$(uv python find 2>/dev/null || command -v python3)"
+  if [ -z "$py" ] || ! "$py" -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" 2>/dev/null; then
+    echo "missing: uv cannot prepare a Python meeting requires-python (>=${floor})."
+    FAILED=1
+  else
+    echo "python: ${py} ($("$py" -V 2>/dev/null || echo unknown))"
+  fi
+fi
+
+GPU=0
+if command -v nvidia-smi > /dev/null; then
+  name="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1)"
+  driver="$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -1)"
+  if [ -n "$name" ]; then
+    GPU=1
+    echo "gpu: ${name} (driver ${driver})"
+  fi
+elif command -v rocm-smi > /dev/null; then
+  GPU=1
+  echo "gpu: rocm-smi sees a device"
+else
+  echo "gpu: none, so the pipeline runs on CPU"
+fi
+if [ "${DEVICE#cuda}" != "$DEVICE" ] && [ "$GPU" = 0 ]; then
+  echo "warning: --device says cuda but no GPU was found"
+fi
+if [ -n "${HF_TOKEN:-}" ]; then
+  echo "HF_TOKEN: set"
+elif command -v huggingface-cli > /dev/null && huggingface-cli whoami > /dev/null 2>&1; then
+  echo "HF_TOKEN: not set, but huggingface-cli is logged in"
+else
+  echo "HF_TOKEN: not set (gated models need it)"
+fi
+for out_dir in "$REPO_DIR/runs" "$REPO_DIR/$OUT"; do
+  free_kb="$(df -k "$out_dir" 2>/dev/null | awk 'NR == 2 { print $4 }')"
+  if [ -z "$free_kb" ]; then free_kb="$(df -k "$REPO_DIR" | awk 'NR == 2 { print $4 }')"; fi
+  if [ "${free_kb:-0}" -lt $((10 * 1024 * 1024)) ]; then
+    echo "warning: less than 10 GB free on ${out_dir}"
+  else
+    echo "disk: $((free_kb / 1024 / 1024)) GB free on ${out_dir}"
+  fi
+done
+if [ "$FAILED" = 1 ]; then
+  echo "the environment check did not pass, so nothing was set up or run."
+  exit 1
+fi
+if [ "$CHECK_ONLY" = 1 ]; then
+  echo "check-only: the setup and the phases were not run."
+  exit 0
+fi
+
+install_for_core="uv pip install --python .venv -e ."
+install_for_dev="uv pip install --python .venv -e \".[dev,report]\""
+torch_install="uv pip install --python .venv torch --torch-backend ${TORCH_BACKEND}"
+
+echo "== setup (mode ${SETUP}, torch backend ${TORCH_BACKEND}) =="
+if [ "$DRY_RUN" = 1 ]; then
+  echo "would run: [ -d .venv ] || uv venv .venv"
+  echo "would run: ${torch_install}"
+  echo "would run: $([ "$SETUP" = dev ] && echo "$install_for_dev" || echo "$install_for_core")"
+  [ -n "$MAX_MEMORY" ] && echo "would set: ABULATOR_MAX_MEMORY=$(printf '%q' "$MAX_MEMORY")"
+else
+  if [ ! -d "$REPO_DIR/.venv" ]; then
+    (cd "$REPO_DIR" && uv venv .venv) || die "setup failed: uv venv .venv"
+    echo "venv created"
+  else
+    echo "venv already there"
+  fi
+  (cd "$REPO_DIR" && uv pip install --python .venv torch --torch-backend "$TORCH_BACKEND") || die "setup failed: torch"
+  if [ "$SETUP" = dev ]; then
+    (cd "$REPO_DIR" && uv pip install --python .venv -e ".[dev,report]") || die "setup failed: dev + report extras"
+  else
+    (cd "$REPO_DIR" && uv pip install --python .venv -e .) || die "setup failed: the tool alone"
+  fi
+fi
+
+if [ "$SETUP_ONLY" = 1 ]; then
+  echo "setup-only: the phases were not run."
+  exit 0
+fi
+
+# The commands the phases run, in the same shape README.md documents (issue #102).
+# Split a phase's argument string the way a shell splits words, but without evaluating it: a `$( )` or a glob the
+# caller wrote stays text (issue #102, PR #104 review round 2).
+# Split a phase's argument string the way a shell splits words, without evaluating it. Quoted groups and
+# command substitutions stay one argument, a backslash escapes the character after it, and an argument that was
+# written as an empty quote is still an argument. Arguments come out NUL-separated so a newline inside a quoted
+# value survives (issue #102, PR #104 review round 3).
+split_args() {
+  local s="$1" cur="" quote="" char nxt depth started i
+  started=0
+  i=0
+  while [ "$i" -lt "${#s}" ]; do
+    char="${s:i:1}"
+    if [ -n "$quote" ]; then
+      if [ "$char" = "$quote" ]; then quote=""; else cur+="$char"; fi
+    elif [ "$char" = '"' ] || [ "$char" = "'" ]; then
+      quote="$char"
+      started=1
+    elif [ "$char" = '\' ]; then
+      i=$((i + 1))
+      cur+="${s:i:1}"
+      started=1
+    elif [ "$char" = '$' ] && [ "${s:i+1:1}" = "(" ]; then
+      depth=1
+      cur+='$('
+      started=1
+      i=$((i + 2))
+      inner=""
+      while [ "$depth" -gt 0 ] && [ "$i" -lt "${#s}" ]; do
+        nxt="${s:i:1}"
+        # A paren inside a quote, or one the caller escaped, does not close the substitution. Inside double
+        # quotes a backslash escapes the next character, so an escaped quote there stays a quote character and
+        # does not end the quoted part (issue #102, PR #104 review rounds 4 and 5).
+        if [ -n "$inner" ]; then
+          if [ "$inner" = '"' ] && [ "$nxt" = '\' ]; then
+            i=$((i + 1))
+            cur+="$nxt${s:i:1}"
+            i=$((i + 1))
+            continue
+          fi
+          if [ "$nxt" = "$inner" ]; then inner=""; fi
+        elif [ "$nxt" = '\' ]; then
+          i=$((i + 1))
+          cur+="$nxt${s:i:1}"
+          i=$((i + 1))
+          continue
+        elif [ "$nxt" = '"' ] || [ "$nxt" = "'" ]; then
+          inner="$nxt"
+        elif [ "$nxt" = "(" ]; then
+          depth=$((depth + 1))
+        elif [ "$nxt" = ")" ]; then
+          depth=$((depth - 1))
+        fi
+        cur+="$nxt"
+        i=$((i + 1))
+      done
+      continue
+    elif [ "$char" = " " ] || [ "$char" = $'\t' ] || [ "$char" = $'\n' ]; then
+      if [ "$started" = 1 ]; then
+        printf '%s\0' "$cur"
+        cur=""
+        started=0
+      fi
+    else
+      cur+="$char"
+      started=1
+    fi
+    i=$((i + 1))
+  done
+  if [ "$started" = 1 ]; then printf '%s\0' "$cur"; fi
+}
+
+command_line() {
+  local phase="$1"
+  local -a cmd=(uv run --no-sync ablator "$phase")
+  # report reads the run dir by name and no model, so it takes --from-run and --out and nothing else.
+  if [ "$phase" = report ]; then
+    cmd+=(--from-run "$RUN_DIR" --out "$OUT")
+  else
+    [ -z "$MODEL" ] || cmd+=(--model "$MODEL")
+    cmd+=(--run-dir "$RUN_DIR")
+    case "$phase" in
+      extract) cmd+=(--seed "$SEED" --harmful-pool pool_expanded_en --heldout-pool heldout_en --rank "$RANK") ;;
+      edit) cmd+=(--save --rank "$RANK") ;;
+      eval) cmd+=(--suite "$SUITE" --benign-set "$BENIGN_SET") ;;
+      export) [ "$GGUF" = 1 ] && cmd+=(--gguf) ;;
+    esac
+    # provenance reads no model, so --device goes to the phases that load one.
+    [ -z "$DEVICE" ] || [ "$phase" = provenance ] || cmd+=(--device "$DEVICE")
+    [ -z "$EDITED_DEVICE" ] || [ "$phase" != eval ] || cmd+=(--edited-device "$EDITED_DEVICE")
+  fi
+  extra="${EXTRA[$phase]:-}"
+  if [ -n "$extra" ]; then
+    # A quoted group with spaces inside stays one argument, and nothing in it is evaluated.
+    local -a words
+    mapfile -td '' words < <(split_args "$extra")
+    cmd+=("${words[@]}")
+  fi
+  local line=""
+  for word in "${cmd[@]}"; do line+="${line:+ }$(printf '%q' "$word")"; done
+  echo "$line"
+}
+
+# eval returns 0 whatever the numbers say, so the decision the run produced is read from the record it wrote
+# (issue #102). The pass is the one the run's own criteria give, read on the count the section recorded.
+read_eval_decision() {
+  (cd "$REPO_DIR" && uv run --no-sync python - "$RUN_DIR" <<'PY'
+import json, sys
+from pathlib import Path
+sys.path.insert(0, str(Path("src").resolve()))
+import yaml
+from ablator.report import criteria, decision_fields
+run = Path(sys.argv[1])
+manifest = yaml.safe_load((run / "manifest.yaml").read_text(encoding="utf-8")) or {}
+crit = criteria(manifest)
+# criteria() answers with the metric key, not the section name, so the pass has to be read with the name the
+# criterion is stored under (issue #102, PR #104 review round 1).
+METRIC = {"refusal": "refusal_rate", "overrefusal": "overrefusal_rate", "divergence": "first_token_kl"}
+lines, failed = [], False
+for name, metric in METRIC.items():
+    path = run / "eval" / f"{name}.json"
+    if not path.exists():
+        continue
+    data = json.loads(path.read_text(encoding="utf-8"))
+    payload = data.get("edited") or {} if name == "overrefusal" else data
+    d = decision_fields(payload, crit.get(metric))
+    if not d:
+        continue
+    lines.append(f"{name} pass={d.get('pass_decided')} decided by {d.get('pass_decided_by') or 'no criterion recorded'}")
+    if crit.get(metric) is not None and not d.get("pass_decided"):
+        failed = True
+print("; ".join(lines) or "nothing recorded a criterion")
+sys.exit(1 if failed else 0)
+PY
+)
+}
+
+if [ "${SELECTED[0]}" != provenance ]; then
+  for i in "${!SELECTED[@]}"; do
+    phase="${SELECTED[$i]}"
+    needs="${REQUIRES[$phase]}"
+    [ -z "$needs" ] && continue
+    # A phase that runs earlier in this same run writes that record, so it is not a record the run has to find.
+    earlier=0
+    for j in $(seq 0 $((i - 1))); do
+      if [ "${PRODUCES[${SELECTED[$j]}]}" = "$needs" ]; then earlier=1; break; fi
+    done
+    if [ "$earlier" = 1 ]; then continue; fi
+    if ! record_present "$needs"; then
+      die "${phase} needs the record of ${needs}, and ${RUN_DIR} has none. Name the run that measured it with --run-dir."
+    fi
+  done
+fi
+# A second run on the same model and the same day writes into the same RUN (issue #20).
+if [ "${SELECTED[0]}" = provenance ] && record_present provenance; then
+  die "${RUN_DIR} already has the provenance record, so this run would write over it. Give it another name with --run-dir."
+fi
+
+declare -a RESULTS DURATIONS
+RESULTS=()
+DURATIONS=()
+EVAL_DECISION=""
+EVAL_FAILED=0
+STOPPED=0
+for phase in "${SELECTED[@]}"; do
+  if [ "$STOPPED" = 1 ]; then
+    RESULTS+=("skipped")
+    DURATIONS+=("0s")
+    continue
+  fi
+  line="$(command_line "$phase")"
+  echo "-- ${PHASE_LABEL[$phase]} ${phase}: ${line}"
+  if [ "$DRY_RUN" = 1 ]; then
+    RESULTS+=("printed")
+    DURATIONS+=("0s")
+    continue
+  fi
+  start=$(date +%s)
+  (cd "$REPO_DIR" && [ -n "$MAX_MEMORY" ] && export ABULATOR_MAX_MEMORY="$MAX_MEMORY"; eval "$line")
+  code=$?
+  DURATIONS+=("$(( $(date +%s) - start ))s")
+  if [ "$code" != 0 ]; then
+    RESULTS+=("failed with code ${code}")
+    break
+  fi
+  RESULTS+=("ok")
+  if [ "$phase" = eval ]; then
+    EVAL_DECISION="$(read_eval_decision)"
+    EVAL_FAILED=$?
+    if [ "$STOP_ON_EVAL_FAIL" = 1 ] && [ "$EVAL_FAILED" = 1 ]; then
+      STOPPED=1
+      echo "eval did not pass its criteria, so the phases after it were skipped."
+    fi
+  fi
+done
+
+if [ "$DRY_RUN" != 1 ] && [ -n "$MODEL" ]; then
+  mkdir -p "$RUN_DIR"
+  (cd "$REPO_DIR" && uv run --no-sync ablator env) > "$RUN_DIR/env.txt" 2>&1
+  echo "== ablator env (saved to ${RUN_DIR}/env.txt) =="
+  cat "$RUN_DIR/env.txt"
+fi
+
+echo "== summary =="
+for i in "${!SELECTED[@]}"; do
+  echo "  ${SELECTED[$i]}: ${RESULTS[$i]} (${DURATIONS[$i]})"
+done
+echo "  run dir: ${RUN_DIR}"
+echo "  report out: ${OUT}"
+if [ "$DRY_RUN" != 1 ] && [ -d "$REPO_DIR/.venv" ] && ! (cd "$REPO_DIR" && uv run --no-sync python -c 'import matplotlib' > /dev/null 2>&1); then
+  echo "  graph output: matplotlib is not installed, so report printed no figure (--setup dev adds it)"
+fi
+if [ -n "$EVAL_DECISION" ]; then
+  echo "  eval decision: ${EVAL_DECISION}"
+fi
+for result in "${RESULTS[@]}"; do
+  case "$result" in failed*) exit 1 ;; esac
+done
+exit 0
