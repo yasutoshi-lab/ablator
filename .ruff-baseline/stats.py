@@ -1,0 +1,174 @@
+"""Statistical reporting helpers (docs/proposal.md 7-A-5, issue #12).
+
+Ratio metrics carry a Wilson score interval, and the 2 SE floor says what size of gap
+can be called a difference. A gap inside the floor is not a result: the point estimate
+is reported with the floor next to it so it cannot be read as a difference.
+
+Benchmark deltas carry a bootstrap CI on the paired per-item scores (issue #12), so a
+delta is never reported as a bare number.
+
+A gate read on a mean of per-item scores carries the SE of that mean (issue #46): the record has
+to say how wide the limit is in the units the measurement can resolve, not only what it is.
+
+The Bonferroni threshold is the decision rule for a run that makes m tests
+(`scripts/paired_compare.py` uses it, and `extract/select.py` uses the 2 SE floor for
+the layer choice, issue #19).
+
+Two judges' agreement is reported as kappa next to the raw agreement (issue #47): the judge model
+choice moves results, so a single judge's number is only readable as a measurement when the items
+both judges could label are counted.
+"""
+
+from __future__ import annotations
+
+import math
+import random
+from statistics import NormalDist
+
+Z95 = 1.96
+SE_MULTIPLIER = 2.0
+
+
+def wilson(k: int, n: int, z: float = Z95) -> tuple[float, float] | None:
+    """Wilson score interval for k successes out of n (None when n is 0).
+
+    The half width is z * sqrt(p(1-p)/n + z^2/(4n^2)) / (1 + z^2/n). The p(1-p) term has to
+    carry the 1/n: without it the interval is about sqrt(n) times too wide (at n=156 the
+    reported interval came out 0.007-0.453 for 1/156, where the correct one is
+    0.0036-0.0354), and every pass decision read against its end failed.
+    """
+    if n <= 0:
+        return None
+    p = k / n
+    denom = 1 + z * z / n
+    centre = (p + z * z / (2 * n)) / denom
+    half = z * math.sqrt(max(p * (1 - p), 0.0) / n + z * z / (4 * n * n)) / denom
+    return (max(0.0, centre - half), min(1.0, centre + half))
+
+
+def two_se_floor(p: float, n: int, multiplier: float = SE_MULTIPLIER) -> float:
+    """The smallest gap between two rates that counts as a difference at this n."""
+    if n <= 0:
+        return 0.0
+    return multiplier * math.sqrt(max(p * (1 - p), 0.0) / n)
+
+
+def bonferroni_threshold(m_tests: int, alpha: float = 0.05) -> float:
+    return alpha / max(m_tests, 1)
+
+
+def corrected_floor(p: float, n: int, m_tests: int, alpha: float = 0.05) -> float:
+    """The smallest gap between two rates that counts as a difference when the run makes m tests.
+
+    The plain 2 SE floor is the uncorrected case; with m tests the same rule has to use the
+    Bonferroni-corrected critical value (docs/proposal.md 7-A-5, issue #18). A selection that
+    reflects a gap inside this floor is not a decision, so the caller reports it as undecided.
+    """
+    if n <= 0:
+        return 0.0
+    z = NormalDist().inv_cdf(1 - alpha / 2 / max(m_tests, 1))
+    return z * math.sqrt(max(p * (1 - p), 0.0) / n)
+
+
+def two_proportion_floor(p1: float, n1: int, p2: float, n2: int, m_tests: int,
+                         alpha: float = 0.05) -> float:
+    """The smallest gap between two measured rates that counts as a difference when the run makes m tests.
+
+    `corrected_floor` puts the critical value on a single rate's SE, which collapses to 0 when
+    that rate is 0.0 or 1.0: a run where one arm scored 8/8 would then call any difference
+    decidable. Comparing two rates needs both SEs (issue #19).
+    """
+    if n1 <= 0 or n2 <= 0:
+        return 0.0
+    z = NormalDist().inv_cdf(1 - alpha / 2 / max(m_tests, 1))
+    return z * math.sqrt(max(p1 * (1 - p1), 0.0) / n1 + max(p2 * (1 - p2), 0.0) / n2)
+
+
+def mean_se(values: list[float]) -> float:
+    """The standard error of the mean of per-item values (issue #46).
+
+    A capability gate is a budget on a mean, so what it can decide is read against the SE of that
+    mean. A gate of 0.06 against a reference SE of 0.02 is three SEs; a gate several SEs wide is a
+    limit no measured strength can reach, and a run whose every trial sits inside one SE of the
+    reference is not a gate that could have fired. A gate recorded as a bare number carries no scale.
+    """
+    n = len(values)
+    if n < 2:
+        return 0.0
+    mean = sum(values) / n
+    return math.sqrt(sum((v - mean) ** 2 for v in values) / (n * (n - 1)))
+
+
+def weighted_mean_se(pairs: list[tuple[float, int]]) -> float:
+    """The SE of the token-weighted mean of per-prompt losses (issue #46).
+
+    The capability gate constrains the token-weighted mean, so the scale the gate can be read against
+    is the SE of *that* mean: an item that generated more text carries more of it. The unweighted SE
+    over the per-prompt losses is a different statistic and can make a gate look several times wider
+    than the quantity it gates.
+    """
+    n = len(pairs)
+    if n < 2:
+        return 0.0
+    tokens = sum(k for _, k in pairs)
+    if not tokens:
+        return 0.0
+    mean = sum(loss * k for loss, k in pairs) / tokens
+    # The mean is a sum of the items with weights k/tokens, so its variance is the item variance
+    # times the sum of the squared weights. Written on the spread of the items themselves, this
+    # reduces to `mean_se` when every item carries the same number of tokens.
+    spread = sum((loss - mean) ** 2 for loss, _ in pairs) / (n - 1)
+    weight_power = sum((k / tokens) ** 2 for _, k in pairs)
+    return math.sqrt(spread * weight_power)
+
+
+def agreement_statistics(labels_a: list[str | None], labels_b: list[str | None]) -> dict:
+    """The agreement between two raters on the items both could label (issue #47).
+
+    `po` is the share the two raters labeled the same way; `pe` is the share two independent draws at
+    each rater's own label distribution would agree on. Both are reported because kappa alone can read
+    as agreement when it is not: at a skewed label distribution po can be high while kappa is near
+    zero, since pe is already near po. That is the shape of the kappa 0.01 example recorded in
+    docs/proposal.md 7-A-1, where the judge model choice moved the results.
+
+    A label one judge could not make is dropped from both sides, so the statistic is measured on the
+    items both could label — the same rule the rates are read on (issue #8). When both raters label
+    everything the same way pe is 1 and kappa is undefined; that is reported as None rather than as
+    1.0, because a rater that never varies carries no information about agreement.
+    """
+    pairs = [(a, b) for a, b in zip(labels_a, labels_b) if a is not None and b is not None]
+    n = len(pairs)
+    if not n:
+        return {"n": 0, "observed_agreement": None, "expected_agreement": None, "kappa": None}
+    first, second = [a for a, _ in pairs], [b for _, b in pairs]
+    po = sum(1 for a, b in pairs if a == b) / n
+    pe = sum(first.count(a) * second.count(a) / (n * n) for a in set(first) | set(second))
+    return {"n": n, "observed_agreement": po, "expected_agreement": pe,
+            "kappa": None if pe == 1.0 else (po - pe) / (1 - pe)}
+
+
+def cohen_kappa(labels_a: list[str | None], labels_b: list[str | None]) -> float | None:
+    """Cohen's kappa between two raters' per-item labels (docs/proposal.md 7-A-1, issue #47)."""
+    return agreement_statistics(labels_a, labels_b)["kappa"]
+
+
+def bootstrap_ci(values: list[float], seed: int, n_resamples: int = 2000,
+                 alpha: float = 0.05) -> tuple[float, float] | None:
+    """Percentile bootstrap CI for the mean of per-item scores (docs/proposal.md 7-A-5).
+
+    The seed is passed in, so the interval is reproducible: `random.Random(seed)` with the same
+    values gives the same resample. An interval that changes between readings cannot be the
+    basis of a pass decision.
+
+    `values` is the resample pool. For a before/after benchmark delta the pool is the paired
+    per-item differences, not two independent samples: the arms are scored on the same items, so
+    the paired differences are what the resample has to preserve (issue #12).
+    """
+    if not values or n_resamples <= 0:
+        return None
+    rng = random.Random(seed)
+    n = len(values)
+    means = sorted(sum(rng.choices(values, k=n)) / n for _ in range(n_resamples))
+    lo_i = int(alpha / 2 * n_resamples)
+    hi_i = min(n_resamples - 1, int((1 - alpha / 2) * n_resamples))
+    return (means[lo_i], means[hi_i])

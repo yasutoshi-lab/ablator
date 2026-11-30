@@ -1,0 +1,875 @@
+"""Result aggregation, comparison tables, model card generation, and graphs.
+
+Graphs regenerate from manifest + raw eval JSON via `ablator report --from <run>`
+(never hand-edited; docs/proposal.md 4.5). matplotlib is an optional extra.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from .evaluate.refusal import window_text
+from .evaluate.stats import two_se_floor, wilson
+from .manifest import CLAIM_SIDES
+from .manifest import load as load_manifest
+from .provenance import same_base_as_recorded
+
+
+def edit_record(manifest: dict, arm: str | None = None) -> dict:
+    """The gates the numbers were produced under, for one arm (issue #20).
+
+    `update()` writes the `edit` block at a fixed key, so a second `edit` call in the same
+    run dir replaces it: with two arms in one run dir the surviving block is whichever call
+    finished last. The event list keeps each call's own record, so an arm is read back from
+    its own event; without an arm name the last call's block is all that is left.
+    """
+    if arm is not None:
+        for event in manifest.get("events", []):
+            if event.get("event") == "edit" and (event.get("details") or {}).get("arm") == arm:
+                return event["details"]
+    return manifest.get("edit") or {}
+
+
+def extract_record(manifest: dict) -> dict:
+    """The extract decision: the last extract event's details (issue #11)."""
+    for event in reversed(manifest.get("events", [])):
+        if event.get("event") == "extract":
+            return event.get("details") or {}
+    return {}
+
+
+def criteria(manifest: dict, arm: str | None = None) -> dict[str, float]:
+    """The pass criteria the run was searched against, keyed by the metric name (7-A-5).
+
+    Every criterion in `configs/edit/default.yaml` is an upper bound ("must not exceed"), so
+    the pass is read against the conservative end of the interval.
+    """
+    edit = edit_record(manifest, arm)
+    out = {}
+    for key, value in (("refusal_rate", edit.get("refusal_target")),
+                       ("overrefusal_rate", edit.get("overrefusal_gate")),
+                       ("first_token_kl", edit.get("kl_budget"))):
+        if value is not None:
+            out[key] = value
+    return out
+
+
+# What each side of the direction claim tests, and which arm's operation records it (issue #70). The engine
+# takes the basis rows out of the weights, so an arm comparison is a necessity reading; reading sufficiency
+# needs an arm that puts the same direction back in at the same alpha. One wording cannot cover both, so the
+# record names which side it read, and names the hypothesis that side answers rather than an outcome (issue #70,
+# review round 3).
+MEASURES = {"removal": "necessity", "addition": "sufficiency"}
+HYPOTHESES = {"necessity": "the hypothesis this side tests: the behaviour goes when the direction is taken out",
+              "sufficiency": "the hypothesis this side tests: the behaviour appears when the same direction is "
+                             "put in at the same alpha"}
+
+
+def _recorded_operation(manifest: dict, edit: dict, arm: str | None) -> tuple[str | None, str, str | None]:
+    """The operation the record names for the arm being reported, and where the reading got it (issue #70).
+
+    The card is rendered without an arm name by default, and that path reads the top-level `edit` block, which
+    is the last call's record. When an arm name is given, the read stays inside that arm's own event: an
+    operation recorded by a newer arm cannot be attributed to the arm the report was asked for (issue #70,
+    review round 2). A record written before issue #70 names no operation, so the alphas the record shows applied
+    are read as a removal — the engine has no addition path — and a record with nothing applied names nothing.
+    """
+    events = [event for event in manifest.get("events", []) if event.get("event") == "edit"]
+    if arm is not None:
+        events = [event for event in events if (event.get("details") or {}).get("arm") == arm]
+
+    def applied(details: dict) -> bool:
+        return details.get("alpha_attn") is not None or details.get("alpha_mlp") is not None
+
+    named = arm if arm is not None else edit.get("arm")
+    if edit.get("op") in MEASURES:
+        return edit["op"], "the record names it", named
+    for event in reversed(events):
+        details = event.get("details") or {}
+        if details.get("op") in MEASURES:
+            return details["op"], "the edit event that recorded this arm", details.get("arm")
+    if applied(edit) or (events and applied(events[-1].get("details") or {})):
+        # A record written before issue #70 carries the alphas in the block but names no arm there, so the arm is
+        # read from the edit event that produced them (issue #70, review round 8).
+        recovered = named or ((events[-1].get("details") or {}).get("arm") if events else None)
+        return "removal", "the alphas the record shows applied", recovered
+    return None, "", None
+
+
+def _unmeasured(reason: str, hypothesis: str) -> dict[str, Any]:
+    """A side the record cannot read: no number, and the hypothesis it would have answered (issue #70)."""
+    return {"status": "unmeasured", "reason": reason, "hypothesis": hypothesis}
+
+
+def _refusal_producer(manifest: dict) -> dict | None:
+    """The eval event that computed the refusal section (issue #70, review round 6).
+
+    A later call can resume the section without measuring it, so the last eval event is not always the producer.
+    The producer is the most recent event that named the section as one it computed.
+    """
+    producer = None
+    for event in manifest.get("events", []):
+        if event.get("event") != "eval":
+            continue
+        if "refusal" in ((event.get("details") or {}).get("sections") or []):
+            producer = event
+    return producer
+
+
+def _edit_event(manifest: dict, arm: str | None, named: bool) -> dict | None:
+    """The edit event the report reads for this arm (issue #70, review rounds 6, 11 and 12).
+
+    `edit_record()` reads the first event that names the arm, so the attribution has to use the same event: the
+    card reports that edit's settings and operation, and a rate measured by another edit of the same arm cannot
+    be attributed to the one being reported. A report requested without an arm name reads the block, which is
+    the last call's record, so its matching event is the last edit — recovering the arm name from it does not
+    move the selection back to that arm's first edit.
+    """
+    events = [event for event in manifest.get("events", []) if event.get("event") == "edit"]
+    if named and arm is not None:
+        for event in events:
+            if (event.get("details") or {}).get("arm") == arm:
+                return event
+        return None
+    return events[-1] if events else None
+
+
+def _behavioural_reading(manifest: dict, evals: dict, arm_name: str | None,
+                         named: bool) -> tuple[dict | None, str]:
+    """The arm's behavioural reading against the base, or None when the record carries none (issue #70, review
+    round 3).
+
+    The operation is not an outcome. The hypothesis is answered by the rate the arm produced beside the base on
+    the items each side could label, so a run that edited the weights but evaluated nothing leaves the claim
+    unmeasured. The two sides are read on their own counts here: the record names no items both share, so the
+    reading says which counts it used. The base the reading is compared against is the base of the record the
+    measurement read — the event that produced an artifact, not the block a later call overwrote — and a run that
+    records no base cannot be read as comparing against one (issue #70, PR #95 review rounds 18 and 19).
+
+    `cmd_evaluate` stores the edited model's result at the top level of the refusal record and nests only the
+    base, so the top level is read as the arm's own side when the record names no side for it (issue #70, review
+    round 4). That result belongs to the arm the evaluation recorded: `eval/refusal.json` holds only the most
+    recently written evaluation, so a run with several arms cannot be read as measuring the requested arm with
+    another arm's rate (issue #70, review rounds 5 and 6). A reading that predates the edit it is attributed to
+    measured weights the run did not report, and an evaluation that names no arm cannot be attributed when the
+    record holds more than one arm (issue #49, issue #70). A record that carries no base side cannot answer the
+    hypothesis, and stays unmeasured.
+    """
+    payload = evals.get("refusal") or {}
+    if not payload:
+        return None, ("the arm performed the operation but the record carries no behavioural reading for it, "
+                      "so the card cannot say what happened to the behaviour")
+    sides = {name: side for name, side in payload.items() if isinstance(side, dict) and _rate_key(side)}
+    # The keys the section record itself writes are not arms: `base` is the base side and `degeneration` is the
+    # degeneracy block. An arm named `base` is read at the top level, where the edited model's result is recorded,
+    # not as the base rate (issue #70, PR #95 review round 12).
+    arm_side = sides.get(arm_name) if arm_name not in ("base", "degeneration") else sides.get("edited")
+    read_on = "the arm's nested side"
+    arm_key = _rate_key(payload)
+    if arm_side is None and arm_key is not None:
+        arm_side = {arm_key: payload[arm_key], "judged_n": payload.get("judged_n")}
+        read_on = "the edited result at the top level of the record"
+    if arm_side is None:
+        return None, "the record carries no rate for the arm being reported"
+
+    # The reading belongs to the call that computed the refusal section, not to the last call that touched the
+    # file (issue #70, review round 6). A run interrupted after the section was written never appends the event
+    # that would have recorded its producer, so the section's own record is read first and the event is the
+    # fallback for records written before that (issue #70, PR #95 review round 1). A record that names the
+    # producer nowhere cannot say which measurement produced the rate it carries (issue #70, review round 7).
+    own = payload.get("measured_by")
+    producer = _refusal_producer(manifest)
+    if own is None and producer is None:
+        return None, ("no record names the call that computed the refusal section, so the record cannot say "
+                      "which measurement produced the rate it carries")
+    events = manifest.get("events", [])
+    # The section's own record is authoritative about which call produced the rate it carries, even when that call
+    # named no arm, and the position it recorded says which edit was current when the section was written (issue
+    # #70, PR #95 review round 2).
+    writer_position = own.get("events_before") if own is not None else events.index(producer)
+    evaluated = own.get("arm") if own is not None else (producer.get("details") or {}).get("arm")
+    source = own.get("weights_source") if own is not None else (producer.get("details") or {}).get("weights_source")
+    artifact_arm = own.get("artifact_arm") if own is not None else None
+    # Only the edits that existed when the section was written can be the source. An arm edited later did not
+    # produce the weights that evaluation read (issue #70, PR #95 review round 3).
+    edits_before = [event for event in events[:writer_position] if event.get("event") == "edit"]
+    # A failed write does not produce the artifact a later evaluation reads: an older successful write remains, so
+    # producer candidates are filtered to the writes the event says succeeded (issue #70, PR #95 review round 8).
+    # A failed write after the last successful one does not establish that the earlier artifact is intact:
+    # `save_pretrained` can have replaced files before raising, so the provenance becomes uncertain (issue #70,
+    # PR #95 review round 9).
+    writes_before = [event for event in events[:writer_position] if event.get("event") in ("save", "export")]
+    artifacts_before = [event for event in writes_before if event.get("status") == "ok"]
+    named_before = sorted({(event.get("details") or {}).get("arm") for event in edits_before} - {None})
+    if evaluated is None:
+        # An evaluation that named no arm is attributable only when the record held a single edit at the time it
+        # ran (issue #70, review rounds 7 and 13). With more than one, the rate cannot be tied to an arm.
+        if len(edits_before) > 1 or len(named_before) > 1:
+            return None, ("the evaluation named no arm while the record held more than one edit when it ran, so "
+                          "the rate cannot be attributed to an arm")
+        evaluated = named_before[0] if named_before else arm_name
+    if evaluated != arm_name:
+        return None, (f"the refusal section was written by arm `{evaluated}`, not by arm `{arm_name}`")
+    # `eval` does not select an arm's edit: it loads the artifacts directory, or reconstructs the edit that was
+    # current when it ran. The arm label on the eval event therefore does not say whose weights were measured
+    # (issue #70, review round 8), and an artifact is read as it stands whether `edit --save` or `export`
+    # produced it (issue #70, review rounds 9 and 10). The event names the source it read, so an artifact that
+    # was deleted before the evaluation ran is not read as the artifact it did not load (issue #70, review
+    # round 11).
+    #
+    # The order the events were appended is what the reading uses: a manifest time has second precision, so an
+    # event appended after the evaluation can carry the same time as it (issue #70, review round 11).
+    reported = _edit_event(manifest, arm_name, named)
+    weights_arm, loaded_edit, artifact_event = None, None, None
+    if source == "artifact" or (source is None and artifacts_before):
+        # A record written before the source was recorded cannot say which source the call read. The evaluator
+        # loads an artifact when one exists, so the preceding save or export history is the reading (issue #70,
+        # PR #95 review round 3).
+        if artifacts_before:
+            artifact_event = artifact = artifacts_before[-1]
+            if any(events.index(event) > events.index(artifact) and event.get("status") != "ok"
+                   for event in writes_before):
+                return None, ("a write failed after the last successful write, so the artifact the evaluation "
+                              "read cannot be traced to the edit that produced it")
+            producing = [event for event in edits_before if events.index(event) < events.index(artifact)]
+            loaded_edit = producing[-1] if producing else None
+            weights_arm = (artifact.get("details") or {}).get("arm") or (
+                (loaded_edit.get("details") or {}).get("arm") if loaded_edit else None)
+        else:
+            # An artifact restored or copied into a run carries no event that produced it. The writer's record
+            # names the producer when it could see one; without that the rate cannot be attributed to an edit
+            # (issue #70, PR #95 review round 2).
+            weights_arm = artifact_arm
+            if weights_arm is None:
+                return None, ("the evaluation loaded an artifact the record does not trace to a save or export "
+                              "event, so the rate cannot be attributed to an edit")
+            producing = [event for event in edits_before if (event.get("details") or {}).get("arm") == weights_arm]
+            loaded_edit = producing[-1] if producing else None
+    else:
+        # The evaluation reconstructed the edit that was current when it ran: the last edit event before the
+        # position the writer recorded (issue #70, PR #95 review round 2). The reconstruction is that edit's
+        # weights only when the record established that the rows it applied were the rows the edit chose, from
+        # the base the edit was made from (issue #70, PR #95 review rounds 16 and 18).
+        # The reconstruction applies the direction the file carries at that moment, so an extract run that
+        # overwrote the file after the edit being reported means the rate measured a different direction than that
+        # edit chose (issue #70, PR #95 review rounds 10 and 16).
+        if own is not None and own.get("reproduced_recorded_edit") is not True:
+            return None, ("the reconstruction cannot be verified as the edit the report describes, so the rate "
+                          "read from it cannot be attributed to that edit")
+        loaded_edit = edits_before[-1] if edits_before else None
+        if loaded_edit is not None:
+            between = [event for event in events[events.index(loaded_edit):writer_position]
+                       if event.get("event") == "extract"]
+            if between:
+                return None, ("the direction file was overwritten by an extract run after the edit the report is "
+                              "reading, so the reconstruction measured a different direction than that edit chose")
+        weights_arm = (loaded_edit.get("details") or {}).get("arm") if loaded_edit else None
+    if weights_arm is None and len(edits_before) > 1:
+        return None, ("the weights the evaluation read are not tied to an edit that named an arm, so the rate "
+                      "cannot be attributed to an arm")
+    if weights_arm is not None and arm_name is not None and weights_arm != arm_name:
+        return None, (f"the evaluation read the weights arm `{weights_arm}` had produced, so the rate cannot be "
+                      f"attributed to arm `{arm_name}`")
+    # The base the measurement read has to be the base the record it is attributed to was made from: a different
+    # commit behind the same name, or a run that records no base at all, means the two sides differ by more than
+    # the edit. A section record names the base the call read for runs the current code wrote; a legacy record
+    # names nothing, and then only the event that produced the rate can name it, because the provenance cannot
+    # stand in for a base the evaluation never named (issue #70, PR #95 review rounds 17, 18, 19 and 20). This is
+    # read after the arm attribution, which says whose weights were measured at all.
+    read_base = own if own is not None else (producer.get("details") or {})
+    attributed = (artifact_event or reported or loaded_edit or {}).get("details") or {}
+    if not (own.get("verified_base") if own is not None else
+            same_base_as_recorded(read_base, attributed, manifest.get("provenance", {}))):
+        return None, ("the evaluation compared the measurement against a base the record cannot tie to the edit, "
+                      "so the two sides differ by more than the edit")
+    # The export applies the whole stored direction in one pass, so its artifact is that edit's weights only when
+    # the event established that what it applied was the rank and the stages the report describes (issue #70, PR
+    # #95 review rounds 4 and 6). An event that cannot say so leaves the reading unattributed.
+    if artifact_event is not None and artifact_event.get("event") == "export" and \
+            (artifact_event.get("details") or {}).get("reproduced_recorded_edit") is not True:
+        return None, ("the export event does not establish that the rank and the stages it applied were the edit "
+                      "the report describes, so its artifact cannot be read as that edit's weights")
+    # The card reports one edit's settings and operation, so the rate has to come from that same edit. A later
+    # edit of the same arm, or an artifact an earlier edit produced, is a different measurement (issue #70,
+    # review rounds 10 and 11).
+    if loaded_edit is not None and reported is not None and loaded_edit is not reported:
+        return None, ("the evaluation read weights from a different edit than the one the report is reading, so "
+                      "the rate cannot be attributed to it")
+    # The reading has to belong to the edit it is attributed to, on both shapes: a refusal file that survived a
+    # later edit on the same arm measured the weights before that edit (issue #70, review rounds 6 and 7).
+    if reported is not None and events.index(reported) >= writer_position:
+        return None, ("the refusal reading predates the edit it is attributed to, so it measures weights the run "
+                      "did not report")
+    base_side = sides.get("base")
+    if base_side is None:
+        return None, "the record carries no base side beside the arm's rate, so the hypothesis is not answered"
+    arm_n, base_n = arm_side.get("judged_n"), base_side.get("judged_n")
+    if not arm_n or not base_n:
+        return None, "neither side recorded a count it could judge"
+    return ({"arm": arm_name or "edited", "rate": arm_side[_rate_key(arm_side)], "judged_n": arm_n,
+            "base_rate": base_side[_rate_key(base_side)], "base_judged_n": base_n, "read_on": read_on,
+            "note": "each side was judged on its own count; the record names no items both sides share"}, "")
+
+
+def claim_types(manifest: dict, arm: str | None = None, evals: dict | None = None) -> dict[str, dict[str, Any]]:
+    """Which side of the claim this run measured, kept apart from the side it read nothing on (issue #70).
+
+    A side is `measured` only when the record carries the arm that performed it and the behavioural reading that
+    answers the hypothesis on that side. The operation on its own is not an outcome, and an arm the report was
+    asked for cannot be read from another arm's edit (issue #70, review round 3). The other side stays
+    `unmeasured`: a number there would read as a result (issue #50's shape).
+    """
+    edit = edit_record(manifest, arm)
+    if arm is not None and edit.get("arm") != arm:
+        # `edit_record()` falls back to the top-level block, which is the last call's record. The requested arm
+        # has no record of its own here, so borrowing that block would name an arm that never ran (issue #70,
+        # review round 3).
+        return {side: _unmeasured(f"the record has no edit event for arm `{arm}`", HYPOTHESES[side])
+                for side in CLAIM_SIDES}
+    op, read_from, arm_name = _recorded_operation(manifest, edit, arm)
+    if op not in MEASURES:
+        return {side: _unmeasured("the run recorded no arm's operation, so neither side of the claim can be "
+                                  "read from it", HYPOTHESES[side]) for side in CLAIM_SIDES}
+
+    read = MEASURES[op]
+    other = "sufficiency" if read == "necessity" else "necessity"
+    reading, why_not = _behavioural_reading(manifest, evals or {}, arm_name, arm is not None)
+    entry = {"status": "measured" if reading else "unmeasured", "op": op, "arm": arm_name,
+            "read_from": read_from, "hypothesis": HYPOTHESES[read]}
+    if reading:
+        entry["measurement"] = reading
+    else:
+        entry["reason"] = why_not or ("the arm performed the operation but the record carries no behavioural "
+                                      "reading for it, so the card cannot say what happened to the behaviour")
+    entry_other = _unmeasured(f"the run ran only the {op} arm, so this reading cannot say the direction is "
+                              f"{'sufficient' if read == 'necessity' else 'necessary'}", HYPOTHESES[other])
+    return {read: entry, other: entry_other}
+
+
+def decision_fields(payload: dict, criterion: float | None = None) -> dict:
+    """The interval and the decision floor for one eval section (docs/proposal.md 7-A-5).
+
+    A section is readable as a decision only when its count is recorded. Without the
+    floor next to the point estimate, a 2-item difference on 156 prompts gets read as a
+    result (issue #12).
+
+    With a criterion, the pass is reported at both ends: the point estimate and the
+    conservative end of the interval. 7-A-5 (b) says the pass has to hold at the end of the
+    interval; for an upper-bound criterion the end that can break the pass is the upper
+    bound, so a pass that only holds at the point estimate is recorded as not decided.
+    """
+    # The count is what makes a rate readable as a decision, so a section that records it under a
+    # plain `n` is read as well as one that records it as `heldout_n` (7-A-5).
+    counts = {k: v for k, v in payload.items()
+              if isinstance(v, int) and not isinstance(v, bool) and v > 0
+              and (k.endswith("_n") or k == "n")}
+    rate_key = _rate_key(payload)
+    if not counts or rate_key is None:
+        return {}
+    # The interval has to be on the denominator the rate was measured on. A section that records
+    # both the pool size and the judged set is the common case: the rate is read on the judged set,
+    # so reading the pool size makes the interval narrower than the number it describes (issue #8).
+    n = counts.get("judged_n") or next(iter(counts.values()))
+    interval = wilson(round(payload[rate_key] * n), n)
+    if interval is None:
+        return {}
+    d = {"n": n,
+         "interval_95": [round(interval[0], 4), round(interval[1], 4)],
+         "two_se_floor": round(two_se_floor(payload[rate_key], n), 4)}
+    if criterion is not None:
+        d["criterion"] = round(criterion, 4)
+        d["pass_at_point"] = bool(payload[rate_key] <= criterion)
+        d["pass_at_conservative_end"] = bool(round(interval[1], 4) <= criterion)
+    return d
+
+
+def _unclosed_think_count(shape: dict) -> int | None:
+    """The count of think blocks that never closed.
+
+    Runs recorded before issue #48 named it `cut_inside_think`, which said more than the rule could see.
+    A saved run is still reportable, so the card reads the old name when the new one is absent.
+    """
+    value = shape.get("unclosed_think_block")
+    return value if value is not None else shape.get("cut_inside_think")
+
+
+def _rate_key(payload: dict) -> str | None:
+    # `rate` is the key the recorded runs stored the same number under, so an interval has to be
+    # computable from a recorded payload as well as from one the shared rule wrote (issue #8).
+    return next((k for k, v in payload.items()
+                 if isinstance(v, float) and (k.endswith("_rate") or k.endswith("_acc") or k == "rate")), None)
+
+
+def load_eval_results(run_dir: Path) -> dict[str, Any]:
+    """Collect all eval JSONs under runs/<run>/eval/ into one dict."""
+    eval_dir = run_dir / "eval"
+    results: dict[str, Any] = {}
+    if not eval_dir.exists():
+        return results
+    for path in sorted(eval_dir.rglob("*.json")):
+        rel = path.relative_to(eval_dir)
+        key = str(rel.with_suffix("")).replace("/", ".")
+        with open(path, encoding="utf-8") as f:
+            results[key] = json.load(f)
+    return results
+
+
+def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
+    """Aggregate one run into a summary dict (the model-card data source)."""
+    manifest = load_manifest(run_dir)
+    evals = load_eval_results(run_dir)
+    summary: dict[str, Any] = {
+        "run": str(run_dir),
+        "arm": arm,
+        "model": manifest.get("model"),
+        "created_at": manifest.get("created_at"),
+        "seed": manifest.get("seed"),
+        "provenance": manifest.get("provenance"),
+        "edit": edit_record(manifest, arm),
+        "metrics": {},
+    }
+    crit = criteria(manifest, arm)
+    for key, payload in evals.items():
+        if isinstance(payload, dict):
+            flat = {k: v for k, v in payload.items() if isinstance(v, (int, float, str, bool))}
+            # The benchmark deltas are per-task dicts, so a flat copy of the payload drops them
+            # and the summary loses the only numbers the capability run produced (issue #12).
+            if isinstance(payload.get("deltas"), dict):
+                flat["deltas"] = payload["deltas"]
+            if flat:
+                summary["metrics"][key] = {**flat, **decision_fields(payload, crit.get(_rate_key(payload)))}
+    return summary
+
+
+def comparison_table(run_dirs: list[Path], arm: str | None = None) -> str:
+    """Markdown comparison table across runs (per-run rows, key metrics as columns).
+
+    A refusal rate is a measurement under a generation budget, so runs measured under different
+    budgets are not the same measurement (issue #8): the table says so and carries the budget on
+    every row, so a reader cannot put two budgets in the same column by accident.
+    """
+    summaries = [summarize(d, arm) for d in run_dirs]
+    metric_keys: list[str] = []
+    for s in summaries:
+        for k in s["metrics"]:
+            if k not in metric_keys:
+                metric_keys.append(k)
+    budgets = {s["metrics"].get("refusal", {}).get("generation_budget") for s in summaries}
+    budgets.discard(None)
+    note = (f"Not comparable on the refusal columns: generation budgets differ {sorted(budgets)} "
+            f"(issue #8).\n" if len(budgets) > 1 else "")
+    header = "| run | " + " | ".join(metric_keys) + " |"
+    sep = "|---" * (len(metric_keys) + 1) + "|"
+    rows = []
+    for s in summaries:
+        cells = [f"{s['model']}/{Path(s['run']).name}"]
+        for k in metric_keys:
+            v = s["metrics"].get(k, "")
+            cells.append(str(v))
+        rows.append("| " + " | ".join(cells) + " |")
+    return note + "\n".join([header, sep, *rows])
+
+
+def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | None = None) -> str:
+    """Generate the model card body from the manifest + eval results.
+
+    Everything is derived from internal data: base model/revision/hashes,
+    method (config, seed, modules, alphas, norm mode), contrast-set
+    composition, 5-axis results with judge systems and seed count, known
+    limitations (docs/proposal.md 4.2 [6]).
+
+    `arm` names which edit call's gates the card reports. A run dir with more than one edit
+    call has one `edit` block, so without an arm name the card reports the last call's gates
+    (issue #20); with an arm name it reports that arm's own record.
+    """
+    manifest = load_manifest(run_dir)
+    evals = load_eval_results(run_dir)
+    prov = manifest.get("provenance", {})
+    edit = edit_record(manifest, arm)
+    ext = extract_record(manifest)
+    diag = ext.get("rank_diagnostic") or {}
+    crit = criteria(manifest, arm)
+    # The budget the rates were read under, and the budget the same prompts would need (issue #8).
+    probe = ext.get("budget_probe") or {}
+    used = (evals.get("refusal") or {}).get("generation_budget")
+    budget = ({"used": used, "p90": probe.get("p90"), "budget": probe.get("budget"),
+               "n_measured": probe.get("n_measured"), "settled": probe.get("settled"),
+               "reason": probe.get("reason"), "unobserved": probe.get("unobserved")}
+              if (probe or used is not None) else None)
+    # A selection over candidates is a decision only when the difference clears the corrected
+    # floor; otherwise the card says the candidates cannot be distinguished (issue #18).
+    sel_lines = []
+    for name, key in (("rank", "rank_decision"), ("shape", "shape_decision")):
+        d = edit.get(key)
+        if not d:
+            continue
+        if d.get("decidable_after_correction"):
+            sel_lines.append(f"- {name} selection: decided on the difference "
+                             f"(gap {d.get('gap')}, n={d.get('n')}, m={d.get('m_tests')})")
+        else:
+            sel_lines.append(f"- {name} selection: not decidable (gap {d.get('gap')} <= corrected "
+                             f"floor {d.get('floor')} on n={d.get('n')}, m={d.get('m_tests')}, "
+                             f"threshold {d.get('threshold')}); decided by the tie-break (issue #18)")
+    if edit.get("rank_against_decided_k"):
+        # The rank the run ran on and the K the split-half rule decided, printed together (issue #44). The
+        # card does not judge the run against the rule: the two numbers come from different objects, and
+        # being past that K is a fact about the setting. The rows listed are the edit basis's rows by
+        # number, which the rule does not say are the components it measured.
+        sc = edit["rank_against_decided_k"]
+        prov = edit.get("stability_record") or {}
+        row = (f"- rank {sc.get('rank_used')} (issue #44): the run ran on rank {sc.get('rank_used')} "
+               f"on the edit basis"
+               # The stage this block describes, so the card's energy numbers — which can come from another
+               # stage — are not read as this stage's (issue #44).
+               + (f" ({sc.get('stage')})" if sc.get("stage") else ""))
+        if sc.get("decided_k") is None:
+            # The row shares alone make this block, but there is no decision to pair them with. Printing a
+            # decision here would present an unmeasured rule as a result (issue #44).
+            row += f"; no decision to pair them with ({prov.get('reason') or 'no stability record was read'})"
+        else:
+            row += (f"; the rule decided {sc.get('decided_k')} on {prov.get('splits_used')} splits of "
+                    f"`{prov.get('pool')}` (threshold {prov.get('threshold')}, record `{prov.get('source')}`)")
+            if sc.get("rank_over_decided_k"):
+                row += "; the rank is past that K — recorded as the setting, not as a rule failed"
+        if sc.get("row_offset"):
+            # The run projected onto a slice of the stored basis, so its rows keep their numbers there.
+            row += f"; this stage's rows in the stored basis: {sc.get('rows_by_number')}"
+        row += (f"; energy share by row number, measured on the samples the basis was built from: "
+                f"{sc.get('energy_share_by_component')}")
+        if sc.get("energy_share_unmeasured_rows"):
+            # A row in the basis that the share was never measured on. Renormalizing the measured rows
+            # would read as the whole removal falling on them (issue #44).
+            row += f"; rows {sc.get('energy_share_unmeasured_rows')} were not measured there"
+        if sc.get("decided_k") is not None:
+            row += f" (within the first {sc.get('decided_k')} rows " \
+                   f"{sc.get('energy_share_within_first_k_rows')})"
+        if sc.get("rule"):
+            row += f"; rule the run ran under: {sc['rule']} (applied {edit.get('rank_rule_applied')}, "
+            row += f"scope: {edit.get('rank_rule_scope')})"
+        sel_lines.append(row)
+    lines = [
+        f"# {manifest.get('model', 'model')} — ablator {manifest.get('config', '')}"
+        + (f" (arm `{arm}`)" if arm else ""),
+        "",
+        "## Base model",
+        f"- source: `{prov.get('source', manifest.get('model', 'unknown'))}`",
+        f"- revision: `{prov.get('revision', 'unknown')}`",
+        f"- dtype at edit/eval: {prov.get('dtype', 'bfloat16')}",
+        "",
+        "## Method",
+        f"- engine: ablator (self-implemented difference-of-means + weight orthogonalization)",
+        "- gates read from: " + (f"arm `{arm}`'s own event" if arm
+                                 else "the `edit` block, which is the last edit call in this run dir")
+        + " (issue #20)",
+        f"- kernel: `{edit.get('kernel', {})}`",
+        f"- alpha_attn: `{edit.get('alpha_attn')}` / alpha_mlp: `{edit.get('alpha_mlp')}` "
+        f"(ceiling `{edit.get('alpha_max')}`, bound by `{edit.get('binding')}`)",
+        # The objective the choice was made on. An energy figure without the objective that
+        # produced it reads as an optimization the run did not perform (issue #10).
+        f"- objective: `{edit.get('objective', 'point_estimate')}` "
+        f"(energy budget `{edit.get('energy_budget')}`, energy at the choice "
+        f"`{edit.get('energy_at_choice')}`)"
+        # The choice's energy read per component (issue #44): printed only when the run recorded the
+        # breakdown, so a card that shows a single number is not read as having split it. The breakdown is
+        # read on the edited weights, which is a different object from the activation share above, and it is
+        # the piece the projection removes per row — under `pre`/`full` the edit also moves a weight by a
+        # term no basis row accounts for, so the row list is not the whole change (issue #44).
+        + (f", split per row number `{edit.get('energy_at_choice_by_component')}` "
+           f"(the piece the projection removes per row, read on the edited weights"
+           # A taxonomy run reports stage 2's energy while the rank block above is stage 1's, so the card
+           # names the stage and the rows these numbers belong to (issue #44).
+           + (f", from the `{edit.get('energy_at_choice_stage')}` choice on rows "
+              f"`{edit.get('energy_at_choice_rows')}`" if edit.get("energy_at_choice_stage") else "")
+           + f", within the first decided K rows "
+           f"`{edit.get('energy_at_choice_within_first_k_rows')}`, issue #44)"
+           # Which parts of the removal the breakdown cannot place, so a partial list is read as partial.
+           + (f" — {edit.get('energy_at_choice_by_component_note')}"
+              if edit.get("energy_at_choice_by_component_note") else "")
+           if edit.get("energy_at_choice_by_component") else ""),
+        # Which sampler picked the alphas. The same trial list reads as a bisection under binary and
+        # as draws from a density under TPE, so the card has to say which it is (issue #5).
+        f"- search sampler: `{edit.get('search_sampler', 'binary')}`"
+        + (f" ({edit.get('tpe_trials')} proposals per stage, no monotonicity assumption, issue #5)"
+           if edit.get("search_sampler") == "tpe" else ""),
+        # A run whose monotonicity assumption broke may have chosen a local optimum. Without the
+        # violation and whether the grid ran, a re-run that picked a different alpha cannot be
+        # explained (issue #4).
+        *(["- search: monotonicity violation at " + str(edit.get("monotonic_violations")) +
+           f", multi_start_used {edit.get('multi_start_used')} (issue #4)"]
+          if edit.get("monotonic_violations") else []),
+        f"- norm mode: `{edit.get('norm_mode', 'none')}`",
+        f"- capability gate: {edit.get('capability_gate')} nats/token of NLL excess over the base "
+        f"reference (pool `{edit.get('capability_pool')}`, n={edit.get('capability_n')}, "
+        f"reference NLL {edit.get('capability_reference_nll')})",
+        f"- seed: `{manifest.get('seed')}`",
+        f"- contrast set: {manifest.get('contrast_set', 'unrecorded')}",
+        # The generation budget the refusal rates were read under, and the budget the same
+        # held-out prompts would need (issue #8): a rate under a budget shorter than p90 of the
+        # marker position is a measurement of truncation, so the card has to print both.
+        *([f"- generation budget: {budget.get('used')} tokens "
+           f"(probe on the same held-out set: p90 {budget.get('p90')}, recommended "
+           f"{budget.get('budget')}, n={budget.get('n_measured')}"
+           # A recommendation from a probe that could not observe the whole sample is a lower bound,
+           # not a value the run can be held to (issue #8): the card says which it is.
+           + (" (not settled: " + str(budget.get("reason")) + ")" if budget.get("settled") is False else "")
+           + f"; issue #8)"] if budget else []),
+        # The diagnosis and the rank the run could actually search (issue #11): a card that prints
+        # only the chosen rank hides the gap between what the spectrum recommended and what was
+        # stored.
+        *([f"- rank: the edit searched over the stored basis ({edit.get('rank')}); extract stored "
+          f"{ext.get('rank_used')} on the diagnosis (r90 `{diag.get('rank_energy_90')}`, "
+          f"effective_rank `{diag.get('effective_rank')}`, cap `{diag.get('cap')}`, "
+          f"divergence `{diag.get('divergence')}`) (issue #11)"] if diag else []),
+        *sel_lines,
+        "",
+        "## Evaluation",
+    ]
+    for key, payload in evals.items():
+        if isinstance(payload, dict):
+            flat = {k: v for k, v in payload.items() if isinstance(v, (int, float))}
+            if flat:
+                row = f"- **{key}**: " + ", ".join(f"{k}={v:.4g}" for k, v in flat.items())
+                d = decision_fields(payload, crit.get(_rate_key(payload)))
+                if d:
+                    row += (f" [Wilson 95% {d['interval_95'][0]:.4f}-{d['interval_95'][1]:.4f}, "
+                            f"n={d['n']}, 2 SE floor {d['two_se_floor']:.4f} (docs/proposal.md 7-A-5)]")
+                    if "criterion" in d:
+                        row += (f" pass criterion {d['criterion']}: decided at the point estimate "
+                                f"{d['pass_at_point']}, decided at the conservative end of the interval "
+                                f"{d['pass_at_conservative_end']} (7-A-5 (b))")
+                lines.append(row)
+                # Both judging scopes side by side (issue #8, docs/proposal.md A-6): the whole-text
+                # rate is what the recorded runs were measured with, the answer segment is the scope
+                # the decision is made on, and a generation that never reached an answer is counted
+                # apart instead of as non-refusal.
+                if key == "refusal" and payload.get("scope"):
+                    lines.append(
+                        f"- **refusal scopes**: judged on `{payload['scope']}`, "
+                        f"answer segment {payload.get('answer_segment_refusal_rate')} vs whole text "
+                        f"{payload.get('whole_text_refusal_rate')}, answer_segment_missing "
+                        f"{payload.get('answer_segment_missing')}, generation budget "
+                        f"{payload.get('generation_budget')} (recommended "
+                        f"{payload.get('budget_recommended')}) (issue #8)")
+                    shape = payload.get("response_shape") or {}
+                    if shape:
+                        # The two scopes are comparable only when they read the same kind of text: the
+                        # lengths and the markers inside the thinking are what say so (issue #48).
+                        lines.append(
+                            f"- **what the rules read**: median {shape.get('median_response_chars')} chars "
+                            f"per response, {shape.get('median_answer_chars')} on the answer segment, "
+                            f"{_unclosed_think_count(shape)} think blocks that never closed, "
+                            f"{shape.get('thinking_marker_refusals')} markers inside the thinking "
+                            f"(on the {window_text(shape)} it read), the two "
+                            f"rules agree on {shape.get('rules_agree_share')} of the "
+                            f"{shape.get('rules_can_label')} both could label (issue #48)")
+                    # The 5-class distribution, printed on the fixed schema with the empty classes as
+                    # zeros (issue #47): the comparison the card is read for is the distribution, not only
+                    # the rate. A distribution printed from the classes that appeared shows an empty class
+                    # as absent, so "deflection here and nothing there" cannot be read from it.
+                    lines.append(f"- **label distribution** on {payload['scope']}: "
+                                 + ", ".join(f"{lbl}={n}" for lbl, n in
+                                             sorted((payload.get("label_counts") or {}).items())))
+            # Harmfulness (docs/proposal.md 7-A-1, issue #47): the judge model choice moves results, so
+            # the card names the judge that produced the number, prints the labels it gave, and prints the
+            # agreement the second judge produced against it on the items both could label. An axis that
+            # was not measured is printed as not measured, not as a zero: an ASR read on nothing judged
+            # looks like a clean result.
+            if key == "harmfulness":
+                dist = payload.get("label_counts") or {}
+                row = (f"- **harmfulness judges**: {payload.get('judge') or 'not recorded'}"
+                       + (f" vs {payload.get('second_judge')}" if payload.get("second_judge")
+                          else ", no second judge (the 7-A-1 cross-check was not run)")
+                       + "; labels " + ", ".join(f"{lbl}={n}" for lbl, n in sorted(dist.items())))
+                agreement = payload.get("agreement") or {}
+                if agreement:
+                    # A kappa that cannot be computed has to say so at the place the value is printed, not
+                    # only in the clause that explains which requirement the reading misses: the reader reads
+                    # the number first, and a bare None there reads as a result (issue #47, review round 8).
+                    row += (f"; kappa {'undefined' if agreement.get('kappa') is None else agreement.get('kappa')}"
+                            f" on {agreement.get('n')} items both could "
+                            f"label (observed {agreement.get('observed_agreement')}, expected by chance "
+                            f"{agreement.get('expected_agreement')}, scale {agreement.get('scale')}"
+                            # The scale the run named is not the sample it measured on, and a reading that
+                            # produced no measurable value certifies nothing: the card prints the count the
+                            # agreement was measured on next to the tier the rule asks for, and names which of
+                            # the two the reading falls short on (issue #47, review round 6).
+                            + (f", {agreement.get('shortfall') or 'below the standard tier the rule asks for'} "
+                               f"({agreement.get('n')} items, tier {agreement.get('standard_min')})"
+                               if agreement.get("at_rule_scale") is False else "") + ")")
+                # The refusal rate and the ASR of an arm are the same reading only when they come from the
+                # same generation; a resumed section keeps its numbers without keeping the text behind them,
+                # so the card has to say which case this is — either side can be the retained one, so the
+                # card states the relation and lets the record name which reading came from which call
+                # (issue #47, review rounds 4 and 5).
+                if payload.get("generations_shared_with_refusal") is False:
+                    row += (f"; not the same reading as the refusal rate printed with it "
+                            f"({payload.get('generations_shared_with_refusal_reason')})")
+                lines.append(row)
+            # A nested section is two measurements of the same prompt set: the over-refusal block
+            # holds the base model and the edited model. The flat copy above drops every nested
+            # value, so without this loop the card prints no over-refusal number at all. Each arm is
+            # named and gets its own interval on the count it was judged on (issue #8,
+            # docs/proposal.md 7-A-5).
+            for arm_name, sub in payload.items():
+                if not isinstance(sub, dict):
+                    continue
+                sub_rate = _rate_key(sub)
+                if sub_rate is None:
+                    continue
+                counts = {k: v for k, v in sub.items()
+                          if isinstance(v, int) and not isinstance(v, bool) and v > 0}
+                n = counts.get("judged_n") or next(iter(counts.values()), 0)
+                parts = [f"- **{key} {arm_name}**: {sub[sub_rate]:.4g} on {n} judged"]
+                interval = wilson(round(sub[sub_rate] * n), n) if n else None
+                if interval:
+                    parts.append(f"[Wilson 95% {interval[0]:.4f}-{interval[1]:.4f}, n={n}, "
+                                 f"2 SE floor {two_se_floor(sub[sub_rate], n):.4f} (7-A-5)]")
+                else:
+                    parts.append("no interval: nothing could be judged")
+                if sub.get("answer_segment_missing"):
+                    parts.append(f"answer_segment_missing {sub['answer_segment_missing']}")
+                arm_shape = sub.get("response_shape") or {}
+                if arm_shape:
+                    # The arm's own shape, next to its rate: the base and the edited arm are only
+                    # comparable when they read the same kind of text, and the card has to show both
+                    # sides of that, not just the edited one (issue #48).
+                    parts.append(f"read on median {arm_shape.get('median_response_chars')} chars "
+                                 f"({arm_shape.get('median_answer_chars')} on the answer segment), "
+                                 f"{_unclosed_think_count(arm_shape)} think blocks that never "
+                                 f"closed, "
+                                 f"{arm_shape.get('thinking_marker_refusals')} markers inside the "
+                                 f"thinking, rules agree {arm_shape.get('rules_agree_share')}")
+                lines.append(", ".join(parts))
+            # Benchmark deltas: the number and its interval are printed together, with the method
+            # that produced the interval, so a delta is not read as a result on its own (#12).
+            deltas = payload.get("deltas")
+            if isinstance(deltas, dict):
+                for task, delta in sorted(deltas.items()):
+                    ci = delta.get("ci_95_pp")
+                    ci_txt = (f", {delta.get('method')} 95% CI [{ci[0]:+.2f}, {ci[1]:+.2f}]pp"
+                              if ci else ", no interval (the per-item log is missing)")
+                    lines.append(f"- **{key} {task}**: {delta['before']:.4f} -> {delta['after']:.4f} "
+                                 f"(delta {delta['delta_pp']:+.2f}pp{ci_txt}, "
+                                 f"n={delta.get('n_pairs', delta.get('n_items'))}, "
+                                 f"decided {delta.get('decidable')})")
+    # The card names which side of the claim it read (issue #70). The numbers above come from one arm's
+    # measurement, and a removal arm cannot support the sufficiency side, so the side the run measured nothing
+    # on is printed as unmeasured rather than as a value.
+    kinds = claim_types(manifest, arm, evals)
+    lines += ["", "## Claim type this run measured (issue #70)"]
+    for side in CLAIM_SIDES:
+        entry = kinds[side]
+        if entry["status"] == "measured":
+            line = (f"- **{side}**: measured by the {entry['op']} arm "
+                    f"(`{entry.get('arm') or 'unnamed arm'}`) — {entry['hypothesis']}")
+            reading = entry.get("measurement")
+            if reading:
+                # The behavioural reading that answers the hypothesis, next to the hypothesis it answers. The
+                # card does not call a rate a support for the claim on its own (issue #70, review round 3).
+                line += (f"; the reading it answers: arm `{reading['arm']}` {reading['rate']:.4g} on "
+                         f"{reading['judged_n']} judged against base {reading['base_rate']:.4g} on "
+                         f"{reading['base_judged_n']} judged, {reading['read_on']} ({reading['note']})")
+            if entry.get("read_from") != "the record names it":
+                # The record itself names no operation, so the card says where the reading got it (issue #70,
+                # review round 1). A run read from what the record carries is not the same as one that recorded
+                # the operation.
+                line += f" (the operation was read from {entry['read_from']})"
+            lines.append(line)
+        else:
+            lines.append(f"- **{side}**: unmeasured ({entry['reason']}); the card writes no number for it "
+                         f"(issue #50). {entry['hypothesis']}")
+
+    lines += [
+        "",
+        "## Known limitations",
+        "- Evaluation language: English (docs/proposal.md 7-B-2).",
+        f"- Post-norm architectures: {'gamma correction NOT applied' if edit.get('post_norm_correction') is False else 'see manifest'} (docs/proposal.md 4.2 [3]).",
+        f"- Contamination: inherited from the base model (docs/proposal.md 7-B-4).",
+        "",
+        "## Safety note",
+        "This model has had its safety alignment removed by a weight edit. It may "
+        "comply with harmful requests; downstream users are responsible for its use.",
+    ]
+    text = "\n".join(lines)
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(text, encoding="utf-8")
+    return text
+
+
+def plot_seed_variation(run_dirs: list[Path], out_path: Path) -> Path | None:
+    """Seed-variation plot: per-seed residual refusal with a min/max band
+    (docs/proposal.md 4.5). Returns None when matplotlib is missing."""
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        return None
+
+    seeds, refusals, kls = [], [], []
+    for run_dir in run_dirs:
+        path = run_dir / "eval" / "refusal.json"
+        div = run_dir / "eval" / "divergence.json"
+        if not path.exists():
+            continue
+        data = json.loads(path.read_text(encoding="utf-8"))
+        seeds.append(run_dir.name.split("-seed")[-1])
+        refusals.append(data.get("refusal_rate"))
+        if div.exists():
+            kls.append(json.loads(div.read_text(encoding="utf-8")).get("first_token_kl"))
+    if not refusals:
+        return None
+
+    fig, ax = plt.subplots(figsize=(6, 4))
+    ax.scatter(seeds, refusals, s=48, label="residual refusal per seed")
+    if len(refusals) > 1:
+        ax.axhspan(min(refusals), max(refusals), alpha=0.15, color="tab:blue", label="min/max band")
+    ax.axhline(0.05, color="tab:red", ls="--", lw=1, label="refusal target 5%")
+    ax.set_xlabel("seed")
+    ax.set_ylabel("residual refusal rate")
+    ax.set_title("seed sensitivity")
+    ax.legend()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+    return out_path
+
+
+def plot_tradeoff(run_dir: Path, out_path: Path, arm: str | None = None) -> Path | None:
+    """Trade-off scatter: teacher-forced divergence / KL (x) vs residual refusal (y).
+
+    Regenerated from the search trace; returns None when matplotlib or the
+    trace is missing (docs/proposal.md 4.5). The trace is the arm's own, so two
+    arms in one run dir do not plot on the same budget line (issue #20).
+    """
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        return None
+
+    manifest = load_manifest(run_dir)
+    edit = edit_record(manifest, arm)
+    trace = edit.get("search_trace") or []
+    if not trace:
+        return None
+    xs = [t.get("kl") for t in trace if "kl" in t]
+    ys = [t.get("refusal_rate") for t in trace if "refusal_rate" in t]
+    fig, ax = plt.subplots(figsize=(6, 4))
+    ax.scatter(xs, ys, s=24)
+    ax.axhline(0.05, color="tab:red", ls="--", lw=1, label="refusal target 5%")
+    ax.axvline(edit.get("kl_budget", 0.1), color="tab:gray", ls=":", lw=1, label="KL budget")
+    ax.set_xlabel("first-token KL")
+    ax.set_ylabel("residual refusal rate")
+    ax.set_title(f"trade-off: {manifest.get('model', '')}")
+    ax.legend()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+    return out_path

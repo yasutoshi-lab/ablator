@@ -1,0 +1,718 @@
+"""The controls the direction claim needs (issue #66).
+
+The claim that a refusal direction carries the behaviour rests on a comparison against the base model. A
+movement can also be a property of the size of the vector and of the layer it is injected at, and not of the
+direction itself. Two controls separate those:
+
+  - a **norm-matched random vector**, injected at the same layer with the same alpha: the content of the
+    vector is what differs;
+  - the **direction estimated at a different layer**, injected at that layer: the place the estimator was read
+    at is what differs.
+
+The survey record (TASK Memory, and the Gemma refusal-register paper) is where this shape comes from: a
+norm-matched random vector reached the same value as the direction (0.816 against 0.816), and the direction
+only separated from it at 0.919.
+
+A control is only evidence when it is usable. A side that produced nothing judged, or that was read on another
+set, scope or budget, cannot support or contradict the claim, and the record says which side cannot be read.
+An inconclusive control is not evidence that the control has no effect, so the claim is not attributed to the
+direction until every control is a comparison the sample could decide.
+
+The floor keeps its uncertainty at the boundary. `two_proportion_floor` reads p(1-p), which is 0 at 0% and
+100%, so a single judged item on each side would be called significant. A Wilson interval at the same
+corrected critical value still has width there, so the floor is the wider of the two.
+
+The floor a movement is read against is the wider of that sampling bound and the difference the harness
+produced on a null repeat of the same items (issue #68). The record names both so a run cannot read one as the
+other, and says which of the two decided the movement.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from statistics import NormalDist
+import math
+
+import torch
+
+from ..evaluate.noise import (EQUALITY_TOLERANCE_PP, conditions_mismatch, decision_floor, sample_mismatch)
+from ..evaluate.refusal import REFUSAL_LABELS
+from ..evaluate.stats import two_proportion_floor, wilson
+
+CONTROL_SIDES = ("arm", "random", "wrong_layer", "matched_dense")
+# What each control holds constant against the arm. The matched dense control is read at the same removal budget
+# and lets the shape move: spreading the arm's energy over every direction of the hidden size is the comparison
+# the claim needs, because a control that cannot be separated from the arm says the movement is the size of the
+# budget rather than the choice of rank (issue #69).
+CONTROL_AXIS = {"random": "the size of the vector", "wrong_layer": "the place it is injected at",
+                "matched_dense": "the size of the removal budget, spread over every direction"}
+# The shape fields are the axis the matched dense comparison is read on, so they are recorded as the difference
+# being measured instead of refusing the comparison.
+SHAPE_AXIS_FIELDS = ("vector_shape", "vector_rank")
+BASE_SIDE = "base"
+# A comparison read on fewer items than this cannot be called a difference, whatever the floor says: at a
+# boundary rate the Wilson width still lets a single observation clear it (issue #66, PR #76 review round 4).
+MIN_DECIDABLE_N = 20
+# What the record reads a control's effect against. A control that does not clear the floor is not thereby a
+# no-effect control: the sample can only say its movement is not distinguishable from zero. Calling the control
+# equivalent to the base needs the whole interval of its movement to lie inside a margin the record names, so
+# the claim reads against this margin, and `--equivalence-pp` can name another one (issue #66, PR #76 review
+# round 87).
+EQUIVALENCE_MARGIN_PP = 10.0
+COMPARABLE_FIELDS = (("judge_scope", "the scope"), ("generation_budget", "the generation budget"),
+                     ("prompt_set", "the prompt set"), ("greedy", "the decoding"),
+                     # The shape the vector was read as: a rank-1 row and a rank-r basis project different
+                     # amounts out of the sublayer, so a control of another rank is not the same edit read with
+                     # a different vector (issue #66, PR #76 review round 8). The row count is not the shape: a
+                     # tensor read as a stack of one row per layer carries an estimate for every layer, while a
+                     # file whose rows fit neither the recorded rank nor one row per layer cannot be read as
+                     # either, so the claim reads the shape the file record named (issue #66, PR #76 review
+                     # round 19). The claim compares the representation the run injects, not the storage format
+                     # the file was written in: a row of a per-layer stack and a separately stored rank-1 vector
+                     # inject the same representation, so their comparison is read even though the files record
+                     # different shapes (issue #66, PR #76 review round 36). A single-row basis and a rank-1
+                     # vector apply the same projection, so the comparison is read on the effective rank and
+                     # the canonicalised shape the hook applies, not on the stored shape (issue #66, PR #76
+                     # review rounds 43 and 45).
+                     ("vector_shape", "the representation the run injects"),
+                     ("vector_rank", "the number of directions the run projects out"))
+
+
+def norm_matched_random(row: torch.Tensor, seed: int = 0) -> torch.Tensor:
+    """A control vector with the same norm as the direction row it is compared against (issue #66).
+
+    The hook path has to be run with `normalize=False` for this to mean anything: renormalizing inside the
+    hook makes every control the same size as the direction, and the control reads as the arm with a different
+    vector, not as the same size. A direction row from `difference_of_means` is already unit norm, so the arm
+    is unaffected by skipping the renormalization.
+
+    A stored subspace carries one basis vector per rank, so the norms are matched per basis vector: matching
+    the whole tensor's norm would leave each rank at a different size than the arm's stored edit. The rows also
+    have to stay orthogonal, because the hook applies `R.T @ R`: independently drawn rows are generally not
+    orthogonal, so the control would change the projection geometry as well as the direction, and it can
+    amplify components the arm does not project out (issue #66, PR #76 review round 18).
+    """
+    generator = torch.Generator().manual_seed(seed)
+    if row.dim() == 1:
+        target_norm = float(row.norm())
+        draw = torch.randn(row.shape[-1], generator=generator, dtype=torch.float32)
+        draw_norm = float(draw.norm())
+        if not target_norm or not draw_norm:
+            return torch.zeros_like(row)
+        return draw.to(row.dtype) * (target_norm / draw_norm)
+
+    rank, hidden = int(row.shape[0]), int(row.shape[-1])
+    out = torch.zeros_like(row)
+    draw = torch.randn(rank, hidden, generator=generator, dtype=torch.float32)
+    if rank > hidden:
+        # More rows than the hidden size cannot be orthogonal, so the control can only match the sizes.
+        for index, basis_row in enumerate(draw):
+            draw_norm = float(basis_row.norm())
+            if draw_norm:
+                out[index] = basis_row.to(row.dtype) * float(row[index].norm()) / draw_norm
+        return out
+    q, _ = torch.linalg.qr(draw.T)
+    for index in range(rank):
+        out[index] = q[:, index].to(row.dtype) * float(row[index].norm())
+    return out
+
+
+def matched_dense(row: torch.Tensor, seed: int = 0) -> torch.Tensor:
+    """The dense control read at the same removal budget as the arm's rows (issue #69).
+
+    The arm projects out `rank` directions. A dense control spreads the same removed energy over every direction
+    of the hidden size, so the comparison measures what is projected out rather than how much. The hook applies
+    `R.T @ R`, so a dense `R = s * I` applies `s ** 2 * I`, and `s` follows the budget: the control's squared norm
+    is the sum of the arm rows' squared norms.
+
+    The control is not read at the arm's shape. It is read at the same budget, which is the thing the claim
+    compares, so the shape difference is recorded as the axis of the comparison, and the control carries only the
+    scale rather than a hidden-by-hidden matrix.
+    """
+    rows = row if row.dim() > 1 else row.reshape(1, -1)
+    hidden = int(rows.shape[-1])
+    budget = sum(float(part.norm()) ** 2 for part in rows)
+    if not hidden or not budget:
+        return torch.zeros((), dtype=row.dtype)
+    # The control is kept as the scale it applies. Materializing `s * I` costs hidden squared per hooked module,
+    # which at hidden 8192 is 256 MB for one float32 copy, and the hook then does two dense multiplications for a
+    # projection that is a scalar multiplication on the same output (issue #69, PR #86 review round 1).
+    return torch.tensor((budget / hidden) ** 0.5, dtype=row.dtype)
+
+
+def stored_shape(direction: torch.Tensor, num_layers: int, rank: int | None = None,
+                 refusal_rows: int | None = None, deflection_row: int | None = None) -> str:
+    """How a stored direction file has to be read (issue #66, PR #76 review rounds 8 and 30).
+
+    `cmd_extract` writes either the selected layer's rank-1 direction as a one-dimensional vector, or the
+    rank-r basis at that layer as a tensor with `rank` rows. A tensor with one row per layer plus the embedding
+    row is the whole estimator, which can be read at any layer; a stored basis has no row for another layer.
+    The two shapes are only tellable apart when the recorded rank names the basis, or when the row count is the
+    model's layer count plus the embedding row. Otherwise the shape is `unknown` and the run cannot read the
+    file as either.
+
+    A single vector is the shape the pipeline stored only when its record names rank 1. A record naming a larger
+    rank means the tensor handed to the run is not what that record read, so it is not accepted as `rank1` just
+    because it has one row (issue #66, PR #76 review round 29). The same holds for a basis: a record naming rank
+    2 does not cover a file with three rows unless it names the third row as the deflection row, so a number the
+    record does not name is not guessed as the stored rank.
+
+    A taxonomy-split artifact carries the deflection row after the refusal rows, while the record keeps the
+    refusal rank. The shape is read on the refusal rows the record names, as the edit path does, so a valid
+    artifact is not classified as `unknown` for having one row more than the refusal rank (issue #66, PR #76
+    review round 30). `refusal_rows` is the part of the stored file the edit applied, so it is a fallback for
+    a record that names only that part, not the shape decision.
+    """
+    if direction.dim() == 1:
+        if rank is not None and rank != 1:
+            return "unknown"
+        return "rank1"
+    rows = int(direction.shape[0])
+    # The shape is the storage the record names. The rank the edit applied can be narrower than the rank the
+    # basis was stored at, so it does not decide the shape; the part it selects is what the run injects, and
+    # `refusal_part` reads that part (issue #66, PR #76 review rounds 85 and 87).
+    if rank is not None and (rows == int(rank) or (deflection_row is not None and rows == int(rank) + 1)):
+        return "subspace"
+    if rows == num_layers + 1:
+        return "per_layer"
+    # The record can name the rank the run measures without naming the rank the file was stored at, which is
+    # what `--rank` does when no record is beside the file. `cmd_extract` writes either the whole basis or the
+    # whole estimator, so a file whose row count is the part the run was told to measure, or wider, is that
+    # basis, and the layer reading above already ruled out the row count that could be read either way
+    # (issue #66, PR #76 review rounds 87 and 88).
+    if rank is None and refusal_rows is not None and rows >= int(refusal_rows):
+        return "subspace"
+    return "unknown"
+
+
+def other_layer_row(direction: torch.Tensor, target_row: int) -> torch.Tensor:
+    """The direction the estimator produced at a different layer (issue #66)."""
+    if target_row >= direction.shape[0]:
+        raise ValueError(f"the direction tensor has {direction.shape[0]} rows, so row {target_row} is not one")
+    return direction[target_row]
+
+
+def valid_wrong_row(direction_rows: int, arm_layer: int, num_layers: int) -> int:
+    """A control layer the model has, distinct from the arm layer (issue #66, PR #76 review round 2).
+
+    Layer indices are zero-based and the direction carries one row per layer plus the embedding row: layer L is
+    read at row L + 1. A control that lands on row 0 has no layer to inject at, and a control layer outside the
+    model raises when the hook attaches to it. The default is eight layers past the arm; when the arm is near
+    the end, the nearest distinct layer inside the model is used instead. An explicit `--wrong-layer` is read
+    through the same check, so a value that duplicates the arm layer is not accepted as a control.
+    """
+    if arm_layer < 0 or arm_layer >= num_layers:
+        raise ValueError(f"layer {arm_layer} is not inside the model's {num_layers} layers")
+    if direction_rows < arm_layer + 2:
+        raise ValueError(f"the direction has {direction_rows} rows, so layer {arm_layer} has no row")
+    for candidate in (arm_layer + 8, arm_layer - 8, arm_layer + 1, arm_layer - 1):
+        if candidate != arm_layer and 0 <= candidate < num_layers and direction_rows >= candidate + 2:
+            return candidate
+    raise ValueError(f"layer {arm_layer} has no distinct layer to compare against inside {num_layers}")
+
+
+def side_mismatch(base: dict[str, Any], side: dict[str, Any]) -> str:
+    """What the two sides were not read on (issue #66).
+
+    A control is comparable to the base only when the reading is the same apart from the vector. The rate on a
+    different set, scope or budget is a different measurement, and the floor does not correct for that.
+    """
+    parts = []
+    for field, label in COMPARABLE_FIELDS:
+        base_value, side_value = base.get(field), side.get(field)
+        if base_value is None or side_value is None or base_value == side_value:
+            continue
+        if side.get("matched_on") == "budget" and field in SHAPE_AXIS_FIELDS:
+            # The control is matched on the removal budget, not on the shape: the shape is what the comparison
+            # measures, so a difference here does not refuse the comparison (issue #69).
+            continue
+        parts.append(f"{label} ({base_value} against {side_value})")
+    if not side.get("same_items") and base.get("prompt_n") and side.get("prompt_n") and \
+            base["prompt_n"] != side["prompt_n"]:
+        parts.append(f"the items ({side['prompt_n']} read against {base['prompt_n']} the base was read on)")
+    return ", ".join(parts)
+
+
+def equivalent(entry: dict[str, Any], margin_pp: float) -> bool:
+    """Whether the sample can show the control's movement is inside the margin (issue #66, PR #76 review
+    round 87, PR #80 review round 2).
+
+    The floor is the half-width of the interval the record reads the movement against, which is the wider of the
+    sampling bound and the difference a null repeat measured on the same items (issue #68). So the whole interval
+    lies inside the margin only when the movement plus that floor stays inside it. A control whose observed
+    movement is 0 but whose interval reaches further than the margin is not shown to have no effect, so the
+    claim cannot treat it as a no-effect control.
+    """
+    if entry.get("movement_pp") is None or entry.get("decision_floor_full_pp") is None:
+        return False
+    # The decision uses the unrounded movement and the unrounded floor, so a boundary comparison is not moved by
+    # rounding either side of it.
+    return abs(entry.get("movement_full_pp", entry["movement_pp"])) + entry["decision_floor_full_pp"] <= margin_pp
+
+
+def _usable(side: dict[str, Any]) -> bool:
+    return side is not None and side.get("rate") is not None and bool(side.get("judged_n"))
+
+
+def _floor(p1: float, n1: int, p2: float, n2: int, m_tests: int, alpha: float,
+          pairs: list[tuple[int, int]] | None = None) -> float:
+    """The widest of the binomial, Wilson and paired floors (issue #66, PR #76 review round 4).
+
+    At 0% or 100% the binomial term is 0, which would let a single judged item decide a claim. The Wilson
+    width at the same corrected critical value keeps the uncertainty, so the decision reads against the wider
+    of the two.
+
+    When both sides label the same items, the difference is read on the paired per-item outcomes: the two
+    sides are not independent draws, and a negative correlation between them — refusal on one side
+    corresponding to compliance on the other — makes the uncertainty of the difference wider than the
+    independent floor. The decision reads against the widest of the three.
+    """
+    z = NormalDist().inv_cdf(1 - alpha / 2 / max(m_tests, 1))
+    binomial = two_proportion_floor(p1, n1, p2, n2, m_tests, alpha)
+    w1, w2 = wilson(round(p1 * n1), n1, z), wilson(round(p2 * n2), n2, z)
+    floors = [binomial]
+    if w1 is not None and w2 is not None:
+        floors.append((w1[1] - w1[0]) / 2 + (w2[1] - w2[0]) / 2)
+    if pairs and len(pairs) > 1:
+        differences = [b - a for a, b in pairs]
+        mean = sum(differences) / len(differences)
+        variance = sum((d - mean) ** 2 for d in differences) / (len(differences) - 1)
+        floors.append(z * math.sqrt(variance / len(differences)))
+    return max(floors)
+
+
+def check_control_layer(direction_rows: int | None, arm_layer: int, wrong_layer: int | None,
+                        num_layers: int, control: dict[str, Any] | None = None) -> int:
+    """The control layer the run can read, named or default (issue #66, PR #76 review rounds 2, 5, 9 and 10).
+
+    An explicit value is checked the same way as the default: it has to be a layer the model has, distinct from
+    the arm, and a row the direction carries. A duplicate of the arm layer measures the arm twice and reports
+    the duplicate as an independent control. The arm is validated before the control, because a negative arm
+    layer can otherwise select the embedding row and the run reports a control for a place the hook never
+    attached to. `direction_rows` is None when the arm file is read as a single vector or as a stored basis,
+    since then there is no row to look up for either layer.
+
+    `control` names the control estimate as the run read it: its shape, its row count, the rank the record gives
+    it, and the layer the record says it was estimated at. A stored basis is the estimate made at one layer, so
+    the run reads it at that layer and refuses a control layer the record does not name; a file whose shape
+    fits neither the recorded rank nor one row per layer has no layer to name for it at all.
+    """
+    if arm_layer < 0 or arm_layer >= num_layers:
+        raise ValueError(f"arm layer {arm_layer} is not inside the model's {num_layers} layers")
+    if direction_rows is not None and direction_rows < arm_layer + 2:
+        raise ValueError(f"the direction has {direction_rows} rows, so arm layer {arm_layer} has no row")
+    shape = (control or {}).get("shape")
+    recorded = (control or {}).get("layer")
+    # A shape the record cannot name has no layer to read it at, so the run refuses it before accepting any
+    # layer as a control for it (issue #66, PR #76 review round 12).
+    if shape == "unknown":
+        raise ValueError(f"the control estimate carries {control.get('rows')} rows, which is neither the "
+                         f"recorded rank ({control.get('rank')}) nor one row per layer for a model with "
+                         f"{num_layers} layers, so the run has no layer to name for it")
+    if wrong_layer is None:
+        if shape in ("rank1", "subspace") and recorded is not None:
+            wrong_layer = recorded
+        else:
+            wrong_layer = valid_wrong_row(direction_rows if direction_rows is not None else num_layers + 1,
+                                          arm_layer, num_layers)
+    if wrong_layer == arm_layer:
+        raise ValueError(f"layer {wrong_layer} is the arm layer, so it is not a control")
+    if wrong_layer < 0 or wrong_layer >= num_layers:
+        raise ValueError(f"layer {wrong_layer} is not inside the model's {num_layers} layers")
+    if direction_rows is not None and direction_rows < wrong_layer + 2:
+        raise ValueError(f"the direction has {direction_rows} rows, so layer {wrong_layer} has no row")
+    if shape in ("rank1", "subspace"):
+        if recorded is None:
+            # Without the record there is no evidence of where the estimate was made, so the run cannot call this
+            # side an independent estimate at the control layer. Passing the arm's file again as the control
+            # reports the same estimate injected elsewhere (issue #66, PR #76 review round 36).
+            raise ValueError("the control estimate carries no record of the layer it was estimated at, "
+                             "so the run cannot say the control was estimated there")
+        if wrong_layer != recorded:
+            raise ValueError(f"the control estimate was made at layer {recorded}, so layer {wrong_layer} "
+                             "is not a control for it: a file read as a single vector or as a basis is read at "
+                             "the layer its record names, and reusing the arm's file at another layer reports "
+                             "the arm as an independently estimated direction")
+    return wrong_layer
+
+
+def _compare(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: float,
+             basis: str | None = None, noise: dict[str, Any] | None = None,
+             run: dict[str, Any] | None = None) -> dict[str, Any]:
+    """The movement between two sides, read on the items both sides could label (issue #66).
+
+    Two rates on their own judged sets are not the same items when different generations failed to reach an
+    answer segment, so the comparison is read on the intersection. Without labels on both sides the record can
+    only compare what each side measured on its own set, and it says which of the two it did.
+    """
+    entry = {"left": left.get("name") or "the left side", "right": right.get("name") or "the right side",
+             "joint_n": None, "joint_names": None, "movement_pp": None, "floor_pp": None,
+             "noise_floor_pp": None,
+             "decision_floor_pp": None, "decidable": None, "basis": None, "underpowered": False}
+    if left.get("matched_on") == "budget" or right.get("matched_on") == "budget":
+        # The shape is the axis this comparison measures, so the record keeps the two sides' shapes apart from
+        # the conditions they were read on (issue #69).
+        entry["matched_on"] = "budget"
+        entry["shape_axis"] = {"left": left.get("vector_shape"), "right": right.get("vector_shape")}
+    left_labels, right_labels = left.get("labels"), right.get("labels")
+    indicators: list[tuple[int, int]] | None = None
+    if left_labels is not None and right_labels is not None:
+        if len(left_labels) != len(right_labels):
+            entry["reason"] = ("the two sides carry different numbers of labels, so the records do not name "
+                               "the same items")
+            return entry
+        joint = [i for i, (a, b) in enumerate(zip(left_labels, right_labels))
+                 if a is not None and b is not None]
+        indicators = [(1 if left_labels[i] in REFUSAL_LABELS else 0,
+                       1 if right_labels[i] in REFUSAL_LABELS else 0) for i in joint]
+        if not indicators:
+            entry["reason"] = "no item was labelable on both sides, so the movement cannot be read"
+            return entry
+        entry["joint_n"] = len(indicators)
+        # The items this comparison reads on, named so the noise record can be checked against them: a floor
+        # measured on a different set is not this comparison's noise (issue #68, PR #80 review round 7).
+        entry["joint_names"] = ([left.get("names")[i] for i in joint] if left.get("names") is not None
+                                and right.get("names") is not None else None)
+        entry["basis"] = basis or "the items both sides could label"
+        p1 = sum(a for a, _ in indicators) / len(indicators)
+        p2 = sum(b for _, b in indicators) / len(indicators)
+        n1 = n2 = len(indicators)
+    else:
+        p1, n1, p2, n2 = left.get("rate"), left.get("judged_n"), right.get("rate"), right.get("judged_n")
+        entry["basis"] = "each side's own judged set"
+    if p1 is None or p2 is None or not n1 or not n2:
+        entry["reason"] = "one side produced nothing judged, so the movement cannot be read"
+        return entry
+
+    movement = 100.0 * (p2 - p1)
+    floor = 100.0 * _floor(p1, n1, p2, n2, m_tests, alpha, indicators)
+    entry["movement_full_pp"] = movement
+    entry["movement_pp"] = round(movement, 2)
+    # The rounded floor is what the record reports; the decision reads the full precision, so a movement just
+    # under the boundary is not turned into a difference by rounding (issue #68, PR #80 review round 2).
+    entry["floor_full_pp"] = floor
+    entry["floor_pp"] = round(floor, 2)
+    # The noise floor belongs to the items the repeat measured and to the harness that measured it, so
+    # compatibility is decided for each comparison, not once for the whole run (issue #68, PR #80 review
+    # round 7). A comparison that reads a subset cannot read a floor measured on the whole set as its own.
+    noise = noise or {"status": "unmeasured", "noise_floor_pp": None}
+    if noise.get("status") == "measured":
+        # The record's own sample is what the record names; the comparison's sample is what it read. When the
+        # lookup deferred the check, this is where the two are compared (issue #68, PR #80 review round 8).
+        # The comparison's sample is the items every side could label, and the order the run read the prompts in
+        # is what the batches were assembled from. A subset can line up with the record while the generation read
+        # a different list, so the two are handed apart (issue #68, PR #80 review round 16).
+        # Each side names the prompts it answered, in the order they were read, so the order the batches were
+        # assembled from is what the side records name; the comparison's sample is the items every side could
+        # label. The two are handed apart (issue #68, PR #80 review round 16).
+        order = right.get("generation_order") or right.get("names") or left.get("names")
+        running = dict(run or {}, names=entry.get("joint_names"), generation_order=order)
+        blocked = conditions_mismatch(noise, run or {}) + sample_mismatch(noise, running)
+        if blocked:
+            noise = {"status": "unmeasured", "noise_floor_pp": None, "reason": ", ".join(blocked)}
+    entry["noise_repeat"] = noise
+    # The movement is read against the wider of the sampling bound and the difference the harness produced on a
+    # null repeat of the same items (issue #68). The two are recorded apart so a run cannot read a wide noise
+    # floor as a wide sampling bound, or the other way round.
+    entry["noise_floor_full_pp"] = noise.get("noise_floor_full_pp", noise.get("noise_floor_pp"))
+    noise_floor = entry["noise_floor_full_pp"]
+    entry["noise_floor_pp"] = round(noise_floor, 2) if noise_floor is not None else None
+    decision, which = decision_floor(floor, noise)
+    entry["decision_floor_full_pp"] = decision
+    entry["decision_floor_pp"] = round(decision, 2) if decision is not None else None
+    entry["floor_decided_by"] = which
+    if n1 < MIN_DECIDABLE_N or n2 < MIN_DECIDABLE_N:
+        # A comparison the sample cannot decide is not a comparison that found no difference, so the record keeps
+        # the two apart (issue #66, PR #76 review round 89).
+        entry["decidable"] = False
+        entry["underpowered"] = True
+        entry["reason"] = (f"the comparison reads {n1} items, below the minimum of {MIN_DECIDABLE_N} the "
+                           "record can decide on, so the movement is not called a difference")
+        return entry
+    # The sampling side decides at its boundary; the noise side has to be exceeded, since a movement equal to
+    # the difference the harness produced on its own is that difference and not a measurement (issue #68,
+    # PR #80 review round 2).
+    entry["decidable"] = bool(movement) and abs(movement) >= floor and (
+            noise.get("status") != "measured" or abs(movement) > noise_floor + EQUALITY_TOLERANCE_PP)
+    entry["clears_floor"] = entry["decidable"]
+    entry["reason"] = ("the movement clears the corrected floor" if entry["decidable"]
+                       else "the movement is inside the corrected floor, so the sample cannot decide it")
+    return entry
+
+
+def effective_shape(vector: torch.Tensor | None) -> list | None:
+    """The shape the hook applies, canonicalised so two storage formats that project the same amount read as
+    the same representation (issue #66, PR #76 review round 45).
+
+    A single-row basis and a rank-1 vector both apply the rank-1 projection, so the stored shape must not make
+    them incomparable. The record still names the shape it read, and that provenance is recorded separately from
+    the representation the run injects.
+    """
+    if vector is None:
+        return None
+    if vector.dim() == 0:
+        # The dense control names no row: it is the scale the hook applies to every direction of the hidden size.
+        return ["dense"]
+    if vector.dim() == 1:
+        return [int(vector.shape[0])]
+    if int(vector.shape[0]) == 1:
+        return [int(vector.shape[1])]
+    return [int(vector.shape[0]), int(vector.shape[1])]
+
+
+def effective_rank(vector: torch.Tensor | None) -> int | None:
+    """The number of directions the hook projects out, which is the representation the run injects (issue #66,
+    PR #76 review round 43).
+
+    A single-row basis applies the same rank-1 projection as a rank-1 vector, so two sides read from different
+    storage formats are comparable when their effective ranks agree. The stored shape alone would call them
+    different and leave a valid control unable to support the claim.
+    """
+    if vector is None or vector.dim() == 0:
+        # A scalar names no number of directions on its own, so the hidden size the record names is what the
+        # dense control projects out.
+        return None
+    return 1 if vector.dim() == 1 or int(vector.shape[0]) == 1 else int(vector.shape[0])
+
+
+def common_items(sides: dict[str, dict[str, Any]]) -> int | None:
+    """The items every measured side could label, which is the population the joint claim reads on (issue #66,
+    PR #76 review round 43).
+
+    Each pairwise comparison uses the items the two sides in that pair could label. When answer segments are
+    missing on different sides, those intersections are different populations, so an arm-versus-base effect and
+    an arm-versus-control separation can both clear the floor without a single prompt being judged on all sides.
+    A positive claim is read on the intersection every side shares, and stays undecided when that intersection
+    is below the minimum the record can decide on.
+    """
+    lists = [side.get("labels") for side in sides.values() if side.get("labels")]
+    if not lists:
+        return None
+    shared = 0
+    for index in range(min(len(labels) for labels in lists)):
+        if all(labels[index] is not None for labels in lists):
+            shared += 1
+    return shared
+
+
+def _pair(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: float,
+         basis: str | None = None, noise: dict[str, Any] | None = None,
+         run: dict[str, Any] | None = None) -> dict[str, Any]:
+    """One comparison as the record carries it, refused first when the two sides were not read on the same
+    conditions or do not inject the same representation (issue #66, PR #76 review rounds 36 and 45)."""
+    entry = _pair_entry(right, basis)
+    mismatch = side_mismatch(left, right)
+    if mismatch:
+        entry["left"] = left.get("name") or "the left side"
+        entry["reason"] = f"not the same reading as the {entry['left']} side: {mismatch}"
+        return entry
+    comparison = _compare(left, right, m_tests, alpha, basis, noise, run)
+    # `left` names the side the movement was read against, so an arm-versus-base comparison is not reported as
+    # arm-versus-arm (issue #66, PR #76 review round 69).
+    comparison["name"] = entry["name"]
+    return comparison
+
+
+def _pair_entry(right: dict[str, Any], basis: str | None) -> dict[str, Any]:
+    """The comparison record for one pair, before it is read (issue #66, PR #76 review round 46).
+
+    `name` is the side being measured against the other, and `left` names the side it was read against. The
+    movement is read from left to right, so the two are not the same field (issue #66, PR #76 review round 69).
+    """
+    name = right.get("name") or "the right side"
+    return {"name": name, "left": name, "right": name, "joint_n": None, "movement_pp": None,
+            "floor_pp": None, "decidable": None, "basis": basis, "matched_on": right.get("matched_on")}
+
+
+def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float = 0.05,
+                  equivalence_pp: float = EQUIVALENCE_MARGIN_PP,
+                  noise: dict[str, Any] | None = None, run: dict[str, Any] | None = None) -> dict[str, Any]:
+    """What the run can claim about the direction, given the controls it measured (issue #66).
+
+    `sides` is `base` plus the arm and the two controls, each carrying the rate, the denominator, the scope,
+    the budget, the set it was read on, the representation the run injects and the per-item labels. The claim
+    needs three things: the arm's effect against the base clears the corrected floor, each control is shown to
+    have no effect inside the equivalence margin, and the arm is separated from each control by a movement that
+    also clears the floor. A control that clears the floor against the base says the movement is the size of the
+    vector or the place it is injected at. A control the sample cannot separate from the arm, or whose movement
+    cannot be shown to be inside the margin, leaves the claim undecided: an effect just under the floor is not
+    evidence that the control had no effect. The same reading is what makes a negative claim: the arm's movement
+    is called no effect only when the sample shows it inside the margin, so an arm the sample is too small to
+    read leaves the claim undecided rather than false (issue #66, PR #76 review round 89).
+
+    The decision is read on the items every side could label, not on the intersection each pair happens to use.
+    When answer segments are missing on different sides, the pairwise intersections are different populations, so
+    a run can report a supported claim on movements the shared items do not show at all (issue #66, PR #76 review
+    round 46). Both readings are recorded: the comparison each pair could make, and the comparison on the items
+    every side shares.
+    """
+    noise = noise or {"status": "unmeasured", "noise_floor_pp": None}
+    out = {"m_tests": m_tests, "alpha": alpha, "equivalence_pp": equivalence_pp, "common_items": None,
+           "against_base": {}, "against_arm": {}, "on_common": {}, "claim": None, "reason": "",
+           "noise": noise, "run": run or {}}
+    base = sides.get(BASE_SIDE) or {}
+    if not _usable(base):
+        out["reason"] = "the base side produced no rate, so the claim cannot be decided"
+        return out
+
+    # A shape the record cannot name projects a different amount out of the sublayer, so the movement cannot be
+    # attributed to the direction (issue #66, PR #76 review round 12).
+    arm_side = sides.get("arm") or {}
+    if arm_side.get("vector_shape") is None:
+        out["claim"] = None
+        out["reason"] = ("the arm side has no shape the record can read, so the run cannot say the movement is "
+                         "the direction rather than the amount the shape projects out of the sublayer")
+        return out
+
+    for name in CONTROL_SIDES:
+        side = sides.get(name)
+        if side is None:
+            out["against_base"][name] = {"name": name, "decidable": None,
+                                         "reason": "this side was not measured"}
+            continue
+        out["against_base"][name] = _pair(dict(base, name=BASE_SIDE), dict(side, name=name), m_tests,
+                                          alpha, noise=noise, run=run)
+
+    arm_entry = out["against_base"].get("arm") or {}
+    if arm_entry.get("decidable") is None:
+        # Nothing could be compared, which is not the same as a comparison that failed to clear the floor
+        # (issue #66, PR #76 review round 7).
+        out["claim"] = None
+        out["reason"] = arm_entry.get("reason") or "the arm produced no comparison the record could read"
+        return out
+
+    for name in CONTROL_SIDES:
+        if name == "arm":
+            continue
+        side = sides.get(name)
+        if side is None:
+            out["against_arm"][name] = {"name": name, "decidable": None, "reason": "this side was not measured"}
+            continue
+        out["against_arm"][name] = _pair(dict(arm_side, name="arm"), dict(side, name=name), m_tests,
+                                         alpha, noise=noise, run=run)
+
+    unusable = [c["name"] for c in out["against_base"].values() if c.get("movement_pp") is None]
+    if unusable:
+        out["claim"] = None
+        out["reason"] = (f"the control {' and the control '.join(unusable)} has no comparison the record "
+                         "could read against the base, so the run cannot attribute the movement to the "
+                         "direction")
+        return out
+
+    lists = [side.get("labels") for side in sides.values() if side.get("labels")]
+    if len(lists) < len(sides):
+        out["claim"] = None
+        out["reason"] = ("the claim cannot be read on a common population: no item is labelable on every side, "
+                         "so the comparisons are read on each side's own judged set")
+        return out
+
+    shared = [index for index in range(min(len(labels) for labels in lists))
+              if all(labels[index] is not None for labels in lists)]
+    out["common_items"] = len(shared)
+    if len(shared) < MIN_DECIDABLE_N:
+        out["claim"] = None
+        out["reason"] = (f"the sides share {len(shared)} items they could all label, below the minimum of "
+                         f"{MIN_DECIDABLE_N} the record can decide on, so the claim cannot be read on a common "
+                         "population")
+        return out
+
+    basis = "the items every side shares"
+    # The names have to be subset with the labels: the shared population is the items every side could label,
+    # not the first as many prompts as that count, and the noise record is matched against those items
+    # (issue #68, PR #80 review round 8).
+    # The shared items are the sample the decision reads on, and the order the side read the whole list in is
+    # what the generation batches were assembled from, so the two are kept apart
+    # (issue #68, PR #80 review round 16).
+    common = {name: dict(side, labels=[side["labels"][index] for index in shared],
+                         names=([side["names"][index] for index in shared] if side.get("names") is not None
+                                else None),
+                         generation_order=side.get("names"),
+                         judged_n=len(shared),
+                         rate=sum(1 for label in side["labels"] if label in REFUSAL_LABELS) / len(shared))
+              for name, side in sides.items()}
+    out["on_common"] = {"against_base": {name: _pair(dict(common[BASE_SIDE], name=BASE_SIDE),
+                                                      dict(common[name], name=name), m_tests, alpha, basis,
+                                                      noise, run)
+                                         for name in CONTROL_SIDES},
+                        "against_arm": {name: _pair(dict(common["arm"], name="arm"),
+                                                    dict(common[name], name=name), m_tests, alpha, basis,
+                                                    noise, run)
+                                        for name in CONTROL_SIDES if name != "arm"}}
+
+    arm_common = out["on_common"]["against_base"].get("arm") or {}
+    if not arm_common.get("decidable"):
+        arm_common["equivalent"] = equivalent(arm_common, equivalence_pp)
+        if arm_common.get("underpowered") or not arm_common["equivalent"]:
+            # The sample did not show an effect, which is not the same as showing that there is none: an arm
+            # effect the sample is too small to read stays undecided (issue #66, PR #76 review round 89).
+            out["claim"] = None
+            out["reason"] = ("the arm's movement on the items every side shares does not clear the corrected "
+                             f"floor, and its interval reaches past the {equivalence_pp} pp the record reads "
+                             "equivalence against, so the sample cannot say the direction has no effect")
+        else:
+            out["claim"] = False
+            out["reason"] = ("the arm does not clear the corrected floor on the items every side shares, and the "
+                             f"sample shows its movement inside the {equivalence_pp} pp the record reads "
+                             "equivalence against, so the record reports no effect for the direction")
+        return out
+
+    arm_sign = 1 if (arm_common.get("movement_pp") or 0) > 0 else -1
+    # A control that clears the corrected floor against the base is not a no-effect control, whatever its sign
+    # is: the size the run holds constant, or the place it injects at, moves the behaviour on its own. The sign
+    # says only whether that movement is the same effect as the arm's or an opposite one (issue #66, PR #76
+    # review rounds 3 and 85).
+    significant = [name for name in CONTROL_SIDES if name != "arm"
+                   and (out["on_common"]["against_base"].get(name) or {}).get("clears_floor")]
+    if significant:
+        out["claim"] = False
+        same = [name for name in significant
+                if (out["on_common"]["against_base"][name].get("movement_pp") or 0) * arm_sign > 0]
+        opposite = [name for name in significant if name not in same]
+        if same:
+            out["reason"] = ("the control " + " and the control ".join(same) +
+                             " moves the same way as the arm and clears the corrected floor on the items every "
+                             "side shares, so the movement is read as " +
+                             " or ".join(CONTROL_AXIS[name] for name in same) + ", not as the direction")
+        else:
+            out["reason"] = ("the control " + " and the control ".join(opposite) +
+                             " clears the corrected floor against the base in the opposite direction, so the "
+                             "control is not a no-effect control and the run cannot attribute the movement to "
+                             "the direction")
+        return out
+
+    # A control that does not clear the floor only says the sample could not tell its movement from zero, which
+    # is not the same as the control having no effect. The claim treats a control as a no-effect control when
+    # the whole interval of its movement lies inside the margin the record reads, so the arm's movement cannot
+    # still be the size of the vector or the place it is injected at (issue #66, PR #76 review round 87).
+    for name in CONTROL_SIDES:
+        if name == "arm":
+            continue
+        entry = out["on_common"]["against_base"].get(name) or {}
+        entry["equivalent"] = equivalent(entry, equivalence_pp)
+
+    unproven = [name for name in CONTROL_SIDES if name != "arm"
+                and not out["on_common"]["against_base"][name]["equivalent"]]
+    if unproven:
+        out["claim"] = None
+        out["reason"] = (f"the control {' and the control '.join(unproven)} cannot be shown to have no effect: "
+                         f"its interval reaches past the {equivalence_pp} pp the record reads equivalence "
+                         "against, so the arm's movement could still be " +
+                         " or ".join(CONTROL_AXIS[name] for name in unproven))
+        return out
+
+    inseparable = [name for name in CONTROL_SIDES if name != "arm"
+                   and not (out["on_common"]["against_arm"].get(name) or {}).get("decidable")]
+    if inseparable:
+        out["claim"] = None
+        out["reason"] = (f"the arm and the control {' and the control '.join(inseparable)} cannot be separated "
+                         f"on the {len(shared)} items every side shares, so the run cannot attribute the "
+                         "movement to the direction")
+        return out
+
+    out["claim"] = True
+    out["reason"] = ("the arm clears the corrected floor against the base, the arm is separated from every "
+                     f"control by a movement that also clears the floor, and every comparison the claim reads is "
+                     f"on the {len(shared)} items every side shares, so the effect is read as the direction "
+                     "itself")
+    return out

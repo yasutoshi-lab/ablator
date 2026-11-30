@@ -54,7 +54,6 @@ from ablator.extract.controls import (EQUIVALENCE_MARGIN_PP, check_control_layer
                                       norm_matched_random, stored_shape)
 from ablator.evaluate.paired import ensure_pad_token  # noqa: E402
 from ablator.hooks import single_layer_ablation_generate  # noqa: E402
-from ablator.report import seed_pool
 
 VECTORS = {"base": "nothing injected", "arm": "the direction row at the chosen layer",
            "random": "a norm-matched random vector at the same layer",
@@ -512,6 +511,52 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
     return record
 
 
+CONTROL_IDENTITY = ("model", "set", "layer", "control_layer", "rank", "alpha", "generation_budget",
+                    "judge_scope", "judge")
+
+
+def control_pool(records: list[dict], own: dict) -> dict:
+    """The control movements the sibling records measured on the same comparison (issue #73).
+
+    A control comparison is the same reading only when nothing but the seed changed. A record read under another
+    model, layer, control layer, rank, alpha, budget, prompt set, scope or judging rule is another experiment,
+    and the rates the CLI's weight-edit evaluation produced are not this script's activation ablation, so the
+    pool names what it took and what it left out (PR #103 review round 2).
+
+    The movement this run produced is the side read against the pool, so it is not one of the pooled values, and
+    a record that names no matching comparison leaves the side unmeasured with the reason instead of 0
+    (issue #50's shape).
+    """
+    values: list[float] = []
+    pooled: list[str] = []
+    left_out: list[dict] = []
+    taken = {own.get("seed")}
+    for entry in records:
+        name = entry.get("name") or "a record"
+        run = entry.get("run") or {}
+        if not run:
+            left_out.append({"record": name, "reason": "the record names no conditions it was read under"})
+            continue
+        movement = ((entry.get("against_base") or {}).get("arm") or {}).get("movement_full_pp")
+        if movement is None:
+            left_out.append({"record": name, "reason": "the record carries no comparison of the arm against the "
+                                                        "base, so it is not this comparison read at another seed"})
+            continue
+        differs = [field for field in CONTROL_IDENTITY if run.get(field) != own.get(field)]
+        if differs:
+            left_out.append({"record": name, "reason": "read the comparison under another " + ", ".join(differs)})
+            continue
+        if run.get("seed") in taken:
+            left_out.append({"record": name,
+                             "reason": f"names the seed {run.get('seed')} the pool already took, so it is the "
+                                       "same measurement counted twice"})
+            continue
+        values.append(float(movement))
+        pooled.append(name)
+        taken.add(run.get("seed"))
+    return {"values": values, "conditions": dict(own, pooled=pooled, left_out=left_out)}
+
+
 def record_provenance(direction_file, control_file, arm_record: dict, control_record: dict,
                       num_layers: int) -> dict:
     """What the run read, so two runs on different estimates can be told apart (issue #66,
@@ -585,6 +630,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--device", default="auto")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", default=None)
+    parser.add_argument("--seed-records", nargs="*", default=[],
+                        help="records this script wrote for the same comparison at other seeds. The claim reads "
+                             "the movement against the spread those records produced, and a record read under "
+                             "another model, layer, rank, alpha, budget, prompt set, scope or judging rule is not "
+                             "the same comparison, so the pool names what it left out (issue #73)")
     return parser
 
 
@@ -630,12 +680,16 @@ def main() -> None:
     run_conditions = {"model": args.model, "set": set_name, "seed": args.seed,
                        "generation_budget": args.budget, "generation_batch_size": args.batch_size,
                        "greedy": True, "judge": getattr(judge, "name", "keyword")}
-    # The seed side is the spread between the runs that measured the same reading (docs/proposal.md 3.2, issue
-    # #73). This run reads one seed, so the side is measured only when the run dirs that share the parent name a
-    # seed and read the same metric under the same config, budget and scope; the pool names what it took and what
-    # it left out, and a run with nothing matching keeps the side unmeasured with the reason.
-    pool = seed_pool(Path(args.direction).resolve().parents[1], "refusal", "refusal_rate")
-    run_conditions["seed_spread"] = seed_record(pool["values"], "refusal_rate", pool["conditions"])
+    # The seed side is the spread this comparison's own readings produced at other seeds (docs/proposal.md 3.2,
+    # issue #73). The rates the CLI's evaluation recorded are a different measurement, so the pool reads the
+    # records this script wrote for the same comparison, and names the ones it left out. A run that named no
+    # matching record keeps the side unmeasured with the reason instead of printing 0.
+    own_identity = dict(run_conditions, layer=args.layer, control_layer=wrong_layer, rank=arm_record["rank"])
+    records = [dict(json.loads(Path(path).read_text(encoding="utf-8")), name=str(path))
+               for path in args.seed_records]
+    pool = control_pool(records, own_identity)
+    run_conditions["seed_spread"] = seed_record(pool["values"], "the arm's movement against the base",
+                                                pool["conditions"], percent=True)
     # The sample is not known here: each comparison reads the items every side could label, so the check is
     # deferred to the comparison, which names them (issue #68, PR #80 review round 8).
     noise = null_repeat_record(args.noise_record, args.judge_scope, run_conditions, match_sample=False)

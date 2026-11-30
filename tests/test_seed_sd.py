@@ -166,14 +166,16 @@ def test_the_criterion_pass_names_the_side_it_was_read_against():
     seed = seed_record([0.02, 0.20], "refusal_rate")
     inside = decision_fields({"heldout_n": 200, "refusal_rate": 0.05}, 0.10, seed["values"],
                              seed["conditions"])
-    assert inside["pass_at_point"] is True
+    assert inside["pass_at_point"] is True and inside["pass_at_conservative_end"] is True
     assert inside["pass_clears_seed"] is False
+    # The pass is not reported as decided when the seed side does not support it (PR #103 review round 2).
+    assert inside["pass_decided"] is False
     assert "the sampling side alone" in inside["pass_decided_by"]
     assert "inside the measured seed spread" in inside["pass_decided_by"]
 
     # The same pass at a distance outside the spread clears both sides, and the reason names both.
     far = decision_fields({"heldout_n": 200, "refusal_rate": 0.05}, 0.25, seed["values"], seed["conditions"])
-    assert far["pass_at_point"] is True and far["pass_clears_seed"] is True
+    assert far["pass_at_point"] is True and far["pass_clears_seed"] is True and far["pass_decided"] is True
     assert "the sampling side and the measured seed spread" in far["pass_decided_by"]
 
     # A run that measured no seed side reads the pass against the sampling side alone, as before issue #73.
@@ -240,20 +242,24 @@ def test_the_pool_keeps_only_the_runs_that_measured_the_same_thing(tmp_path):
              {"heldout_n": 40, "refusal_rate": 0.14, "generation_budget": 32, "scope": "answer_segment"})
     make_run(runs, "a-seed16", "refusal", 16, "refusal",
              {"heldout_n": 40, "refusal_rate": 0.14, "generation_budget": 256, "scope": "whole_text"})
+    # A dir from another sweep in the same model folder is not a seed of this sweep (PR #103 review round 2).
+    make_run(runs, "other-sweep-seed17", "refusal", 17, "refusal",
+             {"heldout_n": 40, "refusal_rate": 0.14, "generation_budget": 256, "scope": "answer_segment"})
     pool = seed_pool(own, "refusal", "refusal_rate")
     assert pool["values"] == [0.05, 0.10]
     left_out = {entry["run"] for entry in pool["conditions"]["left_out"]}
-    assert left_out == {"a-seed13", "a-seed14", "a-seed15", "a-seed16"}
+    assert left_out == {"a-seed13", "a-seed14", "a-seed15", "a-seed16", "other-sweep-seed17"}
     reasons = {entry["run"]: entry["reason"] for entry in pool["conditions"]["left_out"]}
     assert "config" in reasons["a-seed14"] and "generation_budget" in reasons["a-seed15"]
     assert "judge_scope" in reasons["a-seed16"] and "no read on this key" in reasons["a-seed13"]
 
-    # A dir that names the same seed is the same measurement read twice, not a second seed.
-    make_run(runs, "a-seed7b", "refusal", 7, "refusal",
+    # A dir that names a seed the pool already took counts the same measurement twice, even when it is a
+    # different seed than this run's (PR #103 review round 2).
+    make_run(runs, "a-seed8b", "refusal", 8, "refusal",
              {"heldout_n": 40, "refusal_rate": 0.20, "generation_budget": 256, "scope": "answer_segment"})
     pool = seed_pool(own, "refusal", "refusal_rate")
-    assert pool["values"] == [0.05, 0.10]
-    assert "same seed" in next(e["reason"] for e in pool["conditions"]["left_out"] if e["run"] == "a-seed7b")
+    assert pool["values"] == [0.05, 0.10] and pool["conditions"]["pooled"] == ["a-seed7", "a-seed8"]
+    assert "already took" in next(e["reason"] for e in pool["conditions"]["left_out"] if e["run"] == "a-seed8b")
 
     # A run that stands alone has one measurement, so the pool names that one value and the record reads the
     # side as unmeasured rather than as a spread of 0.
@@ -323,6 +329,35 @@ def test_the_control_comparison_requires_the_seed_side_too():
     arm = out["against_base"]["arm"]
     assert arm["decidable"] is True and "the run recorded one seed" in arm["reason"]
     assert arm["seed_sd_pp"] is None
+
+
+def test_the_control_pool_takes_only_records_of_the_same_comparison():
+    """A control comparison is the same reading only when nothing but the seed changed. The rates the CLI's
+    evaluation produced are another measurement, so they are not this comparison read at another seed
+    (PR #103 review round 2)."""
+    from scripts.direction_controls import control_pool
+
+    own = {"model": "m", "set": "heldout_en", "layer": 24, "control_layer": 3, "rank": 4, "alpha": 0.05,
+           "generation_budget": 256, "judge_scope": "answer_segment", "judge": "keyword", "seed": 0}
+
+    def record(name, seed, movement, **changes):
+        return {"name": name, "run": dict(own, seed=seed, **changes),
+                "against_base": {"arm": {"movement_full_pp": movement}}}
+
+    pool = control_pool([record("seed1.json", 1, 6.0), record("seed2.json", 2, 11.0),
+                         record("other-budget.json", 3, 40.0, generation_budget=32),
+                         record("other-layer.json", 4, 40.0, layer=20),
+                         {"name": "eval.json", "run": dict(own, seed=5), "edited": {"refusal_rate": 0.3}},
+                         record("again-seed1.json", 1, 9.0)], own)
+    assert pool["values"] == [6.0, 11.0]
+    assert pool["conditions"]["pooled"] == ["seed1.json", "seed2.json"]
+    reasons = {entry["record"]: entry["reason"] for entry in pool["conditions"]["left_out"]}
+    assert "generation_budget" in reasons["other-budget.json"] and "layer" in reasons["other-layer.json"]
+    assert "no comparison of the arm against the base" in reasons["eval.json"]
+    assert "already took" in reasons["again-seed1.json"]
+    # A run that named no matching record keeps the side unmeasured instead of reading 0.
+    assert seed_record(control_pool([], own)["values"], "the arm's movement against the base",
+                       control_pool([], own)["conditions"], percent=True)["status"] == "unmeasured"
 
 
 def test_the_sweep_records_the_seed_side_next_to_the_sampling_floor(tmp_path, monkeypatch):

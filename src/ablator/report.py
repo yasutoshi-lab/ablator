@@ -18,7 +18,16 @@ from .manifest import load as load_manifest
 from .provenance import same_base_as_recorded
 
 SEED_MARK = "-seed"
-POOL_FIELDS = ("config", "generation_budget", "judge_scope")
+POOL_FIELDS = ("config", "generation_budget", "judge_scope", "prompt_set_id")
+
+
+def _experiment(name: str) -> str:
+    """The part of a run dir name that says which sweep it belongs to (issue #73, PR #103 review round 2).
+
+    A sweep writes one run dir per seed, so the dir names the experiment and the seed apart. Two dirs that share
+    the parent but name different experiments are not the same measurement read at another seed.
+    """
+    return name.split(SEED_MARK)[0]
 
 
 def _seed_read(run_dir: Path, key: str, metric_key: str) -> tuple[float | None, dict]:
@@ -31,7 +40,8 @@ def _seed_read(run_dir: Path, key: str, metric_key: str) -> tuple[float | None, 
     manifest = load_manifest(run_dir)
     return (float(value) if value is not None else None), {
         "config": manifest.get("config"), "seed": manifest.get("seed"),
-        "generation_budget": data.get("generation_budget"), "judge_scope": data.get("scope")}
+        "generation_budget": data.get("generation_budget"), "judge_scope": data.get("scope"),
+        "prompt_set_id": data.get("prompt_set_id")}
 
 
 def seed_pool(run_dir: Path, key: str, metric_key: str) -> dict:
@@ -40,11 +50,11 @@ def seed_pool(run_dir: Path, key: str, metric_key: str) -> dict:
     A sweep writes one run dir per seed, so the run-to-run spread is read on the dirs that share the parent and
     name a seed. The run itself is one of the seeds the spread is read on.
 
-    A name that matches is not yet the same measurement. A rate read by another config, another generation
-    budget or another judging scope is a different experiment, and a dir naming the same seed is the same
-    measurement read twice, so the pool keeps the values it took and names what it left out. Pooling everything
-    that matches the name would read the difference between two experiments as seed variation and pick the wrong
-    floor (PR #103 review round 1).
+    A name that matches is not yet the same measurement. A rate read by another sweep, another config, another
+    generation budget, another judging scope or another prompt set is a different experiment, and a seed the pool
+    already took is the same measurement counted twice, so the pool keeps the values it took and names what it
+    left out. Pooling everything that matches the name would read the difference between two experiments as seed
+    variation and pick the wrong floor (PR #103 review rounds 1 and 2).
 
     A run with nothing matching leaves the pool with its own single value, which the record reads as unmeasured
     with the reason instead of printing 0 (issue #50's shape).
@@ -53,9 +63,11 @@ def seed_pool(run_dir: Path, key: str, metric_key: str) -> dict:
     values: list[float] = []
     pooled: list[str] = []
     left_out: list[dict] = []
+    taken: set = set()
     if own_value is not None:
         values.append(own_value)
         pooled.append(run_dir.name)
+        taken.add(own.get("seed"))
     for sibling in sorted(run_dir.parent.glob(f"*{SEED_MARK}*")):
         if not sibling.is_dir() or sibling == run_dir:
             continue
@@ -64,18 +76,22 @@ def seed_pool(run_dir: Path, key: str, metric_key: str) -> dict:
             left_out.append({"run": sibling.name,
                              "reason": "the dir named no read on this key, or measured nothing on this metric"})
             continue
+        if _experiment(sibling.name) != _experiment(run_dir.name):
+            left_out.append({"run": sibling.name, "reason": "belongs to another sweep"})
+            continue
         differs = [name for name in POOL_FIELDS if conditions.get(name) != own.get(name)]
         if differs:
             left_out.append({"run": sibling.name,
                              "reason": "measured the same metric under another " + ", ".join(differs)})
             continue
-        if conditions.get("seed") == own.get("seed"):
+        if conditions.get("seed") in taken:
             left_out.append({"run": sibling.name,
-                             "reason": "names the same seed as this run, so it is the same measurement read "
-                                       "twice"})
+                             "reason": f"names the seed {conditions.get('seed')} the pool already took, so it is "
+                                       "the same measurement counted twice"})
             continue
         values.append(value)
         pooled.append(sibling.name)
+        taken.add(conditions.get("seed"))
     return {"values": values, "conditions": dict(own, pooled=pooled, left_out=left_out)}
 
 
@@ -455,6 +471,9 @@ def decision_fields(payload: dict, criterion: float | None = None,
         d["seed_spread"] = seed
         d["decision_floor_pp"] = round(floor_pp, 2) if floor_pp is not None else None
         d["floor_decided_by"] = decided_by
+    # A pass is reported as decided only when both sides the record read clear it, so a pass the seed side does
+    # not support is not printed as a decision (issue #73, PR #103 review round 2).
+    clears_seed = True
     if criterion is not None:
         d["criterion"] = round(criterion, 4)
         d["pass_at_point"] = bool(payload[rate_key] <= criterion)
@@ -468,10 +487,10 @@ def decision_fields(payload: dict, criterion: float | None = None,
             clears_seed = distance_pp > (seed.get("seed_sd_full_pp") or seed.get("seed_sd_pp")) + \
                 EQUALITY_TOLERANCE_PP
             d["pass_clears_seed"] = bool(clears_seed)
-            d["pass_decided_by"] = ("the sampling side and the measured seed spread" if clears_seed else
-                                    "the sampling side alone: the distance from the criterion is inside the "
-                                    "measured seed spread, so the record cannot say the pass is steadier than "
-                                    "the seeds were shown to be")
+            d["pass_decided_by"] = ("the sampling side and the measured seed spread" if clears_seed
+                                    else "the sampling side alone; the distance from the criterion is inside "
+                                         "the measured seed spread")
+        d["pass_decided"] = bool(d["pass_at_point"] and d["pass_at_conservative_end"] and clears_seed)
     return d
 
 
@@ -748,11 +767,10 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                                 if left_out else "")
                         row += " (issue #73)"
                     if "criterion" in d:
-                        row += (f" pass criterion {d['criterion']}: decided at the point estimate "
-                                f"{d['pass_at_point']}, decided at the conservative end of the interval "
-                                f"{d['pass_at_conservative_end']}"
+                        row += (f" pass criterion {d['criterion']}: decided {d['pass_decided']}"
                                 + (f", decided by {d['pass_decided_by']}" if d.get("pass_decided_by") else "")
-                                + " (7-A-5 (b))")
+                                + f", at the point estimate {d['pass_at_point']}, at the conservative end of "
+                                  f"the interval {d['pass_at_conservative_end']} (7-A-5 (b))")
                 lines.append(row)
                 # Both judging scopes side by side (issue #8, docs/proposal.md A-6): the whole-text
                 # rate is what the recorded runs were measured with, the answer segment is the scope
