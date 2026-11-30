@@ -133,7 +133,9 @@ def matched_dense(row: torch.Tensor, seed: int = 0) -> torch.Tensor:
     """
     rows = row if row.dim() > 1 else row.reshape(1, -1)
     hidden = int(rows.shape[-1])
-    budget = sum(float(part.norm()) ** 2 for part in rows)
+    # The budget is read at the same precision the record names it at, so the scale and the recorded energy come
+    # from the same measurement (issue #87, PR #105 review round 3).
+    budget = side_energy(rows)
     if not hidden or not budget:
         return torch.zeros((), dtype=row.dtype)
     # The control is kept as the scale it applies. Materializing `s * I` costs hidden squared per hooked module,

@@ -314,7 +314,12 @@ def test_a_control_that_applies_less_energy_is_not_the_matched_comparison_it_nam
     assert pair["decidable"] is None and "the energy it was matched on" in pair["reason"]
     assert pair["left_budget"] == 2.0 and pair["right_budget"] == 1.0
     # The scale the record names is what the shrink was, so it stays next to the budget in the comparison.
-    from ablator.extract.controls import applied_scale, energy_tolerance, side_energy
+    from ablator.extract.controls import (
+        applied_scale,
+        energy_tolerance,
+        matched_dense,
+        side_energy,
+    )
     weak_vector = torch.tensor(0.5)
     assert round(applied_scale(weak_vector), 6) == 0.25
     assert round(side_energy(weak_vector, 4), 6) == 1.0
@@ -330,6 +335,15 @@ def test_a_control_that_applies_less_energy_is_not_the_matched_comparison_it_nam
     bf16_rows = torch.tensor([[0.1, 0.2, 0.3]], dtype=torch.bfloat16)
     full = sum(float(part.to(torch.float64).norm()) ** 2 for part in bf16_rows)
     assert side_energy(bf16_rows) == full and side_energy(bf16_rows) != float(bf16_rows[0].norm() ** 2)
+
+    # The scale the control stores is chosen from that same reading, not from the sum the storage dtype would
+    # have rounded. On this row the two land on different stored values (issue #87, PR #105 review round 3).
+    chosen = torch.tensor([[0.07562047433976596, 0.5221576524767737, 0.2092851074824219]], dtype=torch.bfloat16)
+    hidden = int(chosen.shape[-1])
+    rounded_sum = float(chosen[0].norm() ** 2)
+    assert round(side_energy(chosen), 6) != round(rounded_sum, 6)
+    assert matched_dense(chosen) == torch.tensor((side_energy(chosen) / hidden) ** 0.5, dtype=torch.bfloat16)
+    assert matched_dense(chosen) != torch.tensor((rounded_sum / hidden) ** 0.5, dtype=torch.bfloat16)
     stored = dense(0.0, 25, matched_budget=side_energy(bf16, 4), energy_tolerance=energy_tolerance(bf16),
                    labels=labelled(0.0, 25))
     assert abs(stored["matched_budget"] - 2.0) / 2.0 > 1e-6
