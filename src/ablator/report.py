@@ -44,6 +44,17 @@ def _seed_read(run_dir: Path, key: str, metric_key: str) -> tuple[float | None, 
         "prompt_set_id": data.get("prompt_set_id")}
 
 
+def _pool_key(field: str, conditions: dict) -> object:
+    """The part of a condition that names the experiment (issue #73, PR #103 review round 5).
+
+    A sweep names its config with the seed it ran, so `sweep-seed3` and `sweep-seed7` are the same experiment
+    read at another seed. Comparing the config as written would reject every sibling and leave the seed side
+    unmeasured.
+    """
+    value = conditions.get(field)
+    return _experiment(value) if field == "config" and isinstance(value, str) else value
+
+
 def seed_pool(run_dir: Path, key: str, metric_key: str) -> dict:
     """The runs that measured the same thing as this one, as the record names them (issue #73).
 
@@ -53,8 +64,9 @@ def seed_pool(run_dir: Path, key: str, metric_key: str) -> dict:
     A name that matches is not yet the same measurement. A rate read by another sweep, another config, another
     generation budget, another judging scope or another prompt set is a different experiment, and a seed the pool
     already took is the same measurement counted twice, so the pool keeps the values it took and names what it
-    left out. Pooling everything that matches the name would read the difference between two experiments as seed
-    variation and pick the wrong floor (PR #103 review rounds 1 and 2).
+    left out. The seed part of a sweep's config name names the seed, not the experiment, so it is read apart from
+    the config (PR #103 review round 5). Pooling everything that matches the name would read the difference
+    between two experiments as seed variation and pick the wrong floor (PR #103 review rounds 1 and 2).
 
     A run with nothing matching leaves the pool with its own single value, which the record reads as unmeasured
     with the reason instead of printing 0 (issue #50's shape).
@@ -79,7 +91,7 @@ def seed_pool(run_dir: Path, key: str, metric_key: str) -> dict:
         if _experiment(sibling.name) != _experiment(run_dir.name):
             left_out.append({"run": sibling.name, "reason": "belongs to another sweep"})
             continue
-        differs = [name for name in POOL_FIELDS if conditions.get(name) != own.get(name)]
+        differs = [name for name in POOL_FIELDS if _pool_key(name, conditions) != _pool_key(name, own)]
         if differs:
             left_out.append({"run": sibling.name,
                              "reason": "measured the same metric under another " + ", ".join(differs)})

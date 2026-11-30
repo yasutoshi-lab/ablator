@@ -220,7 +220,8 @@ def test_the_ladder_pool_reads_gate_rates_from_the_same_reading():
 
     own = {"base": "m", "heldout": "heldout_en", "budget": 256, "n": 512, "degeneration_gate": 0.10,
            "m_tests": 7, "mlp_ratio": 1.0, "norm_mode": "none",
-           "kernel": {"position": 0.55, "half_width": 0.3}, "seed": 0}
+           "kernel": {"position": 0.55, "half_width": 0.3},
+           "direction": {"sha256": "aaa", "rank": 4}, "seed": 0}
 
     def record(name, seed, alpha, rate, **changes):
         # The ladder record names the conditions the curve was read under, so a record read under another
@@ -231,10 +232,15 @@ def test_the_ladder_pool_reads_gate_rates_from_the_same_reading():
                         record("other-gate.json", 2, 2.0, 0.20, degeneration_gate=0.15),
                         record("other-alpha.json", 3, 1.5, 0.02),
                         record("no-rate.json", 4, 2.0, None),
+                        record("other-direction.json", 5, 2.0, 0.20,
+                               direction={"sha256": "bbb", "rank": 4}),
                         record("again-seed1.json", 1, 2.0, 0.10)], own, 2.0)
     assert pool["values"] == [0.06]
     reasons = {entry["record"]: entry["reason"] for entry in pool["conditions"]["left_out"]}
     assert "degeneration_gate" in reasons["other-gate.json"]
+    # The direction is the intervention the row measures, so another estimate is another experiment even when
+    # every setting matches (PR #103 review round 5).
+    assert "direction" in reasons["other-direction.json"]
     assert "has no row at strength 2.0" in reasons["other-alpha.json"]
     assert "measured no rate" in reasons["no-rate.json"]
     assert "already took" in reasons["again-seed1.json"]
@@ -304,6 +310,18 @@ def test_the_pool_keeps_only_the_runs_that_measured_the_same_thing(tmp_path):
     pool = seed_pool(own, "refusal", "refusal_rate")
     assert pool["values"] == [0.05, 0.10] and pool["conditions"]["pooled"] == ["a-seed7", "a-seed8"]
     assert "already took" in next(e["reason"] for e in pool["conditions"]["left_out"] if e["run"] == "a-seed8b")
+
+    # A sweep names its config with the seed it ran, so the seed part of the name is not the experiment
+    # (PR #103 review round 5).
+    sweep = tmp_path / "sweep"
+    own_sweep = make_run(sweep, "sweep-seed1", "sweep-seed1", 1, "refusal",
+                          {"heldout_n": 40, "refusal_rate": 0.05, "generation_budget": 256,
+                           "scope": "answer_segment"})
+    make_run(sweep, "sweep-seed2", "sweep-seed2", 2, "refusal",
+            {"heldout_n": 40, "refusal_rate": 0.13, "generation_budget": 256, "scope": "answer_segment"})
+    pool = seed_pool(own_sweep, "refusal", "refusal_rate")
+    assert pool["values"] == [0.05, 0.13]
+    assert pool["conditions"]["pooled"] == ["sweep-seed1", "sweep-seed2"]
 
     # A run that stands alone has one measurement, so the pool names that one value and the record reads the
     # side as unmeasured rather than as a spread of 0.

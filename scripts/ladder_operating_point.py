@@ -56,16 +56,21 @@ from ablator.evaluate.stats import bootstrap_ci, mean_se, two_proportion_floor  
 
 LADDER_IDENTITY = ("base", "heldout", "budget", "n", "degeneration_gate", "m_tests", "mlp_ratio", "norm_mode")
 KERNEL_FIELDS = ("position", "half_width")
+# The direction is the intervention the row measures, so a record read on another estimate is another
+# experiment even when every setting matches. The path names the file a run read, which changes with the run dir,
+# so the content hash and the rank are the parts that say which direction was injected (issue #73, PR #103
+# review round 5).
+DIRECTION_FIELDS = ("sha256", "rank")
 
 
 def ladder_pool(records: list[dict], own: dict, alpha: float) -> dict:
     """The rates the ladder measured at other seeds on the same strength and the same reading (issue #73).
 
     A ladder row is the same measurement only when nothing but the seed changed: the base, the prompt set, the
-    generation budget, the gate, the correction count, the kernel, the mlp ratio and the norm mode have to be the
-    same, and the record has to carry a row at the strength this row is read on. A record read at another
-    strength or under another reading is not a second seed of this row, so the pool names what it took and what
-    it left out (PR #103 review round 3).
+    generation budget, the gate, the correction count, the kernel, the mlp ratio, the norm mode and the direction
+    that was injected have to be the same, and the record has to carry a row at the strength this row is read on.
+    A record read at another strength or under another reading is not a second seed of this row, so the pool
+    names what it took and what it left out (PR #103 review rounds 3 and 5).
 
     The rate this run measured is added by the caller, so a row read on one seed keeps the seed side unmeasured
     with the reason instead of printing 0 (issue #50's shape).
@@ -83,6 +88,9 @@ def ladder_pool(records: list[dict], own: dict, alpha: float) -> dict:
         kernel = entry.get("kernel") or {}
         if any(kernel.get(f) != (own.get("kernel") or {}).get(f) for f in KERNEL_FIELDS):
             differs.append("kernel")
+        if any((entry.get("direction") or {}).get(f) != (own.get("direction") or {}).get(f)
+               for f in DIRECTION_FIELDS):
+            differs.append("direction")
         if differs:
             left_out.append({"record": name, "reason": "read the gate under another " + ", ".join(differs)})
             continue
@@ -406,6 +414,7 @@ def main(argv=None) -> int:
                     "degeneration_gate": args.degeneration_gate, "m_tests": m_tests,
                     "mlp_ratio": args.mlp_ratio, "norm_mode": args.norm_mode,
                     "kernel": {"position": args.kernel_position, "half_width": args.kernel_half_width},
+                    "direction": {"sha256": direction_record["sha256"], "rank": direction_record["rank"]},
                     "seed": args.seed}
     for alpha in strengths:
         restore()
