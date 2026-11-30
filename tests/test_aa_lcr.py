@@ -195,11 +195,14 @@ def test_the_command_line_cannot_ask_for_an_unknown_runner():
 
 def test_a_judge_that_produced_no_verdict_is_not_read_as_wrong(tmp_path):
     out = tmp_path / "run"
-    _run_record(out, [_row(0, "success", 1.0), _row(1, "parse_error"), _row(2, "success", 0.0)])
+    # A row whose status is not usable can still carry a value. That value is not a verdict the harness
+    # aggregates, so the item is not in the paired sample even though the row names an `acc` (issue #92).
+    _run_record(out, [_row(0, "success", 1.0), _row(1, "parse_error", 1.0), _row(2, "success", 0.0)])
     items = capability.judge_items(out, BENCHMARK)
     assert items["1"]["status"] == "parse_error" and items["1"]["correct"] is None
     # The denominator the interval is read on is the items the judge could verdict (docs/proposal.md 7-A-5).
-    assert capability.per_item_scores(out, BENCHMARK, *capability.HARNESS_FIELDS[BENCHMARK]) == {"0": True, "2": False}
+    assert capability.per_item_scores(out, BENCHMARK, *capability.HARNESS_FIELDS[BENCHMARK]) == {"0": True,
+                                                                                                "2": False}
     assert len(items) == 3
     # The judge the item was scored with is named per item, not only at the run level (issue #92).
     assert items["0"]["judge_models"] == ["judge-a"]
@@ -255,6 +258,11 @@ def test_the_context_check_names_the_items_the_run_could_not_read(tmp_path):
     tight = capability.context_check(items, 100000, 1024)
     assert tight["status"] == "does not fit" and tight["items_that_do_not_fit"] == ["0"]
     assert capability.context_check(items, None, 1024)["status"] == "cannot check; the run named no context length"
+    # The answer needs room inside the context too, so a run that names no budget cannot call the input fitted:
+    # the harness can still generate up to the context's own limit (issue #92, issue #8).
+    no_budget = capability.context_check(items, 131072, None)
+    assert no_budget["status"] == "cannot check; the run named no generation budget for the answer"
+    assert no_budget["context_length"] == 131072
 
 
 def test_a_judge_repeat_is_read_as_the_judges_noise_only_when_the_generations_were_the_same(tmp_path):
@@ -321,6 +329,50 @@ def test_the_run_reads_the_rows_and_the_report_from_the_same_run(tmp_path):
     assert capability.evalscope_run_dir(out) == second
     assert capability.evalscope_report(out)["metrics"][0]["score"] == 1.0
     assert first.exists()
+
+
+def test_the_paired_table_keeps_the_unjudged_items_and_reads_the_judge_from_the_snapshot(tmp_path):
+    import importlib
+    import sys
+
+    pc = importlib.import_module("paired_compare")
+
+    def arm(name, rows):
+        d = tmp_path / name
+        _run_record(d, rows, snapshot={"model_id": "edited", "eval_type": "openai_api", "seed": 0,
+                                       "generation_config": {"max_tokens": 1024, "temperature": 0},
+                                       "judge": {"models": [{"model_id": "judge-a"}]}})
+        return str(d)
+
+    record = {"mode": "null_repeat", "rows": [{"scope": BENCHMARK, "status": "measured", "noise_floor_pp": 2.0,
+                                               "conditions": {"model": "edited", "model_backend": "openai_api",
+                                                             "tasks": [BENCHMARK], "seed": 0,
+                                                             "generation_budget": 1024, "greedy": True,
+                                                             "judge": "judge-a",
+                                                             "decoding": {"temperature": 0}},
+                                               "pairing": {"paired_by": "sample_id", "items": 2,
+                                                          "names": ["0", "1"], "measured": "judge",
+                                                          "generations_matched": True}}]}
+    path = tmp_path / "noise.json"
+    path.write_text(json.dumps(record), encoding="utf-8")
+
+    base = arm("base", [_row(0, "success", 1.0), _row(1, "success", 0.0), _row(2, "parse_error", 1.0)])
+    edited = arm("edited", [_row(0, "success", 0.0), _row(1, "success", 0.0)])
+    saved = sys.argv
+    sys.argv = ["paired_compare.py", "--base-dir", base, "--arm", f"ours={edited}",
+                "--tasks", BENCHMARK, "--noise-record", str(path), "--out", str(tmp_path / "out.json")]
+    pc.main()
+    sys.argv = saved
+
+    out = json.loads((tmp_path / "out.json").read_text(encoding="utf-8"))
+    cells = {row["arm"]: row[BENCHMARK] for row in out["rows"] if BENCHMARK in row}
+    # The base arm has both judged and unjudged items, so the unjudged ones have to be named after the cell is
+    # written instead of raising before it exists (issue #92).
+    assert cells["base"]["n"] == 2 and cells["base"]["judge_unusable"] == {"2": "parse_error"}
+    assert cells["ours"]["n"] == 2 and cells["ours"]["paired_by"] == "sample_id"
+    # The run named no judge on the command line, but its own snapshot names one, so the record can be read as
+    # this run's noise (issue #68, PR #80 review round 9; issue #92).
+    assert cells["ours"]["noise_repeat"]["status"] == "measured"
 
 
 def test_data_readme_records_the_benchmark_provenance():

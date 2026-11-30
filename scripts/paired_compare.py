@@ -84,8 +84,23 @@ def run_conditions(args, budget: int | None, tasks: list[str] | None = None,
                   "generation_budget": pick("generation_budget", budget),
                   "generation_batch_size": pick("generation_batch_size", getattr(args, "batch_size", None)),
                   "greedy": pick("greedy", getattr(args, "greedy", None)),
-                  "judge": getattr(args, "judge", None), "decoding": identity.get("decoding")}
+                  # The judge is part of the identity the record names, and an evalscope run names it in its own
+                  # snapshot, so the run recovers it there when the flag does not name it
+                  # (issue #68, PR #80 review round 9; issue #92).
+                  "judge": pick("judge", getattr(args, "judge", None)),
+                  "decoding": identity.get("decoding")}
     return {key: value for key, value in conditions.items() if value is not None}
+
+
+def _keep_unjudged(row: dict, task: str, unjudged: dict[str, str]) -> None:
+    """Attach the items the judge could not verdict, after the row names them.
+
+    A run whose readable items are all unjudged still has to keep those items in the record, so the names cannot
+    be written before the cell exists. The denominator the interval is read on stays the items both sides could
+    judge (docs/proposal.md 7-A-5, issue #8, issue #92).
+    """
+    if unjudged:
+        row[task]["judge_unusable"] = unjudged
 
 
 def _load_labels(jsonl_path: Path) -> dict[str, dict]:
@@ -322,23 +337,25 @@ def main() -> None:
                                    "the scores are not this run's"}
                 continue
             items = per_item_scores(arm_dir, task, field, filt)
-            if not items:
-                row[task] = {"error": f"no readable item in {log}"}
-                continue
             # A judge that produced no verdict for an item is not a wrong answer, so those items are named as
             # unjudged and the test is read on the items both sides could judge (docs/proposal.md 7-A-5,
-            # issue #8, issue #92).
+            # issue #8, issue #92). The names are attached after the cell is written, so an arm whose readable
+            # items are all unjudged still keeps them in the record.
             unjudged = {key: item["status"] for key, item in judge_items(arm_dir, task, field).items()
-                         if item["status"] not in USABLE_JUDGE_STATUSES}
-            if unjudged:
-                row[task]["judge_unusable"] = unjudged
+                        if item["status"] not in USABLE_JUDGE_STATUSES}
+            if not items:
+                row[task] = {"error": f"no readable item in {log}"}
+                _keep_unjudged(row, task, unjudged)
+                continue
             if name == "base":
                 row[task] = {"n": len(items), "acc": sum(items.values()) / max(len(items), 1)}
                 row[task]["_items"] = items
+                _keep_unjudged(row, task, unjudged)
                 continue
             base_items = rows[0][task].get("_items") if rows and "error" not in rows[0][task] else None
             if base_items is None:
                 row[task] = {"error": "base has no per-item log for this task"}
+                _keep_unjudged(row, task, unjudged)
                 continue
             common = sorted(set(items) & set(base_items))
             b = sum(1 for k in common if base_items[k] and not items[k])
@@ -367,6 +384,7 @@ def main() -> None:
                 # round 5; issue #92).
                 "paired_by": HARNESS_ITEM_KEY.get(task, "doc_id"),
             }
+            _keep_unjudged(row, task, unjudged)
             # The items this arm answered are the sample the noise record has to match, and the arm's own
             # directory is where its run record lives (issue #68, PR #80 review round 5).
             row[task]["_names"] = cell_names

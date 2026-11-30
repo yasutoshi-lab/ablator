@@ -363,12 +363,15 @@ def judge_items(arm_dir: Path, benchmark: str = "aa_lcr", field: str | None = No
             key = score.get("sample_id")
             key = str(key) if key is not None else str(row.get("index"))
             summary = value.get("judge_summary") or {}
+            values = value.get("value") or {}
+            # A value that a status outside the usable set carries is not a score the harness aggregates, so it
+            # is not read as a verdict either (issue #92, docs/proposal.md 7-A-5).
+            usable = status in USABLE_JUDGE_STATUSES
             out[key] = {
                 "item_id": key,
                 "status": status,
-                "metric_named": field in (value.get("value") or {}),
-                "correct": bool((value.get("value") or {}).get(field)) if field in (value.get("value") or {})
-                else None,
+                "metric_named": field in values,
+                "correct": bool(values[field]) if usable and field in values else None,
                 "judge_models": summary.get("judge_models") or [],
                 "input_tokens": (score.get("sample_metadata") or {}).get("input_tokens"),
                 # The answer the model wrote, kept so a repeat can show whether the generation moved or only the
@@ -438,9 +441,13 @@ def context_check(items: dict[str, dict], max_context: int | None,
     if max_context is None:
         record["status"] = "cannot check; the run named no context length"
         return record
+    if budget is None:
+        # The answer needs room inside the context as well, so a run that names no budget cannot call the input
+        # fitted: the harness can still generate up to the context's own limit (issue #92, issue #8).
+        record["status"] = "cannot check; the run named no generation budget for the answer"
+        return record
     over = [item["item_id"] for item in items.values()
-            if item.get("input_tokens") is not None
-            and item["input_tokens"] + (budget or 0) > max_context]
+            if item.get("input_tokens") is not None and item["input_tokens"] + budget > max_context]
     record["context_length"] = max_context
     record["status"] = "fits" if not over else "does not fit"
     record["items_that_do_not_fit"] = sorted(over)
@@ -632,7 +639,10 @@ def per_item_scores(arm_dir: Path, task: str,
         return {}
     items = judge_items(arm_dir, task, field)
     if items:
-        return {key: item["correct"] for key, item in items.items() if item.get("correct") is not None}
+        # Only a usable status carries a score the harness aggregates, so an item whose judge failed is not in
+        # the paired sample even when its row still names a value (issue #92, docs/proposal.md 7-A-5).
+        return {key: item["correct"] for key, item in items.items()
+                if item["status"] in USABLE_JUDGE_STATUSES and item["correct"] is not None}
     log = sample_log(arm_dir, task)
     if log is None:
         return {}
