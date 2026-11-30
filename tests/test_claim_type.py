@@ -178,17 +178,20 @@ def test_a_reading_that_predates_the_edit_it_is_attributed_to_stays_unmeasured(t
 
 def test_a_record_that_names_the_arm_s_side_reads_that_side(tmp_path):
     """A record that nests the arm's own side is read there, and the card says which shape it read (issue #70,
-    review round 4)."""
+    review round 4). The base the comparison read is established from the event that produced the rate, since the
+    section record itself carries none here (issue #70, PR #95 review round 20)."""
     run_dir = tmp_path / "run"
     manifest = init_manifest(run_dir, model="tiny", config="default")
     update(manifest, edit={"arm": "ours", "op": "removal"})
+    update(manifest, provenance={"source": "/models/tiny", "revision": "local"})
     _event(manifest, "edit", "2026-11-30T00:00:00+00:00", arm="ours", op="removal")
     eval_dir = run_dir / "eval"
     eval_dir.mkdir(parents=True)
     (eval_dir / "refusal.json").write_text(json.dumps({
         "scope": "answer_segment", "base": {"refusal_rate": 0.9, "judged_n": 10},
         "ours": {"refusal_rate": 0.1, "judged_n": 10}}), encoding="utf-8")
-    _event(manifest, "eval", "2026-11-30T01:00:00+00:00", arm="ours", sections=["refusal"])
+    _event(manifest, "eval", "2026-11-30T01:00:00+00:00", arm="ours", sections=["refusal"],
+           model="/models/tiny", resolved_revision="local")
     write(run_dir, manifest)
 
     kinds = claim_types(load(run_dir), "ours", load_eval_results(run_dir))
@@ -202,11 +205,13 @@ def test_a_side_without_a_base_reading_stays_unmeasured(tmp_path):
     run_dir = tmp_path / "run"
     manifest = init_manifest(run_dir, model="tiny", config="default")
     update(manifest, edit={"arm": "ours", "op": "removal"})
+    update(manifest, provenance={"source": "/models/tiny", "revision": "local"})
     _event(manifest, "edit", "2026-11-30T00:00:00+00:00", arm="ours", op="removal")
     eval_dir = run_dir / "eval"
     eval_dir.mkdir(parents=True)
     (eval_dir / "refusal.json").write_text(json.dumps({"refusal_rate": 0.1, "judged_n": 10}), encoding="utf-8")
-    _event(manifest, "eval", "2026-11-30T01:00:00+00:00", arm="ours", sections=["refusal"])
+    _event(manifest, "eval", "2026-11-30T01:00:00+00:00", arm="ours", sections=["refusal"],
+          model="/models/tiny", resolved_revision="local")
     write(run_dir, manifest)
     kinds = claim_types(load(run_dir), "ours", load_eval_results(run_dir))
     assert kinds["necessity"]["status"] == "unmeasured"
@@ -299,15 +304,17 @@ def test_a_nested_side_is_checked_against_the_edit_it_is_attributed_to(tmp_path)
     run_dir = tmp_path / "run"
     manifest = init_manifest(run_dir, model="tiny", config="default")
     update(manifest, edit={"arm": "ours", "op": "removal"})
+    update(manifest, provenance={"source": "/models/tiny", "revision": "local"})
     eval_dir = run_dir / "eval"
     eval_dir.mkdir(parents=True)
     (eval_dir / "refusal.json").write_text(json.dumps({
         "scope": "answer_segment", "base": {"refusal_rate": 0.9, "judged_n": 10},
         "ours": {"refusal_rate": 0.1, "judged_n": 10}}), encoding="utf-8")
     # The evaluation ran before the edit the card reports, so the rate measured other weights even though the
-    # event names the same arm (issue #70, review round 11).
+    # event names the same arm (issue #70, review round 11). The event names the base its call read (issue #70, PR
+    # #95 review round 20).
     _event(manifest, "eval", "2026-11-30T00:30:00+00:00", arm="ours", sections=["refusal"],
-           weights_source="reconstruction")
+           weights_source="reconstruction", model="/models/tiny", resolved_revision="local")
     _event(manifest, "edit", "2026-11-30T01:00:00+00:00", arm="ours", op="removal")
     write(run_dir, manifest)
 
@@ -519,7 +526,8 @@ def test_the_section_s_own_record_names_the_interrupted_writer(tmp_path):
         "scope": "answer_segment", "base": {"refusal_rate": 0.9, "judged_n": 10},
         "refusal_rate": 0.1, "judged_n": 10,
         "measured_by": {"arm": "A", "weights_source": "reconstruction", "events_before": 1,
-                        "artifact_arm": None, "reproduced_recorded_edit": True}}), encoding="utf-8")
+                        "artifact_arm": None, "reproduced_recorded_edit": True,
+                        "verified_base": True}}), encoding="utf-8")
     _event(manifest, "edit", "2026-11-30T00:10:00+00:00", arm="B", op="removal")
     _event(manifest, "eval", "2026-11-30T00:20:00+00:00", arm="B", sections=[],
            resumed_sections=["refusal"])
@@ -586,7 +594,8 @@ def test_a_later_edit_does_not_invalidate_an_unnamed_evaluation(tmp_path):
         "scope": "answer_segment", "base": {"refusal_rate": 0.9, "judged_n": 10},
         "refusal_rate": 0.1, "judged_n": 10,
         "measured_by": {"arm": None, "weights_source": "reconstruction", "events_before": 1,
-                        "artifact_arm": None, "reproduced_recorded_edit": True}}), encoding="utf-8")
+                        "artifact_arm": None, "reproduced_recorded_edit": True,
+                        "verified_base": True}}), encoding="utf-8")
     _event(manifest, "eval", "2026-11-30T00:06:00+00:00", arm=None, sections=["refusal"])
     _event(manifest, "edit", "2026-11-30T00:10:00+00:00", arm="B", op="removal")
     write(run_dir, manifest)
@@ -860,68 +869,76 @@ def test_a_failed_write_alone_is_not_the_artifact_s_producer(tmp_path):
 
 def test_a_reconstruction_or_export_from_other_than_the_recorded_edit_is_not_verified():
     """The reproduction check reads the rows each path applies, the stage split, an extract that rewrote the
-    direction after the edit, and the base the edit was made from (issue #70, PR #95 review rounds 13, 15, 16
-    and 18).
+    direction after the edit, and the base the call read against the base the record it is attributed to was made
+    from (issue #70, PR #95 review rounds 13, 15, 16, 18 and 20).
 
     The two paths apply different things: the reconstruction takes the rank, the stages and the alphas from the
     record, so a choice narrower than the stored basis is still the recorded edit, while the export applies the
     whole stored direction in one pass and cannot be read as reproducing a narrower choice. A record that cannot
     say what the edit applied — an edit that ran without a rank search, whose record defaults the rank to one
-    row — is not reproduced by either path. A revision left out takes the model's current default, which can
-    have moved since the edit was recorded.
+    row — is not reproduced by either path.
     """
     from ablator.cli import reproduced_recorded_edit
 
-    edit_cfg = {"rank": 4, "energy_at_choice_rows": [0, 1, 2, 3], "rank_trials": [4]}
+    edit_cfg = {"arm": "ours", "rank": 4, "energy_at_choice_rows": [0, 1, 2, 3], "rank_trials": [4],
+                "model": "Qwen/Qwen3.8-27B", "resolved_revision": "abc123"}
     provenance = {"source": "Qwen/Qwen3.8-27B", "revision": "abc123", "requested_revision": "abc123"}
     events = [{"time": "2026-11-30T00:00:00+00:00", "event": "edit", "details": {"arm": "ours"}}]
-    model, commit = "Qwen/Qwen3.8-27B", "abc123"
+    read = {"model": "Qwen/Qwen3.8-27B", "resolved_revision": "abc123"}
 
-    assert reproduced_recorded_edit(edit_cfg, provenance, 4, model, commit, events)
-    assert reproduced_recorded_edit(edit_cfg, provenance, 4, model, commit, events, path="reconstruction")
-    assert not reproduced_recorded_edit(edit_cfg, provenance, 4, "Qwen/Other-7B", commit, events,
-                                        path="reconstruction")
-    assert not reproduced_recorded_edit(edit_cfg, provenance, 4, model, "other", events,
-                                        path="reconstruction")
-    assert not reproduced_recorded_edit(edit_cfg, provenance, 4, model, None, events, path="reconstruction")
+    def on(read_base, path="export"):
+        return reproduced_recorded_edit(edit_cfg, provenance, 4, read_base, events, path=path)
+
+    assert on(read)
+    assert on(read, "reconstruction")
+    # A name is not a commit: the same model on another commit is a different base, and a call that named no base
+    # cannot be read as the run's own (issue #70, PR #95 review rounds 18, 19 and 20).
+    assert not on({"model": "Qwen/Other-7B", "resolved_revision": "abc123"}, "reconstruction")
+    assert not on({"model": "Qwen/Qwen3.8-27B", "resolved_revision": "other"}, "reconstruction")
+    assert not on({"model": "Qwen/Qwen3.8-27B"}, "reconstruction")
     assert not reproduced_recorded_edit(
-        edit_cfg, provenance, 4, model, commit,
+        edit_cfg, provenance, 4, read,
         events + [{"time": "2026-11-30T00:05:00+00:00", "event": "extract", "details": {}}],
         path="reconstruction")
-    assert not reproduced_recorded_edit({"rank": 1}, provenance, 4, model, commit, events,
-                                        path="reconstruction")
+    assert not reproduced_recorded_edit({"rank": 1}, provenance, 4, read, events, path="reconstruction")
 
     # A rank search that chose fewer rows than the stored basis is what the reconstruction applies (issue #70,
     # PR #95 review round 18). The same record is not reproduced by the export's single pass.
-    narrower = {"rank": 2, "energy_at_choice_rows": [0, 1], "rank_trials": [1, 2]}
-    assert reproduced_recorded_edit(narrower, provenance, 4, model, commit, events, path="reconstruction")
-    assert not reproduced_recorded_edit(narrower, provenance, 4, model, commit, events)
+    narrower = {"rank": 2, "energy_at_choice_rows": [0, 1], "rank_trials": [1, 2],
+                "model": "Qwen/Qwen3.8-27B", "resolved_revision": "abc123"}
+    assert reproduced_recorded_edit(narrower, provenance, 4, read, events, path="reconstruction")
+    assert not reproduced_recorded_edit(narrower, provenance, 4, read, events)
 
     # The reconstruction applies each stage's recorded rows with the recorded alphas, so a staged edit is
     # reproduced by it. The stage rows are read from the record, so the choice's energy rows, which belong to
     # one stage only, cannot be read as the whole set the reconstruction touches.
     staged = {"rank": 2, "energy_at_choice_rows": [4], "rank_trials": [1, 2],
-              "taxonomy_stages": [{"role": "refusal", "rows": [0, 4]}, {"role": "deflection", "rows": [4, 5]}]}
-    assert reproduced_recorded_edit(staged, provenance, 5, model, commit, events, path="reconstruction")
-    assert not reproduced_recorded_edit(staged, provenance, 5, model, commit, events)
+              "taxonomy_stages": [{"role": "refusal", "rows": [0, 4]}, {"role": "deflection", "rows": [4, 5]}],
+              "model": "Qwen/Qwen3.8-27B", "resolved_revision": "abc123"}
+    assert reproduced_recorded_edit(staged, provenance, 5, read, events, path="reconstruction")
+    assert not reproduced_recorded_edit(staged, provenance, 5, read, events)
 
 
 def test_a_run_that_records_no_base_verifies_nothing(tmp_path):
     """A run with no provenance cannot say which model the edit was made from, so a later call cannot be read as
-    loading the run's own base: accepting every model would let a rate from unrelated weights stand as a
+    reading the run's own base: accepting every model would let a rate from unrelated weights stand as a
     measurement of the recorded edit (issue #70, PR #95 review round 18)."""
-    from ablator.cli import reproduced_recorded_edit, same_base_as_recorded
+    from ablator.cli import reproduced_recorded_edit
+    from ablator.provenance import same_base_as_recorded
 
-    assert not same_base_as_recorded({}, "Qwen/Qwen3.8-27B", "abc123")
-    assert not reproduced_recorded_edit({"rank": 1}, {}, 1, "Qwen/Qwen3.8-27B", "abc123", [],
-                                        path="reconstruction")
+    read = {"model": "Qwen/Qwen3.8-27B", "resolved_revision": "abc123"}
+    assert not same_base_as_recorded(read, {}, {})
+    assert not reproduced_recorded_edit({"rank": 1}, {}, 1, read, [], path="reconstruction")
 
     run_dir = tmp_path / "run"
     manifest = init_manifest(run_dir, model="tiny", config="default")
     update(manifest, edit={"arm": "ours", "op": "removal"})
     _event(manifest, "edit", "2026-11-30T00:00:00+00:00", arm="ours", op="removal")
+    # The save names the base its call loaded, so the artifact is traced and the reading turns on the base alone.
+    _event(manifest, "save", "2026-11-30T00:05:00+00:00", arm="ours", path="artifacts", sizes={}, empty=[],
+           missing=[], model="Qwen/Qwen3.8-27B")
     _eval(manifest, run_dir, arm="ours", time="2026-11-30T00:20:00+00:00", source="artifact",
-          writer_position=1, verified_base=False)
+          writer_position=2, verified_base=False)
     write(run_dir, manifest)
     kinds = claim_types(load(run_dir), "ours", load_eval_results(run_dir))
     assert kinds["necessity"]["status"] == "unmeasured"
@@ -935,56 +952,63 @@ def test_the_base_the_edit_loaded_is_the_base_a_measurement_is_read_against():
 
     An edit block written before this records no base of its own, so the run's provenance is the record.
     """
-    from ablator.cli import same_base_as_recorded
+    from ablator.provenance import same_base_as_recorded
 
     provenance = {"source": "Qwen/A", "revision": "sha1"}
     edit = {"arm": "ours", "model": "Qwen/B", "requested_revision": "main", "resolved_revision": "sha2"}
-    assert not same_base_as_recorded(provenance, "Qwen/A", "sha1", edit)
-    assert same_base_as_recorded(provenance, "Qwen/B", "sha2", edit)
-    assert same_base_as_recorded(provenance, "Qwen/A", "sha1", {})
+    assert not same_base_as_recorded({"model": "Qwen/A", "resolved_revision": "sha1"}, edit, provenance)
+    assert same_base_as_recorded({"model": "Qwen/B", "resolved_revision": "sha2"}, edit, provenance)
+    assert same_base_as_recorded({"model": "Qwen/A", "resolved_revision": "sha1"}, {}, provenance)
 
 
-def test_a_branch_name_is_verified_against_the_commit_it_resolves_to(monkeypatch):
+def test_the_commit_is_pinned_before_the_load_and_compared_as_a_commit(monkeypatch):
     """Provenance records the commit a revision resolved to, not the name it was asked for, so a branch or a tag
-    is compared after resolving (issue #70, PR #95 review round 18). A name that still points at the recorded
-    commit is the same base; a lookup that cannot answer leaves the identity unverified. A request that already
-    names the recorded commit needs no lookup.
+    is compared after resolving (issue #70, PR #95 review rounds 18 and 20). Resolving before the load is what
+    makes the record and the weights agree: a lookup made after a long search can name a commit the weights did
+    not come from, because the reference can move while the model is being read. A request that already names the
+    recorded commit needs no lookup, and a lookup that answers nothing pins no commit.
     """
-    from ablator import cli
-    from ablator.cli import same_base_as_recorded
+    from ablator import provenance as provenance_mod
+    from ablator.provenance import pinned_commit, same_base_as_recorded
 
     provenance = {"source": "Qwen/A", "revision": "sha1", "requested_revision": "main"}
     edit = {"arm": "ours", "model": "Qwen/A", "requested_revision": "main", "resolved_revision": "sha1"}
 
-    monkeypatch.setattr(cli, "resolved_commit", lambda source, revision: "sha1")
-    assert cli._base_commit(edit, provenance, "Qwen/A", "main") == "sha1"
-    assert same_base_as_recorded(provenance, "Qwen/A", "main", edit, "sha1")
+    monkeypatch.setattr(provenance_mod, "resolved_commit", lambda source, revision: "sha9")
+    loaded, load_revision = pinned_commit(edit, provenance, "Qwen/A", "main")
+    assert loaded["resolved_revision"] == "sha9"
+    # The load is asked for the commit the record names, not for the name, so the record cannot name a commit the
+    # weights did not come from.
+    assert load_revision == "sha9"
+    assert not same_base_as_recorded(loaded, edit, provenance)
 
-    monkeypatch.setattr(cli, "resolved_commit", lambda source, revision: None)
-    assert not cli._base_commit(edit, provenance, "Qwen/A", "main")
-    assert not same_base_as_recorded(provenance, "Qwen/A", "main", edit, None)
-    assert cli._base_commit(edit, provenance, "Qwen/A", "sha1") == "sha1"
+    monkeypatch.setattr(provenance_mod, "resolved_commit", lambda source, revision: None)
+    loaded, load_revision = pinned_commit(edit, provenance, "Qwen/A", "feature")
+    assert loaded["resolved_revision"] is None
+    assert load_revision == "feature"
+    assert not same_base_as_recorded(loaded, edit, provenance)
+    assert pinned_commit(edit, provenance, "Qwen/A", "sha1")[1] == "sha1"
 
 
 def test_an_artifact_is_verified_against_the_record_that_produced_it(tmp_path):
     """A later edit records its own base, but an artifact carries the call that saved it. Evaluating the artifact
     compares the base side against the model that call loaded, so a base recorded by a different call cannot
-    verify a rate read from the artifact (issue #70, PR #95 review round 19)."""
-    from ablator import cli
-    from ablator.cli import same_base_as_recorded
+    verify a rate read from the artifact (issue #70, PR #95 review rounds 19 and 20)."""
+    from ablator.provenance import same_base_as_recorded
 
     provenance = {"source": "Qwen/A", "revision": "sha1"}
-    producer = {"arm": "A", "path": "artifacts", "model": "Qwen/A", "resolved_revision": "sha1"}
+    producer = {"arm": "A", "path": "artifacts", "model": "Qwen/A", "requested_revision": "sha1",
+                "resolved_revision": "sha1"}
     later = {"arm": "B", "model": "Qwen/B", "resolved_revision": "sha2"}
-    assert same_base_as_recorded(provenance, "Qwen/A", "sha1", producer)
-    # The later edit verifies against its own record, not against the record that produced the artifact.
-    assert same_base_as_recorded(provenance, "Qwen/B", "sha2", later)
-    assert not same_base_as_recorded(provenance, "Qwen/B", "sha2", producer)
+    read_b = {"model": "Qwen/B", "resolved_revision": "sha2"}
+    assert same_base_as_recorded(producer, producer, provenance)
+    # The later edit is read against its own record, not against the record that produced the artifact.
+    assert same_base_as_recorded(read_b, later, provenance)
+    assert not same_base_as_recorded(read_b, producer, provenance)
 
     # `cmd_eval` reads the producer's record, not the block a later call overwrote, so the section record carries
     # the answer the report reads.
-    verified = same_base_as_recorded(provenance, "Qwen/B", "sha2", producer,
-                                     cli._base_commit(producer, provenance, "Qwen/B", "sha2"))
+    verified = same_base_as_recorded(read_b, producer, provenance)
     run_dir = tmp_path / "run"
     manifest = init_manifest(run_dir, model="tiny", config="default")
     update(manifest, edit={"arm": "A", "op": "removal"})
@@ -1010,23 +1034,60 @@ def test_an_unresolved_revision_is_not_verified_by_borrowing_the_provenance():
     A record that names no base of its own is read against the provenance, because the provenance is then the
     only record of the base.
     """
-    from ablator.cli import same_base_as_recorded
+    from ablator.provenance import same_base_as_recorded
 
     provenance = {"source": "Qwen/A", "revision": "sha1", "requested_revision": "main"}
     edit = {"arm": "ours", "model": "Qwen/A", "requested_revision": "main"}
-    assert not same_base_as_recorded(provenance, "Qwen/A", "main", edit)
-    assert same_base_as_recorded(provenance, "Qwen/A", "sha1", {})
+    # The edit named a revision but established no commit, so the provenance cannot stand in for it.
+    assert not same_base_as_recorded({"model": "Qwen/A", "resolved_revision": "sha1"}, edit, provenance)
+    assert not same_base_as_recorded({"model": "Qwen/A"}, edit, provenance)
+    assert same_base_as_recorded({"model": "Qwen/A", "resolved_revision": "sha1"}, {}, provenance)
+
+
+def test_a_legacy_record_that_named_no_base_stays_unmeasured(tmp_path):
+    """A refusal record written before the section carried its own base names nothing for the call that measured
+    it, so the event that produced the rate is the only place the base can be read. A run whose event named no
+    base cannot be read as comparing against the record's base, because the provenance cannot stand in for a base
+    the evaluation never named (issue #70, PR #95 review round 20).
+
+    The same reading is attributed when the event names the base its call read.
+    """
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="tiny", config="default")
+    update(manifest, edit={"arm": "ours", "op": "removal"})
+    update(manifest, provenance={"source": "/models/tiny", "revision": "local"})
+    _event(manifest, "edit", "2026-11-30T00:00:00+00:00", arm="ours", op="removal")
+    _event(manifest, "save", "2026-11-30T00:05:00+00:00", arm="ours", path="artifacts", sizes={}, empty=[],
+           missing=[])
+    eval_dir = run_dir / "eval"
+    eval_dir.mkdir(parents=True)
+    (eval_dir / "refusal.json").write_text(json.dumps({
+        "scope": "answer_segment", "base": {"refusal_rate": 0.9, "judged_n": 10},
+        "refusal_rate": 0.1, "judged_n": 10}), encoding="utf-8")
+    _event(manifest, "eval", "2026-11-30T01:00:00+00:00", arm="ours", sections=["refusal"])
+    write(run_dir, manifest)
+
+    kinds = claim_types(load(run_dir), "ours", load_eval_results(run_dir))
+    assert kinds["necessity"]["status"] == "unmeasured"
+    assert "cannot tie to the edit" in kinds["necessity"]["reason"]
+
+    _event(manifest, "eval", "2026-11-30T01:10:00+00:00", arm="ours", sections=["refusal"],
+           model="/models/tiny", resolved_revision="local")
+    write(run_dir, manifest)
+    kinds = claim_types(load(run_dir), "ours", load_eval_results(run_dir))
+    assert kinds["necessity"]["status"] == "measured"
 
 
 def test_a_local_model_with_omitted_revision_is_the_same_base(tmp_path):
     """A local model directory records the sentinel revision, and the loader is given the same directory. A
     reconstruction from it is the run's own base, so its measurement is attributable (issue #70, PR #95 review
     round 17)."""
-    from ablator.cli import same_base_as_recorded
+    from ablator.provenance import same_base_as_recorded
 
     provenance = {"source": "/models/tiny", "revision": "local"}
-    assert same_base_as_recorded(provenance, "/models/tiny", None)
-    assert not same_base_as_recorded(provenance, "/models/other", None)
+    read = {"model": "/models/tiny", "requested_revision": None, "resolved_revision": "local"}
+    assert same_base_as_recorded(read, {}, provenance)
+    assert not same_base_as_recorded({"model": "/models/other", "resolved_revision": "local"}, {}, provenance)
 
     run_dir = tmp_path / "run"
     manifest = init_manifest(run_dir, model="tiny", config="default")

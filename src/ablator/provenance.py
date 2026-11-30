@@ -85,6 +85,41 @@ def resolved_commit(source: str, revision: str | None) -> str | None:
         return None
 
 
+def pinned_commit(record: dict, provenance: dict, model: str, revision: str | None) -> tuple[dict, str | None]:
+    """The base the call is about to read, and the revision to load it by (issue #70, PR #95 review round 20).
+
+    A name is not a commit, so a branch or a tag is resolved before the load: a lookup made after the load can
+    answer with a commit the weights did not come from, because the reference can move while the model is being
+    read. Resolving first is what makes the record and the weights agree. A request that already names the commit
+    the record carries needs no lookup, and a lookup that answers nothing pins no commit — the identity stays
+    unverified instead of being guessed from the name. A local model directory is the sentinel the record uses,
+    and is loaded as it was given.
+    """
+    recorded = record.get("resolved_revision") if record.get("model") else provenance.get("revision")
+    commit = revision if recorded and revision == recorded else resolved_commit(model, revision)
+    return {"model": model, "requested_revision": revision, "resolved_revision": commit}, (
+        commit if commit not in (None, "local") else revision)
+
+
+def same_base_as_recorded(loaded: dict, record: dict, provenance: dict) -> bool:
+    """Whether the base the measurement read is the base the record it is attributed to was made from (issue #70,
+    PR #95 review rounds 17, 18, 19 and 20).
+
+    `loaded` names the model and the commit the call that measured read. Nothing can be established for a call
+    that named no base, so a run with no provenance verifies nothing, and a name a record could not resolve is
+    not a commit. `record` is the record the measurement is attributed to — the event that produced an artifact,
+    or the edit block a reconstruction read — and a record that names no base of its own is read against the
+    provenance. A local model directory records the sentinel, and the same path is the same base.
+    """
+    if not loaded.get("model") or not loaded.get("resolved_revision"):
+        return False
+    base = record.get("model") or provenance.get("source")
+    recorded = record.get("resolved_revision") if record.get("model") else provenance.get("revision")
+    if not base or not recorded:
+        return False
+    return loaded.get("model") == base and loaded.get("resolved_revision") == recorded
+
+
 def load_model_and_tokenizer(
     source: str,
     revision: str | None = None,

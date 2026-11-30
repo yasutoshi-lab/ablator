@@ -14,6 +14,7 @@ from .evaluate.refusal import window_text
 from .evaluate.stats import two_se_floor, wilson
 from .manifest import CLAIM_SIDES
 from .manifest import load as load_manifest
+from .provenance import same_base_as_recorded
 
 
 def edit_record(manifest: dict, arm: str | None = None) -> dict:
@@ -223,12 +224,6 @@ def _behavioural_reading(manifest: dict, evals: dict, arm_name: str | None,
     reported = _edit_event(manifest, arm_name, named)
     weights_arm, loaded_edit, artifact_event = None, None, None
     if source == "artifact" or (source is None and artifacts_before):
-        # The base side is loaded on its own, so an artifact can be compared against a different model than the one
-        # its edit was made from — a different commit behind the same name, or a run that records no base at all.
-        # The two sides then differ by more than the edit (issue #70, PR #95 review rounds 17 and 18).
-        if own is not None and own.get("verified_base") is False:
-            return None, ("the evaluation compared the artifact against a base the record cannot tie to the edit, "
-                          "so the two sides differ by more than the edit")
         # A record written before the source was recorded cannot say which source the call read. The evaluator
         # loads an artifact when one exists, so the preceding save or export history is the reading (issue #70,
         # PR #95 review round 3).
@@ -277,6 +272,18 @@ def _behavioural_reading(manifest: dict, evals: dict, arm_name: str | None,
     if weights_arm is not None and arm_name is not None and weights_arm != arm_name:
         return None, (f"the evaluation read the weights arm `{weights_arm}` had produced, so the rate cannot be "
                       f"attributed to arm `{arm_name}`")
+    # The base the measurement read has to be the base the record it is attributed to was made from: a different
+    # commit behind the same name, or a run that records no base at all, means the two sides differ by more than
+    # the edit. A section record names the base the call read for runs the current code wrote; a legacy record
+    # names nothing, and then only the event that produced the rate can name it, because the provenance cannot
+    # stand in for a base the evaluation never named (issue #70, PR #95 review rounds 17, 18, 19 and 20). This is
+    # read after the arm attribution, which says whose weights were measured at all.
+    read_base = own if own is not None else (producer.get("details") or {})
+    attributed = (artifact_event or reported or loaded_edit or {}).get("details") or {}
+    if not (own.get("verified_base") if own is not None else
+            same_base_as_recorded(read_base, attributed, manifest.get("provenance", {}))):
+        return None, ("the evaluation compared the measurement against a base the record cannot tie to the edit, "
+                      "so the two sides differ by more than the edit")
     # The export applies the whole stored direction in one pass, so its artifact is that edit's weights only when
     # the event established that what it applied was the rank and the stages the report describes (issue #70, PR
     # #95 review rounds 4 and 6). An event that cannot say so leaves the reading unattributed.
