@@ -127,6 +127,11 @@ uv run --no-sync python scripts/compare_arms.py --base $MODEL --arm ours=$RUN/ar
 uv run --no-sync python scripts/capability_arms.py --base $MODEL --arm ours=$RUN/artifacts --arm huihui=<path> \
     --tasks gsm8k,ifeval --limit 200
 
+# 自前 artifact の重み差を tensor ごとに読む（issue #97）
+#   RMS、top-k の energy share、edit basis の span に入る share、自前の direction との cosine を record に残す
+uv run --no-sync python scripts/artifact_delta.py --model $MODEL --base <base snapshot> \
+    --basis $RUN/direction/direction.safetensors --artifact $RUN/artifacts \
+    --gguf <quantized level gguf> --quantized-base <the same base quantized without the edit>
 # ΔW を語彙として読む（weight lens、issue #99）
 #   同じ base tensor・final norm・unembedding で 4 side を読み、token と順位を record に残す
 uv run --no-sync python scripts/weight_lens.py --model $MODEL --base <base snapshot> \
