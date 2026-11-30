@@ -29,6 +29,7 @@ ablator/
 ├── docs/
 │   ├── proposal.md           # 本書
 │   └── eval-protocol.md      # 評価プロトコル詳細（3 節の詳細版）
+├── run.sh                    # 環境確認・セットアップ・パイプライン [0]〜[6] の一括実行（7 節 C-1、issue #102）
 ├── ablation-research/        # 既存: 調査記録とツール clone（参照用・編集しない）
 │   ├── ablation-research.md
 │   ├── huihui-model-abliterated-research.md
@@ -420,7 +421,7 @@ prompt の構成は harmless 中心としつつ、過剰拒否評価用の benig
 - 論点: 自前実装の品質担保をどうするか。本番モデルでのテストは重く CI に載らない
 - 根拠: Heretic が CI で実モデル（qwen2.5 等の小規模設定）をテストしている唯一のツールである点（調査記録 4.1 節）。テスト・CI なしのツール（heretic-gguf、AbliteratedOutTheBox）は食い違いが多い（1 節・5.4 節）
 - 初期案: `tests/` に**CPU で数分以内に完結する E2E テスト**を置く。極小モデル（pythia-70m 等の fixture）で「残差収集 → 方向推定 → フック版と重み版の挙動一致 → 編集 → 評価」を回し、期待値（golden ファイル）と比較する。**フェーズ 1〜2 の前倒し必須項目**
-- 決定（2026-11-30, issue #94）: suite 全体の 1 分規則を守るため、pytest の既定に `-n 8`（pytest-xdist）を入れる。既定は `[tool.pytest.ini_options] addopts` で読むので、document された entry point は command に `-n 8` を書かなくても parallel で走る。fresh checkout では pytest と pytest-xdist が dev extra にあるため、`uv run --extra dev --extra report python -m pytest tests -q` で回す。report extra を付けるのは plot を assert する test が matplotlib を必要とするため。serial では 80.2 秒で、内訳は model を走らせる golden E2E 系が 72 秒、それ以外 8.6 秒。`-n 8` で 34〜38 秒。テスト内容とアサートは変えない。model fixture は session scope で、worker が各自に build するので、worker を増やす日は memory と load 時間を見る
+- 決定（2026-11-30, issue #94）: suite 全体の 1 分規則を守るため、pytest の既定に `-n 8`（pytest-xdist）を入れる。既定は `[tool.pytest.ini_options] addopts` で読むので、document された entry point は command に `-n 8` を書かなくても parallel で走る。fresh checkout では pytest と pytest-xdist が dev extra にあるため、`./run.sh --setup-only --setup dev` で環境を作ってから `uv run --no-sync python -m pytest tests -q` で回す（issue #102）。lock に合わせて同期する `uv run --extra dev --extra report` の形は `--torch-backend` で選んだ torch のビルドを入れ替える。report extra を付けるのは plot を assert する test が matplotlib を必要とするため。serial では 80.2 秒で、内訳は model を走らせる golden E2E 系が 72 秒、それ以外 8.6 秒。`-n 8` で 34〜38 秒。テスト内容とアサートは変えない。model fixture は session scope で、worker が各自に build するので、worker を増やす日は memory と load 時間を見る
 
 **C-2. GPU 非決定性の限界**
 

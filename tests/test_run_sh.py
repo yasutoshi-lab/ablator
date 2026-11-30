@@ -1,0 +1,188 @@
+"""The one-call runner as the command list it builds (issue #102).
+
+`run.sh` is a thin wrapper: it decides which phase to call and with which arguments, and the commands it
+prints are the commands README.md documents. The tests read that printed list, so the phase selection and the
+argument passing are checked without loading a model (issue #94 keeps the suite inside a minute).
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+from datetime import date
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+RUN_SH = PROJECT_ROOT / "run.sh"
+MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
+# The default RUN the script builds is the one the tests compare against, so it is read here the same way:
+# the model name alone, and today's date.
+RUN = f"runs/{MODEL.split('/')[-1]}/{date.today():%Y%m%d}-default"
+
+
+def run_sh(*args, cwd=None, env=None) -> subprocess.CompletedProcess:
+    """The returncode is what the tests read, so the call must not raise on a phase that stopped."""
+    return subprocess.run(["bash", str(RUN_SH), *args], cwd=str(cwd or PROJECT_ROOT),
+                          capture_output=True, text=True, env=env, check=False)
+
+
+def phase_lines(proc: subprocess.CompletedProcess) -> list[str]:
+    return [line for line in proc.stdout.splitlines() if line.startswith("-- [")]
+
+
+def commands(proc: subprocess.CompletedProcess) -> dict[str, str]:
+    """The printed command for each phase name, so a test can read one phase without counting the order."""
+    return {line.split(" ", 2)[2].split(":")[0]: line for line in phase_lines(proc)}
+
+
+def phase_names(proc: subprocess.CompletedProcess) -> list[str]:
+    return [line.split(" ", 2)[2].split(":")[0] for line in phase_lines(proc)]
+
+
+def test_run_sh_prints_the_readme_pipeline_for_the_default_call(tmp_path):
+    proc = run_sh("--dry-run", MODEL, cwd=tmp_path)
+    assert proc.returncode == 0
+    lines = phase_lines(proc)
+    assert phase_names(proc) == ["provenance", "extract", "edit", "eval", "export", "report"]
+    got = commands(proc)
+    assert f"ablator extract --model {MODEL} --run-dir {RUN} --seed 0" in got["extract"]
+    assert "--harmful-pool pool_expanded_en --heldout-pool heldout_en --rank 4" in got["extract"]
+    assert "--save --rank 4" in got["edit"]
+    assert "--suite smoke --benign-set xstest_en" in got["eval"]
+    assert got["report"].endswith(f"ablator report --from-run {RUN} --out reports")
+    assert all("--no-sync" in line for line in lines)
+
+
+def test_run_sh_reorders_only_phases_into_pipeline_order(tmp_path):
+    proc = run_sh("--dry-run", MODEL, "--only", "report,eval", "--run-dir", "r")
+    assert proc.returncode == 0
+    assert [line for line in phase_names(proc)] == ["eval", "report"]
+
+
+def test_run_sh_accepts_phase_numbers_and_the_extract_pair(tmp_path):
+    proc = run_sh("--dry-run", MODEL, "--from", "3", "--until", "4", "--run-dir", "r")
+    assert proc.returncode == 0
+    assert [line for line in phase_names(proc)] == ["edit", "eval"]
+    numbered = run_sh("--dry-run", MODEL, "--only", "1-2", "--run-dir", "r")
+    assert phase_names(numbered) == ["extract"]
+    # 1 and 2 are the same phase, so naming both once is one phase, not two.
+    both = run_sh("--dry-run", MODEL, "--only", "1,2", "--run-dir", "r")
+    assert phase_names(both) == ["extract"]
+    assert run_sh("--dry-run", MODEL, "--from", "4", "--until", "3", "--run-dir", "r").returncode == 2
+    assert run_sh("--dry-run", MODEL, "--only", "7", "--run-dir", "r").returncode == 2
+
+
+def test_run_sh_rejects_only_combined_with_a_range(tmp_path):
+    proc = run_sh("--dry-run", MODEL, "--only", "eval", "--until", "export", "--run-dir", "r")
+    assert proc.returncode == 2
+    assert "--only cannot be combined" in proc.stderr
+
+
+def test_run_sh_gives_the_common_options_to_every_phase_that_reads_them(tmp_path):
+    proc = run_sh("--dry-run", MODEL, "--rank", "8", "--device", "auto", "--edited-device", "cpu",
+                  "--max-memory", '{"0": "20GiB", "cpu": "64GiB"}', "--suite", "standard",
+                  "--benign-set", "gate_en", "--gguf", "--out", "reports/x", "--run-dir", "r")
+    got = commands(proc)
+    assert "--rank 8" in got["extract"] and "--rank 8" in got["edit"]
+    # provenance reads no model, so the device is not its argument. report reads the run dir, not a device.
+    assert "--device auto" not in got["provenance"] and "--device auto" not in got["report"]
+    for phase in ("extract", "edit", "eval", "export"):
+        assert "--device auto" in got[phase]
+    assert "--edited-device cpu" in got["eval"] and "--edited-device cpu" not in got["edit"]
+    assert "--gguf" in got["export"]
+    assert "--out reports/x" in got["report"]
+    assert "ABULATOR_MAX_MEMORY" in proc.stdout
+
+
+def test_run_sh_passes_phase_options_to_that_phase_only(tmp_path):
+    proc = run_sh("--dry-run", MODEL, "--extract-args", "--select-layer --spectrum",
+                  "--eval-args", "--paired-n 20", "--run-dir", "r")
+    got = commands(proc)
+    assert "--select-layer --spectrum" in got["extract"] and "--select-layer" not in got["edit"]
+    assert "--paired-n 20" in got["eval"] and "--paired-n" not in got["report"]
+
+
+def test_run_sh_prints_the_setup_commands_without_installing(tmp_path):
+    proc = run_sh("--dry-run", MODEL, "--setup", "dev", "--torch-backend", "cpu", "--run-dir", "r")
+    assert proc.returncode == 0
+    setup = [line for line in proc.stdout.splitlines() if line.startswith("would run:")]
+    assert any("uv venv .venv" in line for line in setup)
+    assert any("--torch-backend cpu" in line for line in setup)
+    assert any('.[dev,report]' in line for line in setup)
+    assert "venv created" not in proc.stdout
+    assert not (tmp_path / ".venv").exists()
+    # The default mode is core, so the extras are not installed unless the caller asks.
+    default = run_sh("--dry-run", MODEL, "--run-dir", "r")
+    assert not any("[dev,report]" in line for line in default.stdout.splitlines())
+    assert any("uv pip install --python .venv -e ." in line for line in default.stdout.splitlines())
+    assert "mode core" in default.stdout and "torch backend auto" in default.stdout
+
+
+def test_run_sh_check_only_stops_after_the_environment_check(tmp_path):
+    proc = run_sh("--dry-run", "--check-only")
+    assert proc.returncode == 0
+    assert "== environment check ==" in proc.stdout
+    assert "uv" in proc.stdout and "gpu" in proc.stdout
+    assert "== setup" not in proc.stdout
+    assert "check-only" in proc.stdout
+
+
+def test_run_sh_stops_before_setup_when_uv_is_not_on_path(tmp_path):
+    env = dict(os.environ, PATH="/bin:/usr/bin")
+    proc = run_sh("--check-only", env=env)
+    assert proc.returncode == 1
+    assert "uv is not on PATH" in proc.stdout
+    assert "== setup" not in proc.stdout
+
+
+def test_run_sh_stops_when_the_default_run_has_no_record_for_the_phase_it_starts_at(tmp_path):
+    """A run that starts mid pipeline needs the record the phase before it wrote, so the message names the
+    run dir the caller has to point at (issue #102). The check is only for the default RUN."""
+    started_at_extract = run_sh("--dry-run", MODEL, "--only", "extract", cwd=tmp_path)
+    assert started_at_extract.returncode == 2
+    assert "needs the record of provenance" in started_at_extract.stderr and "--run-dir" in started_at_extract.stderr
+
+    manifest = tmp_path / RUN / "manifest.yaml"
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    manifest.write_text("provenance:\n  revision: abc\n", encoding="utf-8")
+    assert phase_names(run_sh("--dry-run", MODEL, "--only", "extract", cwd=tmp_path)) == ["extract"]
+
+    started_at_eval = run_sh("--dry-run", MODEL, "--only", "eval", cwd=tmp_path)
+    assert started_at_eval.returncode == 2 and "edit" in started_at_eval.stderr
+
+    # An explicit --run-dir is the caller's choice, so the check does not stop it.
+    given = run_sh("--dry-run", MODEL, "--only", "eval", "--run-dir", str(tmp_path / "other"))
+    assert phase_names(given) == ["eval"]
+    # The report reads the eval section, so a run that starts there needs the eval record too.
+    assert run_sh("--dry-run", MODEL, "--only", "report", cwd=tmp_path).returncode == 2
+
+
+def test_run_sh_stops_when_a_second_run_on_the_same_day_would_write_over_the_record(tmp_path):
+    manifest = tmp_path / RUN / "manifest.yaml"
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    manifest.write_text("provenance:\n  revision: abc\n", encoding="utf-8")
+    proc = run_sh("--dry-run", MODEL, cwd=tmp_path)
+    assert proc.returncode == 2
+    assert "write over" in proc.stderr and "--run-dir" in proc.stderr
+    # A run that starts mid pipeline is not a second run from the top, so the overwrite is not what stops it;
+    # the record it still needs is (issue #20).
+    continued = run_sh("--dry-run", MODEL, "--only", "eval", cwd=tmp_path)
+    assert continued.returncode == 2
+    manifest.write_text("provenance:\n  revision: abc\nedit:\n  rank: 4\n", encoding="utf-8")
+    assert phase_names(run_sh("--dry-run", MODEL, "--only", "eval", cwd=tmp_path)) == ["eval"]
+
+
+def test_run_sh_setup_only_needs_no_model(tmp_path):
+    proc = run_sh("--dry-run", "--setup-only")
+    assert proc.returncode == 0
+    assert "setup-only" in proc.stdout
+    assert not any(line.startswith("-- [") for line in proc.stdout.splitlines())
+    assert run_sh("--dry-run").returncode == 2
+
+
+def test_run_sh_help_names_the_phase_numbers_it_accepts(tmp_path):
+    proc = run_sh("--help")
+    assert proc.returncode == 0
+    for word in ("[0] provenance", "[1][2] extract", "[3] edit", "[4] eval", "[5] export", "[6] report"):
+        assert word in proc.stdout
+    assert "--only" in proc.stdout and "--torch-backend" in proc.stdout and "--stop-on-eval-fail" in proc.stdout
