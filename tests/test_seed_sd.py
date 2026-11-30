@@ -473,6 +473,19 @@ def test_the_pool_compares_the_sample_and_the_commit_the_record_resolved(tmp_pat
     reasons = {entry["run"]: entry["reason"] for entry in pool["conditions"]["left_out"]}
     assert "judged_n" in reasons["sweep-seed3"] and "resolved_revision" in reasons["sweep-seed4"]
 
+    # Two runs that read the default seed-split set from different source pools are different populations, so
+    # their rates are not seed variation (issue #73, PR #103 review round 14).
+    other_pool = runs / "sweep-seed7"
+    manifest = init_manifest(other_pool, model="m", config="sweep-seed7", seed=7)
+    update(manifest, edit={"resolved_revision": "abc"}, contrast_set={"heldout_pool": None,
+                                                                      "harmful_pool": "pool_expanded_en"})
+    write(other_pool, manifest)
+    eval_dir(other_pool, "refusal", {"heldout_n": 40, "refusal_rate": 0.13, "generation_budget": 256,
+                                     "scope": "answer_segment"})
+    reasons = {entry["run"]: entry["reason"] for entry in seed_pool(own, "refusal", "refusal_rate")
+               ["conditions"]["left_out"]}
+    assert "harmful_pool" in reasons["sweep-seed7"]
+
     # The normalization mode names how the edit was applied, so it is part of the intervention identity
     # (issue #73, PR #103 review round 13).
     norm = runs / "sweep-seed6"

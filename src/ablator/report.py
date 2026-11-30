@@ -26,8 +26,11 @@ SEED_MARK = "-seed"
 # The normalization mode names how the edit was applied, not only how the vector is stored, so it is part of the
 # intervention identity (issue #73, PR #103 review round 13). The storage format that `effective_shape`
 # canonicalises is a different field and is not compared here.
+# The held-out set is taken from the harmful pool the run extracted from, so two runs that read the default
+# seed-split set from different source pools are different populations, not the same measurement read at
+# another seed (issue #73, PR #103 review round 14).
 POOL_FIELDS = ("model", "config", "resolved_revision", "generation_budget", "judge_scope", "heldout_pool",
-              "judged_n", "rank", "norm_mode", "kernel", "alpha_max", "objective", "kl_budget",
+              "harmful_pool", "judged_n", "rank", "norm_mode", "kernel", "alpha_max", "objective", "kl_budget",
               "refusal_target", "energy_budget")
 
 
@@ -86,6 +89,7 @@ def _seed_read(run_dir: Path, key: str, metric_key: str, arm: str | None = None)
         "model": manifest.get("model"), "config": manifest.get("config"), "seed": manifest.get("seed"),
         "generation_budget": conditions.get("generation_budget"), "judge_scope": conditions.get("scope"),
         "heldout_pool": (manifest.get("contrast_set") or {}).get("heldout_pool"),
+        "harmful_pool": (manifest.get("contrast_set") or {}).get("harmful_pool"),
         "judged_n": conditions.get("judged_n") or conditions.get("heldout_n"),
         "rank": edit.get("rank"), "norm_mode": edit.get("norm_mode"), "kernel": edit.get("kernel"),
         "alpha_max": edit.get("alpha_max"), "objective": edit.get("objective"),
