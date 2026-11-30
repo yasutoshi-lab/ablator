@@ -362,6 +362,19 @@ def test_the_pool_keeps_only_the_runs_that_measured_the_same_thing(tmp_path):
     reasons = {e["run"]: e["reason"] for e in pool["conditions"]["left_out"]}
     assert "prompt_set_id" in reasons["sweep-seed2"] and "prompt_set_id" in reasons["sweep-seed3"]
 
+    # Two seeds edit different models, so reading the same fixed prompts is a second reading of the experiment
+    # and not the same measurement counted twice. Only the control pool, which reads the same model
+    # deterministically, deduplicates samples (issue #73, PR #103 review round 18).
+    same_set = make_run(sweep, "sweep-seed5", "sweep", 5, "refusal",
+                        {"heldout_n": 40, "refusal_rate": 0.11, "generation_budget": 256,
+                         "scope": "answer_segment", "prompt_set_id": "aaa"})
+    manifest = load_manifest(same_set)
+    update(manifest, contrast_set={"heldout_pool": "heldout_en"})
+    write(same_set, manifest)
+    pool = seed_pool(own_sweep, "refusal", "refusal_rate")
+    assert pool["values"] == [0.05, 0.11]
+    assert pool["conditions"]["pooled"] == ["sweep-seed1", "sweep-seed5"]
+
     # A suffix after the seed names the intervention the run read, so it stays part of the experiment
     # (PR #103 review round 7).
     make_run(sweep, "sweep-seed4-rank4", "sweep", 4, "refusal",
@@ -669,6 +682,40 @@ def test_the_sweep_pools_only_the_runs_that_measured_the_same_thing(tmp_path, mo
     row = next(r for r in summary["runs"] if r.get("refusal_decision", {}).get("seed_spread"))
     assert row["refusal_decision"]["seed_spread"]["conditions"]["pooled"] == ["sweep-seed0", "sweep-seed1"]
     assert row["refusal_decision"]["seed_spread"]["n"] == 2
+
+    # The row that the pool excludes still has its own reading, so its decision is read against a pool anchored
+    # on that row, not against the pool the first run built (issue #73, PR #103 review round 18).
+    excluded = next(r for r in summary["runs"] if r["run"].endswith("sweep-seed2"))
+    assert excluded["refusal_decision"]["seed_spread"]["conditions"]["pooled"] == ["sweep-seed2"]
+    assert "generation_budget" in excluded["refusal_decision"]["seed_spread"]["conditions"]["left_out"][0]["reason"]
+
+
+def test_the_sweep_pools_the_over_refusal_metric_on_the_set_it_reported(tmp_path, monkeypatch):
+    """The over-refusal rate is read on the benign set the run chose, so the sweep has to compare that set and not
+    the harmful pool the refusal side reads (issue #73, PR #103 review round 18)."""
+    from ablator import cli
+
+    monkeypatch.setattr(cli, "main", lambda cmd: 0)
+    monkeypatch.setattr("ablator.report.plot_seed_variation", lambda *a, **k: None)
+    reports = tmp_path / "reports"
+    runs = tmp_path / "runs" / "m"
+    for name, seed, benign, identity in (("sweep-seed0", 0, "gate_en", "aaa"),
+                                         ("sweep-seed1", 1, "xstest_en", "bbb")):
+        make_run(runs, name, "sweep", seed, "overrefusal",
+                 {"benign_set": benign, "prompt_set_id": identity,
+                  "edited": {"overrefusal_rate": 0.05, "judged_n": 200,
+                             "generation_budget": 256, "scope": "answer_segment"},
+                  "generation_budget": 256, "scope": "answer_segment"})
+    args = cli.build_parser().parse_args(["sweep", "--model", "m", "--seeds", "0,1",
+                                          "--runs-root", str(tmp_path / "runs"),
+                                          "--reports-dir", str(reports), "--device", "cpu"])
+    assert cli.cmd_sweep(args) == 0
+    summary = json.loads((reports / "sweep-sweep.json").read_text(encoding="utf-8"))
+    for row in summary["runs"]:
+        seed_side = row["overrefusal_decision"]["seed_spread"]
+        assert seed_side["conditions"]["pooled"] == [row["run"].split("/")[-1]]
+        reason = seed_side["conditions"]["left_out"][0]["reason"]
+        assert "benign_set" in reason and "heldout_pool" not in reason
 
 
 def test_the_sweep_records_the_seed_side_next_to_the_sampling_floor(tmp_path, monkeypatch):

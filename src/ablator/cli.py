@@ -1894,7 +1894,7 @@ def cmd_sweep(args: argparse.Namespace) -> int:
     summary: dict = {"model": args.model, "seeds": seeds, "runs": []}
     criterion_key = {"refusal": "refusal_rate", "overrefusal": "overrefusal_rate",
                      "divergence": "first_token_kl"}
-    rows: list[tuple[dict, str, dict, float | None]] = []
+    rows: list[tuple[dict, str, dict, float | None, str]] = []
     info: list[dict] = []
     for run_dir in run_dirs:
         manifest = manifest_mod.load(run_dir)
@@ -1929,7 +1929,7 @@ def cmd_sweep(args: argparse.Namespace) -> int:
             info.append({"run": run_dir.name, "key": criterion_key[name],
                          "value": payload.get(criterion_key[name]),
                          "conditions": seed_conditions(manifest, data, payload)})
-            rows.append((entry, name, payload, crit.get(criterion_key[name])))
+            rows.append((entry, name, payload, crit.get(criterion_key[name]), run_dir.name))
         summary["runs"].append(entry)
 
     # The seed side is the spread between the runs of one config, not the variation inside one measurement
@@ -1940,9 +1940,12 @@ def cmd_sweep(args: argparse.Namespace) -> int:
     # The pool is read on the runs that measured the same thing, and the runs it left out are recorded, so a
     # sweep that reused run dirs measured under other conditions cannot mix them into the seed spread
     # (issue #73, PR #103 review round 17).
-    for entry, name, payload, criterion in rows:
+    for entry, name, payload, criterion, row_name in rows:
         key = criterion_key[name]
-        pool = pool_runs([i for i in info if i["key"] == key], key)
+        # The pool is anchored on the row being reported, so a reused run dir that the pool excluded cannot be
+        # decided against a pool made only of other runs (issue #73, PR #103 review round 18).
+        pool = pool_runs([i for i in info if i["key"] == key], name,
+                         next(i for i in info if i["key"] == key and i["run"] == row_name))
         d = decision_fields(payload, criterion, pool["values"], pool["conditions"])
         if d:
             entry[f"{name}_decision"] = d
