@@ -1378,6 +1378,32 @@ def cmd_eval(args: argparse.Namespace) -> int:
 # -- [5] export -------------------------------------------------------------------
 
 
+def export_reproduced_recorded_edit(edit_cfg: dict, provenance: dict, stored_rows: int, args,
+                                    events: list[dict]) -> bool:
+    """Whether the export applied the edit the record describes (issue #70, PR #95 review rounds 4, 5, 11, 13
+    and 15).
+
+    The export applies one set of alphas to the whole stored direction in one pass, so it reproduces the recorded
+    edit only when the rank and the rows match and no stage split is recorded. A one-dimensional direction is a
+    single row: its first axis is the hidden size, not a count of basis rows. An extract that ran after the edit
+    rewrote the direction file, and an export asked for a different base model or revision reconstructs from that
+    different base, so its artifact is not the weights the recorded edit produced.
+    """
+    recorded_rows = edit_cfg.get("energy_at_choice_rows")
+    ok = edit_cfg.get("rank") in (None, stored_rows) and recorded_rows in (None, list(range(stored_rows)))
+    if edit_cfg.get("taxonomy_stages") or edit_cfg.get("energy_at_choice_stage"):
+        ok = False
+    if provenance.get("source") and (getattr(args, "model", None) != provenance.get("source") or
+                                     (getattr(args, "revision", None) and
+                                      getattr(args, "revision", None) != provenance.get("revision"))):
+        ok = False
+    edit_index = max((n for n, event in enumerate(events) if event.get("event") == "edit"), default=None)
+    if edit_index is not None and any(n > edit_index and event.get("event") == "extract"
+                                      for n, event in enumerate(events)):
+        ok = False
+    return ok
+
+
 def cmd_export(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
@@ -1399,22 +1425,8 @@ def cmd_export(args: argparse.Namespace) -> int:
         # A one-dimensional direction is a single row: its first axis is the hidden size, not a count of basis
         # rows, so a rank-one edit is reproduced by applying it (issue #70, PR #95 review round 5).
         stored_rows = direction.shape[0] if direction.dim() == 2 else 1
-        recorded_rows = edit_cfg.get("energy_at_choice_rows")
-        reproduced = edit_cfg.get("rank") in (None, stored_rows) and recorded_rows in (None,
-                                                                                       list(range(stored_rows)))
-        # The export applies one set of alphas to the whole direction, while a taxonomy run applied separate alphas
-        # to each stage. An export of a staged edit does not reproduce the recorded edit, even when the rank
-        # matches the stored basis (issue #70, PR #95 review round 13).
-        if edit_cfg.get("taxonomy_stages") or edit_cfg.get("energy_at_choice_stage"):
-            reproduced = False
-        # An extract that ran after the edit rewrote the direction file, so what the export applied is not the
-        # direction the recorded edit chose, even when the shape and the rank match (issue #70, PR #95 review
-        # round 11).
-        events = manifest.get("events", [])
-        edit_event = next((event for event in reversed(events) if event.get("event") == "edit"), None)
-        if edit_event is not None and any(event.get("event") == "extract" and events.index(event) >
-                                          events.index(edit_event) for event in events):
-            reproduced = False
+        reproduced = export_reproduced_recorded_edit(edit_cfg, manifest.get("provenance", {}), stored_rows,
+                                                     args, manifest.get("events", []))
         # The export reconstructs the edit block, so the artifact's producer is the arm that block records, not
         # the label this command was given (issue #70, PR #95 review round 7).
         info = save_and_verify(model, tokenizer, out, run_dir, manifest, event="export",

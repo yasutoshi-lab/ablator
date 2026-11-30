@@ -854,3 +854,28 @@ def test_a_failed_write_alone_is_not_the_artifact_s_producer(tmp_path):
     kinds = claim_types(load(run_dir), "ours", load_eval_results(run_dir))
     assert kinds["necessity"]["status"] == "unmeasured"
     assert "does not trace to a save or export event" in kinds["necessity"]["reason"]
+
+
+def test_an_export_from_a_different_base_did_not_reproduce_the_recorded_edit():
+    """The export reconstructs from the model it was given. Asked for a different base or revision, its artifact
+    is not the weights the recorded edit produced, even when the rank and the rows match (issue #70, PR #95 review
+    round 15)."""
+    import argparse
+
+    from ablator.cli import export_reproduced_recorded_edit
+
+    edit_cfg = {"rank": 4, "energy_at_choice_rows": [0, 1, 2, 3]}
+    provenance = {"source": "Qwen/Qwen3.8-27B", "revision": "abc123"}
+    events = [{"time": "2026-11-30T00:00:00+00:00", "event": "edit", "details": {"arm": "ours"}}]
+
+    assert export_reproduced_recorded_edit(edit_cfg, provenance, 4,
+                                           argparse.Namespace(model="Qwen/Qwen3.8-27B", revision="abc123"), events)
+    assert not export_reproduced_recorded_edit(edit_cfg, provenance, 4,
+                                               argparse.Namespace(model="Qwen/Other-7B", revision="abc123"), events)
+    assert not export_reproduced_recorded_edit(edit_cfg, provenance, 4,
+                                               argparse.Namespace(model="Qwen/Qwen3.8-27B", revision="other"),
+                                               events)
+    # An extract after the edit rewrote the direction the export applied (issue #70, PR #95 review round 11).
+    assert not export_reproduced_recorded_edit(
+        edit_cfg, provenance, 4, argparse.Namespace(model="Qwen/Qwen3.8-27B", revision="abc123"),
+        events + [{"time": "2026-11-30T00:05:00+00:00", "event": "extract", "details": {}}])
