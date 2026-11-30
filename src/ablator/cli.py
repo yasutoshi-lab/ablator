@@ -1172,9 +1172,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 "arm": args.arm,
                 "weights_source": weights_source,
                 "events_before": len(manifest.get("events", [])),
+                # A failed write is not evidence of the artifact's producer: it can have left a partial directory,
+                # or the directory can still carry an older write's weights (issue #70, PR #95 review round 14).
                 "artifact_arm": (next(((event.get("details") or {}).get("arm") for event in
                                        reversed(manifest.get("events", []))
-                                       if event.get("event") in ("save", "export")), None)
+                                       if event.get("event") in ("save", "export") and
+                                       event.get("status") == "ok"), None)
                                  if weights_source == "artifact" else None),
             },
         }

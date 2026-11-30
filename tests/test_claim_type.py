@@ -832,3 +832,25 @@ def test_a_staged_edit_is_not_reproduced_by_an_export_that_applied_one_alpha_set
     kinds = claim_types(load(run_dir), "ours", load_eval_results(run_dir))
     assert kinds["necessity"]["status"] == "unmeasured"
     assert "does not establish that the rank and the stages it applied" in kinds["necessity"]["reason"]
+
+
+def test_a_failed_write_alone_is_not_the_artifact_s_producer(tmp_path):
+    """The only save attempt failed, and the record cannot name a producer for the artifact the evaluation read.
+    A failed write is not evidence that the directory carries that edit's weights (issue #70, PR #95 review
+    round 14)."""
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="tiny", config="default")
+    update(manifest, edit={"arm": "ours", "op": "removal"})
+    _event(manifest, "edit", "2026-11-30T00:00:00+00:00", arm="ours", op="removal")
+    manifest.setdefault("events", []).append({"time": "2026-11-30T00:05:00+00:00", "event": "save",
+                                              "status": "error",
+                                              "details": {"arm": "ours", "path": "artifacts",
+                                                          "error": "disk full", "sizes": {}, "empty": [],
+                                                          "missing": []}})
+    _eval(manifest, run_dir, arm="ours", time="2026-11-30T00:20:00+00:00", source="artifact",
+          writer_position=2)
+    write(run_dir, manifest)
+
+    kinds = claim_types(load(run_dir), "ours", load_eval_results(run_dir))
+    assert kinds["necessity"]["status"] == "unmeasured"
+    assert "does not trace to a save or export event" in kinds["necessity"]["reason"]
