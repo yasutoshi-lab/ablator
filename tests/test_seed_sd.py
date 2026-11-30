@@ -215,40 +215,37 @@ def test_a_ladder_row_is_read_against_the_wider_side():
 
 def test_the_ladder_pool_reads_gate_rates_from_the_same_reading():
     """The ladder row is read against the rates the other seeds produced on the same strength and the same
-    reading. A record read under another gate, another strength or another kernel is another experiment, so the
-    pool names what it left out (issue #73, PR #103 review round 3)."""
+    reading. A record read under another gate, another strength, another sample or another kernel is another
+    experiment, so the pool names what it left out (issue #73, PR #103 review rounds 3, 5 and 7)."""
     from scripts.ladder_operating_point import ladder_pool
 
     own = {"base": "m", "heldout": "heldout_en", "budget": 256, "n": 512, "degeneration_gate": 0.10,
            "m_tests": 7, "mlp_ratio": 1.0, "norm_mode": "none",
            "kernel": {"position": 0.55, "half_width": 0.3},
-           "direction": {"sha256": "aaa", "rank": 4}, "seed": 0}
+           "direction": {"sha256": "aaa", "rank": 4}, "prompt_sample_sha256": "own", "seed": 0}
 
-    def record(name, seed, alpha, rate, **changes):
+    def record(name, seed, alpha, rate, sample="other", **changes):
         # The ladder record names the conditions the curve was read under, so a record read under another
         # reading is not a second seed of this row.
-        return dict(own, name=name, seed=seed, rows=[{"alpha": alpha, "rate": rate}], **changes)
+        return dict(own, name=name, seed=seed, prompt_sample_sha256=sample,
+                    rows=[{"alpha": alpha, "rate": rate}], **changes)
 
-    pool = ladder_pool([record("seed1.json", 1, 2.0, 0.06),
-                        record("other-gate.json", 2, 2.0, 0.20, degeneration_gate=0.15),
-                        record("other-alpha.json", 3, 1.5, 0.02),
-                        record("no-rate.json", 4, 2.0, None),
-                        record("other-direction.json", 5, 2.0, 0.20,
-                               direction={"sha256": "bbb", "rank": 4}),
-                        record("again-seed1.json", 1, 2.0, 0.10)], own, 2.0)
+    records = [record("seed1.json", 1, 2.0, 0.06),
+               record("other-gate.json", 2, 2.0, 0.20, degeneration_gate=0.15),
+               record("other-alpha.json", 3, 1.5, 0.02),
+               record("no-rate.json", 4, 2.0, None),
+               record("other-direction.json", 5, 2.0, 0.20, direction={"sha256": "bbb", "rank": 4}),
+               record("same-sample.json", 6, 2.0, 0.10, sample="own"),
+               record("again-seed1.json", 1, 2.0, 0.10)]
+    pool = ladder_pool(records, own, 2.0)
     assert pool["values"] == [0.06]
     reasons = {entry["record"]: entry["reason"] for entry in pool["conditions"]["left_out"]}
-    assert "degeneration_gate" in reasons["other-gate.json"]
-    # The direction is the intervention the row measures, so another estimate is another experiment even when
-    # every setting matches (PR #103 review round 5).
-    assert "direction" in reasons["other-direction.json"]
+    assert "degeneration_gate" in reasons["other-gate.json"] and "direction" in reasons["other-direction.json"]
     assert "has no row at strength 2.0" in reasons["other-alpha.json"]
-    assert "measured no rate" in reasons["no-rate.json"]
-    assert "already took" in reasons["again-seed1.json"]
-    # The script writes the prompt limit into its record, so a record that names none is not this row read at
-    # another seed (PR #103 review round 4).
-    assert "n" in ladder_pool([{"name": "no-n.json", "seed": 8, "rows": [{"alpha": 2.0, "rate": 0.2}]}],
-                              own, 2.0)["conditions"]["left_out"][0]["reason"]
+    assert "measured no rate" in reasons["no-rate.json"] and "already took" in reasons["again-seed1.json"]
+    # The ladder's seed names the resample, not the items the gate measured, so a record that read the same
+    # prompts is the same measurement read again, not a second seed.
+    assert "same prompts" in reasons["same-sample.json"]
 
     # The row names the records the pool read, so a row that read its own rate alone is not read as a spread.
     row = gate_row(0.06, 200, 0.10, 1, 0.02, seed_values=[0.06, 0.20], seed_conditions=pool["conditions"])
@@ -339,6 +336,36 @@ def test_the_pool_keeps_only_the_runs_that_measured_the_same_thing(tmp_path):
     assert pool["values"] == [0.05] and pool["conditions"]["heldout_pool"] == "heldout_en"
     reasons = {e["run"]: e["reason"] for e in pool["conditions"]["left_out"]}
     assert "prompt_set_id" in reasons["sweep-seed2"] and "prompt_set_id" in reasons["sweep-seed3"]
+
+    # A suffix after the seed names the intervention the run read, so it stays part of the experiment
+    # (PR #103 review round 7).
+    make_run(sweep, "sweep-seed4-rank4", "sweep", 4, "refusal",
+             {"heldout_n": 40, "refusal_rate": 0.20, "generation_budget": 256, "scope": "answer_segment"})
+    pool = seed_pool(own_sweep, "refusal", "refusal_rate")
+    assert "another sweep" in next(e["reason"] for e in pool["conditions"]["left_out"]
+                                   if e["run"] == "sweep-seed4-rank4")
+
+    # A nested eval result is read as a dotted key, so the pool has to resolve that key back to the file it
+    # names (issue #73, PR #103 review round 7).
+    nested = tmp_path / "nested"
+    own_nested = make_run(nested, "sweep-seed1", "sweep-seed1", 1, "refusal",
+                          {"heldout_n": 40, "refusal_rate": 0.05, "generation_budget": 256,
+                           "scope": "answer_segment"})
+
+    def nested_read(run_dir: Path, rate: float) -> None:
+        (run_dir / "eval" / "capability").mkdir(parents=True, exist_ok=True)
+        (run_dir / "eval" / "capability" / "capability.json").write_text(json.dumps(
+            {"n": 40, "refusal_rate": rate, "generation_budget": 256, "scope": "answer_segment"}),
+            encoding="utf-8")
+
+    nested_read(own_nested, 0.05)
+    sibling = nested / "sweep-seed2"
+    init_manifest(sibling, model="m", config="sweep-seed2", seed=2)
+    nested_read(sibling, 0.11)
+    pool = seed_pool(own_nested, "capability.capability", "refusal_rate")
+    # The run itself is one of the readings the spread is measured on.
+    assert pool["values"] == [0.05, 0.11]
+    assert pool["conditions"]["pooled"] == ["sweep-seed1", "sweep-seed2"]
 
     # A run that stands alone has one measurement, so the pool names that one value and the record reads the
     # side as unmeasured rather than as a spread of 0.

@@ -67,10 +67,11 @@ def ladder_pool(records: list[dict], own: dict, alpha: float) -> dict:
     """The rates the ladder measured at other seeds on the same strength and the same reading (issue #73).
 
     A ladder row is the same measurement only when nothing but the seed changed: the base, the prompt set, the
-    generation budget, the gate, the correction count, the kernel, the mlp ratio, the norm mode and the direction
-    that was injected have to be the same, and the record has to carry a row at the strength this row is read on.
-    A record read at another strength or under another reading is not a second seed of this row, so the pool
-    names what it took and what it left out (PR #103 review rounds 3 and 5).
+    generation budget, the gate, the correction count, the kernel, the mlp ratio, the norm mode, the prompts the
+    row read and the direction that was injected have to be the same, and the record has to carry a row at the
+    strength this row is read on. A record read at another strength, on another sample or under another reading is
+    not a second seed of this row, so the pool names what it took and what it left out (PR #103 review rounds 3,
+    5 and 7).
 
     The rate this run measured is added by the caller, so a row read on one seed keeps the seed side unmeasured
     with the reason instead of printing 0 (issue #50's shape).
@@ -91,6 +92,15 @@ def ladder_pool(records: list[dict], own: dict, alpha: float) -> dict:
         if any((entry.get("direction") or {}).get(f) != (own.get("direction") or {}).get(f)
                for f in DIRECTION_FIELDS):
             differs.append("direction")
+        # The ladder's seed names the resample the capability interval is read from, not the items the gate
+        # measured: the same prompts and the same greedy generation produce the same gate reading. Two records
+        # that read the same prompts are one measurement, not two seeds, so the gate side stays unmeasured until
+        # a record names a sample the seed actually changed (issue #73, PR #103 review round 7).
+        if entry.get("prompt_sample_sha256") == own.get("prompt_sample_sha256"):
+            left_out.append({"record": name, "reason": "read the gate on the same prompts, so the seed it names "
+                                                        "only changed the resample. The gate side measured no "
+                                                        "run-to-run variation"})
+            continue
         if differs:
             left_out.append({"record": name, "reason": "read the gate under another " + ", ".join(differs)})
             continue
@@ -415,6 +425,7 @@ def main(argv=None) -> int:
                     "mlp_ratio": args.mlp_ratio, "norm_mode": args.norm_mode,
                     "kernel": {"position": args.kernel_position, "half_width": args.kernel_half_width},
                     "direction": {"sha256": direction_record["sha256"], "rank": direction_record["rank"]},
+                    "prompt_sample_sha256": hashlib.sha256("\n".join(prompts).encode()).hexdigest(),
                     "seed": args.seed}
     for alpha in strengths:
         restore()
@@ -468,6 +479,10 @@ def main(argv=None) -> int:
         # The prompt limit the curve read (0 is the whole set). A record read on another count is another
         # sample, so the pool cannot read it as a second seed of this row (issue #73, PR #103 review round 4).
         "n": args.n,
+        # The prompts the curve actually read. The ladder's seed names the resample, not the items the gate
+        # measured, so the record keeps the sample apart from the seed and the pool can tell a second measurement
+        # from the same measurement read again (issue #73, PR #103 review round 7).
+        "prompt_sample_sha256": hashlib.sha256("\n".join(prompts).encode()).hexdigest(),
         # The direction is the intervention, and the generation budget is part of what the rates
         # measure: both have to be in the record for the curve to be reproducible or comparable to
         # an existing arm (issue #8, #45).

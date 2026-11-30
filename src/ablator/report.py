@@ -22,20 +22,41 @@ POOL_FIELDS = ("config", "generation_budget", "judge_scope", "heldout_pool")
 
 
 def _experiment(name: str) -> str:
-    """The part of a run dir name that says which sweep it belongs to (issue #73, PR #103 review round 2).
+    """The part of a run dir name that says which experiment it belongs to (issue #73, PR #103 review round 2).
 
     A sweep writes one run dir per seed, so the dir names the experiment and the seed apart. Two dirs that share
-    the parent but name different experiments are not the same measurement read at another seed.
+    the parent but name different experiments are not the same measurement read at another seed. Only the seed
+    component is dropped: a name like `experiment-seed0-rank4` carries the intervention after the seed, so
+    keeping it preserves the experiment the suffix identifies (PR #103 review round 7).
     """
-    return name.split(SEED_MARK)[0]
+    before, _, after = name.partition(SEED_MARK)
+    if not after:
+        return name
+    index = 0
+    while index < len(after) and after[index].isdigit():
+        index += 1
+    # A suffix that follows the seed number names the intervention the run read, so it stays part of the
+    # experiment. A character stuck to the number is not a name the record can read as an experiment.
+    suffix = after[index:]
+    return before + (suffix if suffix.startswith("-") else "")
+
+
+def _eval_path(run_dir: Path, key: str) -> Path:
+    """The file a record's key names (issue #73, PR #103 review round 7).
+
+    `load_eval_results` turns a nested path such as `eval/capability/capability.json` into the dotted key
+    `capability.capability`, so a lookup that puts the key straight into a file name misses the measurement.
+    """
+    return run_dir / "eval" / Path(*key.split(".")).with_suffix(".json")
 
 
 def _seed_read(run_dir: Path, key: str, metric_key: str) -> tuple[float | None, dict]:
-    """One run's read on the key, and the conditions the record names it under (issue #73)."""
-    path = run_dir / "eval" / f"{key}.json"
-    if not path.exists():
-        return None, {}
-    data = json.loads(path.read_text(encoding="utf-8"))
+    """One run's read on the key, and the conditions the record names it under (issue #73).
+
+    The conditions are read even when the run wrote no file, so a pool can say which side it could not check.
+    """
+    path = _eval_path(run_dir, key)
+    data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     value = (data.get("edited") or {}).get(metric_key) if key == "overrefusal" else data.get(metric_key)
     manifest = load_manifest(run_dir)
     return (float(value) if value is not None else None), {
