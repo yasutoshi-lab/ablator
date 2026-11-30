@@ -221,6 +221,18 @@ def _behavioural_reading(manifest: dict, evals: dict, arm_name: str | None,
             loaded_edit = producing[-1] if producing else None
             weights_arm = (artifact.get("details") or {}).get("arm") or (
                 (loaded_edit.get("details") or {}).get("arm") if loaded_edit else None)
+            # An export applies the whole stored direction in one pass. When it did not reproduce the rank or the
+            # stage the report describes, its artifact is not that edit's weights, and the rate read from it cannot
+            # be attributed to the edit (issue #70, PR #95 review round 4).
+            if artifact.get("event") == "export":
+                flag = (artifact.get("details") or {}).get("reproduced_recorded_edit")
+                reported_rows = (reported.get("details") or {}).get("energy_at_choice_rows") if reported else None
+                if flag is False:
+                    return None, ("the export applied the whole stored direction instead of the rank or the stage "
+                                  "the report describes, so its artifact is not that edit's weights")
+                if flag is None and reported_rows is not None:
+                    return None, ("the export event does not say whether it reproduced the edit the report "
+                                  "describes, so its artifact cannot be read as that edit's weights")
         else:
             # An artifact restored or copied into a run carries no event that produced it. The writer's record
             # names the producer when it could see one; without that the rate cannot be attributed to an edit

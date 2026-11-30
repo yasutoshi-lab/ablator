@@ -591,3 +591,60 @@ def test_a_later_edit_does_not_invalidate_an_unnamed_evaluation(tmp_path):
 
     kinds = claim_types(load(run_dir), "A", load_eval_results(run_dir))
     assert kinds["necessity"]["status"] == "measured" and kinds["necessity"]["arm"] == "A"
+
+
+def test_an_export_that_did_not_reproduce_the_recorded_edit_is_not_that_edit(tmp_path):
+    """The export stage applies the whole stored direction in one pass. An artifact it wrote from a rank-limited
+    edit is not that edit's weights, so a rate read from it is not that edit's measurement (issue #70, PR #95
+    review round 4)."""
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="tiny", config="default")
+    update(manifest, edit={"arm": "ours", "op": "removal", "rank": 1, "energy_at_choice_rows": [1]})
+    _event(manifest, "edit", "2026-11-30T00:00:00+00:00", arm="ours", op="removal", rank=1,
+           energy_at_choice_rows=[1])
+    _event(manifest, "export", "2026-11-30T00:05:00+00:00", arm="ours", path="artifacts", sizes={}, empty=[],
+           missing=[], reproduced_recorded_edit=False, applied_rows=4)
+    _eval(manifest, run_dir, arm="ours", time="2026-11-30T00:20:00+00:00", source="artifact",
+          writer_position=2, artifact_arm="ours")
+    write(run_dir, manifest)
+
+    kinds = claim_types(load(run_dir), "ours", load_eval_results(run_dir))
+    assert kinds["necessity"]["status"] == "unmeasured"
+    assert "applied the whole stored direction" in kinds["necessity"]["reason"]
+
+
+def test_an_export_that_reproduced_the_recorded_edit_is_attributable(tmp_path):
+    """The export writes the artifact from the rank the record names, so the rate read from that artifact belongs
+    to that edit (issue #70, PR #95 review round 4)."""
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="tiny", config="default")
+    update(manifest, edit={"arm": "ours", "op": "removal"})
+    _event(manifest, "edit", "2026-11-30T00:00:00+00:00", arm="ours", op="removal")
+    _event(manifest, "export", "2026-11-30T00:05:00+00:00", arm="ours", path="artifacts", sizes={}, empty=[],
+           missing=[], reproduced_recorded_edit=True, applied_rows=4)
+    _eval(manifest, run_dir, arm="ours", time="2026-11-30T00:20:00+00:00", source="artifact",
+          writer_position=2, artifact_arm="ours")
+    write(run_dir, manifest)
+
+    kinds = claim_types(load(run_dir), "ours", load_eval_results(run_dir))
+    assert kinds["necessity"]["status"] == "measured" and kinds["necessity"]["arm"] == "ours"
+
+
+def test_a_legacy_export_event_that_cannot_say_what_it_applied_is_unattributable(tmp_path):
+    """A record written before the export stage named what it applied cannot be read as the edit it described:
+    the report names the rows the choice took, and the event says nothing about them (issue #70, PR #95 review
+    round 4)."""
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="tiny", config="default")
+    update(manifest, edit={"arm": "ours", "op": "removal", "energy_at_choice_rows": [1]})
+    _event(manifest, "edit", "2026-11-30T00:00:00+00:00", arm="ours", op="removal",
+           energy_at_choice_rows=[1])
+    _event(manifest, "export", "2026-11-30T00:05:00+00:00", arm="ours", path="artifacts", sizes={}, empty=[],
+           missing=[])
+    _eval(manifest, run_dir, arm="ours", time="2026-11-30T00:20:00+00:00", source="artifact",
+          writer_position=2, artifact_arm="ours")
+    write(run_dir, manifest)
+
+    kinds = claim_types(load(run_dir), "ours", load_eval_results(run_dir))
+    assert kinds["necessity"]["status"] == "unmeasured"
+    assert "does not say whether it reproduced the edit" in kinds["necessity"]["reason"]

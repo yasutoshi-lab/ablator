@@ -91,7 +91,8 @@ def check_message(path: Path, expected: dict[str, int] | None = None) -> str | N
 
 
 def save_and_verify(model, tokenizer, out: Path, run_dir: Path | None = None,
-                    manifest: dict | None = None, event: str = "save", arm: str | None = None) -> dict[str, Any]:
+                    manifest: dict | None = None, event: str = "save", arm: str | None = None,
+                    **extra) -> dict[str, Any]:
     """Write the artifact, verify it, and record the sizes with the event.
 
     The event is what makes a half-written artifact traceable later: the sizes the write produced are
@@ -113,11 +114,12 @@ def save_and_verify(model, tokenizer, out: Path, run_dir: Path | None = None,
         info = verify_artifact(out)
         if manifest is not None:
             append_event(run_dir, manifest, event, status="error", path=str(out), error=str(exc),
-                         sizes=info["sizes"], empty=info["empty"], missing=info["missing"], arm=arm)
+                         sizes=info["sizes"], empty=info["empty"], missing=info["missing"], arm=arm, **extra)
         raise
 
     info = verify_artifact(out)
     if manifest is not None:
         append_event(run_dir, manifest, event, status="ok" if info["ok"] else "error",
-                     path=str(out), sizes=info["sizes"], empty=info["empty"], missing=info["missing"], arm=arm)
+                     path=str(out), sizes=info["sizes"], empty=info["empty"], missing=info["missing"], arm=arm,
+                     **extra)
     return info
