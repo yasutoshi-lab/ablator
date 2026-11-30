@@ -529,7 +529,9 @@ def control_pool(records: list[dict], own: dict) -> dict:
     model, layer, control layer, rank, alpha, prompt count, budget, prompt set, scope, judging rule, or on
     another direction file, is another experiment, and the rates the CLI's weight-edit evaluation produced are
     not this script's activation ablation, so the pool names what it took and what it left out (PR #103 review
-    rounds 2, 4 and 6).
+    rounds 2, 4 and 6). A field named by only one side is not a comparison the pool can make, and a record that
+    read the same prompts permuted by the seed is the same measurement read again, not a second seed
+    (issue #73, PR #103 review round 11).
 
     A record this script wrote carries its own conditions and its comparison under `claim`, so the pool reads
     the shape the script writes (issue #73, PR #103 review round 3). The movement this run produces is added by
@@ -553,6 +555,13 @@ def control_pool(records: list[dict], own: dict) -> dict:
                                                         "base, so it is not this comparison read at another seed"})
             continue
         differs = [field for field in CONTROL_IDENTITY if run.get(field) != own.get(field)]
+        # A field named by only one side is not a comparison the pool can make (issue #73, PR #103 review
+        # round 11), and a record that read the same prompts is the same measurement permuted, not a second seed.
+        if run.get("prompt_sample_sha256") == own.get("prompt_sample_sha256"):
+            left_out.append({"record": name, "reason": "read the same prompts, so the seed it names only "
+                                                        "permuted the sample. The comparison is the same "
+                                                        "measurement read again"})
+            continue
         if differs:
             left_out.append({"record": name, "reason": "read the comparison under another " + ", ".join(differs)})
             continue
@@ -699,6 +708,12 @@ def main() -> None:
     # unmeasured with the reason instead of printing 0.
     run_conditions["direction_sha256"] = file_sha256(args.direction)
     run_conditions["control_direction_sha256"] = file_sha256(args.control_direction)
+    # When `--n` covers the whole pool, changing the seed only permutes the same prompts: the base and the arm
+    # read the same direction with the same greedy generation, so their paired movement is the same measurement
+    # read again, not an independent seed reading. The record names the sample it read as a set, so the pool can
+    # tell a second sample from a permutation of the first (issue #73, PR #103 review round 11).
+    run_conditions["prompt_sample_sha256"] = hashlib.sha256(
+        "\n".join(sorted(prompts)).encode()).hexdigest()
     own_identity = dict(run_conditions, layer=args.layer, control_layer=wrong_layer, rank=arm_record["rank"],
                         alpha=args.alpha, judge_scope=args.judge_scope)
     records = [dict(json.loads(Path(path).read_text(encoding="utf-8")), name=str(path))

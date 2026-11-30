@@ -427,7 +427,17 @@ def test_the_pool_reads_an_intervention_before_calling_it_the_same_measurement(t
     assert pool["values"] == [0.05, 0.13]
     reasons = {entry["run"]: entry["reason"] for entry in pool["conditions"]["left_out"]}
     assert "rank" in reasons["sweep-seed3"] and "objective" in reasons["sweep-seed5"]
-    assert "names no model" in reasons["sweep-seed4"] and "rank" in reasons["sweep-seed4"]
+    assert "only one side names" in reasons["sweep-seed4"]
+    assert "model" in reasons["sweep-seed4"] and "rank" in reasons["sweep-seed4"]
+
+    # A legacy run that names no rank cannot be pooled with a run that names rank 4, in either direction
+    # (issue #73, PR #103 review round 11).
+    legacy = make_run(runs, "sweep-seed6", "sweep-seed6", 6, "refusal",
+                      {"heldout_n": 40, "refusal_rate": 0.17, "generation_budget": 256,
+                       "scope": "answer_segment"})
+    reasons = {entry["run"]: entry["reason"] for entry in seed_pool(legacy, "refusal", "refusal_rate")
+               ["conditions"]["left_out"]}
+    assert "only one side names" in reasons["sweep-seed1"] and "rank" in reasons["sweep-seed1"]
 
 
 def test_the_card_prints_the_seed_side_for_a_nested_section(tmp_path):

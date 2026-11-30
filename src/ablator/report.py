@@ -94,16 +94,17 @@ def _pool_key(field: str, conditions: dict) -> object:
 def _pool_differs(own: dict, conditions: dict) -> list[str]:
     """The conditions the two records cannot show were the same (issue #73, PR #103 review round 8).
 
-    A field this run names and the sibling does not is not a comparison the pool can make, so a record that
-    names nothing cannot be called the same reading as a run that names its intervention. A field neither side
-    names is not compared.
+    A field named by only one side is not a comparison the pool can make, so a record that names nothing cannot
+    be called the same reading as a run that names its intervention in either direction: a legacy run with no
+    recorded rank is not a run that read the same intervention as one that names rank 4
+    (issue #73, PR #103 review round 11). A field neither side names is not compared.
     """
     differs = []
     for field in POOL_FIELDS:
         mine, sibling = _pool_key(field, own), _pool_key(field, conditions)
-        if mine is None:
+        if mine is None and sibling is None:
             continue
-        if sibling is None or mine != sibling:
+        if mine is None or sibling is None or mine != sibling:
             differs.append(field)
     return differs
 
@@ -153,10 +154,10 @@ def seed_pool(run_dir: Path, key: str, metric_key: str, arm: str | None = None) 
         if own.get("heldout_pool") is not None and conditions.get("prompt_set_id") != own.get("prompt_set_id"):
             differs.append("prompt_set_id")
         if differs:
-            named = [field for field in differs if conditions.get(field) is not None]
-            unnamed = [field for field in differs if conditions.get(field) is None]
+            named = [field for field in differs if own.get(field) is not None and conditions.get(field) is not None]
+            one_side = [field for field in differs if own.get(field) is None or conditions.get(field) is None]
             reason = ("measured the same metric under another " + ", ".join(named) if named else "") + (
-                ("; the sibling names no " + ", ".join(unnamed)) if unnamed else "")
+                ("; only one side names " + ", ".join(one_side)) if one_side else "")
             left_out.append({"run": sibling.name, "reason": reason})
             continue
         if conditions.get("seed") in taken:
