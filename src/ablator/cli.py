@@ -1399,6 +1399,14 @@ def cmd_export(args: argparse.Namespace) -> int:
         recorded_rows = edit_cfg.get("energy_at_choice_rows")
         reproduced = edit_cfg.get("rank") in (None, stored_rows) and recorded_rows in (None,
                                                                                        list(range(stored_rows)))
+        # An extract that ran after the edit rewrote the direction file, so what the export applied is not the
+        # direction the recorded edit chose, even when the shape and the rank match (issue #70, PR #95 review
+        # round 11).
+        events = manifest.get("events", [])
+        edit_event = next((event for event in reversed(events) if event.get("event") == "edit"), None)
+        if edit_event is not None and any(event.get("event") == "extract" and events.index(event) >
+                                          events.index(edit_event) for event in events):
+            reproduced = False
         # The export reconstructs the edit block, so the artifact's producer is the arm that block records, not
         # the label this command was given (issue #70, PR #95 review round 7).
         info = save_and_verify(model, tokenizer, out, run_dir, manifest, event="export",

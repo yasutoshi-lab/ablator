@@ -774,3 +774,23 @@ def test_a_reconstruction_after_the_direction_was_rewritten_is_not_that_edit(tmp
     kinds = claim_types(load(run_dir), "ours", load_eval_results(run_dir))
     assert kinds["necessity"]["status"] == "unmeasured"
     assert "overwritten by an extract run after the edit" in kinds["necessity"]["reason"]
+
+
+def test_an_export_after_the_direction_was_rewritten_is_not_the_recorded_edit(tmp_path):
+    """An extract that ran after the edit rewrote the direction file, so the export applied a direction the
+    recorded edit did not choose. The export event says it did not reproduce the edit, and a later evaluation of
+    its artifact is not read as that edit's measurement (issue #70, PR #95 review round 11)."""
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="tiny", config="default")
+    update(manifest, edit={"arm": "ours", "op": "removal"})
+    _event(manifest, "edit", "2026-11-30T00:00:00+00:00", arm="ours", op="removal")
+    _event(manifest, "extract", "2026-11-30T00:05:00+00:00", rank_used=4)
+    _event(manifest, "export", "2026-11-30T00:08:00+00:00", arm="ours", path="artifacts", sizes={}, empty=[],
+           missing=[], reproduced_recorded_edit=False, applied_rows=4)
+    _eval(manifest, run_dir, arm="ours", time="2026-11-30T00:20:00+00:00", source="artifact",
+          writer_position=3, artifact_arm="ours")
+    write(run_dir, manifest)
+
+    kinds = claim_types(load(run_dir), "ours", load_eval_results(run_dir))
+    assert kinds["necessity"]["status"] == "unmeasured"
+    assert "does not establish that the rank and the stages it applied" in kinds["necessity"]["reason"]
