@@ -1,7 +1,7 @@
 """The one-call runner as the command list it builds (issue #102).
 
 `run.sh` is a thin wrapper: it decides which phase to call and with which arguments, and the commands it
-prints are the commands README.md documents. The tests read that printed list, so the phase selection and the
+prints are the commands docs/how-to-use.md documents. The tests read that printed list, so the phase selection and the
 argument passing are checked without loading a model (issue #94 keeps the suite inside a minute).
 """
 

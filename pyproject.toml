@@ -1,11 +1,12 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "ablator"
 version = "0.1.0"
 description = "Training-free removal of safety alignment (abliteration) from LLMs, with a self-contained evaluation harness."
+license = "Apache-2.0"
 requires-python = ">=3.10"
 dependencies = [
     "torch>=2.1",
