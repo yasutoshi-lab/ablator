@@ -78,6 +78,14 @@ Issue は vLLM のテンプレートと同じ構成の [issue forms](.github/ISS
 .venv/bin/python -m pytest tests/ -q
 ```
 
+`-n 8`（pytest-xdist）が既定で、suite は 1 分以内で回る。既定は `pyproject.toml` の `[tool.pytest.ini_options] addopts` に読む。fresh checkout で `uv run` を使う場合は dev extra と report extra を付ける。pytest と pytest-xdist は dev extra にあり、plot を assert する test は matplotlib を必要とする:
+
+```bash
+uv run --extra dev --extra report python -m pytest tests/ -q
+```
+
+worker は各自に tiny model を build する。session scope の fixture は process 間で共有できない。
+
 ## 構成
 
 - `docs/operation-workflow.md` — 運用フロー（モデルの編集・評価・書き出しの手順）
