@@ -749,14 +749,18 @@ def subproblem_scores(arm_dir: Path, benchmark: str = "scicode", no_timestamp: b
 
 
 def subproblem_pairs(base_dir: Path, edited_dir: Path, benchmark: str = "scicode",
-                     seed: int = 0, n_resamples: int = 2000, no_timestamp: bool = False) -> dict[str, Any]:
+                     seed: int = 0, n_resamples: int = 2000, base_no_timestamp: bool = False,
+                     edited_no_timestamp: bool = False) -> dict[str, Any]:
     """The step-level paired reading, on the steps both arms executed (issue #90, issue #12).
 
     SciCode's problem-level rate and its step-level rate have different denominators, so the record keeps the two
     readings apart instead of putting a step-level interval under a problem-level delta.
+
+    Each side is resolved from the layout its own invocation named, so an arm written with the flag is not read
+    through the work dir of an arm that was written under the stamped layout (issue #119, PR #120 review round 2).
     """
-    before = subproblem_scores(base_dir, benchmark, no_timestamp)
-    after = subproblem_scores(edited_dir, benchmark, no_timestamp)
+    before = subproblem_scores(base_dir, benchmark, base_no_timestamp)
+    after = subproblem_scores(edited_dir, benchmark, edited_no_timestamp)
     common = sorted(set(before) & set(after))
     if not common:
         return {"level": "subproblem", "n_pairs": 0}
@@ -1497,7 +1501,8 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
             entry["metrics"] = {"before": report_metrics(before["scores"].get(task, {})),
                                 "after": report_metrics(after["scores"].get(task, {}))}
             if task in EXECUTION_BENCHMARKS:
-                entry["subproblem_pairs"] = subproblem_pairs(base_dir, edited_dir, task, seed, n_resamples)
+                entry["subproblem_pairs"] = subproblem_pairs(base_dir, edited_dir, task, seed, n_resamples,
+                                            no_timestamp, no_timestamp)
         deltas[task] = entry
     return {"tasks": before.get("tasks"), "deltas": deltas}
 

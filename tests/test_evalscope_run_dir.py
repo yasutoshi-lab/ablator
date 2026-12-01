@@ -15,6 +15,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 import yaml
 
 from ablator.cli import main
@@ -397,6 +398,63 @@ def test_the_repeat_resolves_each_side_from_the_layout_that_side_named(tmp_path)
     assert row["conditions"]["read_from"] == {"first": str(work / "first" / OLDER), "second": str(work / "second")}
     assert "the newest timestamped dir in the tree" in row["conditions"]["resolved_from"]["first"]
     assert row["conditions"]["resolved_from"]["second"].startswith("the `--no-timestamp` flag")
+
+
+def test_the_step_pair_keeps_each_side_on_the_layout_that_side_named(tmp_path):
+    import importlib
+
+    pc = importlib.import_module("paired_compare")
+    work = tmp_path / "arms"
+
+    def arm(name: str, stamped_steps: dict[str, bool], current_steps: dict[str, bool]) -> str:
+        d = work / name
+        report = {"schema_version": 2, "metrics": [{"name": "main_problem_pass_rate", "num": 1, "score": 0.0}]}
+        _write_run(d / OLDER, [_exec_row("p1", stamped_steps)], report, SNAPSHOT, "scicode")
+        _write_run(d, [_exec_row("p1", current_steps)], report, SNAPSHOT, "scicode")
+        return str(d)
+
+    # The flag names only the base arm, so the step reading has to keep the base on the dir its own run wrote into
+    # and the other arm on the stamped run it wrote into. Applying the flag to both would move the base onto its
+    # stamped run, and the pair would be read on one step instead of two (issue #119, PR #120 review round 2).
+    base = arm("base", {"step1": True}, {"step1": True, "step2": False})
+    ours = arm("ours", {"step1": True, "step2": True}, {"step1": False})
+
+    saved = sys.argv
+    sys.argv = ["paired_compare.py", "--base-dir", base, "--arm", f"ours={ours}", "--tasks", "scicode",
+                "--no-timestamp", "base", "--out", str(tmp_path / "mixed.json")]
+    pc.main()
+    sys.argv = saved
+    rows = {row["arm"]: row for row in json.loads((tmp_path / "mixed.json").read_text(encoding="utf-8"))["rows"]}
+    assert rows["base"]["no_timestamp"] is True and rows["ours"]["no_timestamp"] is False
+    pairs = rows["ours"]["scicode"]["subproblem_pairs"]
+    assert pairs["n_pairs"] == 2 and pairs["base_acc"] == 0.5 and pairs["arm_acc"] == 1.0
+
+
+def test_an_unknown_layout_name_is_refused_before_any_dir_is_read(tmp_path):
+    import importlib
+
+    pc = importlib.import_module("paired_compare")
+    nr = importlib.import_module("null_repeat")
+    saved = sys.argv
+
+    # A mistyped name selects nothing, so every dir would be resolved from the tree and the record would say the
+    # tree decided it. That is not what the caller asked for, so the name is refused before a dir is read
+    # (issue #119, PR #120 review round 2).
+    sys.argv = ["paired_compare.py", "--base-dir", str(tmp_path), "--arm", f"ours={tmp_path}",
+                "--tasks", BENCHMARK, "--no-timestamp", "frist", "--out", str(tmp_path / "x.json")]
+    with pytest.raises(SystemExit):
+        pc.main()
+
+    sys.argv = ["null_repeat.py", "--tasks", BENCHMARK, "--per-item-first", str(tmp_path),
+                "--per-item-second", str(tmp_path), "--no-timestamp", "frist", "--out", str(tmp_path / "y.json")]
+    with pytest.raises(SystemExit):
+        nr.main()
+
+    # A name that matches an arm the run was given is accepted (issue #119).
+    sys.argv = ["paired_compare.py", "--base-dir", str(tmp_path), "--arm", f"ours={tmp_path}",
+                "--tasks", BENCHMARK, "--no-timestamp", "ours", "--out", str(tmp_path / "z.json")]
+    pc.main()
+    sys.argv = saved
 
 
 def test_the_paired_table_names_the_dir_each_arm_was_read_from(tmp_path, monkeypatch):

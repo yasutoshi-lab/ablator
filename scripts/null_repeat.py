@@ -193,6 +193,17 @@ def rows_for(first: dict, second: dict, scopes: list[str], conditions: dict, pai
     return rows
 
 
+def _named_names(named, allowed: set[str]) -> list[str]:
+    """The names a layout flag carries, checked against the sides the run was given (issue #119, PR #120 review
+    round 2). A mistyped name selects nothing, so the repeat resolves both sides from their trees and the record
+    says the tree decided it, which is not what the caller asked for. So an unknown name is refused before any dir
+    is read.
+    """
+    if not named or named == "all":
+        return []
+    return sorted({part.strip() for part in str(named).split(",")} - allowed)
+
+
 def _flag_for(named, side: str) -> bool:
     """Whether the layout flag names this side of the repeat (issue #119, PR #120 review round 1).
 
@@ -227,7 +238,7 @@ def main() -> None:
     parser.add_argument("--no-timestamp", nargs="?", const="all", default=None, action="store",
                         help="read a per-item dir as the dir the run wrote into, which is what `evalscope "
                              "`--no-timestamp` leaves. With no names it applies to both sides; with names (comma "
-                             "separated, `first` or `second`) it applies only to those, because two reads written "
+                             "separated, `first` or `second`, and each name has to name a side the run was given) it applies only to those, because two reads written "
                              "under different layouts cannot be resolved by one flag: the layout is what each side's "
                              "own invocation named (issue #119, PR #120 review round 1). Without this flag the "
                              "newest timestamped dir in a side's tree decides, so an earlier run's scores and "
@@ -235,6 +246,13 @@ def main() -> None:
                              "record names each side's dir and what decided it (issue #119)")
     parser.add_argument("--out", default=None)
     args = parser.parse_args()
+
+    if args.no_timestamp and args.no_timestamp != "all":
+        unknown = _named_names(args.no_timestamp, {"first", "second"})
+        if unknown:
+            parser.error(f"--no-timestamp names sides the run was not given: {', '.join(unknown)} "
+                         "(the sides are first and second, named by --per-item-first and --per-item-second; a bare "
+                         "flag names both) — issue #119, PR #120 review round 2")
 
     rows: list[dict] = []
     items = 0
