@@ -230,6 +230,7 @@ Agentic・ツール呼び出し系は lm-evaluation-harness の対象範囲が�
 - **実装の優先順位**: Agentic 系はフェーズ 4 後半に置く。まず BFCL v3（静的に近く軽量）を通し、τ²-bench は運用が固まってから追加する
 - 検討段階の代替: AgentBench・GAIA も候補だが、ランナーの重さと環境構築コストを考え、初版は BFCL v3＋τ²-bench の 2 本に絞る（推測）
 - 決定（2026-12-01, issue #90）: SciCode（65 問題、291 サブ問題、test split、`apache-2.0`）は公式ハーネス evalscope を外部プロセスで呼んで測る。採点は model が書いた code を sandbox の test に通した結果なので、engine と image を record に残す。主指標は adapter が primary と名で書く `main_problem_pass_rate`（65 問題を分母とする）で、`subproblem_pass_rate`（291 サブ問題）は別の reading として record に残す。分母が違う二つの率を、同じ母数で読んだ率として混ぜない。対比較はハーネスが名で置く item id と step 番号で読み、実行出来なかった subproblem は wrong として数えない（7-A-5 の母数規則、issue #8）。sandbox を名で残していない run は実行 path を名前残さずに走れない
+- 決定（2026-12-01, issue #91）: Terminal-Bench 2.1（90 task、`apache-2.0`）は公式ハーネス Harbor を外部プロセスで呼んで測る。採点は agent が task の environment の中でした work に test が answer した結果なので、agent 実装の名とその version、environment の type を record に残す。agent 実装は run が名で置くものを読み（leaderboard config の既定は `terminus-2`）、version は trial が名で書いたものを読む。task あたり 5 trial を読み、item ごとの value は run が読めた trial の share。reward を valid と読めない trial（環境が起動しない、build が fail する、API error）は wrong として数えず名前が残る（7-A-5 の母数規則、issue #8）。対はハーネスが名で置く task で読む。trial 名は run ごとの random suffix を持つので、対の母数には使わない。value が 0/1 の answer ではないところで exact test は適用せず、区間と null repeat が測った差を record に残す（issue #12）。run machine の Docker と同時に起動できる container 数は record に名で残す
 
 ### 4.4 heal（任意拡張・フェーズ 5 以降）
 

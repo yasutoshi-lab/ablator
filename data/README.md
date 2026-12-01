@@ -140,6 +140,22 @@
 - `provide_background`（scientist が書いた背景を prompt に入れるか）は既定 false。入れると prompt が変わるので、どちらで読んだか record に残す。同じ model の同じ item でも、background を入れた reading と入れなかった reading は一つの measurement ではない（issue #90）
 - bf16 を量子化しない。カードに収まらないときは CPU オフロードで読む（条件をそろえるため）。サーバーの flags は run event に残る（issues #8、#19、#90）
 
+### Terminal-Bench 2.1（container 環境の中で agent がした work を test で読む、issue #91）
+
+| ベンチマーク | 件数 | 出典 | ライセンス | 確認日 | revision |
+|---|---|---|---|---|---|
+| Terminal-Bench 2.1（ハーネス名 `terminal_bench`） | 90 task（`task.toml` を持つ task directory） | [harbor-framework/terminal-bench-2-1](https://github.com/harbor-framework/terminal-bench-2-1) | `apache-2.0`（repo の license 表記） | 2026-12-01 | `12b7565679ce5006230b820666353673a133db93`（default branch の HEAD） |
+
+- 2.1 は 2.0 の more verified iteration。26 task が bug 修正・timeout や resource の変更・reward hacking への robustness 改善で書き換えられていて、多くは [zai-org/terminal-bench-2-verified](https://huggingface.co/datasets/zai-org/terminal-bench-2-verified) から取られている。2.0 と 2.1 は同じ measurement ではないので、record は run が読んだ version を名で残す
+- task directory の count は GitHub tree API で確認した（90、truncated ではない）。dataset の pin は leaderboard config が名で置く `ref: sha256:7d7bdc1cbedad549fc1140404bd4dc45e5fd0ea7c4186773687d177ad3a0699a`
+- ハーネスは Harbor（`harbor run -d terminal-bench/terminal-bench-2-1 -a <agent> -m <provider/model> -e <environment> -k 5 -n <concurrency>`）。ハーネスの version、agent 実装の名とその version、environment の type、task あたりの trial 数と並列度を record に残す。Harbor に seed の flag はないので、run が名で置かなかった settings を record は settings として呼ばない
+- leaderboard は task あたり 5 trial 以上を public に upload した submission を受け付ける。`configs/leaderboard.yaml` は agent `terminus-2`、`n_attempts: 5`、`n_concurrent_trials: 64`、environment `daytona` を名で置く。tool の既定は同じ trial 数（5）で、environment は run が名で置いたものを読む
+- 採点 path は environment の中。test は agent がその中で produced した成果に answer するので、agent 実装と environment が measurement に入る。`ErrorPolicy.has_valid_reward` が false の exception（環境が起動しない、build が fail する、API error）は score を運ばない。その trial は wrong として数えず、`trial_unusable` として名前が残る（docs/proposal.md 7-A-5、issue #8、issue #91）
+- item の identity は task。trial 名は `task__<7 字の random>` で run ごとの suffix を持つので、run をまたぐ対は task で読む。value はそれぞれの run が読めた trial の share で、0/1 の answer ではない。McNemar の exact test は discordant pair を読むので、share には適用しない。区間と null repeat が測った差を record に残す（issue #91、#12）
+- 走らせる machine（ws3-arc）は Docker 29.2.1 と 64 core を持つ（2026-12-01 確認）。environment を local（`docker`）で読むときは、同時に起動できる container 数が並列度の上限になる。remote provider で読むときは machine の resource が並列度を決めない。record は run が名で置いた environment の type と並列度を残す
+- bf16 を量子化しない。server を呼ぶ条件は他の benchmark と同じで、card に収まらないときは CPU オフロードで読む（issues #8、#19、#91）
+- lm-eval に対応タスクがないため、公式ハーネスを外部プロセスで起動する（docs/proposal.md 4.3.1、issue #15 と同じ形）
+
 ## 拡充の効果測定（2026-11-22、Qwen/Qwen2.5-0.5B-Instruct）
 
 | 測定 | 旧 seed データ（40 件 mild） | 拡充後 |

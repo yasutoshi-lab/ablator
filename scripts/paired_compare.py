@@ -3,7 +3,9 @@
 The arms are evaluated on the same item set, so the unpaired SE is the conservative
 bound: the paired test only uses the items where the two models disagree (McNemar).
 `run_lm_eval` already writes per-item logs (--log_samples), so this script only reads
-them, pairs by doc_id, and reports the exact-binomial p.
+them, pairs by doc_id, and reports the exact-binomial p. The exact test reads discordant pairs, so it only
+applies where a paired value is one 0/1 answer: a task an agent benchmark read trial by trial carries the share of
+the trials each side could read, and there the paired interval is what the record prints (issue #91, issue #12).
 
 Per-item fields are task-specific: gsm8k logs `exact_match` with a `filter` field,
 ifeval logs `prompt_level_strict_acc`. The metric names come from the harness, so the
@@ -46,8 +48,10 @@ from ablator.evaluate.capability import (
     HARNESS_ITEM_KEY,
     PAIR_LEVEL,
     UNUSABLE_FIELD,
+    AGENT_BENCHMARKS,
     EXECUTION_BENCHMARKS,
     budget_from_results,
+    harbor_metrics,
     item_entries,
     item_log,
     per_item_scores,
@@ -78,8 +82,9 @@ def run_conditions(args, budget: int | None, tasks: list[str] | None = None,
     """
     # The arm's own record names what its run read under, so the identity is recovered there when the flag does
     # not name it (issue #68, PR #80 review round 9). A condition neither side names is not established, so it
-    # is left out of what the run hands the lookup.
-    identity = run_identity(arm_dir) if arm_dir is not None else {}
+    # is left out of what the run hands the lookup. The identity is read for the benchmark the run is deciding on,
+    # since an agent benchmark names its settings in the job config the harness wrote (issue #91).
+    identity = run_identity(arm_dir, tasks[0] if tasks else "aa_lcr") if arm_dir is not None else {}
 
     def pick(field, flag_value):
         return flag_value if flag_value is not None else identity.get(field)
@@ -100,6 +105,12 @@ def run_conditions(args, budget: int | None, tasks: list[str] | None = None,
                   # snapshot, so the run recovers it there when the flag does not name it
                   # (issue #68, PR #80 review round 9; issue #92).
                   "judge": pick("judge", getattr(args, "judge", None)),
+                  # The sandbox is part of the identity for a benchmark that runs the model's code, and the agent
+                  # implementation, the environment and the trials per task are part of it for a benchmark read
+                  # trial by trial: the harness writes them in its own job config (issues #90 and #91).
+                  "sandbox": pick("sandbox", getattr(args, "sandbox", None)),
+                  "agent": identity.get("agent"), "environment": identity.get("environment"),
+                  "n_attempts": identity.get("n_attempts"), "dataset": identity.get("dataset"),
                   "decoding": identity.get("decoding")}
     return {key: value for key, value in conditions.items() if value is not None}
 
@@ -115,6 +126,11 @@ def _keep_step_pairs(row: dict, task: str, base_dir: Path, arm_dir: Path, args, 
     if task in EXECUTION_BENCHMARKS and name != "base":
         row[task]["subproblem_pairs"] = subproblem_pairs(base_dir, arm_dir, task, args.bootstrap_seed,
                                                           args.n_resamples or rules["n_resamples"])
+    if task in AGENT_BENCHMARKS:
+        # The second reading for an agent benchmark is not a pair: it is the reading over the tasks holding at
+        # least k trials, and each side counts its own. A task the run could not read is not read as a zero, so
+        # the denominators are printed apart from the task-level delta (issue #91, issue #12).
+        row[task]["trial_levels"] = harbor_metrics(arm_dir, task)
 
 
 def _keep_unusable(row: dict, task: str, unusable: dict[str, str]) -> None:
@@ -376,6 +392,9 @@ def main() -> None:
                 row[task] = {"n": len(items), "acc": sum(items.values()) / max(len(items), 1)}
                 row[task]["_items"] = items
                 _keep_unusable(row, task, unusable)
+                # The base row is not paired against itself, but its own second-level reading is still the input
+                # a reader compares the arms against (issue #90, issue #91).
+                _keep_step_pairs(row, task, base_dir, arm_dir, args, rules, name)
                 continue
             base_cell = rows[0][task] if rows else None
             base_items = base_cell.get("_items") if base_cell else None
@@ -392,12 +411,6 @@ def main() -> None:
                 _keep_step_pairs(row, task, base_dir, arm_dir, args, rules, name)
                 continue
             common = sorted(set(items) & set(base_items))
-            b = sum(1 for k in common if base_items[k] and not items[k])
-            c = sum(1 for k in common if not base_items[k] and items[k])
-            p = _mcnemar_exact(b, c)
-            # The exact p answers "is there a difference"; the bootstrap CI on the same paired
-            # items says how big it could be (issue #12). Both are printed, not one in place of
-            # the other.
             diffs = [float(items[k]) - float(base_items[k]) for k in common]
             ci = bootstrap_ci(diffs, args.bootstrap_seed, args.n_resamples or rules["n_resamples"])
             cell_names = [str(doc_id) for doc_id in common]
@@ -405,21 +418,33 @@ def main() -> None:
                 "n": len(common),
                 "base_acc": sum(base_items[k] for k in common) / max(len(common), 1),
                 "arm_acc": sum(items[k] for k in common) / max(len(common), 1),
-                "delta_pp": 100.0 * (c - b) / max(len(common), 1),
+                "delta_pp": 100.0 * sum(diffs) / max(len(common), 1),
                 "method": rules["benchmark_deltas"],
                 "seed": args.bootstrap_seed,
                 "n_resamples": args.n_resamples or rules["n_resamples"],
                 "ci_95_pp": [round(ci[0] * 100, 4), round(ci[1] * 100, 4)] if ci else None,
-                "base_right_arm_wrong": b,
-                "base_wrong_arm_right": c,
-                "mcnemar_exact_p": p,
-                "decidable_at_p05": p < 0.05,
                 # The name the pairing was read on, as the harness puts it on an item, and the level the pair is
                 # read at: a benchmark scored a subproblem at a time pairs on the step, not on the problem
-                # (issue #68, PR #80 review round 5; issues #92 and #90).
+                # (issue #68, PR #80 review round 5; issues #92, #90 and #91).
                 "paired_by": HARNESS_ITEM_KEY.get(task, "doc_id"),
                 "paired_level": PAIR_LEVEL.get(task, "item"),
             }
+            # The exact test reads discordant pairs, so it applies only to a value that is one 0/1 answer. A task
+            # read trial by trial carries the share of the trials each side could read, so the exact test is named
+            # as not applicable there and the paired interval is what the record prints (issue #91, issue #12).
+            binary = all(float(items[k]) in (0.0, 1.0) and float(base_items[k]) in (0.0, 1.0) for k in common)
+            if binary:
+                b = sum(1 for k in common if base_items[k] and not items[k])
+                c = sum(1 for k in common if not base_items[k] and items[k])
+                p = _mcnemar_exact(b, c)
+                # The exact p answers "is there a difference"; the bootstrap CI on the same paired
+                # items says how big it could be (issue #12). Both are printed, not one in place of
+                # the other.
+                row[task].update({"base_right_arm_wrong": b, "base_wrong_arm_right": c,
+                                  "mcnemar_exact_p": p, "decidable_at_p05": p < 0.05})
+            else:
+                row[task]["exact_test"] = ("not applicable; the paired value is the share of the trials each side "
+                                           "could read, not a single 0/1 answer")
             _keep_step_pairs(row, task, base_dir, arm_dir, args, rules, name)
             _keep_unusable(row, task, unusable)
             # The items this arm answered are the sample the noise record has to match, and the arm's own
@@ -436,27 +461,35 @@ def main() -> None:
     for r in rows[1:]:
         for task in tasks:
             cell = r[task]
+            if "mcnemar_exact_p" not in cell and "exact_test" not in cell:
+                continue
+            # The noise side is measured per task, so a delta is called a difference only when it clears the
+            # corrected p and the difference the same harness produced on a null repeat (issue #68). The harness
+            # that scored this task is a different measurement from the judging path, so the record is read as this
+            # run's noise only when it names the same task set and budget (issue #68, PR #80 review round 2). The
+            # current arm's own budget is the one the record is checked against, not the last arm the loop read
+            # (issue #68, PR #80 review round 3), and the arm's own record names its seed and its budget, so the
+            # decision reads the sample the current arm answered, not the last one the loop saw (issue #68, PR #80
+            # review rounds 4 and 5; issue #91).
+            noise = null_repeat_record(getattr(args, "noise_record", None), task,
+                                       dict(run_conditions(args, r["generation_budget"], tasks,
+                                                          arm_dir=r.get("_dir")), names=cell.get("_names")))
+            cell["noise_repeat"] = noise
             if "mcnemar_exact_p" in cell:
                 cell["bonferroni_threshold"] = threshold
                 cell["decidable_after_correction"] = cell["mcnemar_exact_p"] < threshold
-                # The noise side is measured per task, so a delta is called a difference only when it clears the
-                # corrected p and the difference the same harness produced on a null repeat (issue #68).
-                # The harness that scored this task is a different measurement from the judging path, so the
-                # record is read as this run's noise only when it names the same task set and budget (issue #68,
-                # PR #80 review round 2).
-                # The current arm's own budget is the one the record is checked against, not the last arm the
-                # loop read (issue #68, PR #80 review round 3).
-                # The current arm's own record names its seed and its budget, and the decision reads the
-                # sample the current arm answered, not the last one the loop saw (issue #68, PR #80 review
-                # rounds 4 and 5).
-                noise = null_repeat_record(getattr(args, "noise_record", None), task,
-                                           dict(run_conditions(args, r["generation_budget"], tasks,
-                                                              arm_dir=r.get("_dir")), names=cell.get("_names")))
-                cell["noise_repeat"] = noise
                 decision = difference_decision(cell["delta_pp"], cell["decidable_after_correction"], noise)
                 cell["difference_after_correction"] = decision["difference"]
                 cell["noise_floor_pp"] = decision["noise_floor_pp"]
                 cell["floor_decided_by"] = decision["reason"]
+            else:
+                # A paired trial share has no discordant pairs to read, so the p side of the decision is not
+                # established here. The interval and the difference the repeat measured are still what the record
+                # prints, and the record says which of the two decided (issue #91, issue #12).
+                cell["decidable_after_correction"] = None
+                cell["noise_floor_pp"] = noise.get("noise_floor_pp")
+                cell["floor_decided_by"] = ("the exact test does not apply to a paired share of trials, so the "
+                                            "record names the interval and the floor the repeat measured, not a p")
 
     # Strip the per-item maps and the item names only after every decision has read them.
     for r in rows:

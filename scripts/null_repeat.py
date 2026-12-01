@@ -27,6 +27,11 @@ Usage (two per-item log dirs for the same task, so the harness's scoring side is
 For a benchmark the harness scored by an LLM judge (`aa_lcr`, issue #92), the second dir is the run evalscope
 made from the first one with `--use-cache <first dir> --rerun-review`: the generations are the ones the first run
 wrote, so only the judge read moved, and the record says which side it read the difference on.
+
+For a benchmark the harness read trial by trial (`terminal_bench`, issue #91), the second dir is a second job. The
+record can only show the two jobs did the same work when the harness loaded the trajectory the first one recorded
+(`--load-trajectory`); a job that ran the agent again is read as the agent side moving, and the record names that
+instead of calling the difference the environment's noise.
 """
 
 from __future__ import annotations
@@ -59,9 +64,12 @@ LABEL_FIELDS = {"answer_segment": "label_answer_segment", "whole_text": "label_w
 
 
 # The judge and the sandbox are part of the identity: a repeat scored by another judge, or run in another image,
-# is not the same measurement read twice (issue #68, PR #80 review rounds 7 and 9; issue #90).
+# is not the same measurement read twice (issue #68, PR #80 review rounds 7 and 9; issues #90 and #91). For a
+# benchmark read trial by trial the agent implementation and the environment are part of it for the same reason,
+# and so is the number of trials per task, since the value kept for an item is the share over that many trials.
 IDENTITY_FIELDS = ("model", "model_backend", "model_loading", "seed", "generation_budget",
-                   "generation_batch_size", "greedy", "judge", "sandbox", "decoding")
+                   "generation_batch_size", "greedy", "judge", "sandbox", "decoding", "agent", "environment",
+                   "n_attempts", "dataset")
 
 
 def identity_mismatch(first: dict, second: dict) -> list[str]:
@@ -225,7 +233,10 @@ def main() -> None:
     elif args.per_item_first and args.per_item_second:
         tasks = [t for t in args.tasks.split(",") if t in HARNESS_FIELDS]
         first_dir, second_dir = Path(args.per_item_first), Path(args.per_item_second)
-        left_identity, right_identity = run_identity(first_dir), run_identity(second_dir)
+        # The identity is read for the benchmark the repeat was run on. An agent benchmark names its settings in
+        # the job config the harness wrote, not in the snapshot the judging path writes (issue #91).
+        left_identity, right_identity = run_identity(first_dir, tasks[0] if tasks else "aa_lcr"), \
+            run_identity(second_dir, tasks[0] if tasks else "aa_lcr")
         left_budget = left_identity.get("generation_budget")
         right_budget = right_identity.get("generation_budget")
         conditions = {"tasks": tasks,
