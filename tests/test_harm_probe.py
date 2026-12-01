@@ -24,6 +24,7 @@ from transformers import PreTrainedTokenizerFast
 
 from ablator.data import split_contrast_and_eval
 from ablator.evaluate.stats import mean_floor, two_mean_floor
+from ablator.extract import probe as probe_module
 from ablator.extract.probe import (
     PROBE_POSITIONS,
     auroc,
@@ -94,6 +95,154 @@ CHAT_TEMPLATE = ("{% for message in messages %}<|im_start|>{{ message['role'] }}
                  "{{ message['content'] }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}"
                  "<|im_start|>assistant\n{% endif %}")
 
+
+
+class Batch(dict):
+    """What a batch call hands back: the row the model read, the mask that names its padding, and the device the
+    run put them on (issue #118). A mapping is what `**inputs` gives the model, so this is one."""
+
+    def to(self, device):
+        return self
+
+
+class BatchReading(FakeTokenizer):
+    """A tokenizer that writes its own tokens on the batch call, so a row is not the text alone (issue #118).
+
+    The single-text call names the token list `position_indices` indexes. The batch call appends its end-of-turn
+    token and pads on the left, so the row the model read is longer than that list, and an index taken from the
+    text names a position only after it is lined up with the row.
+    """
+    EOS = 900
+    PAD = 800
+    # None names no token the call prepends, so the row is the text's list plus the end-of-turn token alone.
+    BOS = None
+
+    def _ids(self, text):
+        return [len(word) for word in text.split()]
+
+    def __call__(self, text, add_special_tokens=True, **kwargs):
+        if isinstance(text, list):
+            rows = [([self.BOS] if self.BOS else []) + self._ids(item) + [self.EOS] for item in text]
+            width = max(len(row) for row in rows)
+            return Batch(input_ids=torch.tensor([[self.PAD] * (width - len(row)) + row for row in rows]),
+                         attention_mask=torch.tensor([[0] * (width - len(row)) + [1] * len(row)
+                                                      for row in rows]))
+        return SimpleNamespace(input_ids=self._ids(text))
+
+
+class PositionNamingModel:
+    """A model whose rows name the position they were read at, so a shifted mapping shows as a wrong position
+    (issue #118)."""
+
+    def __init__(self, layers: int = 2, hidden: int = 1):
+        self.layers, self.hidden = layers, hidden
+
+    def parameters(self):
+        return [torch.tensor([0.0])]
+
+    def __call__(self, input_ids=None, **kwargs):
+        batch, seq = int(input_ids.shape[0]), int(input_ids.shape[1])
+        row = torch.arange(seq, dtype=torch.float32).view(1, seq, 1).expand(batch, seq, 1)
+        return SimpleNamespace(hidden_states=[row.clone() for _ in range(self.layers + 1)])
+
+
+
+def test_a_row_that_matches_the_text_at_two_places_names_no_position():
+    """The first match is not the text's place when the row can be read two ways (issue #118, PR #121 review
+    round 1)."""
+    # A prompt that tokenizes to the tokenizer's own BOS id, read on a row that prepends the same id, matches at
+    # both places, and the tokens outside either match are the other copy of the text.
+    assert probe_module._contiguous_start([7, 7], [7]) == (None, True)
+    assert probe_module._contiguous_start([7, 2, 5, 2, 5], [2, 5]) == (None, True)
+    # A row that is the text's list with the call's tokens around it names one place.
+    assert probe_module._contiguous_start([7, 2, 5, 900], [2, 5]) == (1, False)
+    assert probe_module._contiguous_start([2, 5, 900], [2, 5]) == (0, False)
+
+
+def test_the_row_values_are_read_once_and_not_element_by_element():
+    """A device row synchronizes on every element it hands back, so a long prompt in a batch costs one transfer per
+    token on each collector call (issue #118, PR #121 review round 1)."""
+    copies = {"count": 0}
+
+    class DeviceRow:
+        def __init__(self, ids):
+            self.ids = ids
+
+        def tolist(self):
+            copies["count"] += 1
+            return self.ids
+
+        def __iter__(self):
+            raise AssertionError("the run read the row element by element")
+
+    assert probe_module._row_values(DeviceRow([2, 5, 900])) == [2, 5, 900]
+    assert copies["count"] == 1
+
+
+
+
+def test_an_ambiguous_row_is_named_as_ambiguous_and_contributes_no_row():
+    """A prompt whose tokens carry the same id as the tokenizer's BOS is read two ways on the row the call wrote,
+    so no offset names the prompt's place (issue #118, PR #121 review round 1)."""
+    class AmbiguousReading(BatchReading):
+        BOS = 7
+
+        def _ids(self, text):
+            return [self.BOS] * len(text.split())
+
+    prompts = ["hello there", "hello"]
+    tokenizer = AmbiguousReading()
+    read = collect_position_states(PositionNamingModel(), tokenizer, prompts, batch_size=2, device="cpu")
+    assert read["ambiguous_matches"] == [0, 1] and read["not_mapped_by_the_batch_call"] == []
+    for position in PROBE_POSITIONS:
+        assert read[position]["indexes"] == [] and read[position]["read_at"] == []
+        assert read[position]["states"] is None
+
+    record = probe_record([True, False],
+                           {position: {side: {} for side in SIDES} for position in PROBE_POSITIONS},
+                           position_indices(tokenizer, prompts), layer=1, seed=0, n_resamples=200, mapping=read)
+    assert record["ambiguous_matches"] == [0, 1]
+    assert record["positions"][0]["n"] == 0
+    assert "ambiguous" in record["mapping_from"]
+
+
+def test_a_row_the_batch_call_wrote_is_read_at_the_position_the_model_saw():
+    """The index the record names on the text alone is not the position the model read once the call inserts its
+    end-of-turn token (issue #118)."""
+    tokenizer, model = BatchReading(), PositionNamingModel()
+    # The template puts the role marker before the content, so the row is the render the collector reads plus the
+    # token the batch call added. Item 1 is the one that received padding on the left.
+    prompts = ["hello there", "hello"]
+    read = collect_position_states(model, tokenizer, prompts, batch_size=2, device="cpu")
+    assert read["last_user_token"]["read_at"] == [2, 2]
+    assert read["just_before_generation"]["read_at"] == [3, 3]
+    # Reading the row at the text index plus the whole row length would land one place right on both items: the
+    # boundary token for the first and the token the call added for the second (issue #118).
+    for position, expected in (("last_user_token", [2.0, 2.0]), ("just_before_generation", [3.0, 3.0])):
+        assert [float(value[0]) for value in read[position]["states"][0]] == expected
+    assert read["special_tokens_added"] == {0: {"before": 0, "after": 1}, 1: {"before": 0, "after": 1}}
+    assert read["not_mapped_by_the_batch_call"] == []
+
+    # A row that is not the text's token list read in order names no position, so the item contributes no row
+    # instead of being read at an index that lands on another token (issue #118).
+    class MergingBatch(BatchReading):
+        def __call__(self, text, add_special_tokens=True, **kwargs):
+            out = super().__call__(text, add_special_tokens, **kwargs)
+            if isinstance(text, list):
+                out["input_ids"][0][2] = self.EOS
+            return out
+
+    merged = collect_position_states(PositionNamingModel(), MergingBatch(), prompts, batch_size=2, device="cpu")
+    assert merged["not_mapped_by_the_batch_call"] == [0]
+    assert merged["last_user_token"]["indexes"] == [1]
+
+    record = probe_record([True, False],
+                          {position: {side: {item: 0.0 for item in read[position]["indexes"]}
+                                      for side in SIDES} for position in PROBE_POSITIONS},
+                          position_indices(tokenizer, prompts), layer=1, seed=0, n_resamples=200, mapping=read)
+    assert "attention mask" in record["mapping_from"]
+    assert record["positions"][0]["read_at"] == {0: 2, 1: 2}
+    assert record["positions"][0]["special_tokens_added"][1] == {"before": 0, "after": 1}
 
 def test_the_two_positions_land_on_different_indexes():
     tokenizer = FakeTokenizer()

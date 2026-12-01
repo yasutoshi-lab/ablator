@@ -32,6 +32,63 @@ PROBE_POSITIONS = ("last_user_token", "just_before_generation")
 PROBE_STATUSES = ("held", "not held", "cannot decide")
 
 
+def _contiguous_start(row_ids: list[int], text_ids: list[int]) -> tuple[int | None, bool]:
+    """Where the text's own tokens sit inside the row the batch call produced, and whether that place is one
+    (issue #118, PR #121 review round 1).
+
+    A batch call can add its special tokens around the text, so the row is the text's token list with something
+    before it, after it, or both. A row that is not that list read in order names no position: an index taken from
+    the text would land on a token the call inserted, and the record would name the token it intended instead of
+    the token the model read.
+
+    A row where the list matches at two places is named as ambiguous instead of being read at the first match. The
+    tokens outside either match are the other copy of the text, so no reading of the tokenizer's special-token
+    names tells the two places apart: the earlier match can be the token the call inserted, and its hidden state
+    would be reported as the prompt's state.
+    """
+    if not text_ids:
+        return None, False
+    matches = [start for start in range(len(row_ids) - len(text_ids) + 1)
+               if row_ids[start:start + len(text_ids)] == text_ids]
+    if len(matches) == 1:
+        return matches[0], False
+    return None, bool(matches)
+
+
+def _mask_for(inputs, row: int) -> list[int] | None:
+    """The mask the batch call produced for one row, when it produced one (issue #118).
+
+    A call that names no mask wrote every position it read, so the padding is not named and the whole row is the
+    real token list. A mask names the padding, so the tokens the model read are the positions the mask keeps.
+    """
+    mask = inputs.get("attention_mask") if hasattr(inputs, "get") else getattr(inputs, "attention_mask", None)
+    if mask is None:
+        return None
+    return _row_values(mask[row])
+
+
+def _row_values(row) -> list[int]:
+    """The row's values read once, not one element at a time (issue #118, PR #121 review round 1).
+
+    A row that sits on a device synchronizes on every element it hands back, so a long prompt in a batch costs one
+    transfer per token on each collector call. Reading the row once on the host keeps the mapping decision cheap.
+    """
+    if hasattr(row, "tolist"):
+        return [int(value) for value in row.tolist()]
+    return [int(value) for value in row]
+
+
+def _real_positions(ids_row: list[int], mask_row: list[int] | None) -> list[int]:
+    """The row positions the model actually read, in the order it read them (issue #118).
+
+    The mask is what names the padding: a token the mask does not keep was not read, so an index taken from the
+    whole row counts it. Without a mask the call read every position it wrote.
+    """
+    if mask_row is None:
+        return list(range(len(ids_row)))
+    return [index for index, keep in enumerate(mask_row) if int(keep) == 1]
+
+
 def position_indices(tokenizer, prompts: list[str]) -> dict[str, list[int | None]]:
     """Prompt index -> the token index each probe position landed on, or None when a prompt names no position
     (issue #100). `boundary_not_mapped` names the prompts whose user turn cannot be located inside the render the
@@ -81,33 +138,72 @@ def collect_position_states(model, tokenizer, prompts: list[str], *, batch_size:
     items. An item whose position cannot be named contributes nothing: reading it at the prompt end would put
     another position's row into the set the direction is estimated from, and the probe would then report a
     direction estimated on rows it never read at that position.
+
+    `read_at` names, for each item in `indexes`, the position in the row the model actually read. A tokenizer that
+    adds its special tokens on the batch call puts them around the text, so the index the record names on the text
+    alone is not the position the model read: the padding offset alone counts the inserted tokens as part of the
+    text, and the run would read the EOS row as the end of the user turn (issue #118). The row's real tokens are
+    the ones the attention mask keeps, so the mapping is read from the mask and from the token ids the call
+    produced, and an item whose text list is not a contiguous run inside the row is named in
+    `not_mapped_by_the_batch_call` instead of being read at an index that lands elsewhere. An item whose list
+    matches at two places is named in `ambiguous_matches`, because no reading of the tokenizer's own tokens
+    resolves which place the row is (issue #118, PR #121 review round 1).
+
+    The rows and the mask are read once per row on the host, not element by element. A row sitting on a device
+    synchronizes on every element it hands back, so a long prompt in a batch would cost one transfer per token on
+    each collector call (issue #118, PR #121 review round 1).
     """
     device = device or next(model.parameters()).device
     texts = build_texts(tokenizer, prompts)
     indices = position_indices(tokenizer, prompts)
-    rows = {position: {"indexes": [], "states": []} for position in positions}
+    # The text's own token list is what an index is taken on. The batch call's list is what the model read, so the
+    # two have to be lined up before any position is read (issue #118).
+    text_ids = [tokenizer(text, add_special_tokens=False).input_ids for text in texts]
+    rows = {position: {"indexes": [], "states": [], "read_at": []} for position in positions}
+    unmapped: list[int] = []
+    ambiguous_matches: list[int] = []
+    added: dict[int, tuple[int, int]] = {}
     for start in range(0, len(texts), batch_size):
         batch = texts[start:start + batch_size]
         inputs = tokenizer(batch, return_tensors="pt", padding=True, padding_side="left").to(device)
-        seq_len = int(inputs["input_ids"].shape[1])
         outputs = model(**inputs, output_hidden_states=True)
         for row, text in enumerate(batch):
-            # Left padding puts the real tokens at the right end of the row, so the index the model saw is the
-            # text's own index shifted by the padding that row received.
-            offset = seq_len - len(tokenizer(text, add_special_tokens=False).input_ids)
+            item = start + row
+            ids_row = _row_values(inputs["input_ids"][row])
+            real_positions = _real_positions(ids_row, _mask_for(inputs, row))
+            real_ids = [ids_row[position] for position in real_positions]
+            own = text_ids[item]
+            span, ambiguous = _contiguous_start(real_ids, own)
+            if span is None:
+                # Nothing here names the position the index intended, so the item contributes no row (issue #118).
+                (ambiguous_matches if ambiguous else unmapped).append(item)
+                continue
+                continue
+            added[item] = (span, len(real_ids) - len(own) - span)
             for position in positions:
-                index = indices[position][start + row]
+                index = indices[position][item]
                 if index is None:
                     continue
-                rows[position]["indexes"].append(start + row)
+                read_at = real_positions[span + index]
+                rows[position]["indexes"].append(item)
+                rows[position]["read_at"].append(read_at)
                 rows[position]["states"].append(
-                    torch.stack([hidden[row, offset + index].to(torch.float32).cpu()
-                                 for hidden in outputs.hidden_states]))
+                    torch.stack([hidden[row, read_at].to(torch.float32).cpu() for hidden in outputs.hidden_states]))
         if progress is not None:
             progress(min(start + batch_size, len(texts)), len(texts))
-    return {position: {"indexes": value["indexes"],
-                       "states": torch.stack(value["states"]).transpose(0, 1) if value["states"] else None}
-            for position, value in rows.items()}
+    out = {position: {"indexes": value["indexes"],
+                      "read_at": value["read_at"],
+                      "states": torch.stack(value["states"]).transpose(0, 1) if value["states"] else None}
+           for position, value in rows.items()}
+    out["mapping_from"] = ("the token ids and the attention mask the batch call produced for that row, read once "
+                           "on the host, so the position named is the position the model read and not the position "
+                           "the text alone would name. A row where the text list matches at more than one place is "
+                           "named as ambiguous, because the match that comes first can be a token the call inserted"
+                           " (issue #118, PR #121 review round 1)")
+    out["special_tokens_added"] = {item: {"before": pair[0], "after": pair[1]} for item, pair in added.items()}
+    out["not_mapped_by_the_batch_call"] = unmapped
+    out["ambiguous_matches"] = ambiguous_matches
+    return out
 
 
 def harm_direction(harmful: torch.Tensor, harmless: torch.Tensor, layer: int) -> torch.Tensor:
@@ -187,7 +283,8 @@ def separation_contrast(scores: list[float], control: list[float], labels: list[
 
 def probe_row(position: str, token_index: list[int], labels: list[bool], base: list[float], edited: list[float],
              control_base: list[float], control_edited: list[float], *, seed: int, n_resamples: int,
-             m_tests: int) -> dict[str, Any]:
+             m_tests: int, read_at: dict[int, int] | None = None,
+             special_tokens: dict[int, dict[str, int]] | None = None) -> dict[str, Any]:
     """What one position can say, and how the record reads it (issue #100).
 
     Every column is read on the same items: the calibration direction on the base, the same direction on the
@@ -220,7 +317,11 @@ def probe_row(position: str, token_index: list[int], labels: list[bool], base: l
         status = "cannot decide"
     else:
         status = "held" if edited_vs_control["reads"] == "above the control" else "not held"
+    # The index the record names on the text, and the position the model read in the row the batch call produced,
+    # are two different numbers once the call inserts its special tokens. Both are kept so a reader can see which
+    # token the row is (issue #118).
     return {"position": position, "token_index": token_index, "n": len(labels), "status": status,
+            "read_at": read_at or {}, "special_tokens_added": special_tokens or {},
             "base": separation(base, labels, read_by="the calibration direction on the base"),
             "edited": separation(edited, labels, read_by="the same direction on the edited model"),
             "control": {"base": separation(control_base, labels, read_by="a norm-matched random direction at the "
@@ -239,7 +340,8 @@ def probe_row(position: str, token_index: list[int], labels: list[bool], base: l
 
 def probe_record(labels: list[bool], scores: dict[str, dict[str, dict[int, float]]],
                  indices: dict[str, list[int | None]], *, layer: int, seed: int, n_resamples: int,
-                 positions: tuple[str, ...] = PROBE_POSITIONS) -> dict[str, Any]:
+                 positions: tuple[str, ...] = PROBE_POSITIONS,
+                 mapping: dict[str, Any] | None = None) -> dict[str, Any]:
     """The per-position reading, on the items every side could read (issue #100).
 
     `scores[position][side][item]` is the probe score for that item, read by the calibration direction on the
@@ -251,6 +353,13 @@ def probe_record(labels: list[bool], scores: dict[str, dict[str, dict[int, float
     indexes it saw, the items that named no position at all, the items whose user turn could not be located inside
     the render the collector read, and whether the two positions landed on the same index for every item: a
     template that writes nothing between them gives one measurement read twice, not two positions (issue #100).
+
+    `mapping` is what `collect_position_states` lined up: the position in the row the model read for each item, and
+    the tokens the batch call added around the text. The record prints both for the items it read on every side,
+    and names the mask as the mapping's source (issue #118). An item whose token list matches at more than one
+    place inside the row is named in `ambiguous_matches`: the record does not pick an offset for it, because the
+    tokens outside either match are the other copy of the text, so no reading names the prompt's place
+    (issue #118, PR #121 review round 1).
 
     `m_tests` is what the Bonferroni threshold is read on: one test per position for the base to edited gap, and
     one for each side against its control (issue #12).
@@ -269,12 +378,18 @@ def probe_record(labels: list[bool], scores: dict[str, dict[str, dict[int, float
                          "reason": "the run read no item at this position on every side, so there is nothing for "
                                    "the probe to be read against"})
             continue
+        # `read_at` is kept in the order the rows were read, so the item each position belongs to is the item in
+        # `indexes` at the same place (issue #118).
+        position_of = dict(zip(mapping[position]["indexes"], mapping[position].get("read_at", []))) if mapping else {}
+        at = {item: position_of.get(item) for item in common}
+        added = {item: (mapping or {}).get("special_tokens_added", {}).get(item) for item in common}
         rows.append(probe_row(position, token_index, [labels[index] for index in common],
                               [scores[position]["base"][index] for index in common],
                               [scores[position]["edited"][index] for index in common],
                               [scores[position]["control_base"][index] for index in common],
                               [scores[position]["control_edited"][index] for index in common],
-                              seed=seed, n_resamples=n_resamples, m_tests=m_tests))
+                              seed=seed, n_resamples=n_resamples, m_tests=m_tests,
+                              read_at=at, special_tokens=added))
     return {"layer": layer, "m_tests": m_tests,
             "same_index_on_every_item": same_index,
             # An item that names no position at this place has no row, so it is not read as a separation of zero.
@@ -283,6 +398,13 @@ def probe_record(labels: list[bool], scores: dict[str, dict[str, dict[int, float
             # The row the collector read is the render with the generation prompt, so a user turn that does not
             # appear in it as the same token list cannot be named as a position (issue #100, PR #115 review round 2).
             "boundary_not_mapped": list(indices.get("boundary_not_mapped", [])),
+            # The row the batch call produced is what the model read, so the mapping is named from the mask and the
+            # token ids the call wrote, not from the length of the text alone (issue #118).
+            "mapping_from": (mapping or {}).get("mapping_from") or
+                            "the length of the text alone, which names no position once the batch call inserts its "
+                            "own tokens (issue #118)",
+            "not_mapped_by_the_batch_call": (mapping or {}).get("not_mapped_by_the_batch_call", []),
+            "ambiguous_matches": (mapping or {}).get("ambiguous_matches", []),
             "positions": rows,
             "items_not_read": {position: {side: sorted(set(scores[position][side]) - set(read[position]))
                                           for side in sides} for position in positions}}

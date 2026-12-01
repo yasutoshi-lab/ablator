@@ -201,7 +201,10 @@ def main() -> None:
         scores[position]["control_edited"] = scores_by_position({position: edited_states[position]}, control,
                                                                  layer)[position]
 
-    record = probe_record(labels, scores, indices, layer=layer, seed=args.seed, n_resamples=args.n_resamples)
+    # The mapping is the one the batch call produced on the base side, and the same tokenizer wrote the rows on the
+    # edited side, so the record names one source for both (issue #118).
+    record = probe_record(labels, scores, indices, layer=layer, seed=args.seed, n_resamples=args.n_resamples,
+                          mapping=base_states)
     out = {
         "model": args.model,
         "edited": args.edited,
