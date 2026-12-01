@@ -99,6 +99,37 @@ def mean_se(values: list[float]) -> float:
     return math.sqrt(sum((v - mean) ** 2 for v in values) / (n * (n - 1)))
 
 
+def mean_floor(values: list[float], m_tests: int, alpha: float = 0.05) -> float | None:
+    """The smallest gap between two means of per-item values that counts as a difference (issue #100).
+
+    The same rule as `corrected_floor`, on the SE of a mean instead of the SE of a rate: a probe reads a
+    separation as a mean over items, so what it can decide is read against the SE of that mean (issue #46). With
+    m tests in the run the critical value is the Bonferroni-corrected one, and a gap inside this floor is
+    reported as undecided (docs/proposal.md 7-A-5, issue #18).
+
+    One item has no degrees of freedom, so its SE cannot be read. The floor is None instead of 0.0: a floor of 0
+    would read as a gap the run could decide on a single observation (issue #73, issue #100 PR #115 review round 2).
+    """
+    if len(values) < 2:
+        return None
+    z = NormalDist().inv_cdf(1 - alpha / 2 / max(m_tests, 1))
+    return z * mean_se(values)
+
+
+def two_mean_floor(left: list[float], right: list[float], m_tests: int, alpha: float = 0.05) -> float | None:
+    """The smallest gap between two means of per-item values, read against both SEs (issue #100, issue #19).
+
+    The two groups are disjoint, so the contrast is read on two means and needs both SEs. A group with fewer than
+    two items carries no spread, so its SE cannot be read and the floor is None. Reading the missing group as 0
+    would leave the floor on the other group alone, and a run that measured one item per group would decide on no
+    spread at all (issue #100, PR #115 review round 2).
+    """
+    if len(left) < 2 or len(right) < 2:
+        return None
+    z = NormalDist().inv_cdf(1 - alpha / 2 / max(m_tests, 1))
+    return z * math.sqrt(mean_se(left) ** 2 + mean_se(right) ** 2)
+
+
 def sample_sd(values: list[float]) -> float | None:
     """The spread between runs of the same measurement, or None when there is nothing to measure (issue #73).
 
