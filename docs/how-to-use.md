@@ -51,6 +51,8 @@ run dir は、1 回の実行（run）の成果物を置くディレクトリで�
 
 途中のステップから始めるには、前のステップの record が要る。run dir にそれが無ければ、run.sh は実行前に止まり、指定すべき `--run-dir` を表示する。その record を書くステップが同じ実行の中に含まれていれば止まらない。
 
+Agentic では、ハーネスが書いた dir が record の読む run の dir になる。evalscope は既定で work dir の内の timestamped dir に書く。`--no-timestamp` は work dir 自身に書く flag で、この flag を名で置いた run は、その呼び出しが書いた dir を読む。flag を置かなかった run は work dir 内で最も新しい timestamped dir を読むので、前に回した run の点数・item log・settings が今回の run のものとして record に残ることがある。record は読んだ dir を名で残し、その dir を何が決めたかを `run_dir_resolved_from` に書き、読まなかった run は `runs_in_the_dir_not_read` に別の run として名前が残る。flag は evalscope の layout だけを決めるので、harbor の run では flag が layout を決めなかったと record に書く（issue #119）。`scripts/paired_compare.py` も arm ごとの dir を同じ規則で読み、各 arm の行に読んだ dir とその選択を残す。異なる layout で書かれた arm は、一つの flag では両方を正しく読めない。だから flag は読む arm を名で指定できる。name を置かなかった flag は全ての arm に適用される。name は run が渡した arm を名で置く。run が渡していない name は dir を読む前に拒否される（issue #119、PR #120 review round 2）。二度読んだ差を測る `scripts/null_repeat.py` も同じ規則で読み、左右の dir を別々に読む。record は読んだ dir と、その dir を何が決めたかを side ごとの条件として残す。この flag も side を名で指定できる（issue #119、PR #120 review round 1）。
+
 ### 共通の引数は各コマンドの既定値を上書きする
 
 共通の引数は、各コマンドの既定値を上書きする。
@@ -141,13 +143,16 @@ uv run --no-sync python scripts/capability_arms.py --base $MODEL --arm ours=$RUN
 # AA-LCR（長文コンテキスト、issue #92）。既定は off で、configs/eval/default.yaml の toggle が on のときだけ読む
 #   公式ハーネス evalscope を外部プロセスで起動し、judge model・run が名で残したその version・ハーネスの version を
 #   record に残す。server は呼ぶ側が起動するので、record に残るのは model id と起動 flags だけ
+#   evalscope は work dir の内の timestamped dir に書くので、同じ work dir に前の run が残っていると、その run が
+#   今回の run として読まれうる。`--no-timestamp` はこの呼び出しが書いた dir を読む（issue #119）
 uv run --no-sync ablator agentic --model $MODEL --run-dir $RUN --runner evalscope \
     --judge <judge model id> --endpoint http://127.0.0.1:8000/v1 \
-    --server-args "--max-model-len 131072" --max-context 131072
+    --server-args "--max-model-len 131072" --max-context 131072 --no-timestamp
 #   項目ごとの正誤を base と編集モデルで対にして読む（issue #12、#68）。judge が判定出来なかった item は
 #   区間の母数に入らず、`judge_unusable` として名前が残る
+#   各 arm の行は、その arm について読んだ dir と、読んだ dir を何が決めたかを record に残す（issue #119）
 uv run --no-sync python scripts/paired_compare.py --base-dir <base の run dir> --arm ours=$RUN/agentic \
-    --tasks aa_lcr --noise-record <null repeat record>
+    --tasks aa_lcr --noise-record <null repeat record> --no-timestamp
 
 # SciCode（科学計算の code を test で読む、issue #90）。既定は off。toggle が on のときだけ読む
 #   code は sandbox で実行するので、engine を名で残す。image は harness が自前の Dockerfile から build する

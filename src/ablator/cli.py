@@ -1659,7 +1659,10 @@ def cmd_agentic(args: argparse.Namespace) -> int:
               "judge": judge, "sandbox": sandbox, "dataset_args": dataset_args, "max_context": max_context,
               "seed": args.seed, "gen_kwargs": gen_kwargs, "eval_batch_size": args.eval_batch_size,
               "agent": agent, "environment": environment, "trials_per_task": trials_per_task,
-              "n_concurrent": n_concurrent, "agent_kwargs": agent_kwargs}
+              "n_concurrent": n_concurrent, "agent_kwargs": agent_kwargs,
+              # The layout flag decides which dir this run's numbers came from, so it is recorded as a condition the
+              # run read under, not as a path detail (issue #119).
+              "no_timestamp": args.no_timestamp}
 
     # The harness writes its result into the run dir, so a rerun of the same runner replaces the measurement a
     # committed report reads. The check is read before the harness is invoked: a check read after its result
@@ -1704,7 +1707,8 @@ def cmd_agentic(args: argparse.Namespace) -> int:
                              sandbox=sandbox, dataset_args=dataset_args, seed=args.seed, gen_kwargs=gen_kwargs,
                              eval_batch_size=args.eval_batch_size, max_context=max_context,
                              agent=agent, environment=environment, n_attempts=trials_per_task,
-                             n_concurrent=n_concurrent, agent_kwargs=agent_kwargs)
+                             n_concurrent=n_concurrent, agent_kwargs=agent_kwargs,
+                             no_timestamp=args.no_timestamp)
     except RuntimeError as exc:
         # A harness that is not installed is an error, not a silent skip (docs/proposal.md 6-2). The
         # event still records what was asked for, so a run cannot read as an evaluation that happened.
@@ -1715,6 +1719,13 @@ def cmd_agentic(args: argparse.Namespace) -> int:
     manifest_mod.append_event(run_dir, manifest, "agentic", status="ok",
                               harness=result.get("harness") or args.runner,
                               harness_version=result.get("harness_version"), **record,
+                              # The dir this run's numbers came from, and what decided it. An earlier run's
+                              # timestamped dir can sit beside the dir this invocation wrote into, so the record has
+                              # to name which one was read and which ones were left (issue #119).
+                              run_dir_read_from=result.get("run_dir"),
+                              layout_flag_applied=result.get("layout_flag_applied"),
+                              run_dir_resolved_from=result.get("run_dir_resolved_from"),
+                              runs_in_the_dir_not_read=result.get("runs_in_the_dir_not_read"),
                               out=str(run_dir / "agentic"))
     print(f"agentic: {args.runner} against {args.endpoint} "
           f"({len(tasks)} tasks requested, {result.get('tasks') or 'the runner default'})")
@@ -2553,6 +2564,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--tasks", default="", help="comma list of task ids or categories for the harness")
     p.add_argument("--harness-args", default="",
                    help="extra flags passed to the harness unchanged, as one quoted string")
+    p.add_argument("--no-timestamp", action="store_true",
+                   help="ask evalscope to write into the work dir instead of a timestamped dir inside it, and read "
+                        "the run as the dir this invocation wrote into. Without the flag the newest timestamped dir "
+                        "in the tree decides, so an earlier run's scores, item log and settings can be read as this "
+                        "run's (issue #119)")
     p.set_defaults(fn=cmd_agentic, config="agentic")
 
     p = sub.add_parser("heal", help="the heal decision: trigger, training set, pass condition (4.4, issue #14)")

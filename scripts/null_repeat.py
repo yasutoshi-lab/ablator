@@ -53,6 +53,7 @@ from ablator.evaluate.capability import (  # noqa: E402
     HARNESS_ITEM_KEY,
     item_pairing,
     per_item_scores,
+    resolve_run_dir,
     run_identity,
 )
 from ablator.evaluate.noise import null_repeat, task_repeat  # noqa: E402
@@ -192,6 +193,30 @@ def rows_for(first: dict, second: dict, scopes: list[str], conditions: dict, pai
     return rows
 
 
+def _named_names(named, allowed: set[str]) -> list[str]:
+    """The names a layout flag carries, checked against the sides the run was given (issue #119, PR #120 review
+    round 2). A mistyped name selects nothing, so the repeat resolves both sides from their trees and the record
+    says the tree decided it, which is not what the caller asked for. So an unknown name is refused before any dir
+    is read.
+    """
+    if not named or named == "all":
+        return []
+    return sorted({part.strip() for part in str(named).split(",")} - allowed)
+
+
+def _flag_for(named, side: str) -> bool:
+    """Whether the layout flag names this side of the repeat (issue #119, PR #120 review round 1).
+
+    A bare flag names both sides. Names narrow it: two reads produced under different layouts have to be resolved
+    separately, because one flag cannot describe both.
+    """
+    if not named:
+        return False
+    if named == "all":
+        return True
+    return side in {part.strip() for part in str(named).split(",")}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", default=None)
@@ -210,8 +235,24 @@ def main() -> None:
                         help="the judge both reads were made with, as the record names it")
     parser.add_argument("--greedy", action="store_true", default=None,
                         help="the decoding the saved generations were produced under, as the record names it")
+    parser.add_argument("--no-timestamp", nargs="?", const="all", default=None, action="store",
+                        help="read a per-item dir as the dir the run wrote into, which is what `evalscope "
+                             "`--no-timestamp` leaves. With no names it applies to both sides; with names (comma "
+                             "separated, `first` or `second`, and each name has to name a side the run was given) it applies only to those, because two reads written "
+                             "under different layouts cannot be resolved by one flag: the layout is what each side's "
+                             "own invocation named (issue #119, PR #120 review round 1). Without this flag the "
+                             "newest timestamped dir in a side's tree decides, so an earlier run's scores and "
+                             "settings can be attributed to a read that is being compared against itself. The "
+                             "record names each side's dir and what decided it (issue #119)")
     parser.add_argument("--out", default=None)
     args = parser.parse_args()
+
+    if args.no_timestamp and args.no_timestamp != "all":
+        unknown = _named_names(args.no_timestamp, {"first", "second"})
+        if unknown:
+            parser.error(f"--no-timestamp names sides the run was not given: {', '.join(unknown)} "
+                         "(the sides are first and second, named by --per-item-first and --per-item-second; a bare "
+                         "flag names both) — issue #119, PR #120 review round 2")
 
     rows: list[dict] = []
     items = 0
@@ -234,14 +275,31 @@ def main() -> None:
     elif args.per_item_first and args.per_item_second:
         tasks = [t for t in args.tasks.split(",") if t in HARNESS_FIELDS]
         first_dir, second_dir = Path(args.per_item_first), Path(args.per_item_second)
+        # Each side is read through the dir its own run wrote into. A stamped dir beside that dir is another
+        # run's output, and reading it here compares an earlier run against itself (issue #119).
+        # Each side is resolved from the layout its own invocation named, so a flag that names one side does not
+        # move the other (issue #119, PR #120 review round 1).
+        left_flag, right_flag = _flag_for(args.no_timestamp, "first"), _flag_for(args.no_timestamp, "second")
+        left_resolved, right_resolved = resolve_run_dir(first_dir, left_flag), \
+            resolve_run_dir(second_dir, right_flag)
+        left_dir, right_dir = left_resolved["run_dir"], right_resolved["run_dir"]
         # The identity is read for the benchmark the repeat was run on. An agent benchmark names its settings in
         # the job config the harness wrote, not in the snapshot the judging path writes (issue #91).
-        left_identity, right_identity = run_identity(first_dir, tasks[0] if tasks else "aa_lcr"), \
-            run_identity(second_dir, tasks[0] if tasks else "aa_lcr")
+        left_identity, right_identity = run_identity(left_dir, tasks[0] if tasks else "aa_lcr", left_flag), \
+            run_identity(right_dir, tasks[0] if tasks else "aa_lcr", right_flag)
         left_budget = left_identity.get("generation_budget")
         right_budget = right_identity.get("generation_budget")
         conditions = {"tasks": tasks,
-                      "harness": "the same arm scored twice, so the harness read the same items twice"}
+                      "harness": "the same arm scored twice, so the harness read the same items twice",
+                      # The two sides are the same measurement only when each dir is named as the run that wrote
+                      # it, so the record names what decided each side (issue #119).
+                      # The flag the caller named is recorded per side, so a reader can tell which side it
+                      # resolved and which side came from the tree (issue #119, PR #120 review round 1).
+                      "no_timestamp": {"first": left_flag, "second": right_flag},
+                      "read_from": {"first": str(left_dir), "second": str(right_dir)},
+                      "resolved_from": {"first": left_resolved["chosen_from"],
+                                        "second": right_resolved["chosen_from"]},
+                      "runs_not_read": {"first": left_resolved["other_runs"], "second": right_resolved["other_runs"]}}
         if left_budget is None or right_budget is None:
             reason = ("one of the two log dirs names no generation budget, so the run cannot call the two reads "
                       "the same measurement read under one condition")
@@ -267,9 +325,10 @@ def main() -> None:
                 # comparison consumes (issue #68, PR #80 review round 12). For a benchmark the harness scored by
                 # an LLM judge, the pairing also names which side moved: the judge, or the answer the model wrote
                 # (issue #68, PR #80 review round 5; issue #92).
-                rows = [task_repeat(task, per_item_scores(first_dir, task, *HARNESS_FIELDS[task]),
-                                    per_item_scores(second_dir, task, *HARNESS_FIELDS[task]), conditions,
-                                    item_pairing(task, first_dir, second_dir)) for task in tasks]
+                rows = [task_repeat(task, per_item_scores(left_dir, task, *HARNESS_FIELDS[task], left_flag),
+                                    per_item_scores(right_dir, task, *HARNESS_FIELDS[task], right_flag),
+                                    conditions, item_pairing(task, left_dir, right_dir, left_flag, right_flag))
+                            for task in tasks]
         items = sum(row["n"] for row in rows)
     else:
         if not args.model:

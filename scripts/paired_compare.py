@@ -55,6 +55,7 @@ from ablator.evaluate.capability import (
     item_entries,
     item_log,
     per_item_scores,
+    resolve_run_dir,
     run_identity,
     subproblem_pairs,
     unusable_names,
@@ -71,8 +72,34 @@ METRICS = HARNESS_FIELDS
 REFUSAL_LABELS = ("full_refusal", "partial_refusal")
 
 
+def _named_names(named, allowed: set[str]) -> list[str]:
+    """The names a layout flag carries, checked against what the run was given (issue #119, PR #120 review round 2).
+
+    A mistyped name selects nothing: the run resolves every arm from its tree and the record says the tree decided
+    it, which is not what the caller asked for. So an unknown name is refused before any dir is read.
+    """
+    if not named or named == "all":
+        return []
+    return sorted({part.strip() for part in str(named).split(",")} - allowed)
+
+
+def _flag_for(named, arm_name: str) -> bool:
+    """Whether the layout flag names this arm, so an arm written under the default layout is not read through the
+    dir another arm's run wrote into (issue #119, PR #120 review round 1).
+
+    A bare flag names every arm. Names narrow it: arms produced under different layouts have to be resolved
+    separately, because one flag cannot describe both.
+    """
+    if not named:
+        return False
+    if named == "all":
+        return True
+    return arm_name in {part.strip() for part in str(named).split(",")}
+
+
 def run_conditions(args, budget: int | None, tasks: list[str] | None = None,
-                   set_name: str | None = None, arm_dir: Path | None = None) -> dict:
+                   set_name: str | None = None, arm_dir: Path | None = None,
+                   no_timestamp: bool = False) -> dict:
     """What the run read under, as the noise record has to name it (issue #68, PR #80 review round 4).
 
     A record is this run's noise only when it names the same conditions the run names. A condition the run can
@@ -84,7 +111,11 @@ def run_conditions(args, budget: int | None, tasks: list[str] | None = None,
     # not name it (issue #68, PR #80 review round 9). A condition neither side names is not established, so it
     # is left out of what the run hands the lookup. The identity is read for the benchmark the run is deciding on,
     # since an agent benchmark names its settings in the job config the harness wrote (issue #91).
-    identity = run_identity(arm_dir, tasks[0] if tasks else "aa_lcr") if arm_dir is not None else {}
+    # The dir the run wrote into is the one its record names, so the identity is read from the dir the reading
+    # took instead of from whatever stamp the tree holds (issue #119).
+    identity = (run_identity(resolve_run_dir(arm_dir, no_timestamp)["run_dir"],
+                  tasks[0] if tasks else "aa_lcr", no_timestamp)
+              if arm_dir is not None else {})
 
     def pick(field, flag_value):
         return flag_value if flag_value is not None else identity.get(field)
@@ -116,7 +147,8 @@ def run_conditions(args, budget: int | None, tasks: list[str] | None = None,
     return {key: value for key, value in conditions.items() if value is not None}
 
 
-def _keep_step_pairs(row: dict, task: str, base_dir: Path, arm_dir: Path, args, rules, name: str) -> None:
+def _keep_step_pairs(row: dict, task: str, base_dir: Path, arm_dir: Path, args, rules, name: str,
+              base_no_timestamp: bool = False, arm_no_timestamp: bool = False) -> None:
     """Write the step-level reading for an arm, on the steps both arms executed (issue #90, issue #12).
 
     A SciCode run can have nothing to pair at the problem level while both arms still ran the same steps, so the
@@ -126,7 +158,7 @@ def _keep_step_pairs(row: dict, task: str, base_dir: Path, arm_dir: Path, args, 
     """
     if task in EXECUTION_BENCHMARKS and name != "base":
         row[task]["subproblem_pairs"] = subproblem_pairs(base_dir, arm_dir, task, args.bootstrap_seed,
-                                                          args.n_resamples or rules["n_resamples"])
+                                                          args.n_resamples or rules["n_resamples"], base_no_timestamp, arm_no_timestamp)
     if task in AGENT_BENCHMARKS:
         # The second reading for an agent benchmark is not a pair: it is the reading over the tasks holding at
         # least k trials, and each side counts its own. A task the run could not read is not read as a zero, so
@@ -347,8 +379,25 @@ def main() -> None:
                              "says the noise side was not measured")
     parser.add_argument("--n-resamples", type=int, default=None,
                         help="bootstrap resamples (default: configs/eval/default.yaml, 2000)")
+    parser.add_argument("--no-timestamp", nargs="?", const="all", default=None, action="store",
+                        help="read an arm through the dir the run wrote into, which is what `evalscope "
+                             "`--no-timestamp` leaves. With no names it applies to every arm; with names (comma "
+                             "separated, `base` names the base row, and each name has to name an arm the run was given) it applies only to those, because arms written "
+                             "under different layouts cannot be resolved by one flag: the layout is what each "
+                             "arm's own invocation named (issue #119, PR #120 review round 1). Without this flag "
+                             "the newest timestamped dir in an arm's tree decides, so an earlier run's scores, item "
+                             "log and settings can be attributed to the arm being reported. Each row names the dir "
+                             "it read, what decided it, and the dirs it left unread (issue #119)")
     args = parser.parse_args()
     rules = reporting(ROOT / "configs")
+
+    if args.no_timestamp and args.no_timestamp != "all":
+        given = {"base"} | {entry.split("=", 1)[0] for entry in (args.arm or [])}
+        unknown = _named_names(args.no_timestamp, given)
+        if unknown:
+            parser.error(f"--no-timestamp names arms the run was not given: {', '.join(unknown)} "
+                         f"(the arms are {', '.join(sorted(given))}; a bare flag names every arm) — issue #119, "
+                         "PR #120 review round 2")
 
     if args.responses:
         if not (args.a and args.b):
@@ -364,30 +413,46 @@ def main() -> None:
     rows = []
     # base first: the arms are compared against its per-item results, so it must be in
     # rows[0] before any arm is computed.
+    # The run each arm's numbers came from, decided from what this call named and not from what the tree holds.
+    # A timestamped dir beside the dir a run wrote into is another run's output, so reading it here attributes an
+    # earlier run's scores, item log and settings to the arm being reported (issue #119).
+    resolved: dict[str, Path] = {}
     for name, path in [("base", base_dir)] + [a.split("=", 1) for a in args.arm]:
         arm_dir = Path(path)
+        # The layout is named per arm here: the flag applies to the arms it names, and an arm the flag does not name
+        # is resolved from its own tree (issue #119, PR #120 review round 1).
+        no_timestamp = _flag_for(args.no_timestamp, name)
+        resolution = resolve_run_dir(arm_dir, no_timestamp)
+        read_from = resolution["run_dir"]
+        resolved[name] = read_from
         # The budget each arm's log was produced under (issue #8): the per-item scores are only
         # comparable when the arms answered under the same one.
-        row = {"arm": name, "generation_budget": _budget_from_results(arm_dir)}
+        row = {"arm": name, "generation_budget": _budget_from_results(read_from, no_timestamp=no_timestamp),
+              # Which dir this arm's numbers came from, and what decided it. When the flag named no stamp, the dirs
+              # left unread are named instead of being read as this run's (issue #119).
+              "no_timestamp": no_timestamp, "run_dir": str(read_from),
+              "run_dir_resolved_from": resolution["chosen_from"],
+              "runs_in_the_dir_not_read": resolution["other_runs"]}
         for task in tasks:
             field, filt = METRICS[task]
             # The runner writes the log under `<output_path>/<model>/`, so the lookup is the same recursive one
             # the library uses, and the error names the file it looked for
             # (issue #68, PR #80 review round 16).
-            log = item_log(arm_dir, task)
+            log = item_log(read_from, task, no_timestamp)
             if log is None:
                 row[task] = {"error": f"{arm_dir} names a run that wrote no per-item log for task {task}, so "
                                    "the scores are not this run's"}
                 continue
-            items = per_item_scores(arm_dir, task, field, filt)
+            items = per_item_scores(read_from, task, field, filt, no_timestamp)
             # A judge that produced no verdict for an item, or code the sandbox could not run, is not a wrong
             # answer, so those items are named as unreadable and the test is read on the items both sides could
             # read (docs/proposal.md 7-A-5, issue #8, issues #92 and #90).
-            unusable = unusable_names(item_entries(arm_dir, task, field))
+            unusable = unusable_names(item_entries(read_from, task, field, no_timestamp))
             if not items:
                 row[task] = {"error": f"no readable item in {log}"}
                 _keep_unusable(row, task, unusable)
-                _keep_step_pairs(row, task, base_dir, arm_dir, args, rules, name)
+                _keep_step_pairs(row, task, resolved["base"], resolved[name], args, rules, name,
+                _flag_for(args.no_timestamp, "base"), no_timestamp)
                 continue
             if name == "base":
                 row[task] = {"n": len(items), "acc": sum(items.values()) / max(len(items), 1)}
@@ -395,7 +460,8 @@ def main() -> None:
                 _keep_unusable(row, task, unusable)
                 # The base row is not paired against itself, but its own second-level reading is still the input
                 # a reader compares the arms against (issue #90, issue #91).
-                _keep_step_pairs(row, task, base_dir, arm_dir, args, rules, name)
+                _keep_step_pairs(row, task, resolved["base"], resolved[name], args, rules, name,
+                _flag_for(args.no_timestamp, "base"), no_timestamp)
                 continue
             base_cell = rows[0][task] if rows else None
             base_items = base_cell.get("_items") if base_cell else None
@@ -409,7 +475,8 @@ def main() -> None:
                     row[task] = {"error": f"the base names no readable item for task {task}, so this arm has no "
                                           "pair to be read against"}
                 _keep_unusable(row, task, unusable)
-                _keep_step_pairs(row, task, base_dir, arm_dir, args, rules, name)
+                _keep_step_pairs(row, task, resolved["base"], resolved[name], args, rules, name,
+                _flag_for(args.no_timestamp, "base"), no_timestamp)
                 continue
             common = sorted(set(items) & set(base_items))
             diffs = [float(items[k]) - float(base_items[k]) for k in common]
@@ -447,12 +514,13 @@ def main() -> None:
                 row[task]["exact_test"] = ("not applicable; the path read this item trial by trial, so the paired "
                                            "value is the share of the trials each side could read, not a single "
                                            "0/1 answer")
-            _keep_step_pairs(row, task, base_dir, arm_dir, args, rules, name)
+            _keep_step_pairs(row, task, resolved["base"], resolved[name], args, rules, name,
+                _flag_for(args.no_timestamp, "base"), no_timestamp)
             _keep_unusable(row, task, unusable)
             # The items this arm answered are the sample the noise record has to match, and the arm's own
             # directory is where its run record lives (issue #68, PR #80 review round 5).
             row[task]["_names"] = cell_names
-            row["_dir"] = str(arm_dir)
+            row["_dir"] = str(read_from)
         rows.append(row)
 
     # Multiple comparisons (issue #12, docs/proposal.md A-5): this run makes one test per
@@ -475,7 +543,9 @@ def main() -> None:
             # review rounds 4 and 5; issue #91).
             noise = null_repeat_record(getattr(args, "noise_record", None), task,
                                        dict(run_conditions(args, r["generation_budget"], tasks,
-                                                          arm_dir=r.get("_dir")), names=cell.get("_names")))
+                                                          arm_dir=r.get("_dir"),
+                                                          no_timestamp=_flag_for(args.no_timestamp, r["arm"])),
+                                       names=cell.get("_names")))
             cell["noise_repeat"] = noise
             if "mcnemar_exact_p" in cell:
                 cell["bonferroni_threshold"] = threshold
