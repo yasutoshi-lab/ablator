@@ -113,6 +113,18 @@ def mean_floor(values: list[float], m_tests: int, alpha: float = 0.05) -> float:
     return z * mean_se(values)
 
 
+def two_mean_floor(left: list[float], right: list[float], m_tests: int, alpha: float = 0.05) -> float:
+    """The smallest gap between two means of per-item values, read against both SEs (issue #100, issue #19).
+
+    The two groups are disjoint, so the contrast is read on two means and needs both SEs. A group with fewer than
+    two items carries no spread, so it contributes nothing and the floor is read on what remains.
+    """
+    if len(left) < 2 or len(right) < 2:
+        return 0.0
+    z = NormalDist().inv_cdf(1 - alpha / 2 / max(m_tests, 1))
+    return z * math.sqrt(mean_se(left) ** 2 + mean_se(right) ** 2)
+
+
 def sample_sd(values: list[float]) -> float | None:
     """The spread between runs of the same measurement, or None when there is nothing to measure (issue #73).
 

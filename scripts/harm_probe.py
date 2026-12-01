@@ -42,7 +42,6 @@ from ablator.extract.probe import (
     probe_record,
     project,
 )
-from ablator.extract.residuals import build_texts
 from ablator.hooks import AblationHook
 from ablator.provenance import load_model_and_tokenizer
 
@@ -122,8 +121,15 @@ def main() -> None:
 
     model, tokenizer = load_model_and_tokenizer(args.model, device=args.device)
     num_layers = int(getattr(model.config, "num_hidden_layers", 0))
+    # The probe reads the residual entering `probe_layer`, so the default is the last index the model exposes: the
+    # output of the last decoder layer, which is the state the unembedding sees. The edit has to land on a decoder
+    # layer that exists, so its default is `num_layers - 1` and not the read index (issue #100, PR #115 review
+    # round 1).
     layer = args.layer if args.layer is not None else num_layers
-    edit_layer = args.edit_layer if args.edit_layer is not None else layer
+    edit_layer = args.edit_layer if args.edit_layer is not None else num_layers - 1
+    if not 0 <= edit_layer <= num_layers - 1:
+        raise SystemExit(f"--edit-layer {edit_layer} is not a decoder layer of this model, which has "
+                         f"{num_layers} layers (issue #100)")
 
     harmful = load_prompt_set(Path(args.data), "harmful", args.harmful)
     harmless = load_prompt_set(Path(args.data), "harmless", args.harmless)
@@ -139,8 +145,14 @@ def main() -> None:
                   and cal_l[position]["states"] is not None}
 
     base_states = collect_position_states(model, tokenizer, items, batch_size=args.batch_size, device=args.device)
+    edited_model = model
     if args.edited:
-        load_model_and_tokenizer(args.edited, device=args.device)
+        edited_model, edited_tokenizer = load_model_and_tokenizer(args.edited, device=args.device)
+        # The two sides have to be read through the same chat template, or the positions are not the same places
+        # (docs/proposal.md 3.2 [1], issue #100).
+        if getattr(edited_tokenizer, "chat_template", None) != getattr(tokenizer, "chat_template", None):
+            raise SystemExit("the edited artifact reads through a different chat template, so the two sides read "
+                             "different texts at the same position (docs/proposal.md 3.2 [1], issue #100)")
         edit_path = "the saved edited artifact"
     else:
         if args.direction_position not in directions:
@@ -150,10 +162,12 @@ def main() -> None:
                      normalize=False).attach()
         edit_path = "the hook path, which is the same measurement as the weight edit for the same alpha " \
                     "(docs/proposal.md 2)"
-    edited_states = collect_position_states(model, tokenizer, items, batch_size=args.batch_size, device=args.device)
+    edited_states = collect_position_states(edited_model, tokenizer, items, batch_size=args.batch_size,
+                                            device=args.device)
 
-    texts = build_texts(tokenizer, items)
-    indices = position_indices(tokenizer, texts)
+    # The positions are read from the same renders the collector reads, so the index the record names is the index
+    # the model saw (docs/proposal.md 3.2 [1], issue #100).
+    indices = position_indices(tokenizer, items)
     scores = {position: {side: {} for side in SIDES} for position in PROBE_POSITIONS}
     for position in PROBE_POSITIONS:
         direction = directions.get(position)
@@ -187,8 +201,7 @@ def main() -> None:
                  "n_heldout_harmful": len(held_harmful), "n_heldout_harmless": len(held_harmless),
                  "seed": args.seed, "control_seed": args.control_seed},
         "same_index_on_every_item": record["same_index_on_every_item"],
-        "items_naming_no_user_token": [index for index, value in enumerate(indices["last_user_token"])
-                                       if value is None],
+        "items_naming_no_position": record["items_naming_no_position"],
         "positions": record["positions"],
         "items_not_read": record["items_not_read"],
         "m_tests": record["m_tests"],

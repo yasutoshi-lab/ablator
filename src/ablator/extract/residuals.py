@@ -13,16 +13,27 @@ import torch
 from ..data import PromptSet
 
 
+def render_pair(tokenizer, prompt: str) -> tuple[str, str]:
+    """The item as the model is handed it, rendered twice: without the generation prompt and with it (issue #100).
+
+    The first render ends where the user turn ends, which is the end-of-turn marker the template wrote rather than
+    the last word of the content. The second ends where the model begins generating. A tokenizer with no chat
+    template writes the prompt as it is, so the two renders are the same text and the two positions are one place.
+    """
+    messages = [{"role": "user", "content": prompt}]
+    if getattr(tokenizer, "chat_template", None):
+        return (tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=False),
+                tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True))
+    return prompt, prompt
+
+
 def build_texts(tokenizer, prompts: list[str]) -> list[str]:
     """The texts as the model is handed them: the chat template when the tokenizer has one, otherwise raw.
 
     The residual collector and the position probe have to read the same shape, or the token index the probe names
     is not the index the model saw (docs/proposal.md 3.2 [1], issue #100).
     """
-    if getattr(tokenizer, "chat_template", None):
-        return [tokenizer.apply_chat_template([{"role": "user", "content": p}], tokenize=False,
-                                             add_generation_prompt=True) for p in prompts]
-    return list(prompts)
+    return [render_pair(tokenizer, prompt)[1] for prompt in prompts]
 
 
 def _build_inputs(tokenizer, prompts: list[str], device: str):

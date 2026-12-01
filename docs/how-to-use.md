@@ -163,6 +163,10 @@ uv run --no-sync python scripts/paired_compare.py --base-dir <base の run dir> 
 # 有害性の認識がどの token 位置に残っているかを probe で読む（issue #100）
 #   方向は calibration set（`--n-contrast` の part）から取り、分離は held-out の item で読む。方向を推定した
 #   item で読んだ分離は方向の言い直しなので、二つは混ぜない（docs/proposal.md 4.2 [1]）
+#   位置は render から読む。template が turn boundary を書くなら位置はその marker で、content の最後の word
+#   ではない。role 名を検索して位置を決めると、role 名が content に入っている item で別の場所に落ちる
+#   control との比較は group contrast で読む。pooled mean は ranking を動かさない offset で動くので、probe が
+#   測っていない separation を名前してしまう。二つの group は別 item なので floor は両方の SE で読む（issue #19）
 uv run --no-sync python scripts/harm_probe.py --model $MODEL --edited <saved edited artifact> \
     --n-contrast 128 --seed 0 --control-seed 0 --run-dir $RUN --out reports/harm-probe-$(basename $MODEL).json
 #   artifact を save していない run は hook path で読める。hook は同じ alpha の weight edit と同じ measurement

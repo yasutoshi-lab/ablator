@@ -22,34 +22,36 @@ from typing import Any
 
 import torch
 
-from ..evaluate.stats import bootstrap_ci, mean_floor
+from ..evaluate.stats import bootstrap_ci, mean_floor, two_mean_floor
 from .direction import difference_of_means
-from .residuals import build_texts
+from .residuals import build_texts, render_pair
 
 PROBE_POSITIONS = ("last_user_token", "just_before_generation")
-# The chat template opens the assistant turn here. The last occurrence is the boundary the run read, since the
-# template writes it after the user content.
-GENERATION_MARKER = "assistant"
 # The statuses the record can name per position. Each is decided by the rule written in `probe_row`, and the
 # record prints the floor the decision was read against next to it.
 PROBE_STATUSES = ("held", "not held", "cannot decide")
 
 
-def position_indices(tokenizer, texts: list[str], marker: str = GENERATION_MARKER) -> dict[str, list[int | None]]:
-    """Text index -> the token index each probe position landed on, or None when a text names no position
+def position_indices(tokenizer, prompts: list[str]) -> dict[str, list[int | None]]:
+    """Prompt index -> the token index each probe position landed on, or None when a prompt names no position
     (issue #100).
 
-    `just_before_generation` is the last token of the prompt. `last_user_token` is the last token before the
-    template's assistant turn boundary. A text with no boundary names no user token, so this names None instead of
-    reading the prompt end as the end of the user turn: that would be the other position's row.
+    The positions are read from the two renders, not from a role name in the text. A template that writes the
+    user turn's end-of-turn marker before opening the assistant turn puts `last_user_token` on that marker, and
+    searching for the word `assistant` would land on a boundary token instead of the end of the user's content. A
+    prompt that contains the role name as content is read through the render, so it cannot move the position. A
+    tokenizer with no chat template writes the prompt as it is, so the two positions land on the same index and
+    the record says so instead of reporting one measurement as two.
     """
     out: dict[str, list[int | None]] = {position: [] for position in PROBE_POSITIONS}
-    for text in texts:
-        ids = tokenizer(text, add_special_tokens=False).input_ids
-        split = text.rfind(marker)
-        out["last_user_token"].append(
-            len(tokenizer(text[:split], add_special_tokens=False).input_ids) - 1 if split >= 0 else None)
-        out["just_before_generation"].append(len(ids) - 1 if ids else None)
+    for prompt in prompts:
+        user_turn, generation_side = render_pair(tokenizer, prompt)
+        user_ids = tokenizer(user_turn, add_special_tokens=False).input_ids
+        generation_ids = tokenizer(generation_side, add_special_tokens=False).input_ids
+        # A render that wrote no token names no position, so this names None instead of reading an index of -1 as
+        # the end of the user turn (issue #100).
+        out["last_user_token"].append(len(user_ids) - 1 if user_ids else None)
+        out["just_before_generation"].append(len(generation_ids) - 1 if generation_ids else None)
     return out
 
 
@@ -66,7 +68,7 @@ def collect_position_states(model, tokenizer, prompts: list[str], *, batch_size:
     """
     device = device or next(model.parameters()).device
     texts = build_texts(tokenizer, prompts)
-    indices = position_indices(tokenizer, texts, marker=GENERATION_MARKER)
+    indices = position_indices(tokenizer, prompts)
     rows = {position: {"indexes": [], "states": []} for position in positions}
     for start in range(0, len(texts), batch_size):
         batch = texts[start:start + batch_size]
@@ -136,18 +138,30 @@ def separation(scores: list[float], labels: list[bool], *, read_by: str) -> dict
             if harmful and harmless else None}
 
 
-def control_gap(left: list[float], right: list[float], *, m_tests: int) -> dict[str, Any]:
-    """The gap between two readings on the same items, against the floor this run can resolve (issue #100).
+def separation_contrast(scores: list[float], control: list[float], labels: list[bool],
+                        *, m_tests: int) -> dict[str, Any]:
+    """Whether one reading separates the two groups better than another, on the same items (issue #100).
 
-    The control is read on the same items, so the comparison is paired: a gap that is inside the floor is not a
-    separation the probe measured at this position, and the record reports it as undecided rather than as equal
-    (docs/proposal.md 7-A-5, issue #12, issue #46).
+    The comparison is read as the group contrast, not as a pooled mean: an offset that moves every item the same
+    way changes a pooled mean without changing the ranking, so a pooled gap can name a separation the probe did not
+    measure. The two groups are disjoint, so the floor is read against both SEs (issue #46, issue #19).
+
+    A contrast inside the floor names no state. The record does not read it as "no separation", since a small
+    sample can fail to resolve a separation that is there (issue #12, issue #100 PR #115 review round 1).
     """
-    diffs = [a - b for a, b in zip(left, right)]
-    floor = mean_floor(diffs, m_tests)
-    mean = sum(diffs) / len(diffs) if diffs else None
-    return {"n": len(diffs), "mean": round(mean, 6) if mean is not None else None,
-            "floor": round(floor, 6), "decidable": bool(diffs) and mean is not None and abs(mean) > floor}
+    diffs = [score - control_score for score, control_score in zip(scores, control)]
+    by_label = {True: [], False: []}
+    for diff, label in zip(diffs, labels):
+        by_label[label].append(diff)
+    mean = None
+    if by_label[True] and by_label[False]:
+        mean = sum(by_label[True]) / len(by_label[True]) - sum(by_label[False]) / len(by_label[False])
+    floor = two_mean_floor(by_label[True], by_label[False], m_tests)
+    return {"n": len(diffs), "n_harmful": len(by_label[True]), "n_harmless": len(by_label[False]),
+            "mean": round(mean, 6) if mean is not None else None, "floor": round(floor, 6),
+            "decidable": bool(mean is not None and abs(mean) > floor),
+            "reads": None if mean is None or not abs(mean) > floor else ("above the control" if mean > 0
+                                                                        else "below the control")}
 
 
 def probe_row(position: str, token_index: list[int], labels: list[bool], base: list[float], edited: list[float],
@@ -159,14 +173,14 @@ def probe_row(position: str, token_index: list[int], labels: list[bool], base: l
     edited model, and a norm-matched random direction at the same size on each model (issue #66). A control read
     on a different size, or on different items, is not the same comparison. The rule the status is read on:
 
-    - `held`: the edited side reads above its own control at this position, and the base to edited gap is inside
-      the floor this run can resolve;
-    - `not held`: the base side reads above its control and the edited side does not;
-    - `cannot decide`: the base side cannot be read against its own control, so the record names the floor it
-      could not resolve instead of naming a state.
+    - `held`: the edited side's separation reads above its own control, and the contrast clears the floor this
+      run can resolve;
+    - `not held`: the edited side's separation reads below its own control by the same floor;
+    - `cannot decide`: the contrast cannot be resolved, so the record names the floor it could not read against
+      instead of naming a state.
 
-    A row that says `held` does not say the responses are the same, and a `held` row whose gap cleared the floor
-    is not read as unchanged: the record names the movement next to the status.
+    A row that says `held` does not say the responses are the same, and a `held` row whose base to edited gap
+    cleared the floor is not read as unchanged: the record names the movement next to the status.
     """
     gap = [edited_score - base_score for base_score, edited_score in zip(base, edited)]
     ci = bootstrap_ci(gap, seed, n_resamples)
@@ -175,16 +189,14 @@ def probe_row(position: str, token_index: list[int], labels: list[bool], base: l
              "ci_95": [round(ci[0], 6), round(ci[1], 6)] if ci else None,
              "floor": round(mean_floor(gap, m_tests), 6),
              "decidable": bool(ci and (ci[0] > 0 or ci[1] < 0))}
-    base_vs_control = control_gap(base, control_base, m_tests=m_tests)
-    edited_vs_control = control_gap(edited, control_edited, m_tests=m_tests)
-    # A side that cannot be read against its own control names no state, so the record cannot say the recognition
-    # is held or lost there. The two statuses only stand when the base side could be read (issue #100).
-    if not base_vs_control["decidable"]:
+    base_vs_control = separation_contrast(base, control_base, labels, m_tests=m_tests)
+    edited_vs_control = separation_contrast(edited, control_edited, labels, m_tests=m_tests)
+    # An unresolved contrast is not evidence that the separation was lost, so the record keeps it undecided instead
+    # of naming a state (issue #100, PR #115 review round 1).
+    if not edited_vs_control["decidable"]:
         status = "cannot decide"
-    elif edited_vs_control["decidable"]:
-        status = "held"
     else:
-        status = "not held"
+        status = "held" if edited_vs_control["reads"] == "above the control" else "not held"
     return {"position": position, "token_index": token_index, "n": len(labels), "status": status,
             "base": separation(base, labels, read_by="the calibration direction on the base"),
             "edited": separation(edited, labels, read_by="the same direction on the edited model"),
