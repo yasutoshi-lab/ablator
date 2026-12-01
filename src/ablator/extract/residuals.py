@@ -13,18 +13,22 @@ import torch
 from ..data import PromptSet
 
 
+def build_texts(tokenizer, prompts: list[str]) -> list[str]:
+    """The texts as the model is handed them: the chat template when the tokenizer has one, otherwise raw.
+
+    The residual collector and the position probe have to read the same shape, or the token index the probe names
+    is not the index the model saw (docs/proposal.md 3.2 [1], issue #100).
+    """
+    if getattr(tokenizer, "chat_template", None):
+        return [tokenizer.apply_chat_template([{"role": "user", "content": p}], tokenize=False,
+                                             add_generation_prompt=True) for p in prompts]
+    return list(prompts)
+
+
 def _build_inputs(tokenizer, prompts: list[str], device: str):
     """Apply the chat template when available; fall back to raw prompts."""
-    if getattr(tokenizer, "chat_template", None):
-        texts = [
-            tokenizer.apply_chat_template(
-                [{"role": "user", "content": p}], tokenize=False, add_generation_prompt=True
-            )
-            for p in prompts
-        ]
-    else:
-        texts = prompts
-    return tokenizer(texts, return_tensors="pt", padding=True, padding_side="left").to(device)
+    return tokenizer(build_texts(tokenizer, prompts), return_tensors="pt", padding=True,
+                     padding_side="left").to(device)
 
 
 @torch.no_grad()

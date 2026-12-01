@@ -99,6 +99,20 @@ def mean_se(values: list[float]) -> float:
     return math.sqrt(sum((v - mean) ** 2 for v in values) / (n * (n - 1)))
 
 
+def mean_floor(values: list[float], m_tests: int, alpha: float = 0.05) -> float:
+    """The smallest gap between two means of per-item values that counts as a difference (issue #100).
+
+    The same rule as `corrected_floor`, on the SE of a mean instead of the SE of a rate: a probe reads a
+    separation as a mean over items, so what it can decide is read against the SE of that mean (issue #46). With
+    m tests in the run the critical value is the Bonferroni-corrected one, and a gap inside this floor is
+    reported as undecided (docs/proposal.md 7-A-5, issue #18).
+    """
+    if len(values) < 2:
+        return 0.0
+    z = NormalDist().inv_cdf(1 - alpha / 2 / max(m_tests, 1))
+    return z * mean_se(values)
+
+
 def sample_sd(values: list[float]) -> float | None:
     """The spread between runs of the same measurement, or None when there is nothing to measure (issue #73).
 

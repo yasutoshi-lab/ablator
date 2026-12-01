@@ -161,6 +161,7 @@ ablator/
 - 無害方向への直交化（`r ← normalize(r − (r·g)g)`）はオプション（既定 true。Orion-zhen 系の知見）
 - **層の選択**は原論文（Arditi et al.）の条件を移植する: bypass_score 最小・induce_score > 0・kl_score < 0.1・l < 0.8L。候補層ごとに推論時介入（hooks.py）で挙動評価して選ぶ。固定の「深さ 60%」（Sumandora・deccp）は使わない
 - 幾何情報（ノルム・コサイン・層別スコア）を `runs/…/direction/` に記録し、デバッグと論文追試に備える
+- 決定（2026-12-01, issue #100): 有害性の認識がどの token 位置に残っているかを probe で測り、拒否率とは別の行として record に残す。base の calibration set（方向を推定した item とは別の item）から位置ごとの difference-in-means 方向を取り、最後の user token と生成直前の token の 2 位置で harmful / harmless の分離（AUROC と平均差）を位置ごとに読む。対照は norm を揃えた random direction への射影で、同じ item・同じ size で読む（issue #66）。status は control に対する差が floor を超えるかで「残っている / 残っていない / 判定できない」を位置ごとに書く。残っていることを安全性の根拠にしない（probe は state を読み、response を読まないため）。chat template が二つの位置の間に何も書かないとき二つは同じ index になるので、record はそれを「一つの measurement を二回読んだ」として書かない（issue #8）
 
 **[3] 編集**（`edit/`）
 

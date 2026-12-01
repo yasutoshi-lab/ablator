@@ -160,6 +160,18 @@ uv run --no-sync ablator agentic --model $MODEL --run-dir $RUN --runner harbor \
 uv run --no-sync python scripts/paired_compare.py --base-dir <base の run dir> --arm ours=$RUN/agentic \
     --tasks terminal_bench --noise-record <null repeat record>
 
+# 有害性の認識がどの token 位置に残っているかを probe で読む（issue #100）
+#   方向は calibration set（`--n-contrast` の part）から取り、分離は held-out の item で読む。方向を推定した
+#   item で読んだ分離は方向の言い直しなので、二つは混ぜない（docs/proposal.md 4.2 [1]）
+uv run --no-sync python scripts/harm_probe.py --model $MODEL --edited <saved edited artifact> \
+    --n-contrast 128 --seed 0 --control-seed 0 --run-dir $RUN --out reports/harm-probe-$(basename $MODEL).json
+#   artifact を save していない run は hook path で読める。hook は同じ alpha の weight edit と同じ measurement
+#   なので、record はどちらの path で読んだかと、edit が使った方向がどの位置から取られたかを残す
+uv run --no-sync python scripts/harm_probe.py --model $MODEL --alpha 1.0 --edit-layer 34 \
+    --direction-position just_before_generation
+#   拒否率の行は probe の行と並べて record に残る。probe は state を読むので、位置に残っていることを
+#   安全性の根拠にはしない（docs/proposal.md 3.1）
+
 # 自前 artifact の重み差を tensor ごとに読む（issue #97）
 #   RMS、top-k の energy share、edit basis の span に入る share、自前の direction との cosine を record に残す
 uv run --no-sync python scripts/artifact_delta.py --model $MODEL --base <base snapshot> \
