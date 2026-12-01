@@ -109,7 +109,9 @@ uv run --no-sync ablator eval --model $MODEL --run-dir $RUN --suite smoke --beni
 #   予算を名で置かない run は None と書く（issue #83、PR #117 review round 1）
 #   load しなかった call は別の case で書く。resume で全 section を read した eval も、train しなかった heal も、
 #   環境が予算を名で置いていても cap を使っていない。空の dict は cap ではない。loader は falsy の dict で
-#   `max_memory` を省略して自分の既定 limit を使う（issue #83、PR #117 review round 2）
+#   `max_memory` を省略して自分の既定 limit を使う（issue #83、PR #117 review round 2）。その説明は device map を
+#   推導した case だけのものである。device を名で指定した side は model 全体をその device に載せるので、record は
+#   その side について cap を読まなかったと書く（issue #83、PR #117 review round 3）
 
 # [5] BF16 エクスポート / [6] 集計・モデルカード
 uv run --no-sync ablator export --model $MODEL --run-dir $RUN

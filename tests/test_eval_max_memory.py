@@ -107,13 +107,18 @@ def test_a_cap_named_on_an_explicit_device_is_not_read_as_the_cap_that_constrain
     assert row["cap_enforced_by_the_device_map"] is False and "did not decide" in row["reason"]
     row = provenance.cap_record("auto", cap, loaded=True)
     assert row["cap_enforced_by_the_device_map"] is True and "device map was inferred" in row["reason"]
-    # A run that named no budget cannot have been read under one, whatever the device was.
+    # A run that named no budget cannot have been read under one. On an explicit device nothing was inferred, so
+    # the record says the model went to that device instead of saying a default limit bounded it (issue #83,
+    # PR #117 review round 3).
     row = provenance.cap_record("cpu", None, loaded=True)
-    assert row["cap_enforced_by_the_device_map"] is False and "named no budget" in row["reason"]
-    # An empty budget is not a cap. The loader omits `max_memory` for a falsy dict, so the record cannot claim the
-    # number constrained placement (issue #83, PR #117 review round 2).
+    assert row["cap_enforced_by_the_device_map"] is False and "whole model went to that device" in row["reason"]
+    assert "no cap was read" in row["reason"] and "default limits" not in row["reason"]
+    # The default-limits explanation belongs to an inferred device map, where a falsy budget really does fall back
+    # to the loader's own limits (issue #83, PR #117 review rounds 2 and 3).
     row = provenance.cap_record("auto", {}, loaded=True)
-    assert row["cap_enforced_by_the_device_map"] is False and "the loader's own limits" in row["reason"]
+    assert row["cap_enforced_by_the_device_map"] is False and "the loader's own default limits" in row["reason"]
+    row = provenance.cap_record("auto", None, loaded=True)
+    assert "the loader's own default limits" in row["reason"]
     # A call that loaded nothing is not a call that named no budget. The environment named one, and this call never
     # used it (issue #83, PR #117 review round 2).
     row = provenance.cap_record("auto", None, loaded=False)

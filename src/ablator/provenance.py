@@ -165,7 +165,9 @@ def cap_record(device: Any, cap: dict[Any, Any] | None, *, loaded: bool) -> dict
     skipped case is named apart from the unset one, so the record does not claim that the environment named nothing
     when it named something this call never used (issue #83, PR #117 review round 2). An empty budget is read the
     same way the loader reads it: an empty dict is no cap, and the loader fell back to its own default limits
-    (issue #83, PR #117 review round 2).
+    (issue #83, PR #117 review round 2). That explanation belongs to an inferred device map only. An explicit
+    device places the whole model there, so for that side the record says that no cap was read, not that the load
+    was bounded by a default limit (issue #83, PR #117 review round 3).
 
     The dtype is not part of this. A cap moves modules off a card; it does not quantize them (docs/proposal.md
     3.2 [1]).
@@ -176,13 +178,14 @@ def cap_record(device: Any, cap: dict[Any, Any] | None, *, loaded: bool) -> dict
     if not loaded:
         reason = ("this call loaded no model, so no cap was applied here. The budget the environment names is not a "
                   "cap this measurement was read under")
-    elif not cap:
-        reason = "the environment named no budget, or named an empty one, so the load used the loader's own limits"
     elif inferred:
-        reason = "the device map was inferred, so the cap decided where the modules went"
+        reason = ("the device map was inferred, so the cap decided where the modules went" if cap else
+                  "the device map was inferred, but the environment named no cap or named an empty one, so the load "
+                  "used the loader's own default limits")
     else:
-        reason = ("the device was named as it is, so the cap did not decide where the modules went. The whole model "
-                  "went to that device")
+        reason = ("the device was named as it is, so the whole model went to that device. "
+                  + ("The number the environment named did not decide where the modules went." if cap else
+                     "Nothing was inferred here, so no cap was read for this load."))
     return {"device": device, "max_memory": cap,
             "cap_enforced_by_the_device_map": bool(loaded and cap and inferred), "reason": reason}
 
