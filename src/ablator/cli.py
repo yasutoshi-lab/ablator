@@ -1085,9 +1085,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # rather than one the reference moved to while the model was being read (issue #70, PR #95 review round 20).
     loaded, load_revision = pinned_commit(read_record, manifest.get("provenance", {}), args.model, args.revision)
     # The cap is read at the moment of each load, not once for the run (issue #83). A call that skipped every
-    # section loaded no model, so it names no cap instead of naming the budget the environment asked for.
+    # section loaded no model, so it names no cap instead of naming the budget the environment asked for (issue #83,
+    # PR #117 review round 2).
+    loaded_by_this_call = skip != {name for name, _ in active}
     base_cap = edited_cap = None
-    if skip != {name for name, _ in active}:
+    if loaded_by_this_call:
         base_cap = max_memory_for_load()
         base_model, tokenizer = load_model_and_tokenizer(args.model, load_revision, device=args.device,
                                                          max_memory=base_cap)
@@ -1356,10 +1358,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # record has to say whether the number constrained this read (issue #83, PR #117 review round 1). A call
         # that loaded no model names no cap, and a value the environment asked for is not a cap the load used.
         # bf16 stays bf16 under a cap: the cap moves modules off a card, it does not quantize them
-        # (docs/proposal.md 3.2 [1]).
-        read_under={"loaded_by_this_call": skip != {name for name, _ in active},
-                    "base": cap_record(args.device, base_cap),
-                    "edited": cap_record(args.edited_device or args.device, edited_cap)},
+        # (docs/proposal.md 3.2 [1]). A call that loaded no model cannot have been read under a cap, so the record
+        # names the skipped case apart from the unset one (issue #83, PR #117 review round 2).
+        read_under={"loaded_by_this_call": loaded_by_this_call,
+                    "base": cap_record(args.device, base_cap, loaded=loaded_by_this_call),
+                    "edited": cap_record(args.edited_device or args.device, edited_cap,
+                                         loaded=loaded_by_this_call)},
         # The base this call read, named as the commit it pinned before loading. The event is the only place a
         # record written before the section carried its own base can be read for the base it compared against
         # (issue #70, PR #95 review round 20).
@@ -1720,8 +1724,8 @@ def cmd_heal(args: argparse.Namespace) -> int:
                               # run that trained nothing names no cap instead of the budget the environment asked
                               # for. The record also says whether that cap could constrain the placement, which it
                               # cannot when the device was named as it is (issue #83, PR #117 review round 1).
-                              read_under={"loaded_by_this_call": bool(trained), "read": cap_record(args.device,
-                                                                                                    heal_cap)})
+                              read_under={"loaded_by_this_call": bool(trained),
+                                          "read": cap_record(args.device, heal_cap, loaded=bool(trained))})
 
     if decision and not decision["passed"]:
         print(f"heal did not pass: {decision['reasons']} (issue #14)", file=sys.stderr)

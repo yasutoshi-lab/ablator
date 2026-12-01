@@ -103,13 +103,21 @@ def test_a_cap_named_on_an_explicit_device_is_not_read_as_the_cap_that_constrain
     cap = {0: "20GiB", "cpu": "64GiB"}
     # A device named as it is carries the whole model. `max_memory` decides where modules go only when the device
     # map is inferred, which is what `--device auto` asks for (issue #83, PR #117 review round 1).
-    row = provenance.cap_record("cuda:1", cap)
+    row = provenance.cap_record("cuda:1", cap, loaded=True)
     assert row["cap_enforced_by_the_device_map"] is False and "did not decide" in row["reason"]
-    row = provenance.cap_record("auto", cap)
+    row = provenance.cap_record("auto", cap, loaded=True)
     assert row["cap_enforced_by_the_device_map"] is True and "device map was inferred" in row["reason"]
     # A run that named no budget cannot have been read under one, whatever the device was.
-    row = provenance.cap_record("cpu", None)
+    row = provenance.cap_record("cpu", None, loaded=True)
     assert row["cap_enforced_by_the_device_map"] is False and "named no budget" in row["reason"]
+    # An empty budget is not a cap. The loader omits `max_memory` for a falsy dict, so the record cannot claim the
+    # number constrained placement (issue #83, PR #117 review round 2).
+    row = provenance.cap_record("auto", {}, loaded=True)
+    assert row["cap_enforced_by_the_device_map"] is False and "the loader's own limits" in row["reason"]
+    # A call that loaded nothing is not a call that named no budget. The environment named one, and this call never
+    # used it (issue #83, PR #117 review round 2).
+    row = provenance.cap_record("auto", None, loaded=False)
+    assert row["cap_enforced_by_the_device_map"] is False and "loaded no model" in row["reason"]
 
 
 def test_eval_records_the_cap_each_side_was_read_under(tmp_path, monkeypatch):
@@ -176,10 +184,13 @@ def test_an_eval_that_loaded_nothing_names_no_cap(tmp_path, monkeypatch):
     assert main(["eval", "--model", "m", "--run-dir", str(run), "--reports-dir", str(reports),
                  "--arm", "gate", "--paired-n", "0", "--resume", "--device", "auto"]) == 0
     event = [e for e in manifest_mod.load(run)["events"] if e["event"] == "eval"][-1]
-    # Nothing was loaded, so the record cannot name a budget as the cap a load was read under.
-    assert event["details"]["read_under"] == {"loaded_by_this_call": False,
-                                              "base": provenance.cap_record("auto", None),
-                                              "edited": provenance.cap_record("auto", None)}
+    # Nothing was loaded, so the record cannot name a budget as the cap a load was read under. The environment did
+    # name one, and the reason has to say that this call never used it (issue #83, PR #117 review round 2).
+    read_under = event["details"]["read_under"]
+    assert read_under["loaded_by_this_call"] is False
+    assert read_under["base"]["max_memory"] is None and read_under["edited"]["max_memory"] is None
+    assert read_under["base"]["cap_enforced_by_the_device_map"] is False
+    assert "loaded no model" in read_under["base"]["reason"] and "loaded no model" in read_under["edited"]["reason"]
 
 
 def test_heal_records_the_cap_the_trained_model_was_read_under(tmp_path, monkeypatch):
@@ -232,4 +243,7 @@ def test_a_heal_that_trained_nothing_names_no_cap(tmp_path, monkeypatch):
     event = [e for e in manifest_mod.load(run)["events"] if e["event"] == "heal"][-1]
     row = event["details"]["read_under"]["read"]
     assert row["max_memory"] is None and row["cap_enforced_by_the_device_map"] is False
+    # The environment named a budget. A call that trained nothing cannot be read as having been measured under it
+    # (issue #83, PR #117 review round 2).
+    assert "loaded no model" in row["reason"]
     assert event["details"]["read_under"]["loaded_by_this_call"] is False

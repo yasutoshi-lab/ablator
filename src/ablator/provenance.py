@@ -152,28 +152,39 @@ def max_memory_for_load() -> dict[Any, Any] | None:
     return parsed
 
 
-def cap_record(device: Any, cap: dict[Any, Any] | None) -> dict[str, Any]:
+def cap_record(device: Any, cap: dict[Any, Any] | None, *, loaded: bool) -> dict[str, Any]:
     """What one side was read under, and whether the cap could constrain that read (issue #83, PR #117 review
-    round 1).
+    rounds 1 and 2).
 
     `max_memory` is a device-map input. It decides where modules go only when the device map is inferred, which is
     what `--device auto` asks for. A device named as it is — `cuda`, `cuda:1`, `cpu` — puts the whole model on that
     device, and the number the environment named did not constrain the load. A record that prints the number for
     an explicit device reads as a cap the measurement was taken under, when the model can still pass it.
 
+    A call that loaded no model cannot have been read under a cap, even when the environment names a budget. The
+    skipped case is named apart from the unset one, so the record does not claim that the environment named nothing
+    when it named something this call never used (issue #83, PR #117 review round 2). An empty budget is read the
+    same way the loader reads it: an empty dict is no cap, and the loader fell back to its own default limits
+    (issue #83, PR #117 review round 2).
+
     The dtype is not part of this. A cap moves modules off a card; it does not quantize them (docs/proposal.md
     3.2 [1]).
     """
     inferred = isinstance(device, dict) or str(device) in ("auto", "balanced", "balanced_low_0", "sequential")
-    if cap is None:
-        reason = "the environment named no budget, so this load was read under no cap"
+    # The loader passes `max_memory` only when the dict is non-empty, so an empty budget is not a cap. The record
+    # has to read it the same way the load did (issue #83, PR #117 review round 2).
+    if not loaded:
+        reason = ("this call loaded no model, so no cap was applied here. The budget the environment names is not a "
+                  "cap this measurement was read under")
+    elif not cap:
+        reason = "the environment named no budget, or named an empty one, so the load used the loader's own limits"
     elif inferred:
         reason = "the device map was inferred, so the cap decided where the modules went"
     else:
         reason = ("the device was named as it is, so the cap did not decide where the modules went. The whole model "
                   "went to that device")
-    return {"device": device, "max_memory": cap, "cap_enforced_by_the_device_map": inferred and cap is not None,
-            "reason": reason}
+    return {"device": device, "max_memory": cap,
+            "cap_enforced_by_the_device_map": bool(loaded and cap and inferred), "reason": reason}
 
 
 def load_artifact_model(source: Path | str, *, device: str, dtype: torch.dtype = BF16,
