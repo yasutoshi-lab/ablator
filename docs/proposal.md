@@ -168,6 +168,7 @@ ablator/
   - floor は group の spread から読む。group が 1 件だと degrees of freedom がなく SE を読めない。その場合は floor を None とし、contrast は undecided のまま残す。0.0 と書くと 1 件の観察で判定した結果として読める（issue #73、issue #100 PR #115 review round 2）
   - collector が読む row は generation prompt 付きの render 一つなので、user turn の end はその row 内の index でなければならない。tokenizer が boundary を跨いで merge して render が user render の token list の続きにならない item は位置を名前できない。record はそれを `boundary_not_mapped` に書く（issue #100、PR #115 review round 2）
   - 代替案の logistic classifier は採用しない。射影は線形の difference-in-means のまま置き、classifier の overfit を比較の単位に加えない
+  - 代替案の cosine も採用しない。方向を edit 後で取り直すと、射影の差が方向の差なのか state の差なのか read できなくなる。probe は base の方向をそのまま edit 後に使う
   - edited 側の state は load した artifact から読む。base から読むと edit が適用されたことにして base を二回報告する。artifact path は base の weight を device から下ろしてから artifact を load する。二つの weight set を device に置いたままにすると model 一つぶんの memory を二倍使う（issue #100、PR #115 review rounds 1 と 2）
   - edit の layer は model が持つ decoder layer でなければならない。`--layer` が decoder layer に当たる場合は edit もその layer に置く。既定の read index は final residual なので、その場合だけ `num_layers - 1` に落ちる。probe が読む residual は layer index の entry で、edit と同じ layer 以降では edit がまだ適用されていないので record は upstream かどうかを書く（issue #100、PR #115 review rounds 1 と 2）
 
