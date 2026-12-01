@@ -256,6 +256,78 @@ def test_the_step_pair_and_the_budget_are_read_on_the_dir_the_flag_names(tmp_pat
     assert plain["base"]["generation_budget"] == 512
 
 
+def test_an_lm_eval_arm_is_still_read_through_its_model_subdir(tmp_path):
+    arm = tmp_path / "arm"
+    arm.mkdir()
+    other = arm / OLDER
+    other.mkdir()
+    # The earlier run named its files with its stamp; the run being read named none, so the two are told apart by
+    # the dir the invocation wrote into and not by what the tree holds (issue #68, PR #80 review round 19).
+    (other / f"lm_eval_results_{OLDER}.json").write_text(json.dumps({"model": "edited"}), encoding="utf-8")
+    (other / f"samples_gsm8k_{OLDER}.jsonl").write_text("", encoding="utf-8")
+    nested = arm / "edited"
+    nested.mkdir(parents=True)
+    (nested / "results.json").write_text(json.dumps({"model": "edited"}), encoding="utf-8")
+    (nested / "samples_gsm8k.jsonl").write_text("", encoding="utf-8")
+
+    # An lm-eval arm writes under a model subdir inside its run dir, so the flag names the run and not the depth
+    # under it. Excluding the nesting would lose a run that wrote nothing stamped (issue #119, PR #120 review
+    # round 1). The stamped dir beside it is another run, so it stays unread.
+    assert capability.harness_run(arm, True) == nested / "results.json"
+    assert capability.sample_log(arm, "gsm8k", True) == nested / "samples_gsm8k.jsonl"
+    assert capability.harness_run(arm, False) == other / f"lm_eval_results_{OLDER}.json"
+    assert capability.sample_log(arm, "gsm8k", False) == other / f"samples_gsm8k_{OLDER}.jsonl"
+    # Without the flag the tree holds both logs, so both stay in the search. With the flag the earlier run is out
+    # of it, and the run that wrote nothing stamped is still found through its model subdir
+    # (issue #119, PR #120 review round 1).
+    assert capability.sample_logs(arm, "gsm8k", False) == [other / f"samples_gsm8k_{OLDER}.jsonl",
+                                                           nested / "samples_gsm8k.jsonl"]
+    assert capability.sample_logs(arm, "gsm8k", True) == [nested / "samples_gsm8k.jsonl"]
+
+
+def test_the_flag_names_the_arms_it_resolves(tmp_path):
+    import importlib
+
+    pc = importlib.import_module("paired_compare")
+    work = tmp_path / "arms"
+
+    def arm(name: str, score: float, stamped: bool, unstamped: bool) -> str:
+        d = work / name
+        if stamped:
+            _write_run(d / OLDER, [_row("0", "success", score)],
+                       {"schema_version": 2, "metrics": [{"name": "acc", "num": 1, "score": score}]}, SNAPSHOT)
+        if unstamped:
+            _write_run(d, [_row("0", "success", 1.0 - score)],
+                       {"schema_version": 2, "metrics": [{"name": "acc", "num": 1, "score": 1.0 - score}]}, SNAPSHOT)
+        return str(d)
+
+    # The base arm was written under the default layout and the ours arm with the flag, so one flag cannot name
+    # both runs. The caller names the arm the flag resolves, and the other arm is resolved from its own tree
+    # (issue #119, PR #120 review round 1).
+    base = arm("base", 0.0, True, False)
+    ours = arm("ours", 0.0, True, True)
+
+    saved = sys.argv
+    sys.argv = ["paired_compare.py", "--base-dir", base, "--arm", f"ours={ours}", "--tasks", BENCHMARK,
+                "--no-timestamp", "ours", "--out", str(tmp_path / "named.json")]
+    pc.main()
+    sys.argv = saved
+    rows = {row["arm"]: row for row in json.loads((tmp_path / "named.json").read_text(encoding="utf-8"))["rows"]}
+    assert rows["base"]["no_timestamp"] is False and rows["ours"]["no_timestamp"] is True
+    assert rows["base"]["run_dir"] == str(work / "base" / OLDER)
+    assert rows["ours"]["run_dir"] == str(work / "ours")
+    # The pair is read on the base run the tree named and the ours run the flag named.
+    assert rows["ours"][BENCHMARK]["base_acc"] == 0.0 and rows["ours"][BENCHMARK]["arm_acc"] == 1.0
+
+    # A bare flag names every arm, so the same tree resolves both through the work dirs.
+    sys.argv = ["paired_compare.py", "--base-dir", base, "--arm", f"ours={ours}", "--tasks", BENCHMARK,
+                "--no-timestamp", "--out", str(tmp_path / "all.json")]
+    pc.main()
+    sys.argv = saved
+    all_rows = {row["arm"]: row for row in json.loads((tmp_path / "all.json").read_text(encoding="utf-8"))["rows"]}
+    assert all_rows["base"]["no_timestamp"] is True and all_rows["base"]["run_dir"] == str(work / "base")
+
+
 def test_the_noise_record_names_each_side_of_the_repeat_as_its_own_run(tmp_path):
     import importlib
 
@@ -294,6 +366,37 @@ def test_the_noise_record_names_each_side_of_the_repeat_as_its_own_run(tmp_path)
     assert plain["status"] == "unmeasured" and "512 against 1024" in plain["reason"]
     assert plain["conditions"]["read_from"] == {"first": str(work / "first" / OLDER),
                                                 "second": str(work / "second" / OLDER)}
+
+
+def test_the_repeat_resolves_each_side_from_the_layout_that_side_named(tmp_path):
+    import importlib
+
+    nr = importlib.import_module("null_repeat")
+    work = tmp_path / "sides"
+
+    def side(name: str, stamped_items: list[str], current_items: list[str]) -> str:
+        d = work / name
+        _write_run(d / OLDER, [_row(i, "success", 1.0) for i in stamped_items], REPORT_CURRENT, SNAPSHOT)
+        _write_run(d, [_row(i, "success", 1.0) for i in current_items], REPORT_CURRENT, SNAPSHOT)
+        return str(d)
+
+    # Only the second side was written with the flag, so naming both sides would move the first side off its own
+    # run. The flag names the side it resolves, and the other side is resolved from its own tree
+    # (issue #119, PR #120 review round 1).
+    first = side("first", ["s0", "s1"], ["c0", "c1"])
+    second = side("second", ["s0", "s1"], ["s0", "s1"])
+
+    saved = sys.argv
+    sys.argv = ["null_repeat.py", "--tasks", BENCHMARK, "--per-item-first", first, "--per-item-second", second,
+                "--no-timestamp", "second", "--out", str(tmp_path / "named.json")]
+    nr.main()
+    sys.argv = saved
+    row = json.loads((tmp_path / "named.json").read_text(encoding="utf-8"))["rows"][0]
+    assert row["n"] == 2
+    assert row["conditions"]["no_timestamp"] == {"first": False, "second": True}
+    assert row["conditions"]["read_from"] == {"first": str(work / "first" / OLDER), "second": str(work / "second")}
+    assert "the newest timestamped dir in the tree" in row["conditions"]["resolved_from"]["first"]
+    assert row["conditions"]["resolved_from"]["second"].startswith("the `--no-timestamp` flag")
 
 
 def test_the_paired_table_names_the_dir_each_arm_was_read_from(tmp_path, monkeypatch):

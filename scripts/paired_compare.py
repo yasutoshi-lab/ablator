@@ -72,8 +72,23 @@ METRICS = HARNESS_FIELDS
 REFUSAL_LABELS = ("full_refusal", "partial_refusal")
 
 
+def _flag_for(named, arm_name: str) -> bool:
+    """Whether the layout flag names this arm, so an arm written under the default layout is not read through the
+    dir another arm's run wrote into (issue #119, PR #120 review round 1).
+
+    A bare flag names every arm. Names narrow it: arms produced under different layouts have to be resolved
+    separately, because one flag cannot describe both.
+    """
+    if not named:
+        return False
+    if named == "all":
+        return True
+    return arm_name in {part.strip() for part in str(named).split(",")}
+
+
 def run_conditions(args, budget: int | None, tasks: list[str] | None = None,
-                   set_name: str | None = None, arm_dir: Path | None = None) -> dict:
+                   set_name: str | None = None, arm_dir: Path | None = None,
+                   no_timestamp: bool = False) -> dict:
     """What the run read under, as the noise record has to name it (issue #68, PR #80 review round 4).
 
     A record is this run's noise only when it names the same conditions the run names. A condition the run can
@@ -87,8 +102,8 @@ def run_conditions(args, budget: int | None, tasks: list[str] | None = None,
     # since an agent benchmark names its settings in the job config the harness wrote (issue #91).
     # The dir the run wrote into is the one its record names, so the identity is read from the dir the reading
     # took instead of from whatever stamp the tree holds (issue #119).
-    identity = (run_identity(resolve_run_dir(arm_dir, getattr(args, "no_timestamp", False))["run_dir"],
-                  tasks[0] if tasks else "aa_lcr", getattr(args, "no_timestamp", False))
+    identity = (run_identity(resolve_run_dir(arm_dir, no_timestamp)["run_dir"],
+                  tasks[0] if tasks else "aa_lcr", no_timestamp)
               if arm_dir is not None else {})
 
     def pick(field, flag_value):
@@ -353,12 +368,15 @@ def main() -> None:
                              "says the noise side was not measured")
     parser.add_argument("--n-resamples", type=int, default=None,
                         help="bootstrap resamples (default: configs/eval/default.yaml, 2000)")
-    parser.add_argument("--no-timestamp", action="store_true",
-                        help="read each arm through the dir the run wrote into, which is what "
-                             "`evalscope --no-timestamp` leaves. Without this flag the newest timestamped dir in an "
-                             "arm's tree decides, so an earlier run's scores, item log and settings can be "
-                             "attributed to the arm being reported. Each row names the dir it read, what decided "
-                             "it, and the dirs it left unread (issue #119)")
+    parser.add_argument("--no-timestamp", nargs="?", const="all", default=None, action="store",
+                        help="read an arm through the dir the run wrote into, which is what `evalscope "
+                             "`--no-timestamp` leaves. With no names it applies to every arm; with names (comma "
+                             "separated, `base` names the base row) it applies only to those, because arms written "
+                             "under different layouts cannot be resolved by one flag: the layout is what each "
+                             "arm's own invocation named (issue #119, PR #120 review round 1). Without this flag "
+                             "the newest timestamped dir in an arm's tree decides, so an earlier run's scores, item "
+                             "log and settings can be attributed to the arm being reported. Each row names the dir "
+                             "it read, what decided it, and the dirs it left unread (issue #119)")
     args = parser.parse_args()
     rules = reporting(ROOT / "configs")
 
@@ -379,10 +397,12 @@ def main() -> None:
     # The run each arm's numbers came from, decided from what this call named and not from what the tree holds.
     # A timestamped dir beside the dir a run wrote into is another run's output, so reading it here attributes an
     # earlier run's scores, item log and settings to the arm being reported (issue #119).
-    no_timestamp = getattr(args, "no_timestamp", False)
     resolved: dict[str, Path] = {}
     for name, path in [("base", base_dir)] + [a.split("=", 1) for a in args.arm]:
         arm_dir = Path(path)
+        # The layout is named per arm here: the flag applies to the arms it names, and an arm the flag does not name
+        # is resolved from its own tree (issue #119, PR #120 review round 1).
+        no_timestamp = _flag_for(args.no_timestamp, name)
         resolution = resolve_run_dir(arm_dir, no_timestamp)
         read_from = resolution["run_dir"]
         resolved[name] = read_from
@@ -391,7 +411,8 @@ def main() -> None:
         row = {"arm": name, "generation_budget": _budget_from_results(read_from, no_timestamp=no_timestamp),
               # Which dir this arm's numbers came from, and what decided it. When the flag named no stamp, the dirs
               # left unread are named instead of being read as this run's (issue #119).
-              "run_dir": str(read_from), "run_dir_resolved_from": resolution["chosen_from"],
+              "no_timestamp": no_timestamp, "run_dir": str(read_from),
+              "run_dir_resolved_from": resolution["chosen_from"],
               "runs_in_the_dir_not_read": resolution["other_runs"]}
         for task in tasks:
             field, filt = METRICS[task]
@@ -499,7 +520,9 @@ def main() -> None:
             # review rounds 4 and 5; issue #91).
             noise = null_repeat_record(getattr(args, "noise_record", None), task,
                                        dict(run_conditions(args, r["generation_budget"], tasks,
-                                                          arm_dir=r.get("_dir")), names=cell.get("_names")))
+                                                          arm_dir=r.get("_dir"),
+                                                          no_timestamp=_flag_for(args.no_timestamp, r["arm"])),
+                                       names=cell.get("_names")))
             cell["noise_repeat"] = noise
             if "mcnemar_exact_p" in cell:
                 cell["bonferroni_threshold"] = threshold

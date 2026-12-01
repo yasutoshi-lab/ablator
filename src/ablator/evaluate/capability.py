@@ -441,6 +441,19 @@ def judge_version(judge: dict[str, Any] | None) -> Any:
     return versions[0] if len(versions) == 1 else versions
 
 
+def _sits_in_the_dir_the_invocation_wrote(root: Path, path: Path, no_timestamp: bool) -> bool:
+    """Whether a file is in the dir the run wrote into, and not in a stamped dir beside it (issue #119, PR #120
+    review round 1).
+
+    The flag names the work dir itself, so a timestamped dir under it is another run's output. An lm-eval arm keeps
+    its record and its logs under a model subdir inside its own run dir, so the search still goes into subdirs and
+    excludes only a top-level stamped dir: excluding the nesting would lose a run that wrote nothing stamped.
+    """
+    if not no_timestamp:
+        return True
+    parts = path.relative_to(root).parts
+    return not (len(parts) > 1 and STAMP_RE.match(parts[0]))
+
 def resolve_run_dir(arm_dir: Path, no_timestamp: bool) -> dict[str, Any]:
     """The dir the current invocation wrote, and the runs in the tree it did not read (issue #119).
 
@@ -1116,7 +1129,8 @@ def read_path(entry: dict) -> tuple | str | None:
     return entry.get("generation")
 
 
-def item_pairing(task: str, first_dir: Path, second_dir: Path, no_timestamp: bool = False) -> dict[str, Any] | None:
+def item_pairing(task: str, first_dir: Path, second_dir: Path, first_no_timestamp: bool = False,
+                 second_no_timestamp: bool = False) -> dict[str, Any] | None:
     """What the two reads of one benchmark shared, and which side could have moved (issues #92, #90 and #91).
 
     A path that only judges can move the judgement, so the record has to show the generations behind the two reads
@@ -1127,8 +1141,10 @@ def item_pairing(task: str, first_dir: Path, second_dir: Path, no_timestamp: boo
     path's noise (issue #68, PR #80 review round 5). A dir the harness wrote no per-item rows for is not a scored
     read, so this names nothing and the caller pairs by the harness's item id alone.
     """
-    left, right = item_entries(first_dir, task, None, no_timestamp), item_entries(second_dir, task, None,
-                               no_timestamp)
+    # Each side is read through the dir its own run wrote into, so a flag that names one side does not move
+    # the other (issue #119, PR #120 review round 1).
+    left, right = item_entries(first_dir, task, None, first_no_timestamp), \
+        item_entries(second_dir, task, None, second_no_timestamp)
     common = sorted(set(left) & set(right))
     if not common:
         return None
@@ -1140,9 +1156,10 @@ def item_pairing(task: str, first_dir: Path, second_dir: Path, no_timestamp: boo
             "paired_by": HARNESS_ITEM_KEY.get(task, "doc_id")}
 
 
-def judge_pairing(task: str, first_dir: Path, second_dir: Path, no_timestamp: bool = False) -> dict[str, Any] | None:
+def judge_pairing(task: str, first_dir: Path, second_dir: Path, first_no_timestamp: bool = False,
+                  second_no_timestamp: bool = False) -> dict[str, Any] | None:
     """`item_pairing` for a benchmark scored by a judge, kept for the reader that names it (issue #92)."""
-    return item_pairing(task, first_dir, second_dir, no_timestamp)
+    return item_pairing(task, first_dir, second_dir, first_no_timestamp, second_no_timestamp)
 
 
 def context_check(items: dict[str, dict], max_context: int | None,
@@ -1262,10 +1279,12 @@ def harness_run(arm_dir: Path, no_timestamp: bool = False) -> Path | None:
     parsed timestamp decides. An unstamped record cannot be placed in time, so it is read only when nothing
     stamped is there (issue #68, PR #80 review round 19).
     """
-    # `no_timestamp` names the dir the invocation wrote into, so the search does not reach through a stamped
-    # dir beside it: that dir is another run's record (issue #119).
-    walk = Path(arm_dir).glob if no_timestamp else Path(arm_dir).rglob
-    records = [p for p in walk("*results*.json") if p.is_file()]
+    # `no_timestamp` names the dir the invocation wrote into. The search still goes into subdirs, because an
+    # lm-eval arm keeps its record under a model subdir, but a top-level stamped dir beside the run is another
+    # run's record (issue #119, PR #120 review round 1).
+    root = Path(arm_dir)
+    records = [p for p in root.rglob("*results*.json") if p.is_file()
+               and _sits_in_the_dir_the_invocation_wrote(root, p, no_timestamp)]
     if not records:
         return None
     stamped = [p for p in records if file_stamp(p.name)]
@@ -1321,8 +1340,11 @@ def sample_logs(arm_dir: Path, task: str, no_timestamp: bool = False) -> list[Pa
             end = len(parts) - 1 if parts[-1].isdigit() else len(parts)
         return "_".join(parts[1:end])
 
-    walk = Path(arm_dir).glob if no_timestamp else Path(arm_dir).rglob
-    return [p for p in sorted(p for p in walk("samples_*.jsonl") if p.is_file())
+    # The same rule as the record search: subdirs stay in, a top-level stamped dir does not (issue #119,
+    # PR #120 review round 1).
+    root = Path(arm_dir)
+    return [p for p in sorted(p for p in root.rglob("samples_*.jsonl") if p.is_file()
+                                 and _sits_in_the_dir_the_invocation_wrote(root, p, no_timestamp))
             if task_part(p) == task]
 
 
