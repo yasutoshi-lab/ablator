@@ -22,6 +22,11 @@ another condition, or on generations the run cannot show were the same, is not a
 reads it. For a repeat that read the generation, the order the items were read in is part of the measurement
 too, because the batch and the padding the model saw follow it, so the record keeps that order apart from the
 subset the floor was measured on.
+
+The observed difference is the floor whichever path produced it, but the binomial bound next to it is not: it is
+the bound on two proportions, so it holds only where each item carries one 0/1 answer. For a benchmark read trial
+by trial, the value per item is the share of the trials each read could read, and the record names the bound as not
+applicable there instead of reading a mean of trials as one draw (issue #91, issue #12).
 """
 
 from __future__ import annotations
@@ -32,7 +37,7 @@ from typing import Any
 
 from ..evaluate.refusal import REFUSAL_LABELS
 from ..evaluate.stats import sample_sd, two_proportion_floor
-from .capability import HARNESS_ITEM_KEY
+from .capability import AGENT_BENCHMARKS, HARNESS_ITEM_KEY
 
 # The same scope is named two ways across the repo: the judging rule calls it `answer_segment`, and
 # `scripts/paired_compare.py` names its rows `segment`. A noise record is read per harness, so the lookup takes
@@ -41,9 +46,15 @@ SCOPE_NAMES = {"segment": "answer_segment", "whole": "whole_text"}
 # What a null repeat has to share with the run that reads it. A field the record does not name is not compared,
 # so a record that names nothing cannot be called compatible with a run that names conditions. The judge is a
 # condition because it produced the number, and the sandbox is one because running code in another image can
-# turn the same answer into a different result (issue #68, PR #80 review round 2; issue #90).
+# turn the same answer into a different result (issue #68, PR #80 review round 2; issues #90 and #91). The agent
+# implementation and the environment are conditions for the same reason: another agent, or another environment,
+# answers differently on the same task, and the number kept per item is the share over the trials the run made. The
+# version the harness recorded for the agent and the revision the run resolved the dataset to are conditions too,
+# since the same task read by another build of the agent or on another revision of the dataset is not one
+# measurement read twice (issue #91).
 CONDITION_FIELDS = ("model", "model_backend", "model_loading", "set", "tasks", "seed", "generation_budget",
-                    "generation_batch_size", "greedy", "judge", "sandbox", "decoding")
+                    "generation_batch_size", "greedy", "judge", "sandbox", "decoding", "agent", "agent_version",
+                    "environment", "n_attempts", "dataset", "dataset_ref")
 # Two counts that turn into the same number of percentage points can land on different floats depending on the
 # order the multiply and the divide take (issue #68, PR #80 review round 11). The comparison keeps a tolerance of
 # its own so a movement equal to the repeat's difference is not called a difference by a last-bit drift.
@@ -55,12 +66,17 @@ def refused(label: str | None) -> bool:
 
 
 def flags_repeat(key: str, first: list[int | None], second: list[int | None], conditions: dict[str, Any],
-                 pairing: dict[str, Any], names: list[str] | None = None) -> dict[str, Any]:
+                 pairing: dict[str, Any], names: list[str] | None = None,
+                 binary_reading: bool = True) -> dict[str, Any]:
     """Two reads of the same items, and the difference the harness produced between them.
 
     `first` and `second` carry one flag per item, in the same order, with None for an item one read could not
     read. `conditions` names what the two reads shared, and `pairing` says how the items were matched. The names
     the record keeps are the items both reads could read, not the whole input.
+
+    `binary_reading` says whether the value per item is one 0/1 answer. It is decided by the path that produced the
+    value, not by what the two reads happened to show: a task read trial by trial can land on 0 or 1 by agreement
+    among its trials and still not be a single answer (issue #91, issue #12).
     """
     common = [index for index in range(min(len(first), len(second)))
               if first[index] is not None and second[index] is not None]
@@ -100,10 +116,21 @@ def flags_repeat(key: str, first: list[int | None], second: list[int | None], co
         # and the record reports the rounded one (issue #68, PR #80 review round 2).
         "noise_floor_pp": round(abs(movement), 2),
         "noise_floor_full_pp": abs(movement),
-        "sampling_floor_pp": round(100.0 * two_proportion_floor(sum(left) / len(common), len(common),
-                                                                 sum(right) / len(common), len(common),
-                                                                 1, 0.05), 2),
     })
+    # The sampling bound is the binomial bound on two proportions, so it only holds where the path that produced
+    # the value read one 0/1 answer per item. An item an agent benchmark read trial by trial carries the share of
+    # the trials that read could read, and the bound is not the same quantity there: it would read a mean of trials
+    # as one Bernoulli draw, even when the share happens to be 0 or 1 by agreement among them
+    # (issue #91, issue #12).
+    if binary_reading:
+        out["sampling_floor_pp"] = round(100.0 * two_proportion_floor(sum(left) / len(common), len(common),
+                                                                       sum(right) / len(common), len(common),
+                                                                       1, 0.05), 2)
+    else:
+        out["sampling_floor_pp"] = None
+        out["sampling_floor_not_applicable"] = ("the path that produced this value read the item trial by trial, so "
+                                                "the binomial bound on two proportions is not the bound this "
+                                                "difference was measured against")
     return out
 
 
@@ -124,18 +151,24 @@ def null_repeat(first: list[str | None], second: list[str | None], *, scope: str
                         pairing or {"paired_by": "position"}, names)
 
 
-def task_repeat(task: str, first: dict[int, bool], second: dict[int, bool],
+def task_repeat(task: str, first: dict[str | int, bool | float], second: dict[str | int, bool | float],
                 conditions: dict[str, Any], pairing: dict[str, Any] | None = None) -> dict[str, Any]:
     """Two reads of the same per-item scores for one benchmark task (issue #68).
 
     The items are paired by the name the harness puts on them: lm-eval logs `doc_id`, evalscope names each row by
-    `sample_id` (issue #92). A benchmark task cannot borrow the refusal path's noise floor: the harness that
-    scored it read something else.
+    `sample_id`, and Harbor names the task rather than the trial, since the trial name carries a random suffix the
+    run drew (issues #92, #90 and #91). A benchmark task cannot borrow the refusal path's noise floor: the harness
+    that scored it read something else.
 
     `pairing` is what the caller checked about the two reads. For a task the harness scored by an LLM judge, that
     is which side could move: a repeat whose two reads produced different answers is not the judge's noise, and a
     repeat that cannot show the generations were the same cannot be read as the judge's noise either (issue #68,
-    PR #80 review round 5; issue #92).
+    PR #80 review round 5; issues #92 and #91).
+
+    The values are kept as the harness wrote them. A 0/1 answer and the share of the trials a read could read are
+    different quantities, so turning a share into a flag would lose the size of the difference the repeat measured
+    (issue #91). Whether the binomial bound applies is decided by the path that produced the value, not by what the
+    two reads happened to show (issue #12).
     """
     key = HARNESS_ITEM_KEY.get(task, "doc_id")
     common = sorted(set(first) & set(second))
@@ -145,9 +178,11 @@ def task_repeat(task: str, first: dict[int, bool], second: dict[int, bool],
                 "conditions": conditions, "pairing": dict(checked, names=[]),
                 "reason": f"no {key} is carried by both reads for task {task}, so the harness produced no "
                           "difference to measure"}
-    return flags_repeat(task, [1 if first[doc_id] else 0 for doc_id in common],
-                        [1 if second[doc_id] else 0 for doc_id in common],
-                        conditions, checked, [str(doc_id) for doc_id in common])
+    def flags(values: dict[str | int, bool | float]) -> list[int | float | None]:
+        return [None if values[doc_id] is None else float(values[doc_id]) for doc_id in common]
+
+    return flags_repeat(task, flags(first), flags(second), conditions, checked,
+                        [str(doc_id) for doc_id in common], binary_reading=task not in AGENT_BENCHMARKS)
 
 
 def conditions_mismatch(record: dict[str, Any], run: dict[str, Any]) -> list[str]:
@@ -208,9 +243,10 @@ def null_repeat_record(path: str | Path | None, key: str, run: dict[str, Any] | 
             continue
         pairing = row.get("pairing") or {}
         # `prompt` is the name the judging path pairs on, `doc_id` and `sample_id` are the names the harnesses put
-        # on an item (issue #68, PR #80 review round 5; issue #92). A record that pairs by position does not show
-        # the two reads hit the same items.
-        if pairing.get("paired_by") not in ("prompt", "doc_id", "sample_id"):
+        # on an item, and `task_name` is the name Harbor puts on the item an agent benchmark pairs on
+        # (issue #68, PR #80 review round 5; issues #92, #90 and #91). A record that pairs by position does not
+        # show the two reads hit the same items.
+        if pairing.get("paired_by") not in ("prompt", "doc_id", "sample_id", "task_name"):
             return dict(unmeasured, source=str(path),
                         reason=f"the record paired its two reads by {pairing.get('paired_by') or 'nothing'}, "
                                "which does not show the run that the two reads were the same items")

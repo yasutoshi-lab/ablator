@@ -148,6 +148,18 @@ uv run --no-sync ablator agentic --model $MODEL --run-dir $RUN --runner evalscop
 uv run --no-sync python scripts/paired_compare.py --base-dir <base の run dir> --arm ours=$RUN/agentic \
     --tasks scicode --noise-record <null repeat record>
 
+# Terminal-Bench 2.1（agent が task の environment の中でした work を test で読む、issue #91）。既定は off。
+#   toggle が on のときだけ読む。agent 実装と environment の両方を名で残す。test は environment の中で
+#   produced した成果に answer するので、どちらかが抜けていると number の出处を呼べない
+uv run --no-sync ablator agentic --model $MODEL --run-dir $RUN --runner harbor \
+    --tasks terminal_bench --agent terminus-2 --environment docker --endpoint http://127.0.0.1:8000/v1 \
+    --trials-per-task 5 --n-concurrent 8
+#   90 task を task 単位で対にして読む。trial 名は run ごとの random suffix を持つので対の母数には使わず、
+#   item の value は run が読めた trial の share にする。reward を valid と読めない trial は母数に入らず、
+#   `trial_unusable` として名前が残る。share は 0/1 の answer ではないので exact test は適用しない
+uv run --no-sync python scripts/paired_compare.py --base-dir <base の run dir> --arm ours=$RUN/agentic \
+    --tasks terminal_bench --noise-record <null repeat record>
+
 # 自前 artifact の重み差を tensor ごとに読む（issue #97）
 #   RMS、top-k の energy share、edit basis の span に入る share、自前の direction との cosine を record に残す
 uv run --no-sync python scripts/artifact_delta.py --model $MODEL --base <base snapshot> \
