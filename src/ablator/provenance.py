@@ -120,12 +120,112 @@ def same_base_as_recorded(loaded: dict, record: dict, provenance: dict) -> bool:
     return loaded.get("model") == base and loaded.get("resolved_revision") == recorded
 
 
+def max_memory_for_load() -> dict[Any, Any] | None:
+    """The memory cap this load can be read under, or None when the environment names no budget (issue #83).
+
+    `ABULATOR_MAX_MEMORY` is read at the moment of the load, not once for the run. On a GPU the budget is not the
+    same number at every load: a second model load on one card over-commits it, so the GPU side is capped to what
+    is left after the model loaded before it, with headroom for activations. Two loads on the same card therefore
+    get two different caps, and a record that names one number for both would name a budget neither load was read
+    under (issue #83).
+
+    The cap is not the request. A run that asks for 20GiB on a card with 12GiB free is read under 12GiB minus the
+    headroom, so the record has to carry the value the load actually used.
+
+    Each GPU key is capped on its own card (issue #83, PR #117 review round 1). The env names budgets per device
+    index, so reading one card's free memory for every index gives GPU 1 a cap decided on GPU 0: after the base
+    filled GPU 0, a card that is free can be handed a cap smaller than its own, or a negative one, and the load
+    offloads to CPU or fails for no reason the card explains. A card with nothing left contributes 0, which the
+    record reads as "this card holds nothing", not as a budget it was asked to hold.
+    """
+    if not os.environ.get("ABULATOR_MAX_MEMORY"):
+        return None
+    parsed = {int(k) if str(k).isdigit() else k: v for k, v in json.loads(os.environ["ABULATOR_MAX_MEMORY"]).items()}
+    if torch.cuda.is_available():
+        # max_memory is not capped by the VRAM actually free: a second model
+        # load on one card over-commits it. Cap each GPU budget on that card,
+        # leaving headroom for activations (issue #83, PR #117 review round 1).
+        for k, v in list(parsed.items()):
+            if isinstance(k, int):
+                free, total = torch.cuda.mem_get_info(k)
+                parsed[k] = min(_memory_bytes(v), max(free - total // 20, 0))
+    return parsed
+
+
+def cap_record(device: Any, cap: dict[Any, Any] | None, *, loaded: bool) -> dict[str, Any]:
+    """What one side was read under, and whether the cap could constrain that read (issue #83, PR #117 review
+    rounds 1 and 2).
+
+    `max_memory` is a device-map input. It decides where modules go only when the device map is inferred, which is
+    what `--device auto` asks for. A device named as it is — `cuda`, `cuda:1`, `cpu` — puts the whole model on that
+    device, and the number the environment named did not constrain the load. A record that prints the number for
+    an explicit device reads as a cap the measurement was taken under, when the model can still pass it.
+
+    A call that loaded no model cannot have been read under a cap, even when the environment names a budget. The
+    skipped case is named apart from the unset one, so the record does not claim that the environment named nothing
+    when it named something this call never used (issue #83, PR #117 review round 2). An empty budget is read the
+    same way the loader reads it: an empty dict is no cap, and the loader fell back to its own default limits
+    (issue #83, PR #117 review round 2). That explanation belongs to an inferred device map only. An explicit
+    device places the whole model there, so for that side the record says that no cap was read, not that the load
+    was bounded by a default limit (issue #83, PR #117 review round 3).
+
+    The dtype is not part of this. A cap moves modules off a card; it does not quantize them (docs/proposal.md
+    3.2 [1]).
+    """
+    inferred = isinstance(device, dict) or str(device) in ("auto", "balanced", "balanced_low_0", "sequential")
+    # The loader passes `max_memory` only when the dict is non-empty, so an empty budget is not a cap. The record
+    # has to read it the same way the load did (issue #83, PR #117 review round 2).
+    if not loaded:
+        reason = ("this call loaded no model, so no cap was applied here. The budget the environment names is not a "
+                  "cap this measurement was read under")
+    elif inferred:
+        reason = ("the device map was inferred, so the cap decided where the modules went" if cap else
+                  "the device map was inferred, but the environment named no cap or named an empty one, so the load "
+                  "used the loader's own default limits")
+    else:
+        reason = ("the device was named as it is, so the whole model went to that device. "
+                  + ("The number the environment named did not decide where the modules went." if cap else
+                     "Nothing was inferred here, so no cap was read for this load."))
+    return {"device": device, "max_memory": cap,
+            "cap_enforced_by_the_device_map": bool(loaded and cap and inferred), "reason": reason}
+
+
+def load_artifact_model(source: Path | str, *, device: str, dtype: torch.dtype = BF16,
+                        max_memory: dict[Any, Any] | None = None) -> tuple[Any, dict[Any, Any] | None]:
+    """Load a saved artifact as it stands, under the cap this load can be read under (issue #83).
+
+    The artifact is only read when it is whole (issue #26). A run that reads the base under a cap and the saved
+    artifact through `from_pretrained` without one puts the second model by the loader's own assignment, so the
+    same run measures under two budgets depending on whether `--save` was used (issue #83). bf16 stays bf16: the
+    cap moves modules off the card, it does not quantize them (docs/proposal.md 3.2 [1]).
+
+    The cap decides where modules go only when the device map is inferred. A device named as it is puts the whole
+    model there, and the caller has to record that the number did not constrain this load (`cap_record`, issue #83
+    PR #117 review round 1).
+
+    Returns the model and the cap it was given, so the caller can record the number the load used instead of the
+    number the environment asked for.
+    """
+    artifact = Path(source)
+    msg = check_message(artifact)
+    if msg:
+        raise RuntimeError(msg + " (issue #26)")
+    cap = max_memory if max_memory is not None else max_memory_for_load()
+    kwargs: dict[str, Any] = {"device_map": device, "dtype": dtype}
+    if cap:
+        kwargs["max_memory"] = cap
+    model = AutoModelForCausalLM.from_pretrained(str(artifact), **kwargs)
+    model.eval()
+    return model, cap
+
+
 def load_model_and_tokenizer(
     source: str,
     revision: str | None = None,
     *,
     dtype: torch.dtype = BF16,
     device: str = "cuda" if torch.cuda.is_available() else "cpu",
+    max_memory: dict[Any, Any] | None = None,
 ):
     """Load the model in BF16 (never quantized: we must not evaluate the quantizer)."""
     # A local artifact is only read when it is whole: a half-written directory fails here as the
@@ -137,18 +237,9 @@ def load_model_and_tokenizer(
             raise RuntimeError(msg + " (issue #26)")
     tokenizer = AutoTokenizer.from_pretrained(source, revision=revision)
     kwargs: dict[str, Any] = {"device_map": device}
-    if os.environ.get("ABULATOR_MAX_MEMORY"):
-        parsed = {int(k) if str(k).isdigit() else k: v for k, v in json.loads(os.environ["ABULATOR_MAX_MEMORY"]).items()}
-        if torch.cuda.is_available():
-            # max_memory is not capped by the VRAM actually free: a second model
-            # load on one card over-commits it. Cap the GPU budget to what is
-            # left, leaving headroom for activations.
-            free, total = torch.cuda.mem_get_info()
-            headroom = total // 20
-            for k, v in list(parsed.items()):
-                if isinstance(k, int):
-                    parsed[k] = min(_memory_bytes(v), free - headroom)
-        kwargs["max_memory"] = parsed
+    cap = max_memory if max_memory is not None else max_memory_for_load()
+    if cap:
+        kwargs["max_memory"] = cap
     model = AutoModelForCausalLM.from_pretrained(
         source, revision=revision, dtype=dtype, **kwargs
     )
