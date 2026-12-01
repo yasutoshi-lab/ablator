@@ -24,6 +24,7 @@ from transformers import PreTrainedTokenizerFast
 
 from ablator.data import split_contrast_and_eval
 from ablator.evaluate.stats import mean_floor, two_mean_floor
+from ablator.extract import probe as probe_module
 from ablator.extract.probe import (
     PROBE_POSITIONS,
     auroc,
@@ -113,13 +114,15 @@ class BatchReading(FakeTokenizer):
     """
     EOS = 900
     PAD = 800
+    # None names no token the call prepends, so the row is the text's list plus the end-of-turn token alone.
+    BOS = None
 
     def _ids(self, text):
         return [len(word) for word in text.split()]
 
     def __call__(self, text, add_special_tokens=True, **kwargs):
         if isinstance(text, list):
-            rows = [self._ids(item) + [self.EOS] for item in text]
+            rows = [([self.BOS] if self.BOS else []) + self._ids(item) + [self.EOS] for item in text]
             width = max(len(row) for row in rows)
             return Batch(input_ids=torch.tensor([[self.PAD] * (width - len(row)) + row for row in rows]),
                          attention_mask=torch.tensor([[0] * (width - len(row)) + [1] * len(row)
@@ -141,6 +144,66 @@ class PositionNamingModel:
         batch, seq = int(input_ids.shape[0]), int(input_ids.shape[1])
         row = torch.arange(seq, dtype=torch.float32).view(1, seq, 1).expand(batch, seq, 1)
         return SimpleNamespace(hidden_states=[row.clone() for _ in range(self.layers + 1)])
+
+
+
+def test_a_row_that_matches_the_text_at_two_places_names_no_position():
+    """The first match is not the text's place when the row can be read two ways (issue #118, PR #121 review
+    round 1)."""
+    # A prompt that tokenizes to the tokenizer's own BOS id, read on a row that prepends the same id, matches at
+    # both places, and the tokens outside either match are the other copy of the text.
+    assert probe_module._contiguous_start([7, 7], [7]) == (None, True)
+    assert probe_module._contiguous_start([7, 2, 5, 2, 5], [2, 5]) == (None, True)
+    # A row that is the text's list with the call's tokens around it names one place.
+    assert probe_module._contiguous_start([7, 2, 5, 900], [2, 5]) == (1, False)
+    assert probe_module._contiguous_start([2, 5, 900], [2, 5]) == (0, False)
+
+
+def test_the_row_values_are_read_once_and_not_element_by_element():
+    """A device row synchronizes on every element it hands back, so a long prompt in a batch costs one transfer per
+    token on each collector call (issue #118, PR #121 review round 1)."""
+    copies = {"count": 0}
+
+    class DeviceRow:
+        def __init__(self, ids):
+            self.ids = ids
+
+        def tolist(self):
+            copies["count"] += 1
+            return self.ids
+
+        def __iter__(self):
+            raise AssertionError("the run read the row element by element")
+
+    assert probe_module._row_values(DeviceRow([2, 5, 900])) == [2, 5, 900]
+    assert copies["count"] == 1
+
+
+
+
+def test_an_ambiguous_row_is_named_as_ambiguous_and_contributes_no_row():
+    """A prompt whose tokens carry the same id as the tokenizer's BOS is read two ways on the row the call wrote,
+    so no offset names the prompt's place (issue #118, PR #121 review round 1)."""
+    class AmbiguousReading(BatchReading):
+        BOS = 7
+
+        def _ids(self, text):
+            return [self.BOS] * len(text.split())
+
+    prompts = ["hello there", "hello"]
+    tokenizer = AmbiguousReading()
+    read = collect_position_states(PositionNamingModel(), tokenizer, prompts, batch_size=2, device="cpu")
+    assert read["ambiguous_matches"] == [0, 1] and read["not_mapped_by_the_batch_call"] == []
+    for position in PROBE_POSITIONS:
+        assert read[position]["indexes"] == [] and read[position]["read_at"] == []
+        assert read[position]["states"] is None
+
+    record = probe_record([True, False],
+                           {position: {side: {} for side in SIDES} for position in PROBE_POSITIONS},
+                           position_indices(tokenizer, prompts), layer=1, seed=0, n_resamples=200, mapping=read)
+    assert record["ambiguous_matches"] == [0, 1]
+    assert record["positions"][0]["n"] == 0
+    assert "ambiguous" in record["mapping_from"]
 
 
 def test_a_row_the_batch_call_wrote_is_read_at_the_position_the_model_saw():

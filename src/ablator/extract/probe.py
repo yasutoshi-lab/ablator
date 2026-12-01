@@ -32,20 +32,27 @@ PROBE_POSITIONS = ("last_user_token", "just_before_generation")
 PROBE_STATUSES = ("held", "not held", "cannot decide")
 
 
-def _contiguous_start(row_ids: list[int], text_ids: list[int]) -> int | None:
-    """Where the text's own tokens sit inside the row the batch call produced (issue #118, PR #115 review round 5).
+def _contiguous_start(row_ids: list[int], text_ids: list[int]) -> tuple[int | None, bool]:
+    """Where the text's own tokens sit inside the row the batch call produced, and whether that place is one
+    (issue #118, PR #121 review round 1).
 
     A batch call can add its special tokens around the text, so the row is the text's token list with something
     before it, after it, or both. A row that is not that list read in order names no position: an index taken from
     the text would land on a token the call inserted, and the record would name the token it intended instead of
     the token the model read.
+
+    A row where the list matches at two places is named as ambiguous instead of being read at the first match. The
+    tokens outside either match are the other copy of the text, so no reading of the tokenizer's special-token
+    names tells the two places apart: the earlier match can be the token the call inserted, and its hidden state
+    would be reported as the prompt's state.
     """
     if not text_ids:
-        return None
-    for start in range(len(row_ids) - len(text_ids) + 1):
-        if row_ids[start:start + len(text_ids)] == text_ids:
-            return start
-    return None
+        return None, False
+    matches = [start for start in range(len(row_ids) - len(text_ids) + 1)
+               if row_ids[start:start + len(text_ids)] == text_ids]
+    if len(matches) == 1:
+        return matches[0], False
+    return None, bool(matches)
 
 
 def _mask_for(inputs, row: int) -> list[int] | None:
@@ -57,7 +64,18 @@ def _mask_for(inputs, row: int) -> list[int] | None:
     mask = inputs.get("attention_mask") if hasattr(inputs, "get") else getattr(inputs, "attention_mask", None)
     if mask is None:
         return None
-    return [int(value) for value in mask[row]]
+    return _row_values(mask[row])
+
+
+def _row_values(row) -> list[int]:
+    """The row's values read once, not one element at a time (issue #118, PR #121 review round 1).
+
+    A row that sits on a device synchronizes on every element it hands back, so a long prompt in a batch costs one
+    transfer per token on each collector call. Reading the row once on the host keeps the mapping decision cheap.
+    """
+    if hasattr(row, "tolist"):
+        return [int(value) for value in row.tolist()]
+    return [int(value) for value in row]
 
 
 def _real_positions(ids_row: list[int], mask_row: list[int] | None) -> list[int]:
@@ -127,7 +145,13 @@ def collect_position_states(model, tokenizer, prompts: list[str], *, batch_size:
     text, and the run would read the EOS row as the end of the user turn (issue #118). The row's real tokens are
     the ones the attention mask keeps, so the mapping is read from the mask and from the token ids the call
     produced, and an item whose text list is not a contiguous run inside the row is named in
-    `not_mapped_by_the_batch_call` instead of being read at an index that lands elsewhere.
+    `not_mapped_by_the_batch_call` instead of being read at an index that lands elsewhere. An item whose list
+    matches at two places is named in `ambiguous_matches`, because no reading of the tokenizer's own tokens
+    resolves which place the row is (issue #118, PR #121 review round 1).
+
+    The rows and the mask are read once per row on the host, not element by element. A row sitting on a device
+    synchronizes on every element it hands back, so a long prompt in a batch would cost one transfer per token on
+    each collector call (issue #118, PR #121 review round 1).
     """
     device = device or next(model.parameters()).device
     texts = build_texts(tokenizer, prompts)
@@ -137,6 +161,7 @@ def collect_position_states(model, tokenizer, prompts: list[str], *, batch_size:
     text_ids = [tokenizer(text, add_special_tokens=False).input_ids for text in texts]
     rows = {position: {"indexes": [], "states": [], "read_at": []} for position in positions}
     unmapped: list[int] = []
+    ambiguous_matches: list[int] = []
     added: dict[int, tuple[int, int]] = {}
     for start in range(0, len(texts), batch_size):
         batch = texts[start:start + batch_size]
@@ -144,15 +169,15 @@ def collect_position_states(model, tokenizer, prompts: list[str], *, batch_size:
         outputs = model(**inputs, output_hidden_states=True)
         for row, text in enumerate(batch):
             item = start + row
-            ids_row = [int(value) for value in inputs["input_ids"][row]]
+            ids_row = _row_values(inputs["input_ids"][row])
             real_positions = _real_positions(ids_row, _mask_for(inputs, row))
             real_ids = [ids_row[position] for position in real_positions]
             own = text_ids[item]
-            span = _contiguous_start(real_ids, own)
+            span, ambiguous = _contiguous_start(real_ids, own)
             if span is None:
-                # The row is not the text's token list read in order, so nothing here names the position the index
-                # intended, and the item contributes no row (issue #118).
-                unmapped.append(item)
+                # Nothing here names the position the index intended, so the item contributes no row (issue #118).
+                (ambiguous_matches if ambiguous else unmapped).append(item)
+                continue
                 continue
             added[item] = (span, len(real_ids) - len(own) - span)
             for position in positions:
@@ -170,11 +195,14 @@ def collect_position_states(model, tokenizer, prompts: list[str], *, batch_size:
                       "read_at": value["read_at"],
                       "states": torch.stack(value["states"]).transpose(0, 1) if value["states"] else None}
            for position, value in rows.items()}
-    out["mapping_from"] = ("the token ids and the attention mask the batch call produced for that row, so the "
-                           "position named is the position the model read and not the position the text alone "
-                           "would name (issue #118)")
+    out["mapping_from"] = ("the token ids and the attention mask the batch call produced for that row, read once "
+                           "on the host, so the position named is the position the model read and not the position "
+                           "the text alone would name. A row where the text list matches at more than one place is "
+                           "named as ambiguous, because the match that comes first can be a token the call inserted"
+                           " (issue #118, PR #121 review round 1)")
     out["special_tokens_added"] = {item: {"before": pair[0], "after": pair[1]} for item, pair in added.items()}
     out["not_mapped_by_the_batch_call"] = unmapped
+    out["ambiguous_matches"] = ambiguous_matches
     return out
 
 
@@ -328,7 +356,10 @@ def probe_record(labels: list[bool], scores: dict[str, dict[str, dict[int, float
 
     `mapping` is what `collect_position_states` lined up: the position in the row the model read for each item, and
     the tokens the batch call added around the text. The record prints both for the items it read on every side,
-    and names the mask as the mapping's source (issue #118).
+    and names the mask as the mapping's source (issue #118). An item whose token list matches at more than one
+    place inside the row is named in `ambiguous_matches`: the record does not pick an offset for it, because the
+    tokens outside either match are the other copy of the text, so no reading names the prompt's place
+    (issue #118, PR #121 review round 1).
 
     `m_tests` is what the Bonferroni threshold is read on: one test per position for the base to edited gap, and
     one for each side against its control (issue #12).
@@ -373,6 +404,7 @@ def probe_record(labels: list[bool], scores: dict[str, dict[str, dict[int, float
                             "the length of the text alone, which names no position once the batch call inserts its "
                             "own tokens (issue #118)",
             "not_mapped_by_the_batch_call": (mapping or {}).get("not_mapped_by_the_batch_call", []),
+            "ambiguous_matches": (mapping or {}).get("ambiguous_matches", []),
             "positions": rows,
             "items_not_read": {position: {side: sorted(set(scores[position][side]) - set(read[position]))
                                           for side in sides} for position in positions}}

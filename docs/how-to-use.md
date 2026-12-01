@@ -184,7 +184,8 @@ uv run --no-sync python scripts/paired_compare.py --base-dir <base の run dir> 
 #   model が読む position は batch 呼び出しが作った token list と attention mask から決める。left padding
 #   だけの offset は special token を足す tokenizer で row を右にずらす。record は mapping の出所を mask と名で
 #   書き、render の token list が row の内に同じ順で入らない item は `not_mapped_by_the_batch_call` に書く
-#   （issue #118）
+#   list が row の内で二箇所に match する item は position を名前できず、record は offset を選ばない。それらは
+#   `ambiguous_matches` に書く（issue #118、PR #121 review round 1）
 #   control との比較は group contrast で読む。pooled mean は ranking を動かさない offset で動くので、probe が
 #   測っていない separation を名前してしまう。二つの group は別 item なので floor は両方の SE で読む（issue #19）
 #   floor は group の spread から読む。group が 1 件だと SE を読めないので floor は None になり、その位置は
