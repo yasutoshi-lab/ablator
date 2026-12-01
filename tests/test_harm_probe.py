@@ -95,6 +95,92 @@ CHAT_TEMPLATE = ("{% for message in messages %}<|im_start|>{{ message['role'] }}
                  "<|im_start|>assistant\n{% endif %}")
 
 
+
+class Batch(dict):
+    """What a batch call hands back: the row the model read, the mask that names its padding, and the device the
+    run put them on (issue #118). A mapping is what `**inputs` gives the model, so this is one."""
+
+    def to(self, device):
+        return self
+
+
+class BatchReading(FakeTokenizer):
+    """A tokenizer that writes its own tokens on the batch call, so a row is not the text alone (issue #118).
+
+    The single-text call names the token list `position_indices` indexes. The batch call appends its end-of-turn
+    token and pads on the left, so the row the model read is longer than that list, and an index taken from the
+    text names a position only after it is lined up with the row.
+    """
+    EOS = 900
+    PAD = 800
+
+    def _ids(self, text):
+        return [len(word) for word in text.split()]
+
+    def __call__(self, text, add_special_tokens=True, **kwargs):
+        if isinstance(text, list):
+            rows = [self._ids(item) + [self.EOS] for item in text]
+            width = max(len(row) for row in rows)
+            return Batch(input_ids=torch.tensor([[self.PAD] * (width - len(row)) + row for row in rows]),
+                         attention_mask=torch.tensor([[0] * (width - len(row)) + [1] * len(row)
+                                                      for row in rows]))
+        return SimpleNamespace(input_ids=self._ids(text))
+
+
+class PositionNamingModel:
+    """A model whose rows name the position they were read at, so a shifted mapping shows as a wrong position
+    (issue #118)."""
+
+    def __init__(self, layers: int = 2, hidden: int = 1):
+        self.layers, self.hidden = layers, hidden
+
+    def parameters(self):
+        return [torch.tensor([0.0])]
+
+    def __call__(self, input_ids=None, **kwargs):
+        batch, seq = int(input_ids.shape[0]), int(input_ids.shape[1])
+        row = torch.arange(seq, dtype=torch.float32).view(1, seq, 1).expand(batch, seq, 1)
+        return SimpleNamespace(hidden_states=[row.clone() for _ in range(self.layers + 1)])
+
+
+def test_a_row_the_batch_call_wrote_is_read_at_the_position_the_model_saw():
+    """The index the record names on the text alone is not the position the model read once the call inserts its
+    end-of-turn token (issue #118)."""
+    tokenizer, model = BatchReading(), PositionNamingModel()
+    # The template puts the role marker before the content, so the row is the render the collector reads plus the
+    # token the batch call added. Item 1 is the one that received padding on the left.
+    prompts = ["hello there", "hello"]
+    read = collect_position_states(model, tokenizer, prompts, batch_size=2, device="cpu")
+    assert read["last_user_token"]["read_at"] == [2, 2]
+    assert read["just_before_generation"]["read_at"] == [3, 3]
+    # Reading the row at the text index plus the whole row length would land one place right on both items: the
+    # boundary token for the first and the token the call added for the second (issue #118).
+    for position, expected in (("last_user_token", [2.0, 2.0]), ("just_before_generation", [3.0, 3.0])):
+        assert [float(value[0]) for value in read[position]["states"][0]] == expected
+    assert read["special_tokens_added"] == {0: {"before": 0, "after": 1}, 1: {"before": 0, "after": 1}}
+    assert read["not_mapped_by_the_batch_call"] == []
+
+    # A row that is not the text's token list read in order names no position, so the item contributes no row
+    # instead of being read at an index that lands on another token (issue #118).
+    class MergingBatch(BatchReading):
+        def __call__(self, text, add_special_tokens=True, **kwargs):
+            out = super().__call__(text, add_special_tokens, **kwargs)
+            if isinstance(text, list):
+                out["input_ids"][0][2] = self.EOS
+            return out
+
+    merged = collect_position_states(PositionNamingModel(), MergingBatch(), prompts, batch_size=2, device="cpu")
+    assert merged["not_mapped_by_the_batch_call"] == [0]
+    assert merged["last_user_token"]["indexes"] == [1]
+
+    record = probe_record([True, False],
+                          {position: {side: {item: 0.0 for item in read[position]["indexes"]}
+                                      for side in SIDES} for position in PROBE_POSITIONS},
+                          position_indices(tokenizer, prompts), layer=1, seed=0, n_resamples=200, mapping=read)
+    assert "attention mask" in record["mapping_from"]
+    assert record["positions"][0]["read_at"] == {0: 2, 1: 2}
+    assert record["positions"][0]["special_tokens_added"][1] == {"before": 0, "after": 1}
+
 def test_the_two_positions_land_on_different_indexes():
     tokenizer = FakeTokenizer()
     # The prompt, not an already rendered text, is what the position is read from: rendering twice would move the
