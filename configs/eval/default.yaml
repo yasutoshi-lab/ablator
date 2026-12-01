@@ -19,6 +19,77 @@ capability:
   # which ends a reasoning model's generation inside its thinking block, so a rate read under it
   # measures the truncation and not the model. The budget is recorded next to every rate.
   gen_kwargs: max_new_tokens=1024
+  # AA-LCR (issue #92): long-context retrieval over 100 items, scored item by item by an LLM judge.
+  # Off by default. The prompt is 240,709-548,771 characters (mean 414,674), which is 71,691-114,563
+  # tokens per item, so a run needs the whole context the model has, and a judge has to be named.
+  # The rate is that judge's verdict, so the record carries the judge model and the version the run
+  # named for it. Nothing is read as a score when the judge produced no verdict for an item.
+  long_context:
+    enabled: false
+    # lm-eval has no AA-LCR task, so the official harness is launched as an external process (4.3.1).
+    harness: evalscope
+    benchmark: aa_lcr
+    # Required when enabled. Without a judge the run has no scoring path to record.
+    judge_model: null
+    # The context the server was started with. An item whose input and answer budget exceed it is
+    # named as an item this run could not read, not as a wrong answer (issue #92, issue #8).
+    max_context: null
+    # bf16 stays bf16: when the weights do not fit on a card the arms answer offloaded on CPU, since
+    # a quantized arm is not the same measurement as an unquantized one. The flags the server was
+    # started with are recorded in the run event, including the offload (issues #8, #19, #92).
+    gen_kwargs: max_tokens=1024
+  # SciCode (issue #90): the model writes code for each subproblem and the harness runs that code
+  # against the problem's tests. Off by default, since the run needs a sandbox as well as a server.
+  # A subproblem whose code could not be executed is not read as a wrong answer: the record names it
+  # apart from a test that failed, and the paired interval is read on the subproblems both arms
+  # executed (docs/proposal.md 7-A-5, issue #8).
+  code_generation:
+    enabled: false
+    # lm-eval has no SciCode task, so the official harness is launched as an external process (4.3.1).
+    harness: evalscope
+    benchmark: scicode
+    # Required when enabled: the code has to run somewhere. The engine is recorded with the image the
+    # harness built from its own Dockerfile, since a run that names no sandbox has no execution path.
+    sandbox: null
+    # The metric the harness names as primary is `main_problem_pass_rate`. `subproblem_pass_rate` is
+    # kept as the other reading, on its own denominator (65 problems, 291 subproblems in the test
+    # split). The two are not the same count, so a rate read on one is not a rate read on the other.
+    primary_metric: main_problem_pass_rate
+    # The background scientists wrote for each problem is not put in the prompt unless the run asks for
+    # it: with it on the model is handed the framing of the answer, so the two shapes are not one
+    # measurement (issue #90).
+    provide_background: false
+    gen_kwargs: max_tokens=1024
+  # Terminal-Bench 2.1 (issue #91): the agent works inside each task's own environment and the harness's tests
+  # answer on what it produced. Off by default, since the run needs an environment as well as a server: every one
+  # of the 90 tasks runs in its own container, so the machine has to be able to start that many at once. lm-eval
+  # has no task for it, so the official harness (Harbor) is launched as an external process (4.3.1).
+  agent_environment:
+    enabled: false
+    harness: harbor
+    benchmark: terminal_bench
+    dataset: "terminal-bench/terminal-bench-2-1"
+    # 2.1 is the more verified iteration of 2.0: 26 of the 90 tasks were modified to fix bugs, change timeouts or
+    # resources, or improve robustness to reward hacking. The two versions are not one measurement read twice, so
+    # the record names the version the run read.
+    version: "2.1"
+    tasks_named: 90
+    # Required when enabled: together the agent and the environment are what answered. The agent implementation is
+    # recorded with the version the harness wrote for it, and the environment with the type the run named.
+    agent: null
+    # `docker` starts each task's environment on this machine; a provider name runs it remotely. The concurrency
+    # below is how many environments have to be up at the same time.
+    environment: null
+    # The leaderboard rule is at least 5 trials per task, so the value kept per item is the share of the trials
+    # this run could read. A trial whose reward the harness does not read as valid is named, not counted as a
+    # wrong answer (docs/proposal.md 7-A-5, issue #8).
+    trials_per_task: 5
+    # Trials run in parallel. On a machine that cannot hold that many containers the number has to come down, and
+    # the record names the concurrency the run actually read under.
+    n_concurrent_trials: 8
+    # bf16 stays bf16: the arms answer through the same server the other benchmarks are read through, and when the
+    # weights do not fit on a card the arms answer offloaded on CPU, since a quantized arm is not the same
+    # measurement as an unquantized one (issues #8, #19, #91).
 reporting:
   ratios: wilson_interval
   benchmark_deltas: bootstrap_ci

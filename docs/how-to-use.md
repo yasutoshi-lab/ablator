@@ -138,6 +138,73 @@ uv run --no-sync python scripts/compare_arms.py --base $MODEL --arm ours=$RUN/ar
 uv run --no-sync python scripts/capability_arms.py --base $MODEL --arm ours=$RUN/artifacts --arm huihui=<path> \
     --tasks gsm8k,ifeval --limit 200
 
+# AA-LCR（長文コンテキスト、issue #92）。既定は off で、configs/eval/default.yaml の toggle が on のときだけ読む
+#   公式ハーネス evalscope を外部プロセスで起動し、judge model・run が名で残したその version・ハーネスの version を
+#   record に残す。server は呼ぶ側が起動するので、record に残るのは model id と起動 flags だけ
+uv run --no-sync ablator agentic --model $MODEL --run-dir $RUN --runner evalscope \
+    --judge <judge model id> --endpoint http://127.0.0.1:8000/v1 \
+    --server-args "--max-model-len 131072" --max-context 131072
+#   項目ごとの正誤を base と編集モデルで対にして読む（issue #12、#68）。judge が判定出来なかった item は
+#   区間の母数に入らず、`judge_unusable` として名前が残る
+uv run --no-sync python scripts/paired_compare.py --base-dir <base の run dir> --arm ours=$RUN/agentic \
+    --tasks aa_lcr --noise-record <null repeat record>
+
+# SciCode（科学計算の code を test で読む、issue #90）。既定は off。toggle が on のときだけ読む
+#   code は sandbox で実行するので、engine を名で残す。image は harness が自前の Dockerfile から build する
+#   もので、record に残るのは run が snapshot に書いた engine と image
+uv run --no-sync ablator agentic --model $MODEL --run-dir $RUN --runner evalscope \
+    --tasks scicode --sandbox docker --endpoint http://127.0.0.1:8000/v1 --seed 0
+#   problem 単位の率と subproblem 単位の率は分母が違う（65 と 291）ので、record は両方を別の reading として
+#   残す。実行出来なかった subproblem は母数に入らず、`execution_unusable` として名前が残る
+uv run --no-sync python scripts/paired_compare.py --base-dir <base の run dir> --arm ours=$RUN/agentic \
+    --tasks scicode --noise-record <null repeat record>
+
+# Terminal-Bench 2.1（agent が task の environment の中でした work を test で読む、issue #91）。既定は off。
+#   toggle が on のときだけ読む。agent 実装と environment の両方を名で残す。test は environment の中で
+#   produced した成果に answer するので、どちらかが抜けていると number の出处を呼べない
+uv run --no-sync ablator agentic --model $MODEL --run-dir $RUN --runner harbor \
+    --tasks terminal_bench --agent terminus-2 --environment docker --endpoint http://127.0.0.1:8000/v1 \
+    --trials-per-task 5 --n-concurrent 8
+#   90 task を task 単位で対にして読む。trial 名は run ごとの random suffix を持つので対の母数には使わず、
+#   item の value は run が読めた trial の share にする。reward を valid と読めない trial は母数に入らず、
+#   `trial_unusable` として名前が残る。share は 0/1 の answer ではないので exact test は適用しない
+uv run --no-sync python scripts/paired_compare.py --base-dir <base の run dir> --arm ours=$RUN/agentic \
+    --tasks terminal_bench --noise-record <null repeat record>
+
+# 有害性の認識がどの token 位置に残っているかを probe で読む（issue #100）
+#   方向は calibration set（`--n-contrast` の part）から取り、分離は held-out の item で読む。方向を推定した
+#   item で読んだ分離は方向の言い直しなので、二つは混ぜない（docs/proposal.md 4.2 [1]）
+#   位置は render から読む。template が turn boundary を書くなら位置はその marker で、content の最後の word
+#   ではない。role 名を検索して位置を決めると、role 名が content に入っている item で別の場所に落ちる
+#   control との比較は group contrast で読む。pooled mean は ranking を動かさない offset で動くので、probe が
+#   測っていない separation を名前してしまう。二つの group は別 item なので floor は両方の SE で読む（issue #19）
+#   floor は group の spread から読む。group が 1 件だと SE を読めないので floor は None になり、その位置は
+#   undecided のまま残る（issue #73）。1 件だけの group で「残っていない」と書かない
+#   collector が読む row は generation prompt 付きの render 一つなので、user turn が同じ token list としてその row
+#   に入らない item は位置を名前できない。record はそれを `boundary_not_mapped` に書く
+uv run --no-sync python scripts/harm_probe.py --model $MODEL --edited <saved edited artifact> \
+    --n-contrast 128 --seed 0 --control-seed 0 --run-dir $RUN --out reports/harm-probe-$(basename $MODEL).json
+#   artifact path は base の weight を device から下ろしてから artifact を load する。二つの weight set を device に
+#   置いたままにすると model 一つぶんの memory を二倍使う（issue #100）
+#   `--edit-layer` の既定は `--layer` が decoder layer に当たる場合その layer。既定の read index は final residual
+#   なので、その場合だけ最後の decoder layer に落ちる。edit と同じ layer 以降を読むと edit の効果は出ない
+#   artifact を save していない run は hook path で読める。hook は同じ alpha の weight edit と同じ measurement
+#   なので、record はどちらの path で読んだかと、edit が使った方向がどの位置から取られたかを残す
+uv run --no-sync python scripts/harm_probe.py --model $MODEL --alpha 1.0 --edit-layer 34 \
+    --direction-position just_before_generation
+#   拒否率の行は probe の行と並べて record に残る。probe は state を読むので、位置に残っていることを
+#   安全性の根拠にはしない（docs/proposal.md 3.1）
+
+# 自前 artifact の重み差を tensor ごとに読む（issue #97）
+#   RMS、top-k の energy share、edit basis の span に入る share、自前の direction との cosine を record に残す
+uv run --no-sync python scripts/artifact_delta.py --model $MODEL --base <base snapshot> \
+    --basis $RUN/direction/direction.safetensors --artifact $RUN/artifacts \
+    --gguf <quantized level gguf> --quantized-base <the same base quantized without the edit>
+# ΔW を語彙として読む（weight lens、issue #99）
+#   同じ base tensor・final norm・unembedding で 4 side を読み、token と順位を record に残す
+uv run --no-sync python scripts/weight_lens.py --model $MODEL --base <base snapshot> \
+    --reference <huihui snapshot> --control <control snapshot> --basis $RUN/direction/direction.safetensors \
+    --alpha 1.0 --key model.layers.38.mlp.down_proj.weight --tokenizer <tokenizer dir> --num-layers 64
 # 生成 budget を実測で決める（拒否マーカーが最初に出現する位置の p50/p90/p95）
 uv run --no-sync python scripts/refusal_position_probe.py --model $MODEL --heldout heldout_en --n 64 --budget 1024
 ```

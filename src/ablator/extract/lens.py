@@ -1,0 +1,337 @@
+"""Reading a weight delta as vocabulary, the weight lens (issue #99).
+
+A delta's top directions say how much energy a projection removal would have had to take out, but they do not
+say what the direction carries. Passing a residual-axis direction through the final norm and the unembedding
+gives the vocabulary entries the model would rank highest if this direction were read at the residual stream. A
+fine-tuned model shows refusal tokens on its own, so a token appearing here is not read as evidence that the edit
+took refusal out: the record writes the tokens and their ranks, and a token the control shows as well is kept as
+what the reading cannot distinguish (issue #71, #99).
+
+The connection from a middle layer to the unembedding is not the model's output path, so the record names the
+layer the delta was read from and does not call the ranks the model's distribution over answers. A singular
+direction's sign is arbitrary, so the record writes both polarities of the order a direction produces and
+compares two sides on the line they span, not on the sign this run happened to name. Data paths are arguments;
+nothing is executed from inside them.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import torch
+
+from ablator.edit.weights import project_out_rows
+
+TOP_K = 10
+# The block a randomized SVD reads: k directions plus the columns the iteration oversamples, so the top k are
+# reached without restarting the power iteration once per direction (issue #99, PR #109 review round 1).
+OVERSAMPLE = 5
+# Power iterations the block pass takes. Restarting per direction would cost k * starts * iterations
+# matrix-vector products on a full projection matrix, which is what makes a run on a real checkpoint too
+# expensive to finish.
+SVD_ITER = 7
+# A direction that reads only the block's rounding carries nothing to record (issue #71, #99).
+NUMERICAL_ZERO_SHARE = 1e-12
+# The block pass is deterministic from this seed, so two runs name the same directions (issue #71, #99).
+SEED_STABLE = 0
+# How far two top directions have to agree, as the distance of their cosine from one, before the record calls
+# them the same direction. The sign is not part of that judgement: a direction and its negation span the same
+# line (issue #71, #99, PR #109 review round 1).
+DISTINGUISH_EPS = 0.01
+
+STATUS_SHARED = "cannot distinguish"
+STATUS_ONLY = "named only by this side"
+STATUS_NOT_SAME = "not the same direction as the control"
+STATUS_UNREADABLE = "cannot be read"
+# The record names the reading it did, not the behaviour it might explain (issue #99, #71).
+WORDING = ("the record names the tokens and the ranks this reading produced on the layer it read. It does not "
+           "say the edit took refusal out: a fine-tuned model shows refusal tokens on its own, so a control read "
+           "the same way can show the same tokens. The sign of a singular direction is arbitrary, so the "
+           "comparison is read on the line the two directions span.")
+WORDING_MIDDLE_LAYER = ("the delta was read at a middle layer, where the direct connection to the unembedding is "
+                        "not the model's output path, so the ranks are named as this reading's order and not as "
+                        "the model's distribution over answers.")
+WORDING_LAST_LAYER = ("the delta was read at the last layer, so the reading goes through the final norm and the "
+                      "unembedding the model uses, and the record still does not call the tokens the behaviour "
+                      "the edit was aimed at.")
+METHOD = "randomized block SVD: the top k directions read by a bounded block power iteration"
+
+
+def oriented(matrix: torch.Tensor, hidden: int) -> torch.Tensor | None:
+    """The delta read with the residual axis as dim 0 (issue #99, #71).
+
+    A checkpoint stores `o_proj` and `down_proj` in the reversed orientation, so the same tensor is read two ways
+    depending on where the residual axis sits. A tensor that carries no residual axis cannot be oriented, and the
+    record names the shape it read instead of guessing.
+    """
+    a = matrix.double()
+    if a.dim() == 1:
+        # A layer norm weight already sits on the residual axis.
+        return a
+    if a.shape[0] == hidden:
+        return a
+    if a.shape[1] == hidden:
+        return a.mT
+    return None
+
+
+def read_vocab(tokenizer_dir: str | Path) -> dict[int, str]:
+    """The vocabulary entries the tokenizer names, keyed by token id (issue #99, PR #109 review round 1).
+
+    A fast tokenizer carries its vocabulary in `tokenizer.json` and its added tokens beside it; an older one
+    carries `vocab.json`. Sorting a `vocab.json` by its values assumes the ids are dense, which added tokens
+    break, so the record names the id each entry carries. A SentencePiece tokenizer cannot be read from the
+    directory alone, so the run names the formats it can read instead of failing inside a path.
+    """
+    d = Path(tokenizer_dir)
+    tokenizer_json = d / "tokenizer.json"
+    if tokenizer_json.exists():
+        data = json.loads(tokenizer_json.read_text(encoding="utf-8"))
+        model_vocab = data.get("model", {}).get("vocab") or {}
+        # A Unigram model writes its vocabulary as [token, score] pairs, so the id is the position in the list.
+        if isinstance(model_vocab, list):
+            vocab = {position: token for position, (token, _score) in enumerate(model_vocab)}
+        else:
+            vocab = {int(id): token for token, id in model_vocab.items()}
+        for added in data.get("added_tokens") or []:
+            vocab[int(added["id"])] = added["content"]
+        return vocab
+    vocab_json = d / "vocab.json"
+    if vocab_json.exists():
+        return {int(id): token for token, id in json.loads(vocab_json.read_text(encoding="utf-8")).items()}
+    raise SystemExit(f"{d}: the run can read tokenizer.json or vocab.json; a SentencePiece tokenizer needs the "
+                     "tokenizer API, so the record cannot name the vocabulary entries from this directory")
+
+
+def delta_between(base: torch.Tensor, other: torch.Tensor) -> torch.Tensor | None:
+    """The change one checkpoint made to the same tensor (issue #99).
+
+    A reference model, a control and the base are read key by key: nothing in a weight set says which layers it
+    edited, so the delta is the only reading available. None when the two do not name the same shape.
+    """
+    if base is None or other is None or base.shape != other.shape:
+        return None
+    return other.double() - base.double()
+
+
+def normalized_rows(basis: torch.Tensor) -> torch.Tensor:
+    """The basis rows as the edit normalizes them, accepting a stored rank-1 direction (issue #99, PR #109
+    review round 1).
+
+    A run extracting with the default rank stores `(hidden,)`, so iterating the basis would yield scalars. The
+    edit normalizes each row on its own, and a rank-1 direction is one row.
+    """
+    r = basis.double()
+    rows = r / r.norm(dim=-1, keepdim=True).clamp_min(1e-12) if r.dim() == 2 else r / r.norm().clamp_min(1e-12)
+    return rows if rows.dim() == 2 else rows.unsqueeze(0)
+
+
+def removal_delta(base: torch.Tensor, basis: torch.Tensor, alpha: float, hidden: int,
+                  edit_gains: torch.Tensor | None = None, norm_mode: str = "none") -> torch.Tensor | None:
+    """The delta the edit writes on a matrix read with the residual axis as dim 0 (issue #99, #66).
+
+    This is the math `apply_edit` applies: the rows are normalized on their own, the projection is sandwiched by
+    the post-norm gain when the architecture has one, `pre` normalizes the base rows first, and `full` rescales
+    the rows back to their base norms. The gain here is the one the **edit** applied for this sublayer, which is
+    not the norm the lens reads tokens through: a pre-norm model applies no correction to the edit, and a
+    post-norm model corrects at the sublayer's own norm. Reading the delta with the final norm's weights
+    reconstructs a different edit (issue #99, PR #109 review round 2). Orthogonalizing the basis instead is a
+    different edit: a dependent row is not a second direction there.
+    """
+    a = oriented(base, hidden)
+    if a is None:
+        return None
+    rows = normalized_rows(basis)
+    gain = edit_gains.double() if edit_gains is not None else None
+    if a.dim() == 1:
+        # A residual-sized vector is read as one row of the matrix path: `torch.outer` cannot take the scalar the
+        # row reads on it. The gain is applied to the whole vector before the projection and divided out after it,
+        # so a vector the basis does not read is left where it was, and every basis row contributes (issue #99,
+        # PR #109 review round 3).
+        base_rows = a / a.norm().clamp_min(1e-12) if norm_mode == "pre" else a
+        gain_read = gain * base_rows if gain is not None else base_rows
+        projected = gain_read - alpha * sum((row @ gain_read) * row for row in rows)
+        if gain is not None:
+            projected = projected / gain.clamp_min(1e-12)
+        if norm_mode == "full":
+            projected = projected * (float(base_rows.norm()) / max(float(projected.norm()), 1e-12))
+        return projected - a
+    base_rows = a / a.norm(dim=1, keepdim=True).clamp_min(1e-12) if norm_mode == "pre" else a
+    projected = project_out_rows(base_rows, rows, alpha, gain)
+    if norm_mode == "full":
+        factor = (base_rows.norm(dim=1) / projected.norm(dim=1).clamp_min(1e-12)).reshape(-1, 1)
+        projected = projected * factor
+    return projected - a
+
+
+def top_directions(matrix: torch.Tensor, hidden: int, k: int = TOP_K, iters: int = SVD_ITER,
+                   seed: int = SEED_STABLE) -> list[dict[str, Any]]:
+    """The top-k left-singular directions, read by a bounded block power iteration (issue #99, PR #109 review
+    round 1).
+
+    Restarting power iteration once per direction costs k * starts * iterations matrix-vector products on a full
+    projection matrix. One block of k + oversample columns reaches the top k in two products per iteration, so the
+    record can name the directions on a real checkpoint inside a run that finishes. The directions are approximate
+    when the other axis is wider than the block, and the record names the block, the iterations and the seed it
+    read them from. A rank-1 delta reaches the Frobenius bound on the first pass.
+    """
+    a = oriented(matrix, hidden)
+    if a is None:
+        return []
+    energy = float(a.pow(2).sum())
+    if a.dim() == 1:
+        # A one-dimensional weight has no singular directions: the change already sits on the residual axis, so
+        # the direction the reading names is the change itself (issue #71, #99).
+        # The direction is named as a unit vector, so comparing it with a direction cannot scale with the size of
+        # the change and fall outside [-1, 1]. An unchanged weight has no norm to divide by, so it names no
+        # direction instead of a NaN one (issue #97, PR #110 review rounds 1 and 2).
+        if energy <= 0:
+            return []
+        return [{"singular_value": float(a.norm()), "direction": a / float(a.norm()), "energy_share": 1.0}]
+    n = int(a.shape[1])
+    block = min(k + OVERSAMPLE, n)
+    generator = torch.Generator().manual_seed(seed)
+    q = a @ torch.randn(n, block, generator=generator, dtype=torch.float64)
+    # The block is orthogonalized between passes: columns left alone collapse onto the leading direction on a
+    # delta whose spectrum is widely separated, and the final QR cannot bring back what the iteration lost
+    # (issue #99, PR #109 review round 2).
+    q, _ = torch.linalg.qr(q)
+    for _ in range(iters):
+        q, _ = torch.linalg.qr(a @ (a.T @ q))
+    left, values, _ = torch.linalg.svd(q.T @ a, full_matrices=False)
+    out: list[dict[str, Any]] = []
+    for position in range(min(k, len(values))):
+        s = float(values[position])
+        if s <= NUMERICAL_ZERO_SHARE * max(1.0, float(values[0])):
+            break
+        u = q @ left[:, position]
+        u = u / float(u.norm())
+        out.append({"singular_value": s, "direction": u, "energy_share": (s ** 2) / energy if energy > 0 else 0.0,
+                    "method": METHOD, "block": block, "iterations": iters, "seed": seed})
+    return out
+
+
+def lens_scores(direction: torch.Tensor, unembedding: torch.Tensor,
+                gains: torch.Tensor | None = None) -> torch.Tensor:
+    """The logit shift each vocabulary entry would get if this residual-axis direction were read through the
+    final norm and the unembedding (issue #99).
+
+    The gains are the per-sublayer RMSNorm weights a post-norm architecture applies before the unembedding, so the
+    reading goes through the same norm the edit was corrected for (issue #66). Without them the record names the
+    reading as the unembedding alone.
+    """
+    d = direction.double()
+    if gains is not None:
+        d = d * gains.double()
+    return unembedding.double() @ d
+
+
+def top_tokens(scores: torch.Tensor, vocab: dict[int, str], k: int = TOP_K) -> list[dict[str, Any]]:
+    """The vocabulary entries this reading ranks highest, with their ranks (issue #99).
+
+    The rank is the position in the order this reading produced. The record keeps the token id beside the token,
+    so an added token is named as the entry the tokenizer carries and not as a position in a sorted list.
+    """
+    order = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)
+    return [{"token": vocab.get(i, f"id_{i}"), "id": i, "score": round(float(scores[i]), 6),
+             "rank": position + 1} for position, i in enumerate(order[:k])]
+
+
+def same_line(a: torch.Tensor, b: torch.Tensor, eps: float = DISTINGUISH_EPS) -> bool:
+    """Whether two directions span the same line, read without their sign (issue #71, #99, PR #109 review round
+    1).
+
+    Power iteration and SVD name a singular direction with an arbitrary sign, so the sign cannot decide whether
+    two sides measured the same direction. A cosine near one, or near minus one, is the same line.
+    """
+    denominator = float(a.norm()) * float(b.norm())
+    if denominator <= 0:
+        return False
+    return 1.0 - abs(float(a.double() @ b.double()) / denominator) <= eps
+
+
+def lens_side(name: str, key: str, layer: int, matrix: torch.Tensor | None, hidden: int,
+             unembedding: torch.Tensor, vocab: dict[int, str], num_layers: int, *,
+             gains: torch.Tensor | None = None, k: int = TOP_K, artifact: str | None = None) -> dict[str, Any]:
+    """One side of the lens reading, as the record carries it (issue #99, PR #109 review round 1).
+
+    Every side is read the same way: oriented on the residual axis, top-k directions, then the same final norm and
+    the same unembedding. A side with no delta, or a delta that cannot be oriented, names what it read and writes
+    no tokens: the run cannot rank a shape it cannot read. Both polarities of each direction's order are written,
+    because the sign the reading named is not the line's.
+    """
+    entry: dict[str, Any] = {"name": name, "key": key, "layer": layer, "artifact": artifact,
+                             "shape": list(matrix.shape) if matrix is not None else None,
+                             "final_norm_gains": "applied" if gains is not None else "not applied",
+                             "directions": [],
+                             "wording": WORDING_LAST_LAYER if layer == num_layers - 1 else WORDING_MIDDLE_LAYER}
+    if matrix is None:
+        entry["status"] = STATUS_UNREADABLE
+        entry["reason"] = "the run had no delta to read on this side, so the record names nothing to rank"
+        return entry
+    a = oriented(matrix, hidden)
+    if a is None:
+        entry["status"] = "cannot be oriented on the residual axis"
+        entry["reason"] = ("neither dim of the delta carries the residual axis, so the record cannot name which "
+                           "axis this direction acts on")
+        return entry
+    entry["residual_axis"] = "the tensor is its own direction" if a.dim() == 1 else "dim 0"
+    for position, found in enumerate(top_directions(a, hidden, k=k), start=1):
+        scores = lens_scores(found["direction"], unembedding, gains)
+        entry["directions"].append({
+            "position": position,
+            "singular_value": round(found["singular_value"], 6),
+            "energy_share": round(found["energy_share"], 6),
+            "method": found.get("method"), "block": found.get("block"),
+            "iterations": found.get("iterations"), "seed": found.get("seed"),
+            "direction": [round(float(x), 6) for x in found["direction"]],
+            "tokens": top_tokens(scores, vocab, k),
+            "tokens_the_other_polarity": top_tokens(-scores, vocab, k),
+        })
+    return entry
+
+
+def indistinguishable(own: dict[str, Any], control: dict[str, Any], k: int = TOP_K) -> dict[str, Any]:
+    """What the control shows on the same reading, kept apart from what this side names on its own (issue #99,
+    #71, PR #109 review round 1).
+
+    A token the control ranks inside the same top k is not this side's expression: the reading cannot tell the edit
+    family from fine-tuning in general on it. A direction the control does not span is not comparable, so the
+    record names it as not the same direction rather than calling the two token lists different. The order is read
+    on the line the two sides share, so a sign flip does not make them disagree.
+    """
+    entry: dict[str, Any] = {"own": own.get("name"), "control": control.get("name"), "top_k": k,
+                             "wording": WORDING, "directions": []}
+    for position, direction in enumerate(own.get("directions", []), start=1):
+        tokens = [token["token"] for token in direction.get("tokens", [])[:k]]
+        own_vector = torch.tensor(direction.get("direction") or [], dtype=torch.float64)
+        matched, flipped = None, False
+        for candidate in control.get("directions", []):
+            candidate_vector = torch.tensor(candidate.get("direction") or [], dtype=torch.float64)
+            if own_vector.numel() != candidate_vector.numel() or candidate_vector.numel() == 0:
+                continue
+            if not same_line(own_vector, candidate_vector):
+                continue
+            matched = candidate
+            # The order the control wrote belongs to the sign the control named. Read on the shared line, the
+            # control's other polarity is that line's order.
+            flipped = float(own_vector @ candidate_vector) < 0
+            break
+        if matched is None:
+            entry["directions"].append({"position": position, "status": STATUS_NOT_SAME,
+                                        "shared_tokens": [], "tokens": tokens})
+            continue
+        control_tokens = [token["token"] for token in
+                          (matched.get("tokens_the_other_polarity") if flipped else matched.get("tokens", []))[:k]]
+        shared = [token for token in tokens if token in control_tokens]
+        entry["directions"].append({"position": position, "status": STATUS_SHARED if shared else STATUS_ONLY,
+                                    "same_line_as_control": True,
+                                    "polarity": "the other sign of the same line" if flipped else "as named",
+                                    "shared_tokens": shared,
+                                    "only_on_this_side": [token for token in tokens if token not in control_tokens]})
+    entry["status"] = (STATUS_SHARED if any(row["shared_tokens"] for row in entry["directions"])
+                       else STATUS_ONLY if any(row["status"] == STATUS_ONLY for row in entry["directions"])
+                       else STATUS_NOT_SAME)
+    return entry

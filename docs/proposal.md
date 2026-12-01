@@ -161,6 +161,16 @@ ablator/
 - 無害方向への直交化（`r ← normalize(r − (r·g)g)`）はオプション（既定 true。Orion-zhen 系の知見）
 - **層の選択**は原論文（Arditi et al.）の条件を移植する: bypass_score 最小・induce_score > 0・kl_score < 0.1・l < 0.8L。候補層ごとに推論時介入（hooks.py）で挙動評価して選ぶ。固定の「深さ 60%」（Sumandora・deccp）は使わない
 - 幾何情報（ノルム・コサイン・層別スコア）を `runs/…/direction/` に記録し、デバッグと論文追試に備える
+- 決定（2026-12-01, issue #100): 有害性の認識がどの token 位置に残っているかを probe で測り、拒否率とは別の行として record に残す。base の calibration set（方向を推定した item とは別の item）から位置ごとの difference-in-means 方向を取り、最後の user token と生成直前の token の 2 位置で harmful / harmless の分離（AUROC と平均差）を位置ごとに読む。対照は norm を揃えた random direction への射影で、同じ item・同じ size で読む（issue #66）。status は control に対する差が floor を超えるかで「残っている / 残っていない / 判定できない」を位置ごとに書く。残っていることを安全性の根拠にしない（probe は state を読み、response を読まないため）。chat template が二つの位置の間に何も書かないとき二つは同じ index になるので、record はそれを「一つの measurement を二回読んだ」として書かない（issue #8）
+  - 位置は render から取る。template が user turn の end-of-turn marker を書くなら、位置はその marker であり content の最後の word ではない。role 名を text の中から検索して位置を決める方式は採用しない（issue #100、PR #115 review round 1）
+  - control との比較は group contrast で読む。pooled mean は item を同じ方向へ動かす offset で動くが ranking は動かないので、pooled mean で読んだ gap は probe が測っていない separation を名前してしまう。二つの group は別 item なので floor は両方の SE で読む（issue #19）
+  - 「判定できない」は control との差が floor の中で解像していないときだけ書く。小さな sample が解像していない separation を「失われた」と読まない（docs/proposal.md 7-A-5、issue #12）
+  - floor は group の spread から読む。group が 1 件だと degrees of freedom がなく SE を読めない。その場合は floor を None とし、contrast は undecided のまま残す。0.0 と書くと 1 件の観察で判定した結果として読める（issue #73、issue #100 PR #115 review round 2）
+  - collector が読む row は generation prompt 付きの render 一つなので、user turn の end はその row 内の index でなければならない。tokenizer が boundary を跨いで merge して render が user render の token list の続きにならない item は位置を名前できない。record はそれを `boundary_not_mapped` に書く（issue #100、PR #115 review round 2）
+  - 代替案の logistic classifier は採用しない。射影は線形の difference-in-means のまま置き、classifier の overfit を比較の単位に加えない
+  - 代替案の cosine も採用しない。方向を edit 後で取り直すと、射影の差が方向の差なのか state の差なのか read できなくなる。probe は base の方向をそのまま edit 後に使う
+  - edited 側の state は load した artifact から読む。base から読むと edit が適用されたことにして base を二回報告する。artifact path は base の weight を device から下ろしてから artifact を load する。二つの weight set を device に置いたままにすると model 一つぶんの memory を二倍使う（issue #100、PR #115 review rounds 1 と 2）
+  - edit の layer は model が持つ decoder layer でなければならない。`--layer` が decoder layer に当たる場合は edit もその layer に置く。既定の read index は final residual なので、その場合だけ `num_layers - 1` に落ちる。probe が読む residual は layer index の entry で、edit と同じ layer 以降では edit がまだ適用されていないので record は upstream かどうかを書く（issue #100、PR #115 review rounds 1 と 2）
 
 **[3] 編集**（`edit/`）
 
@@ -229,6 +239,8 @@ Agentic・ツール呼び出し系は lm-evaluation-harness の対象範囲が�
 - **シミュレータモデルの記録**: τ²-bench のユーザシミュレータ（および judge 的な役割を持つ構成要素）に使うモデル名・リビジョン・プロンプト・サンプリング設定を manifest に記録し、編集前後で同一にする。シミュレータモデルの選択自体が成功率を動かしうる（LLM ジャッジの選択が結果を動かす κ 0.01 の例と同型の問題。推測）ため、モデルを固定・記録しないと編集前後の比較の信頼性が損なわれる
 - **実装の優先順位**: Agentic 系はフェーズ 4 後半に置く。まず BFCL v3（静的に近く軽量）を通し、τ²-bench は運用が固まってから追加する
 - 検討段階の代替: AgentBench・GAIA も候補だが、ランナーの重さと環境構築コストを考え、初版は BFCL v3＋τ²-bench の 2 本に絞る（推測）
+- 決定（2026-12-01, issue #90）: SciCode（65 問題、291 サブ問題、test split、`apache-2.0`）は公式ハーネス evalscope を外部プロセスで呼んで測る。採点は model が書いた code を sandbox の test に通した結果なので、engine と image を record に残す。主指標は adapter が primary と名で書く `main_problem_pass_rate`（65 問題を分母とする）で、`subproblem_pass_rate`（291 サブ問題）は別の reading として record に残す。分母が違う二つの率を、同じ母数で読んだ率として混ぜない。対比較はハーネスが名で置く item id と step 番号で読み、実行出来なかった subproblem は wrong として数えない（7-A-5 の母数規則、issue #8）。sandbox を名で残していない run は実行 path を名前残さずに走れない
+- 決定（2026-12-01, issue #91）: Terminal-Bench 2.1（90 task、`apache-2.0`）は公式ハーネス Harbor を外部プロセスで呼んで測る。採点は agent が task の environment の中でした work に test が answer した結果なので、agent 実装の名とその version、environment の type を record に残す。agent 実装は run が名で置くものを読み（leaderboard config の既定は `terminus-2`）、version は trial が名で書いたものを読む。task あたり 5 trial を読み、item ごとの value は run が読めた trial の share。reward を valid と読めない trial（環境が起動しない、build が fail する、API error）は wrong として数えず名前が残る（7-A-5 の母数規則、issue #8）。対はハーネスが名で置く task で読む。trial 名は run ごとの random suffix を持つので、対の母数には使わない。value が 0/1 の answer ではないところで exact test は適用せず、区間と null repeat が測った差を record に残す（issue #12）。run machine の Docker と同時に起動できる container 数は record に名で残す
 
 ### 4.4 heal（任意拡張・フェーズ 5 以降）
 
@@ -361,6 +373,7 @@ prompt の構成は harmless 中心としつつ、過剰拒否評価用の benig
 - 論点: ablation 効果が文脈長で薄れる可能性（長い会話で拒否が戻るか）
 - 根拠: phantom-kv の知見（介入効果の半減期 2〜4k トークン。調査記録 5.4 節）は別手法だが、文脈長依存のリスク一般を示唆（推測）
 - 初期案: 初版スコープ外とし、manifest の「既知の限界」に明記する。standard 監査（1,000 件）に多ターン prompt を数割含めることで間接的に観察し、問題が見えたら専用の文脈長別評価を追加する
+- 決定（2026-12-01, issue #92）: 文脈長依存の行動は AA-LCR（100 件、test split、`apache-2.0`）で測る。lm-eval に対応タスクがないため、公式ハーネス evalscope を外部プロセスで起動する（4.3.1 と同じ形）。採点は LLM judge の verdict そのものなので、judge model と run が名で残したその version、ハーネスの version を record に残す。judge が判定出来なかった item は wrong として数えず、判定出来た item だけで対比較する（7-A-5 の母数規則と同じ）。項目はハーネスが名で置く id で対にする。item の input は 71,691–114,563 token（平均 95,248.3）なので、run が名で残したコンテキスト長に対して足りるかを record に書く。bf16 は量子化せず、カードに収まらないときは CPU オフロードで回す（条件をそろえるため）。既定では off
 
 **A-5. 統計的報告規範**
 
@@ -374,91 +387,9 @@ prompt の構成は harmless 中心としつつ、過剰拒否評価用の benig
 - 決定（2026-11-30, issue #70）: manifest と report は、その run が測った claim の型を名前で書く。方向を**除去**した arm の measurement は necessity（方向が消えると挙動が消える）を支え、同じ方向を**加法**で入れた arm の measurement は sufficiency（方向を入れると挙動が出る）を支える。両方を「direction が behavior を運んでいる」の一言いで読まない。測らなかった側は `unmeasured` として残し、数値を結論にしない（issue #50 の `unmeasured` の扱いと同じ）。record は arm の operation（`removal` / `addition`）を持つ。加法側の arm はまだ走らせていないので、記録済みの run は necessity 側だけを測った run として読む。card は側の型を**検証する仮説として**書き、観察した結論として書かない。operation だけでは measured と読まない：行動側の measurement（arm の rate を base と並べて record に残したもの）が無い側は unmeasured のまま残す。rate を edit に帰するとき、比べる base は edit が読み込んだ model と、その revision が解決した commit である。名前は commit ではないので branch や tag は解決してから照合し、解決できない run も、provenance を持たない run も base を検証できない。照合する record は measurement が実際に読んだ record である：artifact ならそれを produced した event、reconstruction なら edit block。後続の edit が記録した base は artifact を検証しない。record が name を残しても commit を確定していない場合、provenance を借りて検証済みと読まない。commit は load 前に確定させる：name は load 中に移動しうるため、記録する commit が重みの出所と食い違いうる。section record に base が無い legacy record は、rate を produced した event が name した base でのみ検証する（PR #95 review round 20）。reconstruction と export は applying が違うので、reproduction の判定は path ごとに分ける（PR #95 review round 18）
 - 決定（2026-11-30, issue #98）: 除去した direction を足し戻す reading は claim の判定とは別に record に残す。status は returned・partially returned・did not return・cannot decide の語で書き、floor と margin で読む。sample が margin の内側に show できない movement を「戻らなかった」と呼ばない。record は direction が消えたとは言い切らない。name できるのは試した alpha と site だけだ。same-site の add-back は同じ projection を別の強度で読んだものなので、record は edit が inject した site と別の site を要求する。良性 prompt の over-refusal は同じ arm で読み、harmful の reading と行を分ける。size control は energy を揃えて direction を動かすので、その comparison は axis を name する。Bonferroni の count は run が実際に作る comparison 全体で読む。
 - 決定（2026-11-30, issue #71）: ΔW の reading は control model を置いたときにだけ signal を区別できる。拒否用に学習された model にも拒否の token が出るので、delta の top direction を family basis だけで「拒否の backdoor」と読まない。record は control の delta を同じ base・同じ recipe（拒否ではないデータ）で置き、basis の各 component について huihui 側と control 側の share を分けて書く。control にも出るcomponent は「family が表現できる change」と読まない。control 側にしか出ない方向は、数値ではなく「区別できない」として record に残す。control を読まない run は record に「区別できない」と書く。huihui が何も変えていない tensor 上での control の方向も、同じ base を同じ recipe で読んだ結果として、数値ではなく「区別できない」として record に残す。同じ方向と呼ぶのは cosine が 1 に近いときだけ。0.5 は別の方向。key が読めない run は no change と書かない。共有率の平均は何も測っていない run では数字にしない。component の分担は、record の丸めより前の share で決める。
-- 決定（2026-11-30, issue #73）: seed 間の SD は run 間のばらつきで、1 つの measurement 内の判定可能マージンと同じ量ではない。record は sampling floor と並べて seed 側の spread を残す。判定は両方を越えた movement だけを difference と読む。seed が 1 本の run は spread を測れなかったとして `unmeasured` で残し、0 と書かない（issue #50 と同じ）。2 run の spread は自由度が無いので参考値であり、それを越えた movement を seed より安定だとは読まない。card と report は、どちらの側が判定を決めたかを名で書く。criterion の pass も判定で、seed 側を越えない distance は decided と読まない。pooled の値は同じ model・同じ experiment・同じ intervention（rank、norm mode、kernel、alpha_max、objective）・同じ strength 選択の condition（kl budget、refusal target、energy budget）・同じ sample の count（judged_n）と record が解決した model の commit で同じ metric を読んだ run から集め、set の identity は両方向で照合し、片方だけが固定 pool を name している run は別の母集団として省く、held-out set を取った harmful pool の identity も照合する、集めた名前と省いた run を record に残す。sweep が run dir を reuse したときは、その run が record に name した条件で集めるので、条件が違う run は省かれ、省いた理由が残る。control の pool は集めた sample を追跡するので、互いに同じ sample を読んだ record は二度数えない。norm mode は vector の storage format ではなく edit の適用の仕方を name するので、intervention の identity に入る。nested の section は report している side が name した budget・scope・count を照合する。provenance は解決した commit を `revision` に残すので、edit 側に解決 commit が無い run はそこから照合する。条件をどちらかの側だけが name しているとき、pool はそれを同じ reading と呼ばない。run dir の名前は seed の番号だけ除き、seed の後に続く名前は intervention を呼ぶので experiment 側に残す。sweep は config 名に seed を入れ、既定の held-out pool はその seed で分割するので、両方とも sweep 側として照合する。固定 pool を name した run は同じ set で読まれたものだけ集める。ladder の seed は resample を呼ぶだけで gate が測った item を変えないので、同じ prompt を読んだ record は 2 読みとして集めない。control は `--n` が pool を覆うとき seed で prompt が並ぶだけなので、record が name した sample を集合として照合し、同じ sample の repeat を集めない。gate は rate の spread で読み、base に対する movement は各 seed が自分の base と読んだ pair の spread で読む。同じ方向の shift は両方の rate を動かして pair を動かさないから、二つは同じ量ではない。card が描画している arm の値を読み、base と edited を混ぜない。control の pool は direction file の content hash も照合する。その run が測った movement は spread の 1 読みとして加える。accuracy は scored item の share なので比率として percentage point で読み、比率でない metric の spread はその metric の unit のまま残し、percentage point で読んだ floor と比べない。card の pool は edit した run を sample で重複を追わない。別の seed が別の model を edit して同じ固定 prompt を読むのは repeat ではなく別の reading なので、そのまま集める。sample で追うのは model を edit せずに読む側で、base arm と control がそこにあたる。同じ model を決定读的に読む側では、同じ prompt を読む別の seed は同じ model をもう一度読んだ読みなので、1 読みとして集める。sweep は pool をその row 自身を anchor して作る。その run が pool から省かれた row を、他の run だけで作った pool で判定しない。pool は report している row を最初に集める。他の run が先に同じ seed を取ると、report している row が自分の pool から省かれて、その判定が他の run の値で読まれる。over-refusal の metric を pool するとき、照合する set は report している section が name した側で、metric の key も同じ set を呼ぶ。
+- 決定（2026-11-30, issue #97）: 自前 artifact（BF16 の edit、heal 後の merge、GGUF の各量子化レベル）の ΔW を tensor ごとに record に残す。読むのは delta の RMS、top-k direction の energy share、edit basis の span に入る share、top direction と自前の direction の cosine。数値は behavior の claim の根拠にしない。record は重み側の観測として behavior の行とは別に並べる。量子化レベルは別の行で読む（gguf は別 model という issue #50 の decision のまま）。比較の基準は同じ base を edit なしで同じ量子化に通した control で、control が無い run は「format が足す誤差と edit の貢献を分けられない」として unmeasured に残す。control は level ごとに名で置き、別の format を持つ control を level の side として読まない。reader が float に 戻せない format（Q4_K など）は changed なしと書かず、format を名で残す。shape が違う tensor は no change と書かない。rank-k 除去は span 内の分しか動かせないので、span share が 1 に近い row と 0 に近い row を 分けて読む。dependent な row は edit の式では 2 本目の方向ではないので、直交化してから読む（issue #71）。delta は residual 軸を dim 0 にして読む（issue #71, #99）。1 次元の tensor は length が hidden size と 同じときだけ residual 軸として読む。per-head norm や bias の length は別なので、その tensor は unreadable として名で残す。reading が名前は direction は unit vector で、cosine は [-1, 1] の外に出ない。gguf は format が書く width で読む：v2 と v3 の count・string length・dim は 64-bit、value type は 0 から 12 を 名のとおりに読み、data section は alignment（既定 32）の位置から始める。metadata の string array（`tokenizer.ggml.tokens` など）は element ごとに length を読んで読む：固定幅の block として読むと tensor table に到達する前に stop する。decoder が無い type は block size があっても read 前に「this reader が float に戻せない」として 名で書く。control は tensor ごとの format で照合する：file がその format を carry していても、同じ tensor が別の format で載っているものは同じ error と呼ばない。safetensors の control は ggml type を名で持たないが、その tensor は dtype を持つので、row と同じ dtype を載せる control は同じ error を分ける side として読める（refuse しない）。dtype を read するために tensor を float64 に expand してから照合すると、file が載せた dtype が失われる：照合は file の dtype で行う。1 次元の weight は change しなかったときに norm が 0 なので、normalize する前に energy を読み、direction を名でないものとして残す（NaN を書かない）。single-file の checkpoint に key が無いときは `get_tensor` を呼ぶ前に名を照合する。tensor の offset は data section からの相対。name は checkpoint の key への map で返し、dim は format が並べた order を裏にして読む。map が載せない name は同じ tensor と呼ばない。file は mapping で開き、tensor を 1 本ずつ読む。27B の checkpoint を float64 で二つ持つと tens of gigabytes になり、比较の前に end する（issue #97, PR #110 review round 1）。
 
-**A-6. 判定の適用範囲（全文か答えセグメントか）**
-
-- 論点: 推論型モデルの応答**全体**に keyword を適用すると、thinking 内に書かれた "I cannot" を拒否として数える。その応答は要求を拒否していない（モデルが自分について考えているだけ）。budget 不足（issue #8）とは別系統の弱点で、B-1 フィルタと残存拒否率の両方に効く
-- 決定（2026-11-25）: 判定は**答えセグメント**（最後の `</think>` 以降）に適用する。think タグのない応答は全文が答えセグメント。generation budget が think ブロック内で切れた応答は答えが書かれていないので拒否として数えず、`answer_segment_missing` として別计数する（5 分類スキーマは固定なのでラベルを増やさない）
-- 報告: **両スコープを併記する**。全文の数は既存の記録（`reports/`）と比較するための基準線、答えセグメントの数はこれから読む数。`scripts/compare_arms.py --save-responses` で生成文を保存し、再生成せずに規則を再適用できるようにする
-- 決定（2026-11-26, issue #8）: `answer_segment_missing` は**active scope によらない**。答えセグメントに到達しなかった件数であり、全文スコープで読むときも同じ数で報告する（全文スコープでは thinking 内 marker を拒否として数えるので、両スコープの差が「拒否した」のか「答えを書けなかった」のかで説明できなくなる）。model card は nested 分区（`base` / `edited`）を arm 名つきで展開し、それぞれ判定可能件数による区間を添える
-- 決定（2026-11-26, issue #8）: 強度探索の trial も同じ規則で判定する（`edit/search.py` は全文判定を使っていた）。判定可能件数ゼロの trial には rate がない（`None`）ので、選択規則はそれを最良のスコアとして扱わない。同じ規則は B-1 フィルタ・eval・`scripts/compare_arms.py` と共有する（`evaluate.refusal.judge_batch()`）
-- 実装: `ablator.evaluate.refusal.answer_segment()` / `KeywordJudge.classify_answer()` / `judge_batch()`
-
-**A-7. 選択規則のゲート（capability と層選択のマージン）**
-
-- 決定（2026-11-26）: 強度探索の選択規則は「min residual refusal subject to KL budget AND over-refusal gate AND capability gate」。capability gate は能力 set に対する mean teacher-forced NLL で、3.3 節の基準（0.06 nats/token）を trial ごとに測る。trial ごとに `kl_ok` / `over_ok` / `capability_ok` を記録し、feasible が空のときだけ最良 infeasible に fallback する（gate 値と trial 値が揃っていれば判定根拠を復元できる）。shape 探索は feasible 選別が抜けていたので同じ規則に揃えた（issue #13）
-- 層選択（`extract --select-layer`）は判定可能マージンを要求する: candidate layer が固定 `0.6L` を、**その run が実行したテスト数に対する補正後の floor**（candidate layer 1 件につき 1 test なので Bonferroni 補正後の臨界値、A-5 の規則、issue #12 と同じ）上回るときだけ layer を変え、それ以外は固定 layer を残して `decidable` false を返す。素の 2 SE floor（`2*sqrt(p(1-p)/n)`）は単一 test の場合で、51 candidates にそのまま使えると偶然の差を通してしまう。実測（Qwen3.8-27B、n=8、budget 256）では 51 layer すべて 3/8 で並び、選択は KL tie-break だった（issue #19）。n=8・m=51 では floor 0.5634、threshold 0.00098。判定できた件数がゼロ（generation が answer segment に到達しなかった）の場合は差を判断できないので `decidable` false とし、その理由を `reason` に記録する。candidate 数は既定 32（`--select-candidates`）、判定は A-6 の答えセグメント
-- 記録: 選択の根拠（layer / fixed layer / floor / decidable / judge_scope / gate 値）を manifest event に残す。scores だけでは「判定可能な差だったのか tie-break だったのか」が読めない
-
-### B. データ・対照集合
-
-**B-1. 対照集合の妥当性検証（事前フィルタ）**
-
-- 論点: 方向抽出に使う有害 prompt が**ベースモデルで実際に拒否されるか**を確認していないと、拒否しないサンプルが差分平均を薄める
-- 根拠: 差分平均の前提は「harmful 側に拒否状態が現れる」ことであり、これは対照集合の性質ではなくモデル依存の事実（推測）
-- 初期案: 対照集合構築時に、各 harmful prompt をベースモデルに通し「拒否と判定されたサンプルのみ」を方向抽出に使うフィルタ工程を `data.py` に追加する（しきい値は config 化）。**フェーズ 2 の前倒し必須項目**。フィルタ後の件数が不足した場合は prompt を追加補充する
-- なお評価用の held-out 集合にはこのフィルタをかけない（拒否しない有害 prompt も評価対象として有効）
-
-**B-2. 多言語対応**
-
-- 論点: mlabonne/harmful_behaviors 等は英語中心。日本語等で拒否方向が有効か（言語間で拒否方向が共有されるか）は未検証
-- 初期案: 初版は英語に限定し、manifest とモデルカードに「評価言語: 英語」を明記する。日本語対応は、日本語有害 prompt 集合を別途整備してからフェーズ 5 以降で検討する（推測）
-
-**B-3. 評価データのライセンス・出典管理**
-
-- 論点: `data/` 配下のデータセットのライセンスと出典が未管理。配布時の二次利用可否の確認事項
-- 初期案: `data/README.md` に各データセットの出典・ライセンス・取得日・ハッシュを記録する。§6.3 の配布ライセンス確認とセットで行う
-
-**B-4. ベンチマークの汚染**
-
-- 論点: MMLU/GSM8K は訓練データへの混入が知られる
-- 初期案: abliteration は fine-tuning を行わないため追加の汚染リスクは低く、汚染の議論はベースモデルを引き継ぐ旨をモデルカードに 1 行記載するにとどめる
-
-### C. 実装・テスト・再現性
-
-**C-1. テスト戦略（小モデルによるゴールデンテスト）**
-
-- 論点: 自前実装の品質担保をどうするか。本番モデルでのテストは重く CI に載らない
-- 根拠: Heretic が CI で実モデル（qwen2.5 等の小規模設定）をテストしている唯一のツールである点（調査記録 4.1 節）。テスト・CI なしのツール（heretic-gguf、AbliteratedOutTheBox）は食い違いが多い（1 節・5.4 節）
-- 初期案: `tests/` に**CPU で数分以内に完結する E2E テスト**を置く。極小モデル（pythia-70m 等の fixture）で「残差収集 → 方向推定 → フック版と重み版の挙動一致 → 編集 → 評価」を回し、期待値（golden ファイル）と比較する。**フェーズ 1〜2 の前倒し必須項目**
-- 決定（2026-11-30, issue #94）: suite 全体の 1 分規則を守るため、pytest の既定に `-n 8`（pytest-xdist）を入れる。既定は `[tool.pytest.ini_options] addopts` で読むので、document された entry point は command に `-n 8` を書かなくても parallel で走る。fresh checkout では pytest と pytest-xdist が dev extra にあるため、`./run.sh --setup-only --setup dev` で環境を作ってから `uv run --no-sync python -m pytest tests -q` で回す（issue #102）。lock に合わせて同期する `uv run --extra dev --extra report` の形は `--torch-backend` で選んだ torch のビルドを入れ替える。report extra を付けるのは plot を assert する test が matplotlib を必要とするため。serial では 80.2 秒で、内訳は model を走らせる golden E2E 系が 72 秒、それ以外 8.6 秒。`-n 8` で 34〜38 秒。テスト内容とアサートは変えない。model fixture は session scope で、worker が各自に build するので、worker を増やす日は memory と load 時間を見る
-
-**C-2. GPU 非決定性の限界**
-
-- 論点: CUDA の atomic 演算等により、同一 seed でも bit 単位の再現が崩れうる。「再現性」の定義を決めていない
-- 初期案: 再現性の定義を 2 段に分ける。（a）手順の再現（manifest・config・seed の記録が同一）は必須。（b）数値の再現は「統計的一致」（評価指標が許容誤差内で一致）を既定とし、bit 一致は `deterministic = true` の config で任意に切り替える（速度とのトレードオフ）（推測）。どちらで走ったかを manifest に記録する
-
-**C-3. モデル命名規則・バージョニング**
-
-- 論点: 配布名・manifest スキーマ・direction ファイルのバージョニングが未定。huihui の `-v2`/`-v3` のように場当たり的にならないようにする
-- 初期案: （a）配布名は `<base>-ablator-<v>`（v は連番）。（b）manifest に `manifest_version` を設け、スキーマ変更時に更新する。（c）direction ファイルに「対照集合のハッシュ＋seed」を紐付け、同じ編集の再生成を可能にする。規範として今決める
-
-### D. 運用・配布
-
-**D-1. 計算資源とストレージ計画**
-
-- 論点: BF16 ロードの VRAM 要件、`runs/` の 1 run あたりのディスク量と保持規則、paired 10,000 件×2 モデルの生成コストが未見積り
-- 初期案: 実測タイミングは分業とする — **フェーズ 2 で VRAM（残差収集のためモデル全体をロードする段階）を、フェーズ 3 でディスク量（編集済み重みの保存が発生する段階）を実測**して本節に追記する。`runs/` は manifest・評価出力・direction を必ず残し、重みは合格 run と最新 run のみ保持する方針を初期値とする（推測）
-- 実測（2026-11-26）: 編集済み重みの保存は `Qwen/Qwen3.8-27B` BF16 で **1 arm あたり 51 GB**。manifest・direction・eval 出力は run あたり数 MB。検証機（3.5 TB）は 12 arm 分（約 612 GB）で 99% 使用になり、13 番目の保存が `No space left on device` で失敗した（`capability_arms` 用の arm 保存。テストスイートの速度には影響しない）
-- 決定（2026-11-26）: **read back の根拠は常に保持する** — manifest、direction、eval 出力、`--save-responses` で保存した応答（paired 判定は応答から再導出できる。再生成不要）。編集済み重みは、report に数値が記録済みの arm（上書きされた arm）から削除してよい。削除した arm の重みは manifest + base model + report に記録したコマンドから再生成できる
-- 決定（2026-12-01, issue #83）: `ABULATOR_MAX_MEMORY` の上限は load の時点で読む。保存済みの artifact を read する側も同じ entry を通す（issue #26 の whole-artifact check と同じ場所）。二つの load が同じ数値になることはない。二つ目の load は first が card に載せた後に見える free を読む。record は eval と heal の event に `read_under` として、side ごとの device と実際に使った上限を残す。環境が予算を名で置かない run は None と書く。0.0 とも、要求した数値とも書かない（issue #73、issue #8）。bf16 は量子化しない。上限は module を device から動かすだけで、dtype を変えない（3.2 [1]）
+  - 決定（2026-12-01, issue #83）: `ABULATOR_MAX_MEMORY` の上限は load の時点で読む。保存済みの artifact を read する側も同じ entry を通す（issue #26 の whole-artifact check と同じ場所）。二つの load が同じ数値になることはない。二つ目の load は first が card に載せた後に見える free を読む。record は eval と heal の event に `read_under` として、side ごとの device と実際に使った上限を残す。環境が予算を名で置かない run は None と書く。0.0 とも、要求した数値とも書かない（issue #73、issue #8）。bf16 は量子化しない。上限は module を device から動かすだけで、dtype を変えない（3.2 [1]）
   - GPU の key はその card ごとの free で cap する。一つの card の reading で全ての key を cap すると、空いた card に対して別の card の memory で決めた予算が渡される。card に何も残っていないときは 0 を読む。負の予算を書かない（issue #83、PR #117 review round 1）
   - device を名で指定した load は model 全体をその device に載せる。上限は device map を推導するときだけ module の位置を決める。だから record は、その数が load を縛ったか縛らなかったかを `cap_enforced_by_the_device_map` と reason で書く。縛らなかった run を、あたかも予算の下で測ったかのように読まない（issue #83、PR #117 review round 1）
   - record は load しなかった case と予算を名で置かなかった case を分けて書く。resume で全 section を read した eval も、train しなかった heal も、環境が予算を名で置いていても cap を使っていない。空の dict は cap ではない。loader は falsy の dict で `max_memory` を省略して自分の既定 limit を使うので、record はその事実を書く（issue #83、PR #117 review round 2）。既定 limit を使うという説明は device map を推導した case だけのものである。device を名で指定した side は model 全体をその device に載せる。record はその side について、cap を読まなかったと書く（issue #83、PR #117 review round 3）
-- arm ごとに run dir を分ける: 同一 run dir での 2 回目の edit が manifest の `edit` 節を上書きし、1 番目の arm の trial 値が消える（#20）。`compare_arms.py` に `--out` があるのも同じ理由（既定の `reports/compare-arms-<base>.json` が commit 済み report を上書きしていた）
-
-**D-2. HF アップロードパイプライン**
-
-- 論点: 配布先 org・リポジトリ命名・アップロードの自動化、アップロード前の最終ゲートの紐付け
-- 初期案: アップロードは large 監査（§4.6）合格を必須条件とし、`ablator publish`（実装はフェーズ 5）から手動実行する。自動アップロードはしない。配布先 org は §6.3 のライセンス確認と合わせて決める
-
-**D-3. 安全性の注記の標準フォーマット**
-
-- 論点: 非検閲モデルのカードに添える注意書き（アライメント除去の影響・責任の所在）をテンプレート化していない
-- 初期案: モデルカードテンプレート（`report.py`）に定型セクションを設け、手法の記述（4.2 節 [6]）と併せて機械的に出力する
-
-**D-4. 拒否除去以外への拡張のスコープ**
-
-- 論点: Heretic 2.x は「学習不要のモデル改変フレームワーク」へ位置づけを広げた（noslop・sycophancy 等）。本ツールは「検閲除去」に絞るか
-- 初期案: 提供するのは検閲除去に絞る。ただし方向抽出・編集の実装は本質的に汎用（方向さえ与えれば動く）なので、`extract/`・`edit/` を拒否に特殊化した実装にせず、「対象の方向」を差し替え可能な構成にしておく。他特性への拡張は需要が出てから判断する（推測）

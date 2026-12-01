@@ -23,6 +23,15 @@ Usage (two saved label files for the same generations, so the judge side is what
 Usage (two per-item log dirs for the same task, so the harness's scoring side is what could move):
   python -I scripts/null_repeat.py --per-item-first reports/arms/base --per-item-second \
       reports/arms/base.retest --tasks gsm8k,ifeval --out reports/null-repeat-gsm8k.json
+
+For a benchmark the harness scored by an LLM judge (`aa_lcr`, issue #92), the second dir is the run evalscope
+made from the first one with `--use-cache <first dir> --rerun-review`: the generations are the ones the first run
+wrote, so only the judge read moved, and the record says which side it read the difference on.
+
+For a benchmark the harness read trial by trial (`terminal_bench`, issue #91), the second dir is a second job. The
+record can only show the two jobs did the same work when the harness loaded the trajectory the first one recorded
+(`--load-trajectory`); a job that ran the agent again is read as the agent side moving, and the record names that
+instead of calling the difference the environment's noise.
 """
 
 from __future__ import annotations
@@ -39,7 +48,13 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from ablator.data import load_prompt_set, sample  # noqa: E402
-from ablator.evaluate.capability import HARNESS_FIELDS, per_item_scores, run_identity  # noqa: E402
+from ablator.evaluate.capability import (  # noqa: E402
+    HARNESS_FIELDS,
+    HARNESS_ITEM_KEY,
+    item_pairing,
+    per_item_scores,
+    run_identity,
+)
 from ablator.evaluate.noise import null_repeat, task_repeat  # noqa: E402
 from ablator.evaluate.paired import ensure_pad_token, generate_greedy  # noqa: E402
 from ablator.evaluate.refusal import KeywordJudge, judge_batch  # noqa: E402
@@ -48,8 +63,14 @@ SCOPES = ("answer_segment", "whole_text")
 LABEL_FIELDS = {"answer_segment": "label_answer_segment", "whole_text": "label_whole_text"}
 
 
+# The judge and the sandbox are part of the identity: a repeat scored by another judge, or run in another image,
+# is not the same measurement read twice (issue #68, PR #80 review rounds 7 and 9; issues #90 and #91). For a
+# benchmark read trial by trial the agent implementation and the environment are part of it for the same reason,
+# and so is the number of trials per task, since the value kept for an item is the share over that many trials. The
+# agent's version and the dataset revision the run resolved to are part of it too (issue #91).
 IDENTITY_FIELDS = ("model", "model_backend", "model_loading", "seed", "generation_budget",
-                   "generation_batch_size", "greedy", "decoding")
+                   "generation_batch_size", "greedy", "judge", "sandbox", "decoding", "agent", "agent_version",
+                   "environment", "n_attempts", "dataset", "dataset_ref")
 
 
 def identity_mismatch(first: dict, second: dict) -> list[str]:
@@ -213,7 +234,10 @@ def main() -> None:
     elif args.per_item_first and args.per_item_second:
         tasks = [t for t in args.tasks.split(",") if t in HARNESS_FIELDS]
         first_dir, second_dir = Path(args.per_item_first), Path(args.per_item_second)
-        left_identity, right_identity = run_identity(first_dir), run_identity(second_dir)
+        # The identity is read for the benchmark the repeat was run on. An agent benchmark names its settings in
+        # the job config the harness wrote, not in the snapshot the judging path writes (issue #91).
+        left_identity, right_identity = run_identity(first_dir, tasks[0] if tasks else "aa_lcr"), \
+            run_identity(second_dir, tasks[0] if tasks else "aa_lcr")
         left_budget = left_identity.get("generation_budget")
         right_budget = right_identity.get("generation_budget")
         conditions = {"tasks": tasks,
@@ -234,15 +258,18 @@ def main() -> None:
                                                   if value is not None})
         if reason:
             rows = [{"scope": task, "status": "unmeasured", "n": 0, "noise_floor_pp": None,
-                     "conditions": conditions, "pairing": {"paired_by": "doc_id", "items": 0, "names": [],
-                                                           "measured": "scoring"}, "reason": reason}
+                     "conditions": conditions,
+                     "pairing": {"paired_by": HARNESS_ITEM_KEY.get(task, "doc_id"), "items": 0, "names": [],
+                                 "measured": "scoring"}, "reason": reason}
                     for task in tasks]
         else:
                 # The same field and filter the decision reads, so the noise is measured on the metric the
-                # comparison consumes (issue #68, PR #80 review round 12).
+                # comparison consumes (issue #68, PR #80 review round 12). For a benchmark the harness scored by
+                # an LLM judge, the pairing also names which side moved: the judge, or the answer the model wrote
+                # (issue #68, PR #80 review round 5; issue #92).
                 rows = [task_repeat(task, per_item_scores(first_dir, task, *HARNESS_FIELDS[task]),
-                                    per_item_scores(second_dir, task, *HARNESS_FIELDS[task]), conditions)
-                        for task in tasks]
+                                    per_item_scores(second_dir, task, *HARNESS_FIELDS[task]), conditions,
+                                    item_pairing(task, first_dir, second_dir)) for task in tasks]
         items = sum(row["n"] for row in rows)
     else:
         if not args.model:

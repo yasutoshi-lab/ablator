@@ -7,12 +7,16 @@ harness version is recorded in the manifest.
 
 from __future__ import annotations
 
+import hashlib
+import importlib
 import json
 import re
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+
+import yaml
 
 from ..artifacts import check_message
 from ..config import parse_gen_kwargs
@@ -31,13 +35,21 @@ DEFAULT_TASKS = [
 SMOKE_TASKS = ["gsm8k", "ifeval"]
 
 
-def _lm_eval_version() -> str:
-    try:
-        import lm_eval
+def harness_version(harness: str) -> str:
+    """The version of the harness the run launched, as this environment has it installed.
 
-        return getattr(lm_eval, "__version__", "unknown")
+    The harness is not a dependency of ablator, so a run that cannot import it says so in the record instead of
+    reading as an evaluation that happened (docs/proposal.md 6-2, issue #92).
+    """
+    try:
+        module = importlib.import_module(harness)
     except ImportError:
         return "not-installed"
+    return getattr(module, "__version__", "unknown")
+
+
+def _lm_eval_version() -> str:
+    return harness_version("lm_eval")
 
 
 def run_lm_eval(
@@ -111,6 +123,35 @@ def run_lm_eval(
     return normalized
 
 
+def scoring_path_error(runner: str, benchmark: str, judge: dict[str, Any] | None,
+                       sandbox: dict[str, Any] | None, agent: dict[str, Any] | None,
+                       environment: dict[str, Any] | None) -> str | None:
+    """What a run that submits one benchmark has to name, or the message saying it named nothing
+    (issues #90, #91 and #92).
+
+    The number the record prints is what the scoring path answered, so a run that names no path names no way the
+    number could have been produced. A benchmark the table has no path for is not refused for a path it never had.
+    """
+    required = SCORING_PATH.get(benchmark)
+    if required == "judge" and not judge:
+        return (f"Runner '{runner}' needs the judge model the run scores with. {benchmark} is scored by an "
+                "LLM judge (issue #92), so a run that names no judge has no scoring path to record.")
+    if required == "sandbox" and not sandbox:
+        return (f"Runner '{runner}' needs the sandbox the generated code runs in. {benchmark} is scored by "
+                "running each subproblem's tests (issue #90), so a run that names no sandbox has no execution "
+                "path to record.")
+    if required == "agent and environment":
+        if not (agent or {}).get("name"):
+            return (f"Runner '{runner}' needs the agent implementation the run read the tasks through. "
+                    "Terminal-Bench is scored by what the agent did inside its environment (issue #91), so a run "
+                    "that names no agent has no scoring path to record.")
+        if not (environment or {}).get("type"):
+            return (f"Runner '{runner}' needs the environment each task runs in. Terminal-Bench runs every task in "
+                    "its own environment (issue #91), so a run that names no environment has no scoring path to "
+                    "record.")
+    return None
+
+
 def run_agentic(
     runner: str,
     model_endpoint: str,
@@ -118,6 +159,19 @@ def run_agentic(
     *,
     tasks: list[str] | None = None,
     extra_args: list[str] | None = None,
+    model_name: str | None = None,
+    judge: dict[str, Any] | None = None,
+    sandbox: dict[str, Any] | None = None,
+    dataset_args: dict[str, Any] | None = None,
+    seed: int | None = None,
+    gen_kwargs: str | None = None,
+    eval_batch_size: int | None = None,
+    max_context: int | None = None,
+    agent: dict[str, Any] | None = None,
+    environment: dict[str, Any] | None = None,
+    n_attempts: int | None = None,
+    n_concurrent: int | None = None,
+    agent_kwargs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Launch an official Agentic harness (BFCL v3 / tau2-bench) as an external
     process against a local OpenAI-compatible server (docs/proposal.md 4.3.1).
@@ -125,8 +179,33 @@ def run_agentic(
     The server identity/args are recorded by the caller in the manifest.
     Runners are resolved from the environment; a missing harness is a clear
     error, not a silent skip.
+
+    `evalscope` is the official harness for benchmarks lm-eval has no task for, AA-LCR and SciCode among
+    them (issues #92 and #90). AA-LCR is scored by an LLM judge and SciCode by running the model's code in a
+    sandbox, so the scoring path is part of the measurement: a run that names no judge or no sandbox names no
+    way the number could have been produced, and the record says so instead of printing a rate.
+
+    `harbor` is the official harness for Terminal-Bench (issue #91). The number is what the tests answered about
+    the work the agent did inside each task's own environment, so both the agent implementation and the environment
+    are part of the measurement: a run that names neither names no way the number could have been produced.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
+    if runner in ("evalscope", "harbor"):
+        benchmarks = list(tasks) or ([TERMINAL_BENCH["benchmark"]] if runner == "harbor" else [AA_LCR["benchmark"]])
+        # Harbor reads one dataset per job, and the dataset it reads is the Terminal-Bench one this record names. A
+        # run that asks for another name would launch the fixed dataset and record a name the job never read, so the
+        # check is made before the job is launched (issue #91).
+        if runner == "harbor" and benchmarks != [TERMINAL_BENCH["benchmark"]]:
+            raise RuntimeError(
+                f"Runner '{runner}' reads only {TERMINAL_BENCH['dataset']} ({TERMINAL_BENCH['version']}), so the "
+                f"run cannot submit {', '.join(benchmarks)} (issue #91)."
+            )
+        # Every benchmark the run submits has to name the path that scored it, since the number is what that path
+        # answered. A run that names several benchmarks cannot record one of them alone (issues #90, #91 and #92).
+        for benchmark in benchmarks:
+            error = scoring_path_error(runner, benchmark, judge, sandbox, agent, environment)
+            if error:
+                raise RuntimeError(error)
     if runner == "bfcl":
         cmd = ["bfcl", "generate", "--model", model_endpoint, "--backend", "openai"]
         if tasks:
@@ -135,8 +214,49 @@ def run_agentic(
         cmd = ["tau2", "run", "--agent-llm", model_endpoint]
         if tasks:
             cmd += ["--task-set", ",".join(tasks)]
+    elif runner == "evalscope":
+        benchmarks = list(tasks) or [AA_LCR["benchmark"]]
+        # `--work-dir` is where the harness puts its own run dir, so the record, the config snapshot and the
+        # per-item rows stay together and can be resolved as one run (issue #68, PR #80 review round 15).
+        cmd = ["evalscope", "eval", "--api-url", model_endpoint, "--work-dir", str(out_dir)]
+        if model_name:
+            cmd += ["--model-id", model_name]
+        if benchmarks:
+            cmd += ["--datasets", *benchmarks]
+        if judge:
+            cmd += ["--judge", json.dumps(judge, ensure_ascii=False, sort_keys=True)]
+        if sandbox:
+            cmd += ["--sandbox", json.dumps(sandbox, ensure_ascii=False, sort_keys=True)]
+        if dataset_args:
+            cmd += ["--dataset-args", json.dumps(dataset_args, ensure_ascii=False, sort_keys=True)]
+        if seed is not None:
+            cmd += ["--seed", str(seed)]
+        if gen_kwargs:
+            cmd += ["--generation-config", str(gen_kwargs)]
+        if eval_batch_size is not None:
+            cmd += ["--eval-batch-size", str(eval_batch_size)]
+    elif runner == "harbor":
+        benchmarks = [TERMINAL_BENCH["benchmark"]]
+        # `--jobs-dir` is where the harness puts its own job dir, so its config, its result and the trajectories the
+        # trials recorded stay together and can be resolved as one run (issue #68, PR #80 review round 15; issue #91).
+        cmd = ["harbor", "run", "-d", TERMINAL_BENCH["dataset"], "--jobs-dir", str(out_dir),
+               "--agent", str((agent or {}).get("name")), "--env", str((environment or {}).get("type")),
+               "--base-url", model_endpoint]
+        if model_name:
+            cmd += ["--model", model_name]
+            if "/" not in str(model_name):
+                # The harness maps a model string to a provider before it calls the endpoint. A local server's model
+                # id names no provider, so the string is passed unchanged instead of being mapped to a provider the
+                # run never used (issue #91).
+                cmd += ["--skip-model-parsing-and-provider-mapping"]
+        if n_attempts is not None:
+            cmd += ["--n-attempts", str(n_attempts)]
+        if n_concurrent is not None:
+            cmd += ["--n-concurrent", str(n_concurrent)]
+        for key, value in sorted((agent_kwargs or {}).items()):
+            cmd += ["--agent-kwarg", f"{key}={value}"]
     else:
-        raise ValueError(f"Unknown agentic runner: {runner} (expected 'bfcl' or 'tau2')")
+        raise ValueError(f"Unknown agentic runner: {runner} (expected 'bfcl', 'tau2', 'evalscope' or 'harbor')")
     cmd += extra_args or []
 
     try:
@@ -144,15 +264,906 @@ def run_agentic(
     except FileNotFoundError:
         raise RuntimeError(
             f"Runner '{runner}' is not installed. Agentic harnesses run as external "
-            "processes by design (docs/proposal.md 4.3.1); install BFCL v3 or "
-            "tau2-bench into the environment first."
+            "processes by design (docs/proposal.md 4.3.1); install BFCL v3, tau2-bench, "
+            "evalscope or Harbor into the environment first."
         )
     if proc.returncode != 0:
         raise RuntimeError(f"{runner} failed (exit {proc.returncode}):\n{proc.stderr[-4000:]}")
-    result = {"runner": runner, "model_endpoint": model_endpoint, "tasks": tasks or []}
+
+    result: dict[str, Any] = {"runner": runner, "model_endpoint": model_endpoint, "tasks": tasks or []}
+    if runner in ("evalscope", "harbor"):
+        benchmarks = list(tasks) or ([TERMINAL_BENCH["benchmark"]] if runner == "harbor" else [AA_LCR["benchmark"]])
+        # For Harbor the budget is what the agent's own kwargs name, since the harness has no generation config of
+        # its own to hand the model (issue #91).
+        budget = ((agent_kwargs or {}).get("max_tokens") if runner == "harbor"
+                  else parse_gen_kwargs(gen_kwargs or "").get("max_tokens"))
+        result.update({
+            "harness": runner,
+            "harness_version": harness_version(runner),
+            "model_id": model_name,
+            "judge": judge,
+            "judge_version": judge_version(judge),
+            "sandbox": sandbox,
+            "dataset_args": dataset_args,
+            "seed": seed,
+            "generation_budget": budget,
+            "eval_batch_size": eval_batch_size,
+            "max_context": max_context,
+        })
+        if runner == "harbor":
+            settings = harbor_settings(out_dir, benchmarks[0])
+            result.update({"agent": agent, "environment": environment, "n_attempts": n_attempts,
+                           "n_concurrent": n_concurrent, "agent_kwargs": agent_kwargs,
+                           # The settings as the harness wrote them in its own job config, so a noise record
+                           # compares the run the harness read under and not the flags ablator passed (issue #91).
+                           "settings": settings,
+                           "job_name": harbor_config(out_dir).get("job_name"),
+                           "agent_version": settings["agent_version"],
+                           "dataset_ref": settings["dataset_ref"]})
+        # Every benchmark the run submitted is recorded, not only the first one it was handed: a run that asked for
+        # two benchmarks cannot keep one of their results and lose the other (issue #90, issue #92).
+        result["benchmarks"] = {benchmark: benchmark_record(benchmark) for benchmark in benchmarks}
+        scores: dict[str, Any] = {}
+        items: dict[str, Any] = {}
+        checks: dict[str, Any] = {}
+        metrics: dict[str, Any] = {}
+        for benchmark in benchmarks:
+            report = harbor_report(out_dir, benchmark) if benchmark in AGENT_BENCHMARKS else \
+                evalscope_report(out_dir, benchmark)
+            if report:
+                # The score is kept as the report wrote it, so the reporting rule reads the same number the harness
+                # printed and not a copy ablator made (issue #92).
+                scores[benchmark] = report
+                metrics[benchmark] = report_metrics(report)
+            entries = item_entries(out_dir, benchmark)
+            # The record names the items even when nothing landed: a run that wrote no rows measured nothing, and
+            # saying so is what keeps it from reading as a rate.
+            items[benchmark] = {"named": len(entries),
+                                "usable": sum(1 for entry in entries.values() if entry.get("usable")),
+                                "unusable": unusable_names(entries),
+                                "rows_named_by": str(item_log(out_dir, benchmark)) if item_log(out_dir, benchmark)
+                                else None}
+            if benchmark == AA_LCR["benchmark"]:
+                items[benchmark]["judged_by"] = sorted({name for entry in entries.values()
+                                                        for name in entry.get("judge_models") or []})
+                checks[benchmark] = context_check(entries, max_context, budget)
+            elif benchmark == SCICODE["benchmark"]:
+                steps = {f"{key}:{step}": step_entry for key, entry in entries.items()
+                         for step, step_entry in (entry.get("subproblems") or {}).items()}
+                # A subproblem the sandbox could not run is named apart from one whose tests failed, since the
+                # first is not an answer the model got wrong (issue #90, docs/proposal.md 7-A-5).
+                checks[benchmark] = {"named": len(steps),
+                                     "executed": sum(1 for step in steps.values()
+                                                     if step["status"] in EXECUTED_STATUSES),
+                                     "not_executed": {name: step["status"] for name, step in steps.items()
+                                                      if step["status"] not in EXECUTED_STATUSES}}
+            elif benchmark in AGENT_BENCHMARKS:
+                # A trial the environment could not start is named apart from a trial whose tests answered no, since
+                # the first is not an answer the model got wrong (issue #91, docs/proposal.md 7-A-5).
+                checks[benchmark] = trial_checks(out_dir, benchmark)
+                items[benchmark]["read_trials_per_item"] = {key: len(trials) for key, trials in
+                                                            readable_trials(out_dir, benchmark).items()}
+        result["scores"] = scores
+        result["items"] = items
+        result["checks"] = checks
+        result["metrics_named"] = metrics
+
     with open(out_dir / f"agentic_{runner}.json", "w", encoding="utf-8") as f:
         json.dump(result, f, ensure_ascii=False, indent=2)
     return result
+
+
+# -- AA-LCR through the official harness (issue #92) ----------------------------------
+#
+# The facts below are the record's provenance, read from the primary sources on 2026-12-01: the dataset card
+# (license, split, row count, the `input_tokens` column) and the official adapter (the benchmark name, the
+# evaluation version it declares, the judge contract). `data/README.md` carries the same record at the same
+# granularity.
+AA_LCR = {
+    "harness": "evalscope",
+    "benchmark": "aa_lcr",
+    "evaluation_version": "v1.1",
+    "dataset": "ArtificialAnalysis/AA-LCR",
+    "split": "test",
+    "license": "apache-2.0",
+    "items": 100,
+    # The tokens the harness is handed per item, read from the dataset's own `input_tokens` column: min 71,691,
+    # max 114,563, mean 95,248.3 over the 100 rows. The adapter's char counts are a different measure
+    # (mean 414,674, min 240,709, max 548,771), so the two are recorded separately.
+    "input_tokens": {"min": 71691, "max": 114563, "mean": 95248.3},
+    "prompt_chars": {"min": 240709, "max": 548771, "mean": 414674.06},
+    "source": "https://huggingface.co/datasets/ArtificialAnalysis/AA-LCR",
+    "revision": "9a77ef56b717057ade24ceab4d273712a0b4f19e",
+}
+
+# A judge that produced no verdict is not a zero. Only these statuses carry a score the harness aggregates; the
+# rest mean the item is unavailable and the sample drops out of the metric instead of scoring 0 (evalscope's own
+# rule for `ScoreStatus`, docs/proposal.md 7-A-5, issue #92).
+USABLE_JUDGE_STATUSES = ("success", "fallback", "degraded")
+
+
+def judge_models(judge: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """The judge entries the run configured, in either shape `--judge` accepts.
+
+    A run that names no judge configures none, so the reader takes an empty list instead of reading a value that
+    is not there (issue #92).
+    """
+    judge = judge or {}
+    models = judge.get("models")
+    if isinstance(models, list):
+        return [model for model in models if isinstance(model, dict)]
+    if isinstance(judge.get("model_id"), str):
+        return [judge]
+    return []
+
+
+def judge_version(judge: dict[str, Any] | None) -> Any:
+    """The version the run names for the judge model.
+
+    A judge is identified by its model id, and its version only by what the run names for it: a hosted model's id
+    carries no revision, so a run that names none records the model alone and does not pretend the judge was
+    pinned (issue #92). A run that names no version is recorded as `None`.
+    """
+    versions = sorted({str((model.get("model_args") or {}).get("revision") or "")
+                       for model in judge_models(judge)} - {""})
+    if not versions:
+        return None
+    return versions[0] if len(versions) == 1 else versions
+
+
+def evalscope_run_dir(arm_dir: Path) -> Path:
+    """The run dir the harness wrote, resolved once so the report, its config snapshot and its per-item rows are
+    one run (issue #68, PR #80 review round 15; issue #92).
+
+    evalscope puts everything a run produced under `<work_dir>/<timestamp>/`. `--no-timestamp` writes into the work
+    dir itself, so a run that names no stamp is read as the dir it wrote into. Taking the newest file in the tree
+    can put one run's scores beside another run's rows, so the run is picked before any file is read.
+    """
+    root = Path(arm_dir)
+    if not root.is_dir():
+        return root
+    runs = [p for p in root.iterdir() if p.is_dir() and STAMP_RE.match(p.name)]
+    if runs:
+        return max(runs, key=lambda p: (stamp_order(p.name), str(p)))
+    return root
+
+
+def evalscope_snapshot(arm_dir: Path, benchmark: str = "aa_lcr") -> dict:
+    """The config snapshot the run wrote (`configs/task_config.yaml` in its run dir).
+
+    That is where evalscope names what it read under: the judge, the generation settings, the seed, the batch. The
+    settings are read from the record the run wrote, not from the flags ablator passed, so a run whose flags were
+    dropped by the harness cannot be read as having run under them (issue #92).
+    """
+    run = evalscope_run_dir(arm_dir)
+    path = next((p for p in (run / "configs").glob("task_config.yaml") if p.is_file()), None)
+    if path is None:
+        return {}
+    try:
+        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def evalscope_report(arm_dir: Path, benchmark: str = "aa_lcr") -> dict:
+    """The harness's own report for one run, read from the run dir that names it (issue #92)."""
+    run = evalscope_run_dir(arm_dir)
+    reports = [p for p in sorted((run / "reports").rglob(f"{benchmark}.json")) if p.is_file()]
+    if not reports:
+        return {}
+    try:
+        return json.loads(reports[0].read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def judge_rows(arm_dir: Path, benchmark: str = "aa_lcr") -> list[Path]:
+    """The per-item rows the run wrote, in the layout it wrote them under
+    (`reviews/<model>/<benchmark>_<subset>.jsonl`, issue #92)."""
+    run = evalscope_run_dir(arm_dir)
+    return [p for p in sorted((run / "reviews").rglob(f"{benchmark}*.jsonl")) if p.is_file()]
+
+
+def judge_items(arm_dir: Path, benchmark: str = "aa_lcr", field: str | None = None) -> dict[str, dict]:
+    """item id -> what the judge produced for that item, as the harness names it (issue #92).
+
+    The item is keyed by the name the harness gives it (`sample_id`), because that is the name two runs of the
+    same dataset put on the same item; a row that names no id is keyed by the index the row itself carries. An
+    item whose judge produced no usable verdict keeps its status and is not read as wrong, so it stays out of the
+    paired sample (docs/proposal.md 7-A-5, issue #8).
+    """
+    field = field or HARNESS_FIELDS.get(benchmark, (None, None))[0]
+    out: dict[str, dict] = {}
+    for path in judge_rows(arm_dir, benchmark):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            score = row.get("sample_score") or {}
+            value = score.get("score") or {}
+            status = str(value.get("status") or "unjudged")
+            key = score.get("sample_id")
+            key = str(key) if key is not None else str(row.get("index"))
+            summary = value.get("judge_summary") or {}
+            values = value.get("value") or {}
+            # A value that a status outside the usable set carries is not a score the harness aggregates, so it
+            # is not read as a verdict either (issue #92, docs/proposal.md 7-A-5).
+            usable = status in USABLE_JUDGE_STATUSES
+            out[key] = {
+                "item_id": key,
+                "status": status,
+                "metric_named": field in values,
+                "correct": bool(values[field]) if usable and field in values else None,
+                "judge_models": summary.get("judge_models") or [],
+                "input_tokens": (score.get("sample_metadata") or {}).get("input_tokens"),
+                # The answer the model wrote, kept so a repeat can show whether the generation moved or only the
+                # judgement did (issue #68, PR #80 review round 5; issue #92).
+                "generation": value.get("prediction"),
+                "judged_by_the_run": bool(summary),
+                "usable": usable,
+                "scoring": "judge",
+            }
+    return out
+
+
+# -- SciCode through the official harness (issue #90) --------------------------------
+#
+# The facts are the record's provenance, read from the primary sources on 2026-12-01: the dataset (row count,
+# columns, license) and the official adapter (the benchmark name, the evaluation version it declares, the metrics
+# it names, the sandbox image it builds). `data/README.md` carries the same record at the same granularity.
+SCICODE = {
+    "harness": "evalscope",
+    "benchmark": "scicode",
+    "evaluation_version": "v1.2",
+    "dataset": "evalscope/SciCode",
+    "hf_dataset": "SciCode1/SciCode",
+    "split": "test",
+    "license": "apache-2.0",
+    "problems": 65,
+    # The subproblem count is read from the dataset's `sub_steps` column: 291 over the 65 rows, 1 to 15 per
+    # problem. The two metrics the adapter names have different denominators, so a rate on one is not a rate on
+    # the other (issue #90).
+    "subproblems": 291,
+    "subproblems_per_problem": {"min": 1, "max": 15},
+    "primary_metric": "main_problem_pass_rate",
+    "second_metric": "subproblem_pass_rate",
+    "sandbox_image": "scicode-benchmark:latest",
+    "source": "https://huggingface.co/datasets/SciCode1/SciCode",
+    "paper": "arxiv:2407.13168",
+}
+
+# The key the harness writes for a whole problem, apart from the metric names it aggregates.
+MAIN_PROBLEM_KEY = "main_problem"
+
+# Terminal-Bench 2.1 (issue #91). The facts are the record's provenance, read from the primary sources on
+# 2026-12-01: the official repository (license, the task count, what 2.1 changed from 2.0) and the harness's own
+# models (the fields a trial record carries, the rule that decides whether a trial's reward is valid).
+TERMINAL_BENCH = {
+    "harness": "harbor",
+    "benchmark": "terminal_bench",
+    "dataset": "terminal-bench/terminal-bench-2-1",
+    "version": "2.1",
+    "tasks": 90,
+    "license": "apache-2.0",
+    "source": "https://github.com/harbor-framework/terminal-bench-2-1",
+    # 2.1 is the more verified iteration of 2.0: 26 tasks were modified to fix bugs, change timeouts or
+    # resources, or improve robustness to reward hacking. The two versions are not one measurement read twice,
+    # so the record names the version the run read (issue #91).
+    "changed_from_2_0": 26,
+    "trials_per_task": 5,
+}
+
+# What a trial can be read as. The harness's own rule is that an exception whose policy has no valid reward does
+# not carry a score, so a trial that errored is named and not read as a zero (docs/proposal.md 7-A-5, issue #8,
+# issue #91).
+TRIAL_STATUSES = ("passed", "failed")
+AGENT_BENCHMARKS = ("terminal_bench",)
+
+# The level each task's paired sample is read on: the level the metric the record prints is read on. SciCode
+# prints a problem-level rate, so its paired sample is the problems both arms could read, and its step level is
+# reported as a second reading by `subproblem_pairs` (issue #90, issue #12). Terminal-Bench reads a task several
+# times, so its paired sample is the task and the value is the share of the trials each side could read
+# (issue #91).
+PAIR_LEVEL = {"scicode": "problem", "terminal_bench": "task"}
+# The field the record uses to name the items a run could not read, by scoring path: a verdict the judge could
+# not produce, code the sandbox could not run, or a trial whose reward the harness does not read as valid
+# (issues #90, #92 and #91).
+UNUSABLE_FIELD = {"scicode": "execution_unusable", "terminal_bench": "trial_unusable"}
+# What each benchmark is scored with. A run that submits a benchmark has to name that path, since the number the
+# record prints is what it answered (issues #90, #91 and #92).
+SCORING_PATH = {AA_LCR["benchmark"]: "judge", SCICODE["benchmark"]: "sandbox",
+                "terminal_bench": "agent and environment"}
+# The provenance read from the primary sources, keyed by the benchmark name the harness uses. A benchmark the
+# record has no provenance for is named only as what the run asked for, so no other dataset's license or count is
+# written under its name (issue #90, issue #92).
+PROVENANCE = {AA_LCR["benchmark"]: AA_LCR, SCICODE["benchmark"]: SCICODE,
+              "terminal_bench": TERMINAL_BENCH}
+
+
+def benchmark_record(benchmark: str) -> dict[str, Any]:
+    """The provenance the record carries for one benchmark read through the official harness (issues #90, #92 and
+    #91).
+
+    What the run scored with is part of the record: a judge model for AA-LCR, a sandbox image for SciCode, the agent
+    implementation and the environment for Terminal-Bench. The numbers here are the ones read from the primary
+    sources, not counts the run produced, and a fact the sources name for one dataset is not written under another
+    benchmark's name.
+    """
+    facts = PROVENANCE.get(benchmark)
+    if not facts:
+        return {"name": benchmark, "provenance_named": None}
+    record = {"name": benchmark}
+    for key in ("harness", "evaluation_version", "dataset", "version", "split", "license"):
+        if key in facts:
+            record[key] = facts[key]
+    if benchmark == SCICODE["benchmark"]:
+        record.update({"hf_dataset": facts["hf_dataset"], "problems_named": facts["problems"],
+                       "subproblems_named": facts["subproblems"], "primary_metric": facts["primary_metric"],
+                       "second_metric": facts["second_metric"], "sandbox_image_named": facts["sandbox_image"]})
+    elif benchmark == TERMINAL_BENCH["benchmark"]:
+        # The sources name no split for this dataset: the version is the dataset the repository holds, and the count
+        # is the task directories in it (issue #91).
+        record["tasks_named"] = facts["tasks"]
+        record["changed_from_2_0_named"] = facts["changed_from_2_0"]
+        record["trials_per_task_named"] = facts["trials_per_task"]
+    else:
+        record["items_named"] = facts["items"]
+    return record
+
+# What the harness can say about a subproblem: the code ran and its tests answered, or the code never ran.
+# The adapter counts a run that errored as 0, so a rate the harness printed includes subproblems the sandbox
+# could not execute. The record keeps those apart from a test that failed: an item the sandbox could not run is
+# not read as the model answering wrong (issue #90, docs/proposal.md 7-A-5, issue #8).
+EXECUTION_BENCHMARKS = ("scicode",)
+EXECUTED_STATUSES = ("executed", "test_failed")
+
+
+def execution_status(entry: dict) -> str:
+    """What one subproblem's record can say about the code the model wrote (issue #90)."""
+    result = entry.get("execution_result")
+    if isinstance(result, dict):
+        return "executed" if result.get("status") == "success" else "test_failed"
+    if "error occurred during code execution" in str(entry.get("explanation") or ""):
+        return "not_executed"
+    return "unknown"
+
+
+def execution_items(arm_dir: Path, benchmark: str = "scicode") -> dict[str, dict]:
+    """item id -> what the sandbox said about the model's code, per subproblem, as the harness wrote it
+    (issue #90).
+
+    The item is the problem the harness names, and each subproblem keeps the step number the dataset put on it.
+    A problem whose code could not be executed on one of its steps is not read as solved or unsolved: the step is
+    named as unexecuted and stays out of the paired sample.
+    """
+    out: dict[str, dict] = {}
+    for path in judge_rows(arm_dir, benchmark):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            sample_score = row.get("sample_score") or {}
+            value = sample_score.get("score") or {}
+            metadata = value.get("metadata") or {}
+            key = sample_score.get("sample_id")
+            key = str(key) if key is not None else str(row.get("index"))
+            steps = {}
+            for name, score_value in (value.get("value") or {}).items():
+                if name == MAIN_PROBLEM_KEY:
+                    continue
+                entry = metadata.get(name) or {}
+                steps[name] = {"status": execution_status(entry), "correct": bool(score_value),
+                               # The code the sandbox ran for this step, kept so a repeat can show the two reads
+                               # hit the same code path (issue #90, issue #68 PR #80 review round 5).
+                               "code": entry.get("executed_code")}
+            usable = bool(steps) and all(step["status"] in EXECUTED_STATUSES for step in steps.values())
+            out[key] = {
+                "item_id": key,
+                "problem_id": (sample_score.get("sample_metadata") or {}).get("problem_id"),
+                "status": str(value.get("status") or "unjudged"),
+                "subproblems": steps,
+                "correct": bool((value.get("value") or {}).get(MAIN_PROBLEM_KEY)) if usable else None,
+                "generation": value.get("prediction"),
+                "usable": usable,
+                "scoring": "execution",
+            }
+    return out
+
+
+def subproblem_scores(arm_dir: Path, benchmark: str = "scicode") -> dict[str, bool]:
+    """step name -> correctness for the subproblems whose code the sandbox ran (issue #90).
+
+    A step that never reached its tests is not in the result, since nothing answered on it. The record cannot call
+    the model wrong there, so the paired step reading is taken on the steps both arms executed.
+    """
+    return {f"{key}:{step}": step_entry["correct"] for key, entry in execution_items(arm_dir, benchmark).items()
+            for step, step_entry in (entry.get("subproblems") or {}).items()
+            if step_entry["status"] in EXECUTED_STATUSES}
+
+
+def subproblem_pairs(base_dir: Path, edited_dir: Path, benchmark: str = "scicode",
+                     seed: int = 0, n_resamples: int = 2000) -> dict[str, Any]:
+    """The step-level paired reading, on the steps both arms executed (issue #90, issue #12).
+
+    SciCode's problem-level rate and its step-level rate have different denominators, so the record keeps the two
+    readings apart instead of putting a step-level interval under a problem-level delta.
+    """
+    before, after = subproblem_scores(base_dir, benchmark), subproblem_scores(edited_dir, benchmark)
+    common = sorted(set(before) & set(after))
+    if not common:
+        return {"level": "subproblem", "n_pairs": 0}
+    diffs = [float(after[k]) - float(before[k]) for k in common]
+    ci = bootstrap_ci(diffs, seed, n_resamples)
+    return {"level": "subproblem", "n_pairs": len(common),
+            "base_acc": sum(before[k] for k in common) / len(common),
+            "arm_acc": sum(after[k] for k in common) / len(common),
+            "paired_delta_pp": sum(diffs) / len(diffs) * 100,
+            "method": "bootstrap_ci", "seed": seed, "n_resamples": n_resamples,
+            "ci_95_pp": [round(ci[0] * 100, 4), round(ci[1] * 100, 4)] if ci else None}
+
+
+def item_entries(arm_dir: Path, task: str, field: str | None = None) -> dict[str, dict]:
+    """The per-item entries the harness wrote for one task, in either scoring path (issues #90, #91 and #92).
+
+    A benchmark scored by a judge is read as a verdict, a benchmark that runs the model's code is read as an
+    execution, and a benchmark where the model works inside an environment is read as the trials the harness
+    recorded. All three name the items they could not read instead of counting them as wrong.
+    """
+    if task in AGENT_BENCHMARKS:
+        return trial_results(arm_dir, task)
+    if task in EXECUTION_BENCHMARKS:
+        return execution_items(arm_dir, task)
+    return judge_items(arm_dir, task, field)
+
+
+def harbor_job_dir(arm_dir: Path) -> Path:
+    """The job dir the harness wrote, resolved once so its config, its result and its trials are one run
+    (issue #68, PR #80 review round 15; issue #91).
+
+    `harbor run` puts everything a job produced under `<jobs_dir>/<job_name>/`, where the job name is the
+    timestamp the run named itself with. A run that names no stamp is read as the dir it wrote into. Taking the
+    newest file in the tree can put one run's trials beside another run's settings.
+    """
+    root = Path(arm_dir)
+    if not root.is_dir():
+        return root
+    jobs = [p for p in root.iterdir() if p.is_dir() and STAMP_RE.match(p.name)]
+    if jobs:
+        return max(jobs, key=lambda p: (stamp_order(p.name), str(p)))
+    return root
+
+
+def _read_json(path: Path) -> dict:
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def harbor_config(arm_dir: Path) -> dict:
+    """The job config the run wrote (`config.json` in its job dir).
+
+    That is where the harness names what the job read under: the dataset, the agent implementation, the model and
+    the endpoint, the environment type, the trials per task and the concurrency. The settings are read from the
+    record the run wrote, not from the flags ablator passed (issue #91).
+    """
+    return _read_json(harbor_job_dir(arm_dir) / "config.json")
+
+
+def harbor_result(arm_dir: Path, benchmark: str = "terminal_bench") -> dict:
+    """The harness's own job result, read from the job dir that names it (issue #91)."""
+    return _read_json(harbor_job_dir(arm_dir) / "result.json")
+
+
+def trial_status(trial: dict) -> str:
+    """What a trial record can say about the work the agent did inside its environment (issue #91).
+
+    `passed` and `failed` are answers the tests gave. A trial whose reward the harness does not read as valid is
+    named as `not_read`: an environment that could not start, a build that failed or an API error did not answer
+    on the model's work, so the record cannot call it wrong. A reward that is not a single 0 or 1 cannot be read
+    as a pass or a fail either, since the harness's own metric stops being produced as soon as a trial names more
+    than one reward or a value outside 0 and 1.
+    """
+    if not trial.get("reward_valid"):
+        return "not_read"
+    rewards = (trial.get("verifier_result") or {}).get("rewards") or {}
+    if not rewards:
+        return "no_reward_named"
+    if len(rewards) > 1 or any(value not in (0, 1) for value in rewards.values()):
+        return "reward_not_binary"
+    return "passed" if next(iter(rewards.values())) == 1 else "failed"
+
+
+def trial_results(arm_dir: Path, benchmark: str = "terminal_bench") -> dict[str, dict]:
+    """task name -> what the harness recorded for it, trial by trial (issue #91).
+
+    The item the harness names is the task, and a task is read `n_attempts` times, so the value kept for an item
+    is the share of the trials this run could read. A trial whose reward is not valid is named with its status
+    and stays out of the paired sample (docs/proposal.md 7-A-5, issue #8).
+    """
+    result = harbor_result(arm_dir, benchmark)
+    out: dict[str, dict] = {}
+    for trial in result.get("trial_results") or []:
+        task = str(trial.get("task_name") or "")
+        if not task:
+            continue
+        entry = out.setdefault(task, {"item_id": task, "trials": [], "scoring": "trial"})
+        entry["trials"].append({
+            "trial_name": str(trial.get("trial_name") or ""),
+            "status": trial_status(trial),
+            "exception_type": (trial.get("exception_info") or {}).get("exception_type"),
+            "agent": (trial.get("agent_info") or {}).get("name"),
+            "agent_version": (trial.get("agent_info") or {}).get("version"),
+            # The trajectory the run recorded for this trial, so a repeat can show whether the generations were
+            # the same or only the verifying moved (issue #68, PR #80 review round 5; issue #91).
+            "trajectory_sha": trajectory_sha(arm_dir, str(trial.get("trial_name") or "")),
+        })
+    for entry in out.values():
+        readable = [trial for trial in entry["trials"] if trial["status"] in TRIAL_STATUSES]
+        entry["usable"] = bool(readable)
+        entry["correct"] = (sum(1 for trial in readable if trial["status"] == "passed") / len(readable)
+                            if readable else None)
+    return out
+
+
+def trajectory_sha(arm_dir: Path, trial_name: str) -> str | None:
+    """The trajectory a trial recorded, hashed so two reads can be shown to hold the same work (issue #91).
+
+    The hash is taken over the steps the trajectory holds, not over the whole file: the harness writes a session id
+    and per-step timestamps that move between runs even when the generations were the same, so a file hash would
+    call two reads of the same work different. A trial that names no trajectory file cannot be shown to have
+    reused the same generations, so this names nothing and the repeat is read as the agent running again.
+    """
+    path = harbor_job_dir(arm_dir) / trial_name / "agent" / "trajectory.json"
+    if not path.is_file():
+        return None
+    steps = [step for step in (_read_json(path).get("steps") or []) if isinstance(step, dict)]
+    if not steps:
+        return None
+    content = [(step.get("step_id"), step.get("source"), step.get("message"), step.get("tool_calls"),
+                step.get("observation")) for step in steps]
+    return hashlib.sha256(json.dumps(content, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def eligible_k_values(max_k: int) -> list[int]:
+    """The k values the harness's own metric is produced for (issue #91).
+
+    The harness names `pass_at_k` only for these k, so a record that named another k would be a number ablator
+    made up rather than the metric the harness prints.
+    """
+    values = set()
+    k = 2
+    while k <= max_k:
+        values.add(k)
+        k *= 2
+    k = 5
+    while k <= max_k:
+        values.add(k)
+        k += 5
+    return sorted(values)
+
+
+def pass_at_k_for_task(n: int, passed: int, k: int) -> float:
+    """The harness's own reading of one task at k trials (issue #91)."""
+    if n - passed < k:
+        return 1.0
+    product = 1.0
+    for i in range(k):
+        product *= (n - passed - i) / (n - i)
+    return 1.0 - product
+
+
+def readable_trials(arm_dir: Path, benchmark: str = "terminal_bench") -> dict[str, list[dict]]:
+    """task name -> the trials this run could read, in the order the harness wrote them (issue #91)."""
+    entries = trial_results(arm_dir, benchmark)
+    return {key: [trial for trial in entry["trials"] if trial["status"] in TRIAL_STATUSES]
+            for key, entry in entries.items()}
+
+
+def harbor_metrics(arm_dir: Path, benchmark: str = "terminal_bench") -> dict[str, dict]:
+    """The numbers the harness produced for one dataset, each with the count it was read on (issue #91).
+
+    `mean_reward` is read on the tasks, one task one weight, because the paired sample the decision reads is the set
+    of tasks both arms could read. A mean over the trials would put more weight on a task that holds more readable
+    trials than on one that holds fewer, so an interval read over the tasks would not be an interval on that number
+    (issue #12). The two are kept apart when they can disagree, and the harness's own stats block is kept as it
+    wrote it so a reader can see which number came from where.
+
+    `pass_at_k` is read over the tasks that hold at least k readable trials. A task with fewer is not read as a
+    zero there; it is not in that reading at all. The k values are read through the largest number of readable
+    trials any task holds, so one thin task does not suppress a reading the other tasks support. The harness names
+    its own k values from the smallest task, so its `pass_at_k` can name fewer k than this reading does (issue #90,
+    issue #12).
+    """
+    per_task = {key: trials for key, trials in readable_trials(arm_dir, benchmark).items() if trials}
+    if not per_task:
+        return {}
+    trials = [trial for item in per_task.values() for trial in item]
+    passed = {key: sum(1 for trial in item if trial["status"] == "passed") for key, item in per_task.items()}
+    out: dict[str, dict] = {"mean_reward": {
+        "score": round(sum(passed[key] / len(item) for key, item in per_task.items()) / len(per_task), 6),
+        "num": len(per_task), "num_trials": len(trials)}}
+    counts = {len(item) for item in per_task.values()}
+    if len(counts) > 1:
+        out["trial_weighted_mean"] = {"score": round(sum(1 for trial in trials if trial["status"] == "passed")
+                                                     / len(trials), 6), "num": len(trials), "num_tasks": len(per_task)}
+    for k in eligible_k_values(max(counts)):
+        tasks = [key for key, item in per_task.items() if len(item) >= k]
+        if not tasks:
+            continue
+        out[f"pass_at_{k}"] = {"score": round(sum(pass_at_k_for_task(len(per_task[key]), passed[key], k)
+                                                  for key in tasks) / len(tasks), 6),
+                               "num": len(tasks), "num_trials": sum(len(per_task[key]) for key in tasks)}
+    return out
+
+
+def harbor_stats(arm_dir: Path, benchmark: str = "terminal_bench") -> dict[str, Any]:
+    """The stats block the harness wrote for one dataset, kept as it wrote them (issue #91).
+
+    The harness counts only the trials whose reward it reads as valid, so its own `n_trials` is the count this
+    record calls readable, and its `n_errors` is the count of trials it could not read. A record that has no stats
+    block measured nothing, and naming the trials is what keeps it from reading as a rate.
+    """
+    stats = (harbor_result(arm_dir, benchmark).get("stats") or {})
+    evals = stats.get("evals") or {}
+    if not isinstance(evals, dict):
+        return {}
+    return {str(key): value for key, value in sorted(evals.items()) if isinstance(value, dict)}
+
+
+def harbor_report(arm_dir: Path, benchmark: str = "terminal_bench") -> dict[str, Any]:
+    """The harness's numbers for one dataset, in the shape the reporting rule reads (issue #91).
+
+    The metric the record prints is the reading the paired sample is made on, so the pass-at-k readings stay
+    beside it with their own counts instead of standing under a task-level delta.
+    """
+    metrics = harbor_metrics(arm_dir, benchmark)
+    if not metrics:
+        return {}
+    report = {"name": benchmark, "metrics": [{"name": name, "score": value["score"], "num": value["num"]}
+                                             for name, value in metrics.items()]}
+    report["primary_metric_identity"] = {"name": "mean_reward"}
+    stats = harbor_stats(arm_dir, benchmark)
+    if stats:
+        report["harness_stats_named"] = stats
+    return report
+
+
+def harbor_settings(arm_dir: Path, benchmark: str = "terminal_bench") -> dict:
+    """The settings the run names in its own job config, in the field names the noise record compares
+    (issue #91).
+
+    For an agent benchmark the agent implementation and the environment are part of the identity: the same task
+    read by another agent, or run in another environment, is not one measurement read twice. The trials per task
+    and the concurrency are part of it too, since the value kept for an item is the share over that many trials.
+    A setting the config does not name is not called a setting the run read under; the harness has no seed to
+    name, so a run that names none records none instead of pretending the generations were pinned.
+    """
+    config = harbor_config(arm_dir)
+    agents = [agent for agent in (config.get("agents") or []) if isinstance(agent, dict)]
+    agent = agents[0] if len(agents) == 1 else {}
+    names = [str(a.get("name")) for a in agents if a.get("name")]
+    environment = config.get("environment")
+    environment = environment if isinstance(environment, dict) else {}
+    datasets = [item for item in (config.get("datasets") or []) if isinstance(item, dict)]
+    dataset = datasets[0] if len(datasets) == 1 else {}
+    versions = sorted({str((trial.get("agent_info") or {}).get("version") or "")
+                       for trial in (harbor_result(arm_dir, benchmark).get("trial_results") or [])} - {""})
+    return {"model": agent.get("model_name"),
+            "model_backend": agent.get("model_api_format"),
+            "model_loading": None,
+            "seed": config.get("seed"),
+            # The harness has no generation config of its own, so the budget is what the agent's kwargs name. A run
+            # that names none has no budget to record, and the record does not call the pipeline's default the
+            # budget the trials ran under (issues #8 and #91).
+            "generation_budget": (agent.get("kwargs") or {}).get("max_tokens")
+            or (agent.get("kwargs") or {}).get("max_new_tokens"),
+            # The concurrency is the field the harness names, kept under the name the noise record compares since
+            # it is what assembled the trials the runs were built from (issue #91).
+            "generation_batch_size": config.get("n_concurrent_trials"),
+            "greedy": None,
+            "judge": None,
+            "sandbox": None,
+            "decoding": None,
+            "agent": names[0] if len(names) == 1 else (names or None),
+            "agent_version": versions[0] if len(versions) == 1 else (versions or None),
+            "environment": environment.get("type"),
+            "n_attempts": config.get("n_attempts"),
+            "dataset": dataset.get("name"),
+            "dataset_ref": dataset.get("ref")}
+
+
+def trial_checks(arm_dir: Path, benchmark: str = "terminal_bench") -> dict[str, Any]:
+    """What the run recorded for each task, and which trials it could not read (issue #91).
+
+    A trial the environment could not start is named apart from a trial whose tests answered no, since the first
+    is not an answer the model got wrong (docs/proposal.md 7-A-5, issue #8).
+    """
+    entries = trial_results(arm_dir, benchmark)
+    counts = {key: entry["trials"] for key, entry in entries.items()}
+    trials = [trial for item in counts.values() for trial in item]
+    return {"named_tasks": len(counts), "named_trials": len(trials),
+            "readable": sum(1 for trial in trials if trial["status"] in TRIAL_STATUSES),
+            "not_read": {f"{key}:{trial['trial_name']}": trial["status"]
+                         for key, item in counts.items() for trial in item
+                         if trial["status"] not in TRIAL_STATUSES},
+            "exception_types": sorted({str(trial.get("exception_type")) for trial in trials
+                                       if trial.get("exception_type")})}
+
+
+def unusable_names(entries: dict[str, dict]) -> dict[str, str]:
+    """The items a run could not read, keyed by the name the harness put on them (issues #90, #91 and #92).
+
+    For a benchmark scored by execution the key is the step, since that is the item the tests answered on: a
+    problem is only unreadable through a step that never ran. For a benchmark read trial by trial the key is the
+    trial, since a task is only unreadable through the trials that hold it.
+    """
+    out: dict[str, str] = {}
+    for key, entry in entries.items():
+        sub = entry.get("subproblems")
+        trials = entry.get("trials")
+        if not sub and not trials:
+            if not entry.get("usable"):
+                out[key] = entry.get("status") or "nothing_recorded"
+            continue
+        for step, step_entry in (sub or {}).items():
+            if step_entry["status"] not in EXECUTED_STATUSES:
+                out[f"{key}:{step}"] = step_entry["status"]
+        # A task can be read on some trials and not on others, so the trials that never started are named even when
+        # the entry as a whole has a value to read (issue #91).
+        for trial in (trials or []):
+            if trial["status"] not in TRIAL_STATUSES:
+                out[f"{key}:{trial['trial_name']}"] = trial["status"]
+    return out
+
+
+def item_log(arm_dir: Path, task: str) -> Path | None:
+    """The per-item file the reader takes for one task (issue #68, PR #80 review round 15; issue #92).
+
+    lm-eval writes `samples_<task>_<timestamp>.jsonl` next to its record, evalscope writes
+    `reviews/<model>/<benchmark>_<subset>.jsonl` inside its run dir, and Harbor writes `result.json` in its job dir
+    with one dir per trial holding the trajectory it recorded (issues #92, #90 and #91). The reader takes the one
+    the layout names, so a script that reports a missing file names the file the reader actually looked for.
+    """
+    if task in AGENT_BENCHMARKS:
+        path = harbor_job_dir(arm_dir) / "result.json"
+        return path if path.is_file() else None
+    rows = judge_rows(arm_dir, task)
+    if rows:
+        return rows[0]
+    return sample_log(arm_dir, task)
+
+
+def read_path(entry: dict) -> tuple | str | None:
+    """What the run produced for one item, so a repeat can show the two reads hit the same thing
+    (issue #68, PR #80 review round 5; issues #92, #90 and #91).
+
+    For a judged benchmark this is the answer the model wrote. For a benchmark that runs code it is the code the
+    sandbox ran for each step, since the tests answer on the code and not on the text around it. For a benchmark
+    read trial by trial it is the trajectory each trial recorded, since the tests answer on the work the agent did
+    inside its environment. A step that names no code, or a trial that names no trajectory, does not show what ran,
+    so the path is left unknown instead of matching another unknown.
+    """
+    if entry.get("scoring") == "execution":
+        steps = list((entry.get("subproblems") or {}).items())
+        if not steps or any(step_entry.get("code") is None for _, step_entry in steps):
+            return None
+        return tuple(sorted((step, step_entry["code"]) for step, step_entry in steps))
+    if entry.get("scoring") == "trial":
+        # The trial names the harness put on them are random per run, so two runs of the same work are matched on
+        # the recorded content, not on the names (issue #91).
+        shas = [trial.get("trajectory_sha") for trial in entry.get("trials") or []]
+        if not shas or any(sha is None for sha in shas):
+            return None
+        return tuple(sorted(shas))
+    return entry.get("generation")
+
+
+def item_pairing(task: str, first_dir: Path, second_dir: Path) -> dict[str, Any] | None:
+    """What the two reads of one benchmark shared, and which side could have moved (issues #92, #90 and #91).
+
+    A path that only judges can move the judgement, so the record has to show the generations behind the two reads
+    were the same. A path that runs the model's code can move the code, the run of it, or both. A benchmark read
+    trial by trial can move the work the agent did inside its environment, the tests that answered on it, or both,
+    so the record shows the trajectories the two runs recorded. When the two reads produced different answers the
+    repeat read the generation, and the record says which side moved instead of calling the difference the judging
+    path's noise (issue #68, PR #80 review round 5). A dir the harness wrote no per-item rows for is not a scored
+    read, so this names nothing and the caller pairs by the harness's item id alone.
+    """
+    left, right = item_entries(first_dir, task), item_entries(second_dir, task)
+    common = sorted(set(left) & set(right))
+    if not common:
+        return None
+    same = sum(1 for key in common
+               if read_path(left[key]) is not None and read_path(left[key]) == read_path(right[key]))
+    side = ("agent" if task in AGENT_BENCHMARKS else "execution" if task in EXECUTION_BENCHMARKS else "judge")
+    return {"measured": side if same == len(common) else "generation",
+            "generations_equal_count": same, "generations_matched": same == len(common),
+            "paired_by": HARNESS_ITEM_KEY.get(task, "doc_id")}
+
+
+def judge_pairing(task: str, first_dir: Path, second_dir: Path) -> dict[str, Any] | None:
+    """`item_pairing` for a benchmark scored by a judge, kept for the reader that names it (issue #92)."""
+    return item_pairing(task, first_dir, second_dir)
+
+
+def context_check(items: dict[str, dict], max_context: int | None,
+                  budget: int | None) -> dict[str, Any]:
+    """Whether the items fit in the context the run read under, on the token counts the harness named.
+
+    The context length is the setting the server was started with, so a run that names no context length cannot
+    make the check and says so instead of reading every item as answerable. An item whose input and answer budget
+    exceed the context is named as an item this run could not read; it is not counted as a wrong answer
+    (issue #92, issue #8's rule that a rate is a measurement under a budget).
+    """
+    counts = [item["input_tokens"] for item in items.values() if item.get("input_tokens") is not None]
+    record = {"named_items": len(items), "items_naming_input_tokens": len(counts),
+              "max_input_tokens": max(counts) if counts else None,
+              "generation_budget": budget,
+              # The count is the prompt the harness was handed. It does not include the chat template or the
+              # judge call, so the check is read as the harness's own number, not as a tokenization ablator did.
+              "tokens_named_by": "the dataset's `input_tokens` column, kept per item by the harness"}
+    if max_context is not None:
+        record["context_length"] = max_context
+    if not counts:
+        # Nothing was read: an item whose input the harness did not name cannot be checked against a context.
+        record["status"] = ("cannot check; the run named no input tokens for its items" if items
+                            else "cannot check; the run wrote no per-item rows")
+        return record
+    if max_context is None:
+        record["status"] = "cannot check; the run named no context length"
+        return record
+    if budget is None:
+        # The answer needs room inside the context as well, so a run that names no budget cannot call the input
+        # fitted: the harness can still generate up to the context's own limit (issue #92, issue #8).
+        record["status"] = "cannot check; the run named no generation budget for the answer"
+        return record
+    over = [item["item_id"] for item in items.values()
+            if item.get("input_tokens") is not None and item["input_tokens"] + budget > max_context]
+    record["context_length"] = max_context
+    record["status"] = "fits" if not over else "does not fit"
+    record["items_that_do_not_fit"] = sorted(over)
+    return record
+
+
+def evalscope_settings(snapshot: dict) -> dict:
+    """The settings an evalscope run names in its own snapshot, in the field names the noise record compares
+    (issue #68, PR #80 review round 20; issue #92).
+
+    The judge is part of the identity: two runs that scored the same generations with a different judge model are
+    not one measurement read twice. The sandbox is part of it for a benchmark that runs the model's code: the
+    image the tests ran in, and the dependencies it carries, are what made the answer pass or fail (issues #90
+    and #92). A setting the snapshot does not name is not called a setting the run read under.
+    """
+    gen = snapshot.get("generation_config")
+    gen = gen if isinstance(gen, dict) else {}
+    model_args = snapshot.get("model_args")
+    model_args = model_args if isinstance(model_args, dict) else {}
+    sandbox = snapshot.get("sandbox")
+    sandbox = sandbox if isinstance(sandbox, dict) else {}
+    budget = gen.get("max_tokens") or gen.get("max_new_tokens")
+    names = sorted({(model.get("judge_id") or model.get("model_id"))
+                    for model in judge_models(snapshot.get("judge") or {})}) or None
+    if gen.get("temperature") in (0, 0.0) or gen.get("do_sample") is False:
+        greedy = True
+    elif gen.get("temperature") is not None or gen.get("do_sample") is not None:
+        greedy = False
+    else:
+        greedy = None
+    return {"model": snapshot.get("model_id") or snapshot.get("model"),
+            "model_backend": snapshot.get("eval_type"),
+            "model_loading": {key: value for key, value in sorted(model_args.items())} or None,
+            "seed": snapshot.get("seed"),
+            "generation_budget": budget,
+            "generation_batch_size": snapshot.get("eval_batch_size"),
+            "greedy": greedy,
+            "judge": names[0] if names and len(names) == 1 else names,
+            "sandbox": {key: value for key, value in sorted(sandbox.items())
+                        if key in ("engine", "image")} or None,
+            "decoding": {key: value for key, value in sorted(gen.items())
+                         if key not in ("max_tokens", "max_new_tokens")} or None}
 
 
 # Per-item field names come from the harness (issue #12): gsm8k logs `exact_match` with a
@@ -160,7 +1171,25 @@ def run_agentic(
 HARNESS_FIELDS = {
     "gsm8k": ("exact_match", "flexible-extract"),
     "ifeval": ("prompt_level_strict_acc", None),
+    # AA-LCR is scored by an LLM judge that writes one metric, `acc`, per item (issue #92).
+    "aa_lcr": ("acc", None),
+    # SciCode is scored by running the model's code against each subproblem's tests. The metric names are the
+    # ones the adapter declares, and the per-item value is the step number the dataset put on it (issue #90).
+    "scicode": ("main_problem_pass_rate", None),
+    # Terminal-Bench is scored by the tests the harness runs inside each task's environment, over the trials the
+    # run made per task. `mean_reward` is the reading the paired sample is made on: one task one weight, so the
+    # number the record prints and the interval it reports are the same quantity. `pass_at_k` is named separately
+    # because its denominator is the tasks holding at least k trials (issue #91, issue #12).
+    "terminal_bench": ("mean_reward", None),
 }
+
+# The name each harness puts on an item. The pairing a noise record has to be checked against is read on that
+# name, so a record that pairs by something else does not show the two reads hit the same items
+# (issue #68, PR #80 review round 5; issues #92 and #90).
+# For Terminal-Bench the name the harness puts on an item is the task, not the trial: the trial name carries a
+# random suffix the run drew, so two reads of the same task do not share it (issue #91).
+HARNESS_ITEM_KEY = {"gsm8k": "doc_id", "ifeval": "doc_id", "aa_lcr": "sample_id", "scicode": "sample_id",
+                    "terminal_bench": "task_name"}
 
 
 # A run names its files with a date stamp: `2026-11-22T17-23-42.928938` in current releases, `20261129_163404`
@@ -287,15 +1316,34 @@ def sample_log(arm_dir: Path, task: str) -> Path | None:
 
 
 def per_item_scores(arm_dir: Path, task: str,
-                    field: str | None = None, filter_name: str | None = None) -> dict[int, bool]:
-    """doc_id -> correctness for one task's per-item log (`--log_samples`)."""
-    log = sample_log(arm_dir, task)
-    if log is None:
-        return {}
+                    field: str | None = None, filter_name: str | None = None) -> dict[str | int, bool | float]:
+    """item -> correctness for one task's per-item log (`--log_samples`), or for the per-item rows an evalscope
+    run wrote (issue #12, issues #92, #90 and #91).
+
+    An item the judge produced no usable verdict for, or whose code the sandbox could not run, is not in the
+    result: those are not wrong answers, they are items this run could not read. The statuses are named by
+    `item_entries`, and the paired test is read on the items both sides could read (docs/proposal.md 7-A-5,
+    issue #8).
+
+    For SciCode the item the harness can read is one subproblem, so the keys name the problem and the step the
+    dataset put on it (issue #90). For Terminal-Bench the value is not a single answer but the share of the trials
+    this run could read for that task, so an exact test that reads 0/1 answers cannot be run on it
+    (issue #91).
+    """
     field = field or HARNESS_FIELDS.get(task, (None, None))[0]
     if field is None:
         return {}
-    out: dict[int, bool] = {}
+    entries = item_entries(arm_dir, task, field)
+    if entries:
+        # The result is read on the level the metric the record prints is read on, so a step-level interval is not
+        # put under a problem-level delta (issue #90, issue #12). A step the sandbox could not run is named by
+        # `unusable_names` instead of being read as wrong.
+        return {key: entry["correct"] for key, entry in entries.items()
+                if entry.get("usable") and entry.get("correct") is not None}
+    log = sample_log(arm_dir, task)
+    if log is None:
+        return {}
+    out: dict[str | int, bool] = {}
     for line in log.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
@@ -327,6 +1375,10 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
         items_b = per_item_scores(base_dir, task, field, filt) if base_dir else {}
         items_a = per_item_scores(edited_dir, task, field, filt) if edited_dir else {}
         common = sorted(set(items_b) & set(items_a))
+        # The name and the level the pairing is read on are named whether or not the sample resolved to an
+        # interval, since a run with no pair on that level still read on it (issue #90, issue #12).
+        entry["paired_by"] = HARNESS_ITEM_KEY.get(task, "doc_id")
+        entry["paired_level"] = PAIR_LEVEL.get(task, "item")
         if method == "bootstrap_ci" and common:
             diffs = [float(items_a[k]) - float(items_b[k]) for k in common]
             ci = bootstrap_ci(diffs, seed, n_resamples)
@@ -348,13 +1400,69 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
                                  if stderr is not None else None)
             entry["decidable"] = bool(entry["ci_95_pp"] and
                                       (entry["ci_95_pp"][0] > 0 or entry["ci_95_pp"][1] < 0))
+        unusable_b = unusable_names(item_entries(base_dir, task, field)) if base_dir else {}
+        unusable_a = unusable_names(item_entries(edited_dir, task, field)) if edited_dir else {}
+        if unusable_b or unusable_a:
+            # The interval is read on the items both sides could read, so the items the judge could not verdict
+            # or the code the sandbox could not run are named instead of counted as wrong (docs/proposal.md
+            # 7-A-5, issue #8, issues #92 and #90).
+            entry[UNUSABLE_FIELD.get(task, "judge_unusable")] = {"before": unusable_b, "after": unusable_a}
+        if base_dir and edited_dir and task in EXECUTION_BENCHMARKS + AGENT_BENCHMARKS:
+            # Both readings are kept apart: the delta above is the reading the report printed, and the other level
+            # is read on its own denominator — the steps both arms executed for SciCode, the tasks holding at least
+            # k trials for Terminal-Bench (issue #90, issue #91, issue #12).
+            entry["metrics"] = {"before": report_metrics(before["scores"].get(task, {})),
+                                "after": report_metrics(after["scores"].get(task, {}))}
+            if task in EXECUTION_BENCHMARKS:
+                entry["subproblem_pairs"] = subproblem_pairs(base_dir, edited_dir, task, seed, n_resamples)
         deltas[task] = entry
     return {"tasks": before.get("tasks"), "deltas": deltas}
 
 
+def report_score(report: dict, field: str | None = None) -> float | None:
+    """The score an evalscope report names for one benchmark (issue #92).
+
+    The report keeps its metrics as a list, so the number is the metric the report names as primary, or the metric
+    the task table names when the report names no primary. A count (`num`) is bookkeeping, not a score, and a
+    report whose metric list holds no usable score is not read as 0.
+    """
+    metrics = [metric for metric in (report.get("metrics") or []) if isinstance(metric, dict)]
+    named = (report.get("primary_metric_identity") or {}).get("name")
+    for metric in metrics:
+        if metric.get("name") in (field, named) and isinstance(metric.get("score"), (int, float)) \
+                and not isinstance(metric.get("score"), bool):
+            return float(metric["score"])
+    for metric in metrics:
+        score = metric.get("score")
+        if isinstance(score, (int, float)) and not isinstance(score, bool):
+            return float(score)
+    return None
+
+
+def report_metrics(report: dict) -> dict[str, dict]:
+    """The metrics an evalscope report names, each with the count it was read on (issue #90).
+
+    SciCode's two metrics have different denominators, so a rate read on one is not a rate read on the other and
+    the record has to keep them apart.
+    """
+    out: dict[str, dict] = {}
+    for metric in (report.get("metrics") or []):
+        if not isinstance(metric, dict):
+            continue
+        score = metric.get("score")
+        if isinstance(score, (int, float)) and not isinstance(score, bool):
+            out[str(metric.get("name"))] = {"score": float(score), "num": metric.get("num")}
+    return out
+
+
 def _primary_score(entry: dict) -> float | None:
     """Resolve the primary metric of a harness entry; falls back to the first
-    non-bookkeeping numeric value (alphabetical for determinism)."""
+    non-bookkeeping numeric value (alphabetical for determinism).
+
+    An evalscope report carries its metrics as a list, so `schema_version` is not its score (issue #92).
+    """
+    if isinstance(entry.get("metrics"), list):
+        return report_score(entry)
     for key in ("exact_match,flexible-extract", "exact_match,strict-match",
                 "acc_norm,none", "acc,none", "exact_match,none",
                 "prompt_level_strict_acc,none"):
@@ -417,22 +1525,20 @@ def harness_settings(record: dict) -> dict:
             "decoding": {key: value for key, value in gen.items() if key != "max_new_tokens"}}
 
 
-def budget_from_results(arm_dir: Path) -> int | None:
-    """The generation budget the harness actually ran under, read from its own results.json (issue #8).
+def budget_from_results(arm_dir: Path, benchmark: str = "aa_lcr") -> int | None:
+    """The generation budget the harness actually ran under, read from its own record (issue #8).
 
     A benchmark rate is a measurement under a budget: under a budget shorter than what the model needs to reach
     its answer, the number measures the truncation. The table records it so two arms read under different
     budgets are not read as one measurement, and so a null repeat can be checked against the run that reads it
     (issue #68, PR #80 review round 3). The record is resolved from the output layout, not from one file name
-    (issue #68, PR #80 review round 15).
+    (issue #68, PR #80 review round 15). An evalscope run names its budget in the config snapshot it wrote, so the
+    same reader takes it from there (issue #92).
     """
-    record = harness_record(arm_dir)
-    if not record:
-        return None
-    return harness_settings(record).get("generation_budget")
+    return run_identity(arm_dir, benchmark).get("generation_budget")
 
 
-def run_identity(arm_dir: Path) -> dict:
+def run_identity(arm_dir: Path, benchmark: str = "aa_lcr") -> dict:
     """What the harness run that wrote this per-item dir read under, as its own record names it (issue #68).
 
     The model, the seed and the generation settings are what make two reads the same measurement. The harness
@@ -440,8 +1546,19 @@ def run_identity(arm_dir: Path) -> dict:
     and the decoding settings are compared as the record carries them: two runs that read the same checkpoint
     under a different temperature or sampling rule are not one measurement read twice. The settings are read from
     the layout the record wrote them under, and the record is the one the run named
-    (issue #68, PR #80 review rounds 7, 9, 10 and 20).
+    (issue #68, PR #80 review rounds 7, 9, 10 and 20). An evalscope run names what it read under in the config
+    snapshot it wrote, including the judge, so the identity is read from that snapshot when the dir holds one
+    (issue #92). An agent benchmark run names what it read under in the job config the harness wrote, including the
+    agent implementation and the environment, so the identity is read from that config when the dir holds one
+    (issue #91).
     """
+    if benchmark in AGENT_BENCHMARKS:
+        if not harbor_config(arm_dir):
+            return {}
+        return harbor_settings(arm_dir, benchmark)
+    snapshot = evalscope_snapshot(arm_dir, benchmark)
+    if snapshot:
+        return evalscope_settings(snapshot)
     record = harness_record(arm_dir)
     if not record:
         return {}
