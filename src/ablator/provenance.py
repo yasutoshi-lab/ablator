@@ -131,20 +131,49 @@ def max_memory_for_load() -> dict[Any, Any] | None:
 
     The cap is not the request. A run that asks for 20GiB on a card with 12GiB free is read under 12GiB minus the
     headroom, so the record has to carry the value the load actually used.
+
+    Each GPU key is capped on its own card (issue #83, PR #117 review round 1). The env names budgets per device
+    index, so reading one card's free memory for every index gives GPU 1 a cap decided on GPU 0: after the base
+    filled GPU 0, a card that is free can be handed a cap smaller than its own, or a negative one, and the load
+    offloads to CPU or fails for no reason the card explains. A card with nothing left contributes 0, which the
+    record reads as "this card holds nothing", not as a budget it was asked to hold.
     """
     if not os.environ.get("ABULATOR_MAX_MEMORY"):
         return None
     parsed = {int(k) if str(k).isdigit() else k: v for k, v in json.loads(os.environ["ABULATOR_MAX_MEMORY"]).items()}
     if torch.cuda.is_available():
         # max_memory is not capped by the VRAM actually free: a second model
-        # load on one card over-commits it. Cap the GPU budget to what is
-        # left, leaving headroom for activations.
-        free, total = torch.cuda.mem_get_info()
-        headroom = total // 20
+        # load on one card over-commits it. Cap each GPU budget on that card,
+        # leaving headroom for activations (issue #83, PR #117 review round 1).
         for k, v in list(parsed.items()):
             if isinstance(k, int):
-                parsed[k] = min(_memory_bytes(v), free - headroom)
+                free, total = torch.cuda.mem_get_info(k)
+                parsed[k] = min(_memory_bytes(v), max(free - total // 20, 0))
     return parsed
+
+
+def cap_record(device: Any, cap: dict[Any, Any] | None) -> dict[str, Any]:
+    """What one side was read under, and whether the cap could constrain that read (issue #83, PR #117 review
+    round 1).
+
+    `max_memory` is a device-map input. It decides where modules go only when the device map is inferred, which is
+    what `--device auto` asks for. A device named as it is — `cuda`, `cuda:1`, `cpu` — puts the whole model on that
+    device, and the number the environment named did not constrain the load. A record that prints the number for
+    an explicit device reads as a cap the measurement was taken under, when the model can still pass it.
+
+    The dtype is not part of this. A cap moves modules off a card; it does not quantize them (docs/proposal.md
+    3.2 [1]).
+    """
+    inferred = isinstance(device, dict) or str(device) in ("auto", "balanced", "balanced_low_0", "sequential")
+    if cap is None:
+        reason = "the environment named no budget, so this load was read under no cap"
+    elif inferred:
+        reason = "the device map was inferred, so the cap decided where the modules went"
+    else:
+        reason = ("the device was named as it is, so the cap did not decide where the modules went. The whole model "
+                  "went to that device")
+    return {"device": device, "max_memory": cap, "cap_enforced_by_the_device_map": inferred and cap is not None,
+            "reason": reason}
 
 
 def load_artifact_model(source: Path | str, *, device: str, dtype: torch.dtype = BF16,
@@ -156,8 +185,12 @@ def load_artifact_model(source: Path | str, *, device: str, dtype: torch.dtype =
     same run measures under two budgets depending on whether `--save` was used (issue #83). bf16 stays bf16: the
     cap moves modules off the card, it does not quantize them (docs/proposal.md 3.2 [1]).
 
-    Returns the model and the cap it was read under, so the caller can record the number the load used instead of
-    the number the environment asked for.
+    The cap decides where modules go only when the device map is inferred. A device named as it is puts the whole
+    model there, and the caller has to record that the number did not constrain this load (`cap_record`, issue #83
+    PR #117 review round 1).
+
+    Returns the model and the cap it was given, so the caller can record the number the load used instead of the
+    number the environment asked for.
     """
     artifact = Path(source)
     msg = check_message(artifact)

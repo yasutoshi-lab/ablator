@@ -102,8 +102,11 @@ uv run --no-sync ablator edit --model $MODEL --run-dir $RUN --save --rank 4
 # [4] 評価（残存拒否・KL・teacher-forced divergence・過剰拒否・退化検出）
 uv run --no-sync ablator eval --model $MODEL --run-dir $RUN --suite smoke --benign-set xstest_en
 #   保存済みの artifact を read する eval は、base と同じ entry を通す。上限は load の時点で読むので、二つ目の
-#   load は first が card に載せた後に見える free を読む（issue #83）。record は eval event の `read_under` に
-#   side ごとの device と実際に使った上限を残す。環境が予算を名で置かない run は None と書く
+#   load は first が card に載せた後に見える free を読む（issue #83）。GPU の key はその card ごとの free で cap
+#   する。record は eval event の `read_under` に side ごとの device と実際に使った上限を残す。device を名で
+#   指定した load は model 全体をその device に載せるので、上限は device map を推導するときだけ module の位置を
+#   決める。`cap_enforced_by_the_device_map` が false の run を、予算の下で測った measurement と読まない。環境が
+#   予算を名で置かない run は None と書く（issue #83、PR #117 review round 1）
 
 # [5] BF16 エクスポート / [6] 集計・モデルカード
 uv run --no-sync ablator export --model $MODEL --run-dir $RUN

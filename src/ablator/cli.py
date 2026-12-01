@@ -40,8 +40,8 @@ from .evaluate.refusal import (REFUSAL_LABELS, KeywordJudge, budget_shortfall,
 from .extract.direction import cosine_similarity_matrix, difference_of_means, orthogonalize
 from .extract.residuals import collect_hidden_states
 from .hooks import AblationHook
-from .provenance import (load_artifact_model, load_model_and_tokenizer, max_memory_for_load, pinned_commit,
-                         real_device, same_base_as_recorded)
+from .provenance import (cap_record, load_artifact_model, load_model_and_tokenizer, max_memory_for_load,
+                         pinned_commit, real_device, same_base_as_recorded)
 from .report import claim_types, comparison_table, load_eval_results, plot_tradeoff, render_model_card
 from .retention import SECTION_FILES, check_overwrite, check_readback, record_estimate
 
@@ -1350,13 +1350,16 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # The source the edited side was read from, so a rate is not attributed to an artifact this call did not
         # load (issue #70, review round 11).
         weights_source=weights_source,
-        # What each side was read under. The memory cap is read at the moment of each load, so two loads on one
-        # card do not get the same number: the second sees the VRAM the first left (issue #83). A call that loaded
-        # no model names no cap, and a value the environment asked for is not a cap the load used. bf16 stays bf16
-        # under a cap: the cap moves modules off the card, it does not quantize them (docs/proposal.md 3.2 [1]).
+        # What each side was read under. The cap is read at the moment of each load, so two loads on one card do
+        # not get the same number: the second sees the VRAM the first left (issue #83). The cap decides where
+        # modules go only when the device map is inferred; a device named as it is carries the whole model, so the
+        # record has to say whether the number constrained this read (issue #83, PR #117 review round 1). A call
+        # that loaded no model names no cap, and a value the environment asked for is not a cap the load used.
+        # bf16 stays bf16 under a cap: the cap moves modules off a card, it does not quantize them
+        # (docs/proposal.md 3.2 [1]).
         read_under={"loaded_by_this_call": skip != {name for name, _ in active},
-                    "base_device": args.device, "edited_device": args.edited_device or args.device,
-                    "base_max_memory": base_cap, "edited_max_memory": edited_cap},
+                    "base": cap_record(args.device, base_cap),
+                    "edited": cap_record(args.edited_device or args.device, edited_cap)},
         # The base this call read, named as the commit it pinned before loading. The event is the only place a
         # record written before the section carried its own base can be read for the base it compared against
         # (issue #70, PR #95 review round 20).
@@ -1715,9 +1718,10 @@ def cmd_heal(args: argparse.Namespace) -> int:
                               trigger=t, pairs=len(pairs), trained=trained, decision=decision,
                               # The cap the trained model was read under is read at the moment of the load, so a
                               # run that trained nothing names no cap instead of the budget the environment asked
-                              # for (issue #83).
-                              read_under={"loaded_by_this_call": bool(trained), "device": args.device,
-                                          "max_memory": heal_cap})
+                              # for. The record also says whether that cap could constrain the placement, which it
+                              # cannot when the device was named as it is (issue #83, PR #117 review round 1).
+                              read_under={"loaded_by_this_call": bool(trained), "read": cap_record(args.device,
+                                                                                                    heal_cap)})
 
     if decision and not decision["passed"]:
         print(f"heal did not pass: {decision['reasons']} (issue #14)", file=sys.stderr)

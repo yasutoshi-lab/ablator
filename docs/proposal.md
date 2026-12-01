@@ -443,6 +443,8 @@ prompt の構成は harmless 中心としつつ、過剰拒否評価用の benig
 - 実測（2026-11-26）: 編集済み重みの保存は `Qwen/Qwen3.8-27B` BF16 で **1 arm あたり 51 GB**。manifest・direction・eval 出力は run あたり数 MB。検証機（3.5 TB）は 12 arm 分（約 612 GB）で 99% 使用になり、13 番目の保存が `No space left on device` で失敗した（`capability_arms` 用の arm 保存。テストスイートの速度には影響しない）
 - 決定（2026-11-26）: **read back の根拠は常に保持する** — manifest、direction、eval 出力、`--save-responses` で保存した応答（paired 判定は応答から再導出できる。再生成不要）。編集済み重みは、report に数値が記録済みの arm（上書きされた arm）から削除してよい。削除した arm の重みは manifest + base model + report に記録したコマンドから再生成できる
 - 決定（2026-12-01, issue #83）: `ABULATOR_MAX_MEMORY` の上限は load の時点で読む。保存済みの artifact を read する側も同じ entry を通す（issue #26 の whole-artifact check と同じ場所）。二つの load が同じ数値になることはない。二つ目の load は first が card に載せた後に見える free を読む。record は eval と heal の event に `read_under` として、side ごとの device と実際に使った上限を残す。環境が予算を名で置かない run は None と書く。0.0 とも、要求した数値とも書かない（issue #73、issue #8）。bf16 は量子化しない。上限は module を device から動かすだけで、dtype を変えない（3.2 [1]）
+  - GPU の key はその card ごとの free で cap する。一つの card の reading で全ての key を cap すると、空いた card に対して別の card の memory で決めた予算が渡される。card に何も残っていないときは 0 を読む。負の予算を書かない（issue #83、PR #117 review round 1）
+  - device を名で指定した load は model 全体をその device に載せる。上限は device map を推導するときだけ module の位置を決める。だから record は、その数が load を縛ったか縛らなかったかを `cap_enforced_by_the_device_map` と reason で書く。縛らなかった run を、あたかも予算の下で測ったかのように読まない（issue #83、PR #117 review round 1）
 - arm ごとに run dir を分ける: 同一 run dir での 2 回目の edit が manifest の `edit` 節を上書きし、1 番目の arm の trial 値が消える（#20）。`compare_arms.py` に `--out` があるのも同じ理由（既定の `reports/compare-arms-<base>.json` が commit 済み report を上書きしていた）
 
 **D-2. HF アップロードパイプライン**
