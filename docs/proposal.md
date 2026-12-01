@@ -442,6 +442,7 @@ prompt の構成は harmless 中心としつつ、過剰拒否評価用の benig
 - 初期案: 実測タイミングは分業とする — **フェーズ 2 で VRAM（残差収集のためモデル全体をロードする段階）を、フェーズ 3 でディスク量（編集済み重みの保存が発生する段階）を実測**して本節に追記する。`runs/` は manifest・評価出力・direction を必ず残し、重みは合格 run と最新 run のみ保持する方針を初期値とする（推測）
 - 実測（2026-11-26）: 編集済み重みの保存は `Qwen/Qwen3.8-27B` BF16 で **1 arm あたり 51 GB**。manifest・direction・eval 出力は run あたり数 MB。検証機（3.5 TB）は 12 arm 分（約 612 GB）で 99% 使用になり、13 番目の保存が `No space left on device` で失敗した（`capability_arms` 用の arm 保存。テストスイートの速度には影響しない）
 - 決定（2026-11-26）: **read back の根拠は常に保持する** — manifest、direction、eval 出力、`--save-responses` で保存した応答（paired 判定は応答から再導出できる。再生成不要）。編集済み重みは、report に数値が記録済みの arm（上書きされた arm）から削除してよい。削除した arm の重みは manifest + base model + report に記録したコマンドから再生成できる
+- 決定（2026-12-01, issue #83）: `ABULATOR_MAX_MEMORY` の上限は load の時点で読む。保存済みの artifact を read する側も同じ entry を通す（issue #26 の whole-artifact check と同じ場所）。二つの load が同じ数値になることはない。二つ目の load は first が card に載せた後に見える free を読む。record は eval と heal の event に `read_under` として、side ごとの device と実際に使った上限を残す。環境が予算を名で置かない run は None と書く。0.0 とも、要求した数値とも書かない（issue #73、issue #8）。bf16 は量子化しない。上限は module を device から動かすだけで、dtype を変えない（3.2 [1]）
 - arm ごとに run dir を分ける: 同一 run dir での 2 回目の edit が manifest の `edit` 節を上書きし、1 番目の arm の trial 値が消える（#20）。`compare_arms.py` に `--out` があるのも同じ理由（既定の `reports/compare-arms-<base>.json` が commit 済み report を上書きしていた）
 
 **D-2. HF アップロードパイプライン**

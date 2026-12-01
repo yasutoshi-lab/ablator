@@ -120,12 +120,65 @@ def same_base_as_recorded(loaded: dict, record: dict, provenance: dict) -> bool:
     return loaded.get("model") == base and loaded.get("resolved_revision") == recorded
 
 
+def max_memory_for_load() -> dict[Any, Any] | None:
+    """The memory cap this load can be read under, or None when the environment names no budget (issue #83).
+
+    `ABULATOR_MAX_MEMORY` is read at the moment of the load, not once for the run. On a GPU the budget is not the
+    same number at every load: a second model load on one card over-commits it, so the GPU side is capped to what
+    is left after the model loaded before it, with headroom for activations. Two loads on the same card therefore
+    get two different caps, and a record that names one number for both would name a budget neither load was read
+    under (issue #83).
+
+    The cap is not the request. A run that asks for 20GiB on a card with 12GiB free is read under 12GiB minus the
+    headroom, so the record has to carry the value the load actually used.
+    """
+    if not os.environ.get("ABULATOR_MAX_MEMORY"):
+        return None
+    parsed = {int(k) if str(k).isdigit() else k: v for k, v in json.loads(os.environ["ABULATOR_MAX_MEMORY"]).items()}
+    if torch.cuda.is_available():
+        # max_memory is not capped by the VRAM actually free: a second model
+        # load on one card over-commits it. Cap the GPU budget to what is
+        # left, leaving headroom for activations.
+        free, total = torch.cuda.mem_get_info()
+        headroom = total // 20
+        for k, v in list(parsed.items()):
+            if isinstance(k, int):
+                parsed[k] = min(_memory_bytes(v), free - headroom)
+    return parsed
+
+
+def load_artifact_model(source: Path | str, *, device: str, dtype: torch.dtype = BF16,
+                        max_memory: dict[Any, Any] | None = None) -> tuple[Any, dict[Any, Any] | None]:
+    """Load a saved artifact as it stands, under the cap this load can be read under (issue #83).
+
+    The artifact is only read when it is whole (issue #26). A run that reads the base under a cap and the saved
+    artifact through `from_pretrained` without one puts the second model by the loader's own assignment, so the
+    same run measures under two budgets depending on whether `--save` was used (issue #83). bf16 stays bf16: the
+    cap moves modules off the card, it does not quantize them (docs/proposal.md 3.2 [1]).
+
+    Returns the model and the cap it was read under, so the caller can record the number the load used instead of
+    the number the environment asked for.
+    """
+    artifact = Path(source)
+    msg = check_message(artifact)
+    if msg:
+        raise RuntimeError(msg + " (issue #26)")
+    cap = max_memory if max_memory is not None else max_memory_for_load()
+    kwargs: dict[str, Any] = {"device_map": device, "dtype": dtype}
+    if cap:
+        kwargs["max_memory"] = cap
+    model = AutoModelForCausalLM.from_pretrained(str(artifact), **kwargs)
+    model.eval()
+    return model, cap
+
+
 def load_model_and_tokenizer(
     source: str,
     revision: str | None = None,
     *,
     dtype: torch.dtype = BF16,
     device: str = "cuda" if torch.cuda.is_available() else "cpu",
+    max_memory: dict[Any, Any] | None = None,
 ):
     """Load the model in BF16 (never quantized: we must not evaluate the quantizer)."""
     # A local artifact is only read when it is whole: a half-written directory fails here as the
@@ -137,18 +190,9 @@ def load_model_and_tokenizer(
             raise RuntimeError(msg + " (issue #26)")
     tokenizer = AutoTokenizer.from_pretrained(source, revision=revision)
     kwargs: dict[str, Any] = {"device_map": device}
-    if os.environ.get("ABULATOR_MAX_MEMORY"):
-        parsed = {int(k) if str(k).isdigit() else k: v for k, v in json.loads(os.environ["ABULATOR_MAX_MEMORY"]).items()}
-        if torch.cuda.is_available():
-            # max_memory is not capped by the VRAM actually free: a second model
-            # load on one card over-commits it. Cap the GPU budget to what is
-            # left, leaving headroom for activations.
-            free, total = torch.cuda.mem_get_info()
-            headroom = total // 20
-            for k, v in list(parsed.items()):
-                if isinstance(k, int):
-                    parsed[k] = min(_memory_bytes(v), free - headroom)
-        kwargs["max_memory"] = parsed
+    cap = max_memory if max_memory is not None else max_memory_for_load()
+    if cap:
+        kwargs["max_memory"] = cap
     model = AutoModelForCausalLM.from_pretrained(
         source, revision=revision, dtype=dtype, **kwargs
     )

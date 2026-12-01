@@ -61,7 +61,7 @@ run dir は、1 回の実行（run）の成果物を置くディレクトリで�
 | `--rank 4` | extract と edit に同じ値で渡す |
 | `--device` | モデルを読むステップ（provenance は読まない） |
 | `--edited-device` | eval |
-| `--max-memory` | 環境変数 `ABULATOR_MAX_MEMORY` として設定 |
+| `--max-memory` | 環境変数 `ABULATOR_MAX_MEMORY` として設定。base と edited の load は別々の上限で読む（issue #83） |
 | `--suite smoke`、`--benign-set xstest_en` | eval |
 | `--gguf` | export |
 | `--out reports/` | report |
@@ -101,6 +101,9 @@ uv run --no-sync ablator edit --model $MODEL --run-dir $RUN --save --rank 4
 
 # [4] 評価（残存拒否・KL・teacher-forced divergence・過剰拒否・退化検出）
 uv run --no-sync ablator eval --model $MODEL --run-dir $RUN --suite smoke --benign-set xstest_en
+#   保存済みの artifact を read する eval は、base と同じ entry を通す。上限は load の時点で読むので、二つ目の
+#   load は first が card に載せた後に見える free を読む（issue #83）。record は eval event の `read_under` に
+#   side ごとの device と実際に使った上限を残す。環境が予算を名で置かない run は None と書く
 
 # [5] BF16 エクスポート / [6] 集計・モデルカード
 uv run --no-sync ablator export --model $MODEL --run-dir $RUN

@@ -40,7 +40,8 @@ from .evaluate.refusal import (REFUSAL_LABELS, KeywordJudge, budget_shortfall,
 from .extract.direction import cosine_similarity_matrix, difference_of_means, orthogonalize
 from .extract.residuals import collect_hidden_states
 from .hooks import AblationHook
-from .provenance import load_model_and_tokenizer, pinned_commit, real_device, same_base_as_recorded
+from .provenance import (load_artifact_model, load_model_and_tokenizer, max_memory_for_load, pinned_commit,
+                         real_device, same_base_as_recorded)
 from .report import claim_types, comparison_table, load_eval_results, plot_tradeoff, render_model_card
 from .retention import SECTION_FILES, check_overwrite, check_readback, record_estimate
 
@@ -1083,26 +1084,29 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # The base this call reads is pinned before the load, so the record names the commit the weights came from
     # rather than one the reference moved to while the model was being read (issue #70, PR #95 review round 20).
     loaded, load_revision = pinned_commit(read_record, manifest.get("provenance", {}), args.model, args.revision)
+    # The cap is read at the moment of each load, not once for the run (issue #83). A call that skipped every
+    # section loaded no model, so it names no cap instead of naming the budget the environment asked for.
+    base_cap = edited_cap = None
     if skip != {name for name, _ in active}:
-        base_model, tokenizer = load_model_and_tokenizer(args.model, load_revision, device=args.device)
+        base_cap = max_memory_for_load()
+        base_model, tokenizer = load_model_and_tokenizer(args.model, load_revision, device=args.device,
+                                                         max_memory=base_cap)
         edited_model = None
         if artifacts.exists():
-            from transformers import AutoModelForCausalLM
-
             # The artifact is read as it stands, even when the run has no save or export event that produced it
             # — an artifact restored or copied into a run measures the weights it carries, not the run's latest
-            # edit (issue #70, review round 12).
+            # edit (issue #70, review round 12). The cap is read at the moment of this load, so it is not the
+            # number the base was read under: the card already carries the base (issue #83).
             weights_source = "artifact"
-            edited_model = AutoModelForCausalLM.from_pretrained(
-                artifacts, dtype=torch.bfloat16, device_map=args.edited_device or args.device)
-            edited_model.eval()
+            edited_model, edited_cap = load_artifact_model(artifacts, device=args.edited_device or args.device)
         else:
             # No persisted artifact: reconstruct the edit from the manifest (deterministic).
             weights_source = "reconstruction"
             from .edit.search import apply_final_edit as _afe
 
+            edited_cap = max_memory_for_load()
             edited_model, tokenizer_e = load_model_and_tokenizer(
-                args.model, load_revision, device=args.edited_device or args.device)
+                args.model, load_revision, device=args.edited_device or args.device, max_memory=edited_cap)
             direction = _load_direction(run_dir).to(real_device(edited_model))
             edit_cfg = manifest.get("edit", {})
             num_layers = edited_model.config.num_hidden_layers
@@ -1346,6 +1350,13 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # The source the edited side was read from, so a rate is not attributed to an artifact this call did not
         # load (issue #70, review round 11).
         weights_source=weights_source,
+        # What each side was read under. The memory cap is read at the moment of each load, so two loads on one
+        # card do not get the same number: the second sees the VRAM the first left (issue #83). A call that loaded
+        # no model names no cap, and a value the environment asked for is not a cap the load used. bf16 stays bf16
+        # under a cap: the cap moves modules off the card, it does not quantize them (docs/proposal.md 3.2 [1]).
+        read_under={"loaded_by_this_call": skip != {name for name, _ in active},
+                    "base_device": args.device, "edited_device": args.edited_device or args.device,
+                    "base_max_memory": base_cap, "edited_max_memory": edited_cap},
         # The base this call read, named as the commit it pinned before loading. The event is the only place a
         # record written before the section carried its own base can be read for the base it compared against
         # (issue #70, PR #95 review round 20).
@@ -1663,24 +1674,22 @@ def cmd_heal(args: argparse.Namespace) -> int:
               "has to run first (issue #14)", file=sys.stderr)
 
     trained = None
+    heal_cap = None
     if args.train:
         if not pairs:
             print("heal: cannot train on an empty training set (issue #14)", file=sys.stderr)
             manifest_mod.append_event(run_dir, manifest, "heal", status="error", trigger=t,
                                       error="no training pairs", trained=False)
             return 1
-        from transformers import AutoModelForCausalLM, AutoTokenizer
+        from transformers import AutoTokenizer
 
         # The model that gets trained is the edited one: the base is not broken, so there is nothing to
         # repair there (docs/proposal.md 4.4). Only the tokenizer is read from the base, because loading
         # the base model a second time to get a tokenizer is what makes a model that fits once on the
-        # selected device fail before training even starts.
+        # selected device fail before training even starts. The artifact is read under the cap this load
+        # can be read under, not without one (issue #83).
         artifacts = run_dir / "artifacts"
-        msg = check_message(artifacts)
-        if msg:
-            raise RuntimeError(msg + " (issue #26)")
-        edited = AutoModelForCausalLM.from_pretrained(artifacts, dtype=torch.bfloat16,
-                                                      device_map=args.device)
+        edited, heal_cap = load_artifact_model(artifacts, device=args.device)
         tokenizer = AutoTokenizer.from_pretrained(args.model, revision=args.revision)
         trained = heal_mod.train_lora(edited, tokenizer, pairs, lr=args.lr, steps=args.steps,
                                       batch_size=args.batch_size, seed=args.seed,
@@ -1703,7 +1712,12 @@ def cmd_heal(args: argparse.Namespace) -> int:
 
     manifest_mod.append_event(run_dir, manifest, "heal",
                               status="ok" if decision is None or decision["passed"] else "error",
-                              trigger=t, pairs=len(pairs), trained=trained, decision=decision)
+                              trigger=t, pairs=len(pairs), trained=trained, decision=decision,
+                              # The cap the trained model was read under is read at the moment of the load, so a
+                              # run that trained nothing names no cap instead of the budget the environment asked
+                              # for (issue #83).
+                              read_under={"loaded_by_this_call": bool(trained), "device": args.device,
+                                          "max_memory": heal_cap})
 
     if decision and not decision["passed"]:
         print(f"heal did not pass: {decision['reasons']} (issue #14)", file=sys.stderr)

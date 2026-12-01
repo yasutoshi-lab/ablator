@@ -13,11 +13,12 @@ import hashlib
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
 
-from ablator import heal
+from ablator import heal, provenance
 from ablator import manifest as manifest_mod
 from ablator.cli import main
 from ablator.evaluate.paired import PairedResult
@@ -420,11 +421,10 @@ def test_the_prompt_set_identity_keeps_the_list_boundaries():
 def test_the_training_path_does_not_load_the_base_model_again(tmp_path, monkeypatch):
     """A model that fits once on the selected device fails before training starts if the command brings
     the base model back onto it just to get a tokenizer (issue #14)."""
-    from ablator import cli
     import transformers
 
     run_dir = tmp_path / "run"
-    manifest = init_manifest(run_dir, model="fixture", config="heal")
+    init_manifest(run_dir, model="fixture", config="heal")
     eval_dir = run_dir / "eval"
     (eval_dir / "paired").mkdir(parents=True)
     (eval_dir / "refusal.json").write_text(json.dumps({"judged_n": 40, "refusal_rate": 0.55,
@@ -436,9 +436,12 @@ def test_the_training_path_does_not_load_the_base_model_again(tmp_path, monkeypa
     (run_dir / "artifacts").mkdir()
 
     loaded: list[str] = []
-    monkeypatch.setattr(cli, "check_message", lambda path: None)
+    # The whole-artifact check moved into `load_artifact_model`, which is what puts the saved model on the device
+    # under the cap (issue #83, issue #26).
+    monkeypatch.setattr(provenance, "check_message", lambda path: None)
     monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained",
-                        classmethod(lambda cls, *a, **k: (loaded.append("model"), None)[1]))
+                        classmethod(lambda cls, *a, **k: (loaded.append("model"), SimpleNamespace(
+                            eval=lambda: None))[1]))
     monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained",
                         classmethod(lambda cls, *a, **k: (loaded.append("tokenizer"), None)[1]))
     monkeypatch.setattr(heal, "train_lora",

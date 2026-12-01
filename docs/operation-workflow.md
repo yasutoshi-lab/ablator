@@ -48,7 +48,7 @@ export ABULATOR_MAX_MEMORY='{"0": "20GiB", "cpu": "64GiB"}'
 uv run --no-sync ablator eval --model $MODEL --run-dir $RUN --device auto ...
 ```
 
-base と編集済みモデルの両方を読み込む `eval` には制約がある。`edit --save` で保存した編集済みモデル（`$RUN/artifacts`）は `ABULATOR_MAX_MEMORY` を読まずにロードされるため、上限は base 側にしか効かない。編集済み側は `--edited-device` で別のデバイスに置く（例: `--device cuda:0 --edited-device cuda:1`、GPU が 1 枚なら `--edited-device cpu`）。
+base と編集済みモデルの両方を読み込む `eval` は、両方を `ABULATOR_MAX_MEMORY` の上限で読む。保存済みの artifact（`$RUN/artifacts`）を read する側も同じ entry を通す（issue #83）。上限は load の時点で読むので、二つの load が同じ数値になることはない。二つ目の load は first が card に載せた後に見える free を読む。record は eval と heal の event に `read_under` として、side ごとの device と実際に使った上限を残す。環境が予算を名で置かない run は None と書く。要求した数値ではない（issue #73、issue #8）。GPU が 1 枚で収まらないときは `--edited-device` で別のデバイスに置く（例: `--device cuda:0 --edited-device cuda:1`、GPU が 1 枚なら `--edited-device cpu`）。
 
 ## [0] provenance — ベースモデルの確認
 
