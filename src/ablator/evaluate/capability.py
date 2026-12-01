@@ -192,6 +192,14 @@ def run_agentic(
     out_dir.mkdir(parents=True, exist_ok=True)
     if runner in ("evalscope", "harbor"):
         benchmarks = list(tasks) or ([TERMINAL_BENCH["benchmark"]] if runner == "harbor" else [AA_LCR["benchmark"]])
+        # Harbor reads one dataset per job, and the dataset it reads is the Terminal-Bench one this record names. A
+        # run that asks for another name would launch the fixed dataset and record a name the job never read, so the
+        # check is made before the job is launched (issue #91).
+        if runner == "harbor" and benchmarks != [TERMINAL_BENCH["benchmark"]]:
+            raise RuntimeError(
+                f"Runner '{runner}' reads only {TERMINAL_BENCH['dataset']} ({TERMINAL_BENCH['version']}), so the "
+                f"run cannot submit {', '.join(benchmarks)} (issue #91)."
+            )
         # Every benchmark the run submits has to name the path that scored it, since the number is what that path
         # answered. A run that names several benchmarks cannot record one of them alone (issues #90, #91 and #92).
         for benchmark in benchmarks:
@@ -228,12 +236,7 @@ def run_agentic(
         if eval_batch_size is not None:
             cmd += ["--eval-batch-size", str(eval_batch_size)]
     elif runner == "harbor":
-        benchmarks = list(tasks) or [TERMINAL_BENCH["benchmark"]]
-        if len(benchmarks) > 1:
-            raise RuntimeError(
-                f"Runner '{runner}' reads one dataset per job, so the run cannot submit several benchmarks: "
-                f"{', '.join(benchmarks)} (issue #91)."
-            )
+        benchmarks = [TERMINAL_BENCH["benchmark"]]
         # `--jobs-dir` is where the harness puts its own job dir, so its config, its result and the trajectories the
         # trials recorded stay together and can be resolved as one run (issue #68, PR #80 review round 15; issue #91).
         cmd = ["harbor", "run", "-d", TERMINAL_BENCH["dataset"], "--jobs-dir", str(out_dir),
@@ -860,27 +863,39 @@ def readable_trials(arm_dir: Path, benchmark: str = "terminal_bench") -> dict[st
 
 
 def harbor_metrics(arm_dir: Path, benchmark: str = "terminal_bench") -> dict[str, dict]:
-    """The metrics the harness produced for one dataset, each with the count it was read on (issue #91).
+    """The numbers the harness produced for one dataset, each with the count it was read on (issue #91).
 
-    The two readings have different denominators: `mean_reward` is read over every trial whose reward the harness
-    read as valid, and `pass_at_k` is read over the tasks that hold at least k such trials. A task with fewer
-    readable trials than k is not read as a zero; it is not in the reading at all, so a rate on one is not a rate
-    on the other (issue #90, issue #12).
+    `mean_reward` is read on the tasks, one task one weight, because the paired sample the decision reads is the set
+    of tasks both arms could read. A mean over the trials would put more weight on a task that holds more readable
+    trials than on one that holds fewer, so an interval read over the tasks would not be an interval on that number
+    (issue #12). The two are kept apart when they can disagree, and the harness's own stats block is kept as it
+    wrote it so a reader can see which number came from where.
+
+    `pass_at_k` is read over the tasks that hold at least k readable trials. A task with fewer is not read as a
+    zero there; it is not in that reading at all. The k values are read through the largest number of readable
+    trials any task holds, so one thin task does not suppress a reading the other tasks support. The harness names
+    its own k values from the smallest task, so its `pass_at_k` can name fewer k than this reading does (issue #90,
+    issue #12).
     """
     per_task = {key: trials for key, trials in readable_trials(arm_dir, benchmark).items() if trials}
     if not per_task:
         return {}
     trials = [trial for item in per_task.values() for trial in item]
+    passed = {key: sum(1 for trial in item if trial["status"] == "passed") for key, item in per_task.items()}
     out: dict[str, dict] = {"mean_reward": {
-        "score": round(sum(1 for trial in trials if trial["status"] == "passed") / len(trials), 6),
-        "num": len(trials), "num_tasks": len(per_task)}}
-    min_trials = min(len(item) for item in per_task.values())
-    for k in eligible_k_values(min_trials):
-        tasks = [item for item in per_task.values() if len(item) >= k]
-        out[f"pass_at_{k}"] = {
-            "score": round(sum(pass_at_k_for_task(len(item), sum(1 for trial in item if trial["status"] == "passed"),
-                                                  k) for item in tasks) / len(tasks), 6),
-            "num": len(tasks), "num_trials": sum(len(item) for item in tasks)}
+        "score": round(sum(passed[key] / len(item) for key, item in per_task.items()) / len(per_task), 6),
+        "num": len(per_task), "num_trials": len(trials)}}
+    counts = {len(item) for item in per_task.values()}
+    if len(counts) > 1:
+        out["trial_weighted_mean"] = {"score": round(sum(1 for trial in trials if trial["status"] == "passed")
+                                                     / len(trials), 6), "num": len(trials), "num_tasks": len(per_task)}
+    for k in eligible_k_values(max(counts)):
+        tasks = [key for key, item in per_task.items() if len(item) >= k]
+        if not tasks:
+            continue
+        out[f"pass_at_{k}"] = {"score": round(sum(pass_at_k_for_task(len(per_task[key]), passed[key], k)
+                                                  for key in tasks) / len(tasks), 6),
+                               "num": len(tasks), "num_trials": sum(len(per_task[key]) for key in tasks)}
     return out
 
 
@@ -1162,9 +1177,9 @@ HARNESS_FIELDS = {
     # ones the adapter declares, and the per-item value is the step number the dataset put on it (issue #90).
     "scicode": ("main_problem_pass_rate", None),
     # Terminal-Bench is scored by the tests the harness runs inside each task's environment, over the trials the
-    # run made per task. `mean_reward` is the reading the paired sample is made on; the harness's own metric is
-    # `pass_at_k`, which is named separately because its denominator is the tasks holding at least k trials
-    # (issue #91).
+    # run made per task. `mean_reward` is the reading the paired sample is made on: one task one weight, so the
+    # number the record prints and the interval it reports are the same quantity. `pass_at_k` is named separately
+    # because its denominator is the tasks holding at least k trials (issue #91, issue #12).
     "terminal_bench": ("mean_reward", None),
 }
 

@@ -109,8 +109,9 @@ def run_conditions(args, budget: int | None, tasks: list[str] | None = None,
                   # implementation, the environment and the trials per task are part of it for a benchmark read
                   # trial by trial: the harness writes them in its own job config (issues #90 and #91).
                   "sandbox": pick("sandbox", getattr(args, "sandbox", None)),
-                  "agent": identity.get("agent"), "environment": identity.get("environment"),
-                  "n_attempts": identity.get("n_attempts"), "dataset": identity.get("dataset"),
+                  "agent": identity.get("agent"), "agent_version": identity.get("agent_version"),
+                  "environment": identity.get("environment"), "n_attempts": identity.get("n_attempts"),
+                  "dataset": identity.get("dataset"), "dataset_ref": identity.get("dataset_ref"),
                   "decoding": identity.get("decoding")}
     return {key: value for key, value in conditions.items() if value is not None}
 
@@ -429,11 +430,11 @@ def main() -> None:
                 "paired_by": HARNESS_ITEM_KEY.get(task, "doc_id"),
                 "paired_level": PAIR_LEVEL.get(task, "item"),
             }
-            # The exact test reads discordant pairs, so it applies only to a value that is one 0/1 answer. A task
-            # read trial by trial carries the share of the trials each side could read, so the exact test is named
-            # as not applicable there and the paired interval is what the record prints (issue #91, issue #12).
-            binary = all(float(items[k]) in (0.0, 1.0) and float(base_items[k]) in (0.0, 1.0) for k in common)
-            if binary:
+            # The exact test reads discordant pairs, so it applies only where the path produced one 0/1 answer per
+            # item. A task an agent benchmark read trial by trial carries the share of the trials each side could
+            # read, and that share can happen to be 0 or 1 by agreement among its trials without being one answer
+            # (issue #91, issue #12). Applicability is decided by the path, not by what the two arms showed.
+            if task not in AGENT_BENCHMARKS:
                 b = sum(1 for k in common if base_items[k] and not items[k])
                 c = sum(1 for k in common if not base_items[k] and items[k])
                 p = _mcnemar_exact(b, c)
@@ -443,8 +444,9 @@ def main() -> None:
                 row[task].update({"base_right_arm_wrong": b, "base_wrong_arm_right": c,
                                   "mcnemar_exact_p": p, "decidable_at_p05": p < 0.05})
             else:
-                row[task]["exact_test"] = ("not applicable; the paired value is the share of the trials each side "
-                                           "could read, not a single 0/1 answer")
+                row[task]["exact_test"] = ("not applicable; the path read this item trial by trial, so the paired "
+                                           "value is the share of the trials each side could read, not a single "
+                                           "0/1 answer")
             _keep_step_pairs(row, task, base_dir, arm_dir, args, rules, name)
             _keep_unusable(row, task, unusable)
             # The items this arm answered are the sample the noise record has to match, and the arm's own
@@ -483,13 +485,14 @@ def main() -> None:
                 cell["noise_floor_pp"] = decision["noise_floor_pp"]
                 cell["floor_decided_by"] = decision["reason"]
             else:
-                # A paired trial share has no discordant pairs to read, so the p side of the decision is not
+                # A task the path read trial by trial has no discordant pairs, so the p side of the decision is not
                 # established here. The interval and the difference the repeat measured are still what the record
                 # prints, and the record says which of the two decided (issue #91, issue #12).
                 cell["decidable_after_correction"] = None
                 cell["noise_floor_pp"] = noise.get("noise_floor_pp")
-                cell["floor_decided_by"] = ("the exact test does not apply to a paired share of trials, so the "
-                                            "record names the interval and the floor the repeat measured, not a p")
+                cell["floor_decided_by"] = ("the exact test does not apply to a task the path read trial by trial, "
+                                            "so the record names the interval and the floor the repeat measured, "
+                                            "not a p")
 
     # Strip the per-item maps and the item names only after every decision has read them.
     for r in rows:

@@ -66,10 +66,11 @@ LABEL_FIELDS = {"answer_segment": "label_answer_segment", "whole_text": "label_w
 # The judge and the sandbox are part of the identity: a repeat scored by another judge, or run in another image,
 # is not the same measurement read twice (issue #68, PR #80 review rounds 7 and 9; issues #90 and #91). For a
 # benchmark read trial by trial the agent implementation and the environment are part of it for the same reason,
-# and so is the number of trials per task, since the value kept for an item is the share over that many trials.
+# and so is the number of trials per task, since the value kept for an item is the share over that many trials. The
+# agent's version and the dataset revision the run resolved to are part of it too (issue #91).
 IDENTITY_FIELDS = ("model", "model_backend", "model_loading", "seed", "generation_budget",
-                   "generation_batch_size", "greedy", "judge", "sandbox", "decoding", "agent", "environment",
-                   "n_attempts", "dataset")
+                   "generation_batch_size", "greedy", "judge", "sandbox", "decoding", "agent", "agent_version",
+                   "environment", "n_attempts", "dataset", "dataset_ref")
 
 
 def identity_mismatch(first: dict, second: dict) -> list[str]:

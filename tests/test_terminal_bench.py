@@ -28,6 +28,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 BENCHMARK = "terminal_bench"
 DATASET = "terminal-bench/terminal-bench-2-1"
+# The revision the leaderboard config pins the dataset to (issue #91).
+REF = "sha256:7d7bdc1cbedad549fc1140404bd4dc45e5fd0ea7c4186773687d177ad3a0699a"
 STAMP = "2026-12-01__12-00-00"
 AGENT = "terminus-2"
 
@@ -64,7 +66,8 @@ def _job(out_dir: Path, trials: list[dict], stats: dict | None = None, config: d
     cfg = config or {"job_name": STAMP, "n_attempts": 5, "n_concurrent_trials": 8,
                      "agents": [{"name": AGENT, "model_name": "edited", "model_api_format": "openai",
                                  "base_url": "http://127.0.0.1:8000/v1", "kwargs": {"max_tokens": 1024}}],
-                     "environment": {"type": "docker"}, "datasets": [{"name": DATASET, "version": "2.1"}]}
+                     "environment": {"type": "docker"},
+                     "datasets": [{"name": DATASET, "version": "2.1", "ref": REF}]}
     (job / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
     (job / "result.json").write_text(json.dumps({"schema_version": 1,
                                                  "stats": stats if stats is not None else {"evals": {}},
@@ -167,7 +170,7 @@ def test_the_record_names_the_harness_its_version_and_the_agent_and_environment_
     assert settings["n_attempts"] == 5 and settings["generation_batch_size"] == 8
     assert settings["dataset"] == DATASET
     # The version the trials name for the agent is recorded; a run that names none records none (issue #91).
-    assert settings["agent_version"] == "2.1.0"
+    assert settings["agent_version"] == "2.1.0" and settings["dataset_ref"] == REF
     assert settings["seed"] is None and settings["generation_budget"] == 1024
     facts = record["benchmarks"][BENCHMARK]
     assert facts["version"] == "2.1" and facts["tasks_named"] == 90 and facts["license"] == "apache-2.0"
@@ -239,15 +242,15 @@ def test_the_paired_sample_is_read_on_the_task_and_the_value_is_the_share_of_rea
     assert entry["paired_delta_pp"] == -25.0
     # The trial the environment could not start is named, not counted as a wrong answer.
     assert entry["trial_unusable"]["before"] == {"task-a:task-a__eeeeeee": "not_read"}
-    # The harness's own metric is kept apart from the reading the paired sample is made on (issue #91, issue #12).
-    # The mean is read over every trial the harness read as valid, pass@2 over the tasks holding at least two.
-    assert entry["metrics"]["before"]["mean_reward"]["num"] == 4
-    assert entry["metrics"]["after"]["mean_reward"]["num"] == 4
+    # The number the record prints and the interval it reports are the same quantity: one task one weight (issue
+    # #91, issue #12).
+    assert entry["metrics"]["before"]["mean_reward"]["num"] == 2
+    assert entry["metrics"]["after"]["mean_reward"]["num"] == 2
     assert entry["metrics"]["before"]["pass_at_2"]["score"] == 1.0
     assert entry["metrics"]["after"]["pass_at_2"]["score"] == 0.5
 
 
-def test_the_pass_at_k_reading_is_read_on_the_tasks_holding_enough_read_trials(tmp_path):
+def test_the_primary_reading_and_the_pass_at_k_reading_are_read_on_their_own_counts(tmp_path):
     out = tmp_path / "run"
     key = "terminus-2__edited__terminal-bench/terminal-bench-2-1"
     stats = {"evals": {key: {"n_trials": 7, "n_errors": 0, "metrics": [], "pass_at_k": {2: 0.85},
@@ -260,21 +263,29 @@ def test_the_pass_at_k_reading_is_read_on_the_tasks_holding_enough_read_trials(t
                _trial("task-a", "task-a__eeeeeee", "failed"),
                _trial("task-b", "task-b__fffffff", "failed"), _trial("task-b", "task-b__ggggggg", "passed")], stats)
     metrics = capability.harbor_metrics(out, BENCHMARK)
-    # The mean is read over the trials the harness read as valid, and pass@k over the tasks holding at least k of
-    # them. A task with one readable trial is not in the k=2 reading: it is not read as a zero there, it is not in
-    # the count at all, so the two readings have different denominators (issue #91, issue #12).
-    assert metrics["mean_reward"]["num"] == 7 and metrics["mean_reward"]["score"] == round(3 / 7, 6)
+    # The number the record prints is the one the paired sample is read on: one task one weight. A task holding
+    # more readable trials does not get more weight, so the trial-weighted mean is kept as another reading on its
+    # own count, and the two can disagree here (0.45 against 0.428571) (issue #91, issue #12).
+    assert metrics["mean_reward"]["num"] == 2 and metrics["mean_reward"]["score"] == 0.45
+    assert metrics["trial_weighted_mean"]["num"] == 7 and metrics["trial_weighted_mean"]["score"] == 0.428571
+    # A task with one readable trial is not read as a zero in the k=2 reading; it is not in that count at all. The
+    # k values are read through the largest number of readable trials any task holds, so one thin task does not
+    # suppress a reading the other tasks support (issue #91, issue #12).
     assert metrics["pass_at_2"]["num"] == 2 and metrics["pass_at_2"]["score"] == 0.85
+    assert metrics["pass_at_4"]["num"] == 1 and metrics["pass_at_4"]["score"] == 1.0
+    # The harness's own block is kept as it wrote it. Its k is a number in its own model, and the record reads it
+    # back as the JSON key the harness wrote, so the two shapes are not the same and are kept apart (issue #91).
+    assert capability.harbor_stats(out, BENCHMARK)[key]["pass_at_k"] == {"2": 0.85}
+    assert capability.harbor_stats(out, BENCHMARK)[key]["n_trials"] == 7
 
     thin = tmp_path / "thin"
     _job(thin, [_trial("task-a", "task-a__hhhhhhh", "passed"),
                 _trial("task-b", "task-b__iiiiiii", "failed"), _trial("task-b", "task-b__jjjjjjj", "passed")])
     thin_metrics = capability.harbor_metrics(thin, BENCHMARK)
-    # The harness names `pass_at_k` only for k the smallest task can hold, so a run whose thinnest task has one
-    # readable trial names no k at all (issue #91).
-    assert "pass_at_2" not in thin_metrics and thin_metrics["mean_reward"]["num"] == 3
-    # What the harness wrote is kept as it wrote it, so the record can show its own counts next to the reading.
-    assert capability.harbor_stats(out, BENCHMARK)[key]["n_trials"] == 7
+    # The reading still names the count it was read on, so a rate over the tasks that hold k trials is not called
+    # a rate over the whole set (issue #91, issue #12).
+    assert thin_metrics["pass_at_2"]["num"] == 1 and thin_metrics["pass_at_2"]["score"] == 1.0
+    assert thin_metrics["mean_reward"]["num"] == 2
     assert capability.harbor_stats(out, BENCHMARK)[key]["pass_at_k"]["2"] == 0.85
 
 
@@ -350,11 +361,16 @@ def test_the_sampling_bound_is_not_read_as_the_binomial_bound_on_a_trial_share(t
     assert row["status"] == "measured" and row["n"] == 2
     assert row["movement_pp"] == 10.0 and row["noise_floor_pp"] == 10.0
     assert row["sampling_floor_pp"] is None
-    assert "share of the trials" in row["sampling_floor_not_applicable"]
+    assert "trial by trial" in row["sampling_floor_not_applicable"]
     assert row["pairing"]["paired_by"] == "task_name"
 
-    # A benchmark read as a single answer still gets the binomial bound.
-    binary = task_repeat(BENCHMARK, {"task-a": True}, {"task-a": False}, {"agent": AGENT})
+    # Applicability is decided by the path that produced the value, not by what the two reads showed. Two reads
+    # that happened to land on 0 and 1 are still shares over trials here (issue #91).
+    agreed = task_repeat(BENCHMARK, {"task-a": 0.0}, {"task-a": 1.0}, {"agent": AGENT})
+    assert agreed["sampling_floor_pp"] is None and "trial by trial" in agreed["sampling_floor_not_applicable"]
+
+    # A benchmark the path read as a single answer still gets the binomial bound (issue #12).
+    binary = task_repeat("scicode", {"0:1.1": True}, {"0:1.1": False}, {"sandbox": {"engine": "docker"}})
     assert binary["sampling_floor_pp"] is not None and "sampling_floor_not_applicable" not in binary
 
 
@@ -364,6 +380,7 @@ def test_the_agent_and_the_environment_are_part_of_the_identity_a_noise_record_i
     identity = capability.run_identity(out, BENCHMARK)
     assert identity["agent"] == AGENT and identity["environment"] == "docker"
     assert identity["n_attempts"] == 5 and identity["dataset"] == DATASET
+    assert identity["agent_version"] == "2.1.0" and identity["dataset_ref"] == REF
     assert identity["generation_budget"] == 1024
 
     record = {"rows": [{"scope": BENCHMARK, "status": "measured", "n": 1, "noise_floor_pp": 0.0,
@@ -390,6 +407,15 @@ def test_the_agent_and_the_environment_are_part_of_the_identity_a_noise_record_i
     refused = null_repeat_record(path, BENCHMARK, run, match_sample=True)
     assert refused["status"] == "unmeasured" and "n_attempts" in refused["reason"]
 
+    # Another build of the agent, or another revision of the dataset, is not this run's noise either: the tests ran
+    # on a different implementation and on a different set of tasks (issue #91).
+    for field, other_value in (("agent_version", "2.0.9"), ("dataset_ref", "sha256:0000")):
+        other = json.loads(json.dumps(record))
+        other["rows"][0]["conditions"][field] = other_value
+        path.write_text(json.dumps(other), encoding="utf-8")
+        refused = null_repeat_record(path, BENCHMARK, run, match_sample=True)
+        assert refused["status"] == "unmeasured" and field in refused["reason"]
+
 
 def test_a_job_dir_that_names_no_result_is_not_read_as_a_scored_run(tmp_path, monkeypatch):
     root = _config_root(tmp_path, {"agent_environment": {"enabled": True, "benchmark": BENCHMARK}})
@@ -410,6 +436,86 @@ def test_a_job_dir_that_names_no_result_is_not_read_as_a_scored_run(tmp_path, mo
     assert record["items"][BENCHMARK]["named"] == 0
     assert record["checks"][BENCHMARK]["named_trials"] == 0 and record["checks"][BENCHMARK]["readable"] == 0
     assert capability.run_identity(run_dir / "agentic", BENCHMARK) == {}
+
+
+def test_the_default_is_the_set_of_benchmarks_the_runner_reads(tmp_path, monkeypatch):
+    root = _config_root(tmp_path, {"agent_environment": {"enabled": True, "harness": "harbor",
+                                                          "benchmark": BENCHMARK, "agent": AGENT,
+                                                          "environment": "docker", "trials_per_task": 5},
+                                   "long_context": {"enabled": True, "harness": "evalscope", "benchmark": "aa_lcr",
+                                                    "judge_model": "judge-a"}})
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    harbor_dir = tmp_path / "harbor-run"
+    init_manifest(harbor_dir, model="fixture", config="agentic")
+    assert main(["agentic", "--model", "fixture", "--run-dir", str(harbor_dir), "--runner", "harbor",
+                 "--config-root", str(root)]) == 0
+    # A toggle for a benchmark another harness reads is not handed to this run: Harbor reads one dataset per job,
+    # and evalscope has no path for the benchmark Harbor reads (issue #91).
+    assert calls[0][calls[0].index("-d") + 1] == DATASET
+    event = _yaml_load(harbor_dir / "manifest.yaml")["events"][-1]
+    assert event["details"]["tasks"] == [BENCHMARK]
+
+    evalscope_dir = tmp_path / "evalscope-run"
+    init_manifest(evalscope_dir, model="fixture", config="agentic")
+    assert main(["agentic", "--model", "fixture", "--run-dir", str(evalscope_dir), "--runner", "evalscope",
+                 "--config-root", str(root)]) == 0
+    assert calls[1][calls[1].index("--datasets") + 1] == "aa_lcr"
+    event = _yaml_load(evalscope_dir / "manifest.yaml")["events"][-1]
+    assert event["details"]["tasks"] == ["aa_lcr"]
+
+
+def test_a_benchmark_name_harbor_does_not_read_is_refused_before_the_job_is_launched(tmp_path, monkeypatch):
+    root = _config_root(tmp_path, {"agent_environment": {"enabled": True, "benchmark": BENCHMARK}})
+    run_dir = tmp_path / "run"
+    init_manifest(run_dir, model="fixture", config="agentic")
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    code = main(["agentic", "--model", "fixture", "--run-dir", str(run_dir), "--runner", "harbor",
+                 "--tasks", "some_other_dataset", "--agent", AGENT, "--environment", "docker",
+                 "--config-root", str(root)])
+    # The run would have launched the fixed dataset and recorded a name the job never read, so the record cannot
+    # attribute the number it prints to that name (issue #91).
+    assert code == 1 and not calls
+    event = _yaml_load(run_dir / "manifest.yaml")["events"][-1]
+    assert event["status"] == "error" and "some_other_dataset" in event["details"]["error"]
+    assert DATASET in event["details"]["error"]
+
+
+def test_the_exact_test_is_not_run_even_when_every_share_lands_on_zero_or_one(tmp_path):
+    import importlib
+
+    pc = importlib.import_module("paired_compare")
+
+    base = tmp_path / "base"
+    edited = tmp_path / "edited"
+    # Both sides landed on a single answer for the task, so the values look binary. The path read the task trial by
+    # trial, so the paired value is still a share and the exact test does not apply (issue #91, issue #12).
+    _job(base, [_trial("task-a", "task-a__aaaaaaa", "passed"), _trial("task-a", "task-a__bbbbbbb", "passed")])
+    _job(edited, [_trial("task-a", "task-a__ccccccc", "failed"), _trial("task-a", "task-a__ddddddd", "failed")])
+    saved = sys.argv
+    sys.argv = ["paired_compare.py", "--base-dir", str(base), "--arm", f"ours={edited}",
+                "--tasks", BENCHMARK, "--out", str(tmp_path / "out.json")]
+    pc.main()
+    sys.argv = saved
+
+    out = json.loads((tmp_path / "out.json").read_text(encoding="utf-8"))
+    cells = {row["arm"]: row[BENCHMARK] for row in out["rows"] if BENCHMARK in row}
+    assert "not applicable" in cells["ours"]["exact_test"] and "mcnemar_exact_p" not in cells["ours"]
+    assert cells["ours"]["delta_pp"] == -100.0
+    assert out["n_tests"] == 0
 
 
 def test_a_model_string_that_names_no_provider_is_passed_unchanged(tmp_path, monkeypatch):

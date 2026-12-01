@@ -1599,7 +1599,10 @@ def cmd_agentic(args: argparse.Namespace) -> int:
     blocks = {benchmark: capability_block(config_root, benchmark) for benchmark in asked if benchmark in BLOCK_FOR}
     tasks = asked
     if not tasks and args.runner in ("evalscope", "harbor"):
-        benchmarks = [block["benchmark"] for block in CAPABILITY_BLOCKS.values()]
+        # The default is the set of benchmarks this runner reads. A toggle for a benchmark another harness reads is
+        # not handed to this run, since the run cannot score a benchmark its launcher has no path for (issue #91,
+        # issues #92 and #90).
+        benchmarks = [block["benchmark"] for block in CAPABILITY_BLOCKS.values() if block["harness"] == args.runner]
         blocks = {benchmark: capability_block(config_root, benchmark) for benchmark in benchmarks}
         tasks = [benchmark for benchmark in blocks if blocks[benchmark].get("enabled")]
     served = args.server_model or args.model
