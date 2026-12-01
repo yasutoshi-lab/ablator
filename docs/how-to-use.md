@@ -167,8 +167,16 @@ uv run --no-sync python scripts/paired_compare.py --base-dir <base の run dir> 
 #   ではない。role 名を検索して位置を決めると、role 名が content に入っている item で別の場所に落ちる
 #   control との比較は group contrast で読む。pooled mean は ranking を動かさない offset で動くので、probe が
 #   測っていない separation を名前してしまう。二つの group は別 item なので floor は両方の SE で読む（issue #19）
+#   floor は group の spread から読む。group が 1 件だと SE を読めないので floor は None になり、その位置は
+#   undecided のまま残る（issue #73）。1 件だけの group で「残っていない」と書かない
+#   collector が読む row は generation prompt 付きの render 一つなので、user turn が同じ token list としてその row
+#   に入らない item は位置を名前できない。record はそれを `boundary_not_mapped` に書く
 uv run --no-sync python scripts/harm_probe.py --model $MODEL --edited <saved edited artifact> \
     --n-contrast 128 --seed 0 --control-seed 0 --run-dir $RUN --out reports/harm-probe-$(basename $MODEL).json
+#   artifact path は base の weight を device から下ろしてから artifact を load する。二つの weight set を device に
+#   置いたままにすると model 一つぶんの memory を二倍使う（issue #100）
+#   `--edit-layer` の既定は `--layer` が decoder layer に当たる場合その layer。既定の read index は final residual
+#   なので、その場合だけ最後の decoder layer に落ちる。edit と同じ layer 以降を読むと edit の効果は出ない
 #   artifact を save していない run は hook path で読める。hook は同じ alpha の weight edit と同じ measurement
 #   なので、record はどちらの path で読んだかと、edit が使った方向がどの位置から取られたかを残す
 uv run --no-sync python scripts/harm_probe.py --model $MODEL --alpha 1.0 --edit-layer 34 \

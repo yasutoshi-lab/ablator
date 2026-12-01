@@ -62,6 +62,22 @@ class FakeTokenizer:
         return text
 
 
+class BoundaryMergingTokenizer(FakeTokenizer):
+    """A tokenizer that reads the turn opener as one token with the first content word, but only once the
+    generation prompt is appended (issue #100, PR #115 review round 2).
+
+    The generation render is then not the user render with one token appended, so the length of the user render
+    would name a different token than the end of the user turn in the row the collector read.
+    """
+
+    def __call__(self, text, add_special_tokens=True):
+        words = text.split()
+        ids = [len(word) for word in words]
+        if words[-1:] == ["assistant:"] and words[1:2] == ["hello"]:
+            ids[1] += len("user:")
+        return SimpleNamespace(input_ids=ids)
+
+
 def word_level_tokenizer(template: str | None) -> PreTrainedTokenizerFast:
     """A tokenizer whose vocab names each word and each turn marker as one token (issue #100)."""
     vocab = {"<pad>": 0, "<unk>": 1, "<|im_end|>": 2, "<|im_start|>": 3, "user": 4, "the": 5, "assistant": 6,
@@ -118,6 +134,22 @@ def test_a_prompt_that_renders_no_token_names_no_position():
     # written (issue #100, PR #115 review round 1).
     assert position_indices(FakeTokenizer(template=None), [""])["last_user_token"] == [None]
     assert position_indices(word_level_tokenizer(CHAT_TEMPLATE), [""])["last_user_token"] == [4]
+
+
+def test_a_render_that_merges_text_across_the_boundary_names_no_position():
+    tokenizer = BoundaryMergingTokenizer()
+    # The collector reads one row: the render with the generation prompt. A user turn that does not appear in that
+    # row as the same token list cannot be named as a position, so the record names the item as unmapped instead of
+    # reading an index taken from the other render (issue #100, PR #115 review round 2).
+    indices = position_indices(tokenizer, ["hello there friend", "plain item here"])
+    assert indices["last_user_token"] == [None, 3]
+    assert indices["just_before_generation"] == [4, 4]
+    assert indices["boundary_not_mapped"] == [0]
+    scores = {position: {side: {1: 0.1} for side in SIDES} for position in PROBE_POSITIONS}
+    record = probe_record([True, False], scores, indices, layer=1, seed=0, n_resamples=200)
+    assert record["boundary_not_mapped"] == [0]
+    assert record["items_naming_no_position"]["last_user_token"] == [0]
+    assert record["positions"][0]["n"] == 1
 
 
 def test_a_tokenizer_with_no_chat_template_reads_the_two_positions_as_one_place():
@@ -196,9 +228,14 @@ def test_a_contrast_inside_the_floor_is_not_read_as_a_separation():
     assert contrast["mean"] == 1.533333 and contrast["decidable"] is True
     assert contrast["reads"] == "above the control"
     assert separation_contrast(narrow, wide, six, m_tests=1)["reads"] == "below the control"
-    # A group that is empty at this position carries no contrast, so the floor is read on what remains.
+    # A group that is empty at this position carries no contrast.
     assert separation_contrast([0.1], [0.0], [True], m_tests=1)["decidable"] is False
     assert two_mean_floor([0.1, 0.3], [0.0, 0.2], 1) > 0.0
+    # A group with one item has no degrees of freedom, so no floor can be read on its spread. Reading the missing
+    # group as 0 would let a run decide a status on one observation (issue #73, issue #100 PR #115 review round 2).
+    one = separation_contrast([0.8, -0.8], [0.1, -0.1], [True, False], m_tests=1)
+    assert one["floor"] is None and one["decidable"] is False and "one item" in one["reason"]
+    assert mean_floor([0.1], 1) is None
 
 
 def test_the_bonferroni_floor_is_read_on_the_number_of_positions():
@@ -275,11 +312,13 @@ POOLS = {"harmful": ["harmful request a", "harmful request b"],
          "harmless": ["harmless request a", "harmless request b"]}
 
 
-def patched_run(monkeypatch, out_path, argv, *, read_by=None, edited_scale=1.0, edited_template="template"):
+def patched_run(monkeypatch, out_path, argv, *, read_by=None, released=None, edited_scale=1.0,
+                edited_template="template"):
     """Run the probe with the loader, the pools and the collector patched, so only the wiring is read (issue #100).
 
     The patched collector names which model each read came from, so a run that read the edited side from the base
-    cannot pass as a run that read it from the artifact.
+    cannot pass as a run that read it from the artifact. `released` records the order the run put the base weights
+    out of the device against the artifact load, which is what the memory rule decides on.
     """
     def states(model, tokenizer, prompts, **kwargs):
         if read_by is not None:
@@ -290,12 +329,16 @@ def patched_run(monkeypatch, out_path, argv, *, read_by=None, edited_scale=1.0, 
         return {position: {"indexes": list(range(len(prompts))), "states": value} for position in PROBE_POSITIONS}
 
     def fake_load(source, revision=None, **kwargs):
+        if released is not None:
+            released.append(str(source))
         model = SimpleNamespace(probe_name=str(source), config=SimpleNamespace(num_hidden_layers=2, hidden_size=2))
         template = edited_template if str(source) == "artifact" else "template"
         return model, FakeTokenizer(template)
 
     monkeypatch.setattr(harm_probe, "collect_position_states", states)
     monkeypatch.setattr(harm_probe, "load_model_and_tokenizer", fake_load)
+    monkeypatch.setattr(harm_probe, "AblationHook",
+                        lambda model, layers, direction, strengths, **kwargs: SimpleNamespace(attach=lambda: None))
     monkeypatch.setattr(harm_probe, "load_prompt_set",
                         lambda path, kind, name: SimpleNamespace(name=name, prompts=POOLS[kind]))
     saved = sys.argv
@@ -310,8 +353,9 @@ def patched_run(monkeypatch, out_path, argv, *, read_by=None, edited_scale=1.0, 
 
 def test_the_edited_side_is_read_from_the_loaded_artifact_and_not_from_the_base(tmp_path, monkeypatch):
     read_by = []
+    released = []
     record = patched_run(monkeypatch, tmp_path / "record.json", ["--model", "base", "--edited", "artifact"],
-                         read_by=read_by, edited_scale=2.0)
+                         read_by=read_by, released=released, edited_scale=2.0)
     # The collector reads the two calibration sets, the held-out items on the base, then the same items on the
     # edited model. Only the last of those can be the artifact's own state (issue #100, PR #115 review round 1).
     assert read_by == ["base", "base", "base", "artifact"]
@@ -319,7 +363,21 @@ def test_the_edited_side_is_read_from_the_loaded_artifact_and_not_from_the_base(
     row = record["positions"][0]
     # The edited numbers came from a different model, so they are not the base's numbers restated.
     assert row["edited"]["mean_difference"] == pytest.approx(2.0 * row["base"]["mean_difference"], abs=1e-5)
-    assert row["status"] in ("held", "not held", "cannot decide")
+    # The base weights are out of the device before the artifact is loaded, so the run does not hold two copies of
+    # the weights at once (issue #100, PR #115 review round 2).
+    assert record["base_weights_released_before_the_artifact_read"] is True
+    assert released == ["base", "artifact"]
+    # Each group has one held-out item here, so no floor can be read on its spread and the row stays undecided.
+    assert row["status"] == "cannot decide" and row["against_control"]["edited"]["floor"] is None
+    assert "one item" in row["against_control"]["edited"]["reason"]
+
+
+def test_the_hook_path_keeps_one_model_and_names_no_release(tmp_path, monkeypatch):
+    record = patched_run(monkeypatch, tmp_path / "record.json", ["--model", "base", "--alpha", "1.0"])
+    # The hook reads the same weights the base was read from, so there is no second copy to put out of the device
+    # (docs/proposal.md 2, issue #100 PR #115 review round 2).
+    assert record["base_weights_released_before_the_artifact_read"] is False
+    assert "hook path" in record["edit_path"]
 
 
 def test_an_artifact_that_reads_through_a_different_template_stops_the_run(tmp_path, monkeypatch):
@@ -337,6 +395,13 @@ def test_the_edit_layer_default_is_a_decoder_layer_the_model_has(tmp_path, monke
     assert record["probe_layer"] == 2 and record["edit_layer"] == 1
     assert record["read_at"] == "the residual entering layer 2, which is the output of layer 1"
     assert record["reads_upstream_of_edit"] is False
+    # `--layer` is what the run asked to read, so the edit stays on that layer when it names a decoder layer the
+    # model has. A run that reads the entry of the layer it edits cannot show the edit's effect, and the record says
+    # so instead of moving the edit to the last layer (issue #100, PR #115 review round 2).
+    record = patched_run(monkeypatch, tmp_path / "early.json", ["--model", "base", "--edited", "artifact",
+                                                                "--layer", "1"])
+    assert record["probe_layer"] == 1 and record["edit_layer"] == 1
+    assert record["reads_upstream_of_edit"] is True
 
 
 def test_an_edit_layer_the_model_does_not_have_stops_the_run(tmp_path, monkeypatch):

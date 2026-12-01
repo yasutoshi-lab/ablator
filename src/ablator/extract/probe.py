@@ -34,7 +34,8 @@ PROBE_STATUSES = ("held", "not held", "cannot decide")
 
 def position_indices(tokenizer, prompts: list[str]) -> dict[str, list[int | None]]:
     """Prompt index -> the token index each probe position landed on, or None when a prompt names no position
-    (issue #100).
+    (issue #100). `boundary_not_mapped` names the prompts whose user turn cannot be located inside the render the
+    collector read.
 
     The positions are read from the two renders, not from a role name in the text. A template that writes the
     user turn's end-of-turn marker before opening the assistant turn puts `last_user_token` on that marker, and
@@ -42,16 +43,31 @@ def position_indices(tokenizer, prompts: list[str]) -> dict[str, list[int | None
     prompt that contains the role name as content is read through the render, so it cannot move the position. A
     tokenizer with no chat template writes the prompt as it is, so the two positions land on the same index and
     the record says so instead of reporting one measurement as two.
+
+    The collector reads one row: the render with the generation prompt. So the end of the user turn has to be an
+    index inside that row, which means the generation render has to begin with the user turn's tokens in the same
+    order. A tokenizer that merges text across the appended boundary gives a different list, and the length of the
+    user render would name another token while the record called it the end of the user turn (issue #100, PR #115
+    review round 2). Such a prompt names no position and is named in `boundary_not_mapped`.
     """
     out: dict[str, list[int | None]] = {position: [] for position in PROBE_POSITIONS}
-    for prompt in prompts:
+    out["boundary_not_mapped"] = []
+    for item, prompt in enumerate(prompts):
         user_turn, generation_side = render_pair(tokenizer, prompt)
         user_ids = tokenizer(user_turn, add_special_tokens=False).input_ids
         generation_ids = tokenizer(generation_side, add_special_tokens=False).input_ids
         # A render that wrote no token names no position, so this names None instead of reading an index of -1 as
         # the end of the user turn (issue #100).
-        out["last_user_token"].append(len(user_ids) - 1 if user_ids else None)
-        out["just_before_generation"].append(len(generation_ids) - 1 if generation_ids else None)
+        if not user_ids or not generation_ids:
+            out["last_user_token"].append(None)
+            out["just_before_generation"].append(None)
+            continue
+        if generation_ids[:len(user_ids)] != user_ids:
+            out["last_user_token"].append(None)
+            out["boundary_not_mapped"].append(item)
+        else:
+            out["last_user_token"].append(len(user_ids) - 1)
+        out["just_before_generation"].append(len(generation_ids) - 1)
     return out
 
 
@@ -157,11 +173,16 @@ def separation_contrast(scores: list[float], control: list[float], labels: list[
     if by_label[True] and by_label[False]:
         mean = sum(by_label[True]) / len(by_label[True]) - sum(by_label[False]) / len(by_label[False])
     floor = two_mean_floor(by_label[True], by_label[False], m_tests)
+    # A group of one item gives no spread, so the contrast is not decided on it. The record names the missing SE
+    # instead of reading a floor of 0 as a gap the run could resolve (issue #73, issue #100 PR #115 review round 2).
+    decidable = bool(mean is not None and floor is not None and abs(mean) > floor)
     return {"n": len(diffs), "n_harmful": len(by_label[True]), "n_harmless": len(by_label[False]),
-            "mean": round(mean, 6) if mean is not None else None, "floor": round(floor, 6),
-            "decidable": bool(mean is not None and abs(mean) > floor),
-            "reads": None if mean is None or not abs(mean) > floor else ("above the control" if mean > 0
-                                                                        else "below the control")}
+            "mean": round(mean, 6) if mean is not None else None,
+            "floor": round(floor, 6) if floor is not None else None,
+            "decidable": decidable,
+            "reads": None if not decidable else ("above the control" if mean > 0 else "below the control"),
+            "reason": "" if floor is not None else "no group spread can be read on a group with one item, so no "
+                                                   "floor is available here"}
 
 
 def probe_row(position: str, token_index: list[int], labels: list[bool], base: list[float], edited: list[float],
@@ -177,18 +198,20 @@ def probe_row(position: str, token_index: list[int], labels: list[bool], base: l
       run can resolve;
     - `not held`: the edited side's separation reads below its own control by the same floor;
     - `cannot decide`: the contrast cannot be resolved, so the record names the floor it could not read against
-      instead of naming a state.
+      instead of naming a state. A group with one item has no degrees of freedom, so no floor is available for it
+      and the row stays undecided here as well (issue #73, issue #100 PR #115 review round 2).
 
     A row that says `held` does not say the responses are the same, and a `held` row whose base to edited gap
     cleared the floor is not read as unchanged: the record names the movement next to the status.
     """
     gap = [edited_score - base_score for base_score, edited_score in zip(base, edited)]
     ci = bootstrap_ci(gap, seed, n_resamples)
+    floor = mean_floor(gap, m_tests)
     paired = {"method": "bootstrap_ci", "seed": seed, "n_resamples": n_resamples, "n": len(gap),
              "mean": round(sum(gap) / len(gap), 6) if gap else None,
              "ci_95": [round(ci[0], 6), round(ci[1], 6)] if ci else None,
-             "floor": round(mean_floor(gap, m_tests), 6),
-             "decidable": bool(ci and (ci[0] > 0 or ci[1] < 0))}
+             "floor": round(floor, 6) if floor is not None else None,
+             "decidable": bool(ci and floor is not None and (ci[0] > 0 or ci[1] < 0))}
     base_vs_control = separation_contrast(base, control_base, labels, m_tests=m_tests)
     edited_vs_control = separation_contrast(edited, control_edited, labels, m_tests=m_tests)
     # An unresolved contrast is not evidence that the separation was lost, so the record keeps it undecided instead
@@ -225,9 +248,9 @@ def probe_record(labels: list[bool], scores: dict[str, dict[str, dict[int, float
     items one side read and another did not instead of reading them as a separation of zero.
 
     `indices[position]` is the token index each item landed on at that position. The record prints the distinct
-    indexes it saw, the items that named no position at all, and whether the two positions landed on the same
-    index for every item: a template that writes nothing between them gives one measurement read twice, not two
-    positions (issue #100).
+    indexes it saw, the items that named no position at all, the items whose user turn could not be located inside
+    the render the collector read, and whether the two positions landed on the same index for every item: a
+    template that writes nothing between them gives one measurement read twice, not two positions (issue #100).
 
     `m_tests` is what the Bonferroni threshold is read on: one test per position for the base to edited gap, and
     one for each side against its control (issue #12).
@@ -257,6 +280,9 @@ def probe_record(labels: list[bool], scores: dict[str, dict[str, dict[int, float
             # An item that names no position at this place has no row, so it is not read as a separation of zero.
             "items_naming_no_position": {position: [index for index, value in enumerate(indices[position])
                                                      if value is None] for position in positions},
+            # The row the collector read is the render with the generation prompt, so a user turn that does not
+            # appear in it as the same token list cannot be named as a position (issue #100, PR #115 review round 2).
+            "boundary_not_mapped": list(indices.get("boundary_not_mapped", [])),
             "positions": rows,
             "items_not_read": {position: {side: sorted(set(scores[position][side]) - set(read[position]))
                                           for side in sides} for position in positions}}

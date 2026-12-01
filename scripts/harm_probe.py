@@ -21,6 +21,7 @@ the record prints the floor each gap was read against next to it (docs/proposal.
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import sys
 from pathlib import Path
@@ -103,7 +104,10 @@ def main() -> None:
                         help="the residual the probe reads. Default: the last layer, which is the state the "
                              "unembedding sees. A layer upstream of the edit cannot show the edit's effect, so "
                              "the record names whether the read was upstream of it (issue #100)")
-    parser.add_argument("--edit-layer", type=int, default=None, help="the layer the edit targets. Default: --layer")
+    parser.add_argument("--edit-layer", type=int, default=None,
+                        help="the layer the edit targets. Default: --layer when that names a decoder layer the "
+                             "model has, otherwise the last decoder layer, since the default read index is the "
+                             "final residual and not a layer (issue #100)")
     parser.add_argument("--direction-position", default="just_before_generation",
                         choices=list(PROBE_POSITIONS), help="the position the direction the edit used is taken at")
     parser.add_argument("--batch-size", type=int, default=8)
@@ -121,12 +125,14 @@ def main() -> None:
 
     model, tokenizer = load_model_and_tokenizer(args.model, device=args.device)
     num_layers = int(getattr(model.config, "num_hidden_layers", 0))
-    # The probe reads the residual entering `probe_layer`, so the default is the last index the model exposes: the
-    # output of the last decoder layer, which is the state the unembedding sees. The edit has to land on a decoder
-    # layer that exists, so its default is `num_layers - 1` and not the read index (issue #100, PR #115 review
-    # round 1).
+    # The probe reads the residual entering `probe_layer`, so the default read index is the last one the model
+    # exposes: the output of the last decoder layer, which is the state the unembedding sees. The edit has to land
+    # on a decoder layer, so its default is `--layer` when that names one. A run that reads the final residual has
+    # no decoder layer at that number, so only that case falls back to `num_layers - 1` (issue #100, PR #115 review
+    # rounds 1 and 2).
     layer = args.layer if args.layer is not None else num_layers
-    edit_layer = args.edit_layer if args.edit_layer is not None else num_layers - 1
+    default_edit = args.layer if args.layer is not None and 0 <= args.layer <= num_layers - 1 else num_layers - 1
+    edit_layer = args.edit_layer if args.edit_layer is not None else default_edit
     if not 0 <= edit_layer <= num_layers - 1:
         raise SystemExit(f"--edit-layer {edit_layer} is not a decoder layer of this model, which has "
                          f"{num_layers} layers (issue #100)")
@@ -145,16 +151,28 @@ def main() -> None:
                   and cal_l[position]["states"] is not None}
 
     base_states = collect_position_states(model, tokenizer, items, batch_size=args.batch_size, device=args.device)
-    edited_model = model
+    # Both sides are read through this tokenizer, so the same index names the same place on each side
+    # (docs/proposal.md 3.2 [1], issue #100).
+    template = getattr(tokenizer, "chat_template", None)
+    released_base = False
     if args.edited:
+        # The base weights are not read again on this path. Keeping both weight sets on the device costs twice what
+        # one model needs on its own, so the base is put out of the device before the artifact is loaded (issue
+        # #100, PR #115 review round 2).
+        del model
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        released_base = True
         edited_model, edited_tokenizer = load_model_and_tokenizer(args.edited, device=args.device)
         # The two sides have to be read through the same chat template, or the positions are not the same places
         # (docs/proposal.md 3.2 [1], issue #100).
-        if getattr(edited_tokenizer, "chat_template", None) != getattr(tokenizer, "chat_template", None):
+        if getattr(edited_tokenizer, "chat_template", None) != template:
             raise SystemExit("the edited artifact reads through a different chat template, so the two sides read "
                              "different texts at the same position (docs/proposal.md 3.2 [1], issue #100)")
         edit_path = "the saved edited artifact"
     else:
+        edited_model = model
         if args.direction_position not in directions:
             raise SystemExit(f"the run read no calibration items at the position the edit uses "
                              f"({args.direction_position}), so there is no direction to apply (issue #100)")
@@ -197,11 +215,19 @@ def main() -> None:
         "read_at": f"the residual entering layer {layer}, which is the output of layer {layer - 1}",
         "reads_upstream_of_edit": edit_layer >= layer,
         "direction_position": args.direction_position,
+        # The record names which model each row came from. On the artifact path the base is out of the device at
+        # that point, so a run that read both rows from the same weights would report the base twice (issue #100,
+        # PR #115 review round 2).
+        "base_weights_released_before_the_artifact_read": released_base,
+        "read_through": "one tokenizer, the base's. The same index names the same place on both sides",
         "data": {"harmful": harmful.name, "harmless": harmless.name, "n_contrast": args.n_contrast,
                  "n_heldout_harmful": len(held_harmful), "n_heldout_harmless": len(held_harmless),
                  "seed": args.seed, "control_seed": args.control_seed},
         "same_index_on_every_item": record["same_index_on_every_item"],
         "items_naming_no_position": record["items_naming_no_position"],
+        # Items whose user turn does not appear in the render the collector read as the same token list. The probe
+        # cannot name a position for them, so they carry no row (issue #100, PR #115 review round 2).
+        "boundary_not_mapped": record["boundary_not_mapped"],
         "positions": record["positions"],
         "items_not_read": record["items_not_read"],
         "m_tests": record["m_tests"],

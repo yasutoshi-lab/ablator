@@ -165,8 +165,11 @@ ablator/
   - 位置は render から取る。template が user turn の end-of-turn marker を書くなら、位置はその marker であり content の最後の word ではない。role 名を text の中から検索して位置を決める方式は採用しない（issue #100、PR #115 review round 1）
   - control との比較は group contrast で読む。pooled mean は item を同じ方向へ動かす offset で動くが ranking は動かないので、pooled mean で読んだ gap は probe が測っていない separation を名前してしまう。二つの group は別 item なので floor は両方の SE で読む（issue #19）
   - 「判定できない」は control との差が floor の中で解像していないときだけ書く。小さな sample が解像していない separation を「失われた」と読まない（docs/proposal.md 7-A-5、issue #12）
+  - floor は group の spread から読む。group が 1 件だと degrees of freedom がなく SE を読めない。その場合は floor を None とし、contrast は undecided のまま残す。0.0 と書くと 1 件の観察で判定した結果として読める（issue #73、issue #100 PR #115 review round 2）
+  - collector が読む row は generation prompt 付きの render 一つなので、user turn の end はその row 内の index でなければならない。tokenizer が boundary を跨いで merge して render が user render の token list の続きにならない item は位置を名前できない。record はそれを `boundary_not_mapped` に書く（issue #100、PR #115 review round 2）
   - 代替案の logistic classifier は採用しない。射影は線形の difference-in-means のまま置き、classifier の overfit を比較の単位に加えない
-  - edited 側の state は load した artifact から読む。base から読むと edit が適用されたことにして base を二回報告する。edit の layer は model が持つ decoder layer で、既定は `num_layers - 1`。probe が読む residual は layer index の entry で、edit と同じ layer 以降では edit がまだ適用されていないので record は upstream かどうかを書く（issue #100、PR #115 review round 1）
+  - edited 側の state は load した artifact から読む。base から読むと edit が適用されたことにして base を二回報告する。artifact path は base の weight を device から下ろしてから artifact を load する。二つの weight set を device に置いたままにすると model 一つぶんの memory を二倍使う（issue #100、PR #115 review rounds 1 と 2）
+  - edit の layer は model が持つ decoder layer でなければならない。`--layer` が decoder layer に当たる場合は edit もその layer に置く。既定の read index は final residual なので、その場合だけ `num_layers - 1` に落ちる。probe が読む residual は layer index の entry で、edit と同じ layer 以降では edit がまだ適用されていないので record は upstream かどうかを書く（issue #100、PR #115 review rounds 1 と 2）
 
 **[3] 編集**（`edit/`）
 
