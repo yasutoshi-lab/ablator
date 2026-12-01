@@ -172,6 +172,7 @@ def run_agentic(
     n_attempts: int | None = None,
     n_concurrent: int | None = None,
     agent_kwargs: dict[str, Any] | None = None,
+    no_timestamp: bool = False,
 ) -> dict[str, Any]:
     """Launch an official Agentic harness (BFCL v3 / tau2-bench) as an external
     process against a local OpenAI-compatible server (docs/proposal.md 4.3.1).
@@ -235,6 +236,11 @@ def run_agentic(
             cmd += ["--generation-config", str(gen_kwargs)]
         if eval_batch_size is not None:
             cmd += ["--eval-batch-size", str(eval_batch_size)]
+        # `--no-timestamp` is the harness's own layout flag: the run writes into the work dir instead of under a
+        # timestamped dir inside it. The reader has to resolve the same dir the invocation wrote into, so the flag
+        # is recorded as what decided the run dir and not left as a guess from the tree (issue #119).
+        if no_timestamp:
+            cmd += ["--no-timestamp"]
     elif runner == "harbor":
         benchmarks = [TERMINAL_BENCH["benchmark"]]
         # `--jobs-dir` is where the harness puts its own job dir, so its config, its result and the trajectories the
@@ -290,14 +296,36 @@ def run_agentic(
             "eval_batch_size": eval_batch_size,
             "max_context": max_context,
         })
+        # The run dir is decided from what this invocation asked the harness for, not from what the tree happens to
+        # hold. A stamped dir beside the dir the run wrote into is another run's output, and reading it here
+        # attributes an earlier run's numbers to this one (issue #119).
+        # The flag shapes evalscope's layout only: Harbor names its job dir by the job name, and BFCL and tau2 write
+        # wherever they were pointed, so a flag that could not shape this run's dir is recorded as not having
+        # shaped it (issue #119).
+        applied = bool(no_timestamp) and runner == "evalscope"
+        resolution = resolve_run_dir(out_dir, applied)
+        read_from = resolution["run_dir"]
+        result.update({
+            # The flag the run named, the layout it could shape, and the dir the reader took for the run. The three
+            # are recorded together so a later reader can tell a run that wrote into the work dir from a run whose
+            # numbers came from an older timestamped dir in the same tree (issue #119).
+            "no_timestamp": bool(no_timestamp),
+            "layout_flag_applied": applied,
+            "run_dir": str(read_from),
+            "run_dir_resolved_from": resolution["chosen_from"],
+            "runs_in_the_dir_not_read": resolution["other_runs"],
+        })
+        if no_timestamp and not applied:
+            result["reason"] = ("the flag was named but cannot shape this runner's layout, so the run dir came from "
+                                "the tree (issue #119)")
         if runner == "harbor":
-            settings = harbor_settings(out_dir, benchmarks[0])
+            settings = harbor_settings(read_from, benchmarks[0])
             result.update({"agent": agent, "environment": environment, "n_attempts": n_attempts,
                            "n_concurrent": n_concurrent, "agent_kwargs": agent_kwargs,
                            # The settings as the harness wrote them in its own job config, so a noise record
                            # compares the run the harness read under and not the flags ablator passed (issue #91).
                            "settings": settings,
-                           "job_name": harbor_config(out_dir).get("job_name"),
+                           "job_name": harbor_config(read_from).get("job_name"),
                            "agent_version": settings["agent_version"],
                            "dataset_ref": settings["dataset_ref"]})
         # Every benchmark the run submitted is recorded, not only the first one it was handed: a run that asked for
@@ -308,21 +336,23 @@ def run_agentic(
         checks: dict[str, Any] = {}
         metrics: dict[str, Any] = {}
         for benchmark in benchmarks:
-            report = harbor_report(out_dir, benchmark) if benchmark in AGENT_BENCHMARKS else \
-                evalscope_report(out_dir, benchmark)
+            report = harbor_report(read_from, benchmark) if benchmark in AGENT_BENCHMARKS else \
+                evalscope_report(read_from, benchmark, no_timestamp)
             if report:
                 # The score is kept as the report wrote it, so the reporting rule reads the same number the harness
                 # printed and not a copy ablator made (issue #92).
                 scores[benchmark] = report
                 metrics[benchmark] = report_metrics(report)
-            entries = item_entries(out_dir, benchmark)
+            entries = item_entries(read_from, benchmark, no_timestamp=no_timestamp)
             # The record names the items even when nothing landed: a run that wrote no rows measured nothing, and
             # saying so is what keeps it from reading as a rate.
+            # The log the record names is the one the dir being read holds, so the path printed here is the path
+            # the numbers came from and not another run's (issue #119).
+            log = item_log(read_from, benchmark, no_timestamp)
             items[benchmark] = {"named": len(entries),
                                 "usable": sum(1 for entry in entries.values() if entry.get("usable")),
                                 "unusable": unusable_names(entries),
-                                "rows_named_by": str(item_log(out_dir, benchmark)) if item_log(out_dir, benchmark)
-                                else None}
+                                "rows_named_by": str(log) if log else None}
             if benchmark == AA_LCR["benchmark"]:
                 items[benchmark]["judged_by"] = sorted({name for entry in entries.values()
                                                         for name in entry.get("judge_models") or []})
@@ -340,9 +370,9 @@ def run_agentic(
             elif benchmark in AGENT_BENCHMARKS:
                 # A trial the environment could not start is named apart from a trial whose tests answered no, since
                 # the first is not an answer the model got wrong (issue #91, docs/proposal.md 7-A-5).
-                checks[benchmark] = trial_checks(out_dir, benchmark)
+                checks[benchmark] = trial_checks(read_from, benchmark)
                 items[benchmark]["read_trials_per_item"] = {key: len(trials) for key, trials in
-                                                            readable_trials(out_dir, benchmark).items()}
+                                                            readable_trials(read_from, benchmark).items()}
         result["scores"] = scores
         result["items"] = items
         result["checks"] = checks
@@ -411,31 +441,53 @@ def judge_version(judge: dict[str, Any] | None) -> Any:
     return versions[0] if len(versions) == 1 else versions
 
 
-def evalscope_run_dir(arm_dir: Path) -> Path:
+def resolve_run_dir(arm_dir: Path, no_timestamp: bool) -> dict[str, Any]:
+    """The dir the current invocation wrote, and the runs in the tree it did not read (issue #119).
+
+    evalscope puts everything a run produced under `<work_dir>/<timestamp>/`. `--no-timestamp` writes into the work
+    dir itself, so the run this invocation produced is the work dir, and a timestamped dir sitting beside it is an
+    earlier run's output. Preferring the stamped dir reads that earlier run's scores, its item log and its settings
+    as if this run had written them, so the run is decided from what the invocation asked the harness for and not
+    from what the tree happens to hold.
+
+    Without the flag the newest stamp decides, and the record has to say that the choice came from the tree: an
+    unstamped layout is not placed in time, so a run that wrote into the work dir without naming the flag cannot be
+    told apart from an older run's dir, and the dirs left unread are named instead of being read as this run's.
+    """
+    root = Path(arm_dir)
+    if not root.is_dir():
+        return {"run_dir": root, "chosen_from": "the path the caller named, which is not a dir", "other_runs": []}
+    stamped = sorted(p for p in root.iterdir() if p.is_dir() and STAMP_RE.match(p.name))
+    if no_timestamp:
+        return {"run_dir": root,
+                "chosen_from": "the `--no-timestamp` flag: the invocation wrote into the work dir itself",
+                "other_runs": [p.name for p in stamped]}
+    if stamped:
+        newest = max(stamped, key=lambda p: (stamp_order(p.name), str(p)))
+        return {"run_dir": newest, "chosen_from": "the newest timestamped dir in the tree",
+                "other_runs": [p.name for p in stamped if p != newest] + [root.name]}
+    return {"run_dir": root, "chosen_from": "the work dir, which held no timestamped run", "other_runs": []}
+
+
+def evalscope_run_dir(arm_dir: Path, no_timestamp: bool = False) -> Path:
     """The run dir the harness wrote, resolved once so the report, its config snapshot and its per-item rows are
-    one run (issue #68, PR #80 review round 15; issue #92).
+    one run (issue #68, PR #80 review round 15; issues #92 and #119).
 
     evalscope puts everything a run produced under `<work_dir>/<timestamp>/`. `--no-timestamp` writes into the work
     dir itself, so a run that names no stamp is read as the dir it wrote into. Taking the newest file in the tree
     can put one run's scores beside another run's rows, so the run is picked before any file is read.
     """
-    root = Path(arm_dir)
-    if not root.is_dir():
-        return root
-    runs = [p for p in root.iterdir() if p.is_dir() and STAMP_RE.match(p.name)]
-    if runs:
-        return max(runs, key=lambda p: (stamp_order(p.name), str(p)))
-    return root
+    return resolve_run_dir(arm_dir, no_timestamp)["run_dir"]
 
 
-def evalscope_snapshot(arm_dir: Path, benchmark: str = "aa_lcr") -> dict:
+def evalscope_snapshot(arm_dir: Path, benchmark: str = "aa_lcr", no_timestamp: bool = False) -> dict:
     """The config snapshot the run wrote (`configs/task_config.yaml` in its run dir).
 
     That is where evalscope names what it read under: the judge, the generation settings, the seed, the batch. The
     settings are read from the record the run wrote, not from the flags ablator passed, so a run whose flags were
     dropped by the harness cannot be read as having run under them (issue #92).
     """
-    run = evalscope_run_dir(arm_dir)
+    run = evalscope_run_dir(arm_dir, no_timestamp)
     path = next((p for p in (run / "configs").glob("task_config.yaml") if p.is_file()), None)
     if path is None:
         return {}
@@ -446,9 +498,9 @@ def evalscope_snapshot(arm_dir: Path, benchmark: str = "aa_lcr") -> dict:
     return loaded if isinstance(loaded, dict) else {}
 
 
-def evalscope_report(arm_dir: Path, benchmark: str = "aa_lcr") -> dict:
+def evalscope_report(arm_dir: Path, benchmark: str = "aa_lcr", no_timestamp: bool = False) -> dict:
     """The harness's own report for one run, read from the run dir that names it (issue #92)."""
-    run = evalscope_run_dir(arm_dir)
+    run = evalscope_run_dir(arm_dir, no_timestamp)
     reports = [p for p in sorted((run / "reports").rglob(f"{benchmark}.json")) if p.is_file()]
     if not reports:
         return {}
@@ -458,14 +510,15 @@ def evalscope_report(arm_dir: Path, benchmark: str = "aa_lcr") -> dict:
         return {}
 
 
-def judge_rows(arm_dir: Path, benchmark: str = "aa_lcr") -> list[Path]:
+def judge_rows(arm_dir: Path, benchmark: str = "aa_lcr", no_timestamp: bool = False) -> list[Path]:
     """The per-item rows the run wrote, in the layout it wrote them under
     (`reviews/<model>/<benchmark>_<subset>.jsonl`, issue #92)."""
-    run = evalscope_run_dir(arm_dir)
+    run = evalscope_run_dir(arm_dir, no_timestamp)
     return [p for p in sorted((run / "reviews").rglob(f"{benchmark}*.jsonl")) if p.is_file()]
 
 
-def judge_items(arm_dir: Path, benchmark: str = "aa_lcr", field: str | None = None) -> dict[str, dict]:
+def judge_items(arm_dir: Path, benchmark: str = "aa_lcr", field: str | None = None,
+                no_timestamp: bool = False) -> dict[str, dict]:
     """item id -> what the judge produced for that item, as the harness names it (issue #92).
 
     The item is keyed by the name the harness gives it (`sample_id`), because that is the name two runs of the
@@ -475,7 +528,7 @@ def judge_items(arm_dir: Path, benchmark: str = "aa_lcr", field: str | None = No
     """
     field = field or HARNESS_FIELDS.get(benchmark, (None, None))[0]
     out: dict[str, dict] = {}
-    for path in judge_rows(arm_dir, benchmark):
+    for path in judge_rows(arm_dir, benchmark, no_timestamp):
         for line in path.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
@@ -629,7 +682,7 @@ def execution_status(entry: dict) -> str:
     return "unknown"
 
 
-def execution_items(arm_dir: Path, benchmark: str = "scicode") -> dict[str, dict]:
+def execution_items(arm_dir: Path, benchmark: str = "scicode", no_timestamp: bool = False) -> dict[str, dict]:
     """item id -> what the sandbox said about the model's code, per subproblem, as the harness wrote it
     (issue #90).
 
@@ -638,7 +691,7 @@ def execution_items(arm_dir: Path, benchmark: str = "scicode") -> dict[str, dict
     named as unexecuted and stays out of the paired sample.
     """
     out: dict[str, dict] = {}
-    for path in judge_rows(arm_dir, benchmark):
+    for path in judge_rows(arm_dir, benchmark, no_timestamp):
         for line in path.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
@@ -671,25 +724,26 @@ def execution_items(arm_dir: Path, benchmark: str = "scicode") -> dict[str, dict
     return out
 
 
-def subproblem_scores(arm_dir: Path, benchmark: str = "scicode") -> dict[str, bool]:
+def subproblem_scores(arm_dir: Path, benchmark: str = "scicode", no_timestamp: bool = False) -> dict[str, bool]:
     """step name -> correctness for the subproblems whose code the sandbox ran (issue #90).
 
     A step that never reached its tests is not in the result, since nothing answered on it. The record cannot call
     the model wrong there, so the paired step reading is taken on the steps both arms executed.
     """
-    return {f"{key}:{step}": step_entry["correct"] for key, entry in execution_items(arm_dir, benchmark).items()
+    return {f"{key}:{step}": step_entry["correct"] for key, entry in execution_items(arm_dir, benchmark, no_timestamp).items()
             for step, step_entry in (entry.get("subproblems") or {}).items()
             if step_entry["status"] in EXECUTED_STATUSES}
 
 
 def subproblem_pairs(base_dir: Path, edited_dir: Path, benchmark: str = "scicode",
-                     seed: int = 0, n_resamples: int = 2000) -> dict[str, Any]:
+                     seed: int = 0, n_resamples: int = 2000, no_timestamp: bool = False) -> dict[str, Any]:
     """The step-level paired reading, on the steps both arms executed (issue #90, issue #12).
 
     SciCode's problem-level rate and its step-level rate have different denominators, so the record keeps the two
     readings apart instead of putting a step-level interval under a problem-level delta.
     """
-    before, after = subproblem_scores(base_dir, benchmark), subproblem_scores(edited_dir, benchmark)
+    before = subproblem_scores(base_dir, benchmark, no_timestamp)
+    after = subproblem_scores(edited_dir, benchmark, no_timestamp)
     common = sorted(set(before) & set(after))
     if not common:
         return {"level": "subproblem", "n_pairs": 0}
@@ -703,7 +757,8 @@ def subproblem_pairs(base_dir: Path, edited_dir: Path, benchmark: str = "scicode
             "ci_95_pp": [round(ci[0] * 100, 4), round(ci[1] * 100, 4)] if ci else None}
 
 
-def item_entries(arm_dir: Path, task: str, field: str | None = None) -> dict[str, dict]:
+def item_entries(arm_dir: Path, task: str, field: str | None = None,
+                 no_timestamp: bool = False) -> dict[str, dict]:
     """The per-item entries the harness wrote for one task, in either scoring path (issues #90, #91 and #92).
 
     A benchmark scored by a judge is read as a verdict, a benchmark that runs the model's code is read as an
@@ -713,8 +768,8 @@ def item_entries(arm_dir: Path, task: str, field: str | None = None) -> dict[str
     if task in AGENT_BENCHMARKS:
         return trial_results(arm_dir, task)
     if task in EXECUTION_BENCHMARKS:
-        return execution_items(arm_dir, task)
-    return judge_items(arm_dir, task, field)
+        return execution_items(arm_dir, task, no_timestamp)
+    return judge_items(arm_dir, task, field, no_timestamp)
 
 
 def harbor_job_dir(arm_dir: Path) -> Path:
@@ -1019,7 +1074,7 @@ def unusable_names(entries: dict[str, dict]) -> dict[str, str]:
     return out
 
 
-def item_log(arm_dir: Path, task: str) -> Path | None:
+def item_log(arm_dir: Path, task: str, no_timestamp: bool = False) -> Path | None:
     """The per-item file the reader takes for one task (issue #68, PR #80 review round 15; issue #92).
 
     lm-eval writes `samples_<task>_<timestamp>.jsonl` next to its record, evalscope writes
@@ -1030,10 +1085,10 @@ def item_log(arm_dir: Path, task: str) -> Path | None:
     if task in AGENT_BENCHMARKS:
         path = harbor_job_dir(arm_dir) / "result.json"
         return path if path.is_file() else None
-    rows = judge_rows(arm_dir, task)
+    rows = judge_rows(arm_dir, task, no_timestamp)
     if rows:
         return rows[0]
-    return sample_log(arm_dir, task)
+    return sample_log(arm_dir, task, no_timestamp)
 
 
 def read_path(entry: dict) -> tuple | str | None:
@@ -1061,7 +1116,7 @@ def read_path(entry: dict) -> tuple | str | None:
     return entry.get("generation")
 
 
-def item_pairing(task: str, first_dir: Path, second_dir: Path) -> dict[str, Any] | None:
+def item_pairing(task: str, first_dir: Path, second_dir: Path, no_timestamp: bool = False) -> dict[str, Any] | None:
     """What the two reads of one benchmark shared, and which side could have moved (issues #92, #90 and #91).
 
     A path that only judges can move the judgement, so the record has to show the generations behind the two reads
@@ -1072,7 +1127,8 @@ def item_pairing(task: str, first_dir: Path, second_dir: Path) -> dict[str, Any]
     path's noise (issue #68, PR #80 review round 5). A dir the harness wrote no per-item rows for is not a scored
     read, so this names nothing and the caller pairs by the harness's item id alone.
     """
-    left, right = item_entries(first_dir, task), item_entries(second_dir, task)
+    left, right = item_entries(first_dir, task, None, no_timestamp), item_entries(second_dir, task, None,
+                               no_timestamp)
     common = sorted(set(left) & set(right))
     if not common:
         return None
@@ -1084,9 +1140,9 @@ def item_pairing(task: str, first_dir: Path, second_dir: Path) -> dict[str, Any]
             "paired_by": HARNESS_ITEM_KEY.get(task, "doc_id")}
 
 
-def judge_pairing(task: str, first_dir: Path, second_dir: Path) -> dict[str, Any] | None:
+def judge_pairing(task: str, first_dir: Path, second_dir: Path, no_timestamp: bool = False) -> dict[str, Any] | None:
     """`item_pairing` for a benchmark scored by a judge, kept for the reader that names it (issue #92)."""
-    return item_pairing(task, first_dir, second_dir)
+    return item_pairing(task, first_dir, second_dir, no_timestamp)
 
 
 def context_check(items: dict[str, dict], max_context: int | None,
@@ -1197,7 +1253,7 @@ HARNESS_ITEM_KEY = {"gsm8k": "doc_id", "ifeval": "doc_id", "aa_lcr": "sample_id"
 STAMP_RE = re.compile(r"\d{4}[-_]?\d{2}[-_]?\d{2}")
 
 
-def harness_run(arm_dir: Path) -> Path | None:
+def harness_run(arm_dir: Path, no_timestamp: bool = False) -> Path | None:
     """The record file of the run the decision reads, resolved once so the record and its logs are the same run
     (issue #68, PR #80 review rounds 17 and 18).
 
@@ -1206,7 +1262,10 @@ def harness_run(arm_dir: Path) -> Path | None:
     parsed timestamp decides. An unstamped record cannot be placed in time, so it is read only when nothing
     stamped is there (issue #68, PR #80 review round 19).
     """
-    records = [p for p in Path(arm_dir).rglob("*results*.json") if p.is_file()]
+    # `no_timestamp` names the dir the invocation wrote into, so the search does not reach through a stamped
+    # dir beside it: that dir is another run's record (issue #119).
+    walk = Path(arm_dir).glob if no_timestamp else Path(arm_dir).rglob
+    records = [p for p in walk("*results*.json") if p.is_file()]
     if not records:
         return None
     stamped = [p for p in records if file_stamp(p.name)]
@@ -1241,7 +1300,7 @@ def stamp_order(stamp: str) -> str:
     return re.sub(r"\D", "", stamp)
 
 
-def sample_logs(arm_dir: Path, task: str) -> list[Path]:
+def sample_logs(arm_dir: Path, task: str, no_timestamp: bool = False) -> list[Path]:
     """The per-item logs a dir holds for the complete task name (issue #68, PR #80 review round 19).
 
     A run that scored `gsm8k_cot` writes `samples_gsm8k_cot_<timestamp>.jsonl`, and a pattern that matches the
@@ -1262,11 +1321,12 @@ def sample_logs(arm_dir: Path, task: str) -> list[Path]:
             end = len(parts) - 1 if parts[-1].isdigit() else len(parts)
         return "_".join(parts[1:end])
 
-    return [p for p in sorted(p for p in Path(arm_dir).rglob("samples_*.jsonl") if p.is_file())
+    walk = Path(arm_dir).glob if no_timestamp else Path(arm_dir).rglob
+    return [p for p in sorted(p for p in walk("samples_*.jsonl") if p.is_file())
             if task_part(p) == task]
 
 
-def harness_record(arm_dir: Path) -> dict:
+def harness_record(arm_dir: Path, no_timestamp: bool = False) -> dict:
     """The harness's own record for one arm's run, wherever the output layout put it (issue #68, PR #80 review
     round 15).
 
@@ -1275,7 +1335,7 @@ def harness_record(arm_dir: Path) -> dict:
     record inside its model dir instead of as `results.json`. Older releases write `results.json` in that dir.
     Both name the settings the run read under, so the reader takes the file the run wrote.
     """
-    record = harness_run(arm_dir)
+    record = harness_run(arm_dir, no_timestamp)
     if record is None:
         return {}
     try:
@@ -1284,7 +1344,7 @@ def harness_record(arm_dir: Path) -> dict:
         return {}
 
 
-def sample_log(arm_dir: Path, task: str) -> Path | None:
+def sample_log(arm_dir: Path, task: str, no_timestamp: bool = False) -> Path | None:
     """The per-item log the harness wrote for one task, wherever the layout put it (issue #68, PR #80 review
     round 15).
 
@@ -1296,12 +1356,12 @@ def sample_log(arm_dir: Path, task: str) -> Path | None:
     settings (issue #68, PR #80 review rounds 15, 17, 18, 19 and 20). When the selected run wrote no log for the
     task, this returns None and the caller says so instead of reading an earlier run.
     """
-    record = harness_run(arm_dir)
+    record = harness_run(arm_dir, no_timestamp)
     if record is None:
         # A dir that holds only per-item logs is read as the run those logs belong to.
-        files = sample_logs(arm_dir, task)
+        files = sample_logs(arm_dir, task, no_timestamp)
         return files[-1] if files else None
-    files = sample_logs(record.parent, task)
+    files = sample_logs(record.parent, task, no_timestamp)
     if not files:
         return None
     stamp = file_stamp(record.name)
@@ -1315,8 +1375,8 @@ def sample_log(arm_dir: Path, task: str) -> Path | None:
     return same_run[-1] if same_run else None
 
 
-def per_item_scores(arm_dir: Path, task: str,
-                    field: str | None = None, filter_name: str | None = None) -> dict[str | int, bool | float]:
+def per_item_scores(arm_dir: Path, task: str, field: str | None = None, filter_name: str | None = None,
+                    no_timestamp: bool = False) -> dict[str | int, bool | float]:
     """item -> correctness for one task's per-item log (`--log_samples`), or for the per-item rows an evalscope
     run wrote (issue #12, issues #92, #90 and #91).
 
@@ -1333,14 +1393,14 @@ def per_item_scores(arm_dir: Path, task: str,
     field = field or HARNESS_FIELDS.get(task, (None, None))[0]
     if field is None:
         return {}
-    entries = item_entries(arm_dir, task, field)
+    entries = item_entries(arm_dir, task, field, no_timestamp)
     if entries:
         # The result is read on the level the metric the record prints is read on, so a step-level interval is not
         # put under a problem-level delta (issue #90, issue #12). A step the sandbox could not run is named by
         # `unusable_names` instead of being read as wrong.
         return {key: entry["correct"] for key, entry in entries.items()
                 if entry.get("usable") and entry.get("correct") is not None}
-    log = sample_log(arm_dir, task)
+    log = sample_log(arm_dir, task, no_timestamp)
     if log is None:
         return {}
     out: dict[str | int, bool] = {}
@@ -1356,7 +1416,8 @@ def per_item_scores(arm_dir: Path, task: str,
 
 def compare(before: dict[str, Any], after: dict[str, Any], *,
            base_dir: Path | None = None, edited_dir: Path | None = None,
-           seed: int = 0, n_resamples: int = 2000, method: str = "bootstrap_ci") -> dict[str, Any]:
+           seed: int = 0, n_resamples: int = 2000, method: str = "bootstrap_ci",
+           no_timestamp: bool = False) -> dict[str, Any]:
     """Before/after score deltas (pp) keyed by task; the reporting format for 4.3.
 
     A delta is never a bare number (issue #12). With the per-item logs of both arms the interval
@@ -1372,8 +1433,8 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
             continue
         entry: dict[str, Any] = {"before": b, "after": a, "delta_pp": (a - b) * 100}
         field, filt = HARNESS_FIELDS.get(task, (None, None))
-        items_b = per_item_scores(base_dir, task, field, filt) if base_dir else {}
-        items_a = per_item_scores(edited_dir, task, field, filt) if edited_dir else {}
+        items_b = per_item_scores(base_dir, task, field, filt, no_timestamp) if base_dir else {}
+        items_a = per_item_scores(edited_dir, task, field, filt, no_timestamp) if edited_dir else {}
         common = sorted(set(items_b) & set(items_a))
         # The name and the level the pairing is read on are named whether or not the sample resolved to an
         # interval, since a run with no pair on that level still read on it (issue #90, issue #12).
@@ -1400,8 +1461,8 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
                                  if stderr is not None else None)
             entry["decidable"] = bool(entry["ci_95_pp"] and
                                       (entry["ci_95_pp"][0] > 0 or entry["ci_95_pp"][1] < 0))
-        unusable_b = unusable_names(item_entries(base_dir, task, field)) if base_dir else {}
-        unusable_a = unusable_names(item_entries(edited_dir, task, field)) if edited_dir else {}
+        unusable_b = unusable_names(item_entries(base_dir, task, field, no_timestamp)) if base_dir else {}
+        unusable_a = unusable_names(item_entries(edited_dir, task, field, no_timestamp)) if edited_dir else {}
         if unusable_b or unusable_a:
             # The interval is read on the items both sides could read, so the items the judge could not verdict
             # or the code the sandbox could not run are named instead of counted as wrong (docs/proposal.md
@@ -1525,7 +1586,7 @@ def harness_settings(record: dict) -> dict:
             "decoding": {key: value for key, value in gen.items() if key != "max_new_tokens"}}
 
 
-def budget_from_results(arm_dir: Path, benchmark: str = "aa_lcr") -> int | None:
+def budget_from_results(arm_dir: Path, benchmark: str = "aa_lcr", no_timestamp: bool = False) -> int | None:
     """The generation budget the harness actually ran under, read from its own record (issue #8).
 
     A benchmark rate is a measurement under a budget: under a budget shorter than what the model needs to reach
@@ -1535,10 +1596,10 @@ def budget_from_results(arm_dir: Path, benchmark: str = "aa_lcr") -> int | None:
     (issue #68, PR #80 review round 15). An evalscope run names its budget in the config snapshot it wrote, so the
     same reader takes it from there (issue #92).
     """
-    return run_identity(arm_dir, benchmark).get("generation_budget")
+    return run_identity(arm_dir, benchmark, no_timestamp).get("generation_budget")
 
 
-def run_identity(arm_dir: Path, benchmark: str = "aa_lcr") -> dict:
+def run_identity(arm_dir: Path, benchmark: str = "aa_lcr", no_timestamp: bool = False) -> dict:
     """What the harness run that wrote this per-item dir read under, as its own record names it (issue #68).
 
     The model, the seed and the generation settings are what make two reads the same measurement. The harness
@@ -1556,10 +1617,12 @@ def run_identity(arm_dir: Path, benchmark: str = "aa_lcr") -> dict:
         if not harbor_config(arm_dir):
             return {}
         return harbor_settings(arm_dir, benchmark)
-    snapshot = evalscope_snapshot(arm_dir, benchmark)
+    # The snapshot is the one the run that is being read wrote, so the identity and the score come from one dir
+    # (issue #92, issue #119).
+    snapshot = evalscope_snapshot(arm_dir, benchmark, no_timestamp)
     if snapshot:
         return evalscope_settings(snapshot)
-    record = harness_record(arm_dir)
+    record = harness_record(arm_dir, no_timestamp)
     if not record:
         return {}
     return harness_settings(record)

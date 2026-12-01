@@ -55,6 +55,7 @@ from ablator.evaluate.capability import (
     item_entries,
     item_log,
     per_item_scores,
+    resolve_run_dir,
     run_identity,
     subproblem_pairs,
     unusable_names,
@@ -84,7 +85,11 @@ def run_conditions(args, budget: int | None, tasks: list[str] | None = None,
     # not name it (issue #68, PR #80 review round 9). A condition neither side names is not established, so it
     # is left out of what the run hands the lookup. The identity is read for the benchmark the run is deciding on,
     # since an agent benchmark names its settings in the job config the harness wrote (issue #91).
-    identity = run_identity(arm_dir, tasks[0] if tasks else "aa_lcr") if arm_dir is not None else {}
+    # The dir the run wrote into is the one its record names, so the identity is read from the dir the reading
+    # took instead of from whatever stamp the tree holds (issue #119).
+    identity = (run_identity(resolve_run_dir(arm_dir, getattr(args, "no_timestamp", False))["run_dir"],
+                  tasks[0] if tasks else "aa_lcr", getattr(args, "no_timestamp", False))
+              if arm_dir is not None else {})
 
     def pick(field, flag_value):
         return flag_value if flag_value is not None else identity.get(field)
@@ -116,7 +121,8 @@ def run_conditions(args, budget: int | None, tasks: list[str] | None = None,
     return {key: value for key, value in conditions.items() if value is not None}
 
 
-def _keep_step_pairs(row: dict, task: str, base_dir: Path, arm_dir: Path, args, rules, name: str) -> None:
+def _keep_step_pairs(row: dict, task: str, base_dir: Path, arm_dir: Path, args, rules, name: str,
+              no_timestamp: bool = False) -> None:
     """Write the step-level reading for an arm, on the steps both arms executed (issue #90, issue #12).
 
     A SciCode run can have nothing to pair at the problem level while both arms still ran the same steps, so the
@@ -126,7 +132,7 @@ def _keep_step_pairs(row: dict, task: str, base_dir: Path, arm_dir: Path, args, 
     """
     if task in EXECUTION_BENCHMARKS and name != "base":
         row[task]["subproblem_pairs"] = subproblem_pairs(base_dir, arm_dir, task, args.bootstrap_seed,
-                                                          args.n_resamples or rules["n_resamples"])
+                                                          args.n_resamples or rules["n_resamples"], no_timestamp)
     if task in AGENT_BENCHMARKS:
         # The second reading for an agent benchmark is not a pair: it is the reading over the tasks holding at
         # least k trials, and each side counts its own. A task the run could not read is not read as a zero, so
@@ -347,6 +353,12 @@ def main() -> None:
                              "says the noise side was not measured")
     parser.add_argument("--n-resamples", type=int, default=None,
                         help="bootstrap resamples (default: configs/eval/default.yaml, 2000)")
+    parser.add_argument("--no-timestamp", action="store_true",
+                        help="read each arm through the dir the run wrote into, which is what "
+                             "`evalscope --no-timestamp` leaves. Without this flag the newest timestamped dir in an "
+                             "arm's tree decides, so an earlier run's scores, item log and settings can be "
+                             "attributed to the arm being reported. Each row names the dir it read, what decided "
+                             "it, and the dirs it left unread (issue #119)")
     args = parser.parse_args()
     rules = reporting(ROOT / "configs")
 
@@ -364,30 +376,42 @@ def main() -> None:
     rows = []
     # base first: the arms are compared against its per-item results, so it must be in
     # rows[0] before any arm is computed.
+    # The run each arm's numbers came from, decided from what this call named and not from what the tree holds.
+    # A timestamped dir beside the dir a run wrote into is another run's output, so reading it here attributes an
+    # earlier run's scores, item log and settings to the arm being reported (issue #119).
+    no_timestamp = getattr(args, "no_timestamp", False)
+    resolved: dict[str, Path] = {}
     for name, path in [("base", base_dir)] + [a.split("=", 1) for a in args.arm]:
         arm_dir = Path(path)
+        resolution = resolve_run_dir(arm_dir, no_timestamp)
+        read_from = resolution["run_dir"]
+        resolved[name] = read_from
         # The budget each arm's log was produced under (issue #8): the per-item scores are only
         # comparable when the arms answered under the same one.
-        row = {"arm": name, "generation_budget": _budget_from_results(arm_dir)}
+        row = {"arm": name, "generation_budget": _budget_from_results(read_from, no_timestamp=no_timestamp),
+              # Which dir this arm's numbers came from, and what decided it. When the flag named no stamp, the dirs
+              # left unread are named instead of being read as this run's (issue #119).
+              "run_dir": str(read_from), "run_dir_resolved_from": resolution["chosen_from"],
+              "runs_in_the_dir_not_read": resolution["other_runs"]}
         for task in tasks:
             field, filt = METRICS[task]
             # The runner writes the log under `<output_path>/<model>/`, so the lookup is the same recursive one
             # the library uses, and the error names the file it looked for
             # (issue #68, PR #80 review round 16).
-            log = item_log(arm_dir, task)
+            log = item_log(read_from, task, no_timestamp)
             if log is None:
                 row[task] = {"error": f"{arm_dir} names a run that wrote no per-item log for task {task}, so "
                                    "the scores are not this run's"}
                 continue
-            items = per_item_scores(arm_dir, task, field, filt)
+            items = per_item_scores(read_from, task, field, filt, no_timestamp)
             # A judge that produced no verdict for an item, or code the sandbox could not run, is not a wrong
             # answer, so those items are named as unreadable and the test is read on the items both sides could
             # read (docs/proposal.md 7-A-5, issue #8, issues #92 and #90).
-            unusable = unusable_names(item_entries(arm_dir, task, field))
+            unusable = unusable_names(item_entries(read_from, task, field, no_timestamp))
             if not items:
                 row[task] = {"error": f"no readable item in {log}"}
                 _keep_unusable(row, task, unusable)
-                _keep_step_pairs(row, task, base_dir, arm_dir, args, rules, name)
+                _keep_step_pairs(row, task, resolved["base"], resolved[name], args, rules, name, no_timestamp)
                 continue
             if name == "base":
                 row[task] = {"n": len(items), "acc": sum(items.values()) / max(len(items), 1)}
@@ -395,7 +419,7 @@ def main() -> None:
                 _keep_unusable(row, task, unusable)
                 # The base row is not paired against itself, but its own second-level reading is still the input
                 # a reader compares the arms against (issue #90, issue #91).
-                _keep_step_pairs(row, task, base_dir, arm_dir, args, rules, name)
+                _keep_step_pairs(row, task, resolved["base"], resolved[name], args, rules, name, no_timestamp)
                 continue
             base_cell = rows[0][task] if rows else None
             base_items = base_cell.get("_items") if base_cell else None
@@ -409,7 +433,7 @@ def main() -> None:
                     row[task] = {"error": f"the base names no readable item for task {task}, so this arm has no "
                                           "pair to be read against"}
                 _keep_unusable(row, task, unusable)
-                _keep_step_pairs(row, task, base_dir, arm_dir, args, rules, name)
+                _keep_step_pairs(row, task, resolved["base"], resolved[name], args, rules, name, no_timestamp)
                 continue
             common = sorted(set(items) & set(base_items))
             diffs = [float(items[k]) - float(base_items[k]) for k in common]
@@ -447,12 +471,12 @@ def main() -> None:
                 row[task]["exact_test"] = ("not applicable; the path read this item trial by trial, so the paired "
                                            "value is the share of the trials each side could read, not a single "
                                            "0/1 answer")
-            _keep_step_pairs(row, task, base_dir, arm_dir, args, rules, name)
+            _keep_step_pairs(row, task, resolved["base"], resolved[name], args, rules, name, no_timestamp)
             _keep_unusable(row, task, unusable)
             # The items this arm answered are the sample the noise record has to match, and the arm's own
             # directory is where its run record lives (issue #68, PR #80 review round 5).
             row[task]["_names"] = cell_names
-            row["_dir"] = str(arm_dir)
+            row["_dir"] = str(read_from)
         rows.append(row)
 
     # Multiple comparisons (issue #12, docs/proposal.md A-5): this run makes one test per
