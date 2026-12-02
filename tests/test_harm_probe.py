@@ -661,9 +661,25 @@ def test_the_probe_records_the_size_the_search_measured(tmp_path, monkeypatch):
         value = (rows * 1.0).unsqueeze(0).expand(3, len(prompts), 2).clone()
         return {position: {"indexes": list(range(len(prompts))), "states": value} for position in PROBE_POSITIONS}
 
+    class Batch(dict):
+        def __init__(self, rows):
+            super().__init__(input_ids=SimpleNamespace(numel=lambda: rows * 4, shape=(rows, rows * 4)))
+
+        def to(self, device):
+            return self
+
+    class BatchTokenizer(FakeTokenizer):
+        # The trial's batch call hands a padded batch, which the single-item call the index uses does not.
+        def __call__(self, texts, **kwargs):
+            if isinstance(texts, list):
+                return Batch(len(texts))
+            return FakeTokenizer.__call__(self, texts, **kwargs)
+
     def fake_load(source, revision=None, **kwargs):
-        model = SimpleNamespace(probe_name=str(source), config=SimpleNamespace(num_hidden_layers=2, hidden_size=2))
-        return model, FakeTokenizer("template")
+        model = SimpleNamespace(probe_name=str(source),
+                                config=SimpleNamespace(num_hidden_layers=2, hidden_size=2),
+                                parameters=lambda: iter([SimpleNamespace(device="cpu", type="cpu")]))
+        return model, BatchTokenizer("template")
 
     monkeypatch.setattr(harm_probe, "collect_position_states", states)
     monkeypatch.setattr(harm_probe, "load_model_and_tokenizer", fake_load)
@@ -672,13 +688,17 @@ def test_the_probe_records_the_size_the_search_measured(tmp_path, monkeypatch):
     monkeypatch.setattr(harm_probe, "load_prompt_set",
                         lambda path, kind, name: SimpleNamespace(name=name, prompts=POOLS[kind]))
     # The trial is answered by the test so the record names a measured reading without loading weights.
-    monkeypatch.setattr(harm_probe.batch, "resolve",
-                        lambda model, tokenizer, prompts, **kwargs: {"requested": kwargs["requested"],
-                                                                     "kind": kwargs["kind"],
-                                                                     "read_from": "the measured trials",
-                                                                     "measured": True, "adopted": 3, "used": 3,
-                                                                     "trials": [{"batch_size": 3, "status": "measured",
-                                                                                 "tokens_per_s": 12.0}]})
+    captured = {}
+
+    def fake_resolve(model, tokenizer, prompts, **kwargs):
+        captured["run_trial"] = kwargs.get("run_trial")
+        return {"requested": kwargs["requested"], "kind": kwargs["kind"], "read_from": "the measured trials",
+                "measured": True, "adopted": 3, "used": 3,
+                "trial_is_the_callers_workload": ("the trial ran the collector the run uses, not a plain forward "
+                                                  "call"),
+                "trials": [{"batch_size": 3, "status": "measured", "tokens_per_s": 12.0}]}
+
+    monkeypatch.setattr(harm_probe.batch, "resolve", fake_resolve)
 
     saved = sys.argv
     sys.argv = ["harm_probe.py", "--data", str(Path("/tmp")), "--n-contrast", "1", "--seed", "0",
@@ -693,3 +713,10 @@ def test_the_probe_records_the_size_the_search_measured(tmp_path, monkeypatch):
     assert record["batch_search"]["read_from"] == "the measured trials"
     assert record["generation_batch_size"] == 3
     assert set(called) == {3}
+    # The trial runs the collector the run uses, not a plain forward call. A plain call keeps no hidden states and
+    # runs with gradients, so it holds a different amount and can name a size the collector never fit in (issue
+    # #124, PR #131 review round 1).
+    assert record["batch_search"]["trial_is_the_callers_workload"]
+    called.clear()
+    captured["run_trial"](2)
+    assert called == [2]

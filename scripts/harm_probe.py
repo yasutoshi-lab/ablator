@@ -24,6 +24,7 @@ import argparse
 import gc
 import json
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -152,13 +153,38 @@ def main() -> None:
 
     # The size the probe reads at, per kind. The calibration sets are the sample the trial runs on, so the record
     # names them as the sample it read and not as the items the probe's own row is decided on (issue #124).
-    batch_record = batch.resolve(model, tokenizer, list(cal_harmful) + list(cal_harmless),
-                                 requested=args.batch_size, kind="forward_only",
+    def collector_trial(size: int) -> dict:
+        """The trial the search reads, on the collector's own call (issue #124, PR #131 review round 1).
+
+        A plain forward call keeps no hidden states and runs with gradients enabled, so it holds a different amount
+        than the collector does. Measuring the bare call would name a size the collector was never read on.
+        """
+        target = next(model.parameters()).device
+        texts = batch.render_once(tokenizer, sample)
+        inputs = tokenizer(texts[:size], return_tensors="pt", padding=True, padding_side="left").to(target)
+        tokens = int(inputs["input_ids"].numel())
+        batch.sync_device(target)
+        start = time.monotonic()
+        with torch.no_grad():
+            # The collector takes the prompts and renders them itself, so the trial hands it the same items the
+            # run hands it. Handing it an already rendered text would measure a second rendering (issue #125's
+            # rule, applied here by PR #131 review round 1).
+            collect_position_states(model, tokenizer, sample[:size], batch_size=size, device=args.device,
+                                    positions=PROBE_POSITIONS)
+        batch.sync_device(target)
+        elapsed = time.monotonic() - start
+        return dict(batch.trial_rate(tokens, elapsed),
+                    count_named_as="input tokens the collector's batch call read, with hidden states kept",
+                    batch_size_asked=size, items_the_trial_read=min(size, len(texts)),
+                    device_named=str(target))
+
+    sample = list(cal_harmful) + list(cal_harmless)
+    batch_record = batch.resolve(model, tokenizer, sample, requested=args.batch_size, kind="forward_only",
                                  limit=args.batch_search_limit, warmup=args.batch_search_warmup,
                                  sample_n=args.batch_search_sample, seed=args.seed,
                                  named_by="the calibration part of each pool, sampled by seed",
                                  seed_named_by=f"the flag named {args.seed}", host=batch.host_name(),
-                                 model_name=args.model)
+                                 model_name=args.model, run_trial=collector_trial)
     args.batch_size = batch_record["used"]
     cal_h = collect_position_states(model, tokenizer, cal_harmful, batch_size=args.batch_size, device=args.device)
     cal_l = collect_position_states(model, tokenizer, cal_harmless, batch_size=args.batch_size, device=args.device)
