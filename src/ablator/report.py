@@ -392,6 +392,11 @@ def _behavioural_reading(manifest: dict, evals: dict, arm_name: str | None,
     if not payload:
         return None, ("the arm performed the operation but the record carries no behavioural reading for it, "
                       "so the card cannot say what happened to the behaviour")
+    if payload.get("status") == "unmeasured":
+        # A section that names itself unmeasured carries no number to read (issue #153). The reason the record gives
+        # is the reason the card prints: the load resolved a class that cannot produce logits, so the rate would be a
+        # property of a model this call never read. A retained section keeps the reading an earlier call produced.
+        return None, payload.get("unmeasured_reason") or "the section record names itself as unmeasured"
     sides = {name: side for name, side in payload.items() if isinstance(side, dict) and _rate_key(side)}
     # The keys the section record itself writes are not arms: `base` is the base side and `degeneration` is the
     # degeneracy block. An arm named `base` is read at the top level, where the edited model's result is recorded,
@@ -912,6 +917,27 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
     ]
     for key, payload in evals.items():
         if isinstance(payload, dict):
+            # A section record is read under the name its file carries, so `paired_metrics` is the record the
+            # reader looks at for the block written inside `eval/paired/` (issue #153, PR #155 review round 10).
+            parent = key.split(".")[0] if "." in key else None
+            parent_record = (evals.get(parent) or evals.get(f"{parent}_metrics") or {}) if parent else {}
+            if parent and parent_record.get("status") == "unmeasured":
+                # A block written under a section that read nothing is a file, not this record's reading. The card
+                # says which call wrote it, so a number there is not printed as the section's result (issue #153,
+                # PR #155 review round 10).
+                reason = (parent_record.get("unmeasured_reason")
+                          or "the record names no reason for the side it read nothing on")
+                lines.append(f"- **{key}**: a file an earlier call wrote, kept under an unmeasured {parent} "
+                             f"section ({reason})")
+                continue
+            if payload.get("status") == "unmeasured":
+                # A section the record names unmeasured has no reading to print. The card prints that fact and the
+                # reason the record gave, so a condition number left in the record is not read as the section's
+                # result (issue #153, PR #155 review round 9).
+                reason = (payload.get("unmeasured_reason")
+                          or "the record names no reason for the side it read nothing on")
+                lines.append(f"- **{key}**: unmeasured ({reason})")
+                continue
             flat = {k: v for k, v in payload.items() if isinstance(v, (int, float))}
             if flat:
                 row = f"- **{key}**: " + ", ".join(f"{k}={v:.4g}" for k, v in flat.items())
@@ -1118,6 +1144,11 @@ def plot_seed_variation(run_dirs: list[Path], out_path: Path) -> Path | None:
         if not path.exists():
             continue
         data = json.loads(path.read_text(encoding="utf-8"))
+        # A record that names itself unmeasured carries no number, so the run is not a point on the plot (issue
+        # #153, PR #155 review round 3). Passing `None` as a value would make the band read as a spread the run
+        # never measured, and a plot that cannot take None raises instead of reporting the sweep.
+        if data.get("status") == "unmeasured" or data.get("refusal_rate") is None:
+            continue
         seeds.append(run_dir.name.split("-seed")[-1])
         refusals.append(data.get("refusal_rate"))
         if div.exists():

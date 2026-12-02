@@ -139,12 +139,20 @@ def test_eval_records_the_cap_each_side_was_read_under(tmp_path, monkeypatch):
     monkeypatch.setattr(provenance.torch.cuda, "mem_get_info", lambda idx=0: reads.pop(0))
 
     def fake_model(source, revision=None, *, dtype=None, device=None, max_memory=None):
-        return SimpleNamespace(name=str(source), read_on=device, under=max_memory), SimpleNamespace(name="tok")
+        # The head is what the record reads to say that logits could be read. A fake without one would be recorded
+        # as a load that produced nothing, so the rates it names would not be this test's measurements (issue #153).
+        return (SimpleNamespace(name=str(source), read_on=device, under=max_memory, lm_head=object()),
+                SimpleNamespace(name="tok"))
 
     monkeypatch.setattr(cli, "load_model_and_tokenizer", fake_model)
     monkeypatch.setattr(cli, "load_artifact_model",
-                        lambda source, **kwargs: (SimpleNamespace(name=str(source), under=kwargs.get("max_memory")),
+                        lambda source, **kwargs: (SimpleNamespace(name=str(source), under=kwargs.get("max_memory"),
+                                                                  lm_head=object()),
                                                   provenance.max_memory_for_load()))
+    # The class name here is the test's own fake answering, not the environment's mapping. The record keeps who
+    # answered as a field the caller fills, so this suite names itself (issue #153).
+    monkeypatch.setattr(cli, "loader_record", lambda model, *, named_by: provenance.loader_record(
+        model, named_by="the fake the test built"))
     monkeypatch.setattr(cli, "load_prompt_set", lambda root, kind, name: SimpleNamespace(name=name, prompts=["p"]))
     monkeypatch.setattr(cli, "first_token_kl", lambda *a, **k: 0.01)
     monkeypatch.setattr(cli, "teacher_forced_divergence", lambda *a, **k: 0.02)
@@ -170,6 +178,13 @@ def test_eval_records_the_cap_each_side_was_read_under(tmp_path, monkeypatch):
     assert read_under["edited"]["max_memory"][0] < read_under["base"]["max_memory"][0]
     # A device named by word keeps the env's shape, so the record does not turn `cpu` into a device number.
     assert read_under["base"]["max_memory"]["cpu"] == "64GiB"
+    # The event names the class the load resolved, not the class the caller named. On this suite the name is the
+    # fake's, and the record says so (issue #153).
+    loader = event["details"]["loader"]
+    assert loader["base"]["requested_class"] == "AutoModelForCausalLM"
+    assert loader["base"]["resolved_class"] == "SimpleNamespace"
+    assert loader["base"]["resolved_from"] == "the fake the test built"
+    assert loader["base"]["logits_can_be_read"] is True and loader["edited"]["logits_can_be_read"] is True
 
 
 def test_an_eval_that_loaded_nothing_names_no_cap(tmp_path, monkeypatch):

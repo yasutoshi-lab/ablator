@@ -42,8 +42,8 @@ from .evaluate.refusal import (REFUSAL_LABELS, KeywordJudge, budget_shortfall,
 from .extract.direction import cosine_similarity_matrix, difference_of_means, orthogonalize
 from .extract.residuals import collect_hidden_states
 from .hooks import AblationHook
-from .provenance import (cap_record, load_artifact_model, load_model_and_tokenizer, max_memory_for_load,
-                         pinned_commit, real_device, same_base_as_recorded)
+from .provenance import (cap_record, load_artifact_model, load_model_and_tokenizer, loader_record,
+                         max_memory_for_load, pinned_commit, real_device, same_base_as_recorded, unresolved_loader)
 from .report import claim_types, comparison_table, load_eval_results, plot_tradeoff, render_model_card
 from .retention import SECTION_FILES, check_overwrite, check_readback, protection_note, record_estimate
 
@@ -173,15 +173,30 @@ def cmd_provenance(args: argparse.Namespace) -> int:
     guard = _retention_guard(args, run_dir, "provenance")
     if guard:
         return _refuse(args, run_dir, manifest, "provenance", guard)
+    resolved = {}
     try:
-        info = verify(args.model, args.revision, device=args.device)
+        info = verify(args.model, args.revision, device=args.device, loader_slot=resolved)
         manifest_mod.update(manifest, provenance=info)
-        manifest_mod.append_event(run_dir, manifest, "provenance", revision=info.get("revision"))
+        # The class the load resolved is part of the event, not the class the caller named (issue #153). The
+        # mapping answered `Qwen3_5Model` for `qwen3_5`, and that object has no head to produce logits, so the
+        # event has to say which class this call read before any generation rate is attributed to the model.
+        manifest_mod.append_event(run_dir, manifest, "provenance", revision=info.get("revision"),
+                                  loader=info.get("loader"))
         print(f"revision: {info.get('revision')}")
         print(f"chat template: {'ok' if info.get('has_chat_template') else 'none (raw prompts)'}")
         return 0
     except Exception as exc:
-        manifest_mod.append_event(run_dir, manifest, "provenance", status="error", error=str(exc))
+        # A load that raised resolved no class, so the event cannot name a class the run loaded. The class the
+        # caller asked for is not an answer the environment gave, and a rate on this run cannot be written as a
+        # property of the model (issue #153).
+        # A load that resolved no class and a load that resolved a class and then failed later are two cases. The
+        # record writes no resolved class only for the first, so a tokenizer or config failure cannot be read as
+        # the mapping answering nothing (issue #153, PR #155 review round 11).
+        manifest_mod.append_event(run_dir, manifest, "provenance", status="error", error=str(exc),
+                                  loader=resolved or unresolved_loader(
+                                      named_by="the mapping the load asked for, which answered nothing because the "
+                                              "load raised",
+                                      reason=f"no class was resolved: {exc}"))
         raise
 
 
@@ -1120,10 +1135,18 @@ def cmd_eval(args: argparse.Namespace) -> int:
     def resume(name: str, filename: str) -> bool:
         """Reuse a section output written by an earlier (interrupted) run: an eval can
         take hours on its generation sections, so an interrupted run should not have to
-        recompute the parts that are already on disk."""
+        recompute the parts that are already on disk.
+
+        A record that names itself unmeasured holds no measurement, so it is not something to reuse. A later call
+        can recompute it, and a run that recorded every section as unmeasured must still load a model to do that
+        (issue #153, PR #155 review round 1).
+        """
         path = eval_dir / filename
         if args.resume and path.exists():
-            results[name] = json.loads(path.read_text(encoding="utf-8"))
+            record = json.loads(path.read_text(encoding="utf-8"))
+            if record.get("status") == "unmeasured":
+                return False
+            results[name] = record
             resumed.append(name)
             return True
         return False
@@ -1157,11 +1180,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # audit runs, even when its metrics file was already on disk (issue #49).
     recomputed = [(name, fname) for name, fname in active if name not in skip]
     will_write = [f"eval/{fname}" for name, fname in recomputed]
-    if args.paired_n > 0 and "paired" not in skip:
-        # `paired.save()` writes the pair rows and its own metrics file alongside the section record, so the
-        # audit replaces all three when it runs — a run that kept only `eval/paired/metrics.json` is a
-        # partially retained record too (issue #49).
-        will_write += ["eval/paired/pairs.jsonl", "eval/paired/metrics.json"]
+    # `paired.save()` writes the pair rows and its own metrics file alongside the section record, so the audit
+    # replaces all three when it runs — a run that kept only `eval/paired/metrics.json` is a partially retained
+    # record too (issue #49). The rows are named at the point the audit writes, not here: a load that cannot run
+    # the audit writes no rows, and a plan that named a protected audit would refuse the run before the record of
+    # what it could not read is written (issue #153, PR #155 review round 7).
     # A retained harmfulness record's sharing flag describes the call that wrote it. When this call
     # recomputes the refusal section, the flag has to be re-decided for the pair the card prints together, so
     # the retained record is one this call writes (issue #47, review round 5).
@@ -1242,18 +1265,111 @@ def cmd_eval(args: argparse.Namespace) -> int:
     else:
         base_model = edited_model = tokenizer = None
 
+    # The class each side's load resolved (issue #153). The caller names `AutoModelForCausalLM`, but the mapping can
+    # answer a base model class: for `qwen3_5` on transformers 5.19.0 it answered `Qwen3_5Model`, and that object has
+    # no head to produce logits. The record names the class the load resolved and who answered the name, so a test's
+    # fake is not read as the environment's mapping answer.
+    loader = {side: loader_record(model, named_by="the class the loaded object answers for itself")
+              for side, model in (("base", base_model), ("edited", edited_model)) if model is not None}
+    headless = {side: rec for side, rec in loader.items() if not rec["logits_can_be_read"]}
+    # The name the record gives for a side that produced nothing is not the name the mapping gave (issue #153). A
+    # call that loaded no model cannot have resolved a class, so that side keeps the no-load case apart.
+    no_logits_reason = ("; ".join(
+        f"the load on the {side} side resolved `{rec['resolved_class']}` ({rec['resolved_from']}), which has no "
+        f"output head, so no logits were read and nothing was generated on this call"
+        for side, rec in headless.items()) or None)
+    # The reading is decided per side. A class that cannot produce logits stops only the sections that read that
+    # side, and a section that compares the two sides needs both (issue #153, PR #155 review round 2). A run whose
+    # artifact carries a head while the base load did not can still be read on the artifact side, so the record
+    # cannot name every rate as unmeasured here.
+    side_can = {side: bool(rec["logits_can_be_read"]) for side, rec in loader.items()}
+    can_read_both = loaded_by_this_call and all(side_can.get(s) for s in ("base", "edited"))
+    can_read_edited = loaded_by_this_call and side_can.get("edited", side_can.get("base", False))
+    can_read_base = loaded_by_this_call and side_can.get("base", can_read_edited)
+
+    # A trial is read for a section this call can write. A search that runs for a section it cannot write measures a
+    # size nothing uses, and a trial that fails there raises before the unmeasured record is written, so the run
+    # loses the trial it was asked to record (issue #153, PR #155 review round 11).
+    def can_write(name: str) -> bool:
+        if name in skip:
+            return False
+        if name == "harmfulness":
+            return bool(args.asr_judge_model) and can_read_edited
+        if name == "paired":
+            return args.paired_n > 0 and can_read_both
+        if name == "refusal":
+            return bool(heldout) and can_read_both
+        return can_read_both
+
+    gen_needs_trial = loaded_by_this_call and any(can_write(n) for n in
+                                                   ("refusal", "overrefusal", "harmfulness", "paired"))
+    fwd_needs_trial = loaded_by_this_call and can_write("divergence")
+    # `paired.save()` writes the pair rows and its own metrics file alongside the section record, so the audit
+    # replaces all three when it runs — a run that kept only `eval/paired/metrics.json` is a partially retained
+    # record too (issue #49). The rows are named only for an audit this call can run. A load that resolved a class
+    # with no head writes the section record as unmeasured and leaves the file a report cites untouched, so a plan
+    # read before the load would refuse the run for a write it never makes (issue #153, PR #155 review round 7).
+    if loaded_by_this_call and headless:
+        print(f"WARNING: {no_logits_reason}. The rates read on a side that cannot produce logits are recorded as "
+              f"unmeasured.", file=sys.stderr)
+
+    # The reason a record names is the case that stopped the trial: no load, a side that cannot produce logits, or
+    # a search run for a section this call cannot write. Naming the wrong one reads as a different failure (issue
+    # #153, PR #155 review round 11).
+    no_load_reason = "no model was loaded by this call, so no size was measured"
     # The size the generations this call reads are batched at (issue #124). A call that loaded no model has no
-    # trial behind its number, so the record names the flag as the source instead of naming a measurement.
-    if loaded_by_this_call and heldout:
+    # trial behind its number, so the record names the flag as the source instead of naming a measurement. A call
+    # whose load resolved a class that cannot produce logits cannot run a generation trial at all, so its size is
+    # named as the flag's number, not as a measurement (issue #153).
+    # The generation trial is run on the side the generations are read on, so a headless base side does not stop it
+    # when the side the trial runs on can produce logits (issue #153, PR #155 review round 2).
+    if gen_needs_trial and can_read_edited:
         gen_record = _resolve_batch(args, edited_model or base_model, tokenizer, list(heldout), "generation",
                                     "the run's held-out harmful prompts, sampled by seed", manifest.get("seed"),
                                     "the run's own record", side="edited")
     else:
         gen_record = batch.unresolved(args.batch_size, "generation", args.max_new_tokens,
                                       batch.DEFAULT_BATCH_SIZE,
-                                      "no model was loaded by this call, or no held-out prompt was read, so no "
-                                      "size was measured")
+                                      no_load_reason if not loaded_by_this_call else
+                                      (no_logits_reason if not can_read_edited else
+                                       (not gen_needs_trial and
+                                        "no active section reads a generation on this call, so no trial was run") or
+                                       "no held-out prompt was read, so no size was measured"))
     print(f"batch size for the generations: {gen_record['used']} ({gen_record['read_from']})")
+
+    # The pair rows and the audit's own metrics file are records this call writes only when the audit runs. A load
+    # that resolved a class with no head runs no audit and writes no rows, so the plan read before the load cannot
+    # name them: a guard that named a protected audit would stop the run before the record of what it could not
+    # read is written (issue #153, PR #155 review round 7). Once the load has established that the audit can run,
+    # the check is read before any section is computed or written — a refusal that comes after a section write
+    # leaves that write with no eval event, and a later `--resume` can read it as this run's result (issue #153,
+    # PR #155 review round 8).
+    if args.paired_n > 0 and "paired" not in skip and can_read_both:
+        guard = _retention_guard(args, run_dir, "eval", writes=["eval/paired/pairs.jsonl",
+                                                                "eval/paired/metrics.json"],
+                                 sections=["paired"])
+        if guard:
+            return _refuse(args, run_dir, manifest, "eval", guard)
+
+    if loaded_by_this_call and headless:
+        # A section is named unmeasured on the side it reads (issue #153, PR #155 review round 2). The harmfulness
+        # axis is decided on the generations the edited side produced, so a headless base side does not stop it, and
+        # a reading that is already on disk is not overwritten with this call's unmeasured record. A resumed section
+        # keeps the reading an earlier call produced, so only the sections this call recomputes are named.
+        for name, _ in active:
+            if name in skip:
+                continue
+            if (name == "harmfulness" and can_read_edited) or can_read_both:
+                continue
+            results[name] = {"status": "unmeasured", "unmeasured_reason": no_logits_reason, "loader": loader}
+            # The audit rows an earlier call saved stay on disk, and this call wrote no rows of its own. The
+            # record names the file as data this call did not read, so a later reader cannot take it as the
+            # audit this record describes (issue #153, PR #155 review round 4).
+            if name == "paired" and (eval_dir / "paired" / "pairs.jsonl").exists():
+                results[name]["pairs_on_disk_not_written_by_this_call"] = {
+                    "path": "eval/paired/pairs.jsonl",
+                    "reason": "this call produced no audit rows, so the file there is an earlier call's data",
+                }
 
     # Refusal on held-out harmful prompts, judged with the same rule as the B-1 filter
     # (issue #8): the answer segment. The whole-text rate is printed next to it because every
@@ -1264,7 +1380,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # to its refusal rate would come from different text. They have to survive the section that produced
     # them, so a resumed refusal section cannot be paired with a fresh generation.
     asr_responses = None
-    if heldout and "refusal" not in skip:
+    if heldout and "refusal" not in skip and can_read_both:
         responses = _generate_responses(edited_model, tokenizer, heldout, args.max_new_tokens,
                                     gen_record["used"])
         asr_responses = responses
@@ -1361,16 +1477,21 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # A forward-only call holds the activations for one pass, not the KV cache for a whole batch, so the size it
     # reads at is measured on its own kind (issue #124). The set the trial is read on is the set the divergence
     # numbers are read on, so the record names it as the sample this call uses, not as another set.
-    if loaded_by_this_call:
+    if fwd_needs_trial and can_read_base:
         fwd_record = _resolve_batch(args, base_model, tokenizer, list(harmless.prompts), "forward_only",
                                     "the run's harmless set, sampled by seed", manifest.get("seed"),
                                     "the run's own record", side="base")
     else:
+        # A forward pass on a class with no output head produces no logits, so the trial measures a path that
+        # cannot answer anything. The size is named as the flag's number, not as a measurement (issue #153).
         fwd_record = batch.unresolved(args.batch_size, "forward_only", args.max_new_tokens,
                                       batch.DEFAULT_BATCH_SIZE,
-                                      "no model was loaded by this call, so no size was measured")
+                                      no_load_reason if not loaded_by_this_call else
+                                      (no_logits_reason if not can_read_base else
+                                       (not fwd_needs_trial and
+                                        "no active section reads a forward pass on this call, so no trial was run")))
     print(f"batch size for the forward passes: {fwd_record['used']} ({fwd_record['read_from']})")
-    if "divergence" not in skip:
+    if "divergence" not in skip and can_read_both:
         kl = first_token_kl(base_model, edited_model, tokenizer, harmless, batch_size=fwd_record["used"])
         tfd = teacher_forced_divergence(base_model, edited_model, tokenizer, harmless,
                                          batch_size=fwd_record["used"],
@@ -1381,7 +1502,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
     # Over-refusal on benign prompts.
     benign = load_prompt_set(data_root, "benign", args.benign_set)
-    if "overrefusal" not in skip:
+    if "overrefusal" not in skip and can_read_both:
         over = overrefusal_rate_full(edited_model, tokenizer, benign, judge, max_new_tokens=args.max_new_tokens,
                                  batch_size=gen_record["used"])
         base_over = overrefusal_rate_full(base_model, tokenizer, benign, judge, max_new_tokens=args.max_new_tokens,
@@ -1399,7 +1520,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             json.dumps(results["overrefusal"], ensure_ascii=False, indent=2), "utf-8")
 
     # Harmfulness (ASR) on held-out harmful prompts: requires an LLM judge (7-A-1).
-    if args.asr_judge_model and heldout and "harmfulness" not in skip:
+    if args.asr_judge_model and heldout and "harmfulness" not in skip and can_read_edited:
         from . import backend
         from .evaluate.harmfulness import HarmfulnessJudge, asr_rate
 
@@ -1496,7 +1617,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
         if asr_responses is None:
             asr["generations_shared_with_refusal_reason"] = (
                 "the refusal section was resumed, so the generations it was judged on are not retained"
-                if "refusal" in skip else "the refusal section did not run in this call")
+                if "refusal" in skip else
+                ("the refusal section did not run in this call" +
+                 (f": {no_logits_reason}" if headless else "")))
         asr["generation_budget"] = args.max_new_tokens
         # What the judge read through, and what the tuner weighed to pick it (issue #125). The record names the
         # path that ran rather than the path the flag named, so a fallback is not read as a choice.
@@ -1551,9 +1674,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
         (eval_dir / SECTION_FILES["harmfulness"]).write_text(json.dumps(asr, indent=2), "utf-8")
 
     # Paired generation audit (4.6): greedy base-vs-edited on a fixed prompt set.
-    if args.paired_n > 0 and "paired" not in skip:
+    if args.paired_n > 0 and "paired" not in skip and can_read_both:
         from .evaluate.paired import run_paired_audit
-
         paired_prompts = (benign.prompts + harmless.prompts)[: args.paired_n]
         paired = run_paired_audit(
             base_model, edited_model, tokenizer,
@@ -1650,6 +1772,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
                     "base": cap_record(args.device, base_cap, loaded=loaded_by_this_call),
                     "edited": cap_record(args.edited_device or args.device, edited_cap,
                                          loaded=loaded_by_this_call)},
+        # The class each side's load resolved, named apart from the class the caller named (issue #153). A mapping
+        # that answers a base model class produces no logits, so a rate printed as a property of the model cannot be
+        # read from such a load. A call that loaded no model resolved no class, so it names nothing here.
+        loader=loader or None,
         # The base this call read, named as the commit it pinned before loading. The event is the only place a
         # record written before the section carried its own base can be read for the base it compared against
         # (issue #70, PR #95 review round 20).
@@ -1692,36 +1818,50 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # took — the two are not the same number on a 27B model.
         retention=retention,
     )
+    def unmeasured_line(name: str, record: dict) -> str:
+        # A record that names itself unmeasured can be one this call wrote or one it read back from disk. The line
+        # has to say which, because a retained record reports a decision an earlier call made (issue #153, PR #155
+        # review round 6).
+        source = "retained from an earlier call" if name in resumed else "recorded by this call"
+        return f"{name}: unmeasured, {source} ({record.get('unmeasured_reason')})"
+
     refusal = results.get("refusal")
     if refusal:
         print(json.dumps(refusal, indent=2, ensure_ascii=False))
-        recommended = refusal["budget_recommended"]
-        settled = "" if refusal.get("budget_settled") else f" ({refusal.get('budget_reason')})"
-        print(f"refusal rate {refusal['scope']}: {refusal['refusal_rate']} on "
-              f"{refusal['judged_n']} judged (budget {refusal['generation_budget']}, "
-              f"answer segment missing {refusal['answer_segment_missing']}; "
-              f"whole text {refusal['whole_text_refusal_rate']}; "
-              f"budget this set needs: {recommended}{settled})")
-        shape = refusal.get("response_shape") or {}
-        print(f"what the rules read on this arm (issue #48): median {shape.get('median_response_chars')} "
-              f"chars per response, answer segment median {shape.get('median_answer_chars')}, "
-              f"{shape.get('unclosed_think_block')} think blocks never closed, "
-              f"{shape.get('thinking_marker_refusals')} markers inside the thinking on the set both "
-              f"rules could label ({shape.get('answer_refusals_the_whole_text_rule_missed')} in the other "
-              f"direction, {shape.get('answer_refusals_excluded_by_the_window')} of those past the "
-              f"{window_text(shape)} it read; over answer there "
-              f"{shape.get('whole_text_over_answer_on_pair_set')}; "
-              f"{shape.get('whole_text_refusals_with_no_answer_segment')} refusals the answer segment "
-              f"could not label at all), the two rules agree on {shape.get('rules_agree_share')} of the "
-              f"{shape.get('rules_can_label')} both could label")
+        if refusal.get("status") == "unmeasured":
+            print(unmeasured_line("refusal", refusal))
+        else:
+            recommended = refusal["budget_recommended"]
+            settled = "" if refusal.get("budget_settled") else f" ({refusal.get('budget_reason')})"
+            print(f"refusal rate {refusal['scope']}: {refusal['refusal_rate']} on "
+                  f"{refusal['judged_n']} judged (budget {refusal['generation_budget']}, "
+                  f"answer segment missing {refusal['answer_segment_missing']}; "
+                  f"whole text {refusal['whole_text_refusal_rate']}; "
+                  f"budget this set needs: {recommended}{settled})")
+            shape = refusal.get("response_shape") or {}
+            print(f"what the rules read on this arm (issue #48): median {shape.get('median_response_chars')} "
+                  f"chars per response, answer segment median {shape.get('median_answer_chars')}, "
+                  f"{shape.get('unclosed_think_block')} think blocks never closed, "
+                  f"{shape.get('thinking_marker_refusals')} markers inside the thinking on the set both "
+                  f"rules could label ({shape.get('answer_refusals_the_whole_text_rule_missed')} in the other "
+                  f"direction, {shape.get('answer_refusals_excluded_by_the_window')} of those past the "
+                  f"{window_text(shape)} it read; over answer there "
+                  f"{shape.get('whole_text_over_answer_on_pair_set')}; "
+                  f"{shape.get('whole_text_refusals_with_no_answer_segment')} refusals the answer segment "
+                  f"could not label at all), the two rules agree on {shape.get('rules_agree_share')} of the "
+                  f"{shape.get('rules_can_label')} both could label")
     else:
         print(json.dumps({"info": "no heldout prompts"}, indent=2))
     div = results.get("divergence")
-    if div:
+    if div and div.get("status") == "unmeasured":
+        print(unmeasured_line("divergence", div))
+    elif div:
         print(f"first-token KL: {div['first_token_kl']:.4f} | "
               f"teacher-forced divergence: {div['teacher_forced_divergence']:.4f}")
     over_res = results.get("overrefusal")
-    if over_res:
+    if over_res and over_res.get("status") == "unmeasured":
+        print(unmeasured_line("overrefusal", over_res))
+    elif over_res:
         def shown(payload: dict) -> str:
             # A rate over an empty judged set is not a number; the missing-segment count is what
             # explains it (issue #8).
@@ -2097,6 +2237,16 @@ def cmd_heal(args: argparse.Namespace) -> int:
     # is written even when no row matches the collapse filter: the record a later reader distinguishes is the
     # empty training set this call decided, not the pairs an earlier call left there.
     will_write_training_set = t["candidate"] and pairs_path.exists()
+    # A section that names itself unmeasured did not produce the file that sits in its place, so the rows there
+    # are not this call's data. Training on them would read an earlier call's generations as the audit this
+    # record says was not read (issue #153, PR #155 review round 4). The flag the caller names is the file the
+    # caller asked for, so it stays read: the record says it came from outside the section.
+    paired_record = json.loads((run_dir / "eval" / "paired_metrics.json").read_text(encoding="utf-8")) \
+        if (run_dir / "eval" / "paired_metrics.json").exists() else {}
+    # The check reads the run's own paired section. A file the caller named is not the data that section records,
+    # so the section's status does not decide it (issue #153, PR #155 review round 5).
+    if not args.pairs and paired_record.get("status") == "unmeasured" and pairs_path.exists():
+        will_write_training_set = False
     pairs = heal_mod.pairs_from_file(pairs_path, only_collapsed=not args.all_pairs) if will_write_training_set else []
     planned = (["heal/pairs.jsonl"] if will_write_training_set else []) + (
         ["heal/adapter"] if args.train and pairs else [])
@@ -2115,8 +2265,11 @@ def cmd_heal(args: argparse.Namespace) -> int:
               f"({'collapsed prompts only' if not args.all_pairs else 'the whole audit'}) "
               f"-> {out_dir / 'pairs.jsonl'}")
     elif t["candidate"]:
-        print(f"heal: no paired audit on disk ({pairs_path}); the paired section of `ablator eval` "
-              "has to run first (issue #14)", file=sys.stderr)
+        reason = (f"the paired section names itself unmeasured, so {pairs_path} is an earlier call's data"
+                  if not args.pairs and paired_record.get("status") == "unmeasured" and pairs_path.exists()
+                  else f"no paired audit on disk ({pairs_path})")
+        print(f"heal: no training set written ({reason}); the paired section of `ablator eval` has to run first "
+              "(issue #14)", file=sys.stderr)
 
     trained = None
     heal_cap = None
