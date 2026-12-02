@@ -128,7 +128,30 @@ def test_a_model_that_keeps_more_than_one_residual_stream_is_named_as_out_of_sco
     assert hyper_connection_streams({"num_residual_streams": 1}) is None
     assert hyper_connection_streams(SimpleNamespace(model_type="llama")) is None
     model = _model(["layers.0.mlp.shared_expert.down_proj"],
-                   SimpleNamespace(model_type="glm", num_experts=3, n_positions=4))
+                   SimpleNamespace(model_type="glm_5_3", num_experts=3, n_positions=4))
     with pytest.raises(ValueError) as exc:
         find_edit_modules(model, "shared")
     assert "residual streams" in str(exc.value)
+
+
+def test_n_positions_is_read_as_a_stream_count_only_where_the_family_puts_it_there():
+    """`n_positions` names the maximum sequence length for most families, and this repository already reads it as
+    the generation budget (`backend.py`). A model that put 2,048 there is one stream (issue #135, PR #168 review
+    round 1)."""
+    assert hyper_connection_streams(SimpleNamespace(model_type="llama", n_positions=2048)) is None
+    assert hyper_connection_streams(SimpleNamespace(model_type="deepseek_v4", n_positions=4)) == 4
+    assert hyper_connection_streams(SimpleNamespace(model_type="llama", num_residual_streams=3)) == 3
+    model = _model(["layers.0.mlp.shared_expert.down_proj"],
+                   SimpleNamespace(model_type="llama", num_experts=3, n_positions=2048))
+    assert find_edit_modules(model, "shared")["mlp"] == ["layers.0.mlp.shared_expert.down_proj"]
+
+
+def test_the_mlp_side_is_reached_when_a_fused_parameter_is_the_only_target():
+    """A run whose MLP-side names are fused parameters edits them when the shape named the axis, so the record
+    cannot say the MLP side reached nothing (issue #135, PR #168 review round 1)."""
+    model = _model([], fused={"layers.0.mlp.experts.down_proj": (3, 4, 5)})
+    read = expert_breakdown(model, "all")
+    assert read["fused_axis_decided"] == ["layers.0.mlp.experts.down_proj"]
+    assert read["mlp_side_reached"] is True
+    assert read["modules_by_kind"] == {}
+    assert read["excluded_by_kind"] == {}

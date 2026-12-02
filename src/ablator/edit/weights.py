@@ -114,7 +114,12 @@ def expert_count_from(config) -> int | None:
     return None
 
 
-HYPER_CONNECTION_KEYS = ("n_positions", "hyper_connections", "num_residual_streams")
+HYPER_CONNECTION_KEYS = ("hyper_connections", "num_residual_streams", "n_hyper_connections")
+# Families that put the stream count where other models put the maximum sequence length. `n_positions` is a
+# context-length key for the rest of this repository (`backend.py` reads it as the budget the generation needs),
+# so reading it as a stream count for every model rejects an ordinary single-stream model (issue #135,
+# PR #168 review round 1).
+HYPER_CONNECTION_FAMILIES = ("deepseek_v4", "glm5", "glm_5_3")
 
 
 def hyper_connection_streams(config) -> int | None:
@@ -123,12 +128,19 @@ def hyper_connection_streams(config) -> int | None:
     A model that keeps more than one stream per layer is out of ablator's scope: the direction the edit reads is
     one stream, and the model's residual is the average of several. The path cannot say which stream the direction
     was decided on, so the run is named as not read instead of averaging the streams behind the edit. A config
-    that put no number names nothing, not one stream.
+    that put no number names nothing, not one stream, and `n_positions` is read as a stream count only for the
+    families that put it there.
     """
     if config is None:
         return None
     for key in HYPER_CONNECTION_KEYS:
         value = config.get(key) if isinstance(config, dict) else getattr(config, key, None)
+        if value and int(value) > 1:
+            return int(value)
+    model_type = str((config.get("model_type") if isinstance(config, dict)
+                      else getattr(config, "model_type", "")) or "").lower()
+    if model_type in HYPER_CONNECTION_FAMILIES:
+        value = config.get("n_positions") if isinstance(config, dict) else getattr(config, "n_positions", None)
         if value and int(value) > 1:
             return int(value)
     return None
@@ -268,7 +280,9 @@ def expert_breakdown(model, moe_experts: str = "shared") -> dict:
         "read_as": ("the parameters the shape decided" if decided else
                     ("no fused parameter could be read as one tensor per expert" if editable["fused"]
                      else "the scope named no fused parameter")),
-        "mlp_side_reached": bool(editable["mlp"]),
+        # A fused parameter with a decided axis is an MLP-side target the edit reaches, so a run whose only MLP-side
+        # names are fused parameters is read as reaching the MLP side (issue #135, PR #168 review round 1).
+        "mlp_side_reached": bool(editable["mlp"]) or bool(decided),
     }
 
 
