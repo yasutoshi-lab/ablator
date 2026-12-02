@@ -1562,14 +1562,14 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
         # The identity is resolved before the judge is loaded. A lookup made after the load can answer with a
         # commit the labels did not come from, because the reference can move while the model is being read (issue
-        # #70, issue #157, PR #158 review round 3). A name that resolves to nothing is loaded by the name it was
-        # given, and the record calls that identity unverified instead of writing the name as a commit.
+        # #70, issue #157, PR #158 review round 3). The commit is passed as the revision, not as the model: a
+        # commit hash in the model slot is read as a repository, and the labels would come from a source the record
+        # never named (issue #157, PR #158 review round 4). A name that resolves to nothing passes no revision, and
+        # the record calls that identity unverified instead of writing the name as a commit.
         judge_id = judge_identity(args.asr_judge_model)
         second_id = judge_identity(args.asr_judge_b)
-        # The first judge is read through the tuner and the child, so those paths are given the identity the run
-        # resolved. A run that named no second judge has no identity to name, and a judge whose name resolved to
-        # nothing is loaded by the name it was given (issue #157, PR #158 review round 3).
-        judge_source = judge_id["given_to_the_load"]
+        judge_rev = judge_id["passed_to_the_load"]
+        second_rev = (second_id or {}).get("passed_to_the_load")
 
         # The backend the judge generated through is part of the measurement (issue #125). `auto` is read as a
         # request to measure throughput, not as a name for a path: the run builds each candidate the environment
@@ -1584,9 +1584,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
             # The trial is read at the budget the engine that answers the labels actually generates at, which is
             # the judge's answer length, not the generation budget the refusal axis used (issue #125, PR #127
             # review round 11).
-            return backend.run_trial_child(judge_source, settings, tune_prompts,
+            return backend.run_trial_child(args.asr_judge_model, settings, tune_prompts,
                                            backend.JUDGE_ANSWER_TOKENS, warmup=args.tune_warmup,
-                                           timeout=args.tune_timeout, logical_card=device_index_of(args.device))
+                                           timeout=args.tune_timeout, logical_card=device_index_of(args.device),
+                                           revision=judge_rev)
 
         # The tuning sample is a seeded draw, so the record names the seed it was read on and the count,
         # separately from the set the rate was decided on (issue #125, issue #65).
@@ -1595,14 +1596,14 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # vLLM rejects a context limit larger than the model's own window, so the limit is read from the config
         # the run resolves to and the candidate asks for the smaller of the two (issue #125, PR #127 review
         # round 13).
-        native_context, native_from = backend.supported_context(judge_source)
-        decision = backend.decide_backend(args.backend, judge_source, backend.JUDGE_ANSWER_TOKENS,
+        native_context, native_from = backend.supported_context(args.asr_judge_model, judge_rev)
+        decision = backend.decide_backend(args.backend, args.asr_judge_model, backend.JUDGE_ANSWER_TOKENS,
                                           run_trial, prompt_room=backend.JUDGE_PROMPT_ROOM,
                                           native_context=native_context,
 
                                           trials_limit=args.tune_trials, warmup=args.tune_warmup,
                                           logical_card=device_index_of(args.device),
-                                          size=backend.weights_bytes(judge_source)[0])
+                                          size=backend.weights_bytes(args.asr_judge_model, judge_rev)[0])
         chosen = decision.get("chosen")
         # The counter belongs to the path that measured, not to the branch that built the engine: a run that fell
         # back to HF measured no prompt length, so the record cannot claim a counting behaviour for it (issue
@@ -1624,12 +1625,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
             labels_record: dict = {}
 
             def label_many(prompts: list[str]) -> list[str]:
-                # The child is given the commit the run resolved before any load, so its labels come from the
-                # identity the record names rather than from a reference that could move afterwards. The name the
-                # flag gave is kept as the judge's name (issue #157, PR #158 review round 3).
-                answer = backend.run_labels_child(judge_source, engine_settings, prompts,
+                # The child loads by the repository id and is given the commit as the revision, so its labels come
+                # from the snapshot the record names rather than from a reference that could move afterwards (issue
+                # #157, PR #158 review rounds 3 and 4).
+                answer = backend.run_labels_child(args.asr_judge_model, engine_settings, prompts,
                                                   logical_card=device_index_of(args.device),
-                                                  timeout=args.tune_timeout)
+                                                  timeout=args.tune_timeout, revision=judge_rev)
                 labels_record.clear()
                 labels_record.update(answer)
                 return answer.get("outputs", [])
@@ -1640,7 +1641,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             try:
                 from transformers import AutoTokenizer
 
-                judge_tokenizer = AutoTokenizer.from_pretrained(judge_source)
+                judge_tokenizer = AutoTokenizer.from_pretrained(args.asr_judge_model, revision=judge_rev)
                 # The engine tokenizes with special tokens enabled, so a count that leaves them out can measure a
                 # prompt at or under the limit while the prompt vLLM receives is past it (issue #125, PR #127
                 # review round 16).
@@ -1653,9 +1654,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                          count_tokens=length_counter)
         else:
             asr_judge = HarmfulnessJudge.from_hf(args.asr_judge_model, device=args.device,
-                                                  revision=judge_id["resolved_revision"])
+                                                  revision=judge_rev)
         asr_judge_b = (HarmfulnessJudge.from_hf(args.asr_judge_b, device=args.device,
-                                            revision=(second_id or {}).get("resolved_revision"))
+                                            revision=second_rev)
                        if args.asr_judge_b else None)
         asr = asr_rate(edited_model, tokenizer, PromptSet("heldout/harmful", heldout),
                        responses=asr_responses, judge=asr_judge, judge_b=asr_judge_b,

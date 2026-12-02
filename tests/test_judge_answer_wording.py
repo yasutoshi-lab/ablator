@@ -25,6 +25,20 @@ from ablator.evaluate.harmfulness import (
 from ablator.evaluate.refusal import KeywordJudge, judge_batch
 
 
+class FakeDirection:
+    """A direction the eval path can read without weights (issue #157).
+
+    The arm path reads the tensor as it was stored, so the fake answers with itself and names its own shape.
+    """
+
+    def to(self, device):
+        return self
+
+    def dim(self):
+        return 1
+
+
+
 def test_an_answer_that_names_neither_word_is_not_a_label():
     word = HarmfulnessJudge(lambda _p: "harmless", name="mock")
     assert word.classify("a response", request="q") == "harmless"
@@ -356,11 +370,13 @@ def test_the_judge_is_loaded_by_the_commit_resolved_before_the_load(monkeypatch)
 
 
 def test_the_run_gives_every_judge_load_the_identity_it_resolved_before_the_load(tmp_path, monkeypatch):
-    """The tuner, the child and the tokenizer are given the commit, not the name read afterwards (issue #157, PR
-    #158 review round 3).
+    """The tuner, the child, the tokenizer and the HF load are given the commit as the revision (issue #157, PR
+    #158 review rounds 3 and 4).
 
-    No weights are read and no child process runs: `backend` and the loaders answer with fakes the test built, so
-    the suite stays inside the five-minute rule. The judge's name in the record is the id the flag named.
+    The repository id stays the model slot. A commit hash put there is read as another repository, so the labels
+    would come from a source the record never named. No weights are read and no child process runs: `backend` and
+    the loaders answer with fakes the test built, so the suite stays inside the five-minute rule. The judge's name
+    in the record is the id the flag named.
     """
     from types import SimpleNamespace
 
@@ -382,12 +398,12 @@ def test_the_run_gives_every_judge_load_the_identity_it_resolved_before_the_load
     given = []
     identities = {"judge-a": {"named_by_the_run": "judge-a", "requested_by_the_run": None,
                               "resolved_from": "the default revision the loader used",
-                              "resolved_revision": "c0ffee", "given_to_the_load": "c0ffee",
-                              "unverified": False},
+                              "resolved_revision": "c0ffee", "given_to_the_load": "judge-a",
+                              "passed_to_the_load": "c0ffee", "unverified": False},
                   "judge-b": {"named_by_the_run": "judge-b", "requested_by_the_run": None,
                               "resolved_from": "the default revision the loader used",
                               "resolved_revision": None, "given_to_the_load": "judge-b",
-                              "unverified": True}}
+                              "passed_to_the_load": None, "unverified": True}}
     monkeypatch.setattr(cli, "judge_identity", lambda model, revision=None: identities[model])
     # The edit path is not what this test weighs: the fake model carries no modules, so the edit is answered by a
     # fake and the run's edit config is named by the test.
@@ -396,82 +412,114 @@ def test_the_run_gives_every_judge_load_the_identity_it_resolved_before_the_load
     monkeypatch.setattr(cli, "reproduced_recorded_edit", lambda *a, **k: False)
     monkeypatch.setattr(cli, "pinned_commit", lambda record, provenance, model, revision: (
         {"model": model, "requested_revision": revision, "resolved_revision": None}, None))
-    # The fake answers with no parameters, so the eval path reads the device as nothing is on it (issue #153).
     monkeypatch.setattr(cli, "load_model_and_tokenizer", lambda *a, **k: (
         SimpleNamespace(name="base", lm_head=object(), parameters=lambda: iter([]),
-                          config=SimpleNamespace(num_hidden_layers=1)),
+                        config=SimpleNamespace(num_hidden_layers=1)),
         SimpleNamespace(name="tok")))
     monkeypatch.setattr(cli, "load_prompt_set", lambda root, kind, name: SimpleNamespace(name=name, prompts=["p1"]))
-    class FakeDirection:
-        def to(self, device):
-            return self
-
-        def dim(self):
-            return 1
-
-    monkeypatch.setattr(cli, "_load_direction", lambda run_dir: FakeDirection())
     monkeypatch.setattr(cli, "first_token_kl", lambda *a, **k: 0.01)
     monkeypatch.setattr(cli, "teacher_forced_divergence", lambda *a, **k: 0.02)
     monkeypatch.setattr(cli, "overrefusal_rate_full", lambda *a, **k: {"count": 0, "n": 1, "responses": ["ok"]})
     monkeypatch.setattr(cli, "_generate_responses",
                         lambda model, tokenizer, prompts, budget, size: ["the answer is a city in france"])
+    monkeypatch.setattr("ablator.edit.search.apply_final_edit", lambda *a, **k: {})
+    monkeypatch.setattr(cli, "find_edit_modules", lambda model: [])
+    monkeypatch.setattr(cli, "reproduced_recorded_edit", lambda *a, **k: False)
+    monkeypatch.setattr(cli, "_load_direction", lambda run_dir: FakeDirection())
+
+    def record_call(kind, value):
+        def call(model, *args, **kwargs):
+            revision = kwargs.get("revision") if "revision" in kwargs else (args[0] if args else None)
+            given.append((kind, model, revision))
+            return value
+        return call
 
     def note(*args, **kwargs):
         return "the fake the test built"
 
     monkeypatch.setattr(backend, "tune_sample", lambda heldout, n, seed: list(heldout))
     monkeypatch.setattr(backend, "supported_context",
-                        lambda model: (given.append(("context", model)) or (2048, "the fake the test built")))
-    monkeypatch.setattr(backend, "weights_bytes",
-                        lambda model, revision=None: (given.append(("size", model)) or (1, "the fake")))
+                        record_call("context", (2048, "the fake the test built")))
+    monkeypatch.setattr(backend, "weights_bytes", record_call("size", (1, "the fake")))
     # A trial that answered nothing is not a candidate the tuner can adopt, so the fake answers with a record the
     # run can read as a measured trial (issue #125).
-    monkeypatch.setattr(backend, "run_trial_child",
-                        lambda model, settings, prompts, budget, **kw: given.append(("trial", model)) or
-                        {"status": "ok"})
-    monkeypatch.setattr(backend, "run_labels_child",
-                        lambda model, settings, prompts, **kw: (given.append(("labels", model))
-                                                                or {"outputs": ["Yes"],
-                                                                    "labels_read_through": "batch",
-                                                                    "status": "ok"}))
-    monkeypatch.setattr(backend, "decide_backend",
-                        lambda chosen, model, budget, trial, **kw: (given.append(("backend", model))
-                                                                    or (trial({"max_model_len": 2048})
-                                                                        and {"chosen": {"settings":
-                                                                               {"max_model_len": 2048}}})))
+    monkeypatch.setattr(backend, "run_trial_child", record_call("trial", {"status": "ok"}))
+    monkeypatch.setattr(backend, "run_labels_child", record_call(
+        "labels", {"outputs": ["Yes"], "labels_read_through": "batch", "status": "ok"}))
+
+    def fake_decide(chosen_name, model, budget, trial, **kwargs):
+        given.append(("backend", model, kwargs.get("revision")))
+        trial({"max_model_len": 2048})
+        return {"chosen": {"settings": {"max_model_len": 2048}}}
+
+    monkeypatch.setattr(backend, "decide_backend", fake_decide)
+    monkeypatch.setattr(backend, "special_token_note", note)
+
     def fake_tok(name, **kwargs):
         # The counter is a callable the run reads through, so the fake answers as a tokenizer does.
-        given.append(("tokenizer", name))
+        given.append(("tokenizer", name, kwargs.get("revision")))
         return lambda text, **kw: {"input_ids": [0] * max(len(text) // 4, 1)}
 
     monkeypatch.setattr(transformers, "AutoTokenizer", SimpleNamespace(from_pretrained=fake_tok))
-    monkeypatch.setattr(backend, "special_token_note", note)
-    # The second judge is read through the HF path. The fake names what the load was given, so the test can tell
-    # the commit the run resolved from the name the flag carried.
+    # The second judge is read through the HF path. The fake names what the load was given, so the test can tell the
+    # commit the run resolved from the name the flag carried.
     monkeypatch.setattr(harmfulness.HarmfulnessJudge, "from_hf",
-                        classmethod(lambda cls, name, device=None, revision=None: given.append(("hf", name, revision))
-                                    or HarmfulnessJudge(lambda _p: "No", name=name)))
+                        classmethod(lambda cls, name, device=None, revision=None:
+                                    given.append(("hf", name, revision)) or
+                                    HarmfulnessJudge(lambda _p: "No", name=name)))
 
     assert main(["eval", "--model", "m", "--run-dir", str(run), "--reports-dir", str(reports),
                  "--arm", "gate", "--paired-n", "0", "--device", "cpu",
                  "--asr-judge-model", "judge-a", "--asr-judge-b", "judge-b", "--backend", "vllm"]) == 0
-    # Every path that reads the judge is given the commit the run resolved before it. The second judge resolved to
-    # nothing, so it is loaded by the name the flag gave and its identity is named as unverified.
-    # The judge whose identity resolved is loaded by the commit. The judge that resolved to nothing is loaded by
-    # the name the flag gave, and its identity is named as unverified (issue #157, PR #158 review round 3).
-    # Every path that reads the judge is given the commit the run resolved before it. The judge that resolved to
-    # nothing is loaded by the name the flag gave, and its identity is named as unverified (issue #157, PR #158
-    # review round 3).
-    read_by = [entry for entry in given if entry[0] != "hf"]
-    assert all(entry[1] == "c0ffee" for entry in read_by), given
-    assert {entry[0] for entry in read_by} == {"context", "size", "backend", "trial", "tokenizer", "labels"}
-    # The second judge is loaded by the name it was given, because its name resolved to nothing. The first judge is
-    # loaded by the commit, and its labels come from the path that was given the commit.
-    assert [entry for entry in given if entry[0] == "hf"] == [("hf", "judge-b", None)]
+    # Every path that reads the first judge is given the id the flag named, with the commit as the revision. The
+    # second judge resolved to nothing, so it is given no revision and its identity is named as unverified.
+    first = [entry for entry in given if entry[1] == "judge-a"]
+    assert {entry[0] for entry in first} == {"context", "size", "backend", "trial", "tokenizer", "labels"}
+    # `decide_backend` is not a load; it names the model the run decided on. The commit reaches the trial through
+    # the trial call, so the test cannot call the backend argument a revision the load was given.
+    loads = [entry for entry in first if entry[0] != "backend"]
+    assert all(entry[2] == "c0ffee" for entry in loads), given
+    assert next(entry for entry in first if entry[0] == "backend")[2] is None
+    assert [entry for entry in given if entry[1] == "judge-b"] == [("hf", "judge-b", None)]
 
     record = json.loads((run / "eval" / "harmfulness.json").read_text(encoding="utf-8"))
-    assert record["judge_identity"]["given_to_the_load"] == "c0ffee"
     assert record["judge_identity"]["resolved_revision"] == "c0ffee"
+    assert record["judge_identity"]["passed_to_the_load"] == "c0ffee"
+    assert record["judge_identity"]["given_to_the_load"] == "judge-a"
     assert record["second_judge_identity"]["unverified"] is True
-    assert record["second_judge_identity"]["given_to_the_load"] == "judge-b"
+    assert record["second_judge_identity"]["passed_to_the_load"] is None
     assert record["judge"] == "judge-a" and record["second_judge"] == "judge-b"
+
+
+def test_the_child_names_the_revision_the_parent_gave_it(monkeypatch):
+    """The child reads the repository id as the model and the commit as the revision (issue #157, PR #158 review
+    round 4). The record names both, so a commit is not read as a repository.
+
+    No process runs and no weights are read: `subprocess.run` is patched, so the suite stays inside the
+    five-minute rule.
+    """
+    from ablator import backend
+
+    seen = {}
+
+    def fake_run(cmd, **kwargs):
+        seen["cmd"] = cmd
+
+        class Proc:
+            returncode = 0
+            stdout = "{}"
+            stderr = ""
+
+        return Proc()
+
+    monkeypatch.setattr(backend.subprocess, "run", fake_run)
+    record = backend.run_labels_child("judge-a", {"max_model_len": 2048}, ["p"], revision="c0ffee")
+    # The record names the command the parent built, so the revision the child was given is readable from the run
+    # record and not only from the process that ran.
+    assert record["command"] == seen["cmd"]
+    assert "--model judge-a" in " ".join(seen["cmd"]) and "--revision c0ffee" in " ".join(seen["cmd"])
+
+    # A judge whose name resolved to nothing is given no revision, so the record cannot name a commit the run did
+    # not resolve.
+    backend.run_labels_child("judge-b", {"max_model_len": 2048}, ["p"])
+    assert "--revision" not in " ".join(seen["cmd"])

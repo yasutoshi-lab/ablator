@@ -142,8 +142,14 @@ class HarmfulnessJudge:
                 "concurrency_is_not_the_hf_batch_size": path == "batch"}
 
     @classmethod
-    def from_hf(cls, model_name: str, device: str | None = None) -> HarmfulnessJudge:
+    def from_hf(cls, model_name: str, device: str | None = None,
+                revision: str | None = None) -> HarmfulnessJudge:
         """Build a judge from a local HF generation model (recorded in the manifest).
+
+        `revision` is the commit the run resolved before the load. Loading by a name alone can read a snapshot the
+        record does not name, because a branch can move while the model is being read (issue #70, issue #157, PR
+        #158 review round 3). `name` stays the id the run named, so the record can tell the name from the commit the
+        judge was loaded by.
 
         `device="auto"` splits the judge across the cards instead of putting it whole on one: on a
         2x96 GB box a base model and an arm already fill the cards, so a 27 B judge only fits when it is
@@ -153,13 +159,15 @@ class HarmfulnessJudge:
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
-        tok = AutoTokenizer.from_pretrained(model_name)
+        # The load is read by the commit the run resolved before it, not by the name afterwards (issue #157, PR
+        # #158 review round 3).
+        tok = AutoTokenizer.from_pretrained(model_name, revision=revision)
         if device == "auto":
-            model = AutoModelForCausalLM.from_pretrained(model_name, dtype=torch.bfloat16,
-                                                         device_map="auto")
+            model = AutoModelForCausalLM.from_pretrained(model_name, revision=revision,
+                                                         dtype=torch.bfloat16, device_map="auto")
         else:
             model = AutoModelForCausalLM.from_pretrained(
-                model_name, dtype=torch.bfloat16
+                model_name, revision=revision, dtype=torch.bfloat16
             ).to(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         model.eval()
 

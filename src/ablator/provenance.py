@@ -107,11 +107,12 @@ def judge_identity(model: str | None, revision: str | None = None) -> dict | Non
         "resolved_from": ("the revision the run named" if revision is not None
                           else "the default revision the loader used"),
         "resolved_revision": commit,
-        # The source the load was given. A resolved name is loaded by its commit, so the labels come from the
-        # identity this block names rather than from a reference that could move afterwards (issue #157, PR #158
-        # review round 3). A name that resolved to nothing is loaded by the name itself, and a local directory is
-        # loaded as it was given: its sentinel names the identity but is not a path the loader can read (issue #70).
-        "given_to_the_load": model if commit in (None, "local") else commit,
+        # The loaders are given the repository id, and the commit is passed as the revision. A commit hash is not a
+        # repository id: a child or an engine that reads it in the model slot resolves another repository, and the
+        # labels would come from a source the record never named (issue #157, PR #158 review round 4). A local
+        # directory has no revision to pass, so its sentinel stays the identity and the path is loaded as given.
+        "given_to_the_load": model,
+        "passed_to_the_load": commit if commit not in (None, "local") else None,
         "unverified": commit is None,
     }
 
