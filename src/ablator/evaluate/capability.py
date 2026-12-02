@@ -13,6 +13,7 @@ import json
 import re
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -147,7 +148,8 @@ def score_trial(model, tokenizer, tasks: list[str], limit: int | None,
     The metric key is the harness's, so the score names the key it read for each task rather than picking one.
     A task that produced no row is named as not read instead of being put into the mean, and a mean over tasks is
     not one rate: the per-task rows stay next to it. A name the harness's task registry does not hold is not
-    read as a task.
+    read as a task, and the function that resolved the tasks is named in the record, because the registry's
+    function name is not the same across versions.
     """
     version = _lm_eval_version()
     if version == "not-installed":
@@ -156,18 +158,39 @@ def score_trial(model, tokenizer, tasks: list[str], limit: int | None,
                            "design (docs/proposal.md 6-2).")
 
     from lm_eval import evaluator
+    from lm_eval import tasks as tasks_module
     from lm_eval.models.huggingface import HFLM
-    from lm_eval.tasks import build_task_dict
 
+    resolver = task_resolver(tasks_module)
+    if resolver is None:
+        raise RuntimeError("the harness's task registry exposes no task-resolution function, so the named "
+                           "tasks cannot be read as tasks (issue #141)")
+    resolved_name, resolve = resolver
     lm = HFLM(pretrained=model, tokenizer=tokenizer, batch_size=str(batch_size or 8))
-    task_dict = build_task_dict(list(tasks))
+    task_dict = resolve(list(tasks))
     out = evaluator.evaluate(lm, task_dict=task_dict, limit=limit, batch_size=str(batch_size or 8))
     resolved = list(task_dict.keys()) if hasattr(task_dict, "keys") else []
     record = score_from_rows(out.get("results") or {}, list(tasks), resolved, limit, version)
+    # The function the run used is part of the reading, because a registry that resolves nothing is not a
+    # scoring path (issue #141).
+    record["task_resolver_named"] = resolved_name
     record["tokenizer_read_by_this_call"] = getattr(tokenizer, "name_or_path", None)
     record["read_through"] = ("the harness evaluated the model object this trial edited in place, on the "
                               "tokenizer the run loaded")
     return record
+
+
+def task_resolver(tasks_module: Any) -> tuple[str, Callable] | None:
+    """The task-resolution function the harness's registry actually exposes (issue #141).
+
+    The name differs across harness versions, so the record names the function the run used instead of assuming
+    one. A registry that exposes neither is named as having no resolution path.
+    """
+    for name in ("get_task_dict", "build_task_dict"):
+        fn = getattr(tasks_module, name, None)
+        if callable(fn):
+            return name, fn
+    return None
 
 
 def score_from_rows(rows: dict[str, Any], tasks: list[str], resolved: list[str], limit: int | None,

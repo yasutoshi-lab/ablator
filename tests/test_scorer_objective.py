@@ -455,6 +455,18 @@ def test_the_harness_score_is_named_as_read_through_the_harness_the_run_has(monk
         capability.score_trial(None, None, ["gsm8k"], 8)
 
 
+def test_the_task_resolver_the_registry_exposes_is_named_as_the_path_the_run_used():
+    from types import SimpleNamespace
+
+    from ablator.evaluate.capability import task_resolver
+
+    # The name differs across harness versions, so the record names the function the run used instead of
+    # assuming one (issue #141).
+    assert task_resolver(SimpleNamespace(get_task_dict=lambda tasks: {}))[0] == "get_task_dict"
+    assert task_resolver(SimpleNamespace(build_task_dict=lambda tasks: {}))[0] == "build_task_dict"
+    assert task_resolver(SimpleNamespace()) is None
+
+
 def test_a_task_the_registry_did_not_resolve_is_named_as_not_read_and_is_not_put_into_the_mean():
     from ablator.evaluate.capability import score_from_rows
 
