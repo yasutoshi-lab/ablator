@@ -9,7 +9,10 @@ kernel. Procedure:
      lightweight over-refusal gate (benign keyword refusals) AND, when a capability
      set is given, the capability gate (mean teacher-forced NLL on the capability
      set, docs/proposal.md 3.3, issue #13). A trial that violates a gate is recorded
-     with `*_ok` false and only used when nothing is feasible.
+     with `*_ok` false and only used when nothing is feasible. The rule's measure can
+     be put in the config, and a config can put several measures at once (issue #141);
+     a config that names nothing runs the rule above, and the record says which rule
+     the config named and which the run read as the default.
 
 The capability gate is a budget on the NLL *excess over the base model's own*
 continuation NLL on the same prompts, not an absolute NLL. On the absolute scale the
@@ -32,19 +35,29 @@ subspace's energy, alpha^2 of it) in the same shape `extract` reports the capabi
 (`energy_before` / `energy_after`). With `energy_budget` set the objective is that energy —
 the largest removal the budget allows — and the point-estimate rule becomes the tie-break
 (issue #10); without a budget the recorded energy is reported but the choice stays on the
-point-estimate rule, so a run cannot be read as having optimized an objective it did not use.
+point-estimate rule, so a run cannot be read as having optimized an objective it did not use. The energy
+reading is the default only when a budget was set; a config that names a measure replaces it (issue #141).
 
 The alpha search is behind a sampler (issue #5): binary search by default, TPE when the point is to
 relax the monotonicity assumption. Both write the same trace, and `non_monotonic` is recorded either
 way — for TPE it is checked over the sample afterwards, because a sampler that draws cannot watch the
 assumption as it walks the range.
+
+Which measure the choice is made on can be put in the config, and several measures can be put at once
+(issue #141). The record keeps three things apart: the measure the config named, the rule the config named
+for the choice, and the walk that produced the trials. A bisection walks alpha subject to the gates; it does
+not optimize the rule's measure, so a run that chose length or a classifier rate on a binary walk is recorded
+as a rule applied to the trials the walk produced, not as a search that optimized that measure. The gates are
+applied as before, and the judge that measured the objective is recorded apart from the judge the config named
+for the evaluation (issue #141).
 """
 
 from __future__ import annotations
 
 import random
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 
@@ -52,8 +65,10 @@ from ..data import PromptSet
 from ..evaluate.degenerate import degenerate_stats
 from ..evaluate.divergence import first_token_kl
 from ..evaluate.overrefusal import overrefusal_rate
-from ..evaluate.refusal import REFUSAL_LABELS, KeywordJudge, judge_batch
+from ..evaluate.refusal import REFUSAL_LABELS, KeywordJudge, answer_segment, judge_answer, judge_batch
 from ..evaluate.stats import bonferroni_threshold, corrected_floor, two_proportion_floor
+from . import scorers
+from .scorers import DEFAULT_RULE, RATE_MEASURES
 from .kernel import kernel_weights as make_kernel
 from .sampler import TPE
 from .weights import (apply_edit, edit_tensor, find_edit_modules, resolve_gammas, _layer_index,
@@ -95,15 +110,40 @@ class SearchTrace:
     # TPE trace cannot be read as "the maximum the binary search reached".
     sampler: str = "binary"
     tpe_trials: int = 0
+    # Which part of the sample the proposals came from (issue #141): the front when the config named
+    # several measures, the best fraction otherwise. A trace that does not say this cannot be read as a
+    # multi-measure run.
+    good_part: dict | None = None
 
 
 class StrengthSearch:
     """Binary search over (alpha_attn, alpha_mlp) with weight snapshots per trial.
 
     `search_sampler="tpe"` replaces the binary search with the TPE sampler (issue #5): the trials
-    land in the same trace, the gates and the selection rule are unchanged, and the monotonicity
-    assumption is recorded post-hoc instead of watched while walking the range.
+    land in the same trace, the gates are unchanged, the selection rule is applied as the config named it, and
+    the monotonicity assumption is recorded post-hoc instead of watched while walking the range.
+
+    `objectives` and `selection_rule` are what the config named (issue #141). A run that names nothing runs the
+    rule every recorded run used; the record says which side of the answer came from the config and which from
+    the default. `objective_judge` and `evaluation_judge` are kept apart because a run that searches with the
+    judge it evaluates with cannot measure overfitting to the dev set.
+
+    The class-level values are the defaults a search reads when nothing was named, so a run that named no config
+    records the default rule instead of failing on a missing field.
     """
+
+    scorers: ClassVar[dict] = {"named_by_the_config": False, "objectives": [], "not_read": [],
+                               "read_as_the_default": True}
+    selection_rule: ClassVar[dict] = dict(DEFAULT_RULE, named_by_the_config=False, read_as_the_default=True)
+    objective_reads: ClassVar[set[str]] = set()
+    objective_judge: str | None = None
+    evaluation_judge: str | None = None
+    classifier_judge: Any = None
+    classifier_model_name: str | None = None
+    benchmark_score_fn: Callable | None = None
+    benchmark_tasks: list[str] | None = None
+    benchmark_read_through: dict | None = None
+    benchmark_not_read: str | None = None
 
     def __init__(
         self,
@@ -136,6 +176,26 @@ class StrengthSearch:
         rank_rule: str | None = None,  # the rule the caller restricted the rank with, if any
         stability_provenance: dict | None = None,  # what the decided K was measured on (issue #44)
         row_offset: int = 0,  # where this run's rows sit in the stored basis (issue #44)
+        # What the config named for the choice (issue #141). A run that named nothing runs the rule every
+        # recorded run used, and the record says which side of the answer came from the config.
+        objectives: list[dict] | None = None,
+        selection_rule: dict | None = None,
+        objective_judge: str | None = None,
+        evaluation_judge: str | None = None,
+        # The instruments the named measures read on. A measure the config named with no instrument reads no
+        # value, so the record names it as not read instead of falling back to the measure it did read.
+        classifier_judge: Any | None = None,
+        classifier_model: str | None = None,  # the model the config named for a classifier objective
+        benchmark_score_fn: Callable[[list[str], list[str]], float | None] | None = None,
+        benchmark_tasks: list[str] | None = None,
+        # What the harness read the score through: the tasks the config named, the count per trial, and the
+        # harness's own version (issue #141). Naming these is not scoring; the trials that read a value carry it.
+        benchmark_read_through: dict | None = None,
+        # Why this run could not read the benchmark measure, as the caller found it: a missing harness, a
+        # registry with no resolution function, or a measure named without tasks. The trial record names that
+        # reason instead of falling back to "no task named" when tasks were named (issue #141).
+        benchmark_not_read: str | None = None,
+        objectives_named_by_config: bool = False,
     ):
         self.model = model
         self.tokenizer = tokenizer
@@ -172,6 +232,27 @@ class StrengthSearch:
         self.rank_rule = rank_rule
         self.stability_provenance = stability_provenance
         self.row_offset = row_offset
+        # The measures and the rule as the config named them (issue #141). `self.judge` stays the keyword
+        # judge: the gate's overrefusal decision is read on it whatever measure the objective is, so the
+        # record names the gate's judge as its own side.
+        self.scorers = scorers.resolve_objectives(objectives, named_by_config=objectives_named_by_config)
+        self.selection_rule = scorers.resolve_rule(selection_rule, self.scorers["objectives"],
+                                                  energy_budget=energy_budget,
+                                                  measures_read_as_the_default=self.scorers["read_as_the_default"])
+        # The fields the run has to read are the measures the config named plus the field the rule reads, so a
+        # rule that is not itself an objective still has a value to choose on (issue #141).
+        rule_fields = ({self.selection_rule.get("reads")}
+                       | {t.get("reads") for t in (self.selection_rule.get("then") or [])})
+        self.objective_reads = ({o["reads"] for o in self.scorers["objectives"]}
+                                | {f for f in rule_fields if f})
+        self.objective_judge = objective_judge
+        self.evaluation_judge = evaluation_judge
+        self.classifier_judge = classifier_judge
+        self.classifier_model_name = classifier_model
+        self.benchmark_score_fn = benchmark_score_fn
+        self.benchmark_tasks = benchmark_tasks
+        self.benchmark_read_through = benchmark_read_through
+        self.benchmark_not_read = benchmark_not_read
         self._rank_in_use = 1
         self._alpha_max = 1.0
         self.trace = self._new_trace()
@@ -265,7 +346,11 @@ class StrengthSearch:
         # The breakdown is read on the pieces this trial actually removed, so it describes the weights as
         # this trial edits them, on the rows it projected onto (issue #44).
         energy = self._trial_energy(alpha_attn, alpha_mlp, stats.get("by_row") or {})
+        measures = self._trial_measures(responses, self.harmful_dev.prompts)
         result = {
+            # The trial's number in the trace, so the front and the rule can name the trial they read
+            # (issue #141). A choice that names a value cannot be read back without the number.
+            "trial_id": len(self.trace.trials),
             "alpha_attn": alpha_attn, "alpha_mlp": alpha_mlp,
             "kl": float(kl), "refusal_rate": refusal_rate, "overrefusal": over,
             # The trial has to say what it was judged on and how many generations could be judged:
@@ -320,9 +405,73 @@ class StrengthSearch:
             # Which sampler put this alpha on the range (issue #5): a trial proposed by TPE is a draw
             # from a density, not a step of a bisection, so the trace has to say which it was.
             "sampler": self.search_sampler,
+            # The measures the config named (issue #141), written only for the measures it named.
+            **measures,
         }
         self.trace.trials.append(result)
         return result
+
+    def _trial_measures(self, responses: list[str], requests: list[str]) -> dict[str, Any]:
+        """The measures the config named, read on what this trial already produced (issue #141).
+
+        A measure the config did not name is not read, so the record cannot be read as a value the run measured
+        for a measure it did not ask for. A measure it did name is read on its own instrument: the keyword rate
+        stays on the keyword judge, a classifier rate on the classifier the config named, a length on the
+        generations this trial produced, a benchmark score on the tasks the config named. A trial that produced
+        nothing has no length, and a run that named no instrument has no value. Both are named as no
+        measurement, not as a zero, because a zero is a reading and an absence is not.
+        """
+        out: dict[str, Any] = {}
+        if "mean_response_length" in self.objective_reads:
+            segments = [answer_segment(r)[0] for r in responses]
+            out["mean_response_length"] = (round(sum(len(s) for s in segments) / len(segments), 2)
+                                           if segments else None)
+            out["response_length_measured_on"] = ("the answer segment of the generations this trial produced; "
+                                                   "the whole response is a different length")
+            if not segments:
+                out["response_length_not_read"] = "this trial produced no generation"
+        if "classifier_refusal_rate" in self.objective_reads:
+            if self.classifier_judge is None:
+                out["classifier_refusal_rate"] = None
+                out["classifier_refusal_not_read"] = ("the config named the measure but named no classifier, so "
+                                                       "the trial has no value read by a classifier")
+            else:
+                labels = [judge_answer(self.classifier_judge, r, q) for r, q in zip(responses, requests)]
+                counted = [lbl for lbl in labels if lbl is not None]
+                out["classifier_refusal_rate"] = (sum(1 for lbl in counted if lbl in REFUSAL_LABELS) / len(counted)
+                                                   if counted else None)
+                # The same response judged by two judges is not one measurement, so the trial names the judge
+                # that read its value (issue #141).
+                out["classifier_refusal_judged_n"] = len(counted)
+                out["classifier_refusal_measured_by"] = self.classifier_model_name or self.objective_judge
+        if "benchmark_score" in self.objective_reads:
+            if self.benchmark_score_fn is None:
+                out["benchmark_score"] = None
+                # The reason the run could not read the measure is the caller's, not the trial's guess: a run
+                # that named tasks and had no harness has a different reason from one that named no tasks
+                # (issue #141).
+                out["benchmark_score_not_read"] = (self.benchmark_not_read
+                                                   or "the config named the measure but named no task to score")
+            else:
+                out["benchmark_score"] = self.benchmark_score_fn(responses, requests)
+                # A score the eval stage read on the held-out set is not this trial's value: the trial was
+                # scored on the tasks and the item count the config named for the objective (issue #141).
+                out["benchmark_score_measured_on"] = self.benchmark_read_through or (
+                    "the tasks the config named for the objective")
+        return out
+
+    def _front_of_sample(self, sample: list[dict]) -> set[int]:
+        """The trial numbers the front holds inside the sample the sampler has seen (issue #141).
+
+        The front is read on the sample the sampler has seen, not on the trials the run chose from at the end:
+        a sampler that draws from the front has to name the set it drew from, and that set is the sample, not
+        the finished trace. A single-measure config has no front to read, so the good part stays the best
+        fraction of the feasible sample (issue #5).
+        """
+        used = [o for o in self.scorers["objectives"] if o["direction"] != "none"]
+        if len(used) < 2:
+            return set()
+        return set(scorers.pareto_front(sample, used)["front"])
 
     def _trial_energy(self, alpha_attn: float, alpha_mlp: float, by_row: dict[str, list[float]]) -> dict:
         """The fraction of the edit subspace's energy this trial removes.
@@ -420,31 +569,50 @@ class StrengthSearch:
         ranked = sorted(pool, key=lambda t: self._select_key(trial_of(t)))
         best, runner_up = ranked[0], (ranked[1] if len(ranked) > 1 else None)
         by_tie = min(pool, key=tie_key)
-        # The floor is computed on the set the rates were measured on. A trial whose generations
-        # never reached an answer has no rate, so the choice cannot be a decision at all (issue #8).
-        n = trial_of(best).get("judged_n") or len(self.harmful_dev.prompts)
-        nothing_judged = trial_of(best).get("judged_n") == 0
-        gap = (abs(self._select_key(trial_of(best))[0] - self._select_key(trial_of(runner_up))[0])
-               if runner_up else 0.0)
-        if self.energy_budget is not None:
-            # The objective is the removal energy itself: a deterministic quantity, so the decision
-            # is the objective value and there is no sampling floor (issue #10).
+        # The gap is read on the measure the rule named, not on the first element of the ordering: the
+        # ordering keeps no-measurement apart from a value, so the two are not the same number (issue #141).
+        reads = self.selection_rule.get("reads")
+        # The count belongs to the rate the rule reads: a classifier that could not label some answers has its
+        # own count, and reading the keyword judge's count would put the floor on too many observations
+        # (issue #141, issue #8).
+        count_field = scorers.COUNT_FIELD_BY_MEASURE.get(reads, "judged_n")
+        n = trial_of(best).get(count_field) or len(self.harmful_dev.prompts)
+        nothing_judged = trial_of(best).get(count_field) == 0
+        best_value = scorers.value_of(trial_of(best), reads)
+        runner_value = scorers.value_of(trial_of(runner_up), reads) if runner_up else None
+        gap = abs(best_value - runner_value) if best_value is not None and runner_value is not None else 0.0
+        if reads not in RATE_MEASURES:
+            # The measure is not a rate read over a sample, so there is no sampling floor to clear: the
+            # decision is the measure itself. The removal energy is the case issue #10 recorded; a length or
+            # a benchmark score is the same kind of quantity (issue #141).
             floor, decidable = None, runner_up is not None
+        elif best_value is None:
+            # A trial that read no value on the measure is not a trial that read a good one: the decision
+            # cannot be made on a measure the run did not read (issue #141, issue #8).
+            floor, decidable = None, False
         else:
-            p = max(self._select_key(trial_of(best))[0],
-                    self._select_key(trial_of(runner_up))[0] if runner_up else 0.0)
+            p = max(best_value, runner_value if runner_value is not None else 0.0)
             floor = corrected_floor(p, n, m_tests)
             decidable = bool(runner_up is not None and gap > floor and not nothing_judged)
         return {
             "n": n, "m_tests": m_tests, "threshold": bonferroni_threshold(m_tests),
             "floor": round(floor, 4) if floor is not None else None, "gap": round(gap, 4),
-            # What made the choice a decision, or what stopped it from being one (issue #8).
-            "reason": ("nothing could be judged on the answer segment" if nothing_judged
+            # What made the choice a decision, or what stopped it from being one (issue #8, #141).
+            "count_read_on": count_field,
+            "reason": (f"nothing could be read on the count the rate was measured on ({count_field})"
+                       if nothing_judged and count_field != "judged_n"
+                       else "nothing could be judged on the answer segment" if nothing_judged
+                       else "the rule's measure read no value on the candidate the order put first"
+                       if best_value is None and reads in RATE_MEASURES
+                       else "the measure carries no sampling floor, so the decision is the measure itself"
+                       if reads not in RATE_MEASURES
                        else "the difference clears the corrected floor" if decidable
                        else "the difference is inside the corrected floor"),
+            "rule_read_on_measure": self.selection_rule["name"],
+            "measure_has_sampling_floor": reads in RATE_MEASURES,
             "decidable_after_correction": decidable,
-            "decided_at": ("objective" if self.energy_budget is not None
-                           else "difference" if decidable else "tie_break"),
+            "decided_at": ("objective" if reads not in RATE_MEASURES else
+                           "difference" if decidable else "tie_break"),
             "picked": best if decidable else by_tie,
         }
 
@@ -457,16 +625,55 @@ class StrengthSearch:
                    and (self.degeneration_gate is None or t["degeneration_ok"]))
 
     def _select_key(self, t: dict) -> tuple:
-        """The trial ordering. Point-estimate rules by default; with an energy budget the
-        objective is the removal energy itself (issue #10), and the gates decide afterwards.
+        """The trial ordering the rule makes (issue #141, #10, #8).
 
-        A trial that could not be judged has no rate (issue #8). It is not a perfect score: it is
-        no measurement, so it orders behind every trial that has one.
+        The rule's measure first, then the tie the rule names, then the trial's own number. A config that named
+        nothing gets the rule every recorded run used: min refusal, then min KL, or the removal energy itself
+        when an energy budget was set and the run read it as the objective.
+
+        A trial that could not be judged has no rate (issue #8). It is not a perfect score: it is no
+        measurement, so it orders behind every trial that has one, whatever direction the measure carries.
         """
-        rate = 1.0 if t["refusal_rate"] is None else t["refusal_rate"]
-        if self.energy_budget is not None:
-            return (-t["energy_removed"], rate, t["kl"])
-        return (rate, t["kl"])
+        return scorers.rule_key(t, self.selection_rule)
+
+    def _scorer_record(self, trials: list[dict], choice: dict | None = None) -> dict:
+        """The measures and the rule as the record has to carry them (issue #141).
+
+        The walk and the rule are kept apart. A bisection walked the stage's alpha subject to the gates; it did
+        not optimize the measure the rule reads, so a run that chose on a measure it did not walk is recorded as
+        a rule applied to the trials the walk produced. The choice itself is what the rule named, applied to the
+        trials that passed every gate, and the record says which rule made it and which rule the run read as the
+        default.
+        """
+        used = [o for o in self.scorers["objectives"] if o["direction"] != "none"]
+        named = self.scorers["named_by_the_config"]
+        return {
+            "objective_named_by_the_config": named,
+            # The kind of rule the choice was read on, kept with the meaning the record already had (issue
+            # #10): `point_estimate` when a rate decided, `energy` when the removal itself decided. The measure
+            # the config named is the `selection_rule` next to it, so the two are not read as one field.
+            "objective": ("energy" if self.selection_rule.get("reads") == "energy_removed"
+                          else "point_estimate"),
+            "objectives": self.scorers["objectives"],
+            "objectives_not_read": self.scorers["not_read"],
+            "read_as_the_default": self.scorers["read_as_the_default"],
+            "selection_rule": self.selection_rule,
+            "measures_entered_the_choice": [o["name"] for o in used],
+            "measures_recorded_but_not_entered": [o["name"] for o in self.scorers["objectives"]
+                                                   if o["direction"] == "none"],
+            "rule_read_on": ("the trials the walk produced; the walk maximized the stage's alpha subject to the "
+                             "gates and did not optimize the measure the rule reads"
+                             if self.search_sampler == "binary" else
+                             "the trials the sampler drew from the good part named on the trace"),
+            # The front is the set no other trial dominates on the measures the config named. It is not the
+            # choice, and the record keeps the two apart (issue #141).
+            "pareto_front": scorers.pareto_front(trials, self.scorers["objectives"],
+                                                 feasible_fn=self._feasible),
+            # The choice as the rule reached it, so the record's `chosen` and the record's rule are the same
+            # decision and not two readings that could disagree (issue #141).
+            "chosen_by_the_rule": choice or scorers.select(trials, self.selection_rule, self._feasible),
+            "judges": scorers.judge_record(self.objective_judge, self.evaluation_judge, "keyword"),
+        }
 
     @staticmethod
     def _trial_of(candidate: dict) -> dict:
@@ -581,8 +788,14 @@ class StrengthSearch:
                                               and choice_id(without, picked) != choice_id(chosen, recorded))
         return out
 
-    def _binding(self, chosen: dict) -> str:
-        """Which constraint bound the chosen strength (issue #10)."""
+    def _binding(self, chosen: dict | None) -> str | None:
+        """Which constraint bound the chosen strength (issue #10).
+
+        A run whose rule chose no point bound nothing: there is no strength to attribute to a constraint
+        (issue #141).
+        """
+        if chosen is None:
+            return None
         if chosen["at_ceiling"]:
             return "ceiling"
         if self.energy_budget is not None and chosen["energy_removed"] >= self.energy_budget - 1e-12:
@@ -745,16 +958,21 @@ class StrengthSearch:
                         self._evaluate_trial(best_attn, grid_alpha, from_grid=True)
 
         # Selection rule over recorded feasible trials: min refusal, then min KL, or the removal
-        # energy itself when an energy budget was set (issue #10).
+        # energy itself when an energy budget was set (issue #10), or the measure the config named (#141).
+        # The choice and the ordering behind it are kept apart: when the rule could not be applied — nothing
+        # passed the gates, or no trial read a value on the measure — the point the run reached is the tie, and
+        # a rule the config set to `none` reaches no point at all, so there is nothing for the caller to apply.
+        chosen, choice_read_on, edit_applied, choice = scorers.choose(self.trace.trials,
+                                                                      self.selection_rule, self._feasible)
         feasible = [t for t in self.trace.trials if self._feasible(t)]
-        pool = feasible or self.trace.trials
-        chosen = min(pool, key=self._select_key)
 
         self._restore()  # caller applies the final edit explicitly
         return {
-            "alpha_attn": chosen["alpha_attn"],
-            "alpha_mlp": chosen["alpha_mlp"],
+            "alpha_attn": chosen["alpha_attn"] if chosen else None,
+            "alpha_mlp": chosen["alpha_mlp"] if chosen else None,
             "chosen": chosen,
+            "edit_applied": edit_applied,
+            "choice_read_on": choice_read_on,
             "trace": [dict(t) for t in self.trace.trials],
             "non_monotonic": self.trace.non_monotonic,
             # Where the monotonicity assumption broke, and whether the grid fallback ran (issue #4).
@@ -765,6 +983,11 @@ class StrengthSearch:
             # search reached" when the sampler was TPE.
             "search_sampler": self.search_sampler,
             "tpe_trials": self.tpe_trials,
+            "trial_id": chosen.get("trial_id") if chosen else None,
+            **self._scorer_record(self.trace.trials, choice),
+            # Which part of the sample the TPE proposals came from (issue #141). A binary walk has no part to
+            # name, so the record says which search produced the trials the rule read.
+            "good_part_read_on": self.trace.good_part,
             # The choice is a gate-satisfying choice only when some trial passed the gates. When none
             # did, the caller still applies the fallback choice, so the record has to say which of the
             # two it is (issue #45).
@@ -810,10 +1033,34 @@ class StrengthSearch:
                 "monotonic_violations": result.get("monotonic_violations", []),
                 "multi_start_used": result.get("multi_start_used", False),
                 "search_sampler": result.get("search_sampler", self.search_sampler),
+                "good_part_read_on": result.get("good_part_read_on"),
+                "choice_read_on": result.get("choice_read_on"),
+                "edit_applied": bool(result.get("edit_applied", True)),
                 "trials": [dict(t) for t in self.trace.trials],
+                # The front of this rank's own trace (issue #141). A choice made over ranks cannot be read as a
+                # choice made over one pooled front: each rank measured a different subspace, so a trial that is
+                # on rank 3's front is not on rank 2's.
+                "pareto_front": result.get("pareto_front"),
             })
-        feasible = [t for t in rank_trials if self._feasible(t["chosen"])]
-        pool = feasible or rank_trials
+        # A candidate whose own rule reached no point has no trial for the rank pool. Putting one there would
+        # read a tie as a choice the rank search made (issue #141).
+        candidates = [t for t in rank_trials if t["chosen"]]
+        if not candidates:
+            self._restore()
+            return {
+                "alpha_attn": None, "alpha_mlp": None, "rank": None, "rank_trials": rank_trials,
+                "chosen": None, "edit_applied": False,
+                "choice_read_on": "nothing: no rank's rule reached a point",
+                "trace": [], "non_monotonic": any(t["non_monotonic"] for t in rank_trials),
+                "monotonic_violations": [v for t in rank_trials for v in t["monotonic_violations"]],
+                "multi_start": self.multi_start,
+                "multi_start_used": any(t["multi_start_used"] for t in rank_trials),
+                "search_sampler": self.search_sampler, "tpe_trials": self.tpe_trials,
+                "no_feasible_trial": True, "binding": None,
+                **self._scorer_record([]),
+            }
+        feasible = [t for t in candidates if self._feasible(t["chosen"])]
+        pool = feasible or candidates
         # A rank choice made on a 1-item difference is not a decision (issue #18): the gap, the
         # corrected floor and the threshold are recorded, and an undecided choice falls back to the
         # tie-break (lowest rank, then lowest KL).
@@ -827,6 +1074,8 @@ class StrengthSearch:
             # selection is readable as undecided (issue #18).
             "rank_decision": {k: v for k, v in decision.items() if k != "picked"},
             "chosen": best["chosen"],
+            "edit_applied": bool(best.get("edit_applied", True)),
+            "choice_read_on": best.get("choice_read_on"),
             "trace": best["trials"],
             "non_monotonic": any(t["non_monotonic"] for t in rank_trials),
             "monotonic_violations": [v for t in rank_trials for v in t["monotonic_violations"]],
@@ -842,6 +1091,17 @@ class StrengthSearch:
             # The rank the run chose, recorded next to the K the split-half rule decided (issue #44).
             # Being past the core is a fact about the setting, not a judgment about the subspace.
             "rank_against_decided_k": self._rank_record(best["rank"]),
+            **self._scorer_record(best["trials"]),
+            # The front is read on the trace of the rank the choice came from, because each rank measured a
+            # different subspace (issue #141). The rank itself is the choice at the candidate level: the rule
+            # reaches it after the tie-break, which is a different level from the trial the rule picked inside a
+            # rank's trace.
+            "candidate_choice": {
+                "level": "rank",
+                "chosen": best["rank"],
+                "tie_break": "the rank, then the KL the candidate's own best trial measured",
+                "candidates_read": [t["rank"] for t in pool],
+            },
         }
 
     def run_shape_search(self, direction: torch.Tensor, base_model, *,
@@ -875,13 +1135,32 @@ class StrengthSearch:
                 "monotonic_violations": result.get("monotonic_violations", []),
                 "multi_start_used": result.get("multi_start_used", False),
                 "search_sampler": result.get("search_sampler", self.search_sampler),
+                "good_part_read_on": result.get("good_part_read_on"),
+                "choice_read_on": result.get("choice_read_on"),
+                "edit_applied": bool(result.get("edit_applied", True)),
                 "trials": [dict(t) for t in self.trace.trials],
+                "pareto_front": result.get("pareto_front"),
             })
         # Feasibility first, same rule as the alpha search (issue #12 records the gates per
         # trial; a shape trial whose chosen violates a gate is not a candidate), including the
         # energy budget (issue #10).
-        feasible = [t for t in shape_trials if self._feasible(t["chosen"])]
-        pool = feasible or shape_trials
+        candidates = [t for t in shape_trials if t["chosen"]]
+        if not candidates:
+            self._restore()
+            return {
+                "alpha_attn": None, "alpha_mlp": None, "kernel": None, "shape_trials": shape_trials,
+                "chosen": None, "edit_applied": False,
+                "choice_read_on": "nothing: no shape trial's rule reached a point",
+                "trace": [], "non_monotonic": any(t["non_monotonic"] for t in shape_trials),
+                "monotonic_violations": [v for t in shape_trials for v in t["monotonic_violations"]],
+                "multi_start": self.multi_start,
+                "multi_start_used": any(t["multi_start_used"] for t in shape_trials),
+                "search_sampler": self.search_sampler, "tpe_trials": self.tpe_trials,
+                "no_feasible_trial": True, "binding": None,
+                **self._scorer_record([]),
+            }
+        feasible = [t for t in candidates if self._feasible(t["chosen"])]
+        pool = feasible or candidates
         # Same rule as the rank choice: an undecided difference falls back to the tie-break
         # (lowest KL, then the seeded order) instead of being reported as a result (issue #18).
         decision = self._margin_decision(pool, lambda t: t["chosen"],
@@ -893,6 +1172,8 @@ class StrengthSearch:
             "alpha_mlp": best["alpha_mlp"],
             "kernel": {"position": best["position"], "half_width": best["half_width"]},
             "chosen": best["chosen"],
+            "edit_applied": bool(best.get("edit_applied", True)),
+            "choice_read_on": best.get("choice_read_on"),
             "shape_trials": shape_trials,
             "shape_decision": {k: v for k, v in decision.items() if k != "picked"},
             "trace": best["trials"],
@@ -910,6 +1191,16 @@ class StrengthSearch:
             # the rank here is the width of the basis it was given.
             "rank_against_decided_k": self._rank_record(
                 self.direction.shape[0] if self.direction.dim() == 2 else 1),
+            **self._scorer_record(best["trials"]),
+            # The same two levels as the rank case (issue #141): the front is read on the shape trial's own
+            # trace, and the shape is the choice the rule reached after the tie-break.
+            "candidate_choice": {
+                "level": "kernel shape",
+                "chosen": {"position": best["position"], "half_width": best["half_width"]},
+                "tie_break": "the KL, then the seeded order the run drew",
+                "candidates_read": [{"position": t["position"], "half_width": t["half_width"]}
+                                    for t in pool],
+            },
         }
 
     def _stage_search(self, eval_fn, alpha_max: float, iterations: int, stage: int = 1) -> float:
@@ -926,15 +1217,28 @@ class StrengthSearch:
         the binary search's "maximum subject to feasibility" has no TPE equivalent, because TPE does not
         assume the feasible set is an interval, and this is what the next stage fixes its own sampling
         at. The choice is still made by the selection rule over every recorded trial.
+
+        The good part is the best fraction of the feasible sample under one measure, and the front of the
+        feasible sample when the config named more than one measure (issue #141): a run that drew from the front
+        has to name the set it drew from, because a front is not the same set as "the best few trials" — a
+        nondominated trial is not a trial that won on one measure.
         """
         if self.tpe_trials < 1:
             # A sampler that cannot draw has no sample, so there is no density to read from and the
             # stage has nothing to pick. The CLI rejects it too; this is the programmatic path.
             raise ValueError(f"tpe_trials must be at least 1, got {self.tpe_trials} (issue #5)")
         sampler = TPE(alpha_max, key_fn=self._select_key, feasible_fn=self._feasible,
-                      value_fn=(lambda t: t["alpha_attn"] if stage == 1 else t["alpha_mlp"]))
+                      value_fn=(lambda t: t["alpha_attn"] if stage == 1 else t["alpha_mlp"]),
+                      front_fn=(self._front_of_sample if len([o for o in self.scorers["objectives"]
+                                                              if o["direction"] != "none"]) > 1 else None))
         for _ in range(self.tpe_trials):
             sampler.observe(eval_fn(sampler.propose(self._rng)))
+        # What the sampler drew from, recorded on the trace it produced (issue #141): the front when the config
+        # named several measures, the best fraction otherwise. The record has to say which, because a proposal
+        # from the front is not a proposal from the best trials.
+        self.trace.good_part = dict(sampler.good_part)
+        used = [o for o in self.scorers["objectives"] if o["direction"] != "none"]
+        self.trace.good_part["read_on"] = [o["name"] for o in used]
 
         pool = [t for t in sampler.observed if self._feasible(t)] or list(sampler.observed)
         chosen = min(pool, key=self._select_key)

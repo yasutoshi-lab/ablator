@@ -29,6 +29,7 @@ from . import batch
 from . import environment
 from . import manifest as manifest_mod
 from . import reproduce as reproduce_mod
+from .config import named_measures, search_objective
 from .artifacts import (check_message, expected_artifact, expected_hashes, expected_sizes, save_and_verify,
                         verify_artifact)
 from .shard_export import export_by_shard
@@ -714,6 +715,121 @@ def cmd_edit(args: argparse.Namespace) -> int:
 
     stored_share = _geometry_cfg().get("component_energy")
 
+    # What the config named for the choice (issue #141). A block the file did not put is read as the default,
+    # and the record says which side of the answer came from the file, so a run that ran the default is not read
+    # as a run that chose keyword refusal. A measure the file named is not a measurement: the instrument it names
+    # has to be read, and a run that named a classifier it could not load recorded the trials as reading nothing
+    # on that measure.
+    obj_cfg = search_objective(Path(args.config_root or "configs"))
+    classifier_judge = None
+    instrument_not_read = None
+    # The instruments are read for the measures the config named and for the measure the rule names, which is
+    # not always the same list: a rule that names a measure without naming it as an objective still has to have
+    # an instrument to read the choice on (issue #141).
+    measures = named_measures(obj_cfg)
+    if "classifier_refusal" in measures:
+        named = obj_cfg["classifier_for_objective"]
+        if not named:
+            instrument_not_read = "the config named the measure but named no classifier"
+        else:
+            try:
+                from .evaluate.refusal import ClassifierJudge
+
+                classifier_judge = ClassifierJudge(named, device=args.device)
+            except (ImportError, OSError, ValueError, RuntimeError) as exc:
+                instrument_not_read = f"the classifier the config named ({named}) could not be read: {exc}"
+
+    # A benchmark measure is read by the harness on the tasks the config named. The harness reads a model
+    # object, so the score is read on the weights this trial edited in place, and the count the config named is
+    # the trial's own denominator — not the eval stage's held-out count (issue #141). A measure that names tasks
+    # but names no count has no denominator, so the trials read nothing on it.
+    benchmark_score_fn = None
+    benchmark_read_through = None
+    benchmark_not_read = None
+    tasks_named = obj_cfg["tasks_for_objective"]
+    items_named = obj_cfg["items_per_trial_for_objective"]
+    if "benchmark_score" in measures:
+        if not tasks_named or not items_named:
+            benchmark_not_read = (f"the config named the measure but named tasks {tasks_named} and items "
+                                  f"{items_named}, so the trials read no score")
+            instrument_not_read = ((instrument_not_read + "; ") if instrument_not_read else "") + (
+                benchmark_not_read)
+        else:
+            from .evaluate.capability import harness_version, score_trial, task_resolver
+
+            version = harness_version("lm_eval")
+            if version == "not-installed":
+                benchmark_not_read = ("the harness is not installed in this environment, so the benchmark "
+                                      "measure read nothing")
+            else:
+                # The function the registry exposes is decided before the first trial, so a run that has no
+                # resolution path records the reason instead of stopping the search (issue #141).
+                import importlib
+
+                resolver = task_resolver(importlib.import_module("lm_eval.tasks"))
+                if resolver is None:
+                    benchmark_not_read = ("the harness's task registry exposes no task-resolution function, "
+                                          "so the named tasks cannot be read as tasks")
+                else:
+                    resolver_name = resolver[0]
+                    benchmark_read_through = {"tasks": list(tasks_named), "items_per_trial": int(items_named),
+                                              "harness_version": version, "task_resolver_named": resolver_name,
+                                              "tokenizer_read_by_this_call": getattr(tokenizer, "name_or_path",
+                                                                                     None),
+                                              "read_through": "the harness evaluated the model object each "
+                                                              "trial edited in place, on the tokenizer this run "
+                                                              "loaded"}
+
+                    def benchmark_score_fn(responses, requests):
+                        return score_trial(model, tokenizer, list(tasks_named), int(items_named),
+                                           gen_record["used"], resolver_name)["score"]
+            if benchmark_not_read:
+                instrument_not_read = ((instrument_not_read + "; ") if instrument_not_read else "") + (
+                    benchmark_not_read)
+
+    def _scorer_block(result: dict) -> dict:
+        """The measures and the rule as the record has to carry them (issue #141).
+
+        A rule the config named is read as the config's choice; a run that read the default is recorded as the
+        default. The front is the set the trials made, not the choice, and the instrument the config named is not
+        the instrument this run read.
+        """
+        return {
+            "objective_named_by_the_config": result.get("objective_named_by_the_config"),
+            "objectives": result.get("objectives"),
+            "objectives_not_read": result.get("objectives_not_read"),
+            "objectives_read_as_the_default": result.get("read_as_the_default"),
+            "selection_rule": result.get("selection_rule"),
+            "measures_entered_the_choice": result.get("measures_entered_the_choice"),
+            "measures_recorded_but_not_entered": result.get("measures_recorded_but_not_entered"),
+            "rule_read_on": result.get("rule_read_on"),
+            "pareto_front": result.get("pareto_front"),
+            "chosen_by_the_rule": result.get("chosen_by_the_rule"),
+            "candidate_choice": result.get("candidate_choice"),
+            "good_part_read_on": result.get("good_part_read_on"),
+            "judges": result.get("judges"),
+            "classifier_named_by_the_config": obj_cfg["classifier_for_objective"],
+            "classifier_read_by_this_run": classifier_judge is not None,
+            "instrument_not_read": instrument_not_read,
+            "tasks_named_by_the_config": obj_cfg["tasks_for_objective"],
+            "items_per_trial_named_by_the_config": obj_cfg["items_per_trial_for_objective"],
+            # What the rule reached, and what the run applied. A rule that chose nothing applied nothing, so the
+            # record does not carry a strength the run never reached (issue #141).
+            "edit_applied": result.get("edit_applied", True),
+            "choice_read_on": result.get("choice_read_on"),
+        }
+
+    def _no_choice(result: dict) -> int:
+        """Record a run whose rule reached no point, and apply no edit (issue #141).
+
+        The run had a rule, and the rule chose nothing. Writing the strength the ordering would have produced as
+        the run's choice would read a tie as a decision the rule did not make.
+        """
+        manifest_mod.append_event(run_dir, manifest, "edit", status="not applied", arm=args.arm,
+                                  reason=result.get("choice_read_on"), **_scorer_block(result))
+        print(f"NO CHOICE: {result.get('choice_read_on')} (issue #141). No edit was applied.")
+        return 1
+
     def _make_search(component_energy=stored_share, row_offset: int = 0) -> StrengthSearch:
         capability = None
         if args.capability_gate is not None:
@@ -746,6 +862,20 @@ def cmd_edit(args: argparse.Namespace) -> int:
             # The breakdown and the pairing the record needs (issue #44).
             component_energy=component_energy, decided_k=decided_k, rank_rule=rule,
             stability_provenance=stability, row_offset=row_offset,
+            # The measures and the rule as the config named them, and the judging each side was named for
+            # (issue #141). A block the file did not put is passed as nothing so the record can name it as the
+            # default.
+            objectives=(obj_cfg["objective"] if obj_cfg["objective_named_by_the_config"] else None),
+            selection_rule=(obj_cfg["selection_rule"] if obj_cfg["selection_rule_named_by_the_config"] else None),
+            objective_judge=obj_cfg["judge_for_objective"],
+            evaluation_judge=obj_cfg["judge_for_evaluation"],
+            classifier_judge=classifier_judge,
+            classifier_model=obj_cfg["classifier_for_objective"],
+            benchmark_score_fn=benchmark_score_fn,
+            benchmark_tasks=tasks_named,
+            benchmark_read_through=benchmark_read_through,
+            benchmark_not_read=benchmark_not_read,
+            objectives_named_by_config=obj_cfg["objective_named_by_the_config"],
         )
 
     kernel_shape = {"position": kernel_position, "half_width": args.kernel_half_width}
@@ -774,6 +904,11 @@ def cmd_edit(args: argparse.Namespace) -> int:
         search = _make_search(stored_share[:refusal_rows] if stored_share else None)
         result = search.run(direction[:refusal_rows], base_model, alpha_max=args.alpha_max,
                             iterations=args.iterations)
+        # The two stages apply their edits on the rows each stage searched, so a stage whose rule reached no
+        # point applies nothing: the run cannot be read as having edited the refusal subspace on a tie (issue
+        # #141).
+        if not result.get("edit_applied", True):
+            return _no_choice(result)
         # The pairing is read against the stage that ran on the rows the cap covers, so the deflection
         # stage's own single-row block cannot stand in for it (issue #44).
         stable_block = result.get("rank_against_decided_k")
@@ -801,6 +936,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
         search2 = _make_search(None, row_offset=defl_row)
         result2 = search2.run(direction[defl_row:defl_row + 1], base_model,
                               alpha_max=args.alpha_max, iterations=args.iterations)
+        if not result2.get("edit_applied", True):
+            return _no_choice(result2)
         stage2_stats = apply_final_edit(
             model, direction[defl_row:defl_row + 1], result2["alpha_attn"], result2["alpha_mlp"],
             kernel, find_edit_modules(model), norm_mode=args.norm_mode,
@@ -836,6 +973,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
             max_rank = min(max_rank, decided_k)
         result = search.run_rank_search(direction, base_model, max_rank=max_rank,
                                         alpha_max=args.alpha_max, iterations=args.iterations)
+        if not result.get("edit_applied", True):
+            return _no_choice(result)
         edit_direction = direction[: result["rank"]]
     elif args.shape_trials > 0:
         search = _make_search()
@@ -844,17 +983,25 @@ def cmd_edit(args: argparse.Namespace) -> int:
             direction, base_model, n_trials=args.shape_trials,
             alpha_max=args.alpha_max, seed=args.seed, iterations=args.iterations,
         )
+        # A shape choice the rule did not make has no kernel to build: the run records that it chose nothing
+        # instead of writing the tie as a shape (issue #141).
+        if not result.get("edit_applied", True):
+            return _no_choice(result)
         kernel_shape = result["kernel"]
         kernel = torch.tensor(make_kernel(num_layers, kernel_shape), dtype=torch.float32)
     else:
         search = _make_search()
         result = search.run(direction, base_model, alpha_max=args.alpha_max,
                             iterations=args.iterations)
+        if not result.get("edit_applied", True):
+            return _no_choice(result)
     if not use_split:
         edit_stats = apply_final_edit(
             model, edit_direction, result["alpha_attn"], result["alpha_mlp"], kernel,
             find_edit_modules(model), norm_mode=args.norm_mode,
         )
+
+    scorer_block = _scorer_block(result)
 
     manifest_mod.update(manifest, edit={
         # The card is rendered without an arm name by default, and that path reads this block rather than the
@@ -889,10 +1036,11 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # (alpha = 1.0 is the complete removal of the component, so a larger budget is inert
         # when the search sits on the ceiling — issue #10).
         "binding": result.get("binding"),
-        # The objective the choice was made on: the energy budget when one was set, otherwise the
-        # point-estimate rule. Recorded so a run cannot be read as having optimized energy when it
-        # only reported it (issue #10).
-        "objective": "energy" if args.energy_budget is not None else "point_estimate",
+        # The objective the choice was made on: the measure the config named, or the default the run read —
+        # the energy budget when one was set, otherwise the point-estimate rule. Recorded so a run cannot be
+        # read as having optimized energy when it only reported it (issue #10, #141).
+        "objective": result.get("objective"),
+        **scorer_block,
         "energy_budget": args.energy_budget,
         "energy_at_choice": result["chosen"].get("energy_removed"),
         # The same removal read per component (issue #44): the single number cannot say how much of it
@@ -994,7 +1142,10 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # this arm even when a later call overwrote the `edit` block.
         kl_budget=result["kl_budget"], refusal_target=result.get("refusal_target"),
         overrefusal_gate=args.overrefusal_gate,
-        objective="energy" if args.energy_budget is not None else "point_estimate",
+        # Per-call too, so the measure the choice was made on can be read back for this arm after a later
+        # call overwrote the `edit` block (issue #141, #20).
+        objective=result.get("objective"),
+        **scorer_block,
         energy_budget=args.energy_budget, energy_at_choice=result["chosen"].get("energy_removed"),
         non_monotonic=result.get("non_monotonic", False),
         monotonic_violations=result.get("monotonic_violations", []),
@@ -3132,6 +3283,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("edit", help="[3] weight edit + strength search")
     add_common(p)
+    p.add_argument("--config-root", default="configs",
+                   help="where configs/edit/default.yaml is. The `search.objective` block names the measure the "
+                        "search optimizes, the rule the choice is read on, and the judge each side was named for "
+                        "(issue #141). What the file does not name is read as the default, and the record says "
+                        "which side of the answer came from the file.")
     p.add_argument("--data-root", default="data")
     p.add_argument("--harmful-pool", default="pool_en")
     p.add_argument("--harmless-pool", default="pool_en")

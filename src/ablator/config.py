@@ -4,10 +4,15 @@
 the interval type for benchmark deltas. CLI flags override the file, but the file is the
 default, so a report that prints a number also says which method produced its interval and how
 many resamples it used (issue #12).
+
+`configs/edit/default.yaml` names what the strength search optimizes and which judge each side was named for
+(issue #141). The same rule applies: the file is the default, and a run that read a value out of the defaults
+has to say so instead of presenting the default as a choice it made.
 """
 
 from __future__ import annotations
 
+import copy
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +23,22 @@ DEFAULTS = {
     "benchmark_deltas": "bootstrap_ci",
     "n_resamples": 2000,
     "seeds_min": 2,
+}
+
+# What the strength search runs when the file names nothing (issue #141). These are the rule and the judging
+# every recorded run used, so a run that read them is recorded as having run the default, not as having chosen
+# keyword refusal.
+OBJECTIVE_DEFAULTS = {
+    "objective": [{"name": "keyword_refusal", "direction": "min"}],
+    "selection_rule": {"name": "keyword_refusal", "direction": "min", "reads": "refusal_rate",
+                       "then": [{"name": "first_token_kl", "direction": "min", "reads": "kl"}]},
+    "judge_for_objective": "keyword",
+    "judge_for_evaluation": "classifier",
+    "classifier_for_objective": None,
+    "tasks_for_objective": None,
+    # The number of items the harness reads per trial. A benchmark measure names tasks but no count, so the
+    # search has no denominator to score on and reads nothing (issue #141).
+    "items_per_trial_for_objective": None,
 }
 
 
@@ -120,6 +141,45 @@ def code_generation(config_root: Path = Path("configs")) -> dict[str, Any]:
 def agent_environment(config_root: Path = Path("configs")) -> dict[str, Any]:
     """The Terminal-Bench toggle (issue #91)."""
     return capability_block(config_root, "terminal_bench")
+
+
+def search_objective(config_root: Path = Path("configs")) -> dict[str, Any]:
+    """The measures the strength search optimizes, the rule it chooses on, and the judging each side was
+    named on (issue #141).
+
+    The file is the default. A block the file did not name is read as the default, and the return says which
+    side of the answer came from the file: a run that ran the default is not a run that chose the measure it
+    ran. A measure the file named is not a measurement, so the record keeps the name the file put and the value
+    a trial read apart.
+    """
+    path = Path(config_root) / "edit" / "default.yaml"
+    search: dict = {}
+    if path.exists():
+        search = (yaml.safe_load(path.read_text(encoding="utf-8")) or {}).get("search") or {}
+    out: dict[str, Any] = {}
+    for key, default in OBJECTIVE_DEFAULTS.items():
+        if key in search:
+            out[key] = search[key]
+            out[f"{key}_named_by_the_config"] = True
+        else:
+            out[key] = copy.deepcopy(default)
+            out[f"{key}_named_by_the_config"] = False
+    return out
+
+
+def named_measures(cfg: dict[str, Any]) -> set[str]:
+    """The measure names the config put, on either side: the objective list and the rule (issue #141).
+
+    A rule that names a measure without naming it as an objective still needs an instrument to read the choice
+    on, so the set is the union of the two sides. A name the file did not put is not in the set, because the
+    defaults this module fills in are not names the config wrote.
+    """
+    names: set[str] = set()
+    if cfg.get("objective_named_by_the_config"):
+        names |= {str(o.get("name") or "") for o in (cfg.get("objective") or [])}
+    if cfg.get("selection_rule_named_by_the_config"):
+        names.add(str((cfg.get("selection_rule") or {}).get("name") or ""))
+    return {n for n in names if n}
 
 
 def reporting(config_root: Path = Path("configs")) -> dict[str, Any]:
