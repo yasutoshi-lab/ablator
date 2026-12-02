@@ -49,6 +49,21 @@ UNSET = object()
 # the same block, so the kind is not read from where the value sits but from what the record says the value is
 # (issue #150, PR #161 review round 4). Names that are also flags the next call can be given are inputs; these
 # are not.
+# The flags the parser reads as numbers. The record writes some of them as text, so a value the record put as text
+# has to be put back into the type the step reads. A numeric rank the record put as "8" would otherwise be read as
+# not a number, and the step would fall back to rank 1 while the record says it reproduced the run (issue #150, PR
+# #161 review round 6). `auto` is a request, not a number, so it stays as the record put it.
+NUMERIC_FIELDS = {"rank", "rank_cap", "n_contrast", "seed", "m_tests", "tpe_trials", "iterations", "shape_trials",
+                  "capability_n", "max_new_tokens", "batch_search_limit", "batch_search_warmup",
+                  "batch_search_sample"}
+
+
+def as_the_type_the_step_reads(field: str, value: Any) -> tuple[Any, bool]:
+    if field in NUMERIC_FIELDS and isinstance(value, str) and value.isdigit():
+        return int(value), True
+    return value, False
+
+
 MEASURED_NAMES = {"rank", "shape_trials", "kernel", "batch_size", "chosen", "binding", "non_monotonic",
                   "monotonic_violations", "search_trace", "rank_decision", "shape_decision", "stability_record",
                   "rank_rule", "rank_rule_scope", "rank_against_decided_k", "rank_rule_applied", "multi_start_used",
@@ -147,7 +162,10 @@ def resolve(manifest: dict[str, Any], step: str, caller: dict[str, Any],
                 values[field] = {"value": caller[field], "named_by": "the call",
                                   "read_from": "the call, because the record put null for a required field"}
                 continue
+            value, put_as_text = as_the_type_the_step_reads(field, value)
             values[field] = {"value": value, "named_by": "the record", "read_from": source}
+            if put_as_text:
+                values[field]["read_as"] = "the text the record put, put back into the number the step reads"
             continue
         if kind == "other":
             # The record put a value here that this call does not read as a condition, so the call's own default

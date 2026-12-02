@@ -462,3 +462,21 @@ def test_the_extraction_record_keeps_its_own_rank_apart_from_the_edit_searchs_ch
     plan = reproduce_mod.resolve(manifest, "edit", {}, {"rank": "test-default named by the test"})
     assert plan["named_by_the_record_as_a_measurement"]["rank"]["read_from"] == "the edit event"
     assert plan["named_by_the_record_as_a_measurement"]["rank"]["value_named_by_the_record"] == 4
+
+
+def test_a_number_the_record_put_as_text_is_read_as_the_number_the_step_reads():
+    """The record writes `rank_requested` as text. Reading it as text makes the step fall back to rank 1, so the
+    reproduction writes a different direction while its record says it read the same conditions (issue #150, PR
+    #161 review round 6).
+
+    `auto` is a request the record names, not a number, so it is not turned into a number here.
+    """
+    manifest = {"model": "test-model", "events": [{"event": "extract", "details": {"rank_requested": "8"}}]}
+    plan = reproduce_mod.resolve(manifest, "extract", {}, {"rank": "auto"})
+    assert plan["values"]["rank"]["value"] == 8
+    assert plan["values"]["rank"]["read_as"] == "the text the record put, put back into the number the step reads"
+
+    manifest = {"model": "test-model", "events": [{"event": "extract", "details": {"rank_requested": "auto"}}]}
+    plan = reproduce_mod.resolve(manifest, "extract", {}, {"rank": "auto"})
+    assert plan["values"]["rank"]["value"] == "auto"
+    assert "read_as" not in plan["values"]["rank"]
