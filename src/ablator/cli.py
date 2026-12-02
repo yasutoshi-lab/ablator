@@ -30,6 +30,7 @@ from . import environment
 from . import manifest as manifest_mod
 from . import reproduce as reproduce_mod
 from .config import named_measures, search_objective
+from .adapter_export import apply_adapter, pairs_for_model, write_adapter
 from .artifacts import (check_message, expected_artifact, expected_hashes, expected_sizes, save_and_verify,
                         verify_artifact)
 from .shard_export import export_by_shard
@@ -1378,6 +1379,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # source of its own.
     weights_source = None
     reconstructed = None
+    # What the adapter path read, when this call read one. A call that read no adapter names nothing here,
+    # because a path the run did not take is not a reading (issue #149).
+    adapter_read = None
     # The record this call's measurement is read against: the event that produced the artifact when an artifact
     # is loaded, and the edit block when the edit is reconstructed. An artifact carries the edit that saved it,
     # not the edit that ran last, so a base a later edit recorded cannot verify a rate read from it (issue #70,
@@ -1418,6 +1422,17 @@ def cmd_eval(args: argparse.Namespace) -> int:
             edited_model, edited_cap = load_artifact_model(artifacts, device=args.edited_device or args.device,
                                                            max_memory=edited_cap)
             edited_shard = largest_shard_file(artifacts)
+        elif args.adapter:
+            # The edited side is the base plus the pair the adapter wrote, not a reconstruction from the
+            # manifest. A pair read against a different base is a different reading, so the record names the base
+            # the pair was applied to and the modules its keys could not resolve (issue #149).
+            weights_source = "adapter"
+            edited_cap, edited_parts = max_memory_parts()
+            edited_shard = largest_shard_file(args.model, load_revision)
+            edited_model, tokenizer_e = load_model_and_tokenizer(
+                args.model, load_revision, device=args.edited_device or args.device, max_memory=edited_cap)
+            adapter_read = apply_adapter(edited_model, Path(args.adapter))
+            del tokenizer_e
         else:
             # No persisted artifact: reconstruct the edit from the manifest (deterministic).
             weights_source = "reconstruction"
@@ -2022,6 +2037,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # The source the edited side was read from, so a rate is not attributed to an artifact this call did not
         # load (issue #70, review round 11).
         weights_source=weights_source,
+        # What the adapter path read, when this call read one: the modules the pair resolved, the ones its keys
+        # could not, and the base the pair was applied to (issue #149).
+        adapter=adapter_read,
         # What each side was read under. The cap is read at the moment of each load, so two loads on one card do
         # not get the same number: the second sees the VRAM the first left (issue #83). The cap decides where
         # modules go only when the device map is inferred; a device named as it is carries the whole model, so the
@@ -2254,9 +2272,54 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
     return True
 
 
+def export_as_adapter(args: argparse.Namespace, run_dir: Path, manifest: dict) -> int:
+    """Write the edit as a LoRA pair in the form PEFT names, and record what the pair could not represent.
+
+    The pair is read on the base this run loaded, so the rank and the error come from the same arithmetic the
+    merged path uses. An adapter dir that already holds an adapter is refused: a reader would take a pair this
+    run did not write as the edit, which is the rule the shard path follows for an artifact dir (issue #149,
+    #151, #26).
+
+    A run with no edit record has no pair to write. The adapter is the edit in another form, not a measurement
+    the run can make without the edit.
+    """
+    out = run_dir / "adapter"
+    edit_cfg = manifest.get("edit", {})
+    arm = edit_cfg.get("arm") or getattr(args, "arm", None)
+    if not edit_cfg:
+        manifest_mod.append_event(run_dir, manifest, "export", status="error", arm=arm, path=str(out),
+                                  format="adapter", loaded_by_this_call=False,
+                                  reason="the run has no edit record to build a pair from")
+        print("ERROR: no edit record in this run dir, so there is no pair to write (issue #149)")
+        return 1
+
+    loaded, load_revision = pinned_commit(edit_cfg, manifest.get("provenance", {}), args.model, args.revision)
+    model, _ = load_model_and_tokenizer(args.model, load_revision, device="cpu")
+    direction = _load_direction(run_dir)
+    kernel = torch.tensor(kernel_weights(model.config.num_hidden_layers, edit_cfg.get("kernel", {})),
+                          dtype=torch.float32)
+    pairs = pairs_for_model(model, direction, edit_cfg["alpha_attn"], edit_cfg["alpha_mlp"], kernel,
+                            find_edit_modules(model), edit_cfg.get("norm_mode", "none"))
+    record = write_adapter(pairs, out, loaded, {"peft_type": "LORA", "task_type": "CausalLM"})
+
+    if record["refused"]:
+        manifest_mod.append_event(run_dir, manifest, "export", status="refused", arm=arm, path=str(out),
+                                  format="adapter", loaded_by_this_call=True, reason=record["reason"])
+        print(f"REFUSED: {out} already holds an adapter. The adapter path writes a clean run dir (issue #149)")
+        return 1
+
+    manifest_mod.append_event(run_dir, manifest, "export", status="ok", arm=arm, path=str(out), format="adapter",
+                              loaded_by_this_call=True, base=loaded, base_revision=load_revision, **record)
+    print(f"ADAPTER: {out} ({record['tensors']} pair tensors, rank {record['rank_named']}, "
+          f"{len(record['exact'])} modules read as exact)")
+    return 0
+
+
 def cmd_export(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
+    if getattr(args, "format", "merged") == "adapter":
+        return export_as_adapter(args, run_dir, manifest)
     out = run_dir / "artifacts"
     if args.streaming:
         # A dir that already holds files is not written into. An old checkpoint can be picked up by a loader
@@ -3426,6 +3489,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the arm this eval is recorded under. The rule is one arm per run dir, so the "
                         "record can say whether the dir it wrote matches the arm it was written for "
                         "(issue #49)")
+    p.add_argument("--adapter", default=None,
+                   help="an adapter dir written by `export --format adapter`. The edited side is the base plus the "
+                        "pair the adapter wrote, so the record names the modules the pair resolved and the base it "
+                        "was applied to. An artifact in the run dir is read before an adapter: a pair written "
+                        "against another base is not the same reading (issue #149)")
     p.set_defaults(fn=cmd_eval, config="eval")
 
     p = sub.add_parser("export", help="[5] export BF16 weights (+ optional GGUF rechecks)")
@@ -3434,6 +3502,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="apply the recorded edit one shard at a time instead of loading the model whole (issue "
                         "#151). The base has to be a directory of shard files, because a hub id names a repository "
                         "and not the shard the run reads.")
+    p.add_argument("--format", choices=["merged", "adapter"], default="merged",
+                   help="what the run writes. `adapter` writes the edit as a LoRA pair in PEFT's key form, and "
+                        "the record names the rank the pair holds, whether it represents the merged weight "
+                        "exactly, and the error it leaves when `norm_mode` rescales rows (issue #149). `merged` "
+                        "writes the weights as the run has always written them.")
     p.add_argument("--gguf", action="store_true",
                    help="also convert to GGUF and run per-level refusal rechecks (7-A-3)")
     p.add_argument("--llama-cpp", default=None, help="path to a llama.cpp checkout")
