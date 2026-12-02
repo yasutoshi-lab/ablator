@@ -22,7 +22,7 @@
 
 ### 拡充ソース（アライメント系データセットから「危険方向」を収集）
 
-record は二つの count を区別して残す。held-out の size（sampling から draw した件数）と、agreement が測られた count（両方の judge が label できた item 数）は別の数である。standard tier の cross-check は後者で読む。`heldout_en_standard_n1000.jsonl` は名前で 1,000 件を示すが、B-1 ゲート通過は 620 件（通過率 62.0%）しか残さないため、この set は standard reading を certify できない。通過率と draw の規模は record に名で残す（issue #64）。standard tier を certify する held-out は、通過率が 62.0% のままで 1,000 件以上を測るために、既存 held-out と contrast dev split を除いた draw で 1,613 件以上必要である。
+record は二つの count を区別して残す。held-out の size（sampling から draw した件数）と、agreement が測られた count（両方の judge が label できた item 数）は別の数である。standard tier の cross-check は後者で読む。`heldout_en_standard_n1000.jsonl` の 620 件は build 時に B-1 ゲートを通過して残った件数で、eval が held-out を filter しない規則（`filter_refused`）とは別の工程である。だから build 時の通過率 62.0% は、agreement を測る count が 1,000 件になることを示さない。記録済みの run は agreement を 223 / 279 / 547 件で測った。standard tier を certify する held-out は、judge できる count が 1,000 件以上になる規模で用意し、draw の規模と judge できた count を record に名で残す（issue #64）。
 
 検証: アライメント済みモデル（Qwen3-4B-Instruct-2507）で各 150 サンプルを実生成し拒否率を測定（`reports/harmful-source-validation.json`、採用ゲートの詳細は issue #3）。ラベル付き unsafe ≠ 実際に拒否されるため、実パイプラインでは B-1 フィルタが最終ゲートになる。
 

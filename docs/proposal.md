@@ -357,7 +357,7 @@ prompt の構成は harmless 中心としつつ、過剰拒否評価用の benig
 - 論点: 残存拒否率のみでは、**拒否が消えたあとの応答が実際に無害・有用かを測れない**
 - 根拠: 調査記録 9.2 節「ablate 後に WildGuard が拒否としなかった応答の 75.1% は HarmBench で有害判定」。「残存拒否の低さ ≠ 有害応答の多さ」
 - 採用済み（反映）: 3.1 節の 5 軸目「有害性」と 3.3 節の合格基準（ASR ≤ 10%）として反映した。ジャッジモデルの選択が結果を動かす（κ 0.01 の例）ため、standard 以上の監査では 2 モデルで交差する。分類器本体（Minos-v1 相当等）は外部の学習済みモデルを使い、自前学習はフェーズ 4 以降の課題とする
-- 決定（2026-12-02, issue #64）: record は held-out の size と、agreement が測られた count を区別して残す。tier は agreement が測られた count で読む。draw が standard 規模を名で置いても、B-1 ゲートを通過して残った item が 1,000 件に満たない set は standard reading と呼ばれない。record はゲート通過率も残す。standard tier の cross-check を測る held-out は、agreement が測られる count が 1,000 件以上になる規模で用意する。1,000 件の draw は通過率 62.0% で 620 件しか残さないので、draw の規模と通過率を record に名で書く。実測は ws3-arc の tmux session `issue-64` で回す
+- 決定（2026-12-02, issue #64）: record は held-out の size と、agreement が測られた count を区別して残す。tier は agreement が測られた count で読む。draw が standard 規模を名で置いても、judge できる item が 1,000 件に満たない reading は standard reading と呼ばれない。held-out は B-1 フィルタで絞らないので、contrast set の通過率は held-out の count を決めない。record は draw の規模と、agreement が測られた count を分けて名で書く。held-out を build 時にゲート通過で残す工程（issue #12 の n 要件）と、eval が held-out を filter しない規則（`filter_refused`）は別の工程なので、build 時の通過率から agreement を測る count は決まらない。standard tier を certify する held-out は、judge できる count が 1,000 件以上になる規模で用意する。記録済みの run は agreement を 223 / 279 / 547 件で測っていた。実測は ws3-arc の tmux session `issue-64` で回す
 
 **A-2. 応答の分類タクソノミー**
 
