@@ -42,6 +42,7 @@ class RouterCounters:
         self.probability_sum: dict[int, list[float]] = {}
         self.probability_not_read: dict[int, str] = {}
         self.experts_named_by: dict[int, str] = {}
+        self.grew_from: dict[int, str] = {}
         self.max_index_seen: dict[int, int] = {}
         self.tokens_read: dict[int, int] = {}
         self.rows_read: dict[int, int] = {}
@@ -128,16 +129,14 @@ class RouterCounters:
         if mask is not None and int(mask.shape[0]) != batch:
             raise ValueError(f"The selection carries {batch} rows and the mask names {int(mask.shape[0])}, so "
                              "the count cannot name which rows the forward read (issue #133)")
-        # The router that answers with indices puts no shape the expert count can be read from. The count uses
-        # the count the config put when it put one; otherwise it grows the array to the largest index a batch
-        # put, and names that as a reading that grew rather than the model's expert count (issue #133, PR #169
-        # review round 2).
-        if self.expert_count is not None:
-            experts = int(self.expert_count)
+        # A router that answers with logits puts the number of experts on the shape it carried, so the table is
+        # sized from that shape and the config's number is only a fallback for a router that answered with
+        # indices. A config that names fewer experts than the output carries cannot size the table for the
+        # probability sum this forward accumulated (issue #133, PR #169 review round 3).
+        if experts_named_by == "the shape the router put":
+            named_by = experts_named_by
+        elif self.expert_count is not None and experts == int(self.expert_count):
             named_by = "the expert count the config put"
-        elif self.max_index_seen.get(layer, -1) + 1 > experts:
-            experts = self.max_index_seen[layer] + 1
-            named_by = "the largest index a batch put, grown from the first batch's reading"
         else:
             named_by = experts_named_by
         row_counts = self.counts.setdefault(layer, [0] * experts)
@@ -148,11 +147,12 @@ class RouterCounters:
         before = len(row_counts)
         if before and experts > before:
             # The first batch's largest index sized the table, and a later batch put a higher one. The length is
-            # then a reading the run grew, not the expert count the model has, and the record says which (issue
-            # #133, PR #169 review round 2).
-            named_by = ("the table grew from the first batch's largest index, which is not the expert count the "
-                        "model has")
-        self.experts_named_by[layer] = named_by
+            # then a reading the run grew, not the expert count the model has, and the record keeps saying that
+            # once it happened: a later batch that selects a lower expert cannot make the growth unread (issue
+            # #133, PR #169 review rounds 2 and 3).
+            self.grew_from[layer] = ("the table grew from the first batch's largest index, which is not the "
+                                     "expert count the model has")
+        self.experts_named_by[layer] = self.grew_from.get(layer, named_by)
         if len(row_counts) < experts:
             row_counts.extend([0] * (experts - len(row_counts)))
         if len(row_sums) < experts:

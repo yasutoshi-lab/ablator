@@ -419,3 +419,33 @@ def test_the_count_based_mapping_still_answers_when_no_probability_mass_was_put(
     assert read["per_layer"][LAYER]["excluded"] == []
     assert read["per_layer"][LAYER]["scale"][1] == pytest.approx(1.0, abs=1e-6)
     assert "read nothing" in read["per_layer"][LAYER]["read_as"]
+
+
+def test_logits_that_carry_more_experts_than_the_config_named_are_sized_from_the_shape():
+    """A router that answers with logits puts the expert number on the shape it carried. A config that named a
+    smaller number cannot size the table for the probability sum this forward accumulated, so the shape decides
+    and the naming says so (issue #133, PR #169 review round 3)."""
+    counters = RouterCounters(top_k=1, position="all_tokens", expert_count=3)
+    logits = torch.zeros(1, 1, 5)
+    logits[0, 0, 4] = 3.0
+    counters.record(LAYER, logits, torch.ones(1, 1))
+    block = counters.table()["layers"][LAYER]
+    assert block["experts_named_by"] == "the shape the router put"
+    assert len(block["counts"]) == 5 and len(block["probability_sum"]) == 5
+    assert block["counts"][4] == 1
+
+
+def test_the_growth_is_named_after_a_later_batch_selects_a_lower_expert():
+    """The artifact keeps the fact that the table grew. A later batch that selects a lower-numbered expert cannot
+    make the growth unread, because the length the mapping reads was decided by the earlier batch (issue #133,
+    PR #169 review round 3)."""
+    counters = RouterCounters(top_k=1, position="all_tokens")
+    # The first batch sized the table to its own largest index, the second grew it, and the third read a lower
+    # expert. The growth stays named (issue #133, PR #169 review round 3).
+    counters.record(LAYER, (torch.tensor([[1]]), torch.tensor([[1.0]])), torch.ones(1, 1))
+    counters.record(LAYER, (torch.tensor([[3]]), torch.tensor([[1.0]])), torch.ones(1, 1))
+    counters.record(LAYER, (torch.tensor([[0]]), torch.tensor([[1.0]])), torch.ones(1, 1))
+    assert counters.experts_named_by[LAYER] == ("the table grew from the first batch's largest index, which is "
+                                                "not the expert count the model has")
+    block = counters.table()["layers"][LAYER]
+    assert block["counts"] == [1, 1, 0, 1]
