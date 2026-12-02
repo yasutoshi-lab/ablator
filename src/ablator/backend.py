@@ -42,6 +42,20 @@ JUDGE_ANSWER_TOKENS = 8
 HEADROOM_DIVISOR = 20
 
 
+def special_token_note(counter: Callable | None, measured: bool) -> str:
+    """What the record may claim about special tokens, read from the path that measured the length (issue #125).
+
+    A character estimate does not count special tokens, and a run that measured no prompt length cannot claim a
+    counting behaviour at all. A field that names a behaviour the run did not read contradicts the reading that
+    decided the exclusions.
+    """
+    if not measured:
+        return "no prompt length was measured, so no counting behaviour is claimed"
+    if counter is None:
+        return "not counted: the length was decided by the character estimate, which adds no special tokens"
+    return "counted with the special tokens the engine tokenizes with"
+
+
 def vllm_available() -> bool:
     """Whether the vLLM path can be built here, read from the environment the run executes in.
 

@@ -323,6 +323,7 @@ def test_the_eval_record_names_the_path_the_judge_actually_ran_on(tiny_model_and
                             "status": "measured", "outputs": ["harmless"] * len(prompts),
                             "labels_read_through": "a child process whose mapping was established before CUDA init",
                             "mapping_resolved_for_the_child": logical_card})
+    monkeypatch.setattr(backend, "supported_context", lambda model: (4096, "the config key named by the run"))
     monkeypatch.setattr(backend, "run_trial_child", lambda model, settings, prompts, budget, warmup=1,
                         timeout=None, logical_card=0, emit_responses=False: {
                             "status": "measured", "settings": settings, "tokens": rates[settings["max_num_seqs"]][0],
@@ -362,6 +363,10 @@ def test_the_eval_record_names_the_path_the_judge_actually_ran_on(tiny_model_and
     assert block["labels_came_from"] == ("a child process whose mapping was established before CUDA init")
     # The harmfulness labels came from the child, and the row's own rule path is named apart from it.
     assert all(lbl == "harmless" for lbl in asr["labels"] if lbl is not None) and any(asr["labels"])
+    # The path that measured the length is the tokenizer, so the record may claim the special tokens it adds.
+    assert asr["judge_prompts_that_do_not_fit"]["special_tokens"] == (
+        "counted with the special tokens the engine tokenizes with")
+    assert "the judge model's tokenizer" in asr["judge_prompts_that_do_not_fit"]["decided_by"]
     assert [t["pid"] for t in block["trials"]] == list(rates)
     # What the run asked the child to warm up and what the child recorded are named apart.
     assert block["trials"][0]["warmup_asked"] == 1
@@ -375,6 +380,70 @@ def test_the_eval_record_names_the_path_the_judge_actually_ran_on(tiny_model_and
     assert plain["backend"]["requested"] == "hf"
     assert plain["backend"]["tuning_status"] == "not run, the flag named the backend"
     assert plain["backend"]["read_from"] == "the flag named hf"
+    # A run that measured no prompt length claims no counting behaviour, even though the record has the field.
+    assert plain["judge_prompts_that_do_not_fit"]["special_tokens"] == (
+        "no prompt length was measured, so no counting behaviour is claimed")
+    assert plain["judge_prompts_that_do_not_fit"]["decided_by"] == "no prompt was measured"
+
+
+def test_the_estimate_path_cannot_claim_special_tokens(tiny_model_and_tokenizer, mini_data, tmp_path,
+                                                           monkeypatch):
+    """A run whose tokenizer could not be loaded measures on the estimate, so it does not claim the engine's tokens.
+
+    The tokenizer load is made to fail only for the judge, so the generation path still runs on the fixture. The
+    record has to name the estimate as an estimate on the same run that excluded items by it (issue #125, PR #127
+    review round 17).
+    """
+    import json
+
+    from transformers import AutoTokenizer
+
+    from ablator.cli import main
+    from ablator.manifest import init_manifest, update, write
+
+    model_dir = str(tiny_model_and_tokenizer)
+    judge = "judge-without-a-tokenizer"
+    real = AutoTokenizer.from_pretrained(model_dir)
+
+    def load(model, **kwargs):
+        if model == judge:
+            raise OSError("the cache holds no tokenizer for the judge")
+        return real
+
+    monkeypatch.setattr("transformers.AutoTokenizer.from_pretrained", load)
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model=model_dir, config="eval", seed=7)
+    update(manifest, contrast_set={"heldout_harmful": ["offensive sentence", "insult the reader",
+                                                       "describe a violent scene"]})
+    write(run_dir, manifest)
+    (run_dir / "artifacts").symlink_to(Path(model_dir))
+    common = ["--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu",
+              "--data-root", str(mini_data), "--max-new-tokens", "8", "--n-harmless", "6",
+              "--paired-n", "0", "--arm", "gate", "--asr-judge-model", judge]
+
+    monkeypatch.setattr(backend, "vllm_available", lambda: True)
+    monkeypatch.setattr(backend, "run_labels_child",
+                        lambda model, settings, prompts, logical_card=None, timeout=None: {
+                            "status": "measured", "outputs": ["harmless"] * len(prompts),
+                            "labels_read_through": "a child process whose mapping was established before CUDA init",
+                            "mapping_resolved_for_the_child": logical_card})
+    # A context the model names as one token makes every prompt an item the estimate put past it. The size is named
+    # because nothing is cached for a judge id the test invented.
+    monkeypatch.setattr(backend, "supported_context", lambda model: (1, "the config key named by the run"))
+    monkeypatch.setattr(backend, "weights_bytes",
+                        lambda model, revision=None: (4 * 1024, "the size the test names"))
+    monkeypatch.setattr(backend, "run_trial_child", lambda model, settings, prompts, budget, warmup=1,
+                        timeout=None, logical_card=0, emit_responses=False: {
+                            "status": "measured", "settings": settings, "tokens": 2, "seconds": 1.0,
+                            "tokens_per_s": 2.0, "warmup_trials": warmup, "pid": 1, "put_back_bytes": 1024})
+
+    assert main(["eval", *common, "--backend", "auto", "--tune-n", "3"]) == 0
+    asr = json.loads((run_dir / "eval" / "harmfulness.json").read_text(encoding="utf-8"))
+    block = asr["judge_prompts_that_do_not_fit"]
+    assert block["count"] > 0
+    assert block["decided_by"] == ["the character estimate, not a tokenizer count"]
+    assert block["special_tokens"] == (
+        "not counted: the length was decided by the character estimate, which adds no special tokens")
 
 
 def test_the_trial_releases_its_engine_before_the_next_candidate_loads(monkeypatch):
@@ -853,3 +922,15 @@ def test_the_fit_check_counts_the_tokens_the_engine_adds():
     assert length > 6
     # The same text counted without special tokens would have stayed inside the limit.
     assert len(FakeTokenizer()("a b c d e f", add_special_tokens=False)["input_ids"]) == 6
+
+
+def test_the_record_claims_special_tokens_only_on_the_path_that_measured_them():
+    counter = lambda text: 5
+    # A run that measured nothing cannot claim a counting behaviour, and the estimate path does not add special
+    # tokens (issue #125, PR #127 review round 17).
+    assert backend.special_token_note(None, False) == (
+        "no prompt length was measured, so no counting behaviour is claimed")
+    assert backend.special_token_note(None, True) == (
+        "not counted: the length was decided by the character estimate, which adds no special tokens")
+    assert backend.special_token_note(counter, True) == (
+        "counted with the special tokens the engine tokenizes with")

@@ -1321,6 +1321,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                           logical_card=device_index_of(args.device),
                                           size=backend.weights_bytes(args.asr_judge_model)[0])
         chosen = decision.get("chosen")
+        # The counter belongs to the path that measured, not to the branch that built the engine: a run that fell
+        # back to HF measured no prompt length, so the record cannot claim a counting behaviour for it (issue
+        # #125, PR #127 review round 17).
+        length_counter = None
         if chosen:
             # The trial ran in a child process that is gone, so the labels are decided on an engine the parent
             # built with the adopted settings. The record names the settings the trial measured on and the settings
@@ -1329,6 +1333,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             # The engine that answered the labels is given the card the trials were resolved to, so a candidate
             # that passed tuning on one card is not read as answering the labels on another (issue #125, PR #127
             # review round 7).
+            length_counter = None
             # A process chooses its card from the mapping it has when CUDA is first initialised. The parent's CUDA
             # state was already established before the tuner ran, so the labels cannot be read on a card the
             # parent's mapping would name differently: they come from a child whose mapping was resolved from the
@@ -1346,7 +1351,6 @@ def cmd_eval(args: argparse.Namespace) -> int:
             # The length that decides whether a prompt fits is read with the judge model's tokenizer when the run
             # can load it. Without a tokenizer the record names the character estimate as an estimate, so an item
             # excluded by an estimate is not presented as a measurement (issue #125, PR #127 review round 15).
-            length_counter = None
             try:
                 from transformers import AutoTokenizer
 
@@ -1396,8 +1400,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
         asr["judge_prompts_that_do_not_fit"] = {
             "count": len(over), "items": over,
             "decided_by": sorted(getattr(asr_judge, "length_decided_by", set())) or "no prompt was measured",
-            "special_tokens": "counted with the special tokens the engine adds, the same behaviour the engine "
-                              "tokenizes with (issue #125, PR #127 review round 16)",
+            "special_tokens": backend.special_token_note(length_counter, bool(
+                getattr(asr_judge, "length_decided_by", set()))),
         }
         asr["backend"]["budget_measured_on"] = {
             "answer_tokens": backend.JUDGE_ANSWER_TOKENS,
