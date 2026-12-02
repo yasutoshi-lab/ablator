@@ -36,13 +36,24 @@ LARGE_MIN = 10000
 CARD_NAME = "model_card.md"
 
 
+# The metric each section writes, so a section the run called unmeasured can still be matched to the criterion
+# the run named for it. A section the run did not write a value for cannot be read as a pass for that criterion
+# (issue #148, PR #166 review round 2).
+METRIC_BY_SECTION = {"refusal": "refusal_rate", "overrefusal": "overrefusal_rate", "divergence": "first_token_kl"}
+
+
 def eval_decision(run_dir: Path, manifest: dict, arm: str | None = None) -> dict[str, Any]:
     """The gate the card's claim rests on, read against the criteria the run named (issue #148, docs 7-A-5).
 
-    A pass is a decision only when it holds at the conservative end of the interval, and only when the record
-    put the count the interval is computed on. A section the run wrote as unmeasured certifies nothing, so it is
-    named as the side that could not be read, not as a failed pass. A section with no criterion is not in the
-    gate: the gate cannot read a section the run did not set a bound for (issue #141).
+    A rate pass is a decision only when it holds at the conservative end of the interval, and only when the
+    record put the count the interval is computed on. A KL budget is not a rate, so no sampling bound can be
+    computed on it: the pass is read as the value the record put against the bound, and the record names that no
+    interval was computed. A section the run wrote as unmeasured certifies nothing, and it is only in the gate
+    when the run named a criterion for the metric that section writes.
+
+    The record is read on the side the criterion applies to. The over-refusal block holds the base side and the
+    edited side, and the gate's bound is read against the evaluated side, not against the outer payload
+    (issue #44, PR #166 review round 2).
     """
     crit = criteria(manifest, arm)
     evals = load_eval_results(run_dir)
@@ -52,49 +63,84 @@ def eval_decision(run_dir: Path, manifest: dict, arm: str | None = None) -> dict
     if not evals:
         return {"read_as": "no eval record to read", "sections": {}, "passed": False, "could_not_read": True}
 
+    events = [event for event in manifest.get("events", [])
+              if event.get("event") == "eval" and event.get("status") == "ok"]
+    writer = next((e for e in events if (e.get("details") or {}).get("arm") == arm), None) if arm else None
+    if arm and writer is None:
+        arm_check = {"arm_asked_for": arm, "matched": False,
+                     "arms_named_by_the_eval_events": sorted({str((e.get("details") or {}).get("arm"))
+                                                               for e in events}),
+                     "read_as": "no eval event named the arm the gate was asked for, so the record cannot be read "
+                                "as that arm's measurement"}
+    elif arm:
+        arm_check = {"arm_asked_for": arm, "matched": True, "event_time": writer.get("time"),
+                     "read_as": "the eval event that wrote the record named the arm the gate was asked for"}
+    else:
+        arm_check = {"arm_asked_for": None, "matched": True,
+                     "read_as": "the gate read the arm the record put, and the call named none"}
+
     sections = {}
     for name, payload in evals.items():
         if not isinstance(payload, dict):
             continue
-        if payload.get("status") == "unmeasured":
-            sections[name] = {"read_as": "unmeasured", "in_the_gate": True,
-                              "reason": payload.get("unmeasured_reason")}
+        side = payload.get("edited") if isinstance(payload.get("edited"), dict) else payload
+        side_named = ("the evaluated side the criterion applies to" if side is not payload
+                      else "the section the run wrote")
+        metric = rate_key(side) or next((k for k in crit if k in side), None) or METRIC_BY_SECTION.get(name)
+        if metric is None:
+            sections[name] = {"read_as": "no metric the gate can read for this section", "in_the_gate": False,
+                              "side_read_from": side_named}
             continue
-        key = rate_key(payload)
-        if key is None:
-            # A section the run wrote with no rate, such as the divergence block, is not a decision the gate can
-            # read, even when the run named a criterion for the metric it holds (issue #148, PR #166 round 1).
-            sections[name] = {"read_as": "no rate the gate reads", "in_the_gate": False}
-            continue
-        if crit.get(key) is None:
+        criterion = crit.get(metric)
+        if criterion is None:
             sections[name] = {"read_as": "no criterion named for this section", "in_the_gate": False,
-                              "rate_key": key}
+                              "metric": metric, "side_read_from": side_named}
             continue
-        d = decision_fields(payload, crit.get(key))
+        if payload.get("status") == "unmeasured":
+            sections[name] = {"read_as": "unmeasured", "in_the_gate": True, "metric": metric,
+                              "criterion": criterion, "reason": payload.get("unmeasured_reason"),
+                              "side_read_from": side_named}
+            continue
+        if metric not in side:
+            sections[name] = {"read_as": "the section wrote no value for the criterion it is read against",
+                              "in_the_gate": True, "metric": metric, "criterion": criterion,
+                              "side_read_from": side_named}
+            continue
+        if metric in METRIC_BY_SECTION.values() and rate_key(side) != metric:
+            # A KL budget has no sampling interval, so the pass is read as the point the record put against the
+            # bound, and the record names the side the value came from (issue #148, PR #166 review round 2).
+            value = side[metric]
+            sections[name] = {"metric": metric, "criterion": criterion, "measured": value, "in_the_gate": True,
+                              "interval_read_as": "no interval: the value is not a rate the sampling bound can be "
+                                                   "computed on",
+                              "read_as": ("the value the record put is under the bound the run named"
+                                          if value <= criterion else "the value the record put is over the bound"),
+                              "side_read_from": side_named}
+            continue
+        d = decision_fields(side, criterion)
         if not d:
             sections[name] = {"read_as": "no count the interval can be computed on", "in_the_gate": True,
-                              "rate_key": key, "criterion": crit.get(key)}
+                              "metric": metric, "criterion": criterion, "side_read_from": side_named}
             continue
-        sections[name] = {"rate_key": key, "n": d.get("n"), "criterion": d.get("criterion"),
+        sections[name] = {"metric": metric, "n": d.get("n"), "criterion": d.get("criterion"),
                           "interval_95": d.get("interval_95"), "in_the_gate": True,
                           "pass_at_point": d.get("pass_at_point"),
                           "pass_at_conservative_end": d.get("pass_at_conservative_end"),
+                          "side_read_from": side_named,
                           "read_as": ("the pass holds at the conservative end of the interval"
                                       if d.get("pass_decided")
                                       else "the point estimate alone is not read as a decided pass")}
 
     in_gate = [s for s in sections.values() if s.get("in_the_gate")]
-    missing = sorted(k for k in crit if k not in {s.get("rate_key") for s in in_gate})
-    # A criterion the run wrote no section for cannot be certified, so the gate does not read the run as having
-    # passed it (PR #166 review round 1).
-    passed = bool(in_gate) and not missing and all(s.get("read_as", "").startswith("the pass holds")
-                                                   for s in in_gate)
-    return {"read_as": ("every criterion the run named has a section that passed at the conservative end" if passed
+    missing = sorted(k for k in crit if k not in {s.get("metric") for s in in_gate})
+    holds = all(s.get("read_as", "").startswith(("the pass holds", "the value the record put is under"))
+                for s in in_gate)
+    passed = bool(in_gate) and not missing and holds and arm_check["matched"]
+    return {"read_as": ("every criterion the run named has a section that the gate read as holding" if passed
                         else "a criterion did not"),
-            "criteria_named": dict(crit),
-            "criteria_with_no_section_written": missing,
-            "sections": sections, "passed": passed,
-            "could_not_read": bool(missing) or not in_gate}
+            "criteria_named": dict(crit), "criteria_with_no_section_written": missing,
+            "arm_check": arm_check, "sections": sections, "passed": passed,
+            "could_not_read": bool(missing) or not arm_check["matched"] or not in_gate}
 
 
 def large_audit(run_dir: Path, manifest: dict) -> dict[str, Any]:
@@ -195,51 +241,65 @@ def build_card(run_dir: Path, manifest: dict, arm: str | None = None) -> tuple[s
 
 
 def hub_publish(repo: str, files: list[Path], *, public: bool, api: Any | None = None) -> dict[str, Any]:
-    """The upload, and what the hub answered about it (issue #148, PR #166 review round 1).
+    """The upload, and what the hub answered about it (issue #148, PR #166 review round 2).
 
-    The visibility is asked for as private unless the flag named it public, and the repo's own visibility is
-    read back from the hub: a repo that already exists was not created by this call, so the record names whose
-    value it holds. The commit is what the hub answered with, not a value this run assumed. A call that reached
-    nothing names the upload as failed, because a file the hub did not take cannot be recorded as content that
-    is there.
+    The visibility is asked for as private unless the flag named it public, and the repo's own visibility is read
+    back from the hub before the first file goes up. A repo that already exists is not made private by a call that
+    asked for private, so a mismatch is refused before anything is put where a reader can see it.
+
+    The commit is what the hub answered with, not a value this run assumed. Uploads are separate commits, so a
+    call that failed on a later file cannot take back the files the hub already took: the record keeps the files
+    the hub answered for, and names the rest as not written.
     """
     try:
         import huggingface_hub
     except ImportError:
         return {"failed": True, "reason": "the environment has no hub library, so the upload could not be run",
-                "hub_answered": None}
+                "files_taken": []}
     if api is None:
         api = huggingface_hub.HfApi()
 
     private = not public
+    asked = "public" if public else "private"
     try:
-        repo_info = api.create_repo(repo, exist_ok=True, private=private)
+        created = api.create_repo(repo, exist_ok=True, private=private)
         info = api.repo_info(repo)
-        answered = getattr(info, "private", None)
-        taken = []
-        commit = None
-        for path in files:
-            result = api.upload_file(path_or_fileobj=str(path), path_in_repo=path.name, repo_id=repo)
-            commit = getattr(result, "oid", None) or commit
-            # The record names the file as taken only when the hub answered that it took it (issue #150,
-            # PR #166 review round 1).
-            got = getattr(result, "took", path.name)
-            if got:
-                taken.append(got)
     except (AttributeError, OSError, ValueError, RuntimeError) as error:
         return {"failed": True, "reason": f"the hub answered nothing to this call ({type(error).__name__})",
-                "hub_answered": None, "files_taken": []}
+                "files_taken": []}
 
-    return {"failed": False, "commit": commit,
-            "commit_from": ("the commit the hub answered with" if commit else
-                            "the hub took the files but answered no commit"),
+    answered = getattr(info, "private", None)
+    seen = "public" if answered is False else "private" if answered is True else None
+    if answered != private:
+        return {"refused": True,
+                "reason": f"the hub holds the repo as {seen} while this call asked for {asked}, so nothing was "
+                          "uploaded",
+                "visibility_asked": asked, "visibility_read_from_the_hub": seen, "same_visibility": False,
+                "files_taken": []}
+
+    taken, commit = [], None
+    for path in files:
+        try:
+            result = api.upload_file(path_or_fileobj=str(path), path_in_repo=path.name, repo_id=repo)
+        except (AttributeError, OSError, ValueError, RuntimeError) as error:
+            return {"failed": True,
+                    "reason": f"the hub answered nothing to this call ({type(error).__name__})",
+                    "files_taken": taken, "commit": commit,
+                    "commit_from": ("the commit the hub answered for the files it took before this one" if commit
+                                    else "the hub answered no commit"),
+                    "visibility_asked": asked, "visibility_read_from_the_hub": seen, "same_visibility": True,
+                    "repo_created_by_this_call": bool(getattr(created, "created", False))}
+        entry = getattr(result, "took", path.name)
+        if entry:
+            taken.append(entry)
+        commit = getattr(result, "oid", None) or commit
+
+    return {"failed": False, "refused": False, "commit": commit,
+            "commit_from": ("the commit the hub answered with" if commit
+                            else "the hub took the files but answered no commit"),
             "commit_unverified": commit is None,
-            "visibility_asked": ("public" if public else "private"),
-            "visibility_read_from_the_hub": ("public" if answered is False else
-                                             "private" if answered is True else None),
-            "same_visibility": answered == private,
-            "repo_created_by_this_call": bool(getattr(repo_info, "created", False)) or
-            (getattr(repo_info, "id", None) is not None and not getattr(repo_info, "files", None)),
+            "visibility_asked": asked, "visibility_read_from_the_hub": seen, "same_visibility": True,
+            "repo_created_by_this_call": bool(getattr(created, "created", False)),
             "files_taken": taken}
 
 
@@ -261,17 +321,21 @@ def upload(run_dir: Path, repo: str, *, public: bool, manifest: dict,
     files = sorted(p for p in (run_dir / "artifacts").iterdir() if p.is_file())
     handed = [out, *files]
     result = hub(repo, handed, public=public)
-
     hashes = {p.name: hash_file(p) for p in handed}
-    out_record = {"refused": False, "repo": repo, "listing_read": (existing is not None),
+    out_record = {"repo": repo, "listing_read": (existing is not None),
                   "files_written_by_this_call": sorted(p.name for p in handed),
                   "sha256": hashes, "card_written_to": str(out), "license": license}
+    if result.get("refused"):
+        # The card was written on disk, but the hub's repo is not the repo this call asked for, so the record
+        # names the call as refused before anything reached it (issue #148, PR #166 review round 2).
+        return {**out_record, "refused": True, "hub": result, "read_as": result["reason"], "uploaded": []}
     if result.get("failed"):
-        # The call wrote the card on disk, but the hub took nothing, so the record names what reached the repo
-        # as the hub's answer rather than as content this run put there (issue #150, #154).
-        return {**out_record, "hub": result, "read_as": result["reason"], "uploaded": []}
+        # The files the hub already took are separate commits and cannot be taken back, so the record keeps them
+        # as content that reached the repo and names the rest as not written (issue #150).
+        return {**out_record, "refused": False, "hub": result, "read_as": result["reason"],
+                "uploaded": sorted(result.get("files_taken") or [])}
     uploaded = sorted(result.get("files_taken") or [])
-    return {**out_record, "hub": result, "uploaded": uploaded,
+    return {**out_record, "refused": False, "hub": result, "uploaded": uploaded,
             "read_as": ("the hub took the files this call wrote" if uploaded == sorted(hashes)
                         else "the hub took fewer files than this call handed over")}
 
