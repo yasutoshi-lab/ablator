@@ -85,31 +85,43 @@ def available_ram_bytes() -> int:
         return 0
 
 
-def cache_dir(source: str | Path) -> Path | None:
+def cache_dir(source: str | Path, revision: str | None = None) -> Path | None:
     """The snapshot a repository id resolves to in the cache this environment reads (issue #125).
 
     A repository id is not a directory on disk, so the size cannot be read from the path the caller named. The
     cache is named by `HF_HUB_CACHE` or `HF_HOME`; a run that reads a model through an id still reads the same
     shards the cache holds. When nothing is cached, the size is not called known.
+
+    A repository can hold several revisions in the cache. The loader resolves the ref, so the ref is what the run
+    reads the size from; sorting the snapshot names would pick a hash that another revision happens to sort first
+    and could size the candidates from weights the run did not load (issue #125, PR #127 review round 2). A ref
+    that names a snapshot the cache no longer holds is not called a resolved revision.
     """
     path = Path(source)
     if path.is_dir():
         return path
     env = os.environ.get("HF_HUB_CACHE") or (Path(os.environ.get("HF_HOME", "~/.cache/huggingface")).expanduser() / "hub")
     root = Path(env).expanduser() / f"models--{str(source).replace('/', '--')}"
+    ref = root / "refs" / (revision or "main")
+    if ref.is_file():
+        named = ref.read_text(encoding="utf-8").strip()
+        snap = root / "snapshots" / named
+        if snap.is_dir():
+            return snap
     snaps = sorted((root / "snapshots").glob("*")) if (root / "snapshots").is_dir() else []
     return snaps[0] if snaps else None
 
 
-def weights_bytes(source: str | Path) -> tuple[int | None, str]:
+def weights_bytes(source: str | Path, revision: str | None = None) -> tuple[int | None, str]:
     """The weight size on disk, or an estimate when nothing is on disk.
 
     A safetensors index names the size of each shard, so the sum is the size the load reads. When the model is a
-    remote id nothing is on disk, so the size is estimated from the parameter count and bf16's 2 bytes, and the
-    record says which of the two the number came from. An estimate is not a measurement: a candidate decided on it
-    is a candidate the tuner weighed against a number the environment did not confirm.
+    remote id nothing is on disk, so the size is read from the cache the loader resolves to, and when the cache
+    holds nothing the size is estimated from the parameter count and bf16's 2 bytes. The record says which of the
+    three the number came from: an estimate is not a measurement, so a candidate decided on it is a candidate the
+    tuner weighed against a number the environment did not confirm (issue #125).
     """
-    path = cache_dir(source) or Path(source)
+    path = cache_dir(source, revision) or Path(source)
     index = path / "model.safetensors.index.json"
     if path.is_dir() and index.is_file():
         try:

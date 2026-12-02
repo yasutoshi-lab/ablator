@@ -375,6 +375,26 @@ def test_a_repository_id_resolves_to_the_cache_the_run_reads(tmp_path, monkeypat
     (hub / "model.safetensors.index.json").write_text('{"metadata": {"total_size": 8000}}', encoding="utf-8")
     monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hub"))
     assert backend.weights_bytes("Qwen/Qwen3-4B-Instruct-2507") == (8000, "measured from the shard index")
+
+    # A cache that holds several revisions is read through the ref the loader resolves, not through a hash that
+    # sorts first (issue #125, PR #127 review round 2).
+    hub = tmp_path / "multi" / "models--Qwen--Qwen3-4B-Instruct-2507"
+    (hub / "snapshots" / "aaa").mkdir(parents=True)
+    (hub / "snapshots" / "zzz").mkdir(parents=True)
+    (hub / "refs").mkdir(parents=True)
+    (hub / "refs" / "main").write_text("zzz\n", encoding="utf-8")
+    (hub / "snapshots" / "aaa" / "model.safetensors.index.json").write_text(
+        '{"metadata": {"total_size": 100}}', encoding="utf-8")
+    (hub / "snapshots" / "zzz" / "model.safetensors.index.json").write_text(
+        '{"metadata": {"total_size": 200}}', encoding="utf-8")
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "multi"))
+    assert backend.cache_dir("Qwen/Qwen3-4B-Instruct-2507") == hub / "snapshots" / "zzz"
+    (hub / "refs" / "other").write_text("aaa\n", encoding="utf-8")
+    assert backend.cache_dir("Qwen/Qwen3-4B-Instruct-2507", "other") == hub / "snapshots" / "aaa"
+    # A ref that names a snapshot the cache no longer holds is not called a resolved revision.
+    assert backend.cache_dir("Qwen/Qwen3-4B-Instruct-2507", "missing") == hub / "snapshots" / "aaa"
+    assert backend.weights_bytes("Qwen/Qwen3-4B-Instruct-2507", "missing") == (100,
+                                                                             "measured from the shard index")
     # A model id with nothing cached is not called a size the run read.
     monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "empty"))
     size, source = backend.weights_bytes("Qwen/Qwen3-4B-Instruct-2507")
