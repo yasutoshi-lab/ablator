@@ -31,11 +31,17 @@ CALL_FIELDS = ("model", "data_root", "device", "suite")
 MANDATORY = ("model",)
 
 # The names the record puts for values a step's flag carries. A record names the generation budget, not the flag
-# that asked for it, so the two are read as the same condition only through this mapping.
-ALIASES = {"max_new_tokens": "generation_budget", "asr_judge_model": "asr_judge"}
+# that asked for it, so the two are read as the same condition only through this mapping. The extract step names
+# the rank it was asked for as `rank_requested` and the rank it read as `rank_used`, so `rank` is read from the
+# first (issue #150, PR #161 review round 5).
+ALIASES = {("extract", "rank"): "rank_requested",
+           ("edit", "rank"): "rank",
+           ("eval", "asr_judge_model"): "asr_judge",
+           ("*", "max_new_tokens"): "generation_budget"}
 
-# The blocks a condition value can be read from, apart from the step's own event.
-BLOCKS = ("contrast_set", "provenance", "edit")
+# A step reads a name from its own record. A name another step put is not this step's condition, so the extract
+# step does not read the edit search's chosen rank (issue #150, PR #161 review round 5).
+BLOCK_FOR_STEP = {"provenance": "provenance", "extract": "contrast_set", "edit": "edit"}
 
 UNSET = object()
 
@@ -83,8 +89,11 @@ def read_field(manifest: dict[str, Any], step: str, field: str) -> tuple[Any, st
     `kind` is `input` when the field is a value a call can be given again, and `measurement` when the record put
     what the run read. A chosen rank and a list of trials are not counts the next call can be given (issue #150,
     PR #161 review round 3).
+
+    The value is read from the step's own event, then from the block that belongs to that step. A name another
+    step put is not read here, so the extraction record keeps its own rank (issue #150, PR #161 review round 5).
     """
-    key = ALIASES.get(field, field)
+    key = ALIASES.get((step, field), ALIASES.get(("*", field), field))
     details = last_event(manifest, step)
     if key in details:
         # A name the event put is what the run read. A name the event put that is not a value a call can be given
@@ -97,7 +106,8 @@ def read_field(manifest: dict[str, Any], step: str, field: str) -> tuple[Any, st
             return value.get("named_by_the_run"), f"the {step} event", kind
         return value, f"the {step} event", kind
     kind = "measurement" if key in MEASURED_NAMES else ("input" if field in INPUTS.get(step, set()) else "other")
-    for block in BLOCKS:
+    block = BLOCK_FOR_STEP.get(step)
+    if block:
         node = manifest.get(block)
         if isinstance(node, dict) and key in node:
             return node[key], f"the {block} block", kind

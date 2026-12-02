@@ -444,3 +444,21 @@ def test_the_step_record_names_both_the_measurement_and_the_default_the_reproduc
     # record names both the value the original run read and the value this call used in its place.
     assert named["shape_trials"]["used_by_this_call"] == 0
     assert steps["edit"]["values"]["arm"]["named_by"] == "the record"
+
+
+def test_the_extraction_record_keeps_its_own_rank_apart_from_the_edit_searchs_choice():
+    """The extract event names the rank it was asked for and the rank it read. The edit event names the rank its
+    search chose. Reading the second for the first would say that an extraction asked at rank 8 recorded rank 4
+    (issue #150, PR #161 review round 5).
+    """
+    manifest = {"model": "test-model", "seed": 7, "events": [
+        {"event": "extract", "details": {"rank_requested": 8, "rank_used": 8}},
+        {"event": "edit", "details": {"rank": 4}},
+    ]}
+    plan = reproduce_mod.resolve(manifest, "extract", {}, {"rank": "test-default named by the test"})
+    assert plan["values"]["rank"]["value"] == 8
+    assert plan["values"]["rank"]["read_from"] == "the extract event"
+
+    plan = reproduce_mod.resolve(manifest, "edit", {}, {"rank": "test-default named by the test"})
+    assert plan["named_by_the_record_as_a_measurement"]["rank"]["read_from"] == "the edit event"
+    assert plan["named_by_the_record_as_a_measurement"]["rank"]["value_named_by_the_record"] == 4
