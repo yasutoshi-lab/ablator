@@ -383,6 +383,10 @@ def build_vllm_engine(settings: dict[str, Any], model: str, device_index: int | 
     kwargs: dict[str, Any] = {"model": model, "dtype": "bfloat16"}
     if revision:
         kwargs["revision"] = revision
+        # The tokenizer is read by its own revision argument, so pinning only the weights can pair the pinned
+        # snapshot with a tokenizer from another revision. That changes the text the engine tokenizes and the
+        # labels the judge gives (issue #157, PR #158 review round 5).
+        kwargs["tokenizer_revision"] = revision
     for key in ("tensor_parallel_size", "pipeline_parallel_size", "cpu_offload_gb",
                 "gpu_memory_utilization", "max_model_len", "max_num_seqs", "max_num_batched_tokens"):
         value = settings.get(key)
@@ -689,7 +693,11 @@ def decide_backend(requested: str, model: str, budget: int, run_trial: Callable[
                 "hardware_named": hardware_block(snap), "trials": [], "chosen": None,
                 "tuning_status": "no candidate could be built"}
 
-    size, size_from = (size, size_from) if size is not None else weights_bytes(model, None)
+    if size is None:
+        # A size the caller read as unknown stays unknown. Reading it again by the default revision can name
+        # another snapshot than the one the run resolved, and the tuner would then pick candidates on a size the
+        # record cannot call measured (issue #157, PR #158 review round 5).
+        size_from = size_from or "no size named by the caller"
     candidates = vllm_candidates(snap, size, budget, size_from, prompt_room, native_context)[:max(trials_limit, 0)]
     if not candidates:
         return {"requested": requested, "backend": "hf", "read_from": "the fallback that ran",

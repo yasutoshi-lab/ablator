@@ -523,3 +523,67 @@ def test_the_child_names_the_revision_the_parent_gave_it(monkeypatch):
     # not resolve.
     backend.run_labels_child("judge-b", {"max_model_len": 2048}, ["p"])
     assert "--revision" not in " ".join(seen["cmd"])
+
+
+def test_the_engine_is_pinned_to_the_revision_the_run_resolved(monkeypatch):
+    """A pinned weight snapshot and an unpinned tokenizer can come from different revisions (issue #157, PR #158
+    review round 5). The tokenizer decides the text the judge reads, so the engine is given both.
+
+    No engine is built and no weights are read: vLLM is answered with a fake the test built, so the suite stays
+    inside the five-minute rule.
+    """
+    import sys
+    from types import ModuleType
+
+    from ablator import backend
+
+    captured = {}
+
+    class FakeLLM:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    fake = ModuleType("vllm")
+    fake.LLM = FakeLLM
+    monkeypatch.setitem(sys.modules, "vllm", fake)
+
+    backend.build_vllm_engine({"max_model_len": 2048}, "judge-a", device_index=0, revision="c0ffee")
+    assert captured.get("revision") == "c0ffee" and captured.get("tokenizer_revision") == "c0ffee"
+
+    # Without a resolved revision, nothing is pinned. The engine reads by the name it was given, and the record
+    # cannot claim a revision it did not read.
+    captured.clear()
+    backend.build_vllm_engine({"max_model_len": 2048}, "judge-b", device_index=0)
+    assert "revision" not in captured and "tokenizer_revision" not in captured
+
+
+def test_an_unknown_size_is_not_read_again_by_the_default_revision(monkeypatch):
+    """The tuner weighs the size the caller named, or nothing (issue #157, PR #158 review round 5).
+
+    A size read from another snapshot is not the size the run resolved. Reading it again by the default revision
+    would let the tuner pick candidates on a number the record cannot call measured. No hardware is weighed here:
+    the size lookup is answered by a fake the test built, and the suite reads no weights.
+    """
+    from ablator import backend
+
+    reads = []
+    monkeypatch.setattr(backend, "vllm_available", lambda: True)
+    monkeypatch.setattr(backend, "hardware_block", lambda snap: {})
+    monkeypatch.setattr(backend, "weights_bytes",
+                        lambda model, revision=None: reads.append(revision) or (None, "the size the test names"))
+
+    decision = backend.decide_backend(
+        "auto", "judge-a", 8, lambda settings: {"status": "measured", "tokens_per_s": 1.0},
+        prompt_room=8, native_context=2048, size=None,
+        size_from="the snapshot the revision c0ffee resolves to", trials_limit=1)
+    # Nothing was read a second time, and the unknown size stays unknown on the record.
+    assert reads == []
+    assert decision.get("weight_size") is None
+    assert decision["weight_size_from"] == "the snapshot the revision c0ffee resolves to"
+
+    # A size the caller did name is weighed as it was named, from the snapshot the run resolved.
+    reads.clear()
+    decision = backend.decide_backend(
+        "auto", "judge-a", 8, lambda settings: {"status": "measured", "tokens_per_s": 1.0},
+        prompt_room=8, native_context=2048, size=8 * 2**30, size_from="the cache the run resolved", trials_limit=1)
+    assert reads == [] and decision.get("weight_size") == 8 * 2**30

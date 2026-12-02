@@ -1597,13 +1597,17 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # the run resolves to and the candidate asks for the smaller of the two (issue #125, PR #127 review
         # round 13).
         native_context, native_from = backend.supported_context(args.asr_judge_model, judge_rev)
+        # The size the tuner weighs is read from the snapshot the run resolved, not from the default branch
+        # again. A size read by another revision is named as unknown here instead of being re-read (issue #157,
+        # PR #158 review round 5).
+        judge_size = backend.weights_bytes(args.asr_judge_model, judge_rev)
         decision = backend.decide_backend(args.backend, args.asr_judge_model, backend.JUDGE_ANSWER_TOKENS,
                                           run_trial, prompt_room=backend.JUDGE_PROMPT_ROOM,
                                           native_context=native_context,
 
                                           trials_limit=args.tune_trials, warmup=args.tune_warmup,
                                           logical_card=device_index_of(args.device),
-                                          size=backend.weights_bytes(args.asr_judge_model, judge_rev)[0])
+                                          size=judge_size[0], size_from=judge_size[1])
         chosen = decision.get("chosen")
         # The counter belongs to the path that measured, not to the branch that built the engine: a run that fell
         # back to HF measured no prompt length, so the record cannot claim a counting behaviour for it (issue
