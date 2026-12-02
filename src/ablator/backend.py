@@ -194,6 +194,11 @@ def estimate_params(config: dict) -> int | None:
 
 CONCURRENCY_STEPS = (1, 2, 4, 8, 16, 32, 64, 128)
 PROMPT_ROOM = 1024
+# The room a judge prompt needs: the request, the response the judge reads (the rule caps it at 1,500 chars),
+# and the instruction the judge is asked with. An answer of eight tokens does not make the prompt eight tokens,
+# so the context limit has to be sized for the input the judge is handed, not for its answer (issue #125, PR
+# #127 review round 12).
+JUDGE_PROMPT_ROOM = 2048
 RAM_RESERVE = 2 * GIB
 
 
@@ -240,7 +245,8 @@ def split_plan(snapshot: dict[str, Any], model_bytes: int, ram_reserve_bytes: in
 
 
 def vllm_candidates(snapshot: dict[str, Any], model_bytes: int | None, budget: int,
-                    size_from: str = "named by the caller", steps: tuple[int, ...] = CONCURRENCY_STEPS) -> list[dict[str, Any]]:
+                    size_from: str = "named by the caller", prompt_room: int = PROMPT_ROOM,
+                    steps: tuple[int, ...] = CONCURRENCY_STEPS) -> list[dict[str, Any]]:
     """The settings the tuner can weigh, built from what the environment has rather than from a fixed default.
 
     The concurrency is stepped the way the batch search does it (issue #124): a candidate is a pair the run can
@@ -254,8 +260,9 @@ def vllm_candidates(snapshot: dict[str, Any], model_bytes: int | None, budget: i
     for step in steps:
         utilization = round(min(0.95, 0.80 + (max(plan["capacity_bytes"] - model_bytes, 0) / model_bytes) * 0.15), 2)
         out.append({**plan, "max_num_seqs": step,
-                    "max_num_batched_tokens": step * (budget + PROMPT_ROOM),
-                    "max_model_len": budget + PROMPT_ROOM,
+                    "answer_budget": int(budget), "prompt_room": int(prompt_room),
+                    "max_num_batched_tokens": step * (budget + prompt_room),
+                    "max_model_len": budget + prompt_room,
                     "gpu_memory_utilization": utilization,
                     "cpu_offload_gb": round(plan["offload_bytes"] / GIB, 2),
                     "weight_size": int(model_bytes), "weight_size_from": size_from})
@@ -590,7 +597,7 @@ def tune(candidates: list[dict[str, Any]], run_trial: Callable[[dict], dict]) ->
 def decide_backend(requested: str, model: str, budget: int, run_trial: Callable[[dict], dict],
                    snapshot: dict[str, Any] | None = None, size: int | None = None,
                    size_from: str | None = None, trials_limit: int = 6, warmup: int = 1,
-                   logical_card: int | None = None) -> dict[str, Any]:
+                   logical_card: int | None = None, prompt_room: int = PROMPT_ROOM) -> dict[str, Any]:
     """The backend this call reads through, and what the tuner weighed to pick it (issue #125).
 
     `auto` is a request to measure, not a name for a backend: the run runs each candidate the environment can
@@ -613,7 +620,7 @@ def decide_backend(requested: str, model: str, budget: int, run_trial: Callable[
                 "tuning_status": "no candidate could be built"}
 
     size, size_from = (size, size_from) if size is not None else weights_bytes(model, None)
-    candidates = vllm_candidates(snap, size, budget, size_from)[:max(trials_limit, 0)]
+    candidates = vllm_candidates(snap, size, budget, size_from, prompt_room)[:max(trials_limit, 0)]
     if not candidates:
         return {"requested": requested, "backend": "hf", "read_from": "the fallback that ran",
                 "fallback_reason": f"no candidate could be built from a model size named {size_from}",
@@ -634,6 +641,8 @@ def decide_backend(requested: str, model: str, budget: int, run_trial: Callable[
     decision["weight_size_from"] = size_from
     decision["hardware_named"] = hardware_block(snap)
     decision["card_named_by_the_flag"] = logical_card
+    decision["answer_budget"] = budget
+    decision["prompt_room"] = prompt_room
     decision["read_from"] = "the tuner's measured trials" if decision["chosen"] else None
     if not decision["chosen"]:
         decision["backend"] = "hf"

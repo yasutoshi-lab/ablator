@@ -710,3 +710,18 @@ def test_the_judge_is_tuned_on_the_budget_the_judge_generates_at():
     # adopted on it is not a candidate weighed for the labels.
     assert backend.sampling_for(256).max_tokens == 256
     assert backend.sampling_for(backend.JUDGE_ANSWER_TOKENS).max_tokens == backend.judge_sampling().max_tokens
+
+
+def test_the_judge_prompt_room_is_named_apart_from_its_answer_budget():
+    s = snap([(48 * GIB, 49 * GIB)])
+    judge = backend.vllm_candidates(s, 8 * GIB, backend.JUDGE_ANSWER_TOKENS, "named",
+                                    prompt_room=backend.JUDGE_PROMPT_ROOM, steps=(8,))
+    # A judge prompt carries the request and the response it labels, so the answer length is not the context the
+    # engine needs. A candidate sized for an eight-token prompt rejects a longer input at labeling time (issue
+    # #125, PR #127 review round 12).
+    assert judge[0]["answer_budget"] == 8 and judge[0]["prompt_room"] == 2048
+    assert judge[0]["max_model_len"] == 2056 and judge[0]["max_num_batched_tokens"] == 8 * 2056
+
+    generation = backend.vllm_candidates(s, 8 * GIB, 256, "named", steps=(8,))
+    assert generation[0]["max_model_len"] == 256 + backend.PROMPT_ROOM
+    assert generation[0]["prompt_room"] == backend.PROMPT_ROOM

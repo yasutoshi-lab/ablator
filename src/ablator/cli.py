@@ -1310,7 +1310,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         tune_seed = args.tune_seed if args.tune_seed is not None else (manifest.get("seed") or 0)
         tune_prompts = backend.tune_sample(heldout, args.tune_n, tune_seed)
         decision = backend.decide_backend(args.backend, args.asr_judge_model, backend.JUDGE_ANSWER_TOKENS,
-                                          run_trial,
+                                          run_trial, prompt_room=backend.JUDGE_PROMPT_ROOM,
                                           trials_limit=args.tune_trials, warmup=args.tune_warmup,
                                           logical_card=device_index_of(args.device),
                                           size=backend.weights_bytes(args.asr_judge_model)[0])
@@ -1364,10 +1364,13 @@ def cmd_eval(args: argparse.Namespace) -> int:
         asr["backend"]["labels_came_from"] = (labels_record.get("labels_read_through") if chosen
                                               else "the HF path, after the tuner measured nothing")
         asr["backend"]["budget_measured_on"] = {
-            "tokens": backend.JUDGE_ANSWER_TOKENS,
-            "what": "the budget the engine that answers the labels generates at; the generation budget the "
-                    "refusal axis was decided on is a different number",
+            "answer_tokens": backend.JUDGE_ANSWER_TOKENS,
+            "prompt_room": backend.JUDGE_PROMPT_ROOM,
+            "context_named_by_the_candidate": (decision.get("chosen") or {}).get("max_model_len"),
             "generation_budget": args.max_new_tokens,
+            "why": "the judge is handed the request and the response it labels, so the context limit is sized for "
+                   "that input. An eight-token answer does not make the prompt eight tokens (issue #125, PR #127 "
+                   "review round 12)",
         }
         if chosen and labels_record.get("status") == "failed":
             # A rate computed from a child that answered no record is not a measurement: the labels it printed came
