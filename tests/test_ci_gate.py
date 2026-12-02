@@ -1,4 +1,4 @@
-"""The CI gate for the 1 分 rule (issue #94).
+"""The CI gate for the 5 分 rule (issue #94, limit raised from 1 分 in issue #128).
 
 The rule is read on the suite as a whole, so what CI decides is the wall time the documented entry point takes under
 the parallel default read from pytest's config. A job that runs only the fast tests, or that carries its own worker
@@ -14,7 +14,7 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = PROJECT_ROOT / ".github" / "workflows" / "tests.yml"
-RULE_SECONDS = 60
+RULE_SECONDS = 300
 
 
 def _text() -> str:
@@ -43,7 +43,9 @@ def test_ci_runs_the_documented_entry_point_without_its_own_worker_count():
 
 def test_ci_gates_the_suite_as_a_whole_and_keeps_the_two_decisions_apart():
     text = _text()
-    assert str(RULE_SECONDS) in text
+    # The job has to decide on the same number this file names, not merely carry it somewhere in its text: a gate
+    # left at the old limit fails runs the rule now accepts (issue #128).
+    assert re.search(r"^\s*RULE_SECONDS = (\d+)$", text, re.MULTILINE)[1] == str(RULE_SECONDS)
     # The suite's own result and the timing are separate decisions: a run that failed for a real reason is not read
     # as a rule breach, and a run that passed past the rule is (issue #94, issue #50). The status check has to come
     # first, because a job that decided the rule before running the suite would report a rule breach for a run that
@@ -53,8 +55,8 @@ def test_ci_gates_the_suite_as_a_whole_and_keeps_the_two_decisions_apart():
 
 
 def test_the_gate_measures_the_time_it_decides_on_at_subsecond_precision():
-    # A clock that reads whole seconds truncates both ends, so 60.5 s can show as 60 s and pass the rule it broke
-    # (issue #94, PR #122 review round 1).
+    # A clock that reads whole seconds truncates both ends, so 300.5 s can show as 300 s and pass the rule it
+    # broke (issue #94, PR #122 review round 1).
     text = _text()
     assert "time.monotonic()" in text
     assert "elapsed = time.monotonic() - start" in text
@@ -87,7 +89,7 @@ def test_the_fixture_names_the_rule_the_workers_run_under():
     # The fixture is where the suite's time is spent, so the doc has to say what decides it: each worker builds its
     # own model, and a session-scoped fixture is not shared across processes (issue #94).
     conftest = (PROJECT_ROOT / "tests" / "conftest.py").read_text(encoding="utf-8")
-    assert "one-minute rule" in conftest and "worker" in conftest
+    assert "five-minute rule" in conftest and "worker" in conftest
 
 
 def test_the_docs_name_the_clock_the_gate_reads():
@@ -102,4 +104,5 @@ def test_the_gate_and_the_docs_name_the_same_rule():
     # A developer reads the rule from the docs, so the number the job decides on has to be the number the docs name.
     # A gate that reads a different threshold decides a rule the docs never wrote (issue #94).
     assert str(RULE_SECONDS) in docs
+    assert "5 分以内" in docs and "1 分以内" not in docs
     assert "CI の test job" in docs
