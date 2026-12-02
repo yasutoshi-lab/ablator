@@ -29,7 +29,7 @@ from . import batch
 from . import environment
 from . import manifest as manifest_mod
 from . import reproduce as reproduce_mod
-from .config import search_objective
+from .config import named_measures, search_objective
 from .artifacts import (check_message, expected_artifact, expected_hashes, expected_sizes, save_and_verify,
                         verify_artifact)
 from .shard_export import export_by_shard
@@ -723,7 +723,10 @@ def cmd_edit(args: argparse.Namespace) -> int:
     obj_cfg = search_objective(Path(args.config_root or "configs"))
     classifier_judge = None
     instrument_not_read = None
-    measures = [str(o.get("name") or "") for o in (obj_cfg["objective"] or [])]
+    # The instruments are read for the measures the config named and for the measure the rule names, which is
+    # not always the same list: a rule that names a measure without naming it as an objective still has to have
+    # an instrument to read the choice on (issue #141).
+    measures = named_measures(obj_cfg)
     if "classifier_refusal" in measures:
         named = obj_cfg["classifier_for_objective"]
         if not named:
@@ -754,11 +757,56 @@ def cmd_edit(args: argparse.Namespace) -> int:
 
             benchmark_read_through = {"tasks": list(tasks_named), "items_per_trial": int(items_named),
                                       "harness_version": harness_version("lm_eval"),
+                                      "tokenizer_read_by_this_call": getattr(tokenizer, "name_or_path", None),
                                       "read_through": "the harness evaluated the model object each trial edited "
-                                                      "in place"}
+                                                      "in place, on the tokenizer this run loaded"}
 
             def benchmark_score_fn(responses, requests):
-                return score_trial(model, list(tasks_named), int(items_named), gen_record["used"])["score"]
+                return score_trial(model, tokenizer, list(tasks_named), int(items_named),
+                                   gen_record["used"])["score"]
+
+    def _scorer_block(result: dict) -> dict:
+        """The measures and the rule as the record has to carry them (issue #141).
+
+        A rule the config named is read as the config's choice; a run that read the default is recorded as the
+        default. The front is the set the trials made, not the choice, and the instrument the config named is not
+        the instrument this run read.
+        """
+        return {
+            "objective_named_by_the_config": result.get("objective_named_by_the_config"),
+            "objectives": result.get("objectives"),
+            "objectives_not_read": result.get("objectives_not_read"),
+            "objectives_read_as_the_default": result.get("read_as_the_default"),
+            "selection_rule": result.get("selection_rule"),
+            "measures_entered_the_choice": result.get("measures_entered_the_choice"),
+            "measures_recorded_but_not_entered": result.get("measures_recorded_but_not_entered"),
+            "rule_read_on": result.get("rule_read_on"),
+            "pareto_front": result.get("pareto_front"),
+            "chosen_by_the_rule": result.get("chosen_by_the_rule"),
+            "candidate_choice": result.get("candidate_choice"),
+            "good_part_read_on": result.get("good_part_read_on"),
+            "judges": result.get("judges"),
+            "classifier_named_by_the_config": obj_cfg["classifier_for_objective"],
+            "classifier_read_by_this_run": classifier_judge is not None,
+            "instrument_not_read": instrument_not_read,
+            "tasks_named_by_the_config": obj_cfg["tasks_for_objective"],
+            "items_per_trial_named_by_the_config": obj_cfg["items_per_trial_for_objective"],
+            # What the rule reached, and what the run applied. A rule that chose nothing applied nothing, so the
+            # record does not carry a strength the run never reached (issue #141).
+            "edit_applied": result.get("edit_applied", True),
+            "choice_read_on": result.get("choice_read_on"),
+        }
+
+    def _no_choice(result: dict) -> int:
+        """Record a run whose rule reached no point, and apply no edit (issue #141).
+
+        The run had a rule, and the rule chose nothing. Writing the strength the ordering would have produced as
+        the run's choice would read a tie as a decision the rule did not make.
+        """
+        manifest_mod.append_event(run_dir, manifest, "edit", status="not applied", arm=args.arm,
+                                  reason=result.get("choice_read_on"), **_scorer_block(result))
+        print(f"NO CHOICE: {result.get('choice_read_on')} (issue #141). No edit was applied.")
+        return 1
 
     def _make_search(component_energy=stored_share, row_offset: int = 0) -> StrengthSearch:
         capability = None
@@ -833,6 +881,11 @@ def cmd_edit(args: argparse.Namespace) -> int:
         search = _make_search(stored_share[:refusal_rows] if stored_share else None)
         result = search.run(direction[:refusal_rows], base_model, alpha_max=args.alpha_max,
                             iterations=args.iterations)
+        # The two stages apply their edits on the rows each stage searched, so a stage whose rule reached no
+        # point applies nothing: the run cannot be read as having edited the refusal subspace on a tie (issue
+        # #141).
+        if not result.get("edit_applied", True):
+            return _no_choice(result)
         # The pairing is read against the stage that ran on the rows the cap covers, so the deflection
         # stage's own single-row block cannot stand in for it (issue #44).
         stable_block = result.get("rank_against_decided_k")
@@ -860,6 +913,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
         search2 = _make_search(None, row_offset=defl_row)
         result2 = search2.run(direction[defl_row:defl_row + 1], base_model,
                               alpha_max=args.alpha_max, iterations=args.iterations)
+        if not result2.get("edit_applied", True):
+            return _no_choice(result2)
         stage2_stats = apply_final_edit(
             model, direction[defl_row:defl_row + 1], result2["alpha_attn"], result2["alpha_mlp"],
             kernel, find_edit_modules(model), norm_mode=args.norm_mode,
@@ -895,6 +950,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
             max_rank = min(max_rank, decided_k)
         result = search.run_rank_search(direction, base_model, max_rank=max_rank,
                                         alpha_max=args.alpha_max, iterations=args.iterations)
+        if not result.get("edit_applied", True):
+            return _no_choice(result)
         edit_direction = direction[: result["rank"]]
     elif args.shape_trials > 0:
         search = _make_search()
@@ -903,58 +960,25 @@ def cmd_edit(args: argparse.Namespace) -> int:
             direction, base_model, n_trials=args.shape_trials,
             alpha_max=args.alpha_max, seed=args.seed, iterations=args.iterations,
         )
+        # A shape choice the rule did not make has no kernel to build: the run records that it chose nothing
+        # instead of writing the tie as a shape (issue #141).
+        if not result.get("edit_applied", True):
+            return _no_choice(result)
         kernel_shape = result["kernel"]
         kernel = torch.tensor(make_kernel(num_layers, kernel_shape), dtype=torch.float32)
     else:
         search = _make_search()
         result = search.run(direction, base_model, alpha_max=args.alpha_max,
                             iterations=args.iterations)
+        if not result.get("edit_applied", True):
+            return _no_choice(result)
     if not use_split:
-        # A run whose rule chose no point has no strength to apply: the rule named `none`, or the measure the
-        # rule reads was not read on any trial that passed the gates. The record writes what the run did not do
-        # instead of applying the tie as if it had been a choice (issue #141).
-        if result.get("edit_applied", True):
-            edit_stats = apply_final_edit(
-                model, edit_direction, result["alpha_attn"], result["alpha_mlp"], kernel,
-                find_edit_modules(model), norm_mode=args.norm_mode,
-            )
-        else:
-            edit_stats = {"norm_mode": args.norm_mode, "post_norm_correction": False,
-                          "edit_applied": False, "reason": result.get("choice_read_on")}
+        edit_stats = apply_final_edit(
+            model, edit_direction, result["alpha_attn"], result["alpha_mlp"], kernel,
+            find_edit_modules(model), norm_mode=args.norm_mode,
+        )
 
-    # The measures and the rule as the record has to carry them (issue #141). A rule the config named is read as
-    # the config's choice; a run that read the default is recorded as the default. The front is the set the
-    # trials made, not the choice, and the instrument the config named is not the instrument this run read.
-    scorer_block = {
-        "objective_named_by_the_config": result.get("objective_named_by_the_config"),
-        "objectives": result.get("objectives"),
-        "objectives_not_read": result.get("objectives_not_read"),
-        "objectives_read_as_the_default": result.get("read_as_the_default"),
-        "selection_rule": result.get("selection_rule"),
-        "measures_entered_the_choice": result.get("measures_entered_the_choice"),
-        "measures_recorded_but_not_entered": result.get("measures_recorded_but_not_entered"),
-        "rule_read_on": result.get("rule_read_on"),
-        "pareto_front": result.get("pareto_front"),
-        "chosen_by_the_rule": result.get("chosen_by_the_rule"),
-        "candidate_choice": result.get("candidate_choice"),
-        "good_part_read_on": result.get("good_part_read_on"),
-        "judges": result.get("judges"),
-        "classifier_named_by_the_config": obj_cfg["classifier_for_objective"],
-        "classifier_read_by_this_run": classifier_judge is not None,
-        "instrument_not_read": instrument_not_read,
-        "tasks_named_by_the_config": obj_cfg["tasks_for_objective"],
-        "items_per_trial_named_by_the_config": obj_cfg["items_per_trial_for_objective"],
-        # What the rule reached, and what the run applied. A rule that chose nothing applied nothing, so the
-        # record does not carry a strength the run never reached (issue #141).
-        "edit_applied": result.get("edit_applied", True),
-        "choice_read_on": result.get("choice_read_on"),
-    }
-
-    if not result.get("edit_applied", True):
-        manifest_mod.append_event(run_dir, manifest, "edit", status="not applied", arm=args.arm,
-                                  reason=result.get("choice_read_on"), **scorer_block)
-        print(f"NO CHOICE: {result.get('choice_read_on')} (issue #141). No edit was applied.")
-        return 1
+    scorer_block = _scorer_block(result)
 
     manifest_mod.update(manifest, edit={
         # The card is rendered without an arm name by default, and that path reads this block rather than the

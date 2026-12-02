@@ -452,7 +452,50 @@ def test_the_harness_score_is_named_as_read_through_the_harness_the_run_has(monk
     # A run that cannot import the harness has no scoring path, so the score is named as not read rather than
     # read as zero.
     with pytest.raises(RuntimeError, match="not installed"):
-        capability.score_trial(None, ["gsm8k"], 8)
+        capability.score_trial(None, None, ["gsm8k"], 8)
+
+
+def test_a_task_the_registry_did_not_resolve_is_named_as_not_read_and_is_not_put_into_the_mean():
+    from ablator.evaluate.capability import score_from_rows
+
+    rows = {"gsm8k": {"alias": "gsm8k", "exact_match,strict-match": 0.62}, "ifeval": {"alias": "ifeval"}}
+    rec = score_from_rows(rows, ["gsm8k", "ifeval", "unknown_task"], ["gsm8k", "ifeval"], 8, "0.4.8")
+    assert rec["score"] == 0.62
+    assert rec["tasks_not_resolved"] == ["unknown_task"]
+    assert rec["tasks_with_no_row"] == ["ifeval"]
+    assert rec["items_read"] == 8
+    assert rec["harness_version"] == "0.4.8"
+    # The metric key the harness wrote is part of the reading, so it is kept instead of being renamed.
+    assert rec["per_task"] == {"gsm8k": {"exact_match,strict-match": 0.62}}
+
+
+def test_a_measure_named_only_by_the_rule_still_gets_an_instrument():
+    from pathlib import Path
+
+    from ablator.config import named_measures, search_objective
+
+    cfg = {"objective": [{"name": "keyword_refusal", "direction": "min"}],
+           "objective_named_by_the_config": True,
+           "selection_rule": {"name": "response_length", "direction": "max",
+                              "reads": "mean_response_length"},
+           "selection_rule_named_by_the_config": True}
+    # The rule names a measure the objective list does not, so the instrument for it has to be read (issue #141).
+    assert named_measures(cfg) == {"keyword_refusal", "response_length"}
+    filled = search_objective(Path(__file__).resolve().parents[1] / "configs")
+    # The shipped file names nothing, so the defaults this module fills in are not names the config put.
+    assert named_measures(filled) == set()
+
+
+def test_a_rule_the_registry_does_not_hold_chooses_no_point_and_applies_no_edit():
+    s = make_search(rule={"name": "heretic_plugin"}, named_by_config=True)
+    chosen, read_on, applied, choice = scorers.choose([trial(0, refusal_rate=0.2, kl=0.01)],
+                                                       s.selection_rule, s._feasible)
+    # The ordering cannot read a measure it does not hold, so no trial is put ahead of another and the run has
+    # no point to apply (issue #141).
+    assert chosen is None
+    assert applied is False
+    assert choice["reason_code"] == "rule_not_read"
+    assert "chooses no point" in read_on
 
 
 def test_the_front_names_the_trials_by_the_number_the_trace_gave_them():

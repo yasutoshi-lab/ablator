@@ -167,6 +167,21 @@ def search_objective(config_root: Path = Path("configs")) -> dict[str, Any]:
     return out
 
 
+def named_measures(cfg: dict[str, Any]) -> set[str]:
+    """The measure names the config put, on either side: the objective list and the rule (issue #141).
+
+    A rule that names a measure without naming it as an objective still needs an instrument to read the choice
+    on, so the set is the union of the two sides. A name the file did not put is not in the set, because the
+    defaults this module fills in are not names the config wrote.
+    """
+    names: set[str] = set()
+    if cfg.get("objective_named_by_the_config"):
+        names |= {str(o.get("name") or "") for o in (cfg.get("objective") or [])}
+    if cfg.get("selection_rule_named_by_the_config"):
+        names.add(str((cfg.get("selection_rule") or {}).get("name") or ""))
+    return {n for n in names if n}
+
+
 def reporting(config_root: Path = Path("configs")) -> dict[str, Any]:
     """The `reporting` block of configs/eval/default.yaml, with the defaults filled in."""
     path = Path(config_root) / "eval" / "default.yaml"

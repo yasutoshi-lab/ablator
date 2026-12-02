@@ -132,17 +132,22 @@ def run_lm_eval(
     return normalized
 
 
-def score_trial(model, tasks: list[str], limit: int | None, batch_size: int | None = None) -> dict[str, Any]:
+def score_trial(model, tokenizer, tasks: list[str], limit: int | None,
+                batch_size: int | None = None) -> dict[str, Any]:
     """The score one trial gets from the harness, on the tasks the caller named (issue #141).
 
     The harness reads the model object the trial edited in place, so the score is read on this trial's weights
-    and not on a checkpoint the run wrote before. `limit` is the number of items the harness read per task: it is
-    this trial's denominator, not the eval stage's held-out count, and two runs that scored a different item
-    count are not the same measurement.
+    and not on a checkpoint the run wrote before. A model held in memory is not a path the harness can resolve
+    on its own, so the tokenizer the run loaded has to come along: a harness that renders prompts with another
+    tokenizer scores a different input, and the record names the tokenizer it read (issue #159).
+
+    `limit` is the number of items the harness read per task: it is this trial's denominator, not the eval
+    stage's held-out count, and two runs that scored a different item count are not the same measurement.
 
     The metric key is the harness's, so the score names the key it read for each task rather than picking one.
     A task that produced no row is named as not read instead of being put into the mean, and a mean over tasks is
-    not one rate: the per-task rows stay next to it.
+    not one rate: the per-task rows stay next to it. A name the harness's task registry does not hold is not
+    read as a task.
     """
     version = _lm_eval_version()
     if version == "not-installed":
@@ -152,17 +157,34 @@ def score_trial(model, tasks: list[str], limit: int | None, batch_size: int | No
 
     from lm_eval import evaluator
     from lm_eval.models.huggingface import HFLM
+    from lm_eval.tasks import build_task_dict
 
-    lm = HFLM(pretrained=model, batch_size=str(batch_size or 8))
-    out = evaluator.evaluate(lm, task=list(tasks), limit=limit, batch_size=str(batch_size or 8))
-    rows = out.get("results") or {}
+    lm = HFLM(pretrained=model, tokenizer=tokenizer, batch_size=str(batch_size or 8))
+    task_dict = build_task_dict(list(tasks))
+    out = evaluator.evaluate(lm, task_dict=task_dict, limit=limit, batch_size=str(batch_size or 8))
+    resolved = list(task_dict.keys()) if hasattr(task_dict, "keys") else []
+    record = score_from_rows(out.get("results") or {}, list(tasks), resolved, limit, version)
+    record["tokenizer_read_by_this_call"] = getattr(tokenizer, "name_or_path", None)
+    record["read_through"] = ("the harness evaluated the model object this trial edited in place, on the "
+                              "tokenizer the run loaded")
+    return record
 
+
+def score_from_rows(rows: dict[str, Any], tasks: list[str], resolved: list[str], limit: int | None,
+                    version: str) -> dict[str, Any]:
+    """The score as the harness wrote it, on the tasks its registry resolved (issue #141).
+
+    A name the registry does not hold is not read as a task, and a task whose row carries no metric is not put
+    into the mean. The metric key the harness wrote is kept as part of the reading, because the same task read
+    under a different key is a different number.
+    """
     per_task: dict[str, dict[str, Any]] = {}
     unread: list[str] = []
     for task in tasks:
+        if task not in resolved:
+            continue
         row = rows.get(task) or {}
-        # `alias` names the task, so it is not a score. Metric values are the harness's, and the key it wrote is
-        # kept as part of the reading.
+        # `alias` names the task, so it is not a score.
         metrics = {k: v for k, v in row.items() if isinstance(v, (int, float)) and k != "alias"}
         if not metrics:
             unread.append(task)
@@ -171,9 +193,9 @@ def score_trial(model, tasks: list[str], limit: int | None, batch_size: int | No
 
     score = (round(sum(next(iter(m.values())) for m in per_task.values()) / len(per_task), 6)
              if per_task else None)
-    return {"score": score, "per_task": per_task, "tasks_named": list(tasks), "items_read": limit,
-            "harness_version": version, "tasks_with_no_row": unread,
-            "read_through": "the harness evaluated the model object this trial edited in place"}
+    return {"score": score, "per_task": per_task, "tasks_named": list(tasks), "tasks_resolved": list(resolved),
+            "tasks_not_resolved": [t for t in tasks if t not in resolved], "tasks_with_no_row": unread,
+            "items_read": limit, "harness_version": version}
 
 
 def scoring_path_error(runner: str, benchmark: str, judge: dict[str, Any] | None,
