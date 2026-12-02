@@ -503,3 +503,23 @@ def test_the_card_names_the_section_that_read_nothing(tmp_path):
     # A condition number is not the section's result. The card prints the reason it names, not the batch size as a
     # reading (issue #153, PR #155 review round 9).
     assert "generation_batch_size=8" not in card
+
+def test_a_block_under_an_unmeasured_section_is_named_as_a_file_not_a_reading(tmp_path):
+    run = tmp_path / "run"
+    manifest = manifest_mod.init_manifest(run, model="tiny", config="default")
+    manifest_mod.update(manifest, edit={"arm": "ours", "op": "removal"})
+    manifest.setdefault("events", []).append({"time": "2026-11-30T00:00:00+00:00", "event": "edit", "status": "ok",
+                                              "details": {"arm": "ours", "op": "removal"}})
+    reason = ("the load on the base side resolved `HeadlessModel` (the fake the test built), which has no output "
+              "head, so no logits were read and nothing was generated on this call")
+    eval_dir = run / "eval"
+    (eval_dir / "paired").mkdir(parents=True)
+    (eval_dir / "paired_metrics.json").write_text(json.dumps({"status": "unmeasured", "unmeasured_reason": reason},
+                                                             ensure_ascii=False), encoding="utf-8")
+    # The audit rows an earlier call saved, with its own metrics file. This call wrote neither.
+    (eval_dir / "paired" / "metrics.json").write_text(json.dumps({"collapse_rate": 0.5, "n": 4},
+                                                                  ensure_ascii=False), encoding="utf-8")
+    card = report.render_model_card(run, None, arm="ours")
+    assert "a file an earlier call wrote" in card and "unmeasured paired section" in card
+    # The numbers in the file are not printed as the section's result.
+    assert "collapse_rate" not in card

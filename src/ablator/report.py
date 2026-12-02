@@ -917,6 +917,19 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
     ]
     for key, payload in evals.items():
         if isinstance(payload, dict):
+            # A section record is read under the name its file carries, so `paired_metrics` is the record the
+            # reader looks at for the block written inside `eval/paired/` (issue #153, PR #155 review round 10).
+            parent = key.split(".")[0] if "." in key else None
+            parent_record = (evals.get(parent) or evals.get(f"{parent}_metrics") or {}) if parent else {}
+            if parent and parent_record.get("status") == "unmeasured":
+                # A block written under a section that read nothing is a file, not this record's reading. The card
+                # says which call wrote it, so a number there is not printed as the section's result (issue #153,
+                # PR #155 review round 10).
+                reason = (parent_record.get("unmeasured_reason")
+                          or "the record names no reason for the side it read nothing on")
+                lines.append(f"- **{key}**: a file an earlier call wrote, kept under an unmeasured {parent} "
+                             f"section ({reason})")
+                continue
             if payload.get("status") == "unmeasured":
                 # A section the record names unmeasured has no reading to print. The card prints that fact and the
                 # reason the record gave, so a condition number left in the record is not read as the section's
