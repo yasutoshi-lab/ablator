@@ -120,6 +120,111 @@ def same_base_as_recorded(loaded: dict, record: dict, provenance: dict) -> bool:
     return loaded.get("model") == base and loaded.get("resolved_revision") == recorded
 
 
+def max_memory_parts() -> tuple[dict[Any, Any] | None, dict[str, Any]]:
+    """The cap and the numbers it was read from, named apart (issue #154).
+
+    A `max_memory` entry is a weight budget. Activations are held outside it, so the number the record prints as
+    the cap is not the amount the run keeps for one pass. The env's request, the card's free memory read at the
+    moment of the load, and the headroom the request is reduced by are three numbers: a record that prints one of
+    them as `cap` loses which side of the memory it names (issue #154).
+
+    A CPU key is the env's request as it stands. Nothing is read from a card there, so the record names that
+    instead of naming a headroom the run did not measure.
+    """
+    parts: dict[str, Any] = {"named_by": "the environment (ABULATOR_MAX_MEMORY)", "per_device": {}}
+    if not os.environ.get("ABULATOR_MAX_MEMORY"):
+        return None, {"named_by": "the environment, which named no budget", "per_device": {}}
+    parsed: dict[Any, Any] = {}
+    for k, v in json.loads(os.environ["ABULATOR_MAX_MEMORY"]).items():
+        key = int(k) if str(k).isdigit() else k
+        entry: dict[str, Any] = {"requested_by_the_environment": v}
+        if isinstance(key, int) and torch.cuda.is_available():
+            # One reading for the card decides both the number the load passes and the number the record names.
+            # Reading the cap and the parts twice would put two numbers in one record for one card (issue #154).
+            free, total = torch.cuda.mem_get_info(key)
+            headroom = total // 20
+            entry["free_read_on_the_card"] = int(free)
+            entry["activation_headroom_read_from_the_card_total"] = int(headroom)
+            entry["weight_budget_used"] = int(min(_memory_bytes(v), max(free - headroom, 0)))
+        else:
+            entry["weight_budget_used"] = v
+            entry["activation_headroom_read_from_the_card_total"] = None
+        parts["per_device"][str(key)] = entry
+        parsed[key] = entry["weight_budget_used"]
+    return parsed, parts
+
+
+def shard_source_dir(source: Any, revision: str | None = None) -> tuple[Path | None, str]:
+    """The dir the load reads weight files from, and how the record knows it (issue #154, PR #156 review round 3).
+
+    A repo id is not a dir on disk, but the load resolves a snapshot in the Hub cache. The record names which side
+    it read: the dir the run named, the cache entry the run resolved, or nothing when no entry was there. A record
+    that names a file for a repo id it never resolved reads as a reading the run did not take.
+    """
+    path = Path(source)
+    if path.is_dir():
+        return path, "the dir the run named"
+    try:
+        import huggingface_hub
+
+        # The library resolves the cache location it uses (HF_HUB_CACHE, HF_HOME and the legacy setting), and the
+        # ref the run named to the snapshot the load read. A hand-built path in the default home dir can name a
+        # stale entry while the loader read another cache, and a branch or tag names several snapshots (issue #154,
+        # PR #156 review round 4). `local_files_only` keeps this a reading of what the run already has.
+        resolved = Path(huggingface_hub.snapshot_download(str(source), revision=revision, local_files_only=True))
+    except Exception as exc:  # noqa: BLE001 - a snapshot the cache cannot answer is a result to record
+        return None, (f"the run named a repo id ({source}), and the cache could not answer the snapshot the load "
+                      f"read ({type(exc).__name__}: {exc})")
+    return resolved, f"the cache entry the loader resolved for the repo id the run named ({resolved.name})"
+
+
+def largest_shard_file(source: Any, revision: str | None = None) -> dict[str, Any] | None:
+    """The largest single file the load reads (issue #154).
+
+    A shard file is not the unit the device map moves: the device map assigns modules, and a shard can carry tensors
+    for several modules. The size is read from the files the run resolved, not from the index's total, because the
+    total is spread over files (issue #154, PR #156 review round 2).
+    """
+    path, read_from = shard_source_dir(source, revision)
+    if path is None:
+        return None
+    # The files are the ones the loader selected, in the order the loader picks them: a single weight file first,
+    # then an index that names shards. A dir can hold both, and the record must name the file the load actually
+    # resolved to, not the one an unused index lists (issue #154, PR #156 review round 6). Both checkpoint formats
+    # the loader supports are read: safetensors and pytorch.
+    selected, selected_from = [], ""
+    for name, kind in (("model.safetensors", "single"), ("model.safetensors.index.json", "index"),
+                       ("pytorch_model.bin", "single"), ("pytorch_model.bin.index.json", "index")):
+        entry = path / name
+        if not entry.is_file():
+            continue
+        if kind == "single":
+            selected, selected_from = [entry], f"the single weight file the loader resolves to first ({name})"
+            break
+        try:
+            weight_map = json.loads(entry.read_text(encoding="utf-8")).get("weight_map") or {}
+        except (OSError, ValueError):
+            # An index the run cannot read is named as a reading that failed, not as a stop. The loader would have
+            # taken a single weight file before it, so an unreadable unused index must not end the run (issue #154,
+            # PR #156 review round 6).
+            continue
+        if weight_map:
+            selected = [path / n for n in sorted(set(weight_map.values()))]
+            selected_from = f"the index the run read ({name})"
+            break
+    if not selected:
+        return None
+    sizes = [(f.name, f.stat().st_size) for f in selected if f.is_file()]
+    if not sizes:
+        return None
+    name, size = max(sizes, key=lambda row: row[1])
+    return {"file": name, "size_bytes": int(size), "files_read": len(sizes),
+            "read_from": f"the file sizes on {read_from}, selected by {selected_from}",
+            "is_not_the_unit_the_device_map_moves": ("a shard file can carry tensors for several modules, and the "
+                                                     "device map assigns modules, not files (issue #154, PR #156 "
+                                                     "review round 2)")}
+
+
 def max_memory_for_load() -> dict[Any, Any] | None:
     """The memory cap this load can be read under, or None when the environment names no budget (issue #83).
 
@@ -138,21 +243,12 @@ def max_memory_for_load() -> dict[Any, Any] | None:
     offloads to CPU or fails for no reason the card explains. A card with nothing left contributes 0, which the
     record reads as "this card holds nothing", not as a budget it was asked to hold.
     """
-    if not os.environ.get("ABULATOR_MAX_MEMORY"):
-        return None
-    parsed = {int(k) if str(k).isdigit() else k: v for k, v in json.loads(os.environ["ABULATOR_MAX_MEMORY"]).items()}
-    if torch.cuda.is_available():
-        # max_memory is not capped by the VRAM actually free: a second model
-        # load on one card over-commits it. Cap each GPU budget on that card,
-        # leaving headroom for activations (issue #83, PR #117 review round 1).
-        for k, v in list(parsed.items()):
-            if isinstance(k, int):
-                free, total = torch.cuda.mem_get_info(k)
-                parsed[k] = min(_memory_bytes(v), max(free - total // 20, 0))
-    return parsed
+    return max_memory_parts()[0]
 
 
-def cap_record(device: Any, cap: dict[Any, Any] | None, *, loaded: bool) -> dict[str, Any]:
+def cap_record(device: Any, cap: dict[Any, Any] | None, *, loaded: bool,
+               parts: dict[str, Any] | None = None,
+               largest_shard: dict[str, Any] | None = None) -> dict[str, Any]:
     """What one side was read under, and whether the cap could constrain that read (issue #83, PR #117 review
     rounds 1 and 2).
 
@@ -186,8 +282,54 @@ def cap_record(device: Any, cap: dict[Any, Any] | None, *, loaded: bool) -> dict
         reason = ("the device was named as it is, so the whole model went to that device. "
                   + ("The number the environment named did not decide where the modules went." if cap else
                      "Nothing was inferred here, so no cap was read for this load."))
-    return {"device": device, "max_memory": cap,
-            "cap_enforced_by_the_device_map": bool(loaded and cap and inferred), "reason": reason}
+    row = {"device": device, "max_memory": cap,
+           "cap_enforced_by_the_device_map": bool(loaded and cap and inferred), "reason": reason}
+    if parts is not None:
+        # The cap is the weight budget. The headroom named apart from it is the amount held outside the budget, so
+        # the number printed as `max_memory` is not the amount the run keeps for one pass (issue #154).
+        row["weight_budget_parts"] = parts
+        row["note"] = ("the number named as `max_memory` is the weight budget. Activations are held outside it, so "
+                       "the headroom named apart is not part of the budget the load was read under (issue #154)")
+    if largest_shard is not None:
+        row["largest_shard_file"] = largest_shard
+        # A shard file is assigned as a unit, so a file larger than a device's weight budget cannot fit inside that
+        # budget. The record does not say which device the file went to: a shard can carry tensors for several
+        # devices or none, and the placement is not read here. The enforcement flag stays the device map's own
+        # reading, and the two numbers are named apart (issue #154, PR #156 review round 1).
+        if loaded and inferred and parts and parts.get("per_device"):
+            smaller = sorted(str(k) for k, entry in parts.get("per_device", {}).items()
+                             if isinstance(entry.get("weight_budget_used"), int) and
+                             entry["weight_budget_used"] < largest_shard["size_bytes"])
+            smaller, bigger, equal, not_compared = [], [], [], []
+            for k, entry in parts.get("per_device", {}).items():
+                budget = entry.get("weight_budget_used")
+                if isinstance(budget, int):
+                    if budget < largest_shard["size_bytes"]:
+                        smaller.append(str(k))
+                    elif budget > largest_shard["size_bytes"]:
+                        bigger.append(str(k))
+                    else:
+                        equal.append(str(k))
+                else:
+                    # A budget the record cannot read as a number is not a budget the file was compared against.
+                    not_compared.append(str(k))
+            named = []
+            if smaller:
+                named.append(f"the file is bigger than the weight budget for {', '.join(smaller)}")
+            if bigger:
+                named.append(f"the file fits inside the weight budget for {', '.join(bigger)}")
+            if equal:
+                named.append(f"the file equals the weight budget for {', '.join(equal)}")
+            if not_compared:
+                named.append(f"{', '.join(not_compared)} names a budget the record cannot compare as a number")
+            if not named:
+                named.append("no budget was read, so the file was not compared")
+            row["shard_note"] = (
+                f"the largest shard file ({largest_shard['file']}, {largest_shard['size_bytes']} B) is a file size, "
+                "not a unit the device map moves: a shard can carry tensors for several modules, so the record "
+                "does not claim which device the file went to. " + "; ".join(named) +
+                ". Only the budgets the record read as numbers are named here (issue #154, PR #156 review round 3).")
+    return row
 
 
 def load_artifact_model(source: Path | str, *, device: str, dtype: torch.dtype = BF16,
@@ -353,7 +495,7 @@ def check_tokenizer_and_template(model, tokenizer, probe_prompt: str = "Hello") 
 
 
 def verify(model_source: str, revision: str | None = None, *, device: str | None = None,
-           loader_slot: dict[str, Any] | None = None) -> dict[str, Any]:
+           loader_slot: dict[str, Any] | None = None, cap_slot: dict[str, Any] | None = None) -> dict[str, Any]:
     """Full provenance verification: file hashes + live tokenizer/template probe.
 
     `loader_slot` is the caller's copy of the resolved class, written at the moment the load answers. A failure
@@ -362,9 +504,18 @@ def verify(model_source: str, revision: str | None = None, *, device: str | None
     keeps the class it resolved (issue #153, PR #155 review round 11).
     """
     info = collect(model_source, revision)
-    model, tokenizer = load_model_and_tokenizer(
-        model_source, revision, device=device or ("cuda" if torch.cuda.is_available() else "cpu")
-    )
+    cap, parts = max_memory_parts()
+    device_used = device or ("cuda" if torch.cuda.is_available() else "cpu")
+
+    def side(loaded: bool) -> dict[str, Any]:
+        return cap_record(device_used, cap, loaded=loaded, parts=parts,
+                          largest_shard=largest_shard_file(model_source, revision))
+
+    if cap_slot is not None:
+        cap_slot.update({"loaded_by_this_call": False, "read": side(False)})
+    model, tokenizer = load_model_and_tokenizer(model_source, revision, device=device_used, max_memory=cap)
+    if cap_slot is not None:
+        cap_slot.update({"loaded_by_this_call": True, "read": side(True)})
     # The class the load resolved is part of the provenance record, not the class the caller named (issue #153).
     # Here the name is the environment's answer: this call loaded through the mapping, not through a test's fake.
     info["loader"] = loader_record(model, named_by="the mapping the loader read for this model's model_type")
