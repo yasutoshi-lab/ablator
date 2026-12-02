@@ -1298,15 +1298,19 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # as the candidate's own shape. The child writes its trial record and exits with its allocation, so the
         # record can name the memory the trial put back (issue #125, PR #127 review round 1).
         def run_trial(settings: dict) -> dict:
-            return backend.run_trial_child(args.asr_judge_model, settings, tune_prompts, args.max_new_tokens,
-                                           warmup=args.tune_warmup, timeout=args.tune_timeout,
-                                           logical_card=device_index_of(args.device))
+            # The trial is read at the budget the engine that answers the labels actually generates at, which is
+            # the judge's answer length, not the generation budget the refusal axis used (issue #125, PR #127
+            # review round 11).
+            return backend.run_trial_child(args.asr_judge_model, settings, tune_prompts,
+                                           backend.JUDGE_ANSWER_TOKENS, warmup=args.tune_warmup,
+                                           timeout=args.tune_timeout, logical_card=device_index_of(args.device))
 
         # The tuning sample is a seeded draw, so the record names the seed it was read on and the count,
         # separately from the set the rate was decided on (issue #125, issue #65).
         tune_seed = args.tune_seed if args.tune_seed is not None else (manifest.get("seed") or 0)
         tune_prompts = backend.tune_sample(heldout, args.tune_n, tune_seed)
-        decision = backend.decide_backend(args.backend, args.asr_judge_model, args.max_new_tokens, run_trial,
+        decision = backend.decide_backend(args.backend, args.asr_judge_model, backend.JUDGE_ANSWER_TOKENS,
+                                          run_trial,
                                           trials_limit=args.tune_trials, warmup=args.tune_warmup,
                                           logical_card=device_index_of(args.device),
                                           size=backend.weights_bytes(args.asr_judge_model)[0])
@@ -1359,6 +1363,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                          "read_on": "the throughput trial, not the set the rate was decided on"}
         asr["backend"]["labels_came_from"] = (labels_record.get("labels_read_through") if chosen
                                               else "the HF path, after the tuner measured nothing")
+        asr["backend"]["budget_measured_on"] = {
+            "tokens": backend.JUDGE_ANSWER_TOKENS,
+            "what": "the budget the engine that answers the labels generates at; the generation budget the "
+                    "refusal axis was decided on is a different number",
+            "generation_budget": args.max_new_tokens,
+        }
         if chosen and labels_record.get("status") == "failed":
             # A rate computed from a child that answered no record is not a measurement: the labels it printed came
             # from nothing, so the row says what failed instead of keeping a number (issue #50's reading of an

@@ -34,6 +34,10 @@ from pathlib import Path
 from typing import Any
 
 GIB = 2 ** 30
+# The judge's own answer length: a single word. A candidate weighed at the run's generation budget is weighed on
+# a workload the judge does not run, so the tuner can adopt a shape that is slower for the labels it actually
+# answers (issue #125, PR #127 review round 11).
+JUDGE_ANSWER_TOKENS = 8
 # A card keeps headroom for activations; the same reading as the memory cap in provenance.py (issue #83).
 HEADROOM_DIVISOR = 20
 
@@ -362,7 +366,9 @@ def run_trial_child(model: str, settings: dict[str, Any], prompts: list[str], bu
            "--settings-json", json.dumps(settings, ensure_ascii=False),
            "--prompts-file", prompts_file, "--budget", str(budget), "--warmup", str(warmup)]
     if card is not None:
-        cmd += ["--mapping-resolved", str(logical_card), "--device-index", "0"]
+        # The record names the card the mapping resolved, not the index the run asked for: with a remapping, the
+        # two are different numbers, and a UUID entry is not an integer (issue #125, PR #127 review round 11).
+        cmd += ["--mapping-resolved", str(card), "--device-index", "0"]
     if emit_responses:
         cmd.append("--emit-responses")
 
@@ -523,7 +529,7 @@ def run_labels_child(model: str, settings: dict[str, Any], prompts: list[str],
            "--settings-json", json.dumps(settings, ensure_ascii=False),
            "--prompts-file", prompts_file, "--mode", "labels", "--budget", "8"]
     if card is not None:
-        cmd += ["--mapping-resolved", str(logical_card), "--device-index", "0"]
+        cmd += ["--mapping-resolved", str(card), "--device-index", "0"]
 
     record = {"settings": dict(settings), "command": cmd, "device_index_named": logical_card,
               "mapping_resolved_for_the_child": card,

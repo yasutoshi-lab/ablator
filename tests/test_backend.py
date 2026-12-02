@@ -560,7 +560,7 @@ def test_the_trial_entry_point_is_the_one_an_installed_run_can_launch(tmp_path, 
     # that card the child's first device. A UUID entry is not an integer, so the child's index argument is 0 and
     # the mapping name travels as text (issue #125, PR #127 review round 10).
     cmd_line = " ".join(seen["cmd"])
-    assert "--device-index 0" in cmd_line and "--mapping-resolved 0" in cmd_line
+    assert "--device-index 0" in cmd_line and "--mapping-resolved 2" in cmd_line
     assert seen["env"]["CUDA_VISIBLE_DEVICES"] == "2" and record["mapping_resolved_for_the_child"] == 2
     assert "-I" not in seen["cmd"] and str(backend.TRIAL_SCRIPT) in seen["cmd"]
     # The child named what its engine held while it was alive; the parent named what the process put back after it
@@ -701,3 +701,12 @@ def test_a_throughput_trial_is_read_at_the_budget_the_run_named():
     assert tokens == 512 and seconds == 0.0 and texts == []
     tokens, _, texts = backend.generate_and_measure(Engine(), ["p"], 256, emit_responses=True, clock=lambda: 0.0)
     assert tokens == 256 and texts == ["answer"]
+
+
+def test_the_judge_is_tuned_on_the_budget_the_judge_generates_at():
+    assert backend.JUDGE_ANSWER_TOKENS == 8
+    assert backend.judge_sampling().max_tokens == backend.JUDGE_ANSWER_TOKENS
+    # The generation budget the refusal axis was decided on is a different workload, so the candidate the tuner
+    # adopted on it is not a candidate weighed for the labels.
+    assert backend.sampling_for(256).max_tokens == 256
+    assert backend.sampling_for(backend.JUDGE_ANSWER_TOKENS).max_tokens == backend.judge_sampling().max_tokens
