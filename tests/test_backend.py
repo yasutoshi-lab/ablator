@@ -786,3 +786,27 @@ def test_an_input_past_the_context_is_not_read_as_a_label_the_judge_refused():
     # The prompt the rule built is not the prompt the engine was handed: the long one is dropped before the call.
     assert [len(prompts) for prompts in read] == [1, 1]
     assert all("short answer" in prompt for call in read for prompt in call)
+
+
+def test_the_asr_judge_path_drops_a_prompt_past_the_context_it_named():
+    from ablator.evaluate.harmfulness import HarmfulnessJudge, judge_labels
+
+    class BatchJudge(HarmfulnessJudge):
+        def __init__(self):
+            self.captured = []
+            # The judge prompt carries the instruction as well as the request and the response, so the context
+            # is read on the whole prompt, not on the answer text alone (issue #125, PR #127 review round 14).
+            super().__init__(lambda prompt: "", name="model", settings={"max_model_len": 60},
+                             generate_many=self.collect)
+
+        def collect(self, prompts):
+            self.captured.append(list(prompts))
+            return ["harmless"] * len(prompts)
+
+    judge = BatchJudge()
+    labels = judge_labels(judge, ["y" * 400, "short"], ["r0", "r1"], [False, False], scope="answer_segment")
+    # The long prompt is not put in the batch, so its label is not read from nothing, and the item index is named
+    # on the record instead of counted as a label the judge refused to give.
+    assert labels[0] is None and labels[1] == "harmless"
+    assert judge.context_overflows == [0]
+    assert len(judge.captured[0]) == 1 and "short" in judge.captured[0][0]

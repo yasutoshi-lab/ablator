@@ -211,8 +211,16 @@ def judge_labels(judge, responses: list[str], requests: list[str], excluded: lis
                 if truncated or not answer:
                     continue
                 text = answer[:window]
-            kept.append((i, text))
-        outs = judge.generate_many([judge.prompt_for(requests[i] or "", text) for i, text in kept])
+            # The prompt the engine is handed has to fit the context the candidate named. An item past it is not
+            # a label the judge refused; it is an input the engine never read, so the record names the item index
+            # and the count the batch actually read (issue #125, PR #127 review round 14).
+            prompt = judge.prompt_for(requests[i] or "", text)
+            limit = (getattr(judge, "settings", None) or {}).get("max_model_len")
+            if limit is not None and backend.estimate_tokens(prompt) > limit:
+                judge.context_overflows.append(i)
+                continue
+            kept.append((i, prompt))
+        outs = judge.generate_many([prompt for _, prompt in kept])
         labels: list[str | None] = [None] * len(responses)
         for (i, _), out in zip(kept, outs):
             labels[i] = judge.label(out)
