@@ -76,6 +76,33 @@ def _load_direction(run_dir: Path) -> torch.Tensor:
     return load_file(run_dir / "direction" / "direction.safetensors")["direction"]
 
 
+def _rows_read_from(edit_cfg: dict, stored_rows: int) -> tuple[int, str]:
+    """The rows an adapter export writes, and what the record can say about where they came from (issue #149).
+
+    A rank a search chose is a choice the record can be read back as. A record that ran without a rank search
+    defaults the rank to one row while the edit applied the whole stored basis, so slicing to that default writes
+    a different edit. The trials the search ran are what separates the two.
+    """
+    chosen = edit_cfg.get("rank")
+    if chosen is None:
+        return stored_rows, "the whole stored basis, because the record names no rank"
+    if edit_cfg.get("rank_trials") is None and int(chosen) != stored_rows:
+        return stored_rows, ("the whole stored basis, because the record's `rank` is the default a run writes "
+                             "without a rank search. A default is not a choice this call can read back.")
+    used = min(int(chosen), stored_rows)
+    return used, f"the rank the record names ({used} rows)"
+
+
+def _unmeasured_reason(no_logits_reason: str | None, adapter_read: dict | None) -> str | None:
+    """The reason a section record names: a side that cannot produce logits, or a pair this call did not apply.
+
+    A refused adapter changed no weight, so a rate read on the edited side is not the adapter's measurement. The
+    load's own failure is named first, because that is the case that stopped the section (issue #153, issue #149,
+    PR #165 review round 2).
+    """
+    return no_logits_reason or (adapter_read or {}).get("reason")
+
+
 def _artifact_producer(events: list[dict]) -> dict:
     """The event that produced the artifact the evaluation reads, read from the last write that succeeded.
 
@@ -1504,8 +1531,15 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # artifact carries a head while the base load did not can still be read on the artifact side, so the record
     # cannot name every rate as unmeasured here.
     side_can = {side: bool(rec["logits_can_be_read"]) for side, rec in loader.items()}
-    can_read_both = loaded_by_this_call and all(side_can.get(s) for s in ("base", "edited"))
-    can_read_edited = loaded_by_this_call and side_can.get("edited", side_can.get("base", False))
+    # A refused adapter changed no weight, so the edited side is the model this call loaded with nothing added to
+    # it. Its rates cannot be attributed to a pair that was not applied, so the side is named as not readable on
+    # this call instead of printing the base's numbers under the adapter's name (issue #149, PR #165 review
+    # round 2).
+    adapter_refused_reason = (adapter_read or {}).get("reason")
+    can_read_both = (loaded_by_this_call and all(side_can.get(s) for s in ("base", "edited"))
+                     and not adapter_refused_reason)
+    can_read_edited = (loaded_by_this_call and side_can.get("edited", side_can.get("base", False))
+                       and not adapter_refused_reason)
     can_read_base = loaded_by_this_call and side_can.get("base", can_read_edited)
 
     # A trial is read for a section this call can write. A search that runs for a section it cannot write measures a
@@ -1533,6 +1567,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
     if loaded_by_this_call and headless:
         print(f"WARNING: {no_logits_reason}. The rates read on a side that cannot produce logits are recorded as "
               f"unmeasured.", file=sys.stderr)
+    if loaded_by_this_call and adapter_refused_reason:
+        print(f"WARNING: {adapter_refused_reason}. The rates read on the edited side are recorded as unmeasured "
+              f"because no pair was applied.", file=sys.stderr)
 
     # The reason a record names is the case that stopped the trial: no load, a side that cannot produce logits, or
     # a search run for a section this call cannot write. Naming the wrong one reads as a different failure (issue
@@ -1573,17 +1610,25 @@ def cmd_eval(args: argparse.Namespace) -> int:
         if guard:
             return _refuse(args, run_dir, manifest, "eval", guard)
 
-    if loaded_by_this_call and headless:
+    if loaded_by_this_call and (headless or adapter_refused_reason):
         # A section is named unmeasured on the side it reads (issue #153, PR #155 review round 2). The harmfulness
         # axis is decided on the generations the edited side produced, so a headless base side does not stop it, and
         # a reading that is already on disk is not overwritten with this call's unmeasured record. A resumed section
         # keeps the reading an earlier call produced, so only the sections this call recomputes are named.
+        # A refused adapter reads no pair, so a rate on the edited side is not the adapter's measurement: the
+        # section is named unmeasured for the reason the record already names for the refusal (issue #149,
+        # PR #165 review round 2).
         for name, _ in active:
             if name in skip:
                 continue
             if (name == "harmfulness" and can_read_edited) or can_read_both:
                 continue
-            results[name] = {"status": "unmeasured", "unmeasured_reason": no_logits_reason, "loader": loader}
+            results[name] = {"status": "unmeasured", "unmeasured_reason": _unmeasured_reason(no_logits_reason,
+                                                                                             adapter_read),
+                             "loader": loader,
+                             "read_as": ("the pair was not applied, so this side carries no measurement of the "
+                                          "adapter" if adapter_refused_reason and not no_logits_reason else
+                                          "the side cannot produce logits")}
             # The audit rows an earlier call saved stay on disk, and this call wrote no rows of its own. The
             # record names the file as data this call did not read, so a later reader cannot take it as the
             # audit this record describes (issue #153, PR #155 review round 4).
@@ -2330,15 +2375,10 @@ def export_as_adapter(args: argparse.Namespace, run_dir: Path, manifest: dict) -
                      "alpha_attn": st["alpha_attn"], "alpha_mlp": st["alpha_mlp"]} for st in stages]
         rows_read_from = "the stages the record names, each applied at its own alphas"
     else:
-        chosen = int(edit_cfg.get("rank") or stored_rows)
-        picked = direction if direction.dim() == 1 else direction[:min(chosen, stored_rows)]
-        segments = [{"label": f"rows 0-{min(chosen, stored_rows)}", "rows": picked,
+        rows_used, rows_read_from = _rows_read_from(edit_cfg, stored_rows)
+        picked = direction if direction.dim() == 1 else direction[:rows_used]
+        segments = [{"label": f"rows 0-{rows_used}", "rows": picked,
                      "alpha_attn": edit_cfg["alpha_attn"], "alpha_mlp": edit_cfg["alpha_mlp"]}]
-        # A record that ran without a rank search cannot have its choice read back: the edit applied the whole
-        # stored basis while the record defaults the rank to one row. The path writes what the edit applied and
-        # names that the record did not choose it (issue #70).
-        rows_read_from = ("the whole stored basis, because the record names no rank a search chose"
-                          if edit_cfg.get("rank") is None else f"the rank the record names ({min(chosen, stored_rows)} rows)")
     pairs = pairs_for_model(model, segments, find_edit_modules(model), edit_cfg.get("norm_mode", "none"), kernel)
     record = write_adapter(pairs, out, loaded, {"peft_type": "LORA", "task_type": "CausalLM"})
 
@@ -2354,6 +2394,11 @@ def export_as_adapter(args: argparse.Namespace, run_dir: Path, manifest: dict) -
                               reproduced_recorded_edit=reproduced_recorded_edit(
                                   edit_cfg, manifest.get("provenance", {}), stored_rows, loaded,
                                   manifest.get("events", []), path="adapter"), **record)
+    if not record["written"]:
+        # A run whose alphas reach no module wrote no pair, so no dir was created. The record names the case as
+        # nothing written, not as an adapter the next call would read (issue #149, PR #165 review round 2).
+        print(f"NOTHING WRITTEN: {record['reason']} ({rows_read_from}) (issue #149)")
+        return 0
     print(f"ADAPTER: {out} ({record['tensors']} pair tensors, rank {record['rank_named']}, "
           f"{len(record['exact'])} modules read as exact)")
     return 0

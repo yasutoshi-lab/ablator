@@ -25,7 +25,7 @@ from ablator.adapter_export import (
     read_config,
     write_adapter,
 )
-from ablator.cli import _artifact_producer
+from ablator.cli import _artifact_producer, _rows_read_from, _unmeasured_reason
 from ablator.edit.weights import edited_weight
 
 H = 8
@@ -82,11 +82,24 @@ def width(W):
     return STORAGE * max(1.0, float(W.abs().max()))
 
 
+class LazyMap:
+    """A hook map that is not a dict: the offload path reads its entries through the rekey, and an assignment
+    into it is not the write the hook would see (issue #154, PR #165 review round 2)."""
+
+    def __init__(self, entries):
+        self.entries = entries
+
+    def __getitem__(self, name):
+        return self.entries[name]
+
+
 class FakeHook:
     """The hook map the forward reads for an offloaded weight, named by the test as the map it weighed on."""
 
-    def __init__(self, weights_map):
+    def __init__(self, weights_map, offload_buffers=False, place_submodules=False):
         self.weights_map = weights_map
+        self.offload_buffers = offload_buffers
+        self.place_submodules = place_submodules
 
 
 class FakeModel:
@@ -367,8 +380,8 @@ def test_an_offloaded_weight_is_written_through_the_hook_map_the_forward_reads(t
                       hook=FakeHook({"weight": map_entry}))
     out = apply_adapter(model, tmp_path, BASE)
     assert len(out["applied"]) == 1
-    assert "hook map" in out["applied"][0]["read_on"]
-    assert out["applied"][0]["wrote"] == "weight"
+    assert "hook map" in out["applied"][0]["wrote_into"]
+    assert "weight" in out["applied"][0]["wrote_into"]
     # The map entry is read back through the hook, not through the variable the test wrote into, so the reading is
     # the one the forward takes.
     assert torch.allclose(model._named[MODULE]._hf_hook.weights_map["weight"],
@@ -406,3 +419,102 @@ def test_the_adapter_applies_the_same_weight_the_merged_path_writes(tmp_path):
     assert out["applied"][0]["rank"] == 1
     assert "the pair the adapter wrote" in out["applied"][0]["read_on"]
     assert torch.allclose(model._named[MODULE].weight, merged(W, r, 1.0, None, "none"), atol=width(W))
+
+
+def test_a_stage_that_ran_at_zero_for_one_kind_keeps_its_rows():
+    """A stage can run at zero on the attention side and nonzero on the MLP side, so the pair keeps both stages'
+    rows for every module it writes. The config names one rank, and a module that dropped its rows would be read
+    at a rank the adapter does not hold (issue #149, PR #165 review round 2)."""
+    W = base_weight()
+    r0, r1 = unit(1), unit(4)
+    pair = pairs_for_model(FakeModel([MODULE], W), [record_seg(r0, 0.0, 0.2, "stage rows 0-1"),
+                                                    record_seg(r1, 0.1, 0.0, "stage rows 1-2")],
+                           {"attn": [], "mlp": [MODULE]}, "none", [1.0])[MODULE]
+    zero = [p for p in pair["strength_per_row"] if not p["applied"]]
+    assert len(zero) == 1 and zero[0]["strength"] == 0.0
+    assert pair["rank"] == 2
+    # The zero pass took nothing from the weight, so the pair's delta is the term the run measured.
+    assert torch.allclose(W + pair_weight(pair), merged(W, r0, 0.2, None, "none"), atol=width(W))
+
+
+def test_every_module_the_adapter_holds_carries_the_same_number_of_rows(tmp_path):
+    W = base_weight()
+    first = lora_pair(W, [seg(unit(1), 1.0), seg(unit(4), 0.0)], None, "none")
+    second = lora_pair(W, [seg(unit(2), 0.5), seg(unit(5), 0.0)], None, "none")
+    record = write_adapter({MODULE: first, "model.layers.1.mlp.down_proj": second}, tmp_path, BASE,
+                           {"peft_type": "LORA"})
+    assert record["rank_named"] == 2
+    assert record["rank_uniform"] is True
+    assert record["not_uniform_note"] is None
+    assert len(record["zero_terms"]) == 2
+    with safe_open(str(tmp_path / "adapter_model.safetensors"), framework="pt") as f:
+        for n in f.keys():  # noqa: SIM118 — the handle is not a dict; its key list is the reader's interface
+            side = n.split(".lora_")[1][:1]
+            t = f.get_tensor(n)
+            assert (t.shape[0] if side == "A" else t.shape[1]) == 2
+
+
+def test_an_export_that_reaches_no_module_writes_no_pair(tmp_path):
+    """The alphas can reach nothing, so the record names the case as nothing written instead of creating a dir
+    the next call would read as an adapter it did not write (issue #149, PR #165 review round 2)."""
+    record = write_adapter({}, tmp_path, BASE, {"peft_type": "LORA"})
+    assert record["refused"] is False
+    assert record["written"] == []
+    assert record["created_dir"] is False
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_the_rescale_is_reduced_in_float32_as_the_merged_path_reduces_it():
+    """The factor is read on the row norms, and a reduced-precision weight rounds that reduction in its own dtype.
+    The pair has to take the factor from the same float32 reduction the merged path uses, or a staged pass would
+    build its pair on a weight the run did not write (issue #97, PR #165 review round 2)."""
+    from ablator.edit.weights import _row_norms as row_norms
+    from ablator.edit.weights import project_out_rows
+
+    torch.manual_seed(7)
+    W = (torch.randn(H, H, dtype=torch.float32) * 1e3).to(torch.float16)
+    r = unit(1).to(torch.float16)
+    # The dtype's own reading of the same rows is a different number, so the test names which reduction is read.
+    assert not torch.equal(W.norm(dim=1).to(torch.float32), row_norms(W))
+    pair = lora_pair(W, [seg(r, 1.0)], None, "full")
+    expected = row_norms(W) / row_norms(project_out_rows(W, r, 1.0)).clamp_min(1e-12)
+    assert pair["factor_read_at"] == "the row norms reduced in float32, as the merged path reduces them"
+    assert pair["factors_per_pass"][0] == [round(float(v), 8) for v in expected]
+    assert pair["exact"] is False
+
+
+def test_a_lazy_hook_map_is_read_through_the_rekey(tmp_path):
+    """An offload map is often a lazy reader rather than a dict, so assigning into it is not the write the hook
+    would see. The pair goes into the entry the forward reads (issue #154, #125, PR #165 review round 2)."""
+    W = base_weight()
+    r = unit(1)
+    pair = lora_pair(W, [seg(r, 1.0)], None, "none")
+    write_adapter({MODULE: pair}, tmp_path, BASE, {"peft_type": "LORA"})
+    # The rekey asks the map for each tensor the module holds, so the fake map carries the module's own name.
+    lazy = LazyMap({"weight": W.clone(), "bias": torch.nn.Linear(H, H).bias.clone()})
+    model = FakeModel([MODULE], torch.nn.Parameter(torch.empty_like(W, device="meta")),
+                      hook=FakeHook(lazy))
+    out = apply_adapter(model, tmp_path, BASE)
+    assert len(out["applied"]) == 1
+    assert "weight" in out["applied"][0]["wrote_into"]
+    assert torch.allclose(lazy.entries["weight"], merged(W, r, 1.0, None, "none"), atol=width(W))
+
+
+def test_a_default_rank_is_not_read_as_a_choice():
+    """A record that ran without a rank search defaults the rank to one row while the edit applied the whole
+    stored basis, so slicing to that default writes a different edit (issue #70, PR #165 review round 2)."""
+    used, reason = _rows_read_from({"rank": 1, "rank_trials": None}, 3)
+    assert used == 3
+    assert "default" in reason and "not a choice" in reason
+    assert _rows_read_from({"rank": 1, "rank_trials": 5}, 3)[0] == 1
+    assert _rows_read_from({}, 3)[0] == 3
+    assert _rows_read_from({"rank": 2, "rank_trials": 4}, 3)[0] == 2
+
+
+def test_the_refused_adapter_is_the_reason_a_section_names():
+    refused = {"refused": True, "reason": "the adapter names a base this run did not read"}
+    assert _unmeasured_reason(None, refused) == refused["reason"]
+    # The load's own failure is named first, because that is the case that stopped the section (issue #153).
+    assert _unmeasured_reason("the class has no output head", refused) == "the class has no output head"
+    # A call that read no adapter names no reason for it, because a path the run did not take is not a reading.
+    assert _unmeasured_reason(None, None) is None

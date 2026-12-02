@@ -30,6 +30,8 @@ from safetensors.torch import save_file
 from .artifacts import hash_file
 from .edit.weights import _hook_owner as hook_owner
 from .edit.weights import _layer_index as layer_index
+from .edit.weights import _plain_weights_map as plain_weights_map
+from .edit.weights import _row_norms as row_norms
 from .edit.weights import edit_tensor, normalize_direction, resolve_gammas
 
 # PEFT names an adapter tensor as `<prefix>.lora_<side>.weight`. The prefix is the module the pair edits, so a
@@ -57,7 +59,7 @@ def lora_pair(W: torch.Tensor, segments: list[dict], gamma: torch.Tensor | None,
     precision the weight is stored at, the same way the merged path multiplies a row by its alpha (issue #97).
     """
     gamma_cast = gamma.to(W.dtype) if gamma is not None else None
-    a_rows, b_cols, per_row = [], [], []
+    a_rows, b_cols, per_row, factors = [], [], [], []
     current = W
 
     for n, seg in enumerate(segments):
@@ -65,6 +67,17 @@ def lora_pair(W: torch.Tensor, segments: list[dict], gamma: torch.Tensor | None,
         rows = rows if rows.dim() == 2 else rows.unsqueeze(0)
         rows = normalize_direction(rows).to(W.dtype)
         alpha = float(seg["alpha"])
+        if alpha == 0.0:
+            # The merged path skips a module whose layer alpha is zero, so this pass ran no term on it. The rows
+            # keep their place in the basis, so every module the adapter writes carries the same number of
+            # columns, and the record names this row as carrying nothing (issue #149, PR #165 review round 2).
+            a_rows.extend([torch.zeros(W.shape[1], dtype=W.dtype) for _ in range(rows.shape[0])])
+            b_cols.extend([torch.zeros(W.shape[0], dtype=W.dtype) for _ in range(rows.shape[0])])
+            per_row.append({"label": seg.get("label"), "rows": int(rows.shape[0]), "strength": 0.0,
+                            "applied": False, "reason": "the strength this kind ran at was zero, so no term was "
+                                                         "taken from the weight. The row is written so the rank the "
+                                                         "config names matches the tensor the reader finds."})
+            continue
         # The base this pass read. `pre` normalizes the rows first, so a second pass reads the normalized weight
         # the first pass left, not the stored tensor (issue #149).
         W_base = current / current.norm(dim=1, keepdim=True).clamp_min(1e-12) if norm_mode == "pre" else current
@@ -77,11 +90,15 @@ def lora_pair(W: torch.Tensor, segments: list[dict], gamma: torch.Tensor | None,
         if gamma_cast is not None:
             projected = projected / gamma_cast.unsqueeze(-1).clamp_min(1e-12)
         if norm_mode == "full":
-            factor = (current.norm(dim=1, keepdim=True).clamp_min(1e-12)
-                      / projected.norm(dim=1, keepdim=True).clamp_min(1e-12)).reshape(-1)
+            # The norms are reduced in float32, as the merged path does: a float16 row can round a small norm to
+            # zero or overflow a large one, and the next pass would then build its pair on a weight the run did
+            # not write (issue #97, PR #165 review round 2).
+            factor = (row_norms(current) / row_norms(projected)).reshape(-1)
+            factors.append([round(float(v), 8) for v in factor])
             projected = projected * factor.to(W.dtype).reshape(-1, 1)
         current = projected
         per_row.append({"label": seg.get("label"), "rows": int(rows.shape[0]), "strength": round(alpha, 8),
+                        "applied": True,
                         "read_on": ("the stored weight" if n == 0 else "the weight the previous pass left"),
                         "base": ("the normalized base" if norm_mode == "pre" else "the weight as it is stored")})
 
@@ -102,6 +119,9 @@ def lora_pair(W: torch.Tensor, segments: list[dict], gamma: torch.Tensor | None,
                             "lora_A": a_side.contiguous(), "lora_B": b_side,
                             "passes_read_in_order": [p["label"] for p in per_row],
                             "strength_per_row": per_row}
+    if norm_mode == "full":
+        out["factors_per_pass"] = factors
+        out["factor_read_at"] = "the row norms reduced in float32, as the merged path reduces them"
     if not exact:
         # Rank k holds the projection. A per-row term — the normalization under `pre`, the rescale under `full`
         # — needs one term per row, so the record names what the pair cannot hold instead of writing the
@@ -136,14 +156,13 @@ def pairs_for_model(model, segments: list[dict], modules: dict[str, list[str]], 
             if W is None:
                 continue
             layer = layer_index(name)
-            segs = []
-            for seg in segments:
-                strength = float(seg["alpha_attn"] if kind == "attn" else seg["alpha_mlp"]) * float(kernel[layer])
-                if strength == 0.0:
-                    # A layer the alphas do not reach is not edited, so it has no pair to write (issue #149).
-                    continue
-                segs.append({"label": seg.get("label"), "rows": seg["rows"], "alpha": strength})
-            if not segs:
+            segs = [{"label": seg.get("label"), "rows": seg["rows"],
+                     "alpha": float(seg["alpha_attn"] if kind == "attn" else seg["alpha_mlp"]) * float(kernel[layer])}
+                    for seg in segments]
+            if all(s["alpha"] == 0.0 for s in segs):
+                # A module every pass ran at zero was not edited, so it has no pair to write. A module that some
+                # passes ran at zero keeps those rows, so the rank the config names matches the tensor a reader
+                # finds for it (issue #149, PR #165 review round 2).
                 continue
             pairs[name] = lora_pair(W, segs, (gammas.get(kind) or {}).get(layer), norm_mode)
     return pairs
@@ -163,6 +182,13 @@ def write_adapter(pairs: dict[str, dict[str, Any]], out: Path, base: dict, confi
         return {"refused": True,
                 "reason": "the adapter dir already holds files. The adapter path writes a new directory, so it "
                           "does not add to an adapter it did not write."}
+    if not pairs:
+        # Nothing was reached, so nothing is written. A dir created by a call that wrote no pair would be read as
+        # an adapter by the next call, which would refuse it for files this run did not write (issue #149,
+        # PR #165 review round 2).
+        return {"refused": False, "written": [], "created_dir": False, "tensors": 0, "modules": [],
+                "reason": "the record's alphas reach no module, so there is no pair to write"}
+
     out.mkdir(parents=True, exist_ok=True)
 
     tensors = {}
@@ -171,7 +197,8 @@ def write_adapter(pairs: dict[str, dict[str, Any]], out: Path, base: dict, confi
         tensors[LORA_B_KEY.format(module=module)] = pair["lora_B"]
     save_file(tensors, str(out / MODEL_NAME))
 
-    rank = max(int(p["rank"]) for p in pairs.values())
+    ranks = {int(p["rank"]) for p in pairs.values()}
+    rank = max(ranks)
     config = dict(config)
     config["base_model_name_or_path"] = base.get("model")
     config["base_revision"] = base.get("resolved_revision") or base.get("requested_revision")
@@ -183,7 +210,14 @@ def write_adapter(pairs: dict[str, dict[str, Any]], out: Path, base: dict, confi
         json.dump(config, f, ensure_ascii=False, indent=2)
 
     return {"refused": False, "written": [CONFIG_NAME, MODEL_NAME], "tensors": len(tensors),
-            "rank_named": rank, "lora_alpha_read_as": "the rank, so the scaling is one",
+            "rank_named": rank, "rank_uniform": len(ranks) == 1,
+            "rank_per_module": {m: int(p["rank"]) for m, p in pairs.items()},
+            "not_uniform_note": (None if len(ranks) == 1 else
+                                 "the config names one rank, so a reader builds every module at that number and "
+                                 "rejects a smaller tensor. Every module written here carries the same rows."),
+            "lora_alpha_read_as": "the rank, so the scaling is one",
+            "zero_terms": sorted({(m, str(r["label"])) for m, p in pairs.items()
+                                  for r in p["strength_per_row"] if not r["applied"]}),
             "modules": sorted(pairs),
             "exact": [m for m, p in pairs.items() if p["exact"]],
             "not_exact": {m: {"error": p["error"], "rank_required": p.get("rank_required"),
@@ -246,40 +280,41 @@ def apply_adapter(model, adapter_dir: Path, verified_base: dict | None = None) -
         if mod is None:
             missing.append({"module": module, "reason": "the model does not have the module the key names"})
             continue
-        weight = getattr(mod, "weight", None)
-        if weight is None:
+        # The tensor the run reads is the module's parameter, or the hook map's entry when the module was
+        # offloaded. The pair is written through the same side the edit path writes through: an offload map is
+        # often a lazy reader rather than a dict, so assigning into it is not the write the hook would see, and a
+        # meta parameter has no data to add to (issue #154, #125, PR #165 review round 2).
+        param = getattr(mod, "weight", None)
+        if param is None:
             missing.append({"module": module, "reason": "the module has no weight to add the pair to"})
             continue
-        # The pair is read from the file on CPU, so the delta has to be moved to the device the weight sits on
-        # before anything is added (issue #149, PR #165 review round 1).
-        if B.shape[1] != A.shape[0] or (int(B.shape[0]), int(A.shape[1])) != tuple(weight.shape):
+        if param.device.type == "meta":
+            owner, map_key = hook_owner(model, f"{module}.weight")
+            if owner is None:
+                missing.append({"module": module, "reason": "the offloaded weight has no hook map to write into"})
+                continue
+            target = plain_weights_map(owner._hf_hook, owner)[map_key]
+            wrote_into = f"the hook map entry the forward reads ({map_key})"
+        else:
+            target = param
+            wrote_into = "the module's parameter"
+        if B.shape[1] != A.shape[0] or (int(B.shape[0]), int(A.shape[1])) != tuple(target.shape):
             # A pair whose sides do not match the module is not the pair that module's edit wrote. Shapes that
             # happen to allow a product still produce a tensor here, so the mismatch is named instead of being
             # added as a plausible-looking weight (issue #149, PR #165 review round 1).
             missing.append({"module": module, "reason": f"the pair is ({int(B.shape[0])}, {int(A.shape[1])}) and "
-                                                        f"the weight is ({int(weight.shape[0])}, "
-                                                        f"{int(weight.shape[1])}), so the product has no shape to "
+                                                        f"the weight is ({int(target.shape[0])}, "
+                                                        f"{int(target.shape[1])}), so the product has no shape to "
                                                         "land on"})
             continue
         # The file reader hands the pair back on CPU, so the product is taken there and moved to the device the
-        # weight the run reads actually lives on. For an offloaded module that device is where the hook map's
-        # tensor sits: the meta parameter has no data to add to, so a delta moved onto it cannot be read (issue
-        # #154, #125, PR #165 review round 1).
-        prod = (B.to(weight.dtype) @ A.to(weight.dtype))
-        if weight.device.type == "meta":
-            owner, key = hook_owner(model, f"{module}.weight")
-            if owner is None:
-                missing.append({"module": module, "reason": "the offloaded weight has no hook map to write into"})
-                continue
-            stored = owner._hf_hook.weights_map[key]
-            owner._hf_hook.weights_map[key] = stored + prod.to(stored.device)
-            applied.append({"module": module, "rank": int(A.shape[0]), "wrote": key,
-                            "device_read_on": str(stored.device),
-                            "read_on": "the pair the adapter wrote, into the hook map the forward reads"})
-            continue
-        mod.weight = torch.nn.Parameter(weight + prod.to(weight.device), requires_grad=False)
-        applied.append({"module": module, "rank": int(A.shape[0]),
-                        "device_read_on": str(weight.device),
+        # tensor the run reads lives on (issue #149, PR #165 review round 1). The write goes through the tensor
+        # the forward reads, not through a replacement the hook would not see.
+        prod = (B.to(target.dtype) @ A.to(target.dtype)).to(target.device)
+        with torch.no_grad():
+            target.copy_((target + prod).to(target.dtype))
+        applied.append({"module": module, "rank": int(A.shape[0]), "wrote_into": wrote_into,
+                        "device_read_on": str(target.device),
                         "read_on": "the pair the adapter wrote, on the model this call loaded"})
 
     return {"applied": applied, "missing": missing, "config": config, "base_check": base_check,
