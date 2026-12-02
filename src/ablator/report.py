@@ -917,6 +917,14 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
     ]
     for key, payload in evals.items():
         if isinstance(payload, dict):
+            if payload.get("status") == "unmeasured":
+                # A section the record names unmeasured has no reading to print. The card prints that fact and the
+                # reason the record gave, so a condition number left in the record is not read as the section's
+                # result (issue #153, PR #155 review round 9).
+                reason = (payload.get("unmeasured_reason")
+                          or "the record names no reason for the side it read nothing on")
+                lines.append(f"- **{key}**: unmeasured ({reason})")
+                continue
             flat = {k: v for k, v in payload.items() if isinstance(v, (int, float))}
             if flat:
                 row = f"- **{key}**: " + ", ".join(f"{k}={v:.4g}" for k, v in flat.items())

@@ -483,3 +483,23 @@ def test_the_check_for_the_rows_a_write_can_make_is_read_at_the_write(monkeypatc
     event = manifest_mod.load(run)["events"][-1]
     assert event["event"] == "retention" and "eval/paired/pairs.jsonl" in event["details"]["error"]
     assert (run / "eval" / "paired" / "pairs.jsonl").read_text(encoding="utf-8") == rows
+
+def test_the_card_names_the_section_that_read_nothing(tmp_path):
+    run = tmp_path / "run"
+    manifest = manifest_mod.init_manifest(run, model="tiny", config="default")
+    manifest_mod.update(manifest, edit={"arm": "ours", "op": "removal"})
+    manifest.setdefault("events", []).append({"time": "2026-11-30T00:00:00+00:00", "event": "edit", "status": "ok",
+                                              "details": {"arm": "ours", "op": "removal"}})
+    reason = ("the load on the base side resolved `HeadlessModel` (the fake the test built), which has no output "
+              "head, so no logits were read and nothing was generated on this call")
+    eval_dir = run / "eval"
+    eval_dir.mkdir()
+    for name in ("refusal", "divergence"):
+        (eval_dir / f"{name}.json").write_text(json.dumps({"status": "unmeasured", "unmeasured_reason": reason,
+                                                           "generation_batch_size": 8}, ensure_ascii=False),
+                                               encoding="utf-8")
+    card = report.render_model_card(run, None, arm="ours")
+    assert "unmeasured" in card and "HeadlessModel" in card
+    # A condition number is not the section's result. The card prints the reason it names, not the batch size as a
+    # reading (issue #153, PR #155 review round 9).
+    assert "generation_batch_size=8" not in card
