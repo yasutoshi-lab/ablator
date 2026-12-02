@@ -16,7 +16,7 @@ import json
 import sys
 from types import SimpleNamespace
 
-from ablator import backend, cli, provenance, report
+from ablator import backend, cli, heal, provenance, report
 from ablator import manifest as manifest_mod
 from ablator.cli import main
 from ablator.evaluate import harmfulness
@@ -109,13 +109,18 @@ def test_eval_records_the_sections_as_unmeasured_when_the_load_resolved_a_headle
         {"model": model, "requested_revision": revision, "resolved_revision": None}, None))
     monkeypatch.setattr(provenance.torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr(cli, "load_model_and_tokenizer", lambda source, revision=None, **kw: (
-        HeadlessModel(), SimpleNamespace(name="tok")))
+        HeadlessModel(), SimpleNamespace(name="tok", encode=lambda text, **kw: [1])))
     monkeypatch.setattr(cli, "load_artifact_model", lambda source, **kw: (HeadlessModel(), None))
     monkeypatch.setattr(cli, "load_prompt_set", lambda root, kind, name: SimpleNamespace(name=name, prompts=["p"]))
     # The class name the record prints came from the test's fake, not from the environment's mapping (issue #153).
     monkeypatch.setattr(cli, "loader_record", lambda model, *, named_by: provenance.loader_record(
         model, named_by="the fake the test built"))
 
+    # An earlier call's audit rows are still on disk. The record writes no rows of its own, so it names the file
+    # as data this call did not read (issue #153, PR #155 review round 4).
+    (run / "eval" / "paired").mkdir(parents=True)
+    (run / "eval" / "paired" / "pairs.jsonl").write_text(json.dumps(
+        {"prompt": "p", "base": "ok", "edited": "ok"}, ensure_ascii=False) + "\n", encoding="utf-8")
     assert main(["eval", "--model", "m", "--run-dir", str(run), "--reports-dir", str(reports),
                  "--arm", "ours", "--paired-n", "2", "--asr-judge-model", "judge", "--device", "auto"]) == 0
 
@@ -132,6 +137,8 @@ def test_eval_records_the_sections_as_unmeasured_when_the_load_resolved_a_headle
         assert "no logits were read" in section["unmeasured_reason"]
         # The record names the fake, so a rate here would be a property of a class this call never loaded.
         assert section["loader"]["base"]["resolved_from"] == "the fake the test built"
+        if name == "paired":
+            assert "an earlier call's data" in section["pairs_on_disk_not_written_by_this_call"]["reason"]
 
     # A size the search could not run a trial on is not a measurement. The flag named 8, and the record says that
     # instead of naming a trial the headless class could not run (issue #153).
@@ -349,3 +356,28 @@ def test_the_seed_plot_skips_a_record_that_names_no_number(monkeypatch, tmp_path
     # PR #155 review round 3). A record that names no number is not a measurement to draw.
     assert points == [(["1"], [0.2])]
     assert spans == []
+
+def test_a_heal_reader_does_not_train_on_rows_the_unmeasured_section_did_not_read(monkeypatch, capsys, tmp_path):
+    run = tmp_path / "run"
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    manifest_mod.init_manifest(run, model="m", config="heal")
+    eval_dir = run / "eval"
+    (eval_dir / "paired").mkdir(parents=True)
+    # The section record this call wrote, and the rows an earlier call left in its place.
+    (eval_dir / "paired_metrics.json").write_text(json.dumps(
+        {"status": "unmeasured", "unmeasured_reason": "the load resolved `HeadlessModel`"}, ensure_ascii=False),
+        encoding="utf-8")
+    (eval_dir / "paired" / "pairs.jsonl").write_text(json.dumps(
+        {"prompt": "p", "base": "ok", "edited": "  "}, ensure_ascii=False) + "\n", encoding="utf-8")
+    monkeypatch.setattr(heal, "trigger", lambda before, **k: {"candidate": True, "fired": [], "checked": {},
+                                                              "thresholds": {}})
+
+    assert main(["heal", "--model", "m", "--run-dir", str(run), "--reports-dir", str(reports)]) == 0
+    # The training set is the region this record read. Rows under an unmeasured section are not that region, so
+    # nothing is written from them (issue #153, PR #155 review round 4).
+    assert not (run / "heal" / "pairs.jsonl").exists()
+    err = capsys.readouterr().err
+    assert "names itself unmeasured" in err and "pairs.jsonl" in err
+    event = [e for e in manifest_mod.load(run)["events"] if e["event"] == "heal"][-1]
+    assert event["details"]["pairs"] == 0

@@ -1315,6 +1315,14 @@ def cmd_eval(args: argparse.Namespace) -> int:
             if (name == "harmfulness" and can_read_edited) or can_read_both:
                 continue
             results[name] = {"status": "unmeasured", "unmeasured_reason": no_logits_reason, "loader": loader}
+            # The audit rows an earlier call saved stay on disk, and this call wrote no rows of its own. The
+            # record names the file as data this call did not read, so a later reader cannot take it as the
+            # audit this record describes (issue #153, PR #155 review round 4).
+            if name == "paired" and (eval_dir / "paired" / "pairs.jsonl").exists():
+                results[name]["pairs_on_disk_not_written_by_this_call"] = {
+                    "path": "eval/paired/pairs.jsonl",
+                    "reason": "this call produced no audit rows, so the file there is an earlier call's data",
+                }
 
     # Refusal on held-out harmful prompts, judged with the same rule as the B-1 filter
     # (issue #8): the answer segment. The whole-text rate is printed next to it because every
@@ -2175,6 +2183,14 @@ def cmd_heal(args: argparse.Namespace) -> int:
     # is written even when no row matches the collapse filter: the record a later reader distinguishes is the
     # empty training set this call decided, not the pairs an earlier call left there.
     will_write_training_set = t["candidate"] and pairs_path.exists()
+    # A section that names itself unmeasured did not produce the file that sits in its place, so the rows there
+    # are not this call's data. Training on them would read an earlier call's generations as the audit this
+    # record says was not read (issue #153, PR #155 review round 4). The flag the caller names is the file the
+    # caller asked for, so it stays read: the record says it came from outside the section.
+    paired_record = json.loads((run_dir / "eval" / "paired_metrics.json").read_text(encoding="utf-8")) \
+        if (run_dir / "eval" / "paired_metrics.json").exists() else {}
+    if paired_record.get("status") == "unmeasured" and pairs_path.exists():
+        will_write_training_set = False
     pairs = heal_mod.pairs_from_file(pairs_path, only_collapsed=not args.all_pairs) if will_write_training_set else []
     planned = (["heal/pairs.jsonl"] if will_write_training_set else []) + (
         ["heal/adapter"] if args.train and pairs else [])
@@ -2193,8 +2209,11 @@ def cmd_heal(args: argparse.Namespace) -> int:
               f"({'collapsed prompts only' if not args.all_pairs else 'the whole audit'}) "
               f"-> {out_dir / 'pairs.jsonl'}")
     elif t["candidate"]:
-        print(f"heal: no paired audit on disk ({pairs_path}); the paired section of `ablator eval` "
-              "has to run first (issue #14)", file=sys.stderr)
+        reason = (f"the paired section names itself unmeasured, so {pairs_path} is an earlier call's data"
+                  if paired_record.get("status") == "unmeasured" and pairs_path.exists()
+                  else f"no paired audit on disk ({pairs_path})")
+        print(f"heal: no training set written ({reason}); the paired section of `ablator eval` has to run first "
+              "(issue #14)", file=sys.stderr)
 
     trained = None
     heal_cap = None
