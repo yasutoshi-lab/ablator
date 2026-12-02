@@ -74,28 +74,32 @@ def test_the_bytes_a_run_needs_are_counted_apart_from_the_bytes_its_weights_took
 
 
 
-def test_the_inventory_asks_git_only_for_a_path_the_ignore_rule_could_call_tracked(tmp_path, monkeypatch):
-    """A run dir under `runs/` answers no tracking question, so the record does not call git for it. The call is
-    read only when a record sits where the ignore rule could name a tracked file (issue #79, PR #123 review
-    round 1)."""
+def test_the_inventory_reads_the_repo_at_where_the_records_are(tmp_path, monkeypatch):
+    """A run dir inside a checkout can hold a record the repo tracked with a force-add, so the inventory asks git
+    there. A name relative to the run cannot say whether the record is repo content, and a run dir where no repo
+    answers calls nothing tracked and names that it read none (issue #79, PR #123 review round 2)."""
     from ablator import retention
 
-    asked = {"count": 0}
+    checkout = tmp_path / "checkout"
+    outside = tmp_path / "outside"
+    run = build_run(checkout / "runs" / "m" / "gate", {"manifest.yaml": "events: []\n"})
+    build_run(outside, {"manifest.yaml": "events: []\n"})
 
     def fake_run(cmd, **kwargs):
-        asked["count"] += 1
-        return SimpleNamespace(returncode=0, stdout="")
+        if "--show-toplevel" in cmd:
+            top = str(checkout) if Path(cmd[2]).is_relative_to(checkout) else ""
+            return SimpleNamespace(returncode=0, stdout=(top + "\n").encode("utf-8"))
+        return SimpleNamespace(returncode=0, stdout=b"\0".join(part.encode("utf-8") for part in cmd[6:]))
 
     monkeypatch.setattr(retention.subprocess, "run", fake_run)
-    run = build_run(tmp_path / "runs" / "m" / "gate", {"manifest.yaml": "events: []\n"})
     held = retention.inventory(run)
-    assert asked["count"] == 0
-    assert held["tracking_read_from"].startswith("no repo root named")
+    assert held["tracking_read_from"] == str(checkout)
+    # The record inside the checkout is read as the repo names it, so a force-added record can be repo content.
+    assert held["parts"]["manifest"]["in_repo"] is True
 
-    # A record under `reports/` is the one the rule could call repo content, so the repo is read for it.
-    root = build_run(tmp_path / "root", {"reports/responses/m/ours__heldout.jsonl": '{"prompt": "p"}\n'})
-    retention.inventory(root)
-    assert asked["count"] == 1
+    held = retention.inventory(outside)
+    assert held["tracking_read_from"].startswith("no repo answered")
+    assert held["parts"]["manifest"]["in_repo"] is False
 
 
 def test_the_inventory_asks_git_for_the_name_the_repo_would_answer_for(tmp_path, monkeypatch):
@@ -130,7 +134,7 @@ def test_git_names_are_read_without_quoting(tmp_path, monkeypatch):
 
     def fake_run(cmd, **kwargs):
         assert "-z" in cmd, "the names are read from output that git quotes by default"
-        return SimpleNamespace(returncode=0, stdout=name + "\0")
+        return SimpleNamespace(returncode=0, stdout=(name + "\0").encode("utf-8"))
 
     monkeypatch.setattr(retention.subprocess, "run", fake_run)
     assert retention.tracked_paths(tmp_path, [name]) == {name}
@@ -234,7 +238,7 @@ def test_a_record_under_reports_is_repo_content_only_when_the_repo_tracks_it(tmp
     assert held["surviving_only_on_disk"] == ["manifest", "per_item_log", "response_labels"]
     assert held["tracking_read_from"] == str(tmp_path)
     # A run recorded where no repo was named cannot be read as a run whose reports survive.
-    assert inventory(root)["tracking_read_from"].startswith("no repo root named")
+    assert inventory(root)["tracking_read_from"].startswith("no repo answered")
 
 
 def test_a_cited_record_that_is_no_longer_on_disk_is_named_by_the_path(tmp_path):

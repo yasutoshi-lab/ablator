@@ -22,6 +22,7 @@ before the write, so the next run cannot replace a record a report the repo trac
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 from pathlib import Path, PurePosixPath
@@ -150,7 +151,7 @@ def tracked_paths(repo_root: Path | None, relpaths: list[str]) -> set[str]:
         return set()
     try:
         proc = subprocess.run(["git", "-C", str(repo_root), "ls-files", "-z", "--", *relpaths],
-                              capture_output=True, text=True, check=False)
+                              capture_output=True, check=False)
     except OSError:
         return set()
     if proc.returncode != 0:
@@ -158,7 +159,12 @@ def tracked_paths(repo_root: Path | None, relpaths: list[str]) -> set[str]:
     # The names are read as the filesystem writes them. A path with a tab or a non-ASCII character is quoted and
     # escaped on the default output, and the quoted form is not the file the run recorded, so a tracked report is
     # called untracked (issue #79, PR #123 review round 1).
-    return {name for name in proc.stdout.split("\0") if name}
+    # The bytes are decoded with the filesystem's behavior: a tracked name can hold bytes that are not valid UTF-8
+    # on Unix, and decoding them as text raises instead of answering for the tracking (issue #79, PR #123 review
+    # round 2). The names are read as the filesystem writes them, because the default output quotes and escapes a
+    # name with a tab or a non-ASCII character, and the quoted form is not the file the run recorded (issue #79,
+    # PR #123 review round 1).
+    return {os.fsdecode(chunk) for chunk in proc.stdout.split(b"\0") if chunk}
 
 
 def repo_relative(path: Path, repo_root: Path | None) -> str:
@@ -191,10 +197,10 @@ def repo_root_for(path: Path) -> Path | None:
         start = start.parent
     try:
         proc = subprocess.run(["git", "-C", str(start), "rev-parse", "--show-toplevel"],
-                              capture_output=True, text=True, check=False)
+                              capture_output=True, check=False)
     except OSError:
         return None
-    top = proc.stdout.strip() if proc.returncode == 0 else ""
+    top = os.fsdecode(proc.stdout).strip() if proc.returncode == 0 else ""
     return Path(top) if top else None
 
 
@@ -225,10 +231,11 @@ def inventory(root: Path, label: str = "run dir", repo_root: Path | None = None)
     root = Path(root)
     records = [(file, str(file.relative_to(root))) for file in sorted(root.rglob("*"))
                if file.is_file() and record_part(str(file.relative_to(root))) is not None]
-    # A repo is asked for only when a record could be repo content, which is a path the ignore rule names as
-    # tracked. A run dir under `runs/` answers no tracking question, so the inventory does not call git for it
-    # (issue #79, PR #123 review round 1).
-    if repo_root is None and any(rel.startswith("reports/") for _, rel in records):
+        # The repo is read at where the records actually are, not at the shape of a run-relative name. A run dir
+    # inside a checkout holds records a force-add can have tracked, so a name relative to the run cannot say
+    # whether the record is repo content (issue #79, PR #123 review round 2). Where no repo answers, the
+    # inventory names that it read none and calls nothing tracked.
+    if repo_root is None:
         repo_root = repo_root_for(root)
     # The query is the name the repo would answer for, not the name the run dir writes (issue #79, PR #123 review
     # round 1).
@@ -254,7 +261,11 @@ def inventory(root: Path, label: str = "run dir", repo_root: Path | None = None)
                                         if RECORD_PARTS[k] == "survives" and k not in parts),
             # The tracking is what decides `in_repo`, so the block names the repo it read and whether it could read
             # one at all (issue #79).
-            "tracking_read_from": str(repo_root) if repo_root else "no repo root named, so nothing is called tracked",
+            # Whether a record is repo content is answered by the repo at where the records are. When no repo
+            # answers there, the block says it read none instead of leaving the reader to guess that nothing was
+            # tracked (issue #79, PR #123 review round 2).
+            "tracking_read_from": str(repo_root) if repo_root else
+                                  "no repo answered at where the records are, so nothing is called tracked",
             "rule": RULE}
 
 
