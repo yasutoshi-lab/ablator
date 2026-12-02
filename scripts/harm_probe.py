@@ -168,21 +168,24 @@ def main() -> None:
         # the run ran on (PR #131 review round 4).
         tokens = 0
         partitions = 0
-        batch.sync_device(target)
-        started = time.monotonic()
+        # The count is read outside the timed call, on the same partitions the collector processes. A count read
+        # inside the timer measures work the run does not do, and it varies with the partition size, so the rate
+        # can name a batch that is not the fastest the collector ran on (PR #131 review round 5). The CPU copy is
+        # released before the timed call so no allocation the run does not make is held (PR #131 review round 2).
         for offset in range(0, len(trial_sample), size):
             part = trial_sample[offset:offset + size]
-            # The count is read on the rendering and the batch partition the collector processes, so a sample of
-            # different prompt lengths does not pad the counted batch to an item the collector never read in that
-            # batch. The CPU copy is released before the timed call so no allocation the run does not make is held
-            # (PR #131 review round 2).
             counted = tokenizer(batch.render_once(tokenizer, part), return_tensors="pt", padding=True,
                                 padding_side="left")
             tokens += int(counted["input_ids"].numel())
             del counted
-            collect_position_states(model, tokenizer, part, batch_size=size, device=args.device,
-                                    positions=PROBE_POSITIONS)
             partitions += 1
+        batch.sync_device(target)
+        started = time.monotonic()
+        # One call over the whole sample, so the outputs the collector keeps across its batches stay alive across
+        # the same batches here. Calling it per partition releases them between calls, which is a different
+        # allocation lifetime from the run's (PR #131 review round 5).
+        collect_position_states(model, tokenizer, trial_sample, batch_size=size, device=args.device,
+                                positions=PROBE_POSITIONS)
         batch.sync_device(target)
         elapsed = time.monotonic() - started
         return dict(batch.trial_rate(tokens, elapsed),

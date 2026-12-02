@@ -654,11 +654,13 @@ def test_the_probe_records_the_size_the_search_measured(tmp_path, monkeypatch):
     """The probe is a forward-only read, so its size comes from the forward kind (issue #124, PR #130)."""
     called = []
     handed = []
+    order = []
     out_path = tmp_path / "record.json"
 
     def states(model, tokenizer, prompts, **kwargs):
         called.append(kwargs.get("batch_size"))
         handed.append(list(prompts))
+        order.append("collect")
         rows = torch.tensor([[1.0, 1.0] if prompt.startswith("harmful") else [0.0, 0.0] for prompt in prompts])
         value = (rows * 1.0).unsqueeze(0).expand(3, len(prompts), 2).clone()
         return {position: {"indexes": list(range(len(prompts))), "states": value} for position in PROBE_POSITIONS}
@@ -674,6 +676,7 @@ def test_the_probe_records_the_size_the_search_measured(tmp_path, monkeypatch):
         # The trial's batch call hands a padded batch, which the single-item call the index uses does not.
         def __call__(self, texts, **kwargs):
             if isinstance(texts, list):
+                order.append("count")
                 return Batch(len(texts))
             return FakeTokenizer.__call__(self, texts, **kwargs)
 
@@ -721,12 +724,14 @@ def test_the_probe_records_the_size_the_search_measured(tmp_path, monkeypatch):
     assert record["batch_search"]["trial_is_the_callers_workload"]
     called.clear()
     handed.clear()
+    order.clear()
     answer = captured["run_trial"](["harmful a", "harmful b", "harmful c"], 2)
-    # The trial reads every partition the run would process. A size measured on the first partition alone is not a
-    # size the run ran on, because a longer prompt later in the sample can fit it (PR #131 review round 4).
-    assert handed == [["harmful a", "harmful b"], ["harmful c"]]
-    assert called == [2, 2] and answer["partitions_read"] == 2
+    # One collector call over the whole sample, so the outputs the run keeps across its batches stay alive across
+    # the same batches here. Calling the collector per partition releases them between calls, which is a different
+    # allocation lifetime (PR #131 review round 5).
+    assert handed == [["harmful a", "harmful b", "harmful c"]]
+    assert called == [2] and answer["partitions_read"] == 2
     assert answer["items_the_trial_read"] == 3
-    # The collector is handed the prompts, not an already rendered text, so the trial reads the input the run reads.
-    assert all(prompt.startswith("harmful") for part in handed for prompt in part)
+    # The count is read before the timed call, so the rate does not include work the run does not do.
+    assert order == ["count", "count", "collect"]
     assert answer["count_named_as"].endswith("each padded to its own partition")
