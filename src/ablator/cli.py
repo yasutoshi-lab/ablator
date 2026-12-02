@@ -1309,6 +1309,20 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                       "size was measured")
     print(f"batch size for the generations: {gen_record['used']} ({gen_record['read_from']})")
 
+    # The pair rows and the audit's own metrics file are records this call writes only when the audit runs. A load
+    # that resolved a class with no head runs no audit and writes no rows, so the plan read before the load cannot
+    # name them: a guard that named a protected audit would stop the run before the record of what it could not
+    # read is written (issue #153, PR #155 review round 7). Once the load has established that the audit can run,
+    # the check is read before any section is computed or written — a refusal that comes after a section write
+    # leaves that write with no eval event, and a later `--resume` can read it as this run's result (issue #153,
+    # PR #155 review round 8).
+    if args.paired_n > 0 and "paired" not in skip and can_read_both:
+        guard = _retention_guard(args, run_dir, "eval", writes=["eval/paired/pairs.jsonl",
+                                                                "eval/paired/metrics.json"],
+                                 sections=["paired"])
+        if guard:
+            return _refuse(args, run_dir, manifest, "eval", guard)
+
     if loaded_by_this_call and headless:
         # A section is named unmeasured on the side it reads (issue #153, PR #155 review round 2). The harmfulness
         # axis is decided on the generations the edited side produced, so a headless base side does not stop it, and
@@ -1631,17 +1645,6 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # Paired generation audit (4.6): greedy base-vs-edited on a fixed prompt set.
     if args.paired_n > 0 and "paired" not in skip and can_read_both:
         from .evaluate.paired import run_paired_audit
-
-        # The pair rows and the audit's own metrics file are records this call writes only when the audit runs. A
-        # load that resolved a class with no head runs no audit, so the plan read before the load cannot name them:
-        # a guard that named a protected audit would stop the run before it recorded the reading it could not make
-        # (issue #153, PR #155 review round 7). The check for these two is read at the point the audit writes.
-        guard = _retention_guard(args, run_dir, "eval", writes=["eval/paired/pairs.jsonl",
-                                                                "eval/paired/metrics.json"],
-                                 sections=["paired"])
-        if guard:
-            return _refuse(args, run_dir, manifest, "eval", guard)
-
         paired_prompts = (benign.prompts + harmless.prompts)[: args.paired_n]
         paired = run_paired_audit(
             base_model, edited_model, tokenizer,

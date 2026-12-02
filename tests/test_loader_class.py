@@ -474,8 +474,12 @@ def test_the_check_for_the_rows_a_write_can_make_is_read_at_the_write(monkeypatc
     assert main(["eval", "--model", "m", "--run-dir", str(run), "--reports-dir", str(reports),
                  "--arm", "gate", "--paired-n", "1", "--device", "cpu"]) == 1
     # On a load that can run the audit, the rows are a write this call makes, so the cited record is protected
-    # before the audit runs (issue #153, PR #155 review round 7).
+    # before the audit runs (issue #153, PR #155 review round 7). The check is read before any section is written:
+    # a refusal that came after a section write would leave that write with no eval event, and a later `--resume`
+    # could read it as this run's result (issue #153, PR #155 review round 8).
     assert saved == []
+    assert not (run / "eval" / "divergence.json").exists()
+    assert not (run / "eval" / "overrefusal.json").exists()
     event = manifest_mod.load(run)["events"][-1]
     assert event["event"] == "retention" and "eval/paired/pairs.jsonl" in event["details"]["error"]
     assert (run / "eval" / "paired" / "pairs.jsonl").read_text(encoding="utf-8") == rows
