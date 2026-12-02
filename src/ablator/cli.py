@@ -29,7 +29,9 @@ from . import batch
 from . import environment
 from . import manifest as manifest_mod
 from . import reproduce as reproduce_mod
-from .artifacts import (check_message, expected_artifact, expected_hashes, expected_sizes, save_and_verify)
+from .artifacts import (check_message, expected_artifact, expected_hashes, expected_sizes, save_and_verify,
+                        verify_artifact)
+from .shard_export import export_by_shard
 from .data import PromptSet, filter_refused, load_prompt_set, sample, split_contrast_and_eval
 from .edit.kernel import kernel_weights, kernel_weights as make_kernel
 from .edit.search import StrengthSearch, apply_final_edit
@@ -2048,11 +2050,79 @@ def reproduced_recorded_edit(edit_cfg: dict, provenance: dict, stored_rows: int,
     return edit_cfg.get("rank") in (None, stored_rows) and recorded_rows in (None, list(range(stored_rows)))
 
 
+def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, out: Path) -> bool:
+    """Apply the recorded edit one shard at a time (issue #151).
+
+    No model is loaded here, so the event names the files the run read instead of naming a load. A base that is
+    not a directory of files is not streamed: a hub id names a repository, not the shard the run would read, and
+    the record puts that as the case the path could not run.
+    """
+    edit_cfg = manifest.get("edit", {})
+    base = Path(args.model)
+    # The export command names the arm the record put, because its parser does not take one (issue #70).
+    arm = edit_cfg.get("arm") or getattr(args, "arm", None)
+    if not base.is_dir():
+        manifest_mod.append_event(run_dir, manifest, "export", status="error", arm=arm, path=str(out),
+                                  method="shard by shard", loaded_by_this_call=False,
+                                  reason="the shard path reads files. The base this call named is not a directory of "
+                                         "files, so no shard was read.")
+        print(f"NOT STREAMED: the base {base} is not a directory of shard files (issue #151)")
+        return False
+
+    config = json.loads((base / "config.json").read_text(encoding="utf-8")) if (base / "config.json").exists() else {}
+    model_type = str(config.get("model_type") or "").lower()
+    num_layers = int(config.get("num_hidden_layers") or 0)
+    direction = _load_direction(run_dir)
+    stored_rows = direction.shape[0] if direction.dim() == 2 else 1
+    kernel = kernel_weights(num_layers, edit_cfg.get("kernel", {}))
+    attn_alphas = {i: float(k) * float(edit_cfg.get("alpha_attn") or 0.0) for i, k in enumerate(kernel)}
+    mlp_alphas = {i: float(k) * float(edit_cfg.get("alpha_mlp") or 0.0) for i, k in enumerate(kernel)}
+
+    info = export_by_shard(base, out, direction, attn_alphas, mlp_alphas,
+                           edit_cfg.get("norm_mode", "none"), model_type)
+    if not info.get("streamed"):
+        manifest_mod.append_event(run_dir, manifest, "export", status="error", arm=arm, path=str(out),
+                                  method="shard by shard", loaded_by_this_call=False, reason=info["reason"])
+        print(f"NOT STREAMED: {info['reason']} (issue #151)")
+        return False
+
+    check = verify_artifact(out, expected=info["sizes"])
+    manifest_mod.append_event(run_dir, manifest, "export", status="ok" if check["ok"] else "error", arm=arm,
+                              loaded_by_this_call=False, read_from=str(base),
+                              applied_rows=stored_rows,
+                              reproduced_recorded_edit=reproduced_recorded_edit(
+                                  edit_cfg, manifest.get("provenance", {}), stored_rows,
+                                  {"loaded_by_this_call": False, "read_from": str(base)},
+                                  manifest.get("events", []), path="export"),
+                              **info, empty=check["empty"], missing=check["missing"],
+                              malformed=check["malformed"], short=check["short"])
+    print(f"exported BF16 weights to {out} one shard at a time")
+    if not check["ok"]:
+        print(f"INCOMPLETE: {check_message(out, info['sizes'], info['hashes'])} (issue #26)")
+        return False
+    return True
+
+
 def cmd_export(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
     out = run_dir / "artifacts"
-    if not (out.exists() and any(out.iterdir())):
+    if args.streaming:
+        # A dir that already holds files is not written into. An old checkpoint can be picked up by a loader
+        # instead of the weights this run wrote, and an old tokenizer file can be read as this run's tokenizer
+        # (issue #151, PR #162 review round 1, issue #26).
+        if out.exists() and any(out.iterdir()):
+            manifest_mod.append_event(run_dir, manifest, "export", status="refused",
+                                      arm=manifest.get("edit", {}).get("arm") or getattr(args, "arm", None),
+                                      path=str(out),
+                                      method="shard by shard", loaded_by_this_call=False,
+                                      reason="the artifact dir already holds files. The shard path writes a new "
+                                             "directory, so it does not add to an artifact it did not write.")
+            print(f"REFUSED: {out} already holds an artifact. The shard path writes a clean run dir (issue #151)")
+            return 1
+        if not export_from_shards(args, run_dir, manifest, out):
+            return 1
+    elif not (out.exists() and any(out.iterdir())):
         # The base is pinned before the load so the event names the commit the weights came from, not one the
         # reference moved to while the model was being read (issue #70, PR #95 review round 20).
         provenance = manifest.get("provenance", {})
@@ -3204,6 +3274,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("export", help="[5] export BF16 weights (+ optional GGUF rechecks)")
     add_common(p)
+    p.add_argument("--streaming", action="store_true",
+                   help="apply the recorded edit one shard at a time instead of loading the model whole (issue "
+                        "#151). The base has to be a directory of shard files, because a hub id names a repository "
+                        "and not the shard the run reads.")
     p.add_argument("--gguf", action="store_true",
                    help="also convert to GGUF and run per-level refusal rechecks (7-A-3)")
     p.add_argument("--llama-cpp", default=None, help="path to a llama.cpp checkout")
