@@ -55,6 +55,12 @@ def section_producer(events: list[dict], section: str) -> dict | None:
         # computed (issue #47, #119, PR #166 review round 5).
         if section in ((event.get("details") or {}).get("sections") or []):
             return event
+    # A record written before the event named the sections it computed cannot be resolved section by section.
+    # When the run has one successful eval call and it resumed nothing, that call is the only producer the
+    # record can name, so the section is attributed to it. A run with more than one call cannot be resolved this
+    # way, and the gate names the producer as not established (issue #119, PR #166 review round 6).
+    if len(events) == 1 and not (events[0].get("details") or {}).get("resumed_sections"):
+        return events[0]
     return None
 
 
@@ -184,7 +190,8 @@ def eval_decision(run_dir: Path, manifest: dict, arm: str | None = None) -> dict
                         if sec.get("in_the_gate") and "no number the gate can read" in sec.get("read_as", ""))
     passed = bool(in_gate) and not missing and not unreadable and holds and attributed
     return {"read_as": ("every criterion the run named has a section that the gate read as holding" if passed
-                        else "a criterion did not"),
+                        else ("the gate could not read a decision for a criterion whose metric the record put as "
+                              "not a number" if unreadable else "a criterion did not")),
             "criteria_named": dict(crit), "criteria_with_no_section_written": missing,
             "arm_check": {"arm_asked_for": arm, "matched": attributed,
                           "read_as": ("every section in the gate was attributed to the arm the gate was asked for"

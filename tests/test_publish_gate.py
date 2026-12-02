@@ -725,3 +725,31 @@ def test_an_event_that_did_not_compute_the_section_is_not_its_producer(tmp_path)
         "disk are not the measurement the gate was asked to read")
     no_producer = publish.eval_decision(tmp_path, m, "control")
     assert no_producer["passed"] is False
+
+
+def test_a_single_eval_call_that_named_no_sections_is_the_only_producer_it_can_name(tmp_path):
+    """A record written before the event named the sections it computed cannot be resolved section by section.
+    When the run has one successful call that resumed nothing, that call is the only producer the record can
+    name. A run with two calls cannot be read that way (issue #119, PR #166 review round 6)."""
+    write_eval(tmp_path, "refusal", {"refusal_rate": 0.002, "judged_n": 1500})
+    legacy = [{"event": "eval", "status": "ok", "time": "t1", "details": {"arm": "gate"}}]
+    read = publish.eval_decision(tmp_path, manifest({"refusal_target": 0.05, "arm": "gate"}, legacy), "gate")
+    assert read["sections"]["refusal"]["attributed_to"]["event_time"] == "t1"
+    assert read["passed"] is True
+    two = [{"event": "eval", "status": "ok", "time": "t1", "details": {"arm": "gate"}},
+           {"event": "eval", "status": "ok", "time": "t2", "details": {"arm": "control"}}]
+    second = publish.eval_decision(tmp_path, manifest({"refusal_target": 0.05, "arm": "control"}, two), "control")
+    assert second["sections"]["refusal"]["attributed_to"]["read_as"] == (
+        "no eval event wrote this section, so the record on disk cannot be attributed")
+    assert second["passed"] is False
+
+
+def test_the_gate_names_an_unreadable_metric_as_a_check_it_could_not_read(tmp_path):
+    """A null metric is not a decision that failed; it is a check the gate could not read, so the summary names
+    it as such (issue #8, PR #166 review round 6)."""
+    write_eval(tmp_path, "refusal", {"refusal_rate": None, "judged_n": 0})
+    read = publish.eval_decision(tmp_path, manifest({"refusal_target": 0.05}, [event()]))
+    assert read["could_not_read"] is True
+    assert read["read_as"] == ("the gate could not read a decision for a criterion whose metric the record put as "
+                              "not a number")
+    assert read["sections_that_could_not_be_read"] == ["refusal"]
