@@ -298,16 +298,18 @@ def cmd_routing(args: argparse.Namespace) -> int:
     # The two sets the run named are read as the sides they are, so the record can tell which side answered for
     # which share (issue #133).
     sets = {"harmful": args.sets[0], "benign": args.sets[1]}
-    # A count reads no rate, so the batch here is the number the flag named: a search that measured a size is a
-    # different reading, and this path does not run one (issue #124, #133).
-    batch_named = args.batch_size
-    size = int(batch_named) if str(batch_named).isdigit() else 8
-    batch_read_as = ("the number the flag named" if str(batch_named).isdigit()
-                     else "the default the run read on, because the count ran no search")
+    prompt_sets = {side: load_prompt_set(args.data_root, side, sets[side]) for side in ("harmful", "benign")}
+    # The count reads no rate, so the size is what the flag named. A flag that asked for `auto` or `0` asks for
+    # the doubling search, and this path runs it on the forward calls the count uses, so the record names the
+    # measured size instead of a fallback the run never read (issue #124, #133, PR #169 review round 1).
+    batch_record = batch.resolve(model, tokenizer, prompt_sets["harmful"].prompts,
+                                 requested=args.batch_size, kind="forward_only",
+                                 named_by="the flag the routing call named", device=args.device, side="harmful")
+    size = int(batch_record["used"])
     sides_read = {}
     for side in ("harmful", "benign"):
         current["side"] = side
-        prompt_set = load_prompt_set(args.data_root, side, sets[side])
+        prompt_set = prompt_sets[side]
         if not prompt_set.prompts:
             sides_read[side] = {"set": sets[side], "read_as": "the side named no prompt, so no token was read",
                                 "prompts": 0}
@@ -327,7 +329,7 @@ def cmd_routing(args: argparse.Namespace) -> int:
     record = routing.save_artifact(counters, scale, Path(args.out), {
         "model": args.model, "arm": args.arm, "position": args.position, "top_k": args.top_k,
         "mapping": args.mapping, "eps": args.eps, "min_weight": args.min_weight, "sets": sets,
-        "batch_size": batch_named, "batch_size_read_as": batch_read_as, "sides_read": sides_read,
+        "batch_size": args.batch_size, "batch_search": batch_record, "sides_read": sides_read,
         "routers_counted": [n for n in named if "counted" in n["read_as"]],
         "gates_not_counted": [n for n in named if "did not count" in n["read_as"]],
     })

@@ -29,14 +29,19 @@ class RouterCounters:
     model did not read, and the table would be read as a selection the model never made.
     """
 
-    def __init__(self, top_k: int, position: str = "all_tokens"):
+    def __init__(self, top_k: int, position: str = "all_tokens", expert_count: int | None = None):
         if position not in POSITIONS:
             raise ValueError(f"The position {position!r} is not one of {POSITIONS}, so the count cannot name "
                              "which tokens it read")
         self.top_k = int(top_k)
         self.position = position
+        # The expert count the config put, used when the router answers with indices and the shape
+        # cannot name it (issue #133, PR #169 review round 1).
+        self.expert_count = int(expert_count) if expert_count is not None else None
         self.counts: dict[int, list[int]] = {}
         self.probability_sum: dict[int, list[float]] = {}
+        self.probability_not_read: dict[int, str] = {}
+        self.experts_named_by: dict[int, str] = {}
         self.tokens_read: dict[int, int] = {}
         self.rows_read: dict[int, int] = {}
 
@@ -52,28 +57,78 @@ class RouterCounters:
             return []
         return [live[-1]] if self.position == "final_token" else live
 
-    def record(self, layer: int, logits: torch.Tensor, attention_mask: torch.Tensor | None = None) -> dict:
-        """One forward's selection, read on the position the run named (issue #133).
+    def selection(self, output, mask):
+        """The selection the router put and the probabilities it put, on the shape the output carries (issue #133,
+        PR #169 review round 1).
 
-        `logits` is (batch, seq, experts), or (batch, experts) for a forward that read one position per row. The
-        top-k selection is read from the logits the router put, not from a threshold: a router that names k reads
-        k experts per token even when its probabilities are flat.
+        A gate that receives flattened token states answers (batch * seq, experts): reading those rows as batch
+        rows puts the wrong positions on the count, so the split is read from the mask the batch carried. A gate
+        that returns a tuple is read only when an element is a tensor the count can put the selection on: an
+        integer element is the selection the router itself made, and a float element is the logits the top-k is
+        read from. A router that answered with indices put no probability mass, so the probability side names
+        nothing read instead of zeros a later mapping could divide by.
         """
-        if logits.dim() == 2:
+        if isinstance(output, torch.Tensor):
+            tensors, source = [output], "the logits the router put"
+        elif isinstance(output, (tuple, list)):
+            tensors = [x for x in output if isinstance(x, torch.Tensor)]
+            if not tensors:
+                return None, None, None, ("the gate returned a tuple with no tensor the count can read"), None, ""
+            ints = [t for t in tensors if not t.is_floating_point()]
+            if ints:
+                picked = ints[0]
+                if picked.dim() == 2:
+                    picked = picked.unsqueeze(1)
+                if picked.dim() != 3:
+                    return None, None, None, ("the tuple's integer element is not (batch, seq, k), so no row can "
+                                              "be read as one token's selection"), None, ""
+                count = self.expert_count
+                named = ("the expert count the config put" if count else
+                         "the largest index the router put, not the expert count the config named")
+                count = count or (int(picked.max()) + 1 if picked.numel() else 0)
+                return picked, None, mask, ("the indices the router returned. No probability mass was put, so "
+                                            "the probability side names nothing read"), count, named
+            source = "the logits the router put on the tuple's float element"
+        else:
+            return (None, None, None,
+                    ("the gate answered with something the count cannot read as a selection"), None, "")
+        logits = tensors[0]
+        if logits.dim() == 2 and mask is not None and mask.ndim == 2:
+            batch, seq = int(mask.shape[0]), int(mask.shape[1])
+            if int(logits.shape[0]) == batch * seq:
+                # The flattened rows are the tokens the batch carried, not the batch itself (issue #133).
+                logits = logits.reshape(batch, seq, int(logits.shape[1]))
+            elif int(logits.shape[0]) == batch:
+                logits = logits.unsqueeze(1)
+        elif logits.dim() == 2:
             logits = logits.unsqueeze(1)
         if logits.dim() != 3:
-            raise ValueError(f"The router answered with {tuple(logits.shape)}, which is not "
-                             "(batch, seq, experts), so no row can be read as one token's selection")
-        batch, _, experts = (int(x) for x in logits.shape)
-        if attention_mask is not None and attention_mask.shape[0] != batch:
-            raise ValueError(f"The batch carries {batch} rows and the mask names {attention_mask.shape[0]}, so "
+            return (None, None, None, (f"the router answered with {tuple(logits.shape)}, which is not "
+                                      "(batch, seq, experts), so no row can be read as one token's selection"),
+                    None, "")
+        picked = torch.topk(logits, k=min(self.top_k, int(logits.shape[2])), dim=-1).indices
+        return (picked, torch.softmax(logits.float(), dim=-1), mask, source, int(logits.shape[2]),
+                "the shape the router put")
+
+    def record(self, layer: int, output, attention_mask: torch.Tensor | None = None) -> dict:
+        """One forward's selection, read on the position the run named (issue #133)."""
+        picked, probs, mask, source, experts, experts_named_by = self.selection(output, attention_mask)
+        if picked is None:
+            return {"position": self.position, "top_k": self.top_k, "read_as": source, "counted": False}
+        batch = int(picked.shape[0])
+        if mask is not None and int(mask.shape[0]) != batch:
+            raise ValueError(f"The selection carries {batch} rows and the mask names {int(mask.shape[0])}, so "
                              "the count cannot name which rows the forward read (issue #133)")
+        if experts_named_by:
+            self.experts_named_by[layer] = experts_named_by
         row_counts = self.counts.setdefault(layer, [0] * experts)
         row_sums = self.probability_sum.setdefault(layer, [0.0] * experts)
-        probs = torch.softmax(logits.float(), dim=-1)
-        picked = torch.topk(logits, k=min(self.top_k, experts), dim=-1).indices
+        if probs is None:
+            # The router put a selection and no probability mass: the sum is named as nothing read, not as zeros
+            # that a later mapping could divide by (issue #133, PR #169 review round 1).
+            self.probability_not_read[layer] = source
         for row in range(batch):
-            places = self.positions_read(row, attention_mask)
+            places = self.positions_read(row, mask)
             if not places:
                 continue
             self.rows_read[layer] = self.rows_read.get(layer, 0) + 1
@@ -81,17 +136,21 @@ class RouterCounters:
             for pos in places:
                 for index in picked[row, pos].tolist():
                     row_counts[index] += 1
-                for i, p in enumerate(probs[row, pos].tolist()):
-                    row_sums[i] += float(p)
+                if probs is not None:
+                    for i, p in enumerate(probs[row, pos].tolist()):
+                        row_sums[i] += float(p)
         return {"position": self.position, "top_k": self.top_k, "experts": experts,
-                "counted_from": "the top-k selection the router put on the positions the mask names"}
+                "counted_from": source, "experts_named_by": experts_named_by}
 
     def table(self) -> dict[str, Any]:
         return {"position": self.position, "top_k": self.top_k,
                 "layers": {int(layer): {"counts": list(self.counts[layer]),
                                         "probability_sum": [round(v, 6) for v in self.probability_sum[layer]],
                                         "rows_read": self.rows_read.get(layer, 0),
-                                        "tokens_read": self.tokens_read.get(layer, 0)}
+                                        "tokens_read": self.tokens_read.get(layer, 0),
+                                        "probability_read_as": self.probability_not_read.get(layer,
+                                             "the probability mass the router put on these positions"),
+                                        "experts_named_by": self.experts_named_by.get(layer)}
                            for layer in sorted(self.counts)}}
 
 
@@ -124,9 +183,12 @@ def expert_scale(counters_by_side: dict[str, RouterCounters], mapping: str = "di
         total = {side: sum(counts[side]) for side in (harmful, benign)}
         experts = len(counts[harmful])
         values, excluded = [], []
+        tokens = {side: counters_by_side[side].tokens_read.get(layer, 0) for side in (harmful, benign)}
+        probability_missing = any(layer in counters_by_side[side].probability_not_read
+                                    for side in (harmful, benign))
         for e in range(experts):
             weight = float(sums[harmful][e])
-            if weight < min_weight:
+            if mapping != "smoothed_ratio" and weight < min_weight:
                 excluded.append({"expert": e,
                                  "reason": f"the cumulative router weight {round(weight, 6)} is under the "
                                            f"{min_weight} the run named"})
@@ -136,14 +198,25 @@ def expert_scale(counters_by_side: dict[str, RouterCounters], mapping: str = "di
                 value = (counts[harmful][e] / total[harmful] - counts[benign][e] / total[benign]
                          if total[harmful] and total[benign] else None)
             elif mapping == "smoothed_ratio":
-                top = max(max(counts[harmful]) + eps, max(counts[benign]) + eps)
-                value = (counts[harmful][e] + eps) / top if top else None
+                # Both sides' counts for this expert enter the ratio; the layer-wide maximum is read after the
+                # ratios, so an expert's own ratio cannot be flat because another expert's count moved (issue
+                # #133, PR #169 review round 1).
+                value = (counts[harmful][e] + eps) / (counts[benign][e] + eps) if counts[benign][e] + eps else None
             else:
-                value = (sums[harmful][e] / total[harmful] - sums[benign][e] / total[benign]
-                         if total[harmful] and total[benign] else None)
-            values.append(None if value is None else round(float(value), 6))
-        per_layer[layer] = {"scale": values, "excluded": excluded,
-                            "read_as": f"{mapping} between {harmful!r} and {benign!r} on the counts they put"}
+                # A mean is read on the tokens the side counted, not on the selections it put: a top-k of k adds
+                # k selections per token, so dividing by the selections would move the number with k alone.
+                value = (sums[harmful][e] / tokens[harmful] - sums[benign][e] / tokens[benign]
+                         if tokens[harmful] and tokens[benign] and not probability_missing else None)
+            values.append(None if value is None else float(value))
+        if mapping == "smoothed_ratio":
+            top = max((v for v in values if v is not None), default=None)
+            values = [None if v is None or not top else v / top for v in values]
+        note = (". The probability side names nothing read, so the mean cannot be computed there"
+                if probability_missing and mapping == "weighted_mean" else "")
+        per_layer[layer] = {"scale": [None if v is None else round(v, 6) for v in values],
+                            "excluded": excluded,
+                            "read_as": (f"{mapping} between {harmful!r} and {benign!r} on the counts they put"
+                                        + note)}
     return {"mapping": mapping, "eps": float(eps), "min_weight": float(min_weight),
             "sides_named": [harmful, benign], "per_layer": per_layer,
             "read_as": "the scale was computed on the counts the two sides put"}

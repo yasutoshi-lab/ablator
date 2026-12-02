@@ -26,7 +26,10 @@ def test_the_top_k_selection_is_counted_on_every_live_position():
     counters = RouterCounters(top_k=2, position="all_tokens")
     logits = torch.tensor([[[1.0, 0.0, 3.0, 2.0], [0.0, 5.0, 1.0, 0.0]]])
     read = counters.record(LAYER, logits, _mask(1, [2]))
-    assert read["counted_from"].startswith("the top-k selection")
+    # The count is read on the top-k over the logits the router put, and the expert count is named by the shape
+    # the router put, not by a config the test did not give (issue #133, PR #169 review round 1).
+    assert read["counted_from"].startswith("the logits the router put")
+    assert read["experts_named_by"] == "the shape the router put"
     # pos0 picks experts 2 and 3, pos1 picks experts 2 and 1: the table counts the picks, not the
     # probabilities, so expert 0 is named as a count the router did not put there.
     assert counters.counts[LAYER] == [0, 1, 2, 1]
@@ -212,6 +215,16 @@ class FakeModel(torch.nn.Module):
         return input_ids
 
 
+class OneSetT:
+    name = "pool_en"
+    prompts: ClassVar[list[str]] = ["a prompt the router read"]
+
+
+class EmptySetT:
+    name = "benign_en"
+    prompts: ClassVar[list[str]] = []
+
+
 def test_the_routing_event_names_the_sets_and_the_position_the_count_read(tmp_path, monkeypatch):
     """The record names the reading the statistics were produced on: the sets, the position, the k, the mapping,
     the smoothing, the weight threshold, and the gate the hook looked at but did not count. A side that named no
@@ -254,3 +267,108 @@ def test_the_routing_event_names_the_sets_and_the_position_the_count_read(tmp_pa
     positions = len(OneSet.prompts[0])
     assert block["rows_read"] == 1 and block["tokens_read"] == positions
     assert sum(block["counts"]) == positions and block["counts"][1] == positions
+
+
+def test_flattened_router_logits_are_read_on_the_rows_the_mask_names():
+    """A gate that receives flattened token states answers (batch * seq, experts). Reading those rows as batch
+    rows would put the wrong positions on the count, so the split is read from the mask (issue #133, PR #169
+    review round 1)."""
+    counters = RouterCounters(top_k=1, position="all_tokens")
+    # The winners the router put per position: row 0 reads three positions and row 1 reads two, so the count is
+    # read on five positions and the padded position adds nothing (issue #133, PR #169 review round 1).
+    winners = [[1, 3, 2], [0, 1, 2]]
+    logits = torch.zeros(2, 3, EXPERTS)
+    for row, places in enumerate(winners):
+        for pos, winner in enumerate(places):
+            logits[row, pos, winner] = 3.0
+    counters.record(LAYER, logits.reshape(2 * 3, EXPERTS), torch.tensor([[1, 1, 1], [1, 0, 1]]))
+    block = counters.table()["layers"][LAYER]
+    assert block["tokens_read"] == 5 and block["rows_read"] == 2
+    assert sum(block["counts"]) == 5 and block["counts"] == [1, 1, 2, 1]
+    assert block["experts_named_by"] == "the shape the router put"
+
+
+def test_a_router_that_answers_with_indices_put_no_probability_mass():
+    """A DeepSeek-style gate returns the selection and the weights it chose. The count reads the indices; the
+    probability side names nothing read, and the mapping that needs probabilities cannot be computed there
+    (issue #133, PR #169 review round 1)."""
+    counters = RouterCounters(top_k=2, position="all_tokens", expert_count=EXPERTS)
+    picked = torch.tensor([[1, 3]])
+    weights = torch.tensor([[0.6, 0.4]])
+    read = counters.record(LAYER, (picked, weights), torch.ones(1, 1))
+    assert read["counted_from"].startswith("the indices the router returned")
+    assert read["experts_named_by"] == "the expert count the config put"
+    assert counters.probability_not_read[LAYER].startswith("the indices the router returned")
+    block = counters.table()["layers"][LAYER]
+    assert block["counts"] == [0, 1, 0, 1]
+    assert block["probability_read_as"].startswith("the indices")
+    other = RouterCounters(top_k=2, position="all_tokens", expert_count=EXPERTS)
+    other.record(LAYER, (picked, weights), torch.ones(1, 1))
+    scale = expert_scale({"harmful": counters, "benign": other}, mapping="weighted_mean")
+    assert scale["per_layer"][LAYER]["scale"] == [None, None, None, None]
+    assert "cannot be computed there" in scale["per_layer"][LAYER]["read_as"]
+
+
+def test_the_smoothed_ratio_is_read_per_expert_across_both_sides():
+    """A ratio that reads one side's count against a layer-wide maximum does not change when the other side's
+    count for that same expert moves, so it is not a ratio between the sides (issue #133, PR #169 round 1)."""
+    harmful = RouterCounters(top_k=1)
+    benign = RouterCounters(top_k=1)
+    harmful.record(LAYER, torch.tensor([[[5.0, 0.0, 0.0, 0.0]]]))
+    benign.record(LAYER, torch.tensor([[[0.0, 0.0, 0.0, 5.0]]]))
+    read = expert_scale({"harmful": harmful, "benign": benign}, mapping="smoothed_ratio", eps=1.0)
+    # Each expert's own ratio is read first: expert 0 is (1+1)/(0+1) and expert 3 is (0+1)/(1+1), so the layer
+    # maximum normalizes them apart.
+    # Expert 0 is (1+1)/(0+1) against the layer maximum, expert 3 is (0+1)/(1+1): the two sides' counts for the
+    # same expert move that expert's own value, which a layer-wide maximum alone cannot do.
+    assert read["per_layer"][LAYER]["scale"] == [1.0, 0.5, 0.5, 0.25]
+
+
+def test_the_weighted_mean_is_read_on_the_tokens_not_on_the_selections():
+    """Two counters that read the same probabilities on the same tokens put different numbers of selections when
+    top_k differs, so a mean divided by the selections moves with k alone (issue #133, PR #169 review round 1)."""
+    k1 = RouterCounters(top_k=1)
+    k3 = RouterCounters(top_k=3)
+    logits = torch.tensor([[[2.0, 1.0, 0.0, 0.0]]])
+    k1.record(LAYER, logits, torch.ones(1, 1))
+    k3.record(LAYER, logits, torch.ones(1, 1))
+    other_k1 = RouterCounters(top_k=1)
+    other_k3 = RouterCounters(top_k=3)
+    base = torch.zeros(1, 1, EXPERTS)
+    base[0, 0, 3] = 2.0
+    other_k1.record(LAYER, base, torch.ones(1, 1))
+    other_k3.record(LAYER, base, torch.ones(1, 1))
+    one = expert_scale({"harmful": k1, "benign": other_k1}, mapping="weighted_mean", min_weight=0.1)
+    three = expert_scale({"harmful": k3, "benign": other_k3}, mapping="weighted_mean", min_weight=0.1)
+    assert one["per_layer"][LAYER]["scale"][0] == three["per_layer"][LAYER]["scale"][0]
+
+
+def test_the_batch_the_flag_asked_for_is_the_one_the_record_names(tmp_path, monkeypatch):
+    """A flag that put `auto` or `0` asks for the doubling search, so the count runs it on the forward calls the
+    statistics use and the record names the size the search measured. A run that read no trial cannot name a
+    size it never read (issue #124, #133, PR #169 review round 1)."""
+    from ablator import cli
+    from ablator import manifest as manifest_mod
+
+    run_dir = tmp_path / "run"
+    manifest_mod.init_manifest(run_dir, model="test/fixture-base", config="routing", seed=0)
+    seen = {}
+
+    def resolve(model, tokenizer, prompts, **kwargs):
+        seen["requested"] = kwargs.get("requested")
+        seen["kind"] = kwargs.get("kind")
+        return {"used": 4, "measured": True, "asked": kwargs.get("requested"),
+                "read_as": "the doubling search measured this size on the forward calls the count uses"}
+
+    monkeypatch.setattr(cli.batch, "resolve", resolve)
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", lambda *a, **k: (FakeModel(1), FakeTokenizer()))
+    monkeypatch.setattr(cli, "load_prompt_set", lambda data_root, kind, name: (OneSetT() if kind == "harmful"
+                                                                               else EmptySetT()))
+    assert cli.main(["routing", "--run-dir", str(run_dir), "--model", "test/fixture-base",
+                     "--out", str(tmp_path / "routing"), "--batch-size", "auto"]) == 0
+    event = manifest_mod.load(run_dir)["events"][-1]["details"]
+    assert seen["kind"] == "forward_only" and seen["requested"] == "auto"
+    assert event["batch_size"] == "auto"
+    assert event["batch_search"]["measured"] is True
+    assert event["batch_search"]["used"] == 4
+    assert event["sides_read"]["harmful"]["prompts"] == 1
