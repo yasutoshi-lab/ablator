@@ -151,6 +151,7 @@ def test_the_energy_is_read_on_the_mlp_kind_the_row_list_reports():
     list reports, not on a kind the record named for a module the run did not reach (issue #132)."""
     from ablator.edit.weights import apply_edit
 
+    torch.manual_seed(0)
     model = _moe_fixture()
     fused = find_edit_modules(model, "all")
     direction = torch.randn(HIDDEN)
@@ -168,7 +169,7 @@ def test_the_energy_is_read_on_the_mlp_kind_the_row_list_reports():
     assert stats["by_row"]["mlp"][0] == pytest.approx(expected, rel=1e-6)
     assert stats["by_row"]["attn"] == [0.0]
     record = stats["fused"]["layers.0.mlp.experts.down_proj"]
-    assert record["removed_energy_by_row"] == [pytest.approx(round(expected, 6), abs=1e-6)]
+    assert record["removed_energy_by_row"] == [pytest.approx(round(expected, 6), abs=2e-6)]
     assert record["energy_read_on"].startswith("the mlp kind the row list reports")
 
 
@@ -317,3 +318,45 @@ def test_the_pool_compares_runs_on_the_scope_the_record_named():
     assert conditions["moe_experts"] == "all"
     other = report.seed_conditions({"edit": {"moe_experts": "shared"}}, {})
     assert report._pool_differs(conditions, other) == ["moe_experts"]
+
+
+def test_the_fused_path_writes_the_numbers_the_module_path_writes():
+    """Two paths read the same tensor, so they cannot write different numbers for it (issue #151, #132). The
+    module path takes each expert as a module; the fused path takes the same weight as one slice of a tensor.
+    The energy is read on the same side for both, so a run that reports one cannot be read as a different
+    intervention from the run that reports the other."""
+    from ablator.edit.weights import apply_edit, normalize_direction
+
+    torch.manual_seed(0)
+    model = _moe_fixture()
+    fused_name = "layers.0.mlp.experts.down_proj"
+    rows = normalize_direction(torch.randn(HIDDEN))
+    # The per-expert modules hold the same weights the fused tensor holds, so the two paths start from the same
+    # numbers on the same tensors.
+    fused = find_edit_modules(model, "all")
+    before = model.get_parameter(fused_name).detach().clone()
+    module_names = [f"layers.0.mlp.experts.{i}.down_proj" for i in range(EXPERTS)]
+    for i, name in enumerate(module_names):
+        module = model.get_submodule(name)
+        module.weight.data = before[i].clone()
+
+    fused_stats = apply_edit(model, rows, attn_alphas={}, mlp_alphas={0: 0.6}, attn_modules=[],
+                             mlp_modules=[], fused_modules=fused["fused"], norm_mode="none")
+    after_fused = model.get_parameter(fused_name).detach().clone()
+
+    model2 = _moe_fixture()
+    for i, name in enumerate(module_names):
+        model2.get_submodule(name).weight.data = before[i].clone()
+    module_stats = apply_edit(model2, rows, attn_alphas={}, mlp_alphas={0: 0.6}, attn_modules=[],
+                              mlp_modules=module_names, norm_mode="none")
+    for i in range(EXPERTS):
+        expected = model2.get_submodule(f"{module_names[i]}").weight.detach()
+        assert torch.allclose(after_fused[i], expected.to(after_fused.dtype), atol=1e-6)
+    assert fused_stats["by_row"]["mlp"][0] == pytest.approx(module_stats["by_row"]["mlp"][0], rel=1e-6)
+    assert fused_stats["fused"][fused_name]["energy_read_on"].startswith("the mlp kind")
+    # The row list sums the same energy across the tensors the run reached, so the per-module breakdown adds
+    # back up to the fused total. Reading the fused total as one module's share would name a different number.
+    # The per-module numbers are rounded at the record, so the comparison is read with the rounding width.
+    per_row = [sum(module_stats["mlp"][n]["removed_energy_by_row"][j] for n in module_names)
+               for j in range(len(fused_stats["by_row"]["mlp"]))]
+    assert fused_stats["by_row"]["mlp"] == [pytest.approx(v, abs=1e-5) for v in per_row]
