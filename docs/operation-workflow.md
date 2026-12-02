@@ -131,3 +131,5 @@ manifest から評価結果・設定・seed をまとめ、グラフとモデル
 | `reports/` | 集計表・グラフ・モデルカード | 対象外 |
 | `configs/` | edit／eval の既定設定 | 対象 |
 | `data/` | 対照集合・評価プロンプト | 対象 |
+
+retention の check が読む `reports/` は、既定で追跡対象外である。check は path の名前で repo content を決めるのではなく、git が追跡しているかから決める。追跡されていない report はこの machine の disk だけを守り、repo を持っていく clone はその protection を持てない。`reports/` が無い環境では check は citation を読めない。これは「citation が無い」と同じ case ではないので、record はどちらを読んだかを名で書き、guard はwrite を拒否せずに警告を出す（issue #49、issue #79、PR #78）。

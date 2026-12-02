@@ -79,7 +79,7 @@ ablator/
 │       ├── direction/        # 推定した方向（.safetensors）と幾何情報
 │       ├── artifacts/        # 編集済み BF16 重み・（必要なら）GGUF
 │       └── eval/             # 生の評価出力（JSON）
-├── reports/                  # 集計表・比較表（markdown/json、git 管理する）
+├── reports/                  # 集計表・比較表（markdown/json、git 管理外。追跡対象にする文件は `git add -f`で入れる)
 └── tests/
 ```
 
@@ -88,7 +88,7 @@ ablator/
 - **`ablation-research/` を参照層として凍結**し、本リポジトリ本体（`src/ablator/`）と混ぜない。13 件の clone は横断比較の対照（同じモデル・同じ評価で走らせるサブジェクト）として使う。自前実装の品質担保は「既存ツールとの同一条件比較」で行うのが最も説得力がある（調査記録 13 節の未解決の問い「Heretic と abliterix を同じモデル・同じ評価で比べた数値がない」に自前実装も加わる形）
 - **extract と edit を分離**する。方向の推定（活性空間）と適用（重み空間）は検証の単位が違う。調査記録 6.2 節の「確認手段の 3 層」のうち、幾何学的確認（extract）と挙動確認（edit＋eval）を別ファイルにすることで、どちらが壊れているかを切り分けられる
 - **推論時介入版（hooks.py）を重み版と必ず並行提供する**。FailSpy が両方式を持ち、Sumandora はフック版しかない。フック版は「方向が正しいか」の検証と、編集前の素早い試行に使える。フック版と重み版で挙動が一致すること自体をテスト項目にする
-- **runs/ と reports/ を分ける**。生データ（大きい・git 管理外）と、再現性のある要約（git 管理）を分離する
+- **runs/ と reports/ を分ける**。生データ（大きい・git 管理外）と、再現性のある要約（git 管理）を分離する。`reports/` は issue #77（PR #78）で追跡対象外になった。retention の check は `reports/` を repo content と扱わず、git が追跡しているかから読む。force-add した record だけが repo content であり、path の名前では二つを分けられない（issue #79）
 - **manifest.yaml を成果物の中心**にする。調査記録が繰り返し指摘する「provenance の不在」（huihui のカードに方向推定過程が書かれていない等）への直接の対策
 
 ---

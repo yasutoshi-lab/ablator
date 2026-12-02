@@ -44,7 +44,12 @@ from .hooks import AblationHook
 from .provenance import (cap_record, load_artifact_model, load_model_and_tokenizer, max_memory_for_load,
                          pinned_commit, real_device, same_base_as_recorded)
 from .report import claim_types, comparison_table, load_eval_results, plot_tradeoff, render_model_card
-from .retention import SECTION_FILES, check_overwrite, check_readback, record_estimate
+from .retention import SECTION_FILES, check_overwrite, check_readback, protection_note, record_estimate
+
+# The reports the guard reads are repo content only where this repo tracks them, so the guard names the repo it
+# asked. A run written in a fresh clone has no reports dir, and the protection it reads is not the protection the
+# repo carries (issue #79).
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _default_device() -> str:
@@ -455,8 +460,15 @@ def _retention_guard(args: argparse.Namespace, run_dir: Path, event: str,
     """
     if args.overwrite_cited:
         return None
-    return check_overwrite(run_dir, Path(args.reports_dir), event, getattr(args, "arm", None),
-                           writes, write_dir, fields, sections)
+    guard = check_overwrite(run_dir, Path(args.reports_dir), event, getattr(args, "arm", None),
+                            writes, write_dir, fields, sections)
+    # The write is not refused when nothing cites the run, so the guard has no sentence to record. It still names
+    # the case it could not read, because a run protected by nothing is a run whose next clear can take the only
+    # copy of the judgement (issue #79).
+    note = protection_note(run_dir, Path(args.reports_dir), REPO_ROOT)
+    if note:
+        print(note)
+    return guard
 
 
 def _refuse(args: argparse.Namespace, run_dir: Path, manifest: dict, event: str, guard: str) -> int:
@@ -1325,7 +1337,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # two are not the same number on a 27B model.
     prior_retention = ((prior_event or {}).get("details") or {}).get("retention") or {}
     retention = record_estimate(run_dir, Path(args.reports_dir), getattr(args, "arm", None),
-                                tokenizer, args.cost_per_million_tokens, prior_retention.get("generation_cost"))
+                                tokenizer, args.cost_per_million_tokens, prior_retention.get("generation_cost"),
+                                repo_root=REPO_ROOT)
     # A fully resumed run loads nothing, so no tokenizer is in hand. The token part of the cost was measured
     # by the call that generated the responses, so this event carries that measurement forward instead of
     # replacing it with an unmeasured one. Only the measurement is carried: the price the caller gives now is
@@ -2271,12 +2284,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     def add_retention_args(p: argparse.ArgumentParser):
         p.add_argument("--reports-dir", default="reports",
-                       help="the committed reports. A run dir a report cites already holds the record that "
-                            "report reads, so a second call into the same dir replaces it instead of "
-                            "adding to it (issue #49). The check reads this directory before anything is "
-                            "written.")
+                       help="the reports the retention check reads. A run dir a report cites already holds the "
+                            "record that report reads, so a second call into the same dir replaces it instead of "
+                            "adding to it (issue #49). The check reads this directory before anything is written. "
+                            "`reports/*` is not repo content by default, so a fresh clone reads no citation here: "
+                            "the check names that as the case it could not read and warns, and it does not refuse "
+                            "a write that nothing protects (issue #79)")
         p.add_argument("--overwrite-cited", action="store_true",
-                       help="write even when the record this call would replace is one a committed report "
+                       help="write even when the record this call would replace is one a tracked report "
                             "cites. Without it the write is refused, because the report cannot be read "
                             "back afterwards (issue #49)")
         p.add_argument("--cost-per-million-tokens", type=float, default=None,
