@@ -20,6 +20,7 @@ from ablator import backend, cli, heal, provenance, report
 from ablator import manifest as manifest_mod
 from ablator.cli import main
 from ablator.evaluate import harmfulness
+from ablator.evaluate import paired as paired_mod
 from ablator.retention import SECTION_FILES
 
 
@@ -420,3 +421,61 @@ def test_pairs_the_caller_named_are_read_even_when_the_run_section_is_unmeasured
     assert row["prompt"] == "q"
     event = [e for e in manifest_mod.load(run)["events"] if e["event"] == "heal"][-1]
     assert event["details"]["pairs"] == 1
+
+def _cited_run(tmp_path, monkeypatch, model_factory):
+    """A run a report cites, with a paired audit already on disk and the loaders patched (issue #153)."""
+    run = tmp_path / "runs" / "m" / "gate"
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    manifest_mod.init_manifest(run, model="m", config="eval")
+    (run / "artifacts").mkdir()
+    (run / "eval" / "paired").mkdir(parents=True)
+    rows = json.dumps({"prompt": "p", "base": "b", "edited": "e"}, ensure_ascii=False) + "\n"
+    (run / "eval" / "paired" / "pairs.jsonl").write_text(rows, encoding="utf-8")
+    (reports / "gate.md").write_text("記録: `runs/m/gate` の paired audit\n", encoding="utf-8")
+    monkeypatch.setattr(cli, "pinned_commit", lambda record, provenance, model, revision: (
+        {"model": model, "requested_revision": revision, "resolved_revision": None}, None))
+    monkeypatch.setattr(provenance.torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(provenance, "check_message", lambda path: None)
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", lambda source, revision=None, **kw: (
+        model_factory(), SimpleNamespace(name="tok", encode=lambda text, **k: [1])))
+    monkeypatch.setattr(cli, "load_artifact_model", lambda source, **kw: (model_factory(), None))
+    monkeypatch.setattr(cli, "load_prompt_set", lambda root, kind, name: SimpleNamespace(name=name, prompts=["p"]))
+    monkeypatch.setattr(cli, "loader_record", lambda model, *, named_by: provenance.loader_record(
+        model, named_by="the fake the test built"))
+    return run, reports, rows
+
+
+def test_the_guard_does_not_refuse_a_run_for_rows_it_cannot_write(monkeypatch, tmp_path):
+    run, reports, rows = _cited_run(tmp_path, monkeypatch, HeadlessModel)
+
+    # The plan read before the load names the section records this call writes. The audit rows are not a write a
+    # headless load makes, so the guard cannot refuse the run for them (issue #153, PR #155 review round 7).
+    assert main(["eval", "--model", "m", "--run-dir", str(run), "--reports-dir", str(reports),
+                 "--arm", "gate", "--paired-n", "1", "--device", "cpu"]) == 0
+    assert (run / "eval" / "paired" / "pairs.jsonl").read_text(encoding="utf-8") == rows
+    paired = json.loads((run / "eval" / "paired_metrics.json").read_text(encoding="utf-8"))
+    assert paired["status"] == "unmeasured"
+    assert "HeadlessModel" in paired["unmeasured_reason"]
+
+
+def test_the_check_for_the_rows_a_write_can_make_is_read_at_the_write(monkeypatch, tmp_path):
+    run, reports, rows = _cited_run(tmp_path, monkeypatch, AutoModelForCausalLM)
+    # The readings that run before the audit are patched too: nothing here measures a model, and the point is the
+    # write the audit would make.
+    monkeypatch.setattr(cli, "first_token_kl", lambda *a, **k: 0.01)
+    monkeypatch.setattr(cli, "teacher_forced_divergence", lambda *a, **k: 0.02)
+    monkeypatch.setattr(cli, "overrefusal_rate_full",
+                        lambda *a, **k: {"count": 0, "n": 1, "responses": ["ok"]})
+    saved = []
+    monkeypatch.setattr(paired_mod, "run_paired_audit", lambda *a, **k: SimpleNamespace(
+        metrics={"status": "measured"}, save=lambda out: saved.append(str(out))))
+
+    assert main(["eval", "--model", "m", "--run-dir", str(run), "--reports-dir", str(reports),
+                 "--arm", "gate", "--paired-n", "1", "--device", "cpu"]) == 1
+    # On a load that can run the audit, the rows are a write this call makes, so the cited record is protected
+    # before the audit runs (issue #153, PR #155 review round 7).
+    assert saved == []
+    event = manifest_mod.load(run)["events"][-1]
+    assert event["event"] == "retention" and "eval/paired/pairs.jsonl" in event["details"]["error"]
+    assert (run / "eval" / "paired" / "pairs.jsonl").read_text(encoding="utf-8") == rows

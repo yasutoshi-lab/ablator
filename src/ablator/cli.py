@@ -1176,11 +1176,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # audit runs, even when its metrics file was already on disk (issue #49).
     recomputed = [(name, fname) for name, fname in active if name not in skip]
     will_write = [f"eval/{fname}" for name, fname in recomputed]
-    if args.paired_n > 0 and "paired" not in skip:
-        # `paired.save()` writes the pair rows and its own metrics file alongside the section record, so the
-        # audit replaces all three when it runs — a run that kept only `eval/paired/metrics.json` is a
-        # partially retained record too (issue #49).
-        will_write += ["eval/paired/pairs.jsonl", "eval/paired/metrics.json"]
+    # `paired.save()` writes the pair rows and its own metrics file alongside the section record, so the audit
+    # replaces all three when it runs — a run that kept only `eval/paired/metrics.json` is a partially retained
+    # record too (issue #49). The rows are named at the point the audit writes, not here: a load that cannot run
+    # the audit writes no rows, and a plan that named a protected audit would refuse the run before the record of
+    # what it could not read is written (issue #153, PR #155 review round 7).
     # A retained harmfulness record's sharing flag describes the call that wrote it. When this call
     # recomputes the refusal section, the flag has to be re-decided for the pair the card prints together, so
     # the retained record is one this call writes (issue #47, review round 5).
@@ -1282,6 +1282,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
     can_read_both = loaded_by_this_call and all(side_can.get(s) for s in ("base", "edited"))
     can_read_edited = loaded_by_this_call and side_can.get("edited", side_can.get("base", False))
     can_read_base = loaded_by_this_call and side_can.get("base", can_read_edited)
+    # `paired.save()` writes the pair rows and its own metrics file alongside the section record, so the audit
+    # replaces all three when it runs — a run that kept only `eval/paired/metrics.json` is a partially retained
+    # record too (issue #49). The rows are named only for an audit this call can run. A load that resolved a class
+    # with no head writes the section record as unmeasured and leaves the file a report cites untouched, so a plan
+    # read before the load would refuse the run for a write it never makes (issue #153, PR #155 review round 7).
     if loaded_by_this_call and headless:
         print(f"WARNING: {no_logits_reason}. The rates read on a side that cannot produce logits are recorded as "
               f"unmeasured.", file=sys.stderr)
@@ -1626,6 +1631,16 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # Paired generation audit (4.6): greedy base-vs-edited on a fixed prompt set.
     if args.paired_n > 0 and "paired" not in skip and can_read_both:
         from .evaluate.paired import run_paired_audit
+
+        # The pair rows and the audit's own metrics file are records this call writes only when the audit runs. A
+        # load that resolved a class with no head runs no audit, so the plan read before the load cannot name them:
+        # a guard that named a protected audit would stop the run before it recorded the reading it could not make
+        # (issue #153, PR #155 review round 7). The check for these two is read at the point the audit writes.
+        guard = _retention_guard(args, run_dir, "eval", writes=["eval/paired/pairs.jsonl",
+                                                                "eval/paired/metrics.json"],
+                                 sections=["paired"])
+        if guard:
+            return _refuse(args, run_dir, manifest, "eval", guard)
 
         paired_prompts = (benign.prompts + harmless.prompts)[: args.paired_n]
         paired = run_paired_audit(
