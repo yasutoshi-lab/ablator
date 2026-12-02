@@ -2113,7 +2113,8 @@ def cmd_export(args: argparse.Namespace) -> int:
         # (issue #151, PR #162 review round 1, issue #26).
         if out.exists() and any(out.iterdir()):
             manifest_mod.append_event(run_dir, manifest, "export", status="refused",
-                                      arm=manifest.get("edit", {}).get("arm") or args.arm, path=str(out),
+                                      arm=manifest.get("edit", {}).get("arm") or getattr(args, "arm", None),
+                                      path=str(out),
                                       method="shard by shard", loaded_by_this_call=False,
                                       reason="the artifact dir already holds files. The shard path writes a new "
                                              "directory, so it does not add to an artifact it did not write.")

@@ -77,6 +77,8 @@ def test_the_shard_path_writes_the_same_weights_as_the_whole_model_path(tmp_path
     for name, expected in whole.items():
         assert torch.equal(wrote[name], expected), name
         assert wrote[name].dtype == torch.bfloat16
+    # A checkpoint that was already BF16 is not named as converted.
+    assert info["source_dtypes_mixed_on_write"] == {}
 
     for mode in ("pre", "full"):
         model = small_saved_model(tmp_path / f"base-{mode}")
@@ -389,4 +391,48 @@ def test_a_checkpoint_stored_in_float32_is_written_as_bf16_and_named_as_converte
     wrote = load_file(out / "model.safetensors")
     assert all(t.dtype == torch.bfloat16 for t in wrote.values())
     assert info["source_dtypes_mixed_on_write"] == {"model.safetensors": {"read_as": ["F32"],
-                                                                          "written_as": "bfloat16"}}
+                                                                          "written_as": "bfloat16 for the floating tensors"}}
+
+
+def test_an_integer_buffer_in_a_written_shard_keeps_its_dtype(tmp_path):
+    """A shard can hold buffers beside the weights. Converting an integer or boolean buffer to BF16 can change its
+    values, and a consumer that expects an integer does not read the same tensor back (issue #151, PR #162 review
+    round 2).
+    """
+    import torch
+
+    base = tmp_path / "base"
+    base.mkdir()
+    save_file({"model.layers.0.self_attn.o_proj.weight": torch.ones(2, 2, dtype=torch.bfloat16),
+               "marker.int": torch.tensor([70000, 70001], dtype=torch.int64)},
+              base / "model.safetensors")
+    write_artifact(base, {"config.json": '{"model_type": "llama", "num_hidden_layers": 1}'})
+    out = tmp_path / "out"
+    info = export_by_shard(base, out, torch.arange(2, dtype=torch.float32), {0: 1.0}, {0: 0.0}, "none", "llama")
+    wrote = load_file(out / "model.safetensors")
+    assert wrote["marker.int"].dtype == torch.int64
+    assert torch.equal(wrote["marker.int"], torch.tensor([70000, 70001], dtype=torch.int64))
+    assert wrote["model.layers.0.self_attn.o_proj.weight"].dtype == torch.bfloat16
+    # The record names the dtypes the header put, not the dtype it wrote. The integer buffer is named as read and
+    # kept, not as converted.
+    assert info["source_dtypes_mixed_on_write"] == {"model.safetensors": {
+        "read_as": ["BF16", "I64"], "written_as": "bfloat16 for the floating tensors"}}
+
+
+def test_the_refusal_of_an_existing_artifact_names_the_refusal_without_a_recorded_arm(tmp_path, monkeypatch):
+    """The export parser takes no arm, so a run whose record named none has nothing to put in that field. The
+    refusal still has to be recorded (issue #151, PR #162 review round 2).
+    """
+    from ablator.cli import main
+
+    run_dir = tmp_path / "run"
+    manifest = manifest_mod.init_manifest(run_dir, model="test-model", config="export", seed=0)
+    manifest_mod.write(run_dir, manifest)
+    out = run_dir / "artifacts"
+    out.mkdir()
+    (out / "model.safetensors").write_text("an artifact the run did not write", encoding="utf-8")
+    assert main(["export", "--run-dir", str(run_dir), "--model", str(tmp_path / "base"), "--streaming"]) == 1
+    event = manifest_mod.load(run_dir)["events"][-1]
+    assert event["status"] == "refused"
+    assert event["details"]["arm"] is None
+    assert "already holds files" in event["details"]["reason"]

@@ -155,6 +155,9 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
         for name in by_shard[shard]:
             if name in set(gains.values()):
                 retained[name] = loaded[name]
+        # The shard itself is not held: only the small gain vectors are, so a gain shard is not kept resident
+        # through the write loop (issue #151, PR #162 review round 2).
+        del loaded
 
     read_shards: list[str] = []
     written: list[str] = []
@@ -169,7 +172,7 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
         read_shards.append(shard)
         stored = stored_dtypes(artifact, shard)
         tensors = load_file(artifact / shard)
-        wrote = []
+        wrote: list[str] = []
         for name in sorted(held):
             if targets.get(name) is None or alpha_of(name) == 0.0:
                 continue
@@ -182,9 +185,14 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
         written.append(shard)
         if wrote:
             changed[shard] = wrote
-        save_file({k: tensors[k].to(torch.bfloat16).contiguous() for k in sorted(held)}, out / shard)
-        if any(d != "bfloat16" for d in stored.values()):
-            mixed[shard] = {"read_as": sorted(set(stored.values())), "written_as": "bfloat16"}
+        # Only the tensors that can be BF16 are converted. An integer or boolean buffer keeps its dtype, because a
+        # value above BF16's exact range can change and a consumer that expects an integer would not read the same
+        # tensor back (issue #151, PR #162 review round 2).
+        save_file({k: (tensors[k].to(torch.bfloat16) if tensors[k].is_floating_point() else tensors[k]).contiguous()
+                   for k in sorted(held)}, out / shard)
+        if any(d != "BF16" for d in stored.values()):
+            mixed[shard] = {"read_as": sorted(set(stored.values())), "written_as": "bfloat16 for the floating tensors"}
+        del tensors
 
     for shard in copied:
         shutil.copy2(artifact / shard, out / shard)
