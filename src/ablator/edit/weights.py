@@ -43,11 +43,21 @@ def classify_expert(name: str) -> str:
     `experts` path component is still routed, which is what the path read before the scope existed (issue #66).
     """
     parts = name.split(".")
-    if "shared_expert" in parts:
+    if any(part.startswith("shared_expert") for part in parts):
         return "shared"
-    if "experts" in parts or "routed_expert" in name:
+    if "experts" in parts or any(part.startswith("routed_expert") for part in parts):
         return "routed"
     return "dense"
+
+
+def is_gate(name: str) -> bool:
+    """Whether a name is an expert gate rather than a projection the edit writes (issue #135).
+
+    A gate multiplies the output of the expert it names; it is not a weight the projection edits. `nn.Linear`
+    covers both, so the type cannot tell them apart and the name is the only thing that says it. Naming a gate as
+    not reached is not the same as naming it as skipped: the edit cannot write a gate it did not read.
+    """
+    return any(part == "gate" or part.endswith("_gate") for part in name.split("."))
 
 
 def reaches(kind: str, scope: str) -> bool:
@@ -104,6 +114,26 @@ def expert_count_from(config) -> int | None:
     return None
 
 
+HYPER_CONNECTION_KEYS = ("n_positions", "hyper_connections", "num_residual_streams")
+
+
+def hyper_connection_streams(config) -> int | None:
+    """The number of residual streams the model puts, read from the keys the families use (issue #135).
+
+    A model that keeps more than one stream per layer is out of ablator's scope: the direction the edit reads is
+    one stream, and the model's residual is the average of several. The path cannot say which stream the direction
+    was decided on, so the run is named as not read instead of averaging the streams behind the edit. A config
+    that put no number names nothing, not one stream.
+    """
+    if config is None:
+        return None
+    for key in HYPER_CONNECTION_KEYS:
+        value = config.get(key) if isinstance(config, dict) else getattr(config, key, None)
+        if value and int(value) > 1:
+            return int(value)
+    return None
+
+
 def find_edit_modules(model, moe_experts: str = "shared") -> dict[str, Any]:
     """Locate the modules and the fused parameters the edit reaches, by name (issue #132, issue #66).
 
@@ -118,8 +148,12 @@ def find_edit_modules(model, moe_experts: str = "shared") -> dict[str, Any]:
     if moe_experts not in EXPERT_SCOPES:
         raise ValueError(f"The scope {moe_experts!r} is not one of {EXPERT_SCOPES}, so nothing the edit reaches "
                          "can be read as named by the run")
-    attn, mlp, fused = [], [], []
     config = getattr(model, "config", None)
+    streams = hyper_connection_streams(config)
+    if streams:
+        raise ValueError(f"The model puts {streams} residual streams. Ablator resolves one stream per layer, so "
+                         "the direction this edit reads is not the stream the model keeps (issue #135)")
+    attn, mlp, fused, excluded = [], [], [], []
     count = expert_count_from(config)
     named_by = ("the shape the parameter carries against the expert count the model put" if count is not None
                 else "the shape the parameter carries, with no expert count the model put")
@@ -129,8 +163,25 @@ def find_edit_modules(model, moe_experts: str = "shared") -> dict[str, Any]:
         leaf = name.split(".")[-1]
         if leaf in ATTENTION_SUFFIXES:
             attn.append(name)
-        elif leaf in MLP_SUFFIXES and reaches(classify_expert(name), moe_experts):
-            mlp.append(name)
+            continue
+        kind = "gate" if is_gate(name) else classify_expert(name)
+        if kind == "gate":
+            excluded.append({"name": name, "kind": "gate",
+                             "reason": "the gate multiplies the expert's output, so the edit writes no gate it "
+                                       "did not read"})
+            continue
+        if leaf not in MLP_SUFFIXES:
+            continue
+        # A gate is not a projection the edit writes, so it is named as not reached whatever the scope says. An
+        # expert the scope does not reach is named as excluded by the scope, not as a tensor the path happened to
+        # skip because its type was not `nn.Linear` (issue #135).
+        if kind == "gate" or not reaches(kind, moe_experts):
+            excluded.append({"name": name, "kind": kind,
+                             "reason": ("the gate multiplies the expert's output, so the edit writes no gate it "
+                                        "did not read" if kind == "gate"
+                                        else f"the scope {moe_experts!r} does not reach a {kind} expert")})
+            continue
+        mlp.append(name)
     scan = getattr(model, "named_parameters", None)
     if scan is None:
         # An object that carries no named_parameters was handed here, so no fused parameter was looked at. That
@@ -141,13 +192,19 @@ def find_edit_modules(model, moe_experts: str = "shared") -> dict[str, Any]:
         for name, param in scan():
             if name.split(".")[-1] != "down_proj" or param.dim() != 3:
                 continue
-            if not reaches(classify_expert(name), moe_experts):
+            kind = classify_expert(name)
+            if not reaches(kind, moe_experts):
+                # A fused parameter is excluded by the scope the run named, not by the fact that it is not an
+                # `nn.Linear`. The record has to say which of the two kept it out (issue #135).
+                excluded.append({"name": name, "kind": kind,
+                                 "reason": f"the scope {moe_experts!r} does not reach a {kind} fused parameter"})
                 continue
             axis, note = expert_axis(param, count, named_by)
             fused.append({"parameter": name, "axis": axis, "expert_count": count, "named": note})
         fused_note = ("the model carries named_parameters and the scope reached no fused parameter"
                       if not fused else "the parameters named above")
-    return {"attn": attn, "mlp": mlp, "fused": fused, "moe_experts": moe_experts, "fused_note": fused_note}
+    return {"attn": attn, "mlp": mlp, "fused": fused, "moe_experts": moe_experts,
+            "fused_note": fused_note, "excluded": excluded}
 
 
 def module_breakdown(model, moe_experts: str = "shared") -> dict:
@@ -190,6 +247,11 @@ def expert_breakdown(model, moe_experts: str = "shared") -> dict:
     for name in editable["mlp"]:
         kind = classify_expert(name)
         by_kind[kind] = by_kind.get(kind, 0) + 1
+    excluded = editable.get("excluded") or []
+    gates = sorted(e["name"] for e in excluded if e["kind"] == "gate")
+    by_excluded_kind: dict[str, int] = {}
+    for entry in excluded:
+        by_excluded_kind[entry["kind"]] = by_excluded_kind.get(entry["kind"], 0) + 1
     decided = sorted(e["parameter"] for e in editable["fused"] if e["axis"] is not None)
     not_decided = sorted(e["parameter"] for e in editable["fused"] if e["axis"] is None)
     return {
@@ -198,9 +260,15 @@ def expert_breakdown(model, moe_experts: str = "shared") -> dict:
         "fused_parameters_named": len(editable["fused"]),
         "fused_axis_decided": decided,
         "fused_axis_not_decided": not_decided,
+        # The names the scope kept out are counted apart from the names it reached, so a run that reached nothing
+        # on the MLP side is not read as a run that edited a dense MLP (issue #135).
+        "excluded_by_kind": by_excluded_kind,
+        "excluded_names": sorted(excluded, key=lambda e: e["name"]),
+        "gates_named": gates,
         "read_as": ("the parameters the shape decided" if decided else
                     ("no fused parameter could be read as one tensor per expert" if editable["fused"]
                      else "the scope named no fused parameter")),
+        "mlp_side_reached": bool(editable["mlp"]),
     }
 
 

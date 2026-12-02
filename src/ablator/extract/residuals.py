@@ -1,7 +1,9 @@
 """Residual-stream collection: per-layer hidden states at the final token position.
 
-Architecture-agnostic: uses `output_hidden_states=True`, so any model exposing
-hidden states works (Dense only for now; MoE shared experts are phase 4).
+Architecture-agnostic: uses `output_hidden_states=True`, so any model exposing hidden states works, including
+MoE models whose shared expert the edit reaches (issue #135). A model that keeps more than one residual stream
+per layer is not covered: the direction is read on one stream, and the record cannot name which stream the model
+averaged into the hidden state the collection reads.
 """
 
 from __future__ import annotations
