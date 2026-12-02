@@ -3,21 +3,35 @@
 A rank-k projection is exactly a rank-k LoRA delta, so the tests read the pair against the merged path on the
 same base. A row rescale is not a low-rank term, so the record names the rank the representation would need and
 the error the pair leaves. The tests do not load a model: the pair, the written adapter, and the reader are read
-on tensors the tests wrote.
+on tensors the tests wrote. The device a reader writes on is named as the device the fake model's weight sits on,
+which is CPU on this host; the offloaded case is read through the hook map the forward uses, so no card is needed
+for it either.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
+from types import SimpleNamespace
 
 import torch
 from safetensors import safe_open
+from safetensors.torch import save_file
 
-from ablator.adapter_export import apply_adapter, lora_pair, read_config, write_adapter
+from ablator.adapter_export import (
+    apply_adapter,
+    lora_pair,
+    pairs_for_model,
+    read_config,
+    write_adapter,
+)
+from ablator.cli import _artifact_producer
 from ablator.edit.weights import edited_weight
 
 H = 8
 MODULE = "model.layers.0.mlp.down_proj"
+BASE = {"model": "test/fixture-base", "requested_revision": "main", "resolved_revision": "abc123"}
+STORAGE = 1e-2
 
 
 def base_weight(seed=0):
@@ -32,10 +46,29 @@ def unit(seed, shape=H):
     return d / d.norm(dim=-1, keepdim=True)
 
 
+def seg(rows, alpha, label="rows"):
+    """One pass: the set of rows it applies and the strength it runs at (issue #149)."""
+    return {"label": label, "rows": rows, "alpha": alpha}
+
+
+def record_seg(rows, attn, mlp, label="rows"):
+    """One pass as the record names it: the alphas the run chose per kind, before the layer's kernel weight is
+    read against them (issue #149, PR #165 review round 1)."""
+    return {"label": label, "rows": rows, "alpha_attn": attn, "alpha_mlp": mlp}
+
+
 def merged(W, r, alpha, gamma, norm_mode):
     """The weight the merged path writes, read in the weight's own dtype (issue #97, #149)."""
     gain = gamma.to(W.dtype) if gamma is not None else None
     return edited_weight(W, r.to(W.dtype), alpha, gain, norm_mode)
+
+
+def merged_passes(W, segments, gamma, norm_mode):
+    """The weight the merged path writes when the passes run in order, each on the weight the one before left."""
+    out = W
+    for s in segments:
+        out = merged(out, s["rows"], s["alpha"], gamma, norm_mode)
+    return out
 
 
 def pair_weight(pair):
@@ -46,25 +79,40 @@ def pair_weight(pair):
 def width(W):
     """The precision bf16 can carry for this tensor. A pair that agrees inside this width is called exact, so
     the test cannot ask for a digit-by-digit match the storage cannot hold (issue #97, #149)."""
-    return 1e-2 * max(1.0, float(W.abs().max()))
+    return STORAGE * max(1.0, float(W.abs().max()))
+
+
+class FakeHook:
+    """The hook map the forward reads for an offloaded weight, named by the test as the map it weighed on."""
+
+    def __init__(self, weights_map):
+        self.weights_map = weights_map
 
 
 class FakeModel:
     """A model the reader can resolve module names against, so a key that names nothing is named (issue #149)."""
 
-    def __init__(self, names, W=None):
+    def __init__(self, names, W=None, hook=None):
+        # The gain lookup reads the architecture name, so the fake names a pre-norm architecture and no gain is
+        # folded into the pair here (issue #149).
+        self.config = SimpleNamespace(model_type="llama")
         self._named = {name: torch.nn.Linear(H, H) for name in names}
         if W is not None:
             self._named[MODULE].weight = torch.nn.Parameter(W, requires_grad=False)
+        if hook is not None:
+            self._named[MODULE]._hf_hook = hook
 
     def named_modules(self):
         return self._named.items()
+
+    def get_submodule(self, path):
+        return self._named.get(path, self)
 
 
 def test_the_pair_reproduces_the_weight_the_merged_path_writes():
     W = base_weight()
     r = unit(1)
-    pair = lora_pair(W, r, 1.0, None, "none")
+    pair = lora_pair(W, [seg(r, 1.0)], None, "none")
     assert pair["exact"] is True
     assert pair["error"] <= width(W)
     assert pair["rank"] == 1
@@ -74,16 +122,33 @@ def test_the_pair_reproduces_the_weight_the_merged_path_writes():
 def test_a_rank_k_pair_holds_the_whole_basis_the_edit_projected():
     W = base_weight()
     r = unit(3, (2, H))
-    pair = lora_pair(W, r, 0.5, None, "none")
+    pair = lora_pair(W, [seg(r, 0.5)], None, "none")
     assert pair["rank"] == 2
     assert pair["exact"] is True
     assert torch.allclose(W + pair_weight(pair), merged(W, r, 0.5, None, "none"), atol=width(W))
 
 
+def test_the_pair_reads_the_passes_in_the_order_the_run_ran_them():
+    """A staged run applies its second set of rows to the weight the first pass left, so a pair that summed both
+    sets on the stored base holds a different term (issue #149, PR #165 review round 1)."""
+    W = base_weight()
+    r0, r1 = unit(1), unit(4)
+    segments = [seg(r0, 0.3, "stage rows 0-1"), seg(r1, 0.7, "stage rows 1-2")]
+    pair = lora_pair(W, segments, None, "none")
+    assert [p["label"] for p in pair["strength_per_row"]] == ["stage rows 0-1", "stage rows 1-2"]
+    assert torch.allclose(W + pair_weight(pair), merged_passes(W, segments, None, "none"), atol=width(W))
+    assert pair["strength_per_row"][0]["read_on"] == "the stored weight"
+    assert pair["strength_per_row"][1]["read_on"] == "the weight the previous pass left"
+    assert pair["strength_per_row"][1]["strength"] == 0.7
+    # Rows that are not orthogonal make the two readings differ, so the order is not a detail of the arithmetic.
+    one = lora_pair(W, [seg(torch.stack([r0, r1]), 0.5, "one pass")], None, "none")
+    assert not torch.allclose(W + pair_weight(one), merged_passes(W, segments, None, "none"), atol=width(W))
+
+
 def test_a_pair_read_on_the_normalized_base_is_not_the_stored_weight():
     W = base_weight()
     r = unit(1)
-    pair = lora_pair(W, r, 1.0, None, "pre")
+    pair = lora_pair(W, [seg(r, 1.0)], None, "pre")
     # A pair built on the stored weight would write a different tensor, so the record names the base it read.
     assert pair["pair_read_on"] == "the base the edit used"
     # The rank-k part is read on the normalized base. A reader that applies the pair to the stored weight gets
@@ -101,7 +166,7 @@ def test_the_post_norm_gain_is_folded_into_the_pair():
     r = unit(1)
     torch.manual_seed(5)
     gamma = torch.rand(H, dtype=torch.float32) + 0.5
-    pair = lora_pair(W, r, 0.7, gamma, "none")
+    pair = lora_pair(W, [seg(r, 0.7)], gamma, "none")
     assert pair["exact"] is True
     assert torch.allclose(W + pair_weight(pair), merged(W, r, 0.7, gamma, "none"), atol=width(W))
 
@@ -109,7 +174,7 @@ def test_the_post_norm_gain_is_folded_into_the_pair():
 def test_the_row_rescale_is_not_a_low_rank_term():
     W = base_weight()
     r = unit(1)
-    pair = lora_pair(W, r, 1.0, None, "full")
+    pair = lora_pair(W, [seg(r, 1.0)], None, "full")
     # The rescale is one term per row, so the pair cannot hold it at rank 1. The record names what the pair
     # cannot represent and the error it leaves, instead of writing the projection as the weight.
     assert pair["exact"] is False
@@ -120,10 +185,50 @@ def test_the_row_rescale_is_not_a_low_rank_term():
     assert pair["factor_read_on"] == "the row norms the edit rescaled back to"
 
 
+def test_the_pair_writes_only_the_rows_the_record_names():
+    """The stored basis is wider than the rank the search chose, so a pair that wrote the whole basis would be
+    read as an edit that used the rows past the cap (issue #149, PR #165 review round 1)."""
+    W = base_weight()
+    basis = unit(3, (3, H))
+    chosen = basis[:1]
+    pair = pairs_for_model(FakeModel([MODULE], W), [record_seg(chosen, 0.0, 1.0, "rows 0-1")],
+                           {"attn": [], "mlp": [MODULE]}, "none", [1.0])[MODULE]
+    assert pair["rank"] == 1
+    assert torch.allclose(W + pair_weight(pair), merged(W, chosen, 1.0, None, "none"), atol=width(W))
+    whole = pairs_for_model(FakeModel([MODULE], W), [record_seg(basis, 0.0, 1.0, "rows 0-3")],
+                            {"attn": [], "mlp": [MODULE]}, "none", [1.0])[MODULE]
+    assert whole["rank"] == 3
+    assert not torch.allclose(whole["lora_A"], pair["lora_A"])
+
+
+def test_the_pair_takes_each_stage_s_strength_from_that_stage():
+    """Two stages that ran at different alphas cannot be read as one alpha over both sets of rows (issue #149,
+    PR #165 review round 1). The strength the pair carries is the recorded alpha times the layer's kernel weight,
+    which is the number the merged path applied at that layer."""
+    W = base_weight()
+    r0, r1 = unit(1), unit(4)
+    segments = [record_seg(r0, 0.0, 0.2, "stage rows 0-1"), record_seg(r1, 0.0, 0.6, "stage rows 1-2")]
+    pair = pairs_for_model(FakeModel([MODULE], W), segments, {"attn": [], "mlp": [MODULE]}, "none", [0.5])[MODULE]
+    assert [p["strength"] for p in pair["strength_per_row"]] == [0.1, 0.3]
+    assert torch.allclose(W + pair_weight(pair), merged_passes(W, [seg(r0, 0.1), seg(r1, 0.3)], None, "none"),
+                          atol=width(W))
+
+
+def test_a_layer_the_alphas_do_not_reach_has_no_pair_to_write():
+    W = base_weight()
+    out = pairs_for_model(FakeModel([MODULE], W), [record_seg(unit(1), 1.0, 0.0)],
+                          {"attn": [], "mlp": [MODULE]}, "none", [1.0])
+    # alpha 0 means the module was untouched, so nothing is written for it (issue #149).
+    assert out == {}
+    zero_kernel = pairs_for_model(FakeModel([MODULE], W), [record_seg(unit(1), 1.0, 1.0, "rows 0-1")],
+                                  {"attn": [], "mlp": [MODULE]}, "none", [0.0])
+    assert zero_kernel == {}
+
+
 def test_the_adapter_is_written_in_the_form_peft_names(tmp_path):
     W = base_weight()
-    pair = lora_pair(W, unit(1), 1.0, None, "none")
-    record = write_adapter({MODULE: pair}, tmp_path, "test/fixture-base", {"peft_type": "LORA"})
+    pair = lora_pair(W, [seg(unit(1), 1.0)], None, "none")
+    record = write_adapter({MODULE: pair}, tmp_path, BASE, {"peft_type": "LORA"})
     assert record["refused"] is False
     assert record["tensors"] == 2
     assert record["rank_named"] == 1
@@ -132,19 +237,42 @@ def test_the_adapter_is_written_in_the_form_peft_names(tmp_path):
         names = sorted(f.keys())
     assert names == [f"base_model.model.{MODULE}.lora_A.weight", f"base_model.model.{MODULE}.lora_B.weight"]
     config = read_config(tmp_path)
+    # The base is written as the model name and the resolved commit apart: a commit is not a repository id, so a
+    # reader that put one in the model slot resolves another repository (issue #70, #157, PR #165 review round 1).
     assert config["base_model_name_or_path"] == "test/fixture-base"
+    assert config["base_revision"] == "abc123"
     assert config["r"] == 1
+    # PEFT scales a pair by lora_alpha / r, and the pair already carries the strength, so the scaling has to come
+    # out as one. A config that left the field out would default to 8 and apply a different edit (issue #149,
+    # PR #165 review round 1).
+    assert config["lora_alpha"] == 1
+    assert record["lora_alpha_read_as"] == "the rank, so the scaling is one"
     assert config["target_modules"] == [MODULE]
     # The content is read back as the hash the write recorded, not as the size it wrote (issue #150).
     digest = hashlib.sha256((tmp_path / "adapter_model.safetensors").read_bytes()).hexdigest()
     assert record["sha256"] == digest
 
 
+def test_the_scaling_a_reader_applies_is_one(tmp_path):
+    """A reader that takes PEFT's scaling literally gets the same weight as the pair alone, so the written alpha
+    has to be the rank it is read at (issue #149, PR #165 review round 1)."""
+    W = base_weight()
+    r = unit(3, (2, H))
+    pair = lora_pair(W, [seg(r, 1.0)], None, "none")
+    write_adapter({MODULE: pair}, tmp_path, BASE, {"peft_type": "LORA"})
+    config = read_config(tmp_path)
+    assert config["lora_alpha"] / config["r"] == 1.0
+    model = FakeModel([MODULE], W.clone())
+    out = apply_adapter(model, tmp_path, BASE)
+    assert torch.allclose(model._named[MODULE].weight, merged(W, r, 1.0, None, "none"), atol=width(W))
+    assert out["config"]["lora_alpha"] == out["config"]["r"]
+
+
 def test_an_adapter_dir_that_already_holds_files_is_refused(tmp_path):
     W = base_weight()
-    pair = lora_pair(W, unit(1), 1.0, None, "none")
-    record = write_adapter({MODULE: pair}, tmp_path, "test/fixture-base", {"peft_type": "LORA"})
-    again = write_adapter({MODULE: pair}, tmp_path, "test/fixture-base", {"peft_type": "LORA"})
+    pair = lora_pair(W, [seg(unit(1), 1.0)], None, "none")
+    record = write_adapter({MODULE: pair}, tmp_path, BASE, {"peft_type": "LORA"})
+    again = write_adapter({MODULE: pair}, tmp_path, BASE, {"peft_type": "LORA"})
     assert record["refused"] is False
     assert again["refused"] is True
     assert "already holds" in again["reason"]
@@ -154,9 +282,9 @@ def test_an_adapter_dir_that_already_holds_files_is_refused(tmp_path):
 
 def test_a_module_the_model_does_not_have_is_named_as_not_applied(tmp_path):
     W = base_weight()
-    pair = lora_pair(W, unit(1), 1.0, None, "none")
-    write_adapter({MODULE: pair}, tmp_path, "test/fixture-base", {"peft_type": "LORA"})
-    out = apply_adapter(FakeModel(["model.layers.1.mlp.down_proj"]), tmp_path)
+    pair = lora_pair(W, [seg(unit(1), 1.0)], None, "none")
+    write_adapter({MODULE: pair}, tmp_path, BASE, {"peft_type": "LORA"})
+    out = apply_adapter(FakeModel(["model.layers.1.mlp.down_proj"]), tmp_path, BASE)
     # The key names a module the model does not have, so the run edited nothing there.
     assert out["applied"] == []
     assert out["missing"] == [{"module": MODULE, "reason": "the model does not have the module the key names"}]
@@ -164,26 +292,116 @@ def test_a_module_the_model_does_not_have_is_named_as_not_applied(tmp_path):
 
 
 def test_a_key_with_no_pair_is_named_as_not_applied(tmp_path):
-    from safetensors.torch import save_file
-
     W = base_weight()
-    pair = lora_pair(W, unit(1), 1.0, None, "none")
-    save_file({f"base_model.model.{MODULE}.lora_A.weight": pair["lora_A"]},
+    pair = lora_pair(W, [seg(unit(1), 1.0)], None, "none")
+    save_file({f"base_model.model.{MODULE}.lora_A.weight": pair["lora_A"].contiguous()},
               str(tmp_path / "adapter_model.safetensors"))
-    out = apply_adapter(FakeModel([MODULE]), tmp_path)
+    with open(tmp_path / "adapter_config.json", "w", encoding="utf-8") as f:
+        json.dump({"base_model_name_or_path": BASE["model"], "base_revision": BASE["resolved_revision"]}, f)
+    out = apply_adapter(FakeModel([MODULE]), tmp_path, BASE)
     # A reader that finds an A side without its B side has no delta to add, so it names the pair as not read
     # instead of adding a zero (issue #149).
     assert out["applied"] == []
     assert out["missing"] == [{"module": MODULE, "reason": "the adapter has no pair for the side"}]
 
 
+def test_a_pair_whose_shape_does_not_match_the_module_is_named_as_not_applied(tmp_path):
+    W = base_weight()
+    pair = lora_pair(W, [seg(unit(1), 1.0)], None, "none")
+    save_file({f"base_model.model.{MODULE}.lora_A.weight": torch.nn.Linear(H, H + 1).weight.contiguous(),
+               f"base_model.model.{MODULE}.lora_B.weight": pair["lora_B"].contiguous()},
+              str(tmp_path / "adapter_model.safetensors"))
+    with open(tmp_path / "adapter_config.json", "w", encoding="utf-8") as f:
+        json.dump({"base_model_name_or_path": BASE["model"], "base_revision": BASE["resolved_revision"]}, f)
+    model = FakeModel([MODULE], W.clone())
+    before = model._named[MODULE].weight.clone()
+    out = apply_adapter(model, tmp_path, BASE)
+    assert out["applied"] == []
+    assert "no shape to land on" in out["missing"][0]["reason"]
+    # A product that happens to have a shape is not the pair this run wrote, so nothing is added.
+    assert torch.equal(model._named[MODULE].weight, before)
+
+
+def test_an_adapter_written_against_another_base_is_refused_before_any_weight_changes(tmp_path):
+    W = base_weight()
+    pair = lora_pair(W, [seg(unit(1), 1.0)], None, "none")
+    write_adapter({MODULE: pair}, tmp_path, BASE, {"peft_type": "LORA"})
+    model = FakeModel([MODULE], W.clone())
+    before = model._named[MODULE].weight.clone()
+    other = {"model": "test/other-base", "resolved_revision": "def456"}
+    out = apply_adapter(model, tmp_path, other)
+    assert out["refused"] is True
+    assert out["applied"] == []
+    assert out["base_check"]["same_base"] is False
+    assert "another base" in out["base_check"]["read_as"]
+    assert torch.equal(model._named[MODULE].weight, before)
+    # The same base as the run read is read as the same edit, and the weight does change there.
+    same = apply_adapter(FakeModel([MODULE], W.clone()), tmp_path, BASE)
+    assert same["base_check"]["same_base"] is True
+    assert len(same["applied"]) == 1
+
+
+def test_the_delta_is_written_on_the_device_the_weight_sits_on(tmp_path):
+    W = base_weight()
+    r = unit(1)
+    pair = lora_pair(W, [seg(r, 1.0)], None, "none")
+    write_adapter({MODULE: pair}, tmp_path, BASE, {"peft_type": "LORA"})
+    model = FakeModel([MODULE], W.clone())
+    out = apply_adapter(model, tmp_path, BASE)
+    # The file reader returns the pair on CPU, so the record names the device the weight was on: CPU here, and a
+    # CUDA load on a host with a card would name that card.
+    assert out["applied"][0]["device_read_on"] == "cpu"
+    assert torch.allclose(model._named[MODULE].weight, merged(W, r, 1.0, None, "none"), atol=width(W))
+
+
+def test_an_offloaded_weight_is_written_through_the_hook_map_the_forward_reads(tmp_path):
+    """The parameter of an offloaded module is meta, so replacing it would leave the forward reading the map.
+    The pair goes into the map the same way the edit path does (issue #154, #125, PR #165 review round 1)."""
+    W = base_weight()
+    r = unit(1)
+    pair = lora_pair(W, [seg(r, 1.0)], None, "none")
+    write_adapter({MODULE: pair}, tmp_path, BASE, {"peft_type": "LORA"})
+    map_entry = W.clone()
+    # The hook looks its weight up by the name the module is addressed by inside the hook, which is `weight`.
+    model = FakeModel([MODULE], torch.nn.Parameter(torch.empty_like(W, device="meta")),
+                      hook=FakeHook({"weight": map_entry}))
+    out = apply_adapter(model, tmp_path, BASE)
+    assert len(out["applied"]) == 1
+    assert "hook map" in out["applied"][0]["read_on"]
+    assert out["applied"][0]["wrote"] == "weight"
+    # The map entry is read back through the hook, not through the variable the test wrote into, so the reading is
+    # the one the forward takes.
+    assert torch.allclose(model._named[MODULE]._hf_hook.weights_map["weight"],
+                          merged(W, r, 1.0, None, "none"), atol=width(W))
+    # The meta parameter was not replaced by a tensor the forward would not read.
+    assert model._named[MODULE].weight.device.type == "meta"
+    no_hook = FakeModel([MODULE], torch.nn.Parameter(torch.empty_like(W, device="meta")))
+    refused = apply_adapter(no_hook, tmp_path, BASE)
+    assert refused["applied"] == []
+    assert "no hook map" in refused["missing"][0]["reason"]
+
+
+def test_an_adapter_export_is_not_read_as_the_artifact_producer():
+    """A run that saved merged artifacts and then exported an adapter still has the save as its producer, because
+    the adapter export wrote no artifact (issue #149, PR #165 review round 1)."""
+    events = [{"event": "edit", "status": "ok", "details": {}},
+              {"event": "save", "status": "ok", "details": {"model": "test/fixture-base"}},
+              {"event": "export", "status": "ok", "details": {"format": "adapter", "model": "test/other-base"}}]
+    assert _artifact_producer(events) == {"model": "test/fixture-base"}
+    # A failed write establishes no producer, and an event that wrote no artifact names none either.
+    assert _artifact_producer([{"event": "export", "status": "error", "details": {"format": "adapter"}}]) == {}
+    assert _artifact_producer([{"event": "export", "status": "ok",
+                                "details": {"format": "merged", "model": "test/fixture-base"}}]) == {
+        "format": "merged", "model": "test/fixture-base"}
+
+
 def test_the_adapter_applies_the_same_weight_the_merged_path_writes(tmp_path):
     W = base_weight()
     r = unit(1)
-    pair = lora_pair(W, r, 1.0, None, "none")
-    write_adapter({MODULE: pair}, tmp_path, "test/fixture-base", {"peft_type": "LORA"})
+    pair = lora_pair(W, [seg(r, 1.0)], None, "none")
+    write_adapter({MODULE: pair}, tmp_path, BASE, {"peft_type": "LORA"})
     model = FakeModel([MODULE], W.clone())
-    out = apply_adapter(model, tmp_path)
+    out = apply_adapter(model, tmp_path, BASE)
     assert len(out["applied"]) == 1
     assert out["applied"][0]["rank"] == 1
     assert "the pair the adapter wrote" in out["applied"][0]["read_on"]

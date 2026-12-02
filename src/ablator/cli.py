@@ -76,6 +76,19 @@ def _load_direction(run_dir: Path) -> torch.Tensor:
     return load_file(run_dir / "direction" / "direction.safetensors")["direction"]
 
 
+def _artifact_producer(events: list[dict]) -> dict:
+    """The event that produced the artifact the evaluation reads, read from the last write that succeeded.
+
+    An export that wrote an adapter did not write the artifact: it wrote a pair the reader adds to a base, so its
+    base cannot be the base the merged weights came from. The two are kept apart here so a later adapter export
+    does not take the artifact's provenance from a run that wrote no artifact (issue #149, PR #165 review
+    round 1).
+    """
+    return next(((event.get("details") or {}) for event in reversed(events)
+                 if event.get("event") in ("save", "export") and event.get("status") == "ok"
+                 and (event.get("details") or {}).get("format") != "adapter"), None) or {}
+
+
 def device_index_of(device: str | None) -> int:
     """The card a trial's free-memory reading is read from (issue #125).
 
@@ -1386,11 +1399,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # is loaded, and the edit block when the edit is reconstructed. An artifact carries the edit that saved it,
     # not the edit that ran last, so a base a later edit recorded cannot verify a rate read from it (issue #70,
     # PR #95 review round 19). A failed write does not establish a producer, so only the writes that succeeded
-    # are read (issue #70, PR #95 review round 14). A call that read nothing because the section was resumed
-    # names no source of its own.
+    # are read (issue #70, PR #95 review round 14). An export that wrote an adapter wrote no artifact, so it is
+    # not read as the artifact's producer (issue #149, PR #165 review round 1). A call that read nothing because
+    # the section was resumed names no source of its own.
     artifacts = run_dir / "artifacts"
-    producer = next(((event.get("details") or {}) for event in reversed(manifest.get("events", []))
-                     if event.get("event") in ("save", "export") and event.get("status") == "ok"), None) or {}
+    producer = _artifact_producer(manifest.get("events", []))
     read_record = producer if artifacts.exists() else manifest.get("edit", {})
     # The base this call reads is pinned before the load, so the record names the commit the weights came from
     # rather than one the reference moved to while the model was being read (issue #70, PR #95 review round 20).
@@ -1425,13 +1438,16 @@ def cmd_eval(args: argparse.Namespace) -> int:
         elif args.adapter:
             # The edited side is the base plus the pair the adapter wrote, not a reconstruction from the
             # manifest. A pair read against a different base is a different reading, so the record names the base
-            # the pair was applied to and the modules its keys could not resolve (issue #149).
+            # the pair was applied to and the modules its keys could not resolve (issue #149). The adapter's own
+            # config is read before any weight is changed, so a pair written against another base is named as a
+            # mismatch instead of producing plausible numbers on the wrong edit (issue #149, PR #165 review
+            # round 1). No weight is added on that call, so the edited side keeps the base it loaded.
             weights_source = "adapter"
             edited_cap, edited_parts = max_memory_parts()
             edited_shard = largest_shard_file(args.model, load_revision)
             edited_model, tokenizer_e = load_model_and_tokenizer(
                 args.model, load_revision, device=args.edited_device or args.device, max_memory=edited_cap)
-            adapter_read = apply_adapter(edited_model, Path(args.adapter))
+            adapter_read = apply_adapter(edited_model, Path(args.adapter), verified_base=loaded)
             del tokenizer_e
         else:
             # No persisted artifact: reconstruct the edit from the manifest (deterministic).
@@ -2191,6 +2207,10 @@ def reproduced_recorded_edit(edit_cfg: dict, provenance: dict, stored_rows: int,
       What it cannot reproduce is a record that cannot say what the edit applied: an edit that ran without a
       rank search applied the whole stored direction while its record defaults the rank to one row, so slicing
       to that default applies a different set of rows.
+    - `adapter` is read the same way as `reconstruction`, because it takes the rows and the per-row strengths
+      from the record instead of applying one set of alphas to the whole stored basis (issue #149, PR #165
+      review round 1). A pair that wrote the whole stored basis for a run whose record chose fewer rows would be
+      a different edit, and the record would still call the write successful.
 
     Both paths need the direction file the edit ran on, and the base the call read against the base the record it
     is attributed to was made from.
@@ -2204,10 +2224,10 @@ def reproduced_recorded_edit(edit_cfg: dict, provenance: dict, stored_rows: int,
 
     stages = edit_cfg.get("taxonomy_stages")
     recorded_rows = edit_cfg.get("energy_at_choice_rows")
-    if path == "reconstruction":
-        # The reconstruction takes the rows and the alphas from the record, so the set it touches is what the
-        # edit chose. The choice's energy rows belong to the stage that measured them, so they cannot be read
-        # as the whole set the reconstruction applies.
+    if path in ("reconstruction", "adapter"):
+        # The reconstruction and the adapter export take the rows and the alphas from the record, so the set they
+        # touch is what the edit chose. The choice's energy rows belong to the stage that measured them, so they
+        # cannot be read as the whole set either path applies.
         if stages:
             return True
         applied = list(range(min(edit_cfg.get("rank") or stored_rows, stored_rows)))
@@ -2276,9 +2296,11 @@ def export_as_adapter(args: argparse.Namespace, run_dir: Path, manifest: dict) -
     """Write the edit as a LoRA pair in the form PEFT names, and record what the pair could not represent.
 
     The pair is read on the base this run loaded, so the rank and the error come from the same arithmetic the
-    merged path uses. An adapter dir that already holds an adapter is refused: a reader would take a pair this
-    run did not write as the edit, which is the rule the shard path follows for an artifact dir (issue #149,
-    #151, #26).
+    merged path uses. The rows it writes are the rows the record names — the rank the search chose, or each
+    stage's rows at that stage's alphas — so a pair is not read as an edit that used rows past the cap (issue
+    #149, PR #165 review round 1). An adapter dir that already holds an adapter is refused: a reader would take
+    a pair this run did not write as the edit, which is the rule the shard path follows for an artifact dir
+    (issue #149, #151, #26).
 
     A run with no edit record has no pair to write. The adapter is the edit in another form, not a measurement
     the run can make without the edit.
@@ -2296,10 +2318,28 @@ def export_as_adapter(args: argparse.Namespace, run_dir: Path, manifest: dict) -
     loaded, load_revision = pinned_commit(edit_cfg, manifest.get("provenance", {}), args.model, args.revision)
     model, _ = load_model_and_tokenizer(args.model, load_revision, device="cpu")
     direction = _load_direction(run_dir)
+    stored_rows = direction.shape[0] if direction.dim() == 2 else 1
     kernel = torch.tensor(kernel_weights(model.config.num_hidden_layers, edit_cfg.get("kernel", {})),
                           dtype=torch.float32)
-    pairs = pairs_for_model(model, direction, edit_cfg["alpha_attn"], edit_cfg["alpha_mlp"], kernel,
-                            find_edit_modules(model), edit_cfg.get("norm_mode", "none"))
+    stages = edit_cfg.get("taxonomy_stages")
+    if stages:
+        # Each stage applies its own rows at its own alphas, so the pair holds one row per stage row and the sum
+        # of their terms. One set of alphas read over the whole stored basis is a different edit (issue #149,
+        # PR #165 review round 1).
+        segments = [{"label": f"stage rows {st['rows'][0]}-{st['rows'][1]}", "rows": direction[st["rows"][0]: st["rows"][1]],
+                     "alpha_attn": st["alpha_attn"], "alpha_mlp": st["alpha_mlp"]} for st in stages]
+        rows_read_from = "the stages the record names, each applied at its own alphas"
+    else:
+        chosen = int(edit_cfg.get("rank") or stored_rows)
+        picked = direction if direction.dim() == 1 else direction[:min(chosen, stored_rows)]
+        segments = [{"label": f"rows 0-{min(chosen, stored_rows)}", "rows": picked,
+                     "alpha_attn": edit_cfg["alpha_attn"], "alpha_mlp": edit_cfg["alpha_mlp"]}]
+        # A record that ran without a rank search cannot have its choice read back: the edit applied the whole
+        # stored basis while the record defaults the rank to one row. The path writes what the edit applied and
+        # names that the record did not choose it (issue #70).
+        rows_read_from = ("the whole stored basis, because the record names no rank a search chose"
+                          if edit_cfg.get("rank") is None else f"the rank the record names ({min(chosen, stored_rows)} rows)")
+    pairs = pairs_for_model(model, segments, find_edit_modules(model), edit_cfg.get("norm_mode", "none"), kernel)
     record = write_adapter(pairs, out, loaded, {"peft_type": "LORA", "task_type": "CausalLM"})
 
     if record["refused"]:
@@ -2309,7 +2349,11 @@ def export_as_adapter(args: argparse.Namespace, run_dir: Path, manifest: dict) -
         return 1
 
     manifest_mod.append_event(run_dir, manifest, "export", status="ok", arm=arm, path=str(out), format="adapter",
-                              loaded_by_this_call=True, base=loaded, base_revision=load_revision, **record)
+                              loaded_by_this_call=True, base=loaded, base_revision=load_revision,
+                              rows_read_from=rows_read_from, segments_read=[s["label"] for s in segments],
+                              reproduced_recorded_edit=reproduced_recorded_edit(
+                                  edit_cfg, manifest.get("provenance", {}), stored_rows, loaded,
+                                  manifest.get("events", []), path="adapter"), **record)
     print(f"ADAPTER: {out} ({record['tensors']} pair tensors, rank {record['rank_named']}, "
           f"{len(record['exact'])} modules read as exact)")
     return 0
