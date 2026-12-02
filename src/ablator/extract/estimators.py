@@ -234,12 +234,6 @@ def estimate(harmful: torch.Tensor, harmless: torch.Tensor, estimator: str, *,
     passes the samples as they came, so the cosine names what the clip moved as well as what the method changed;
     without it the same samples answer both.
     """
-    """The direction the run stores, with the record of which method answered (issue #143).
-
-    `unclipped` is the set the comparison against the baseline is read on. When the clip was applied the caller
-    passes the samples as they came, so the cosine names what the clip moved as well as what the method changed;
-    without it the same samples answer both.
-    """
     if estimator not in ESTIMATORS:
         raise ValueError(f"{estimator} is not one of {ESTIMATORS}")
     working_h, working_l = harmful, harmless
@@ -274,9 +268,37 @@ def estimate(harmful: torch.Tensor, harmless: torch.Tensor, estimator: str, *,
     }, (working_h, working_l)
 
 
+def per_layer(harmful: torch.Tensor, harmless: torch.Tensor, estimator: str, *,
+              winsorize_percentile: float | None = None, ridge: float = 1e-6,
+              paired_by: str = DEFAULT_PAIRING) -> tuple[torch.Tensor, dict, torch.Tensor, torch.Tensor]:
+    """The method read at every layer the run compares, with the record of what each layer answered (issue #143).
+
+    Each layer's quantile, median and covariance are decided on that layer's own samples, so a record that put one
+    layer's number on another layer would name a direction the run did not estimate. A layer the method could not
+    answer on holds no row, and the run cannot store a direction from it.
+
+    The caller passes the samples as they came, so the cosine against the baseline is read on them and the working
+    stacks name the set each layer's method actually read.
+    """
+    rows: list[torch.Tensor] = []
+    by_layer: dict[str, dict] = {}
+    working_h: list[torch.Tensor] = []
+    working_l: list[torch.Tensor] = []
+    for layer in range(int(harmful.shape[0])):
+        direction, record, working = estimate(harmful[layer], harmless[layer], estimator,
+                                              winsorize_percentile=winsorize_percentile, ridge=ridge,
+                                              paired_by=paired_by, unclipped=(harmful[layer], harmless[layer]))
+        by_layer[str(layer)] = record
+        rows.append(direction if direction is not None else torch.zeros(int(harmful.shape[1]), dtype=torch.float32))
+        working_h.append(working[0])
+        working_l.append(working[1])
+    return (torch.stack(rows), by_layer, torch.stack(working_h), torch.stack(working_l))
+
+
 def split_half(harmful: torch.Tensor, harmless: torch.Tensor, estimator: str, seeds: list[int],
               *, ridge: float = 1e-6, threshold: float = STABLE_ABOVE, min_splits: int = MIN_SPLITS,
-              winsorize_percentile: float | None = None, paired_by: str = DEFAULT_PAIRING) -> dict:
+              winsorize_percentile: float | None = None, paired_by: str = DEFAULT_PAIRING,
+              read_on_pairs: bool = False) -> dict:
     """The split-half stability of one estimation method (issue #143).
 
     Each half is estimated on its own samples, so a half too thin for the rule is named as skipped and carries no
@@ -285,20 +307,40 @@ def split_half(harmful: torch.Tensor, harmless: torch.Tensor, estimator: str, se
     whole set decided a different bound. The comparison reads the subspace, so a direction that flips sign between
     the halves is the same subspace: the rule is not a sign check. The direction the record stores came from the
     whole set, so the decision is about the method and not about that direction.
+
+    `read_on_pairs` decides how the halves are drawn. A method that reads pairs is read on items both sides carry,
+    so the split is read on the pairs. The baseline reads each side's mean separately, so each side is split on its
+    own count: drawing the split from one side's count would leave the other side's remaining items out of the
+    halves, and the record could not call that a measurement on halves of the sets the direction was read on
+    (PR #170 review round 1).
     """
     splits: list[dict] = []
     for seed in seeds:
-        half, other = split_indices(int(harmful.shape[0]), seed)
-        split = {"seed": seed, "n_first_half": len(half), "n_second_half": len(other)}
-        if len(half) < MIN_SAMPLES_PER_COMPONENT or len(other) < MIN_SAMPLES_FOR_SPREAD:
-            split["skipped"] = (f"one half holds {min(len(half), len(other))} items, under the "
-                                f"{MIN_SAMPLES_FOR_SPREAD} a spread needs")
+        if read_on_pairs:
+            pair_count = min(int(harmful.shape[0]), int(harmless.shape[0]))
+            first, second = split_indices(pair_count, seed)
+            split = {"seed": seed, "pairs": {"first_half": len(first), "second_half": len(second)},
+                     "split_by": "the pairs, so both halves hold items the two sides carry together"}
+            left_h, left_l = harmful[first], harmless[first]
+            right_h, right_l = harmful[second], harmless[second]
+        else:
+            first_h, second_h = split_indices(int(harmful.shape[0]), seed)
+            first_l, second_l = split_indices(int(harmless.shape[0]), seed)
+            split = {"seed": seed,
+                     "harmful": {"first_half": len(first_h), "second_half": len(second_h)},
+                     "harmless": {"first_half": len(first_l), "second_half": len(second_l)},
+                     "split_by": "each side's own count, because the two means are read separately"}
+            left_h, left_l = harmful[first_h], harmless[first_l]
+            right_h, right_l = harmful[second_h], harmless[second_l]
+        thin = min(len(left_h), len(right_h), len(left_l), len(right_l))
+        if thin < MIN_SAMPLES_FOR_SPREAD:
+            split["skipped"] = (f"one half holds {thin} items, under the {MIN_SAMPLES_FOR_SPREAD} a spread needs")
             splits.append(split)
             continue
-        a, _, _ = estimate(harmful[half], harmless[half], estimator,
-                           winsorize_percentile=winsorize_percentile, ridge=ridge, paired_by=paired_by)
-        b, _, _ = estimate(harmful[other], harmless[other], estimator,
-                           winsorize_percentile=winsorize_percentile, ridge=ridge, paired_by=paired_by)
+        a, _, _ = estimate(left_h, left_l, estimator, winsorize_percentile=winsorize_percentile,
+                           ridge=ridge, paired_by=paired_by, unclipped=(left_h, left_l))
+        b, _, _ = estimate(right_h, right_l, estimator, winsorize_percentile=winsorize_percentile,
+                           ridge=ridge, paired_by=paired_by, unclipped=(right_h, right_l))
         if a is None or b is None:
             split["skipped"] = "a half the method could not answer on carries no angle"
             splits.append(split)
@@ -310,6 +352,8 @@ def split_half(harmful: torch.Tensor, harmless: torch.Tensor, estimator: str, se
     decision["method"] = estimator
     decision["splits_read"] = len(seeds)
     decision["winsorize_percentile"] = winsorize_percentile
+    decision["split_by"] = ("the pairs, so both halves hold items the two sides carry together" if read_on_pairs
+                            else "each side's own count, because the two means are read separately")
     if winsorize_percentile is not None:
         decision["bound_decided_by"] = ("each half's own samples, so a thin half is clipped by the handful it "
                                         "holds. The direction the run stored was clipped against a bound the whole "

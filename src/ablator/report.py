@@ -36,10 +36,12 @@ POOL_FIELDS = ("model", "config", "resolved_revision", "generation_budget", "jud
               # expert is not the same intervention as one that reached every expert. The card compares runs on
               # the scope the record named, not on the shape the tensors happened to have (issue #132).
               "moe_experts",
-              # The direction the edit projected out is what these three decided, so two runs that share the rank
-              # and the strength but estimated the direction by another method or at another position edited
-              # different tensors and are not the same reading at another seed (issue #143).
-              "estimator", "winsorize_percentile", "direction_position")
+              # The direction the edit projected out is what these decided, so two runs that share the rank and the
+              # strength but estimated the direction by another method or at another position edited different
+              # tensors and are not the same reading at another seed (issue #143).
+              # The ridge can move the whitened reading, so a run that put another ridge is not the same
+              # intervention read at another seed either (issue #143, PR #170 review round 1).
+              "estimator", "winsorize_percentile", "direction_position", "covariance_ridge")
 # The prompt set a metric was measured on is the set that names it, not the held-out pool of the run: the
 # over-refusal rate is read on the benign set, chosen independently of the harmful pool
 # (issue #73, PR #103 review round 15).
@@ -130,6 +132,9 @@ def seed_conditions(manifest: dict, data: dict, side: dict | None = None) -> dic
         "estimator": extracted.get("estimator"),
         "winsorize_percentile": extracted.get("winsorize_percentile"),
         "direction_position": extracted.get("direction_position"),
+        # The ridge the whitened reading stabilized its inverse with can move the direction, so it is part of the
+        # intervention the pool compares (issue #143, PR #170 review round 1).
+        "covariance_ridge": extracted.get("covariance_ridge"),
         "alpha_max": edit.get("alpha_max"), "objective": edit.get("objective"),
         # The measure the choice was read on is part of the intervention: two runs that picked on different
         # measures picked differently even when the gates and the rank match (issue #141).

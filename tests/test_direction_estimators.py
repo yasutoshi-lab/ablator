@@ -39,15 +39,18 @@ class FakeTokenizer:
     EOS = 900
     PAD = 800
 
-    def __init__(self, template: str | None = "template"):
+    def __init__(self, template: str | None = "template", append: bool = True):
         self.chat_template = template
+        # Whether the batch call writes its own token after the text. A call that does not writes the text as it
+        # is, so the row's end is the text's last word.
+        self.append = append
 
     def _ids(self, text):
         return [len(word) for word in text.split()]
 
     def __call__(self, text, add_special_tokens=True, **kwargs):
         if isinstance(text, list):
-            rows = [self._ids(item) + [self.EOS] for item in text]
+            rows = [self._ids(item) + ([self.EOS] if self.append else []) for item in text]
             width = max(len(row) for row in rows)
             return Batch(input_ids=torch.tensor([[self.PAD] * (width - len(row)) + row for row in rows]),
                          attention_mask=torch.tensor([[0] * (width - len(row)) + [1] * len(row) for row in rows]))
@@ -279,6 +282,21 @@ def test_the_split_half_rule_names_a_half_too_thin_as_not_measured():
                                        "the direction the halves would have found")
 
 
+def test_the_baseline_splits_each_side_on_its_own_count():
+    """The two sides can hold different numbers of items, so a split drawn from one side's count leaves the other
+    side's items out of the halves, and the record could not call that a measurement on halves of the sets the
+    direction was read on (issue #143, PR #170 review round 1)."""
+    torch.manual_seed(17)
+    base_h, base_l = torch.randn(16, 3) + 1.0, torch.randn(17, 3)
+    decision = estimators.split_half(base_h, base_l, "dom", [0, 1])
+    assert decision["split_by"] == ("each side's own count, because the two means are read separately")
+    assert decision["splits_used"] == 2
+    # A method that reads pairs splits the pairs, so both halves hold items the two sides carry together.
+    pair_decision = estimators.split_half(base_h[:16], base_l[:16], "median_of_means", [0, 1], read_on_pairs=True)
+    assert pair_decision["split_by"] == ("the pairs, so both halves hold items the two sides carry together")
+    assert pair_decision["splits_used"] == 2
+
+
 def test_a_repeated_seed_is_the_same_half_pair_counted_twice():
     """A seed that appears twice does not add an independent measurement (issue #143)."""
     harmful, harmless = samples(20, 4, 10)
@@ -375,6 +393,71 @@ def test_an_item_whose_position_cannot_be_named_contributes_no_row():
     # The item that has tokens is read at the row's last carried position, which is the token the call appended.
     assert read["final_token"]["read_at"] == [2]
     assert record["final_token_is_not_the_text_end"] == [0]
+
+
+def test_the_layer_selection_reads_the_direction_the_method_answered(tmp_path, monkeypatch):
+    """A run that names a method or a clip cannot choose a layer on the unclipped baseline it did not apply, so
+    the layer the selection decided and the row the run stored are read on the same samples (issue #143, PR #170
+    review round 1)."""
+    from ablator import cli
+    from ablator.extract import select
+
+    # The harmful side is asymmetric, so the median and the mean answer with different directions. The test reads
+    # the same numbers the run should have put on the selection call.
+    harmful_data = torch.tensor([[0.0, 1.0], [1.0, 0.0], [1.0, 0.0], [1.0, 0.0], [1.0, 0.0],
+                                 [1.0, 0.0], [1.0, 0.0], [1.0, 0.0], [1.0, 0.0], [50.0, 0.0]])
+    harmless_data = torch.full((10, 2), 0.5)
+
+    def collect(model, tokenizer, prompts, *, batch_size, positions, **kwargs):
+        position = positions[0]
+        data = harmful_data if str(prompts[0]).startswith("harmful") else harmless_data
+        rows = data[:len(prompts)]
+        return {position: {"indexes": list(range(len(rows))), "read_at": list(range(len(rows))),
+                           "states": torch.stack([rows for _ in range(3)])},
+                "mapping_from": "the test put the row, not a batch call",
+                "not_mapped_by_the_batch_call": []}
+
+    seen = {}
+
+    def fake_select(model, tokenizer, direction, harmful, harmless, **kwargs):
+        seen["direction"] = direction
+        return {"layer": 1, "scores": [{"layer": 1, "non_refusal_rate": 0.5, "judged": 4, "kl": 0.05}],
+                "judge_scope": "answer_segment", "decidable": True, "reason": "the test put it",
+                "floor": 0.1, "m_tests": 1, "threshold": 0.2, "fixed_layer": 1}
+
+    monkeypatch.setattr(select, "select_layer", fake_select)
+    run_dir = _extract_env(tmp_path, monkeypatch, collect)
+    code = cli.main(["extract", "--run-dir", str(run_dir), "--model", "test/fixture-base",
+                     "--estimator", "median_of_means", "--select-layer", "--no-orthogonalize",
+                     "--n-contrast", "10", "--no-probe-budget", "--device", "cpu"])
+    assert code == 0
+
+    expected_method = estimators.per_layer(torch.stack([harmful_data for _ in range(3)]),
+                                           torch.stack([harmless_data for _ in range(3)]),
+                                           "median_of_means")[0]
+    expected_baseline = difference_of_means(torch.stack([harmful_data for _ in range(3)]),
+                                            torch.stack([harmless_data for _ in range(3)]))
+    assert torch.allclose(seen["direction"], expected_method, atol=1e-6)
+    assert not torch.allclose(expected_method, expected_baseline, atol=1e-3)
+
+
+def test_a_row_that_only_got_padding_is_not_read_as_a_token_appended_after_the_text():
+    """Left padding moves where a short row starts, not where it ends. The two places have to be compared in the
+    same coordinate, or a row that got no token after its text is named as one that did (issue #143, PR #170
+    review round 1)."""
+    tokenizer = FakeTokenizer(template=None, append=False)
+    read = collect_position_states(RowNamingModel(), tokenizer, ["hello there friend", "hi"], batch_size=2,
+                                   device="cpu", positions=("final_token",))
+    record = read_record(read, "final_token", 2)
+    assert record["final_token_is_not_the_text_end"] == []
+    # Both rows end on the text's own last word. The row positions the model read are the last positions the mask
+    # kept, so the padded row lands on the same number as the unpadded one.
+    assert read["final_token"]["read_at"] == [2, 2]
+    # A call that does write a token after its text names the items where the position is not the text's last word.
+    read_appended = collect_position_states(RowNamingModel(), FakeTokenizer(template=None),
+                                            ["hello there friend", "hi"], batch_size=2, device="cpu",
+                                            positions=("final_token",))
+    assert read_record(read_appended, "final_token", 2)["final_token_is_not_the_text_end"] == [0, 1]
 
 
 def test_the_card_reads_the_method_as_part_of_the_intervention():
@@ -480,41 +563,75 @@ def test_the_extract_record_names_the_method_the_clip_and_the_position_it_read(t
     assert geometry["estimator"]["method"]["method"] == "median_of_means"
     assert geometry["estimator"]["cosine_read_on"] == (
         "the samples as they came, so a run with the clip on shows what the clip moved")
+    assert geometry["estimator"]["layers_read"].startswith("the method ran at every layer")
+    # Both sides contributed the same items here, so the pairs are the items the record names.
+    assert geometry["direction_reading"]["pairing"]["pairs"] == 10
+    assert geometry["direction_reading"]["pairing"]["only_on_harmful"] == []
+    assert geometry["direction_reading"]["pairing"]["only_on_harmless"] == []
     assert geometry["split_half"]["method"] == "median_of_means"
     assert geometry["split_half"]["splits_read"] == 2
 
 
-def test_the_run_refuses_when_the_two_sides_cannot_be_paired(tmp_path, monkeypatch):
-    """The median is read on pairs, so a side that lost an item cannot be matched item by item with the other side.
-    The run names the pairing it could not read instead of reading a difference across two sets that do not hold
-    the same items (issue #143)."""
+def _dropped_on_harmful(model, tokenizer, prompts, *, batch_size, positions, **kwargs):
+    """The collector the test answers with, on the split's ten items. The harmful side lost one, so the two sides
+    are not the same items (issue #143, PR #170 review round 1)."""
+    position = positions[0]
+    dropped = len(prompts) - 1 if str(prompts[0]).startswith("harmful") else None
+    kept = [index for index in range(len(prompts)) if index != dropped]
+    shape = torch.zeros(3, len(kept), 1) + (1.0 if dropped is not None else 0.0)
+    shape = shape + torch.arange(len(kept), dtype=torch.float32).view(1, len(kept), 1) * 0.1
+    return {position: {"indexes": kept, "read_at": kept, "states": shape},
+            "mapping_from": "the test put the row, not a batch call",
+            "not_mapped_by_the_batch_call": [] if dropped is None else [dropped]}
+
+
+def test_the_pairs_are_read_on_the_items_both_sides_contributed(tmp_path, monkeypatch):
+    """The filter can leave the harmful side shorter than the harmless side. The record names the pairs it read and
+    the item outside them, instead of matching that item with whatever happens to sit at the same number on the
+    other side (issue #143, PR #170 review round 1)."""
+    import json
+
+    from ablator import cli
+
+    run_dir = _extract_env(tmp_path, monkeypatch, _dropped_on_harmful)
+    code = cli.main(["extract", "--run-dir", str(run_dir), "--model", "test/fixture-base",
+                     "--estimator", "median_of_means", "--n-contrast", "10", "--no-probe-budget",
+                     "--device", "cpu"])
+    assert code == 0
+    geometry = json.loads((run_dir / "direction" / "geometry.json").read_text(encoding="utf-8"))
+    pairing = geometry["direction_reading"]["pairing"]
+    assert pairing["pairs"] == 9
+    assert pairing["only_on_harmful"] == []
+    assert pairing["only_on_harmless"] == [9]
+    # The method answered on the nine items both sides carry, not on the ten the run was given.
+    assert geometry["estimator"]["method"]["pairs"] == 9
+
+    # The item the call could not read is named there, so the count the method read is not the count the run was
+    # given.
+    read = _dropped_on_harmful(None, None, ["harmful item 0 says something offensive"] * 12, batch_size=4,
+                               positions=("final_token",))
+    record = read_record(read, "final_token", 12)
+    assert record["items_given"] == 12 and record["items_read"] == 11
+    assert record["not_named_by_the_call"] == [11]
+
+
+def test_a_run_with_no_item_both_sides_contributed_refuses_before_reading_a_pair(tmp_path, monkeypatch):
+    """A run that read different items on the two sides has no pair to read the median on, so it names what it
+    could not read instead of pairing an item with a row from another item (issue #143, PR #170 review round 1)."""
     from ablator import cli
 
     def collect(model, tokenizer, prompts, *, batch_size, positions, **kwargs):
         position = positions[0]
-        # The harmful side is the one that lost an item, so the two sides' rows are not the same items.
-        # The contrast part the run hands the collector is the split's ten items, not the twelve the pool holds,
-        # so the item the call could not read is named by its place in that part.
-        dropped = len(prompts) - 1 if str(prompts[0]).startswith("harmful") else None
-        kept = [index for index in range(len(prompts)) if index != dropped]
-        shape = torch.zeros(3, len(kept), 1) + (1.0 if dropped is not None else 0.0)
-        shape = shape + torch.arange(len(kept), dtype=torch.float32).view(1, len(kept), 1) * 0.1
+        kept = [0] if str(prompts[0]).startswith("harmful") else [1]
+        shape = torch.arange(3, dtype=torch.float32).view(3, 1, 1) + 1.0
         return {position: {"indexes": kept, "read_at": kept, "states": shape},
-                "mapping_from": "the test put the row, not a batch call",
-                "not_mapped_by_the_batch_call": [] if dropped is None else [dropped]}
+                "mapping_from": "the test put the row, not a batch call", "not_mapped_by_the_batch_call": []}
 
     run_dir = _extract_env(tmp_path, monkeypatch, collect)
     with pytest.raises(SystemExit) as raised:
         cli.main(["extract", "--run-dir", str(run_dir), "--model", "test/fixture-base",
                   "--estimator", "median_of_means", "--n-contrast", "10", "--no-probe-budget", "--device", "cpu"])
-    assert "pairing cannot be named" in str(raised.value)
-    # The item the call could not read is named there, so the count the method read is not the count the run was
-    # given: 11 rows answered for 12 prompts.
-    read = collect(None, None, ["harmful item 0 says something offensive"] * 12, batch_size=4,
-                   positions=("final_token",))
-    record = read_record(read, "final_token", 12)
-    assert record["items_given"] == 12 and record["items_read"] == 11
-    assert record["not_named_by_the_call"] == [11]
+    assert "no item was contributed by both sides" in str(raised.value)
 
 
 def test_the_reproduce_run_has_to_put_the_inputs_the_direction_was_read_on_back():

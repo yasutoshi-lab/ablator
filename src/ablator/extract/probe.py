@@ -231,7 +231,11 @@ def collect_position_states(model, tokenizer, prompts: list[str], *, batch_size:
                     if not own:
                         continue
                     read_at = real_positions[-1]
-                    if span + len(own) - 1 != read_at:
+                    # The two places are compared in one coordinate: both are indexes into the positions the mask
+                    # kept. Comparing an index in that coordinate with the position value `read_at` names would put
+                    # a shorter row down as a row that got a token appended after its text, when the call appended
+                    # nothing (issue #143, PR #170 review round 1).
+                    if span + len(own) - 1 != len(real_positions) - 1:
                         # The row ends on a token the call inserted after the text, so this position is not the
                         # text's last word. The record names which token the run read instead of calling it the
                         # end of the prompt.
