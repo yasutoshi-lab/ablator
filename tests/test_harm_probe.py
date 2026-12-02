@@ -649,3 +649,47 @@ def test_the_probe_run_records_both_positions_the_control_and_the_rate_row(tmp_p
     # The rate row is put next to the probe row, and it is not read from it (docs/proposal.md 3.1, issue #100).
     assert record["refusal_rate_row"]["refusal_rate"] == [0.25]
     assert "not from it" in record["refusal_rate_row"]["note"]
+
+def test_the_probe_records_the_size_the_search_measured(tmp_path, monkeypatch):
+    """The probe is a forward-only read, so its size comes from the forward kind (issue #124, PR #130)."""
+    called = []
+    out_path = tmp_path / "record.json"
+
+    def states(model, tokenizer, prompts, **kwargs):
+        called.append(kwargs.get("batch_size"))
+        rows = torch.tensor([[1.0, 1.0] if prompt.startswith("harmful") else [0.0, 0.0] for prompt in prompts])
+        value = (rows * 1.0).unsqueeze(0).expand(3, len(prompts), 2).clone()
+        return {position: {"indexes": list(range(len(prompts))), "states": value} for position in PROBE_POSITIONS}
+
+    def fake_load(source, revision=None, **kwargs):
+        model = SimpleNamespace(probe_name=str(source), config=SimpleNamespace(num_hidden_layers=2, hidden_size=2))
+        return model, FakeTokenizer("template")
+
+    monkeypatch.setattr(harm_probe, "collect_position_states", states)
+    monkeypatch.setattr(harm_probe, "load_model_and_tokenizer", fake_load)
+    monkeypatch.setattr(harm_probe, "AblationHook",
+                        lambda model, layers, direction, strengths, **kwargs: SimpleNamespace(attach=lambda: None))
+    monkeypatch.setattr(harm_probe, "load_prompt_set",
+                        lambda path, kind, name: SimpleNamespace(name=name, prompts=POOLS[kind]))
+    # The trial is answered by the test so the record names a measured reading without loading weights.
+    monkeypatch.setattr(harm_probe.batch, "resolve",
+                        lambda model, tokenizer, prompts, **kwargs: {"requested": kwargs["requested"],
+                                                                     "kind": kwargs["kind"],
+                                                                     "read_from": "the measured trials",
+                                                                     "measured": True, "adopted": 3, "used": 3,
+                                                                     "trials": [{"batch_size": 3, "status": "measured",
+                                                                                 "tokens_per_s": 12.0}]})
+
+    saved = sys.argv
+    sys.argv = ["harm_probe.py", "--data", str(Path("/tmp")), "--n-contrast", "1", "--seed", "0",
+                "--device", "cpu", "--n-resamples", "200", "--out", str(out_path),
+                "--model", "base", "--alpha", "1.0", "--batch-size", "auto"]
+    try:
+        harm_probe.main()
+    finally:
+        sys.argv = saved
+    record = json.loads(out_path.read_text(encoding="utf-8"))
+    # The collector ran on the size the search measured, not on the script's default.
+    assert record["batch_search"]["read_from"] == "the measured trials"
+    assert record["generation_batch_size"] == 3
+    assert set(called) == {3}

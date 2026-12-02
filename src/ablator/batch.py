@@ -26,6 +26,18 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+
+def host_name() -> str:
+    """The host a search cache entry is read on.
+
+    A card on one host is not the card on another, so an entry written elsewhere cannot be read as this host's
+    reading (issue #124).
+    """
+    import socket
+
+    return socket.gethostname() or "the host the run could not name"
+
+
 MAX_BATCH_SIZE = 128
 DEFAULT_WARMUP = 1
 # A trial can only be read on as many items as the size it names, so the sample has to reach the search's limit.

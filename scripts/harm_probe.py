@@ -32,6 +32,7 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from ablator import batch
 from ablator import manifest as manifest_mod
 from ablator.data import load_prompt_set, split_contrast_and_eval
 from ablator.extract.controls import norm_matched_random
@@ -110,7 +111,12 @@ def main() -> None:
                              "final residual and not a layer (issue #100)")
     parser.add_argument("--direction-position", default="just_before_generation",
                         choices=list(PROBE_POSITIONS), help="the position the direction the edit used is taken at")
-    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--batch-size", default="8",
+                        help="a number, or `auto` / `0` to measure it. The probe is a forward-only read, so the "
+                             "size it uses is measured on that kind (issue #124)")
+    parser.add_argument("--batch-search-limit", type=int, default=batch.MAX_BATCH_SIZE)
+    parser.add_argument("--batch-search-warmup", type=int, default=batch.DEFAULT_WARMUP)
+    parser.add_argument("--batch-search-sample", type=int, default=batch.SEARCH_SAMPLE)
     parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--n-resamples", type=int, default=2000)
     parser.add_argument("--run-dir", default=None, help="the run dir whose refusal rate row is put next to the probe")
@@ -144,6 +150,16 @@ def main() -> None:
     items = held_harmful + held_harmless
     labels = [True] * len(held_harmful) + [False] * len(held_harmless)
 
+    # The size the probe reads at, per kind. The calibration sets are the sample the trial runs on, so the record
+    # names them as the sample it read and not as the items the probe's own row is decided on (issue #124).
+    batch_record = batch.resolve(model, tokenizer, list(cal_harmful) + list(cal_harmless),
+                                 requested=args.batch_size, kind="forward_only",
+                                 limit=args.batch_search_limit, warmup=args.batch_search_warmup,
+                                 sample_n=args.batch_search_sample, seed=args.seed,
+                                 named_by="the calibration part of each pool, sampled by seed",
+                                 seed_named_by=f"the flag named {args.seed}", host=batch.host_name(),
+                                 model_name=args.model)
+    args.batch_size = batch_record["used"]
     cal_h = collect_position_states(model, tokenizer, cal_harmful, batch_size=args.batch_size, device=args.device)
     cal_l = collect_position_states(model, tokenizer, cal_harmless, batch_size=args.batch_size, device=args.device)
     directions = {position: harm_direction(cal_h[position]["states"], cal_l[position]["states"], layer)
@@ -234,6 +250,10 @@ def main() -> None:
         "positions": record["positions"],
         "items_not_read": record["items_not_read"],
         "m_tests": record["m_tests"],
+        # The size the collector read on, and the reading that decided it (issue #124). A number the flag named is
+        # not a measurement this run made.
+        "generation_batch_size": args.batch_size,
+        "batch_search": batch_record,
         "refusal_rate_row": refusal_row(args.run_dir),
     }
     print(json.dumps(out, ensure_ascii=False, indent=2))

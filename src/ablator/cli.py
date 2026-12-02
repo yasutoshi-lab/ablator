@@ -111,14 +111,8 @@ def _generate_responses(model, tokenizer, prompts: list[str], max_new_tokens: in
 
 
 def _host_name() -> str:
-    """The host the run names for a search cache entry.
-
-    A cache entry is read on the host that measured it. A card on one host is not the card on another, so an entry
-    written elsewhere cannot be read as this host's reading (issue #124).
-    """
-    import socket
-
-    return socket.gethostname() or "the host the run could not name"
+    """The host the run names for a search cache entry (issue #124)."""
+    return batch.host_name()
 
 
 def _resolve_batch(args, model, tokenizer, prompts, kind: str, named_by: str, seed: int,
