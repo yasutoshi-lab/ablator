@@ -756,7 +756,7 @@ def test_the_run_stops_before_a_selection_scores_a_row_the_method_could_not_answ
                   "--no-probe-budget", "--device", "cpu"])
     message = str(raised.value)
     assert "could not answer at rows [1]" in message
-    assert "which the selection scores" in message
+    assert "which are the rows the selection scores" in message
 
 
 def test_the_selection_is_not_stopped_by_the_embedding_row_it_does_not_score(tmp_path, monkeypatch):
@@ -788,6 +788,26 @@ def test_the_selection_is_not_stopped_by_the_embedding_row_it_does_not_score(tmp
     assert geometry["estimator"]["row_zero_read_as"].startswith("the embedding row, which the selection does not")
     assert geometry["estimator"]["method"]["pairs"] == 10
     assert geometry["estimator"]["layers_read"].startswith("the method ran at the rows the selection scores")
+    # Every row this run needed was answered, so the record puts no row from the baseline.
+    assert "rows_kept_from_baseline" not in geometry["estimator"]
+
+
+def test_a_fixed_layer_run_stops_on_the_row_it_would_store(tmp_path, monkeypatch):
+    """A run that does not compare rows needs the row it stores, so an unanswered reading there cannot be saved as
+    an intervention the method answered (issue #143, PR #170 review round 5)."""
+    from ablator import cli
+
+    same = torch.full((10, 2), 0.5)
+    answered = torch.stack([torch.tensor([0.0, 1.0])] + [torch.tensor([1.0, 0.0])] * 9)
+    # Row 0 is the embedding row and row 1 is not needed by this run. The stored row is row 2, and it cannot
+    # answer, so the run stops on the row it would have stored.
+    run_dir = _extract_env(tmp_path, monkeypatch, _row_states([same, answered, same], [same, same, same]))
+    with pytest.raises(SystemExit) as raised:
+        cli.main(["extract", "--run-dir", str(run_dir), "--model", "test/fixture-base",
+                  "--estimator", "median_of_means", "--n-contrast", "10", "--no-probe-budget", "--device", "cpu"])
+    message = str(raised.value)
+    assert "could not answer at rows [2]" in message
+    assert "which are the row the run stores" in message
 
 
 def test_the_record_names_the_occurrence_the_judge_answered_on():

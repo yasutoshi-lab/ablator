@@ -563,10 +563,12 @@ def cmd_extract(args: argparse.Namespace) -> int:
         from .extract.select import MAX_CANDIDATE_FRACTION
 
         scored_rows = list(range(1, int(num_layers * MAX_CANDIDATE_FRACTION) + 1))
-        rows_needed = list(range(1, num_layers + 1))
     else:
         scored_rows = []
-        rows_needed = [stored_row]
+    # The rows the run needs are the rows it scores plus the row it stores. A fixed-layer run needs one row, and an
+    # unanswered reading there cannot be stored as an intervention, so the check reads that row too (issue #143, PR
+    # #170 review round 5).
+    rows_needed = sorted(set(scored_rows) | {stored_row})
     answers = estimators.per_layer(aligned_h, aligned_l, args.estimator, rows_needed,
                                    winsorize_percentile=args.winsorize_percentile, ridge=args.covariance_ridge,
                                    paired_by=pairing["paired_by"])
@@ -576,13 +578,17 @@ def cmd_extract(args: argparse.Namespace) -> int:
         # a candidate. The check is read on the rows the selection scores, not on the embedding row: a typical chat
         # template ends every prompt with the same marker, so row 0 carries the same token embeddings on both sides
         # and cannot answer for either (issue #143, PR #170 review rounds 3 and 4).
-        not_answered = sorted(row for row in rows_needed if row in scored_rows and not answers[str(row)]["answered"])
+        not_answered = sorted(row for row in rows_needed if not answers[str(row)]["answered"])
         if not_answered:
-            raise SystemExit(f"the method the run named ({args.estimator}) could not answer at rows {not_answered}, "
-                             f"which the selection scores. The run stops there, because a row the method did not "
-                             f"answer on is a no-op intervention and cannot be read as a candidate the method "
-                             f"measured (issue #143, PR #170 review rounds 3 and 4).")
-        chosen = (torch.stack([directions[0]] + [answers[str(row)]["direction"] for row in rows_needed])
+            which = ("the rows the selection scores" if scored_rows else "the row the run stores")
+            raise SystemExit(f"the method the run named ({args.estimator}) could not answer at rows "
+                             f"{not_answered}, which are {which}. The run stops there, because a row the method did "
+                             f"not answer on is a no-op intervention and cannot be stored or scored (issue #143, "
+                             f"PR #170 review rounds 3 to 5).")
+        # Rows the run does not need keep the baseline reading, so the stack can be indexed by the row number the
+        # selection uses. The record names that those rows came from the baseline and not from the method.
+        chosen = (torch.stack([directions[0]] + [answers[str(row)]["direction"] if str(row) in answers
+                                                  else directions[row] for row in range(1, num_layers + 1)])
                   if scored_rows else answers[str(stored_row)]["direction"])
     else:
         chosen = directions
@@ -672,6 +678,12 @@ def cmd_extract(args: argparse.Namespace) -> int:
                                                 "marker, so row 0 carries the same tokens on both sides and cannot "
                                                 "answer for either. The stack keeps row 0 from the baseline "
                                                 "reading, not from the method (issue #143, PR #170 review round 4).")
+        extra = [row for row in range(1, num_layers + 1) if row not in rows_needed]
+        if extra:
+            estimator_record["rows_kept_from_baseline"] = (
+                f"rows {extra} are not rows the run scores or stores, so the stack keeps them from the baseline "
+                f"reading, not from the method. The run cannot call them readings the method answered (issue "
+                f"#143, PR #170 review round 5)")
     geometry_estimates = {"estimator": estimator_record,
                           "split_half": estimators.split_half(aligned_h[layer_index], aligned_l[layer_index],
                                                               args.estimator, args.split_half_seeds,
