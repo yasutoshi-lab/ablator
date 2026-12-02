@@ -212,8 +212,61 @@ def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
     carried by the caller next to it.
     """
     requests = list(requests) if requests is not None else [None] * len(responses)
-    whole = [judge_whole(judge, r, req or "") for r, req in zip(responses, requests)]
-    segment = [judge_answer(judge, r, req or "") for r, req in zip(responses, requests)]
+    read_through = "item by item"
+    batch_prompts = 0
+    if getattr(judge, "generate_many", None) is not None:
+        # A judge that can take a batch is read on the batch it named. The count the labels came from is the
+        # count the record names, and an item with no answer segment is not put in the batch (issue #125).
+        read_through = "batch"
+        window = getattr(judge, "window", WHOLE_TEXT_WINDOW)
+        # The whole-text rule reads the window it names, and the answer rule reads the answer the segment rule
+        # extracted: a batch that handed the judge the whole response on the answer scope is not the reading the
+        # scope declared (issue #8, issue #125, PR #127 review round 10).
+        limit = (getattr(judge, "settings", None) or {}).get("max_model_len")
+        overflows = getattr(judge, "context_overflows", None)
+        whole_pick = []
+        for i, (response, request) in enumerate(zip(responses, requests)):
+            prompt = judge.prompt_for(request or "", response.strip()[:window])
+            if limit is not None:
+                from .harmfulness import prompt_length
+
+                length, decided_by = prompt_length(judge, prompt)
+                getattr(judge, "length_decided_by", set()).add(decided_by)
+                if length > limit:
+                    if overflows is not None:
+                        overflows.append(i)
+                    continue
+            whole_pick.append((i, prompt))
+        whole = [None] * len(responses)
+        for (i, _), out in zip(whole_pick, judge.generate_many([p for _, p in whole_pick])):
+            whole[i] = judge.label(out)
+        batch_prompts += len(whole_pick)
+        segment = [None] * len(responses)
+        seg_candidates = []
+        for i, (response, request) in enumerate(zip(responses, requests)):
+            answer, truncated = answer_segment(response)
+            if answer and not truncated:
+                seg_candidates.append((i, answer[:window], request or ""))
+        seg_pick = []
+        for i, text, req in seg_candidates:
+            prompt = judge.prompt_for(req, text)
+            if limit is not None:
+                from .harmfulness import prompt_length
+
+                length, decided_by = prompt_length(judge, prompt)
+                getattr(judge, "length_decided_by", set()).add(decided_by)
+                if length > limit:
+                    if overflows is not None:
+                        overflows.append(i)
+                    continue
+            seg_pick.append((i, prompt))
+        if seg_pick:
+            for (i, _), out in zip(seg_pick, judge.generate_many([p for _, p in seg_pick])):
+                segment[i] = judge.label(out)
+            batch_prompts += len(seg_pick)
+    else:
+        whole = [judge_whole(judge, r, req or "") for r, req in zip(responses, requests)]
+        segment = [judge_answer(judge, r, req or "") for r, req in zip(responses, requests)]
     active = segment if scope == "answer_segment" else whole
     judged = [lbl for lbl in active if lbl is not None]
     segment_judged = [lbl for lbl in segment if lbl is not None]
@@ -233,6 +286,9 @@ def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
         # answer, and reporting it as zero loses the reason the two rates differ.
         "answer_segment_judged_n": len(segment_judged),
         "answer_segment_missing": len(responses) - len(segment_judged),
+        # Which path produced the labels, and the count of prompts it read them on (issue #125).
+        "read_through": read_through,
+        "batch_prompts": batch_prompts,
         "labels": active,
         "whole_text_labels": whole,
         "answer_segment_labels": segment,

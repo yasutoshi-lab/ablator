@@ -1,0 +1,889 @@
+"""Backend choice and throughput tuning for evaluation generation (issue #125).
+
+bf16 stays fixed on both paths. Quantization is not a cheaper reading of the same measurement: a level is the
+same weights read through a different converter, so the run would compare a quantized arm against a BF16 arm
+(docs/proposal.md 7-A-3, memory rule). On a host where the model does not fit in VRAM the weight part is put in
+RAM instead, and the record names the amount it was read with.
+
+Splitting across cards is preferred over offload because the transfer is what makes the generation slow. vLLM
+puts an equal share of the layers on each card it is given, so a share is only asked of a card that can hold it;
+a card that cannot holds a different number of layers, which is the pipeline split, and the rest goes to RAM.
+
+The number the run asks for is not the number it was read under. `gpu_memory_utilization` is a fraction of what
+the card had when the load happened, and `cpu_offload_gb` is capped by the RAM the environment could actually
+give, so both are recorded as the values the load used (issue #83's reading of the memory cap).
+
+Throughput decides the candidate. The fastest measured is the one the run adopts, not the biggest that fit: on
+an offloaded model a bigger batch can be slower than a smaller one, because the transfer cost grows with it. A
+candidate that failed is recorded as failed with the reason, and one failed candidate does not stop the others
+(issue #50's reading of a level the run could not make). A candidate that was never run is not called a candidate
+the tuner weighed.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+GIB = 2 ** 30
+# The judge's own answer length: a single word. A candidate weighed at the run's generation budget is weighed on
+# a workload the judge does not run, so the tuner can adopt a shape that is slower for the labels it actually
+# answers (issue #125, PR #127 review round 11).
+JUDGE_ANSWER_TOKENS = 8
+# A card keeps headroom for activations; the same reading as the memory cap in provenance.py (issue #83).
+HEADROOM_DIVISOR = 20
+
+
+def special_token_note(counter: Callable | None, measured: bool) -> str:
+    """What the record may claim about special tokens, read from the path that measured the length (issue #125).
+
+    A character estimate does not count special tokens, and a run that measured no prompt length cannot claim a
+    counting behaviour at all. A field that names a behaviour the run did not read contradicts the reading that
+    decided the exclusions.
+    """
+    if not measured:
+        return "no prompt length was measured, so no counting behaviour is claimed"
+    if counter is None:
+        return "not counted: the length was decided by the character estimate, which adds no special tokens"
+    return "counted with the special tokens the engine tokenizes with"
+
+
+def vllm_available() -> bool:
+    """Whether the vLLM path can be built here, read from the environment the run executes in.
+
+    A package that is importable is not a package that runs on this host's driver, so this answers only whether
+    the module is present. What the import did is recorded, not what the tuner assumed.
+    """
+    return importlib.util.find_spec("vllm") is not None
+
+
+def headroom_bytes(total: int) -> int:
+    return max(total // HEADROOM_DIVISOR, 0)
+
+
+def hardware_snapshot(read: Callable[[int], tuple[int, int]] | None = None,
+                     ram: Callable[[], int] | None = None,
+                     clock: Callable[[], float] | None = None,
+                     count: Callable[[], int] | None = None) -> dict[str, Any]:
+    """What the cards have left at the moment the run asks, and what RAM the kernel can give.
+
+    `read(idx)` answers free and total for one card. Free is read per card, so a number named for card 0 is not
+    handed to card 1: a second load on the same card gets a smaller number than a card that is free (issue #83).
+    The snapshot is not a property of the machine over the run: it is the state at the instant it was read, so the
+    record carries the clock it was read on and says the number can be different at the next load.
+    """
+    import torch
+
+    clock = clock or time.monotonic
+    read = read or (lambda idx: torch.cuda.mem_get_info(idx))
+    ram = ram or available_ram_bytes
+    count = count or (lambda: torch.cuda.device_count())
+    cards = []
+    for idx in range(count()):
+        free, total = read(idx)
+        cards.append({"index": idx, "free_bytes": int(free), "total_bytes": int(total),
+                      "headroom_bytes": headroom_bytes(int(total))})
+    return {"gpus": cards, "ram_available_bytes": int(ram()), "read_at": clock(),
+            "clock": "monotonic", "device_count": len(cards)}
+
+
+def available_ram_bytes() -> int:
+    """MemAvailable from the kernel, not the total the machine has."""
+    try:
+        values = {}
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            key, _, rest = line.partition(":")
+            values[key.strip()] = int(rest.split()[0]) * 1024
+        return values.get("MemAvailable", 0)
+    except OSError:
+        return 0
+
+
+def cache_dir(source: str | Path, revision: str | None = None) -> tuple[Path | None, str]:
+    """The snapshot a repository id resolves to in the cache this environment reads (issue #125).
+
+    A repository id is not a directory on disk, so the size cannot be read from the path the caller named. The
+    cache is named by `HF_HUB_CACHE` or `HF_HOME`; a run that reads a model through an id still reads the same
+    shards the cache holds. When nothing is cached, the size is not called known.
+
+    A revision named as a commit hash is cached directly under `snapshots/<hash>`, and a branch name is cached as
+    a ref that names the hash. Both are read as the revision the loader resolved. A cache that holds several
+    snapshots is not read by picking the name that sorts first: that can be another revision's weights, and the
+    size the record calls measured would be a size the run never loaded (issue #125, PR #127 review round 3). A
+    revision that cannot be resolved is named as unresolved, and the run does not call a number it did not read.
+    """
+    path = Path(source)
+    # A single weights file can be named directly, and it is not a repository id, so the cache is not consulted
+    # for it (issue #125, PR #127 review round 4).
+    if path.is_dir():
+        return path, "the directory the caller named"
+    if path.is_file() and path.suffix == ".safetensors":
+        return path, "the file the caller named"
+    env = os.environ.get("HF_HUB_CACHE") or (Path(os.environ.get("HF_HOME", "~/.cache/huggingface")).expanduser() / "hub")
+    root = Path(env).expanduser() / f"models--{str(source).replace('/', '--')}"
+    if not root.is_dir():
+        return None, "nothing cached for this repository"
+    if revision:
+        named = revision.strip()
+        ref = root / "refs" / named
+        if ref.is_file():
+            named = ref.read_text(encoding="utf-8").strip()
+        snap = root / "snapshots" / named
+        return (snap, f"the snapshot the revision {revision} resolves to") if snap.is_dir() else (
+            None, f"the cache holds no snapshot for the revision {revision}")
+    ref = root / "refs" / "main"
+    if ref.is_file():
+        snap = root / "snapshots" / ref.read_text(encoding="utf-8").strip()
+        if snap.is_dir():
+            return snap, "the ref the cache holds for main"
+    snaps = sorted((root / "snapshots").glob("*")) if (root / "snapshots").is_dir() else []
+    if len(snaps) == 1:
+        return snaps[0], "the only snapshot the cache holds"
+    return None, "the cache holds several snapshots and no ref names one"
+
+
+def weights_bytes(source: str | Path, revision: str | None = None) -> tuple[int | None, str]:
+    """The weight size on disk, or an estimate when nothing is on disk.
+
+    A safetensors index names the size of each shard, so the sum is the size the load reads. When the model is a
+    remote id nothing is on disk, so the size is read from the cache the loader resolves to, and when the cache
+    holds nothing the size is estimated from the parameter count and bf16's 2 bytes. The record says which of the
+    three the number came from: an estimate is not a measurement, so a candidate decided on it is a candidate the
+    tuner weighed against a number the environment did not confirm (issue #125).
+    """
+    path, resolved_from = cache_dir(source, revision)
+    if path is None:
+        return None, f"no size named ({resolved_from})"
+    index = path / "model.safetensors.index.json"
+    if path.is_dir() and index.is_file():
+        try:
+            meta = (json_loads(index) or {}).get("metadata") or {}
+            size = meta.get("total_size")
+            if size:
+                return int(size), f"measured from the shard index, read through {resolved_from}"
+        except (ValueError, OSError):
+            pass
+        shards = [f for f in path.glob("*.safetensors")]
+        if shards:
+            return sum(f.stat().st_size for f in shards), (
+                f"measured from the files on disk, read through {resolved_from}")
+    if path.suffix == ".safetensors" and path.is_file():
+        return path.stat().st_size, f"measured from the file on disk, read through {resolved_from}"
+    config = path / "config.json" if path.is_dir() else None
+    if config is not None and config.is_file():
+        params = (json_loads(config) or {}).get("num_parameters") or estimate_params(json_loads(config) or {})
+        if params:
+            return int(params) * 2, f"estimated from the config, not measured ({resolved_from})"
+    return None, f"no size named ({resolved_from})"
+
+
+def json_loads(path: Path) -> dict | None:
+    import json
+
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (ValueError, OSError):
+        return None
+
+
+def estimate_params(config: dict) -> int | None:
+    """A parameter count from the shape the config names, when the config carries no count itself."""
+    layers = config.get("num_hidden_layers")
+    hidden = config.get("hidden_size")
+    if not layers or not hidden:
+        return None
+    vocab = config.get("vocab_size") or 0
+    per_layer = hidden * hidden * 4
+    total = int(layers) * per_layer + int(vocab) * hidden
+    return total or None
+
+
+CONCURRENCY_STEPS = (1, 2, 4, 8, 16, 32, 64, 128)
+PROMPT_ROOM = 1024
+# The room a judge prompt needs: the request, the response the judge reads (the rule caps it at 1,500 chars),
+# and the instruction the judge is asked with. An answer of eight tokens does not make the prompt eight tokens,
+# so the context limit has to be sized for the input the judge is handed, not for its answer (issue #125, PR
+# #127 review round 12).
+JUDGE_PROMPT_ROOM = 2048
+RAM_RESERVE = 2 * GIB
+
+
+def share_for_card(card: dict, share: int) -> bool:
+    """Whether one card can hold an equal share of the weights.
+
+    vLLM's tensor split puts the same number of layers on each card, so a share is only asked of a card that can
+    hold it after the headroom. A card that cannot is not handed the same number: the split that lets cards hold
+    different amounts is the pipeline split.
+    """
+    return card_capacity(card) >= share
+
+
+def card_capacity(card: dict) -> int:
+    """What one card can be asked to hold, after the headroom for activations (issue #83)."""
+    return max(card["free_bytes"] - card["headroom_bytes"], 0)
+
+
+def split_plan(snapshot: dict[str, Any], model_bytes: int, ram_reserve_bytes: int = RAM_RESERVE) -> dict[str, Any]:
+    """Equal shares first, then a split that lets cards hold different amounts, then RAM (issue #125).
+
+    The transfer between CPU and GPU is what makes the generation slow, so the cards are asked for the weights
+    before RAM is. A tensor split is only chosen when every card it names can hold the same share; a card that
+    cannot is not handed that number, and the split that fits a smaller card is the pipeline split. Only the part
+    no card can hold is put in RAM, and the RAM a candidate asks for is capped by what the kernel could give. A
+    candidate decided on a number the environment could not give is not the same measurement as one the run read.
+    """
+    cards = snapshot["gpus"]
+    caps = [card_capacity(c) for c in cards]
+    tp = 1
+    for n in range(len(cards), 1, -1):
+        if all(cap >= model_bytes / n for cap in caps[:n]):
+            tp = n
+            break
+    pp = len(cards) if tp == 1 and len(cards) > 1 and sum(caps) > 0 else 1
+    capacity = sum(caps)
+    ram_cap = max(snapshot.get("ram_available_bytes", 0) - ram_reserve_bytes, 0)
+    offload = max(0, model_bytes - capacity)
+    return {"tensor_parallel_size": tp, "pipeline_parallel_size": pp,
+            "cards_used": [c["index"] for c in cards if card_capacity(c) > 0],
+            "cards_that_cannot_hold_the_equal_share": [c["index"] for c in cards if card_capacity(c) < model_bytes / tp],
+            "capacity_bytes": int(capacity), "offload_bytes": int(min(offload, ram_cap)),
+            "offload_capped_by_ram": offload > ram_cap, "ram_cap_bytes": int(ram_cap)}
+
+
+def supported_context(model: str | Path) -> tuple[int | None, str]:
+    """The context the model's own config names, read from the cache the run resolves to (issue #125).
+
+    vLLM refuses a `max_model_len` larger than the model supports, so a candidate that asks for more than the
+    model's window is not a candidate the environment can make. A run that names no window cannot be said to fit
+    within one; the record names what it read the limit from.
+    """
+    path, resolved_from = cache_dir(model)
+    if path is None:
+        return None, f"no context named ({resolved_from})"
+    config = json_loads(path / "config.json") or {}
+    for key in ("n_positions", "max_position_embeddings", "max_window_layers"):
+        value = config.get(key)
+        if isinstance(value, int) and value > 0 and key != "max_window_layers":
+            return value, f"the config key {key}, read through {resolved_from}"
+    tokenizer = json_loads(path / "tokenizer_config.json") or {}
+    value = tokenizer.get("model_max_length")
+    if isinstance(value, int) and value > 0:
+        return value, f"tokenizer_config model_max_length, read through {resolved_from}"
+    return None, f"no context named ({resolved_from})"
+
+
+def estimate_tokens(text: str) -> int:
+    """The length a prompt is read as when the run has no token count for it (issue #125).
+
+    Four chars per token is an estimate, not a measurement, so the record says it is an estimate and names the
+    items it decided on. A count the tokenizer gave is what a run calls measured.
+    """
+    return -(-len(text) // 4)
+
+
+def vllm_candidates(snapshot: dict[str, Any], model_bytes: int | None, budget: int,
+                    size_from: str = "named by the caller", prompt_room: int = PROMPT_ROOM,
+                    native_context: int | None = None,
+                    steps: tuple[int, ...] = CONCURRENCY_STEPS) -> list[dict[str, Any]]:
+    """The settings the tuner can weigh, built from what the environment has rather than from a fixed default.
+
+    The concurrency is stepped the way the batch search does it (issue #124): a candidate is a pair the run can
+    actually try, and the fastest measured is adopted rather than the biggest that fit. `max_num_seqs` is vLLM's
+    concurrency; it is not the HF generation batch size, so the two are named apart on the record.
+    """
+    if model_bytes is None or not snapshot.get("gpus"):
+        return []
+    plan = split_plan(snapshot, model_bytes)
+    out = []
+    for step in steps:
+        utilization = round(min(0.95, 0.80 + (max(plan["capacity_bytes"] - model_bytes, 0) / model_bytes) * 0.15), 2)
+        wanted = budget + prompt_room
+        # A candidate that asks for more context than the model's own window is not a candidate the environment
+        # can make, so the limit is the smaller of the two and the record names which reading decided it (issue
+        # #125, PR #127 review round 13).
+        limit = min(wanted, native_context) if native_context else wanted
+        out.append({**plan, "max_num_seqs": step,
+                    "answer_budget": int(budget), "prompt_room": int(prompt_room),
+                    "context_requested": int(wanted), "context_named_by_the_model": native_context,
+                    "max_num_batched_tokens": step * limit,
+                    "max_model_len": int(limit),
+                    "gpu_memory_utilization": utilization,
+                    "cpu_offload_gb": round(plan["offload_bytes"] / GIB, 2),
+                    "weight_size": int(model_bytes), "weight_size_from": size_from})
+    return out
+
+
+def physical_card(logical: int | None) -> int | str | None:
+    """The card a logical index names in the mapping the run inherited (issue #125, PR #127 review round 7).
+
+    `CUDA_VISIBLE_DEVICES` is a list, so `cuda:0` is not physical GPU 0 on a host that filtered the list: with
+    `CUDA_VISIBLE_DEVICES=2`, `cuda:0` is GPU 2. A process chooses its card from the mapping it has when CUDA is
+    first initialised, so the mapping is established for the child before it loads anything. An index the mapping
+    does not hold is not called a card the run resolved.
+    """
+    if logical is None:
+        return None
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES") or ""
+    entries = [part.strip() for part in visible.split(",") if part.strip()]
+    if not entries:
+        return logical
+    if logical >= len(entries):
+        return None
+    entry = entries[logical]
+    return int(entry) if entry.isdigit() else entry
+
+
+def card_free(index: int) -> int:
+    """The memory one card has left at the moment this is read (issue #83's reading of free memory)."""
+    import torch
+
+    if not torch.cuda.is_available():
+        return 0
+    return int(torch.cuda.mem_get_info(index)[0])
+
+
+# The trial lives inside the package, so a run installed from a wheel can launch it. The top-level `scripts/`
+# directory is not packaged by setuptools, so a path there would answer nothing on an installed host (issue #125,
+# PR #127 review round 6).
+TRIAL_SCRIPT = Path(__file__).resolve().parent / "backend_trial.py"
+
+
+def build_vllm_engine(settings: dict[str, Any], model: str, device_index: int | None = None):
+    """Build one vLLM engine from the settings a candidate named (issue #125, PR #127 review round 8).
+
+    The dtype is bf16 on both paths and no quantization is passed, so an engine built here reads the same weights
+    the HF path reads. The settings are the values the load used, not a request the environment answered
+    differently: `gpu_memory_utilization` is a fraction of what the card had at that moment.
+
+    The engine that decided a candidate and the engine that answers the labels have to be given the same device.
+    Changing `CUDA_VISIBLE_DEVICES` after CUDA has already been initialised in the process does not remap that
+    process's device indices, and a narrowed mapping the child inherits reads the same number differently, so the
+    logical device the run named is what both are given.
+    """
+    from vllm import LLM  # lazy: a host without vLLM still runs the HF path
+
+    # vLLM chooses its card from the visible-device mapping the process has when CUDA is first initialised, and
+    # this version does not take a per-engine device argument, so the caller establishes the mapping before the
+    # engine is built rather than passing a number the engine would read as a device type (issue #125, PR #127
+    # review round 9).
+    kwargs: dict[str, Any] = {"model": model, "dtype": "bfloat16"}
+    for key in ("tensor_parallel_size", "pipeline_parallel_size", "cpu_offload_gb",
+                "gpu_memory_utilization", "max_model_len", "max_num_seqs", "max_num_batched_tokens"):
+        value = settings.get(key)
+        if value is not None:
+            kwargs[key] = value
+    return LLM(**kwargs)
+
+
+def model_args_for(settings: dict[str, Any], model: str) -> str:
+    """The `model_args` string lm-eval reads for the vLLM backend (issue #125).
+
+    lm-eval takes `--model vllm` with these settings as one comma-separated string, so the candidate the tuner
+    adopted has to be written the same way the record names it. A setting the run did not adopt is not put in the
+    string, because the string is what the harness actually loaded with.
+    """
+    parts = [f"pretrained={model}", "dtype=bfloat16"]
+    for key in ("tensor_parallel_size", "pipeline_parallel_size", "cpu_offload_gb",
+                "gpu_memory_utilization", "max_model_len", "max_num_seqs", "max_num_batched_tokens"):
+        value = settings.get(key)
+        if value is not None:
+            parts.append(f"{key}={value}")
+    return ",".join(parts)
+
+
+def run_trial_child(model: str, settings: dict[str, Any], prompts: list[str], budget: int,
+                    warmup: int = 1, timeout: int | None = None, logical_card: int | None = None,
+                    emit_responses: bool = False) -> dict[str, Any]:
+    """Run one candidate in its own process and record what that process answered (issue #125, PR #127 round 7).
+
+    A candidate is decided on the memory the environment can give at the moment of its load. The child writes what
+    it held while its engine was alive, and the parent reads the memory after the child exits: the memory the trial
+    put back is the difference between those two readings, and the child cannot answer it on its own. The child is
+    given the card the parent's mapping resolves, so the memory the record names is the memory the engine allocated
+    on. A child that answers no record, or that is killed by a timeout, is recorded as failed with the reason, and
+    one failed trial does not stop the others.
+    """
+    card = physical_card(logical_card)
+    env = os.environ.copy()
+    if card is not None:
+        env["CUDA_VISIBLE_DEVICES"] = str(card)
+
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as handle:
+        json.dump(list(prompts), handle)
+        prompts_file = handle.name
+    # Isolated mode is not used for the trial: the prompts file is one the parent wrote, and isolated mode hides
+    # the environment's own package locations, so a trial could not load the model it was measuring.
+    cmd = [sys.executable, str(TRIAL_SCRIPT), "--model", str(model),
+           "--settings-json", json.dumps(settings, ensure_ascii=False),
+           "--prompts-file", prompts_file, "--budget", str(budget), "--warmup", str(warmup)]
+    if card is not None:
+        # The record names the card the mapping resolved, not the index the run asked for: with a remapping, the
+        # two are different numbers, and a UUID entry is not an integer (issue #125, PR #127 review round 11).
+        cmd += ["--mapping-resolved", str(card), "--device-index", "0"]
+    if emit_responses:
+        cmd.append("--emit-responses")
+
+    # The parent and the child read the same device index because the mapping is not narrowed for either. The
+    # memory a trial held and put back is therefore the memory of the device the engine allocated on (issue #125,
+    # PR #127 review round 8). A run that names no device is read on the first device of the mapping it inherited.
+    view = logical_card if logical_card is not None else 0
+    record = {"settings": dict(settings), "command": cmd, "device_index_named": logical_card,
+              "mapping_resolved_for_the_child": card,
+              "device_read_by_the_parent": view, "free_before_child_bytes": card_free(view)}
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout, env=env)
+    except subprocess.TimeoutExpired:
+        record.update({"status": "failed", "reason": f"the child timed out after {timeout} s"})
+        Path(prompts_file).unlink(missing_ok=True)
+        return record
+
+    line = (proc.stdout or "").strip().splitlines()[-1] if (proc.stdout or "").strip() else ""
+    answered = None
+    if line:
+        try:
+            answered = json.loads(line)
+        except ValueError:
+            answered = None
+    if answered is None:
+        record.update({"status": "failed", "reason": f"the child answered no record (exit {proc.returncode})",
+                       "stderr": (proc.stderr or "")[-400:]})
+    else:
+        record.update(answered)
+        if record.get("status") != "measured":
+            record.setdefault("reason", f"the child exited with code {proc.returncode}")
+
+    # The child is gone. What the child named is the memory its engine held; the difference between that reading
+    # and the memory free after the child exited is what the trial put back (issue #125, PR #127 review round 7).
+    record["free_after_exit_bytes"] = card_free(view)
+    held = record.get("free_while_held_bytes")
+    if held is None:
+        record["held_bytes"] = None
+        record["put_back_bytes"] = None
+        record["put_back_unavailable"] = "the child wrote no reading while its engine was alive"
+    else:
+        record["held_bytes"] = int(record["free_before_child_bytes"] - int(held))
+        record["put_back_bytes"] = int(record["free_after_exit_bytes"] - int(held))
+    Path(prompts_file).unlink(missing_ok=True)
+    return record
+
+
+def generate_and_measure(engine: Any, prompts: list[str], budget: int,
+                         emit_responses: bool = False,
+                         sampling: Any | None = None,
+                         clock: Callable[[], float] = time.monotonic) -> tuple[int, float, list[str]]:
+    """Tokens, seconds and the text the engine answered (issue #125).
+
+    The rate and the text come from one call, so a comparison read on the trial's text is a reading of the same
+    generation. A trial that does not ask for the text names only the count it was measured on.
+    """
+    if sampling is None:
+        # A throughput trial is read at the budget the run named, not at the judge's answer length (issue #125,
+        # PR #127 review round 10).
+        sampling = sampling_for(budget)
+
+    start = clock()
+    outs = engine.generate(prompts, sampling)
+    seconds = clock() - start
+    tokens = sum(len(out.outputs[0].token_ids or []) for out in outs)
+    texts = [out.outputs[0].text for out in outs] if emit_responses else []
+    return tokens, seconds, texts
+
+
+def measure_throughput(engine: Any, prompts: list[str], budget: int,
+                       sampling: Any | None = None,
+                       clock: Callable[[], float] = time.monotonic) -> tuple[int, int]:
+    """Tokens the engine answered and the seconds the trial took (issue #125).
+
+    The rate is read on the prompts the trial generated, so the record names the count it was measured on: a rate
+    on a sample is not the throughput of the set. A trial that generated nothing has no rate.
+    """
+    if sampling is None:
+        from vllm import SamplingParams
+
+        sampling = SamplingParams(temperature=0.0, max_tokens=budget)
+
+    start = clock()
+    outs = engine.generate(prompts, sampling)
+    seconds = clock() - start
+    tokens = sum(len(out.outputs[0].token_ids or []) for out in outs)
+    return tokens, seconds
+
+
+def sampling_for(budget: int) -> Any:
+    """The sampling a trial is read with, at the budget the run named (issue #125, PR #127 review round 10).
+
+    A throughput trial on an eight-token answer is not a reading of the generation the evaluation costs. The
+    trial's rate is read at the budget the run generates with, and the judge's own answer length is named apart.
+    """
+    try:
+        from vllm import SamplingParams
+
+        return SamplingParams(temperature=0.0, max_tokens=budget)
+    except ImportError:
+        from types import SimpleNamespace
+
+        return SimpleNamespace(temperature=0.0, max_tokens=budget)
+
+
+def judge_sampling() -> Any:
+    """The sampling the judge's generation is read with (issue #125).
+
+    vLLM reads a `SamplingParams` object, not the fields a stand-in happens to carry, so the judge has to be given
+    the type the engine expects. A host without vLLM keeps the HF path, where the generator's own budget is what
+    decides the call.
+    """
+    try:
+        from vllm import SamplingParams
+
+        return SamplingParams(temperature=0.0, max_tokens=8)
+    except ImportError:
+        from types import SimpleNamespace
+
+        return SimpleNamespace(temperature=0.0, max_tokens=8)
+
+
+def tune_sample(prompts: list[str], n: int, seed: int = 0) -> list[str]:
+    """The prompts a tuning trial is read on, named as a sample (issue #125).
+
+    The tuning sample is not the set a rate is decided on. It is the set the throughput was measured on, and the
+    record says which of the two it was, so a candidate chosen on a sample is not read as a measurement of the
+    whole set (issue #65's reading of a reference on a sample).
+    """
+    import random
+
+    pool = list(prompts)
+    if not pool:
+        return []
+    return random.Random(seed).sample(pool, min(n, len(pool)))
+
+
+def run_labels_child(model: str, settings: dict[str, Any], prompts: list[str],
+                     logical_card: int | None = None, timeout: int | None = None) -> dict[str, Any]:
+    """Label the judge prompts in a process whose device mapping was established before CUDA init (issue #125).
+
+    The mapping a run inherits is what a logical index names, but a mapping changed after CUDA has been
+    initialised in a process does not remap that process's device indices. vLLM reads its card from the mapping it
+    has at first init, so the labels have to come from a process that was given the resolved mapping before it
+    loaded anything. A run that labels in its own process is read on the first device of the mapping that process
+    had, and the record says so instead of calling it the device the flag named.
+    """
+    card = physical_card(logical_card)
+    env = os.environ.copy()
+    if card is not None:
+        env["CUDA_VISIBLE_DEVICES"] = str(card)
+
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as handle:
+        json.dump(list(prompts), handle)
+        prompts_file = handle.name
+
+    cmd = [sys.executable, str(TRIAL_SCRIPT), "--model", str(model),
+           "--settings-json", json.dumps(settings, ensure_ascii=False),
+           "--prompts-file", prompts_file, "--mode", "labels", "--budget", "8"]
+    if card is not None:
+        cmd += ["--mapping-resolved", str(card), "--device-index", "0"]
+
+    record = {"settings": dict(settings), "command": cmd, "device_index_named": logical_card,
+              "mapping_resolved_for_the_child": card,
+              "labels_read_through": "a child process whose mapping was established before CUDA init"}
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout, env=env)
+    except subprocess.TimeoutExpired:
+        record.update({"status": "failed", "reason": f"the child timed out after {timeout} s"})
+        Path(prompts_file).unlink(missing_ok=True)
+        return record
+
+    line = (proc.stdout or "").strip().splitlines()[-1] if (proc.stdout or "").strip() else ""
+    try:
+        answered = json.loads(line) if line else None
+    except ValueError:
+        answered = None
+    if answered is None:
+        record.update({"status": "failed",
+                       "reason": f"the child answered no record (exit {proc.returncode})",
+                       "stderr": (proc.stderr or "")[-400:]})
+    else:
+        record.update(answered)
+    Path(prompts_file).unlink(missing_ok=True)
+    return record
+
+
+def tune(candidates: list[dict[str, Any]], run_trial: Callable[[dict], dict]) -> dict[str, Any]:
+    """Run each candidate and keep the fastest measured (issue #125, PR #127 review round 1).
+
+    `run_trial` answers the trial's own record: status, the count it generated, the seconds it took, and the memory
+    it held and put back. A trial that failed is recorded as failed with the reason and the others still run. The
+    warmup is not counted in the rate: a first call pays the compile and the cache, so a rate that read it would
+    name a measurement the run did not make.
+    """
+    trials = []
+    for settings in candidates:
+        trial = dict(settings)
+        trial["settings"] = dict(settings)
+        trial.update(run_trial(settings))
+        trials.append(trial)
+    measured = [t for t in trials if t.get("status") == "measured" and t.get("tokens_per_s")]
+    chosen = max(measured, key=lambda t: t["tokens_per_s"]) if measured else None
+    return {
+        "trials": trials,
+        "chosen": chosen,
+        "chosen_from": "the fastest measured trial" if chosen else None,
+        "candidates_weighed": len(candidates),
+        "candidates_measured": len(measured),
+        "candidates_failed": len([t for t in trials if t.get("status") == "failed"]),
+        "candidates_without_a_rate": (len(trials) - len(measured)
+                                      - len([t for t in trials if t.get("status") == "failed"])),
+        "trial_read_through": "one child process per candidate, so the memory a trial put back is readable",
+        "memory_put_back": sum(t["put_back_bytes"] for t in trials if t.get("put_back_bytes") is not None),
+        "note": "the fastest measured is adopted, not the biggest that fit (issue #125)",
+    }
+
+
+def decide_backend(requested: str, model: str, budget: int, run_trial: Callable[[dict], dict],
+                   snapshot: dict[str, Any] | None = None, size: int | None = None,
+                   size_from: str | None = None, trials_limit: int = 6, warmup: int = 1,
+                   logical_card: int | None = None, prompt_room: int = PROMPT_ROOM,
+                   native_context: int | None = None) -> dict[str, Any]:
+    """The backend this call reads through, and what the tuner weighed to pick it (issue #125).
+
+    `auto` is a request to measure, not a name for a backend: the run runs each candidate the environment can
+    make, reads throughput on it, and adopts the fastest measured. A host where vLLM cannot be imported is
+    recorded as a fallback to the HF path with the reason, because the number the reader sees was produced by the
+    path that ran. A run that asked for `auto` and measured nothing cannot call a candidate its choice.
+
+    `run_trial` is the thing the environment has to answer. The tuner does not know a model's shape on its own, so
+    the size it decided from is named on the record with the reading it came from.
+    """
+    snap = snapshot or hardware_snapshot()
+    if requested == "hf":
+        return {"requested": "hf", "backend": "hf", "read_from": "the flag named hf",
+                "hardware_named": hardware_block(snap), "trials": [], "chosen": None,
+                "tuning_status": "not run, the flag named the backend"}
+    if not vllm_available():
+        return {"requested": requested, "backend": "hf", "read_from": "the fallback that ran",
+                "fallback_reason": "vllm is not importable in this environment",
+                "hardware_named": hardware_block(snap), "trials": [], "chosen": None,
+                "tuning_status": "no candidate could be built"}
+
+    size, size_from = (size, size_from) if size is not None else weights_bytes(model, None)
+    candidates = vllm_candidates(snap, size, budget, size_from, prompt_room, native_context)[:max(trials_limit, 0)]
+    if not candidates:
+        return {"requested": requested, "backend": "hf", "read_from": "the fallback that ran",
+                "fallback_reason": f"no candidate could be built from a model size named {size_from}",
+                "hardware_named": hardware_block(snap), "trials": [], "chosen": None,
+                "weight_size": size, "weight_size_from": size_from, "tuning_status": "no candidate"}
+
+    def weighed(settings: dict) -> dict:
+        record = run_trial(settings)
+        # What the run asked the child to warm up and what the child recorded are named apart: a rate read on the
+        # warmup call would name a measurement the run did not make (issue #125, PR #127 review round 1).
+        record["warmup_asked"] = warmup
+        record["card_named_by_the_flag"] = logical_card
+        return record
+
+    decision = tune(candidates, weighed)
+    decision["requested"] = requested
+    decision["weight_size"] = size
+    decision["weight_size_from"] = size_from
+    decision["hardware_named"] = hardware_block(snap)
+    decision["card_named_by_the_flag"] = logical_card
+    decision["answer_budget"] = budget
+    decision["prompt_room"] = prompt_room
+    decision["context_named_by_the_model"] = native_context
+    decision["read_from"] = "the tuner's measured trials" if decision["chosen"] else None
+    if not decision["chosen"]:
+        decision["backend"] = "hf"
+        decision["fallback_reason"] = ("every candidate failed, so the HF path is what the run read with"
+                                       if decision["candidates_failed"] == decision["candidates_weighed"] else
+                                       "no candidate produced a rate")
+        decision["tuning_status"] = "measured, nothing adopted"
+    else:
+        decision["backend"] = "vllm"
+        decision["tuning_status"] = "measured"
+    return decision
+
+
+def derive_settings(requested: str, model: str, budget: int,
+                    snapshot: dict[str, Any] | None = None,
+                    size: int | None = None, size_from: str | None = None) -> dict[str, Any]:
+    """The settings a path the run cannot measure is handed (issue #125).
+
+    A throughput trial is what makes `auto` a measurement. On the lm-eval path the harness loads the model itself,
+    so a run that measured a candidate here would have to load it twice, and the rate it printed would come from a
+    load the harness did not make. The settings are named as numbers the environment answered, and the record says
+    no throughput was measured on them instead of calling a derived value a measurement.
+    """
+    snap = snapshot or hardware_snapshot()
+    size, size_from = (size, size_from) if size is not None else weights_bytes(model)
+    candidates = vllm_candidates(snap, size, budget, size_from)
+    chosen = candidates[0] if candidates else None
+    backend_name = "vllm" if chosen and requested in ("vllm", "auto") and vllm_available() else "hf"
+    return {"requested": requested, "backend": backend_name, "chosen": chosen,
+            "read_from": "the environment numbers, not a measured rate",
+            "tuning_status": "not measured: the harness loads the model itself",
+            "weight_size": size, "weight_size_from": size_from,
+            "hardware_named": hardware_block(snap), "trials": [],
+            "candidates_weighed": len(candidates), "candidates_measured": 0,
+            "candidates_failed": 0, "candidates_without_a_rate": 0,
+            "fallback_reason": None if backend_name == "vllm" or requested == "hf" else
+            ("vllm is not importable in this environment" if not vllm_available() else
+             f"no candidate could be built from a model size named {size_from}")}
+
+
+def harness_args(decision: dict[str, Any], model: str) -> tuple[str | None, str | None]:
+    """The arguments lm-eval is handed for the path that ran (issue #125, PR #127 review round 1).
+
+    A candidate is vLLM's shape: `max_num_seqs` and `cpu_offload_gb` are settings the HF loader does not read. A
+    run that requested the HF path, or that fell back to it, is not handed arguments it cannot use. The harness
+    loads the model itself, so what the run named here is what the harness actually read.
+    """
+    if decision.get("backend") != "vllm":
+        return None, None
+    entry = decision.get("chosen") or {}
+    chosen = entry.get("settings") or entry
+    return model_args_for(chosen, model), "vllm"
+
+
+def release() -> None:
+    """Put the memory a trial's engine held back before the next candidate is built (issue #125).
+
+    A candidate is decided on the memory the environment can give at the moment of the load. An engine kept
+    resident while the next candidate is built makes that candidate fail for a reason the record would read as the
+    candidate's own shape, and the tuner would then compare fewer candidates than it named. The caller must not
+    hold the engine after the trial: this only clears what the trial itself released.
+    """
+    import gc
+
+    gc.collect()
+    try:
+        import torch
+    except ImportError:
+        return
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def hardware_block(snap: dict[str, Any]) -> dict[str, Any]:
+    """The environment numbers the candidates were decided from, named as they were read."""
+    return {"clock": snap.get("clock"), "read_at": snap.get("read_at"),
+            "gpus": [{"index": c["index"], "free_bytes": c["free_bytes"], "total_bytes": c["total_bytes"],
+                      "headroom_bytes": c["headroom_bytes"]} for c in snap.get("gpus", [])],
+            "ram_available_bytes": snap.get("ram_available_bytes")}
+
+
+def backend_record(decision: dict[str, Any]) -> dict[str, Any]:
+    """The block a run writes for what it read the generation through (issue #125).
+
+    `model_backend` and `model_loading` are the names the noise record compares, so a run that read through vLLM
+    and a run that read through HF on the same checkpoint are not one measurement read twice. A fallback is
+    written as a fallback with the reason, not as the backend the run chose: the record has to say which reading
+    produced the number. The hardware numbers are written as the snapshot read them, because a candidate was
+    decided on the state at that instant and the next load can see a different number.
+    """
+    # A candidate the tuner weighed is stored as the trial's own settings, while a candidate the environment
+    # answered without a trial is stored flat. Both are the settings the record has to name (issue #125, PR #127
+    # review round 1).
+    entry = decision.get("chosen") or {}
+    chosen = entry.get("settings") or entry
+    loading = {key: value for key, value in sorted(chosen.items())
+               if key in ("tensor_parallel_size", "pipeline_parallel_size", "cpu_offload_gb",
+                          "gpu_memory_utilization", "max_model_len", "max_num_seqs",
+                          "max_num_batched_tokens")} or None
+    return {
+        "model_backend": decision.get("backend"),
+        "model_loading": loading,
+        "requested": decision.get("requested"),
+        "read_from": decision.get("read_from"),
+        "fallback_reason": decision.get("fallback_reason"),
+        "tuning_status": decision.get("tuning_status"),
+        "trial_read_through": decision.get("trial_read_through"),
+        "memory_put_back": decision.get("memory_put_back"),
+        "trials": decision.get("trials"),
+        "weight_size": decision.get("weight_size"),
+        "weight_size_from": decision.get("weight_size_from"),
+        "hardware_named": hardware_block(decision.get("hardware_named") or {}),
+        "concurrency_named_as": "max_num_seqs is vLLM's concurrency; it is not the HF generation batch size "
+                                "(issue #124 reads that on the HF path)",
+    }
+
+
+VLLM_NEEDED = ("config.json", "tokenizer_config.json", "tokenizer.json")
+
+
+def vllm_readable(artifact: str | Path) -> dict[str, Any]:
+    """Whether a directory the export wrote is one vLLM can read (issue #125).
+
+    vLLM reads a HF-format directory: the config, the tokenizer files and the weight shards. A run dir that carries
+    only the direction, or an artifact whose weights sit in a format vLLM does not read, is named as the file that
+    is missing instead of failing inside a loader. An edited arm is read through the same backend as the base, so
+    a backend that cannot open the artifact is a condition of the comparison, not a detail of the run.
+    """
+    path = Path(artifact)
+    present = sorted(f.name for f in path.iterdir()) if path.is_dir() else []
+    missing = [name for name in VLLM_NEEDED if name not in present]
+    shards = [name for name in present if name.endswith(".safetensors")]
+    index = path / "model.safetensors.index.json"
+    named = set()
+    if index.is_file():
+        named = {str(v).split("/")[-1] for v in (json_loads(index) or {}).values() if str(v).endswith(".safetensors")}
+    weights = [n for n in present if n.endswith(".safetensors") and (n in named or n.startswith("model"))]
+    if not weights:
+        missing.append("a weight shard, not a direction file")
+    return {"artifact": str(path), "files": present, "missing": missing,
+            "status": "readable" if not missing else "not readable",
+            "weights_format": "safetensors" if shards else "none named"}
+
+
+def cross_backend_guard(record: dict[str, Any], run: dict[str, Any]) -> list[str]:
+    """What a record and a run disagree on when the generation was read through different backends (issue #125).
+
+    The condition fields already carry `model_backend` and `model_loading`, so a comparison across backends is not
+    read as one measurement. What is added here is the reading that names the difference itself: a rate read
+    through vLLM and a rate read through HF on the same text can still be printed side by side in a table, and a
+    table that does so has to say which backend produced which number. A field one side names and the other does
+    not is not called a match.
+    """
+    parts = []
+    for field in ("model_backend", "model_loading"):
+        recorded, running = record.get(field), run.get(field)
+        if recorded is None and running is None:
+            continue
+        if recorded is None or running is None:
+            parts.append(f"{field} is named by one side only, so the backend cannot be attributed")
+        elif recorded != running:
+            parts.append(f"{field} ({recorded} against {running})")
+    return parts
+
+
+def backend_difference(hf_labels: list[str | None], vllm_labels: list[str | None],
+                       hf_rate: float | None, vllm_rate: float | None, model: str,
+                       rendered_by: str = "named by the caller") -> dict[str, Any]:
+    """The difference between two backends on the same prompts, recorded as two readings of one input.
+
+    The prompts have to be rendered the same way for both paths. A chat template applied on one side and a raw
+    prompt on the other is not one input read twice: the model saw different text, so a difference there is not
+    attributable to the backend alone. An item one side could not label is not counted as agreement: the number is
+    written on the items both sides labelled, and the record names that count. Nothing was measured when the two
+    sides share no labelled item, so the record says so instead of printing a rate (issue #65, issue #125).
+    """
+    pairs = [(a, b) for a, b in zip(hf_labels, vllm_labels) if a is not None and b is not None]
+    agree = sum(1 for a, b in pairs if a == b)
+    return {
+        "model": model,
+        "items_both_labelled": len(pairs),
+        "agreement_share": round(agree / len(pairs), 6) if pairs else None,
+        "disagreements": len(pairs) - agree,
+        "hf_rate": hf_rate,
+        "vllm_rate": vllm_rate,
+        "movement_pp": round((vllm_rate - hf_rate) * 100, 4) if hf_rate is not None and vllm_rate is not None else None,
+        "read_on": "the same prompts, rendered once and generated through each backend",
+        "rendered_by": rendered_by,
+        "note": "a difference on a sample names the sample; it is not the rate of the set (issue #65)",
+    }

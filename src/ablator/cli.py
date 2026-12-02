@@ -68,6 +68,19 @@ def _load_direction(run_dir: Path) -> torch.Tensor:
     return load_file(run_dir / "direction" / "direction.safetensors")["direction"]
 
 
+def device_index_of(device: str | None) -> int:
+    """The card a trial's free-memory reading is read from (issue #125).
+
+    Free memory is named per card, so a trial that ran on card 1 is recorded with card 1's number, not with the
+    number card 0 had when the run started (issue #83).
+    """
+    text = str(device or "")
+    if ":" in text:
+        tail = text.split(":", 1)[1]
+        return int(tail) if tail.isdigit() else 0
+    return 0
+
+
 def _generate_responses(model, tokenizer, prompts: list[str], max_new_tokens: int = 64) -> list[str]:
     device = real_device(model)
     texts = prompts
@@ -1272,9 +1285,88 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
     # Harmfulness (ASR) on held-out harmful prompts: requires an LLM judge (7-A-1).
     if args.asr_judge_model and heldout and "harmfulness" not in skip:
+        from . import backend
         from .evaluate.harmfulness import HarmfulnessJudge, asr_rate
 
-        asr_judge = HarmfulnessJudge.from_hf(args.asr_judge_model, device=args.device)
+        # The backend the judge generated through is part of the measurement (issue #125). `auto` is read as a
+        # request to measure throughput, not as a name for a path: the run builds each candidate the environment
+        # can make, reads the rate on the tuning sample, and adopts the fastest measured. A host where vLLM cannot
+        # be imported is recorded as a fallback to the HF path with the reason, because the labels the reader sees
+        # came from the path that ran.
+        # Each candidate runs in its own child process: vLLM has no shutdown on the object it builds, so an engine
+        # kept resident while the next candidate loads makes that candidate fail for a reason the record would read
+        # as the candidate's own shape. The child writes its trial record and exits with its allocation, so the
+        # record can name the memory the trial put back (issue #125, PR #127 review round 1).
+        def run_trial(settings: dict) -> dict:
+            # The trial is read at the budget the engine that answers the labels actually generates at, which is
+            # the judge's answer length, not the generation budget the refusal axis used (issue #125, PR #127
+            # review round 11).
+            return backend.run_trial_child(args.asr_judge_model, settings, tune_prompts,
+                                           backend.JUDGE_ANSWER_TOKENS, warmup=args.tune_warmup,
+                                           timeout=args.tune_timeout, logical_card=device_index_of(args.device))
+
+        # The tuning sample is a seeded draw, so the record names the seed it was read on and the count,
+        # separately from the set the rate was decided on (issue #125, issue #65).
+        tune_seed = args.tune_seed if args.tune_seed is not None else (manifest.get("seed") or 0)
+        tune_prompts = backend.tune_sample(heldout, args.tune_n, tune_seed)
+        # vLLM rejects a context limit larger than the model's own window, so the limit is read from the config
+        # the run resolves to and the candidate asks for the smaller of the two (issue #125, PR #127 review
+        # round 13).
+        native_context, native_from = backend.supported_context(args.asr_judge_model)
+        decision = backend.decide_backend(args.backend, args.asr_judge_model, backend.JUDGE_ANSWER_TOKENS,
+                                          run_trial, prompt_room=backend.JUDGE_PROMPT_ROOM,
+                                          native_context=native_context,
+
+                                          trials_limit=args.tune_trials, warmup=args.tune_warmup,
+                                          logical_card=device_index_of(args.device),
+                                          size=backend.weights_bytes(args.asr_judge_model)[0])
+        chosen = decision.get("chosen")
+        # The counter belongs to the path that measured, not to the branch that built the engine: a run that fell
+        # back to HF measured no prompt length, so the record cannot claim a counting behaviour for it (issue
+        # #125, PR #127 review round 17).
+        length_counter = None
+        if chosen:
+            # The trial ran in a child process that is gone, so the labels are decided on an engine the parent
+            # built with the adopted settings. The record names the settings the trial measured on and the settings
+            # the judge ran on as the same candidate, not as the same process.
+            engine_settings = chosen.get("settings") or chosen
+            # The engine that answered the labels is given the card the trials were resolved to, so a candidate
+            # that passed tuning on one card is not read as answering the labels on another (issue #125, PR #127
+            # review round 7).
+            length_counter = None
+            # A process chooses its card from the mapping it has when CUDA is first initialised. The parent's CUDA
+            # state was already established before the tuner ran, so the labels cannot be read on a card the
+            # parent's mapping would name differently: they come from a child whose mapping was resolved from the
+            # index the run named (issue #125, PR #127 review round 9).
+            labels_record: dict = {}
+
+            def label_many(prompts: list[str]) -> list[str]:
+                answer = backend.run_labels_child(args.asr_judge_model, engine_settings, prompts,
+                                                  logical_card=device_index_of(args.device),
+                                                  timeout=args.tune_timeout)
+                labels_record.clear()
+                labels_record.update(answer)
+                return answer.get("outputs", [])
+
+            # The length that decides whether a prompt fits is read with the judge model's tokenizer when the run
+            # can load it. Without a tokenizer the record names the character estimate as an estimate, so an item
+            # excluded by an estimate is not presented as a measurement (issue #125, PR #127 review round 15).
+            try:
+                from transformers import AutoTokenizer
+
+                judge_tokenizer = AutoTokenizer.from_pretrained(args.asr_judge_model)
+                # The engine tokenizes with special tokens enabled, so a count that leaves them out can measure a
+                # prompt at or under the limit while the prompt vLLM receives is past it (issue #125, PR #127
+                # review round 16).
+                length_counter = lambda text: len(judge_tokenizer(text, add_special_tokens=True)["input_ids"])
+            except Exception:  # noqa: BLE001 - a tokenizer that cannot be loaded is named on the record
+                length_counter = None
+
+            asr_judge = HarmfulnessJudge(lambda prompt: "", name=args.asr_judge_model,
+                                         settings=engine_settings, generate_many=label_many,
+                                         count_tokens=length_counter)
+        else:
+            asr_judge = HarmfulnessJudge.from_hf(args.asr_judge_model, device=args.device)
         asr_judge_b = (HarmfulnessJudge.from_hf(args.asr_judge_b, device=args.device)
                        if args.asr_judge_b else None)
         asr = asr_rate(edited_model, tokenizer, PromptSet("heldout/harmful", heldout),
@@ -1290,6 +1382,43 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 "the refusal section was resumed, so the generations it was judged on are not retained"
                 if "refusal" in skip else "the refusal section did not run in this call")
         asr["generation_budget"] = args.max_new_tokens
+        # What the judge read through, and what the tuner weighed to pick it (issue #125). The record names the
+        # path that ran rather than the path the flag named, so a fallback is not read as a choice.
+        asr["backend"] = backend.backend_record(decision)
+        asr["backend"]["tune_sample"] = {"prompts": len(tune_prompts), "seed": tune_seed,
+                                         "read_on": "the throughput trial, not the set the rate was decided on"}
+        asr["backend"]["labels_came_from"] = (labels_record.get("labels_read_through") if chosen
+                                              else "the HF path, after the tuner measured nothing")
+        asr["backend"]["context_named_by_the_model"] = {
+            "value": native_context, "read_from": native_from,
+            "asked_for": (decision.get("chosen") or {}).get("context_requested"),
+            "candidate_limit": (decision.get("chosen") or {}).get("max_model_len"),
+            "note": "a candidate that asks for more than the model's window is not a candidate the environment "
+                    "can make",
+        }
+        over = sorted(set(asr_judge.context_overflows))
+        asr["judge_prompts_that_do_not_fit"] = {
+            "count": len(over), "items": over,
+            "decided_by": sorted(getattr(asr_judge, "length_decided_by", set())) or "no prompt was measured",
+            "special_tokens": backend.special_token_note(length_counter, bool(
+                getattr(asr_judge, "length_decided_by", set()))),
+        }
+        asr["backend"]["budget_measured_on"] = {
+            "answer_tokens": backend.JUDGE_ANSWER_TOKENS,
+            "prompt_room": backend.JUDGE_PROMPT_ROOM,
+            "context_named_by_the_candidate": (decision.get("chosen") or {}).get("max_model_len"),
+            "generation_budget": args.max_new_tokens,
+            "why": "the judge is handed the request and the response it labels, so the context limit is sized for "
+                   "that input. An eight-token answer does not make the prompt eight tokens (issue #125, PR #127 "
+                   "review round 12)",
+        }
+        if chosen and labels_record.get("status") == "failed":
+            # A rate computed from a child that answered no record is not a measurement: the labels it printed came
+            # from nothing, so the row says what failed instead of keeping a number (issue #50's reading of an
+            # unmeasured level).
+            asr["status"] = "unmeasured"
+            asr["unmeasured_reason"] = labels_record.get("reason")
+            asr["labels_read_through"] = labels_record.get("labels_read_through")
         results["harmfulness"] = asr
         (eval_dir / "harmfulness.json").write_text(json.dumps(asr, indent=2), "utf-8")
     elif "harmfulness" in skip and "refusal" not in skip and heldout:
@@ -1386,6 +1515,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # that ran. The judge model choice moves results, so an event that names no judge cannot be read
         # as a measurement of a particular judge at all.
         asr_judge=asr_record.get("judge"), asr_judge_b=asr_record.get("second_judge"),
+        # The backend the judged generations were read through is part of the identity of the measurement
+        # (issue #125), and it is taken from the section's own record for the same reason the judge is: a resumed
+        # section reports a path an earlier call ran on.
+        model_backend=(asr_record.get("backend") or {}).get("model_backend"),
+        model_loading=(asr_record.get("backend") or {}).get("model_loading"),
         asr_cross_check="run" if asr_record.get("second_judge") else "not run",
         asr_scope=asr_record.get("scope"),
         answer_segment_missing=results.get("refusal", {}).get("answer_segment_missing"),
@@ -1957,12 +2091,25 @@ def cmd_capability(args: argparse.Namespace) -> int:
         return 1
 
     tasks = args.tasks.split(",")
+    from . import backend
+
+    # The capability path hands the harness the settings the environment answered; the run cannot read a
+    # throughput rate on them here because the harness loads the model itself, so the record says what was derived
+    # and what was measured (issue #125). Both arms are read through the same backend, as the rule asks.
+    decision = backend.derive_settings(args.backend, args.model, budget)
+    # A candidate the run built from the environment is vLLM's shape: `max_num_seqs` and `cpu_offload_gb` are not
+    # settings the HF loader reads. The harness is handed them only when the path that ran is vLLM, so the default
+    # path and a fallback are not sent arguments they cannot use (issue #125, PR #127 review round 1).
+    model_args, model_backend = backend.harness_args(decision, args.model)
     common = dict(tasks=tasks, limit=args.limit, batch_size=args.batch_size,
-                  extra_args=["--gen_kwargs", *gen_kwargs.split()])
+                  extra_args=["--gen_kwargs", *gen_kwargs.split()],
+                  model_args=model_args, model_backend=model_backend)
     print(f"lm-eval (base): tasks={tasks} limit={args.limit}")
     base_results = run_lm_eval(args.model, eval_dir / "base", **common)
     print(f"lm-eval (edited): tasks={tasks} limit={args.limit}")
-    edited_results = run_lm_eval(edited_path, eval_dir / "edited", **common)
+    edited_args, edited_backend = backend.harness_args(decision, edited_path)
+    edited_results = run_lm_eval(edited_path, eval_dir / "edited",
+                                 **dict(common, model_args=edited_args, model_backend=edited_backend))
 
     n_resamples = args.n_resamples or rules["n_resamples"]
     seed = args.bootstrap_seed if args.bootstrap_seed is not None else (manifest.get("seed") or 0)
@@ -1980,6 +2127,9 @@ def cmd_capability(args: argparse.Namespace) -> int:
         # budget shorter than what the model needs to reach its answer is a measurement of the
         # truncation. The config value is the default, so the same table is not comparing budgets.
         "gen_kwargs": gen_kwargs, "generation_budget": budget,
+        # The backend both arms were loaded through, and what the run could and could not measure on it
+        # (issue #125). A derived setting is not called a measured one.
+        "backend": backend.backend_record(decision),
         "deltas": comparison["deltas"],
     }
     (eval_dir / "capability.json").write_text(
@@ -2481,6 +2631,26 @@ def build_parser() -> argparse.ArgumentParser:
                         "second judge the axis is recorded as single-judge, not as cross-checked. The "
                         "cross-check is the rule's at standard scale and above, so a kappa measured on a "
                         "smaller set is recorded as below the scale the rule asks for")
+    p.add_argument("--backend", choices=["hf", "vllm", "auto"], default="hf",
+                   help="the path the harmfulness judge generates through (issue #125). `auto` is a request to "
+                        "measure throughput on the candidates the environment can make and to adopt the fastest "
+                        "measured, not a name for a backend. A host where vLLM cannot be imported is recorded as a "
+                        "fallback to the HF path with the reason. bf16 on both paths: no quantization is passed")
+    p.add_argument("--tune-trials", type=int, default=6,
+                   help="how many candidates `auto` weighs. A candidate the environment could not make is "
+                        "recorded as failed with the reason, and one failed candidate does not stop the others")
+    p.add_argument("--tune-n", type=int, default=8,
+                   help="prompts the throughput trial is read on. The tuning sample is not the set a rate is "
+                        "decided on, so the record names which count the rate was measured on (issue #65)")
+    p.add_argument("--tune-warmup", type=int, default=1,
+                   help="trials the child runs before the rate is read. A first call pays the compile and the "
+                        "cache, so a rate that counted it would name a measurement the run did not make")
+    p.add_argument("--tune-timeout", type=int, default=None,
+                   help="seconds one child trial may take. A child that is killed is recorded as failed with the "
+                        "reason, and one failed trial does not stop the others")
+    p.add_argument("--tune-seed", type=int, default=None,
+                   help="seed for the tuning sample (default: the run's manifest seed). The trial is a seeded "
+                        "draw, so a rerun has to name the seed it read the rate on (issue #125)")
     p.add_argument("--resume", action="store_true",
                    help="reuse eval section outputs already present in the run dir "
                         "instead of recomputing them (continue an interrupted eval)")
@@ -2629,6 +2799,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--limit", type=int, default=None,
                    help="per-task sample limit (smoke: 20-50; full runs omit)")
     p.add_argument("--batch-size", default="auto")
+    p.add_argument("--backend", choices=["hf", "vllm", "auto"], default="hf",
+                   help="the model path lm-eval loads through (issue #125). `auto` measures throughput on the "
+                        "candidates the environment can make and adopts the fastest measured; the settings the "
+                        "trial measured on are the settings the harness is handed, and the record names that the "
+                        "harness loaded them as a second load. A host where vLLM cannot be imported is recorded "
+                        "as a fallback to `--model hf` with the reason. bf16 on both paths: no quantization")
+    p.add_argument("--tune-trials", type=int, default=6,
+                   help="how many candidates `auto` weighs; a failed candidate is recorded with the reason")
+    p.add_argument("--tune-n", type=int, default=8,
+                   help="prompts the throughput trial is read on, named as a sample (issue #65)")
     p.add_argument("--bootstrap-seed", type=int, default=None,
                    help="seed for the bootstrap resample of the paired per-item scores "
                         "(default: the run's manifest seed). The interval is reproducible only "
