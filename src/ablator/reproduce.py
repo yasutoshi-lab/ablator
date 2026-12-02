@@ -39,6 +39,23 @@ BLOCKS = ("contrast_set", "provenance", "edit")
 
 UNSET = object()
 
+# The names the record puts as what the run read, not as the value a flag carried. A record can put both kinds in
+# the same block, so the kind is not read from where the value sits but from what the record says the value is
+# (issue #150, PR #161 review round 4). Names that are also flags the next call can be given are inputs; these
+# are not.
+MEASURED_NAMES = {"rank", "shape_trials", "kernel", "batch_size", "chosen", "binding", "non_monotonic",
+                  "monotonic_violations", "search_trace", "rank_decision", "shape_decision", "stability_record",
+                  "rank_rule", "rank_rule_scope", "rank_against_decided_k", "rank_rule_applied", "multi_start_used",
+                  "generation_batch_size", "batch_search", "energy_at_choice", "energy_at_choice_by_component",
+                  "energy_at_choice_by_component_measured_on", "energy_at_choice_stage", "energy_at_choice_rows",
+                  "energy_at_choice_by_component_unmeasurable_kinds", "energy_at_choice_within_first_k_rows",
+                  "b1_filter", "budget_probe", "layer_selection", "refusal_rate", "first_token_kl",
+                  "teacher_forced_divergence", "overrefusal_rate", "model_backend", "model_loading",
+                  "asr_cross_check", "read_under", "loader", "energy_share_by_row",
+                  "capability_reference_nll", "capability_reference_se", "capability_gate_over_reference_se",
+                  "capability_gate_binding", "capability_choice_without_gate", "degeneration_reference_rate",
+                  "no_feasible_trial"}
+
 # The fields the record put as the value a flag carried. A name the event writes from `args` is an input the next
 # call can be given again. A name the event writes from the search's answer is a measurement, so it is not
 # restored: the edit event's `rank` is the rank the search chose, and `shape_trials` is the list of trials it ran,
@@ -68,46 +85,52 @@ def read_field(manifest: dict[str, Any], step: str, field: str) -> tuple[Any, st
     PR #161 review round 3).
     """
     key = ALIASES.get(field, field)
-    kind = "input" if field in INPUTS.get(step, set()) else "measurement"
     details = last_event(manifest, step)
     if key in details:
+        # A name the event put is what the run read. A name the event put that is not a value a call can be given
+        # again is a measurement.
+        kind = "measurement" if key in MEASURED_NAMES else ("input" if field in INPUTS.get(step, set()) else "other")
         value = details[key]
         # The eval event names the judge as the identity block the section read, so the model id is read from that
         # block rather than from a value this call was given (issue #157, issue #150).
         if key == "asr_judge" and isinstance(value, dict):
             return value.get("named_by_the_run"), f"the {step} event", kind
         return value, f"the {step} event", kind
+    kind = "measurement" if key in MEASURED_NAMES else ("input" if field in INPUTS.get(step, set()) else "other")
     for block in BLOCKS:
         node = manifest.get(block)
         if isinstance(node, dict) and key in node:
             return node[key], f"the {block} block", kind
     if key in manifest:
         return manifest[key], "the manifest", kind
-    return UNSET, "", kind
+    return UNSET, "", "not_named"
 
 
 def resolve(manifest: dict[str, Any], step: str, caller: dict[str, Any],
-            read_by_the_step: set[str]) -> dict[str, Any]:
-    """What the step needs, and which side named it (issue #150).
+            used_by_this_call: dict[str, Any]) -> dict[str, Any]:
+    """What the step needs, which side named it, and what this call put in its place (issue #150).
 
-    A field the record put as a value a call can be given again is restored from the record, even when the record
-    put null there. A field the record put as a measurement is named as that and not restored, because a reproduce
-    run that takes the chosen rank as the next call's cap runs a different search while claiming to read the same
-    conditions. A field neither side named is read as the parser's default and named as that.
+    A field the record put as the value a flag carried is restored from the record, even when the record put null
+    there. A field the record put as a measurement is named as that and not restored: a reproduce run that takes
+    the chosen rank as the next call's cap runs a different search while claiming to read the same conditions. A
+    measurement is not restored, so the value this call used is its own default, and the record names both facts.
+    A field neither side named is read as the parser's default and named as that.
     """
     values: dict[str, Any] = {}
+    measurements: dict[str, Any] = {}
     defaults: list[str] = []
-    measurements: list[str] = []
     cannot_name: list[str] = []
-    for field in sorted(read_by_the_step):
+    for field in sorted(used_by_this_call):
         value, source, kind = read_field(manifest, step, field)
         if value is not UNSET:
             if kind == "measurement":
-                measurements.append(field)
+                measurements[field] = {"value_named_by_the_record": value, "read_from": source,
+                                       "used_by_this_call": used_by_this_call[field],
+                                       "named_by": "the record as a measurement, not as an input"}
                 continue
-            # A required field cannot be satisfied by a null the record put. The record read nothing there, so the
-            # call has to name it (issue #150, PR #161 review round 2).
             if field in MANDATORY and value is None:
+                # A required field cannot be satisfied by a null the record put. The record read nothing there, so
+                # the call has to name it (issue #150, PR #161 review round 2).
                 if caller.get(field) is None:
                     cannot_name.append(field)
                     continue
@@ -115,6 +138,11 @@ def resolve(manifest: dict[str, Any], step: str, caller: dict[str, Any],
                                   "read_from": "the call, because the record put null for a required field"}
                 continue
             values[field] = {"value": value, "named_by": "the record", "read_from": source}
+            continue
+        if kind == "other":
+            # The record put a value here that this call does not read as a condition, so the call's own default
+            # stands. Both are named apart from a measurement the record put for a search condition.
+            defaults.append(field)
             continue
         if caller.get(field) is not None:
             values[field] = {"value": caller[field], "named_by": "the call"}
@@ -124,7 +152,7 @@ def resolve(manifest: dict[str, Any], step: str, caller: dict[str, Any],
         else:
             defaults.append(field)
     return {"values": values, "read_the_parser_default": sorted(defaults), "cannot_name": sorted(cannot_name),
-            "named_by_the_record_as_a_measurement": sorted(measurements)}
+            "named_by_the_record_as_a_measurement": measurements}
 
 
 def last_event(manifest: dict[str, Any], step: str) -> dict[str, Any]:

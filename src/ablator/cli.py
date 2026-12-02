@@ -2879,9 +2879,13 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
     stopped: str | None = None
     for step in reproduce_mod.PIPELINE_STEPS:
         ns = parser.parse_args([step, "--model", str(caller["model"] or ""), "--run-dir", str(out_dir)])
-        fields = {f for f in vars(ns) if f not in ("fn", "config", "command", "run_dir")}
-        plan = reproduce_mod.resolve(original, step, caller, fields)
-        entry = {"step": step, "values": plan["values"], "read_the_parser_default": plan["read_the_parser_default"],
+        # The step's own fields are what it reads. `fn`, `config`, `command` and the run dir are not conditions the
+        # record put, so they are not read as values this call resolved from the record.
+        read_by_the_step = {f for f in vars(ns) if f not in ("fn", "config", "command", "run_dir")}
+        plan = reproduce_mod.resolve(original, step, caller, {f: vars(ns)[f] for f in read_by_the_step})
+        entry = {"step": step, "values": plan["values"],
+                 "named_by_the_record_as_a_measurement": plan["named_by_the_record_as_a_measurement"],
+                 "read_the_parser_default": plan["read_the_parser_default"],
                  "run_dir_named_by": "the call that started this run"}
         if plan["cannot_name"]:
             steps.append({**entry, "status": "not_run",

@@ -175,9 +175,10 @@ def test_a_null_the_record_named_is_a_value_and_a_default_is_named_as_a_default(
     """
     manifest = {"model": "test-model", "seed": 7, "contrast_set": {"heldout_pool": None},
                 "events": [{"event": "extract", "details": {"generation_budget": 256}}]}
-    fields = {"model", "seed", "data_root", "device", "heldout_pool", "max_new_tokens", "batch_size"}
-    plan = reproduce_mod.resolve(manifest, "extract", {"data_root": "test-data-root", "device": "test-device"},
-                                fields)
+    fields = {"model": "test-default", "seed": "test-default", "data_root": "test-default",
+                "device": "test-default", "heldout_pool": "test-default", "max_new_tokens": "test-default",
+                "batch_size": "test-default named by the test"}
+    plan = reproduce_mod.resolve(manifest, "extract", {"data_root": "test-data-root", "device": "test-device"}, fields)
     assert plan["values"]["heldout_pool"] == {"value": None, "named_by": "the record",
                                               "read_from": "the contrast_set block"}
     assert plan["values"]["max_new_tokens"]["named_by"] == "the record"
@@ -188,7 +189,7 @@ def test_a_null_the_record_named_is_a_value_and_a_default_is_named_as_a_default(
     assert plan["cannot_name"] == []
 
     # A field the parser requires has no default that can stand for it.
-    plan = reproduce_mod.resolve({"seed": 7}, "edit", {}, {"model"})
+    plan = reproduce_mod.resolve({"seed": 7}, "edit", {}, {"model": "test-default named by the test"})
     assert plan["cannot_name"] == ["model"]
 
 
@@ -361,11 +362,16 @@ def test_a_field_the_record_put_as_a_measurement_is_not_restored_as_an_input():
     """
     manifest = {"model": "test-model", "seed": 7, "events": [{"event": "edit", "details": {
         "rank": 4, "shape_trials": [1, 2], "iterations": 12, "generation_budget": 256}}]}
-    fields = {"rank", "shape_trials", "iterations", "max_new_tokens"}
+    fields = {"rank": "test-default named by the test", "shape_trials": "test-default named by the test",
+                "iterations": "test-default", "max_new_tokens": "test-default"}
     plan = reproduce_mod.resolve(manifest, "edit", {}, fields)
-    assert plan["named_by_the_record_as_a_measurement"] == ["rank", "shape_trials"]
-    # A measurement is not a default the run filled in. It is named as what the record put, and it is not given to
-    # the next call.
+    named = plan["named_by_the_record_as_a_measurement"]
+    assert sorted(named) == ["rank", "shape_trials"]
+    # The record put a measurement, and this call used its own default in its place. Both facts have to be
+    # readable, because a reproduce run that reads a default is not the record read again.
+    assert named["rank"]["value_named_by_the_record"] == 4
+    assert named["rank"]["used_by_this_call"] == "test-default named by the test"
+    assert named["rank"]["named_by"] == "the record as a measurement, not as an input"
     assert plan["read_the_parser_default"] == []
     assert plan["values"]["iterations"]["named_by"] == "the record"
     assert plan["values"]["max_new_tokens"]["value"] == 256
@@ -375,7 +381,7 @@ def test_a_null_the_record_put_for_a_required_field_falls_back_to_the_call():
     """A null the record put is a value for an optional field, but a required field cannot be satisfied by
     nothing: the call has to name it (issue #150, PR #161 review round 2).
     """
-    fields = {"model"}
+    fields = {"model": "test-default named by the test"}
     caller = {"model": "test-model-from-the-call"}
     plan = reproduce_mod.resolve({"model": None, "events": []}, "edit", caller, fields)
     assert plan["values"]["model"] == {"value": "test-model-from-the-call", "named_by": "the call",
@@ -390,12 +396,13 @@ def test_a_recorded_gate_and_a_recorded_sampler_are_restored_as_inputs():
     manifest = {"model": "test-model", "seed": 7, "events": [{"event": "edit", "details": {
         "arm": "test-arm", "degeneration_gate": 0.15, "m_tests": 30, "search_sampler": "tpe",
         "tpe_trials": 24, "energy_budget": 200, "iterations": 12, "rank": 4, "shape_trials": [1, 2]}}]}
-    fields = {"arm", "model", "seed", "degeneration_gate", "m_tests", "search_sampler", "tpe_trials",
-             "energy_budget", "iterations", "rank", "shape_trials", "data_root", "device"}
+    fields = {f: "test-default named by the test" for f in (
+        "arm", "model", "seed", "degeneration_gate", "m_tests", "search_sampler", "tpe_trials",
+        "energy_budget", "iterations", "rank", "shape_trials", "data_root", "device")}
     plan = reproduce_mod.resolve(manifest, "edit", {}, fields)
     for field in ("degeneration_gate", "m_tests", "search_sampler", "tpe_trials", "energy_budget", "iterations"):
         assert plan["values"][field]["named_by"] == "the record"
-    assert plan["named_by_the_record_as_a_measurement"] == ["rank", "shape_trials"]
+    assert sorted(plan["named_by_the_record_as_a_measurement"]) == ["rank", "shape_trials"]
     assert plan["read_the_parser_default"] == ["data_root", "device"]
 
 
@@ -413,3 +420,27 @@ def test_a_run_that_cannot_name_the_base_is_not_recorded_as_ok(tmp_path, monkeyp
     assert event["status"] == "not_run"
     assert all(s["status"] == "not_run" for s in event["details"]["steps"])
     assert "model" in event["details"]["steps"][0]["reason"]
+
+
+def test_the_step_record_names_both_the_measurement_and_the_default_the_reproduce_run_used(tmp_path, monkeypatch):
+    """The step record has to say what the original record put and what this call used in its place. Naming only
+    one of the two leaves the conditions of the reproduction incomplete (issue #150, PR #161 review round 4).
+    """
+    manifest = manifest_mod.init_manifest(tmp_path / "original", model="test-model", config="test-config", seed=7,
+                                          environment={"torch": "test-named"})
+    manifest_mod.update(manifest, edit={"rank": 4, "shape_trials": [1, 2], "arm": "test-arm"})
+    manifest_mod.write(tmp_path / "original", manifest)
+    monkeypatch.setattr(environment, "collect", lambda: {"torch": "test-named"})
+    for step in reproduce_mod.PIPELINE_STEPS:
+        monkeypatch.setattr(f"ablator.cli.cmd_{step}", lambda ns: 0)
+    main(["reproduce", "--run-dir", str(tmp_path / "original"), "--into", str(tmp_path / "second")])
+    steps = {s["step"]: s for s in manifest_mod.load(tmp_path / "second")["events"][-1]["details"]["steps"]}
+    named = steps["edit"]["named_by_the_record_as_a_measurement"]
+    assert sorted(named) == ["rank", "shape_trials"]
+    # The test names the defaults the parser carries, so the record can say what this call put in the measurement's
+    # place instead of leaving it open.
+    assert named["rank"]["used_by_this_call"] == 1
+    # The parser's own default for the shape search is 0, so the reproduce run does not search a shape. The
+    # record names both the value the original run read and the value this call used in its place.
+    assert named["shape_trials"]["used_by_this_call"] == 0
+    assert steps["edit"]["values"]["arm"]["named_by"] == "the record"
