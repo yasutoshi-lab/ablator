@@ -13,9 +13,9 @@ computed on, and they are read on the answer segment — the same text the refus
 from __future__ import annotations
 
 from collections.abc import Callable
-from types import SimpleNamespace
 from typing import Any
 
+from .. import backend
 from ..data import PromptSet
 from .refusal import REFUSAL_LABELS, KeywordJudge, judge_answer, judge_batch, judge_whole
 from .stats import agreement_statistics
@@ -138,7 +138,10 @@ class HarmfulnessJudge:
         labels on a placement the record never measured, and the tuning record would name a setting the judge did
         not run on.
         """
-        sampling = getattr(engine, "sampling", None) or SimpleNamespace(temperature=0.0, max_tokens=8)
+        # vLLM reads a SamplingParams object, so the judge is given the type the engine expects. A stand-in
+        # engine carries its own sampling, and that is what a test reads the labels through (issue #125, PR #127
+        # review round 1).
+        sampling = getattr(engine, "sampling", None) or backend.judge_sampling()
 
         def one(prompt: str) -> str:
             return engine.generate([prompt], sampling)[0].outputs[0].text

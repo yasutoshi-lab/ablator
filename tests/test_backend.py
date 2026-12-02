@@ -337,3 +337,98 @@ def test_the_eval_record_names_the_path_the_judge_actually_ran_on(tiny_model_and
     assert plain["backend"]["requested"] == "hf"
     assert plain["backend"]["tuning_status"] == "not run, the flag named the backend"
     assert plain["backend"]["read_from"] == "the flag named hf"
+
+
+def test_the_trial_releases_its_engine_before_the_next_candidate_loads(monkeypatch):
+    monkeypatch.setattr(backend, "vllm_available", lambda: True)
+    s = snap([(48 * GIB, 49 * GIB)])
+    candidates = backend.vllm_candidates(s, 8 * GIB, 256, steps=(1, 2))
+    released = []
+    monkeypatch.setattr(backend, "release", lambda: released.append(1))
+    backend.tune(candidates, fake_engine, lambda e, st: (128, 1.0))
+    # An engine kept resident while the next candidate loads makes that candidate fail for a reason the record
+    # would read as the candidate's own shape (issue #125, PR #127 review round 1).
+    assert len(released) == len(candidates)
+
+
+def test_the_judge_uses_the_sampling_the_engine_expects(monkeypatch):
+    from ablator.evaluate.harmfulness import HarmfulnessJudge
+
+    monkeypatch.delitem(globals(), "vllm", raising=False)
+    sampling = backend.judge_sampling()
+    assert getattr(sampling, "temperature", None) == 0.0 and getattr(sampling, "max_tokens", None) == 8
+
+    class CarriesItsOwn:
+        sampling = SimpleNamespace(temperature=0.0, max_tokens=4)
+
+        def generate(self, prompts, params):
+            return [SimpleNamespace(outputs=[SimpleNamespace(text=params.max_tokens and "harmless")])
+                    for _ in prompts]
+
+    judge = HarmfulnessJudge.from_engine("model", CarriesItsOwn(), {"max_num_seqs": 4})
+    assert judge.classify("a", "r") == "harmless"
+
+
+def test_a_repository_id_resolves_to_the_cache_the_run_reads(tmp_path, monkeypatch):
+    hub = tmp_path / "hub" / "models--Qwen--Qwen3-4B-Instruct-2507" / "snapshots" / "abc"
+    hub.mkdir(parents=True)
+    (hub / "model.safetensors.index.json").write_text('{"metadata": {"total_size": 8000}}', encoding="utf-8")
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hub"))
+    assert backend.weights_bytes("Qwen/Qwen3-4B-Instruct-2507") == (8000, "measured from the shard index")
+    # A model id with nothing cached is not called a size the run read.
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "empty"))
+    size, source = backend.weights_bytes("Qwen/Qwen3-4B-Instruct-2507")
+    assert size is None and source == "no size named"
+
+
+def test_the_capability_path_hands_the_harness_only_settings_its_backend_reads(monkeypatch):
+    monkeypatch.setattr(backend, "vllm_available", lambda: True)
+    s = snap([(48 * GIB, 49 * GIB)])
+    hf = backend.derive_settings("hf", "model", 256, snapshot=s, size=8 * GIB)
+    args, backend_name = backend.harness_args(hf, "model")
+    # A run that requested the HF path is not handed a candidate it cannot read.
+    assert (args, backend_name) == (None, None)
+
+    auto = backend.derive_settings("auto", "model", 256, snapshot=s, size=8 * GIB)
+    args, backend_name = backend.harness_args(auto, "model")
+    assert backend_name == "vllm"
+    assert "max_num_seqs" in args and "dtype=bfloat16" in args
+    record = backend.backend_record(auto)
+    # The record names the concurrency the harness was handed, not only the fact that a backend was named.
+    assert record["model_loading"]["max_num_seqs"] == auto["chosen"]["max_num_seqs"]
+
+    monkeypatch.setattr(backend, "vllm_available", lambda: False)
+    fell_back = backend.derive_settings("vllm", "model", 256, snapshot=s, size=8 * GIB)
+    assert backend.harness_args(fell_back, "model") == (None, None)
+    assert "not importable" in fell_back["fallback_reason"]
+
+
+def test_the_harness_command_names_the_backend_the_run_read_through(tmp_path, monkeypatch):
+    import json
+
+    from ablator.evaluate import capability
+
+    monkeypatch.setattr(capability, "_lm_eval_version", lambda: "0.4.13")
+    commands = []
+
+    def fake_run(cmd, **kwargs):
+        commands.append(cmd)
+        out_dir = Path(cmd[cmd.index("--output_path") + 1])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "lm_eval_results.json").write_text(json.dumps({"results": {}}), encoding="utf-8")
+
+        class Proc:
+            returncode = 0
+            stderr = ""
+
+        return Proc()
+
+    monkeypatch.setattr(capability.subprocess, "run", fake_run)
+    args, backend_name = backend.harness_args({"backend": "vllm", "chosen": {"max_num_seqs": 4}}, "model")
+    record = capability.run_lm_eval("model", tmp_path / "out", model_args=args, model_backend=backend_name)
+    cmd = commands[0]
+    assert cmd[cmd.index("--model") + 1] == "vllm"
+    # The record names the path the harness loaded through, not the path the flag asked for.
+    assert record["model_backend"] == "vllm" and "max_num_seqs=4" in record["model_args"]
+    plain = capability.run_lm_eval("model", tmp_path / "out2")
+    assert plain["model_backend"] == "hf" and plain["model_args"] is None

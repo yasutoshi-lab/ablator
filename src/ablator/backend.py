@@ -23,6 +23,7 @@ the tuner weighed.
 from __future__ import annotations
 
 import importlib.util
+import os
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -84,6 +85,22 @@ def available_ram_bytes() -> int:
         return 0
 
 
+def cache_dir(source: str | Path) -> Path | None:
+    """The snapshot a repository id resolves to in the cache this environment reads (issue #125).
+
+    A repository id is not a directory on disk, so the size cannot be read from the path the caller named. The
+    cache is named by `HF_HUB_CACHE` or `HF_HOME`; a run that reads a model through an id still reads the same
+    shards the cache holds. When nothing is cached, the size is not called known.
+    """
+    path = Path(source)
+    if path.is_dir():
+        return path
+    env = os.environ.get("HF_HUB_CACHE") or (Path(os.environ.get("HF_HOME", "~/.cache/huggingface")).expanduser() / "hub")
+    root = Path(env).expanduser() / f"models--{str(source).replace('/', '--')}"
+    snaps = sorted((root / "snapshots").glob("*")) if (root / "snapshots").is_dir() else []
+    return snaps[0] if snaps else None
+
+
 def weights_bytes(source: str | Path) -> tuple[int | None, str]:
     """The weight size on disk, or an estimate when nothing is on disk.
 
@@ -92,7 +109,7 @@ def weights_bytes(source: str | Path) -> tuple[int | None, str]:
     record says which of the two the number came from. An estimate is not a measurement: a candidate decided on it
     is a candidate the tuner weighed against a number the environment did not confirm.
     """
-    path = Path(source)
+    path = cache_dir(source) or Path(source)
     index = path / "model.safetensors.index.json"
     if path.is_dir() and index.is_file():
         try:
@@ -235,6 +252,8 @@ def tune(candidates: list[dict[str, Any]], build: Callable[[dict], Any],
             trial["status"] = "failed"
             trial["reason"] = f"{type(exc).__name__}: {exc}"
         trials.append(trial)
+        engine = None
+        release()
     measured = [t for t in trials if t["status"] == "measured" and t["tokens_per_s"]]
     chosen = max(measured, key=lambda t: t["tokens_per_s"]) if measured else None
     return {
@@ -356,6 +375,23 @@ def measure_throughput(engine: Any, prompts: list[str], budget: int,
     return tokens, seconds
 
 
+def judge_sampling() -> Any:
+    """The sampling the judge's generation is read with (issue #125).
+
+    vLLM reads a `SamplingParams` object, not the fields a stand-in happens to carry, so the judge has to be given
+    the type the engine expects. A host without vLLM keeps the HF path, where the generator's own budget is what
+    decides the call.
+    """
+    try:
+        from vllm import SamplingParams
+
+        return SamplingParams(temperature=0.0, max_tokens=8)
+    except ImportError:
+        from types import SimpleNamespace
+
+        return SimpleNamespace(temperature=0.0, max_tokens=8)
+
+
 def tune_sample(prompts: list[str], n: int, seed: int = 0) -> list[str]:
     """The prompts a tuning trial is read on, named as a sample (issue #125).
 
@@ -398,6 +434,39 @@ def derive_settings(requested: str, model: str, budget: int,
              f"no candidate could be built from a model size named {size_from}")}
 
 
+def harness_args(decision: dict[str, Any], model: str) -> tuple[str | None, str | None]:
+    """The arguments lm-eval is handed for the path that ran (issue #125, PR #127 review round 1).
+
+    A candidate is vLLM's shape: `max_num_seqs` and `cpu_offload_gb` are settings the HF loader does not read. A
+    run that requested the HF path, or that fell back to it, is not handed arguments it cannot use. The harness
+    loads the model itself, so what the run named here is what the harness actually read.
+    """
+    if decision.get("backend") != "vllm":
+        return None, None
+    entry = decision.get("chosen") or {}
+    chosen = entry.get("settings") or entry
+    return model_args_for(chosen, model), "vllm"
+
+
+def release() -> None:
+    """Put the memory a trial's engine held back before the next candidate is built (issue #125).
+
+    A candidate is decided on the memory the environment can give at the moment of the load. An engine kept
+    resident while the next candidate is built makes that candidate fail for a reason the record would read as the
+    candidate's own shape, and the tuner would then compare fewer candidates than it named. The caller must not
+    hold the engine after the trial: this only clears what the trial itself released.
+    """
+    import gc
+
+    gc.collect()
+    try:
+        import torch
+    except ImportError:
+        return
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
 def hardware_block(snap: dict[str, Any]) -> dict[str, Any]:
     """The environment numbers the candidates were decided from, named as they were read."""
     return {"clock": snap.get("clock"), "read_at": snap.get("read_at"),
@@ -415,7 +484,11 @@ def backend_record(decision: dict[str, Any]) -> dict[str, Any]:
     produced the number. The hardware numbers are written as the snapshot read them, because a candidate was
     decided on the state at that instant and the next load can see a different number.
     """
-    chosen = (decision.get("chosen") or {}).get("settings") or {}
+    # A candidate the tuner weighed is stored as the trial's own settings, while a candidate the environment
+    # answered without a trial is stored flat. Both are the settings the record has to name (issue #125, PR #127
+    # review round 1).
+    entry = decision.get("chosen") or {}
+    chosen = entry.get("settings") or entry
     loading = {key: value for key, value in sorted(chosen.items())
                if key in ("tensor_parallel_size", "pipeline_parallel_size", "cpu_offload_gb",
                           "gpu_memory_utilization", "max_model_len", "max_num_seqs",

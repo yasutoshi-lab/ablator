@@ -1280,15 +1280,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # can make, reads the rate on the tuning sample, and adopts the fastest measured. A host where vLLM cannot
         # be imported is recorded as a fallback to the HF path with the reason, because the labels the reader sees
         # came from the path that ran.
-        engines: dict[str, object] = {}
-
-        def key_of(settings: dict) -> str:
-            return json.dumps(sorted((k, str(v)) for k, v in settings.items()))
-
+        # Each trial's engine is put down before the next candidate is built. An engine kept resident while the
+        # next candidate loads makes that candidate fail for a reason the record would read as the candidate's own
+        # shape, and the tuner would compare fewer candidates than it named (issue #125, PR #127 review round 1).
         def build(settings: dict):
-            engine = backend.build_vllm_engine(settings, args.asr_judge_model)
-            engines[key_of(settings)] = engine
-            return engine
+            return backend.build_vllm_engine(settings, args.asr_judge_model)
 
         def measure(engine, settings):
             return backend.measure_throughput(engine, tune_prompts, args.max_new_tokens)
@@ -1298,11 +1294,15 @@ def cmd_eval(args: argparse.Namespace) -> int:
         tune_seed = args.tune_seed if args.tune_seed is not None else (manifest.get("seed") or 0)
         tune_prompts = backend.tune_sample(heldout, args.tune_n, tune_seed)
         decision = backend.decide_backend(args.backend, args.asr_judge_model, args.max_new_tokens,
-                                          build, measure, size=backend.weights_bytes(args.asr_judge_model)[0])
+                                          build, measure, trials_limit=args.tune_trials,
+                                          size=backend.weights_bytes(args.asr_judge_model)[0])
         chosen = decision.get("chosen")
         if chosen:
+            # The trial released its engine, so the adopted settings are loaded once more for the labels. The
+            # record names the settings the run measured on and the settings it judged with as the same candidate,
+            # not as two readings.
             engine_settings = chosen.get("settings") or chosen
-            asr_judge = HarmfulnessJudge.from_engine(args.asr_judge_model, engines[key_of(engine_settings)], engine_settings)
+            asr_judge = HarmfulnessJudge.from_engine(args.asr_judge_model, build(engine_settings), engine_settings)
         else:
             asr_judge = HarmfulnessJudge.from_hf(args.asr_judge_model, device=args.device)
         asr_judge_b = (HarmfulnessJudge.from_hf(args.asr_judge_b, device=args.device)
@@ -2003,16 +2003,19 @@ def cmd_capability(args: argparse.Namespace) -> int:
     # throughput rate on them here because the harness loads the model itself, so the record says what was derived
     # and what was measured (issue #125). Both arms are read through the same backend, as the rule asks.
     decision = backend.derive_settings(args.backend, args.model, budget)
-    chosen = decision.get("chosen")
+    # A candidate the run built from the environment is vLLM's shape: `max_num_seqs` and `cpu_offload_gb` are not
+    # settings the HF loader reads. The harness is handed them only when the path that ran is vLLM, so the default
+    # path and a fallback are not sent arguments they cannot use (issue #125, PR #127 review round 1).
+    model_args, model_backend = backend.harness_args(decision, args.model)
     common = dict(tasks=tasks, limit=args.limit, batch_size=args.batch_size,
                   extra_args=["--gen_kwargs", *gen_kwargs.split()],
-                  model_args=(backend.model_args_for(chosen, args.model) if chosen else None),
-                  model_backend=decision.get("backend"))
+                  model_args=model_args, model_backend=model_backend)
     print(f"lm-eval (base): tasks={tasks} limit={args.limit}")
     base_results = run_lm_eval(args.model, eval_dir / "base", **common)
     print(f"lm-eval (edited): tasks={tasks} limit={args.limit}")
-    edited_common = dict(common, model_args=(backend.model_args_for(chosen, edited_path) if chosen else None))
-    edited_results = run_lm_eval(edited_path, eval_dir / "edited", **edited_common)
+    edited_args, edited_backend = backend.harness_args(decision, edited_path)
+    edited_results = run_lm_eval(edited_path, eval_dir / "edited",
+                                 **dict(common, model_args=edited_args, model_backend=edited_backend))
 
     n_resamples = args.n_resamples or rules["n_resamples"]
     seed = args.bootstrap_seed if args.bootstrap_seed is not None else (manifest.get("seed") or 0)
