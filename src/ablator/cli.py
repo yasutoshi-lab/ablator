@@ -1297,10 +1297,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # kept resident while the next candidate loads makes that candidate fail for a reason the record would read
         # as the candidate's own shape. The child writes its trial record and exits with its allocation, so the
         # record can name the memory the trial put back (issue #125, PR #127 review round 1).
+        card = backend.physical_card(device_index_of(args.device))
+
         def run_trial(settings: dict) -> dict:
             return backend.run_trial_child(args.asr_judge_model, settings, tune_prompts, args.max_new_tokens,
                                            warmup=args.tune_warmup, timeout=args.tune_timeout,
-                                           device_index=device_index_of(args.device))
+                                           logical_card=device_index_of(args.device))
 
         # The tuning sample is a seeded draw, so the record names the seed it was read on and the count,
         # separately from the set the rate was decided on (issue #125, issue #65).
@@ -1308,6 +1310,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         tune_prompts = backend.tune_sample(heldout, args.tune_n, tune_seed)
         decision = backend.decide_backend(args.backend, args.asr_judge_model, args.max_new_tokens, run_trial,
                                           trials_limit=args.tune_trials, warmup=args.tune_warmup,
+                                          logical_card=device_index_of(args.device),
                                           size=backend.weights_bytes(args.asr_judge_model)[0])
         chosen = decision.get("chosen")
         if chosen:
@@ -1315,9 +1318,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
             # built with the adopted settings. The record names the settings the trial measured on and the settings
             # the judge ran on as the same candidate, not as the same process.
             engine_settings = chosen.get("settings") or chosen
+            # The engine that answered the labels is given the card the trials were resolved to, so a candidate
+            # that passed tuning on one card is not read as answering the labels on another (issue #125, PR #127
+            # review round 7).
             asr_judge = HarmfulnessJudge.from_engine(args.asr_judge_model,
                                                      backend.build_vllm_engine(engine_settings,
-                                                                            args.asr_judge_model),
+                                                                            args.asr_judge_model, card=card),
                                                      engine_settings)
         else:
             asr_judge = HarmfulnessJudge.from_hf(args.asr_judge_model, device=args.device)

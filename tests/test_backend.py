@@ -318,9 +318,9 @@ def test_the_eval_record_names_the_path_the_judge_actually_ran_on(tiny_model_and
 
     rates = {1: (2, 1.0), 2: (4, 1.0), 4: (8, 1.0), 8: (16, 1.0), 16: (18, 1.0), 32: (10, 1.0)}
     monkeypatch.setattr(backend, "vllm_available", lambda: True)
-    monkeypatch.setattr(backend, "build_vllm_engine", lambda settings, model: FakeEngine(settings))
+    monkeypatch.setattr(backend, "build_vllm_engine", lambda settings, model, card=None: FakeEngine(settings))
     monkeypatch.setattr(backend, "run_trial_child", lambda model, settings, prompts, budget, warmup=1,
-                        timeout=None, device_index=0: {
+                        timeout=None, logical_card=0, emit_responses=False: {
                             "status": "measured", "settings": settings, "tokens": rates[settings["max_num_seqs"]][0],
                             "seconds": rates[settings["max_num_seqs"]][1],
                             "tokens_per_s": round(rates[settings["max_num_seqs"]][0] /
@@ -520,7 +520,6 @@ def test_a_direct_weights_file_is_not_read_as_a_repository_id(tmp_path):
 def test_the_trial_entry_point_is_the_one_an_installed_run_can_launch(tmp_path, monkeypatch):
     # setuptools packages the modules under `src`, not the repository's top-level `scripts/` directory, so a trial
     # path there answers nothing on an installed host (issue #125, PR #127 review round 6).
-    assert "backend_trial.py" in str(backend.TRIAL_SCRIPT)
     assert str(backend.TRIAL_SCRIPT).endswith("src/ablator/backend_trial.py")
 
     seen = {}
@@ -539,17 +538,68 @@ def test_the_trial_entry_point_is_the_one_an_installed_run_can_launch(tmp_path, 
         return Proc()
 
     monkeypatch.setattr(backend.subprocess, "run", fake_run)
+    # The parent's mapping is what a logical index names: with CUDA_VISIBLE_DEVICES=2, `cuda:0` is GPU 2, so the
+    # child is given GPU 2 and the memory the record names is the memory the engine allocated on (issue #125, PR
+    # #127 review round 7).
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2")
     reads = [48 * GIB, 47 * GIB]
     monkeypatch.setattr(backend, "card_free", lambda idx: reads.pop(0) if reads else 48 * GIB)
-    record = backend.run_trial_child("model", {"max_num_seqs": 8}, ["p"], 256, device_index=1)
-    assert record["status"] == "measured"
-    assert record["card_named"] == 1 and seen["env"]["CUDA_VISIBLE_DEVICES"] == "1"
-    # The child named what its engine held; the parent names what the process put back after it exited.
-    # The child named what its engine held while it was alive; the parent named what the process put back after
-    # it exited. The two are not the same number (issue #125, PR #127 review round 6).
+    record = backend.run_trial_child("model", {"max_num_seqs": 8}, ["p"], 256, logical_card=0)
+    assert record["card_logical"] == 0 and record["card_resolved"] == 2
+    assert seen["env"]["CUDA_VISIBLE_DEVICES"] == "2"
+    assert record["card_the_child_sees"] == 0
+    assert "-I" not in seen["cmd"] and str(backend.TRIAL_SCRIPT) in seen["cmd"]
+    # The child named what its engine held while it was alive; the parent named what the process put back after it
+    # exited. The two are not the same number (issue #125, PR #127 review round 6).
     assert record["held_bytes"] == 8 * GIB
     assert record["free_before_child_bytes"] == 48 * GIB and record["free_after_exit_bytes"] == 47 * GIB
-    assert record["put_back_bytes"] == 47 * GIB - 48 * GIB
-    # Isolated mode hides the environment's own package locations, so the trial is not run with it: the prompts
-    # file is one the parent wrote, and the model the trial loads has to be found in the run's environment.
-    assert "-I" not in seen["cmd"] and str(backend.TRIAL_SCRIPT) in seen["cmd"]
+    assert record["put_back_bytes"] == 47 * GIB - 40 * GIB
+
+    # A logical index the inherited mapping does not hold is not called a card the run resolved, and a trial whose
+    # child wrote no reading while it held the engine cannot have its put-back answered.
+    # Without a filter, a logical index is the physical index. The unresolved case is an index the inherited
+    # mapping does not hold.
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    assert backend.physical_card(1) == 1
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2")
+    assert backend.physical_card(0) == 2
+    assert backend.physical_card(1) is None
+
+    def quiet(cmd, **kwargs):
+        class Proc:
+            returncode = 0
+            stdout = json.dumps({"status": "measured", "tokens": 4, "seconds": 1.0, "tokens_per_s": 4.0,
+                                 "settings": {"max_num_seqs": 4}})
+            stderr = ""
+
+        return Proc()
+
+    monkeypatch.setattr(backend.subprocess, "run", quiet)
+    monkeypatch.setattr(backend, "card_free", lambda idx: 20 * GIB)
+    answer = backend.run_trial_child("model", {"max_num_seqs": 4}, ["p"], 256, logical_card=1)
+    # An index the inherited mapping does not hold is not called a card the trial ran on, and no memory reading is
+    # named for it.
+    assert answer["card_resolved"] is None and answer["card_logical"] == 1
+    assert answer["card_the_child_sees"] == "the inherited mapping, not resolved"
+    assert answer["free_before_child_bytes"] is None and answer["free_after_exit_bytes"] is None
+    assert answer["put_back_bytes"] is None
+    assert "could not be resolved from the mapping" in answer["put_back_unavailable"]
+
+    # A held reading with a resolved card answers the put-back, and the held reading is kept apart from it.
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+
+    def answered_held(cmd, **kwargs):
+        class Proc:
+            returncode = 0
+            stdout = json.dumps({"status": "measured", "tokens": 4, "seconds": 1.0, "tokens_per_s": 4.0,
+                                 "settings": {"max_num_seqs": 4}, "free_while_held_bytes": 20 * GIB})
+            stderr = ""
+
+        return Proc()
+
+    monkeypatch.setattr(backend.subprocess, "run", answered_held)
+    reads = [30 * GIB, 26 * GIB]
+    monkeypatch.setattr(backend, "card_free", lambda idx: reads.pop(0) if reads else 30 * GIB)
+    held = backend.run_trial_child("model", {"max_num_seqs": 4}, ["p"], 256, logical_card=0)
+    assert held["card_resolved"] == 0 and held["held_bytes"] == 10 * GIB
+    assert held["put_back_bytes"] == 6 * GIB

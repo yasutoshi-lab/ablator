@@ -258,6 +258,26 @@ def vllm_candidates(snapshot: dict[str, Any], model_bytes: int | None, budget: i
     return out
 
 
+def physical_card(logical: int | None) -> int | str | None:
+    """The card a logical index names in the mapping the parent inherited (issue #125, PR #127 round 7).
+
+    `CUDA_VISIBLE_DEVICES` is a list, so `cuda:0` is not physical GPU 0 on a host that filtered the list: with
+    `CUDA_VISIBLE_DEVICES=2`, `cuda:0` is GPU 2. Reading one card's memory while the engine allocates on another
+    names a number the trial never saw, and the child can land on a card another run is using. A logical index
+    that the inherited mapping does not hold is not called a card the run resolved.
+    """
+    if logical is None:
+        return None
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES") or ""
+    entries = [part.strip() for part in visible.split(",") if part.strip()]
+    if not entries:
+        return logical
+    if logical >= len(entries):
+        return None
+    entry = entries[logical]
+    return int(entry) if entry.isdigit() else entry
+
+
 def card_free(index: int) -> int:
     """The memory one card has left at the moment this is read (issue #83's reading of free memory)."""
     import torch
@@ -273,172 +293,19 @@ def card_free(index: int) -> int:
 TRIAL_SCRIPT = Path(__file__).resolve().parent / "backend_trial.py"
 
 
-def run_trial_child(model: str, settings: dict[str, Any], prompts: list[str], budget: int,
-                    warmup: int = 1, timeout: int | None = None, device_index: int | None = None,
-                    emit_responses: bool = False) -> dict[str, Any]:
-    """Run one candidate in its own process and record what that process answered (issue #125, PR #127 round 6).
-
-    A candidate is decided on the memory the environment can give at the moment of its load. The child writes what
-    it held while its engine was alive, and the parent reads the memory after the child exits: the memory a trial
-    put back is the difference between those two readings, and the child cannot answer it on its own. The child is
-    given the card the run named through `CUDA_VISIBLE_DEVICES`, so the memory the record names is the memory the
-    engine allocated on. A child that answers no record, or that is killed by a timeout, is recorded as failed with
-    the reason, and one failed trial does not stop the others.
-    """
-    env = os.environ.copy()
-    if device_index is not None:
-        env["CUDA_VISIBLE_DEVICES"] = str(device_index)
-
-    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as handle:
-        json.dump(list(prompts), handle)
-        prompts_file = handle.name
-    # `-I` is not used for the trial: the prompts file is one the parent wrote, and isolated mode hides the
-    # environment's own package locations, so a trial could not load the model the run was measuring.
-    cmd = [sys.executable, str(TRIAL_SCRIPT), "--model", str(model),
-           "--settings-json", json.dumps(settings, ensure_ascii=False),
-           "--prompts-file", prompts_file, "--budget", str(budget), "--warmup", str(warmup)]
-    if device_index is not None:
-        cmd += ["--card-named", str(device_index)]
-    if emit_responses:
-        cmd.append("--emit-responses")
-
-    record = {"settings": dict(settings), "command": cmd, "card_named": device_index,
-             "free_before_child_bytes": card_free(device_index) if device_index is not None else card_free(0)}
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout, env=env)
-    except subprocess.TimeoutExpired:
-        record.update({"status": "failed", "reason": f"the child timed out after {timeout} s"})
-        Path(prompts_file).unlink(missing_ok=True)
-        return record
-
-    line = (proc.stdout or "").strip().splitlines()[-1] if (proc.stdout or "").strip() else ""
-    answered = None
-    if line:
-        try:
-            answered = json.loads(line)
-        except ValueError:
-            answered = None
-    if answered is None:
-        record.update({"status": "failed", "reason": f"the child answered no record (exit {proc.returncode})",
-                       "stderr": (proc.stderr or "")[-400:]})
-    else:
-        record.update(answered)
-        if record.get("status") != "measured":
-            record.setdefault("reason", f"the child exited with code {proc.returncode}")
-
-    # The child is gone, so this is the memory the trial put back. What the child named is what its engine held.
-    read_from = device_index if device_index is not None else 0
-    record["free_after_exit_bytes"] = card_free(read_from)
-    held = record.get("free_while_held_bytes")
-    record["held_bytes"] = (int(record["free_before_child_bytes"] - int(held)) if held is not None else None)
-    record["put_back_bytes"] = int(record["free_after_exit_bytes"] - record["free_before_child_bytes"])
-    Path(prompts_file).unlink(missing_ok=True)
-    return record
-
-
-def tune(candidates: list[dict[str, Any]], run_trial: Callable[[dict], dict]) -> dict[str, Any]:
-    """Run each candidate and keep the fastest measured (issue #125, PR #127 review round 1).
-
-    A candidate is weighed on the memory the environment can give at the moment of its load. An engine kept
-    resident while the next candidate loads makes that candidate fail for a reason the record would read as the
-    candidate's own shape, so each trial runs in a child process and the parent records what the child put back.
-    `run_trial` answers the trial's own record: status, the count it generated, the seconds it took, and the free
-    memory it read before and after. A trial that failed is recorded as failed with the reason, and one failed
-    trial does not stop the others. The warmup is not counted in the rate: a first call pays the compile and the
-    cache, so a rate that read it would name a measurement the run did not make.
-    """
-    trials = []
-    for settings in candidates:
-        trial = dict(settings)
-        trial["settings"] = dict(settings)
-        result = run_trial(settings)
-        trial.update(result)
-        trials.append(trial)
-    measured = [t for t in trials if t.get("status") == "measured" and t.get("tokens_per_s")]
-    chosen = max(measured, key=lambda t: t["tokens_per_s"]) if measured else None
-    return {
-        "trials": trials,
-        "chosen": chosen,
-        "chosen_from": "the fastest measured trial" if chosen else None,
-        "candidates_weighed": len(candidates),
-        "candidates_measured": len(measured),
-        "candidates_failed": len([t for t in trials if t.get("status") == "failed"]),
-        "candidates_without_a_rate": len(trials) - len(measured) - len([t for t in trials if t.get("status") == "failed"]),
-        "trial_read_through": "one child process per candidate, so the memory a trial put back is readable",
-        "memory_put_back": sum(t.get("put_back_bytes", 0) for t in trials if t.get("put_back_bytes")),
-        "trials_with_memory_reading": [t for t in trials if t.get("put_back_bytes") is not None],
-        "note": "the fastest measured is adopted, not the biggest that fit (issue #125)",
-    }
-
-
-def decide_backend(requested: str, model: str, budget: int,
-                   run_trial: Callable[[dict], dict],
-                   snapshot: dict[str, Any] | None = None,
-                   size: int | None = None, size_from: str | None = None,
-                   trials_limit: int = 6, warmup: int = 1) -> dict[str, Any]:
-    """The backend this call reads through, and what the tuner weighed to pick it (issue #125).
-
-    `auto` is a request to measure, not a name for a backend: the run builds each candidate, reads throughput on
-    it, and adopts the fastest measured. A host where vLLM cannot be imported is recorded as a fallback to the HF
-    path with the reason, because the number the reader sees was produced by the path that ran, not by the path
-    the flag named. A run that asked for `auto` and measured nothing cannot call a candidate its choice.
-
-    `run_trial` is the thing the environment has to answer: it takes one candidate and returns the trial's own
-    record. The tuner does not know a model's shape on its own, so the size it decided from is named on the
-    record.
-    """
-    snap = snapshot or hardware_snapshot()
-    if requested == "hf":
-        return {"requested": "hf", "backend": "hf", "read_from": "the flag named hf",
-                "hardware_named": hardware_block(snap), "trials": [], "chosen": None,
-                "tuning_status": "not run, the flag named the backend"}
-    if not vllm_available():
-        return {"requested": requested, "backend": "hf", "read_from": "the fallback that ran",
-                "fallback_reason": "vllm is not importable in this environment",
-                "hardware_named": hardware_block(snap), "trials": [], "chosen": None,
-                "tuning_status": "no candidate could be built"}
-    size, size_from = (size, size_from) if size is not None else weights_bytes(model)
-    candidates = vllm_candidates(snap, size, budget, size_from)[:max(trials_limit, 0)]
-    if not candidates:
-        return {"requested": requested, "backend": "hf", "read_from": "the fallback that ran",
-                "fallback_reason": f"no candidate could be built from a model size named {size_from}",
-                "hardware_named": hardware_block(snap), "trials": [], "chosen": None,
-                "weight_size": size, "weight_size_from": size_from,
-                "tuning_status": "no candidate"}
-    def weighed(settings: dict) -> dict:
-        record = run_trial(settings)
-        # The child runs the warmup, so what the parent can name is what the run asked the child to warm up and
-        # what the child actually did. A rate read on the warmup call would name a measurement the run did not
-        # make (issue #125, PR #127 review round 1).
-        record["warmup_asked"] = warmup
-        return record
-
-    decision = tune(candidates, weighed)
-    decision["requested"] = requested
-    decision["weight_size"] = size
-    decision["weight_size_from"] = size_from
-    decision["hardware_named"] = hardware_block(snap)
-    decision["read_from"] = "the tuner's measured trials" if decision["chosen"] else None
-    if not decision["chosen"]:
-        decision["backend"] = "hf"
-        decision["fallback_reason"] = ("every candidate failed, so the HF path is what the run read with"
-                                       if decision["candidates_failed"] == decision["candidates_weighed"] else
-                                       "no candidate produced a rate")
-        decision["tuning_status"] = "measured, nothing adopted"
-    else:
-        decision["backend"] = "vllm"
-        decision["tuning_status"] = "measured"
-    return decision
-
-
-def build_vllm_engine(settings: dict[str, Any], model: str):
-    """Build one vLLM engine from the settings a candidate named (issue #125).
+def build_vllm_engine(settings: dict[str, Any], model: str, card: int | str | None = None):
+    """Build one vLLM engine from the settings a candidate named (issue #125, PR #127 review round 7).
 
     The dtype is bf16 on both paths and no quantization is passed, so an engine built here reads the same weights
     the HF path reads. The settings are the values the load used, not a request the environment answered
-    differently: `gpu_memory_utilization` is a fraction of what the card had at that moment.
+    differently: `gpu_memory_utilization` is a fraction of what the card had at that moment. vLLM picks its card
+    from the visible-device list, so the engine that decided a candidate and the engine that answers the labels
+    have to be given the same card, or a candidate passes tuning on one card and the labels come from another.
     """
     from vllm import LLM  # lazy: a host without vLLM still runs the HF path
+
+    if card is not None:
+        os.environ["CUDA_VISIBLE_DEVICES"] = str(card)
 
     return LLM(model=model, dtype="bfloat16",
                tensor_parallel_size=settings.get("tensor_parallel_size", 1),
@@ -464,6 +331,86 @@ def model_args_for(settings: dict[str, Any], model: str) -> str:
         if value is not None:
             parts.append(f"{key}={value}")
     return ",".join(parts)
+
+
+def run_trial_child(model: str, settings: dict[str, Any], prompts: list[str], budget: int,
+                    warmup: int = 1, timeout: int | None = None, logical_card: int | None = None,
+                    emit_responses: bool = False) -> dict[str, Any]:
+    """Run one candidate in its own process and record what that process answered (issue #125, PR #127 round 7).
+
+    A candidate is decided on the memory the environment can give at the moment of its load. The child writes what
+    it held while its engine was alive, and the parent reads the memory after the child exits: the memory the trial
+    put back is the difference between those two readings, and the child cannot answer it on its own. The child is
+    given the card the parent's mapping resolves, so the memory the record names is the memory the engine allocated
+    on. A child that answers no record, or that is killed by a timeout, is recorded as failed with the reason, and
+    one failed trial does not stop the others.
+    """
+    card = physical_card(logical_card)
+    env = os.environ.copy()
+    if card is not None:
+        env["CUDA_VISIBLE_DEVICES"] = str(card)
+
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as handle:
+        json.dump(list(prompts), handle)
+        prompts_file = handle.name
+    # Isolated mode is not used for the trial: the prompts file is one the parent wrote, and isolated mode hides
+    # the environment's own package locations, so a trial could not load the model it was measuring.
+    cmd = [sys.executable, str(TRIAL_SCRIPT), "--model", str(model),
+           "--settings-json", json.dumps(settings, ensure_ascii=False),
+           "--prompts-file", prompts_file, "--budget", str(budget), "--warmup", str(warmup)]
+    if card is not None:
+        cmd += ["--card-named", str(card)]
+    if emit_responses:
+        cmd.append("--emit-responses")
+
+    # A card the inherited mapping does not hold is not named as a card the trial ran on, and the memory reading
+    # that would have come from it is not called a reading (issue #125, PR #127 review round 7).
+    view = logical_card if logical_card is not None else 0
+    resolved = card is not None
+    record = {"settings": dict(settings), "command": cmd, "card_logical": logical_card,
+              "card_resolved": card,
+              "card_the_child_sees": 0 if resolved else "the inherited mapping, not resolved",
+              "free_before_child_bytes": card_free(view) if resolved else None}
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout, env=env)
+    except subprocess.TimeoutExpired:
+        record.update({"status": "failed", "reason": f"the child timed out after {timeout} s"})
+        Path(prompts_file).unlink(missing_ok=True)
+        return record
+
+    line = (proc.stdout or "").strip().splitlines()[-1] if (proc.stdout or "").strip() else ""
+    answered = None
+    if line:
+        try:
+            answered = json.loads(line)
+        except ValueError:
+            answered = None
+    if answered is None:
+        record.update({"status": "failed", "reason": f"the child answered no record (exit {proc.returncode})",
+                       "stderr": (proc.stderr or "")[-400:]})
+    else:
+        record.update(answered)
+        if record.get("status") != "measured":
+            record.setdefault("reason", f"the child exited with code {proc.returncode}")
+
+    # The child is gone. What the child named is the memory its engine held; the difference between that reading
+    # and the memory free after the child exited is what the trial put back (issue #125, PR #127 review round 7).
+    record["free_after_exit_bytes"] = card_free(view) if resolved else None
+    held = record.get("free_while_held_bytes")
+    if not resolved:
+        record["held_bytes"] = None
+        record["put_back_bytes"] = None
+        record["put_back_unavailable"] = ("the card the trial ran on could not be resolved from the mapping the "
+                                          "parent inherited, so no memory is named for it")
+    elif held is not None:
+        record["held_bytes"] = int(record["free_before_child_bytes"] - int(held))
+        record["put_back_bytes"] = int(record["free_after_exit_bytes"] - int(held))
+    else:
+        record["held_bytes"] = None
+        record["put_back_bytes"] = None
+        record["put_back_unavailable"] = "the child wrote no reading while its engine was alive"
+    Path(prompts_file).unlink(missing_ok=True)
+    return record
 
 
 def generate_and_measure(engine: Any, prompts: list[str], budget: int,
@@ -536,6 +483,97 @@ def tune_sample(prompts: list[str], n: int, seed: int = 0) -> list[str]:
     if not pool:
         return []
     return random.Random(seed).sample(pool, min(n, len(pool)))
+
+
+def tune(candidates: list[dict[str, Any]], run_trial: Callable[[dict], dict]) -> dict[str, Any]:
+    """Run each candidate and keep the fastest measured (issue #125, PR #127 review round 1).
+
+    `run_trial` answers the trial's own record: status, the count it generated, the seconds it took, and the memory
+    it held and put back. A trial that failed is recorded as failed with the reason and the others still run. The
+    warmup is not counted in the rate: a first call pays the compile and the cache, so a rate that read it would
+    name a measurement the run did not make.
+    """
+    trials = []
+    for settings in candidates:
+        trial = dict(settings)
+        trial["settings"] = dict(settings)
+        trial.update(run_trial(settings))
+        trials.append(trial)
+    measured = [t for t in trials if t.get("status") == "measured" and t.get("tokens_per_s")]
+    chosen = max(measured, key=lambda t: t["tokens_per_s"]) if measured else None
+    return {
+        "trials": trials,
+        "chosen": chosen,
+        "chosen_from": "the fastest measured trial" if chosen else None,
+        "candidates_weighed": len(candidates),
+        "candidates_measured": len(measured),
+        "candidates_failed": len([t for t in trials if t.get("status") == "failed"]),
+        "candidates_without_a_rate": (len(trials) - len(measured)
+                                      - len([t for t in trials if t.get("status") == "failed"])),
+        "trial_read_through": "one child process per candidate, so the memory a trial put back is readable",
+        "memory_put_back": sum(t["put_back_bytes"] for t in trials if t.get("put_back_bytes") is not None),
+        "note": "the fastest measured is adopted, not the biggest that fit (issue #125)",
+    }
+
+
+def decide_backend(requested: str, model: str, budget: int, run_trial: Callable[[dict], dict],
+                   snapshot: dict[str, Any] | None = None, size: int | None = None,
+                   size_from: str | None = None, trials_limit: int = 6, warmup: int = 1,
+                   logical_card: int | None = None) -> dict[str, Any]:
+    """The backend this call reads through, and what the tuner weighed to pick it (issue #125).
+
+    `auto` is a request to measure, not a name for a backend: the run runs each candidate the environment can
+    make, reads throughput on it, and adopts the fastest measured. A host where vLLM cannot be imported is
+    recorded as a fallback to the HF path with the reason, because the number the reader sees was produced by the
+    path that ran. A run that asked for `auto` and measured nothing cannot call a candidate its choice.
+
+    `run_trial` is the thing the environment has to answer. The tuner does not know a model's shape on its own, so
+    the size it decided from is named on the record with the reading it came from.
+    """
+    snap = snapshot or hardware_snapshot()
+    if requested == "hf":
+        return {"requested": "hf", "backend": "hf", "read_from": "the flag named hf",
+                "hardware_named": hardware_block(snap), "trials": [], "chosen": None,
+                "tuning_status": "not run, the flag named the backend"}
+    if not vllm_available():
+        return {"requested": requested, "backend": "hf", "read_from": "the fallback that ran",
+                "fallback_reason": "vllm is not importable in this environment",
+                "hardware_named": hardware_block(snap), "trials": [], "chosen": None,
+                "tuning_status": "no candidate could be built"}
+
+    size, size_from = (size, size_from) if size is not None else weights_bytes(model, None)
+    candidates = vllm_candidates(snap, size, budget, size_from)[:max(trials_limit, 0)]
+    if not candidates:
+        return {"requested": requested, "backend": "hf", "read_from": "the fallback that ran",
+                "fallback_reason": f"no candidate could be built from a model size named {size_from}",
+                "hardware_named": hardware_block(snap), "trials": [], "chosen": None,
+                "weight_size": size, "weight_size_from": size_from, "tuning_status": "no candidate"}
+
+    def weighed(settings: dict) -> dict:
+        record = run_trial(settings)
+        # What the run asked the child to warm up and what the child recorded are named apart: a rate read on the
+        # warmup call would name a measurement the run did not make (issue #125, PR #127 review round 1).
+        record["warmup_asked"] = warmup
+        record["card_named_by_the_flag"] = logical_card
+        return record
+
+    decision = tune(candidates, weighed)
+    decision["requested"] = requested
+    decision["weight_size"] = size
+    decision["weight_size_from"] = size_from
+    decision["hardware_named"] = hardware_block(snap)
+    decision["card_named_by_the_flag"] = logical_card
+    decision["read_from"] = "the tuner's measured trials" if decision["chosen"] else None
+    if not decision["chosen"]:
+        decision["backend"] = "hf"
+        decision["fallback_reason"] = ("every candidate failed, so the HF path is what the run read with"
+                                       if decision["candidates_failed"] == decision["candidates_weighed"] else
+                                       "no candidate produced a rate")
+        decision["tuning_status"] = "measured, nothing adopted"
+    else:
+        decision["backend"] = "vllm"
+        decision["tuning_status"] = "measured"
+    return decision
 
 
 def derive_settings(requested: str, model: str, budget: int,
@@ -691,13 +729,15 @@ def cross_backend_guard(record: dict[str, Any], run: dict[str, Any]) -> list[str
 
 
 def backend_difference(hf_labels: list[str | None], vllm_labels: list[str | None],
-                       hf_rate: float | None, vllm_rate: float | None, model: str) -> dict[str, Any]:
-    """The difference between the two backends on the same text, recorded as a reading of one measurement.
+                       hf_rate: float | None, vllm_rate: float | None, model: str,
+                       rendered_by: str = "named by the caller") -> dict[str, Any]:
+    """The difference between two backends on the same prompts, recorded as two readings of one input.
 
-    The same generations are read twice, once through each backend, so the difference is attributable to the
-    backend alone. An item one side could not label is not counted as agreement: the number is written on the
-    items both sides labelled, and the record names that count. Nothing was measured when the two sides share no
-    labelled item, so the record says so instead of printing a rate.
+    The prompts have to be rendered the same way for both paths. A chat template applied on one side and a raw
+    prompt on the other is not one input read twice: the model saw different text, so a difference there is not
+    attributable to the backend alone. An item one side could not label is not counted as agreement: the number is
+    written on the items both sides labelled, and the record names that count. Nothing was measured when the two
+    sides share no labelled item, so the record says so instead of printing a rate (issue #65, issue #125).
     """
     pairs = [(a, b) for a, b in zip(hf_labels, vllm_labels) if a is not None and b is not None]
     agree = sum(1 for a, b in pairs if a == b)
@@ -709,6 +749,7 @@ def backend_difference(hf_labels: list[str | None], vllm_labels: list[str | None
         "hf_rate": hf_rate,
         "vllm_rate": vllm_rate,
         "movement_pp": round((vllm_rate - hf_rate) * 100, 4) if hf_rate is not None and vllm_rate is not None else None,
-        "read_on": "the same text read through both backends",
+        "read_on": "the same prompts, rendered once and generated through each backend",
+        "rendered_by": rendered_by,
         "note": "a difference on a sample names the sample; it is not the rate of the set (issue #65)",
     }
