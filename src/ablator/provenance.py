@@ -352,16 +352,25 @@ def check_tokenizer_and_template(model, tokenizer, probe_prompt: str = "Hello") 
     return check
 
 
-def verify(model_source: str, revision: str | None = None, *, device: str | None = None) -> dict[str, Any]:
-    """Full provenance verification: file hashes + live tokenizer/template probe."""
+def verify(model_source: str, revision: str | None = None, *, device: str | None = None,
+           loader_slot: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Full provenance verification: file hashes + live tokenizer/template probe.
+
+    `loader_slot` is the caller's copy of the resolved class, written at the moment the load answers. A failure
+    after the load is not a load failure: the record that names no class resolved must only be written for the
+    case where nothing was answered, so a run that loaded a class and then failed on the tokenizer or the config
+    keeps the class it resolved (issue #153, PR #155 review round 11).
+    """
     info = collect(model_source, revision)
     model, tokenizer = load_model_and_tokenizer(
         model_source, revision, device=device or ("cuda" if torch.cuda.is_available() else "cpu")
     )
-    info.update(check_tokenizer_and_template(model, tokenizer))
-    info["config_architectures"] = model.config.architectures
     # The class the load resolved is part of the provenance record, not the class the caller named (issue #153).
     # Here the name is the environment's answer: this call loaded through the mapping, not through a test's fake.
     info["loader"] = loader_record(model, named_by="the mapping the loader read for this model's model_type")
+    if loader_slot is not None:
+        loader_slot.update(info["loader"])
+    info.update(check_tokenizer_and_template(model, tokenizer))
+    info["config_architectures"] = model.config.architectures
     del model
     return info

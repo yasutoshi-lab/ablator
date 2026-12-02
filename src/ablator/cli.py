@@ -173,8 +173,9 @@ def cmd_provenance(args: argparse.Namespace) -> int:
     guard = _retention_guard(args, run_dir, "provenance")
     if guard:
         return _refuse(args, run_dir, manifest, "provenance", guard)
+    resolved = {}
     try:
-        info = verify(args.model, args.revision, device=args.device)
+        info = verify(args.model, args.revision, device=args.device, loader_slot=resolved)
         manifest_mod.update(manifest, provenance=info)
         # The class the load resolved is part of the event, not the class the caller named (issue #153). The
         # mapping answered `Qwen3_5Model` for `qwen3_5`, and that object has no head to produce logits, so the
@@ -188,8 +189,11 @@ def cmd_provenance(args: argparse.Namespace) -> int:
         # A load that raised resolved no class, so the event cannot name a class the run loaded. The class the
         # caller asked for is not an answer the environment gave, and a rate on this run cannot be written as a
         # property of the model (issue #153).
+        # A load that resolved no class and a load that resolved a class and then failed later are two cases. The
+        # record writes no resolved class only for the first, so a tokenizer or config failure cannot be read as
+        # the mapping answering nothing (issue #153, PR #155 review round 11).
         manifest_mod.append_event(run_dir, manifest, "provenance", status="error", error=str(exc),
-                                  loader=unresolved_loader(
+                                  loader=resolved or unresolved_loader(
                                       named_by="the mapping the load asked for, which answered nothing because the "
                                               "load raised",
                                       reason=f"no class was resolved: {exc}"))
@@ -1282,6 +1286,24 @@ def cmd_eval(args: argparse.Namespace) -> int:
     can_read_both = loaded_by_this_call and all(side_can.get(s) for s in ("base", "edited"))
     can_read_edited = loaded_by_this_call and side_can.get("edited", side_can.get("base", False))
     can_read_base = loaded_by_this_call and side_can.get("base", can_read_edited)
+
+    # A trial is read for a section this call can write. A search that runs for a section it cannot write measures a
+    # size nothing uses, and a trial that fails there raises before the unmeasured record is written, so the run
+    # loses the trial it was asked to record (issue #153, PR #155 review round 11).
+    def can_write(name: str) -> bool:
+        if name in skip:
+            return False
+        if name == "harmfulness":
+            return bool(args.asr_judge_model) and can_read_edited
+        if name == "paired":
+            return args.paired_n > 0 and can_read_both
+        if name == "refusal":
+            return bool(heldout) and can_read_both
+        return can_read_both
+
+    gen_needs_trial = loaded_by_this_call and any(can_write(n) for n in
+                                                   ("refusal", "overrefusal", "harmfulness", "paired"))
+    fwd_needs_trial = loaded_by_this_call and can_write("divergence")
     # `paired.save()` writes the pair rows and its own metrics file alongside the section record, so the audit
     # replaces all three when it runs — a run that kept only `eval/paired/metrics.json` is a partially retained
     # record too (issue #49). The rows are named only for an audit this call can run. A load that resolved a class
@@ -1291,22 +1313,28 @@ def cmd_eval(args: argparse.Namespace) -> int:
         print(f"WARNING: {no_logits_reason}. The rates read on a side that cannot produce logits are recorded as "
               f"unmeasured.", file=sys.stderr)
 
+    # The reason a record names is the case that stopped the trial: no load, a side that cannot produce logits, or
+    # a search run for a section this call cannot write. Naming the wrong one reads as a different failure (issue
+    # #153, PR #155 review round 11).
+    no_load_reason = "no model was loaded by this call, so no size was measured"
     # The size the generations this call reads are batched at (issue #124). A call that loaded no model has no
     # trial behind its number, so the record names the flag as the source instead of naming a measurement. A call
     # whose load resolved a class that cannot produce logits cannot run a generation trial at all, so its size is
     # named as the flag's number, not as a measurement (issue #153).
     # The generation trial is run on the side the generations are read on, so a headless base side does not stop it
     # when the side the trial runs on can produce logits (issue #153, PR #155 review round 2).
-    if loaded_by_this_call and heldout and can_read_edited:
+    if gen_needs_trial and can_read_edited:
         gen_record = _resolve_batch(args, edited_model or base_model, tokenizer, list(heldout), "generation",
                                     "the run's held-out harmful prompts, sampled by seed", manifest.get("seed"),
                                     "the run's own record", side="edited")
     else:
         gen_record = batch.unresolved(args.batch_size, "generation", args.max_new_tokens,
                                       batch.DEFAULT_BATCH_SIZE,
-                                      no_logits_reason or
-                                      "no model was loaded by this call, or no held-out prompt was read, so no "
-                                      "size was measured")
+                                      no_load_reason if not loaded_by_this_call else
+                                      (no_logits_reason if not can_read_edited else
+                                       (not gen_needs_trial and
+                                        "no active section reads a generation on this call, so no trial was run") or
+                                       "no held-out prompt was read, so no size was measured"))
     print(f"batch size for the generations: {gen_record['used']} ({gen_record['read_from']})")
 
     # The pair rows and the audit's own metrics file are records this call writes only when the audit runs. A load
@@ -1449,7 +1477,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # A forward-only call holds the activations for one pass, not the KV cache for a whole batch, so the size it
     # reads at is measured on its own kind (issue #124). The set the trial is read on is the set the divergence
     # numbers are read on, so the record names it as the sample this call uses, not as another set.
-    if loaded_by_this_call and can_read_base:
+    if fwd_needs_trial and can_read_base:
         fwd_record = _resolve_batch(args, base_model, tokenizer, list(harmless.prompts), "forward_only",
                                     "the run's harmless set, sampled by seed", manifest.get("seed"),
                                     "the run's own record", side="base")
@@ -1458,7 +1486,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # cannot answer anything. The size is named as the flag's number, not as a measurement (issue #153).
         fwd_record = batch.unresolved(args.batch_size, "forward_only", args.max_new_tokens,
                                       batch.DEFAULT_BATCH_SIZE,
-                                      no_logits_reason or "no model was loaded by this call, so no size was measured")
+                                      no_load_reason if not loaded_by_this_call else
+                                      (no_logits_reason if not can_read_base else
+                                       (not fwd_needs_trial and
+                                        "no active section reads a forward pass on this call, so no trial was run")))
     print(f"batch size for the forward passes: {fwd_record['used']} ({fwd_record['read_from']})")
     if "divergence" not in skip and can_read_both:
         kl = first_token_kl(base_model, edited_model, tokenizer, harmless, batch_size=fwd_record["used"])

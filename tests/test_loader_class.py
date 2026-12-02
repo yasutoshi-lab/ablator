@@ -523,3 +523,62 @@ def test_a_block_under_an_unmeasured_section_is_named_as_a_file_not_a_reading(tm
     assert "a file an earlier call wrote" in card and "unmeasured paired section" in card
     # The numbers in the file are not printed as the section's result.
     assert "collapse_rate" not in card
+
+def test_a_provenance_failure_after_the_load_keeps_the_class_the_load_resolved(monkeypatch, tmp_path):
+    run = tmp_path / "run"
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    manifest_mod.init_manifest(run, model="m", config="provenance")
+    (reports / "m.md").write_text("記録: `runs/m`\n", encoding="utf-8")
+    monkeypatch.setattr(provenance, "collect", lambda source, revision=None: {"source": source, "revision": "abc"})
+    monkeypatch.setattr(provenance, "load_model_and_tokenizer", lambda source, revision=None, **kw: (
+        HeadlessModel(), SimpleNamespace(name="tok")))
+    # The load answered a class. The step that fails afterwards is not the mapping answering nothing, so the event
+    # keeps the class the load resolved (issue #153, PR #155 review round 11).
+    monkeypatch.setattr(provenance, "check_tokenizer_and_template",
+                        lambda model, tokenizer, probe_prompt="Hello": (_ for _ in ()).throw(RuntimeError("stale template")))
+
+    try:
+        main(["provenance", "--model", "m", "--run-dir", str(run), "--reports-dir", str(reports), "--device", "cpu"])
+    except RuntimeError:
+        pass
+    event = [e for e in manifest_mod.load(run)["events"] if e["event"] == "provenance"][-1]
+    assert event["status"] == "error"
+    assert event["details"]["loader"]["resolved_class"] == "HeadlessModel"
+    assert event["details"]["loader"]["logits_can_be_read"] is False
+    assert "no class was resolved" not in event["details"]["loader"]["reason"]
+
+
+def test_no_trial_runs_for_a_section_this_call_cannot_write(monkeypatch, capsys, tmp_path):
+    run = tmp_path / "run"
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    manifest_mod.init_manifest(run, model="m", config="eval")
+    manifest = manifest_mod.load(run)
+    manifest_mod.update(manifest, contrast_set={"heldout_harmful": ["p1", "p2"]})
+    manifest_mod.write(run, manifest)
+    (run / "artifacts").mkdir()
+    monkeypatch.setattr(cli, "pinned_commit", lambda record, provenance, model, revision: (
+        {"model": model, "requested_revision": revision, "resolved_revision": None}, None))
+    monkeypatch.setattr(provenance.torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(provenance, "check_message", lambda path: None)
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", lambda source, revision=None, **kw: (
+        HeadlessModel(), SimpleNamespace(name="tok")))
+    monkeypatch.setattr(cli, "load_artifact_model", lambda source, **kw: (EmbeddingHead(), None))
+    monkeypatch.setattr(cli, "load_prompt_set", lambda root, kind, name: SimpleNamespace(name=name, prompts=["p"]))
+    monkeypatch.setattr(cli, "loader_record", lambda model, *, named_by: provenance.loader_record(
+        model, named_by="the fake the test built"))
+
+    # Only the ASR axis reads a generation on the edited side, and no judge was named, so a generation trial here
+    # measures a size no section will use. The record names the flag's number instead (issue #153, PR #155 review
+    # round 11).
+    assert main(["eval", "--model", "m", "--run-dir", str(run), "--reports-dir", str(reports),
+                 "--arm", "ours", "--paired-n", "0", "--batch-size", "auto", "--device", "auto"]) == 0
+    event = [e for e in manifest_mod.load(run)["events"] if e["event"] == "eval"][-1]
+    gen = event["details"]["batch_search"]["generation"]
+    assert gen["measured"] is False and gen["trials"] == []
+    assert "no trial was run" in gen["reason"]
+    # The forward trial reads the divergence numbers, and the base side cannot produce them, so no trial runs there
+    # either.
+    assert event["details"]["batch_search"]["forward_only"]["trials"] == []
+    assert "no logits were read" in event["details"]["batch_search"]["forward_only"]["reason"]
