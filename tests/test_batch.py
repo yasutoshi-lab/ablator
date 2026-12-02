@@ -191,9 +191,16 @@ def test_the_trial_is_read_on_the_model_the_run_has_resident(monkeypatch):
         def to(self, device):
             return self
 
+    class FakeDevice:
+        def __init__(self):
+            self.type = "cpu"
+
+        def __str__(self):
+            return "cpu"
+
     class FakeModel:
         def parameters(self):
-            return iter([SimpleNamespace(device="cpu")])
+            return iter([SimpleNamespace(device=FakeDevice())])
 
         def generate(self, **kwargs):
             return FakeTensor(64, (1, 64))
@@ -285,3 +292,65 @@ def test_the_eval_event_records_the_size_the_search_measured(tiny_model_and_toke
     assert plain["batch_search"]["generation"]["measured"] is False
     assert plain["batch_search"]["generation"]["read_from"] == "the flag named 8"
     assert plain["generation_batch_size"] == 8
+
+def test_the_string_zero_is_read_as_the_search_not_a_size_of_zero():
+    # The parser hands `--batch-size` as one string, so `0` arrives as "0". A zero batch runs no items, so it is
+    # not a size the run can use (issue #124, PR #130 review round 1).
+    assert batch._is_auto("0") and batch._is_auto("auto") and batch._is_auto(0)
+    assert not batch._is_auto("8") and not batch._is_auto(8)
+    calls = []
+    record = batch.search(lambda size: calls.append(size) or batch.trial_rate(size, 1.0), kind="generation",
+                          requested="0", limit=4, sample=["a", "b"], seed=0, named_by="the run's own prompts")
+    assert record["measured"] is True
+    assert record["adopted"] == 4 and record["used"] == 4
+
+
+def test_a_trial_that_read_fewer_items_than_the_size_it_named_is_not_a_reading_of_that_size():
+    # The sample has to reach the size the search names. A trial that read 8 items at size 16 measured 8 items,
+    # so the search stops there instead of adopting a size the environment never ran (issue #124, PR #130 review
+    # round 1).
+    def run(size):
+        return {"batch_size_asked": size, "items_the_trial_read": min(size, 8),
+                "tokens": size * 8, "seconds": 1.0, "tokens_per_s": float(size * 8)}
+
+    record = batch.search(run, kind="generation", requested="auto", limit=64, sample=["a"] * 8, seed=0,
+                          named_by="the run's own prompts")
+    assert [t["batch_size"] for t in record["trials"]] == [1, 2, 4, 8, 16]
+    assert record["trials"][-1]["status"] == "not_tested"
+    assert "fewer than the size" in record["trials"][-1]["reason"]
+    assert record["adopted"] == 8
+    assert batch.SEARCH_SAMPLE == batch.MAX_BATCH_SIZE
+
+
+def test_a_run_that_could_not_measure_names_the_number_it_fell_back_to():
+    record = batch.unresolved("auto", "generation", 64, batch.DEFAULT_BATCH_SIZE,
+                              "no model was loaded by this call, so no size was measured")
+    assert record["measured"] is False
+    assert record["adopted"] is None
+    assert record["used"] == batch.DEFAULT_BATCH_SIZE
+    assert record["fell_back_to"] == batch.DEFAULT_BATCH_SIZE
+    # The record cannot call the number a measurement, and it names no trial.
+    assert record["trials"] == [] and "no size was measured" in record["read_from"]
+
+
+def test_the_divergence_generation_is_read_on_the_generation_size(monkeypatch):
+    from ablator.evaluate import divergence
+
+    seen = {}
+
+    def continuations(model, tokenizer, prompt_set, **kwargs):
+        seen["generation"] = kwargs["batch_size"]
+        return [[]]
+
+    def scored(model, tokenizer, prompt_set, gens, **kwargs):
+        seen["forward"] = kwargs.get("device")
+        return 0.0
+
+    monkeypatch.setattr(divergence, "base_greedy_continuations", continuations)
+    monkeypatch.setattr(divergence, "teacher_forced_nll", lambda *a, **k: 0.0)
+    divergence.teacher_forced_divergence(None, None, None, SimpleNamespace(prompts=["a"]),
+                                         max_new_tokens=8, batch_size=32, generation_batch_size=4)
+    # The forward size is not a safe size for a generation: the two are named apart in the call.
+    assert seen["generation"] == 4
+    assert divergence.teacher_forced_divergence(None, None, None, SimpleNamespace(prompts=["a"]),
+                                                max_new_tokens=8, batch_size=32) == 0.0

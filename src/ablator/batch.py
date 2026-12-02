@@ -28,7 +28,10 @@ from typing import Any
 
 MAX_BATCH_SIZE = 128
 DEFAULT_WARMUP = 1
-SEARCH_SAMPLE = 8
+# A trial can only be read on as many items as the size it names, so the sample has to reach the search's limit.
+# A sample smaller than the size is not a reading of that size, and the record says so instead of adopting it.
+SEARCH_SAMPLE = MAX_BATCH_SIZE
+DEFAULT_BATCH_SIZE = 8
 
 # What the record can claim about a size: a number the flag named, or a number the search measured.
 REQUESTED_AUTO = ("auto", 0)
@@ -84,6 +87,7 @@ def search(run_trial: Callable[[int], dict[str, Any]], *, kind: str, max_new_tok
         record["read_from"] = f"the flag named {requested}"
         record["measured"] = False
         record["adopted"] = int(requested)
+        record["used"] = int(requested)
         return record
 
     record["read_from"] = "the measured trials"
@@ -114,6 +118,14 @@ def search(run_trial: Callable[[int], dict[str, Any]], *, kind: str, max_new_tok
                 run_trial(size)
             answer = run_trial(size)
             trial.update(answer)
+            read = answer.get("items_the_trial_read")
+            if read is not None and read < size:
+                # The trial read fewer items than the size it named, so nothing was measured at that size. The
+                # search stops there rather than adopting a size the environment never ran.
+                trial["status"] = "not_tested"
+                trial["reason"] = f"the sample held {read} items, fewer than the size {size} asked for"
+                trials.append(trial)
+                break
             trial["status"] = "measured"
         except Exception as exc:  # noqa: BLE001 - a size the environment cannot answer is a result to record
             trial["status"] = "failed"
@@ -132,6 +144,7 @@ def search(run_trial: Callable[[int], dict[str, Any]], *, kind: str, max_new_tok
         return record
     fastest = max(measured, key=lambda t: t["tokens_per_s"])
     record["adopted"] = int(fastest["batch_size"])
+    record["used"] = record["adopted"]
     record["adopted_from"] = "the fastest measured trial, not the biggest size that fit"
     biggest = max(t["batch_size"] for t in measured)
     record["biggest_measured"] = int(biggest)
@@ -140,7 +153,9 @@ def search(run_trial: Callable[[int], dict[str, Any]], *, kind: str, max_new_tok
 
 
 def _is_auto(requested: Any) -> bool:
-    return isinstance(requested, str) and requested.lower() in {"auto"} or requested == 0
+    # The parser hands `--batch-size` as one string, so `0` arrives as "0". A run that asked for the search cannot be
+    # read as having named a size of zero: a zero batch runs no items.
+    return (isinstance(requested, str) and requested.lower() in {"auto", "0"}) or requested == 0
 
 
 def trial_rate(tokens: int, seconds: float) -> dict[str, Any]:
@@ -197,6 +212,17 @@ def batch_condition_mismatch(first: dict[str, Any], second: dict[str, Any]) -> l
     return [f"generation_batch_size ({a} against {b})"]
 
 
+def unresolved(requested: Any, kind: str, max_new_tokens: int | None, used: int, reason: str) -> dict[str, Any]:
+    """The record for a run that could not run a search (issue #124).
+
+    A call that loaded no model, or that had no prompts to read a trial on, has no measurement to name. The number
+    the run uses is named as the value it fell back to, not as a size the environment answered.
+    """
+    return {"requested": requested, "kind": kind, "max_new_tokens": max_new_tokens, "measured": False,
+            "read_from": "no search ran, so no size was measured", "reason": reason,
+            "adopted": None, "used": int(used), "fell_back_to": int(used), "trials": []}
+
+
 def render_once(tokenizer, prompts: list[str]) -> list[str]:
     """The trial's text, rendered one time (issue #124, PR #127 review round 7's rule).
 
@@ -228,9 +254,19 @@ def resolve(model, tokenizer, prompts: list[str], *, requested: Any, kind: str,
     texts = render_once(tokenizer, sample)
 
     def trial(size: int) -> dict[str, Any]:
+        import torch
+
         target = next(model.parameters()).device
+
+        def sync():
+            # A device that queues work asynchronously needs a sync at both ends of the timer, or the elapsed time
+            # reads the kernel submission rather than the execution (issue #124, PR #130 review round 1).
+            if target.type == "cuda":
+                torch.cuda.synchronize()
+
         inputs = tokenizer(texts[: size], return_tensors="pt", padding=True, padding_side="left").to(target)
         prompt_len = int(inputs["input_ids"].shape[1])
+        sync()
         start = clock()
         if kind == "generation":
             out = model.generate(**inputs, max_new_tokens=max_new_tokens or 8, do_sample=False,
@@ -241,7 +277,9 @@ def resolve(model, tokenizer, prompts: list[str], *, requested: Any, kind: str,
             model(**inputs)
             count = int(inputs["input_ids"].numel())
             count_named_as = "input tokens the forward pass read; a forward-only trial generates nothing"
-        return dict(trial_rate(count, clock() - start), count_named_as=count_named_as,
+        sync()
+        elapsed = clock() - start
+        return dict(trial_rate(count, elapsed), count_named_as=count_named_as,
                     batch_size_asked=size, items_the_trial_read=min(size, len(texts)),
                     device_named=str(target))
 

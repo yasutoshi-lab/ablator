@@ -121,7 +121,7 @@ uv run --no-sync ablator eval --model $MODEL --run-dir $RUN --suite smoke --beni
 #   最も速く測れた size を採用する。収まる最大の size は採用しない。探索は処理の種類ごとに読む。生成 call は batch
 #   分の cache を保持し、forward-only call は 1 pass の activation を保持するので、同じ size は 2 つの path で別の
 #   答を出す。record は kind と budget を分けて名で書く。trial が実際に読んだ item 数と asked した size は別の
-#   number で、record は smaller の側を名で書く。failed size は理由付きで残って打ち切る。size 1 が failed なら run
+#   number で、record は smaller の側を名で書く。failed size は理由付きで残って打ち切る。#   number で、record は smaller の側を名で書く。sample が size に届かない trial は、その size の reading ではない。record はそれを `not_tested` として名で書き、search はそこで止まる。既定の sample は limit に届く。`--batch-size` は parser が string で渡すので `0` は探索の要求として読む。search を走らせられない run は、使う number を fell back to として名で書く。CUDA device は work を queue するので、timer の両端で synchronize してから elapsed を read する。生成 path は生成 size で読む。size 1 が failed なら run
 #   は raise する。OOM の後の後片付けは run が took action として名で書き、memory の reading と呼ばない。cache の
 #   entry を再利用した run は、その数を自分の measurement と呼ばず、測った run の名として書く。retained record に
 #   この call の size を書かない。measure したのは earlier call だ（issue #124）
