@@ -466,3 +466,15 @@ def test_the_harness_command_names_the_backend_the_run_read_through(tmp_path, mo
     assert record["model_backend"] == "vllm" and "max_num_seqs=4" in record["model_args"]
     plain = capability.run_lm_eval("model", tmp_path / "out2")
     assert plain["model_backend"] == "hf" and plain["model_args"] is None
+
+
+def test_a_direct_weights_file_is_not_read_as_a_repository_id(tmp_path):
+    weights = tmp_path / "model.safetensors"
+    weights.write_text("x" * 64, encoding="utf-8")
+    size, source = backend.weights_bytes(weights)
+    assert size == 64
+    assert "the file the caller named" in source
+    # A name that is not a directory and not a weights file is read through the cache, and an empty cache is not
+    # called a size the run read.
+    assert backend.weights_bytes(tmp_path / "not-a-repo") == (None,
+                                                              "no size named (nothing cached for this repository)")

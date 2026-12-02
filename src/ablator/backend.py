@@ -99,8 +99,12 @@ def cache_dir(source: str | Path, revision: str | None = None) -> tuple[Path | N
     revision that cannot be resolved is named as unresolved, and the run does not call a number it did not read.
     """
     path = Path(source)
+    # A single weights file can be named directly, and it is not a repository id, so the cache is not consulted
+    # for it (issue #125, PR #127 review round 4).
     if path.is_dir():
         return path, "the directory the caller named"
+    if path.is_file() and path.suffix == ".safetensors":
+        return path, "the file the caller named"
     env = os.environ.get("HF_HUB_CACHE") or (Path(os.environ.get("HF_HOME", "~/.cache/huggingface")).expanduser() / "hub")
     root = Path(env).expanduser() / f"models--{str(source).replace('/', '--')}"
     if not root.is_dir():
@@ -149,9 +153,8 @@ def weights_bytes(source: str | Path, revision: str | None = None) -> tuple[int 
         if shards:
             return sum(f.stat().st_size for f in shards), (
                 f"measured from the files on disk, read through {resolved_from}")
-    single = path.suffix == ".safetensors" and path.is_file()
-    if single:
-        return path.stat().st_size, "measured from the file on disk"
+    if path.suffix == ".safetensors" and path.is_file():
+        return path.stat().st_size, f"measured from the file on disk, read through {resolved_from}"
     config = path / "config.json" if path.is_dir() else None
     if config is not None and config.is_file():
         params = (json_loads(config) or {}).get("num_parameters") or estimate_params(json_loads(config) or {})
