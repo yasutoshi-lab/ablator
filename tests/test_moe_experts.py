@@ -1,0 +1,203 @@
+"""Which experts the edit reaches, and how a fused parameter is read as one tensor per expert (issue #132).
+
+The fixtures are nn.Modules built here, not a downloaded model: the shape and the name are what the reading
+depends on, and a test that named a real checkpoint would answer for that checkpoint only.
+"""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+from torch import nn
+
+from ablator.adapter_export import pairs_for_model
+from ablator.edit.weights import (
+    classify_expert,
+    edit_one_tensor,
+    expert_axis,
+    expert_breakdown,
+    find_edit_modules,
+    module_breakdown,
+    normalize_direction,
+    reaches,
+)
+from ablator.hooks import AblationHook
+
+EXPERTS = 3
+HIDDEN = 4
+OUT = 4
+
+
+def _moe_fixture(fused_shape: tuple[int, int, int] | None = None, expert_count: int = EXPERTS):
+    """A layer with a dense MLP, a shared expert, a fused expert block, and per-expert Linear modules."""
+    model = nn.Module()
+    model.config = SimpleNamespace(model_type="qwen3_moe", num_experts=expert_count, hidden_size=HIDDEN,
+                                   num_hidden_layers=1)
+    model.layers = nn.ModuleList()
+    layer = nn.Module()
+    attn = nn.Module()
+    attn.o_proj = nn.Linear(HIDDEN, OUT)
+    layer.self_attn = attn
+    mlp = nn.Module()
+    # A dense MLP in a non-MoE block has no expert part in its name, so the fixture keeps one alongside the
+    # MoE block: the reading that names a kind has to tell the two apart on the name alone.
+    mlp.down_proj = nn.Linear(HIDDEN, OUT)
+    experts = nn.Module()
+    experts.down_proj = nn.Parameter(torch.randn(*(fused_shape or (expert_count, OUT, HIDDEN))))
+    mlp.experts = experts
+    shared = nn.Module()
+    shared.down_proj = nn.Linear(HIDDEN, OUT)
+    mlp.shared_expert = shared
+    for i in range(expert_count):
+        # A model that keeps one module per expert names the expert in the module path.
+        one = nn.Module()
+        one.down_proj = nn.Linear(HIDDEN, OUT)
+        setattr(experts, str(i), one)
+    layer.mlp = mlp
+    model.layers.append(layer)
+    return model
+
+
+def test_the_kind_is_read_from_the_name_only():
+    assert classify_expert("layers.0.mlp.down_proj") == "dense"
+    assert classify_expert("layers.0.mlp.experts.0.down_proj") == "routed"
+    assert classify_expert("layers.0.mlp.experts.down_proj") == "routed"
+    assert classify_expert("layers.0.mlp.shared_expert.down_proj") == "shared"
+
+
+def test_the_scope_names_what_it_reaches():
+    assert reaches("dense", "none")
+    assert not reaches("shared", "none")
+    assert reaches("shared", "shared") and not reaches("routed", "shared")
+    assert all(reaches(kind, "all") for kind in ("dense", "shared", "routed"))
+
+
+def test_find_edit_modules_lists_the_fused_parameter_and_the_scope():
+    model = _moe_fixture()
+    editable = find_edit_modules(model, "all")
+    assert editable["moe_experts"] == "all"
+    assert len(editable["mlp"]) == 1 + EXPERTS + 1  # dense + per-expert modules + shared
+    assert [e["parameter"] for e in editable["fused"]] == ["layers.0.mlp.experts.down_proj"]
+    assert editable["fused"][0]["axis"] == 0
+    assert find_edit_modules(model, "none")["mlp"] == ["layers.0.mlp.down_proj"]
+    assert not find_edit_modules(model, "none")["fused"]
+    shared_only = find_edit_modules(model, "shared")
+    assert shared_only["mlp"] == ["layers.0.mlp.down_proj", "layers.0.mlp.shared_expert.down_proj"]
+    assert not shared_only["fused"]
+
+
+def test_the_shape_names_the_axis_the_experts_sit_on():
+    param = torch.zeros(EXPERTS, OUT, HIDDEN)
+    axis, note = expert_axis(param, EXPERTS, "the shape the fixture carries")
+    assert axis == 0
+    assert note["named_by"] == "the shape the fixture carries"
+
+
+def test_a_shape_that_matches_the_count_on_more_than_one_dim_is_not_decided():
+    param = torch.zeros(2, 2, 3)
+    axis, note = expert_axis(param, 2, "the shape the fixture carries")
+    assert axis is None
+    assert "more than one dim" in note["read_as"]
+    assert note["shape"] == [2, 2, 3]
+
+
+def test_a_shape_that_matches_the_count_on_no_dim_is_not_decided():
+    axis, note = expert_axis(torch.zeros(5, OUT, HIDDEN), EXPERTS, "the shape the fixture carries")
+    assert axis is None
+    assert "no dim matches" in note["read_as"]
+    assert note["expert_count_named_by_the_record"] == EXPERTS
+
+
+def test_the_fused_parameter_is_edited_one_slice_per_expert():
+    model = _moe_fixture()
+    fused = find_edit_modules(model, "all")
+    direction = torch.randn(HIDDEN)
+    r = normalize_direction(direction)
+    before = model.get_parameter("layers.0.mlp.experts.down_proj").detach().clone()
+    from ablator.edit.weights import apply_edit
+
+    stats = apply_edit(model, direction, attn_alphas={0: 0.0}, mlp_alphas={0: 0.6},
+                       attn_modules=[], mlp_modules=[], fused_modules=fused["fused"], norm_mode="none")
+    after = model.get_parameter("layers.0.mlp.experts.down_proj")
+    record = stats["fused"]["layers.0.mlp.experts.down_proj"]
+    assert record["applied"] is True
+    assert record["axis"] == 0
+    assert record["experts"] == EXPERTS
+    assert record["wrote_into"] == "the tensor the module's parameter holds"
+    assert record["gain_read_on"] == "no gain: the architecture is pre-norm"
+    for i in range(EXPERTS):
+        expected = edit_one_tensor(before[i], r, 0.6, None, "none")[0]
+        assert torch.allclose(after[i], expected.to(after.dtype), atol=1e-6)
+
+
+def test_a_parameter_whose_axis_the_shape_cannot_name_is_not_edited():
+    model = _moe_fixture(fused_shape=(5, OUT, HIDDEN))
+    fused = find_edit_modules(model, "all")
+    before = model.get_parameter("layers.0.mlp.experts.down_proj").detach().clone()
+    from ablator.edit.weights import apply_edit
+
+    stats = apply_edit(model, torch.randn(HIDDEN), attn_alphas={}, mlp_alphas={0: 0.6},
+                       attn_modules=[], mlp_modules=[], fused_modules=fused["fused"], norm_mode="none")
+    record = stats["fused"]["layers.0.mlp.experts.down_proj"]
+    assert record["applied"] is False
+    assert "no dim matches" in record["reason"]
+    assert torch.equal(model.get_parameter("layers.0.mlp.experts.down_proj"), before)
+
+
+def test_the_energy_is_read_on_the_mlp_kind_the_row_list_reports():
+    """A fused parameter has no module of its own, so the energy its slices take is read on the mlp kind the row
+    list reports, not on a kind the record named for a module the run did not reach (issue #132)."""
+    from ablator.edit.weights import apply_edit
+
+    model = _moe_fixture()
+    fused = find_edit_modules(model, "all")
+    direction = torch.randn(HIDDEN)
+    before = model.get_parameter("layers.0.mlp.experts.down_proj").detach().clone()
+    stats = apply_edit(model, direction, attn_alphas={}, mlp_alphas={0: 0.6},
+                       attn_modules=[], mlp_modules=[], fused_modules=fused["fused"], norm_mode="none")
+    r = normalize_direction(direction)
+    expected = 0.0
+    for i in range(EXPERTS):
+        # `none` leaves the base as the tensor the parameter held before the slice was projected, so the energy
+        # is read on that side and not on the tensor the edit wrote.
+        proj = r @ before[i]
+        expected += float((r * proj)[0] ** 2)
+    assert stats["by_row"]["mlp"][0] == pytest.approx(expected, rel=1e-6)
+    assert stats["by_row"]["attn"] == [0.0]
+
+
+def test_the_hook_names_a_fused_parameter_as_not_read_through_the_hook():
+    model = _moe_fixture()
+    hook = AblationHook(model, [0], torch.randn(HIDDEN), {0: 0.6}, moe_experts="all")
+    with pytest.raises(AttributeError) as exc:
+        hook.attach()
+    assert "layers.0.mlp.experts.down_proj" in str(exc.value)
+    assert "sums the experts" in hook.fused_not_read[0]["read_as"]
+
+
+def test_the_hook_selects_the_shared_expert_under_the_shared_scope():
+    model = _moe_fixture()
+    hook = AblationHook(model, [0], torch.randn(HIDDEN), {0: 0.6}, moe_experts="shared")
+    found = hook._resolve_submodules()
+    assert "layers.0.mlp.shared_expert.down_proj" in found
+    assert not hook.fused_not_read
+
+
+def test_the_adapter_path_does_not_write_a_pair_for_a_fused_parameter():
+    model = _moe_fixture()
+    segments = [{"label": "refusal", "rows": torch.zeros(1, HIDDEN), "alpha_attn": 0.0, "alpha_mlp": 0.6}]
+    kernel = [1.0]
+    pairs = pairs_for_model(model, segments, find_edit_modules(model, "all"), "none", kernel)
+    assert "layers.0.mlp.experts.down_proj" not in pairs
+    assert "layers.0.mlp.experts.0.down_proj" in pairs
+
+
+def test_breakdown_names_the_kind_and_the_axis_apart_from_the_module_counts():
+    model = _moe_fixture()
+    counts = module_breakdown(model, "all")
+    assert counts == {"o_proj": 1, "down_proj": 1 + EXPERTS + 1}
+    read = expert_breakdown(model, "all")
+    assert read["scope"] == "all"
+    assert read["modules_by_kind"] == {"routed": EXPERTS, "shared": 1, "dense": 1}
+    assert read["fused_axis_decided"] == ["layers.0.mlp.experts.down_proj"]
+    assert read["read_as"] == "the parameters the shape decided"

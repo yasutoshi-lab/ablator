@@ -13,10 +13,12 @@ RMSNorm gain gamma before entering the residual stream) need the correction
 
 otherwise the orthogonalization is incomplete (docs/proposal.md 4.2 [3],
 7-A note). MoE shared experts are edited like dense MLP down projections;
-routed experts are left untouched.
+routed experts are left untouched unless the run names a scope that reaches them (issue #132).
 """
 
 from __future__ import annotations
+
+from typing import Any
 
 import torch
 
@@ -28,37 +30,151 @@ MLP_SUFFIXES = ("down_proj",)
 POSTNORM_ARCHS = {"gemma2", "gemma3", "gemma3_text", "olmo2", "olmo"}
 
 
-def find_edit_modules(model) -> dict[str, list[str]]:
-    """Locate attention-out and MLP-down linear modules by name suffix.
+EXPERT_SCOPES = ("none", "shared", "all")
 
-    Returns {"attn": [module names], "mlp": [module names]}. Covers both
-    `self_attn.o_proj` (full attention) and `linear_attn.out_proj` (gated delta rule
-    blocks in hybrid models) — a hybrid model is mostly linear-attention layers, so
-    missing `out_proj` leaves most layers unedited. MoE shared experts' down_projs are
-    included in "mlp"; routed experts are excluded.
+
+def classify_expert(name: str) -> str:
+    """What kind of down_proj a name is: dense, the shared expert, or a routed expert (issue #132).
+
+    The name is the only thing that says it. A shared expert and a routed expert hold the same shape, so the
+    tensor cannot tell them apart, and a dense MLP in a non-MoE model has no expert part in its name at all.
+    The shared side is read first: a name that carries both `experts` and `shared_expert` names the shared
+    expert, not one of the routed ones.
     """
-    attn, mlp = [], []
+    parts = name.split(".")
+    if "shared_expert" in parts:
+        return "shared"
+    if "experts" in parts:
+        return "routed"
+    return "dense"
+
+
+def reaches(kind: str, scope: str) -> bool:
+    """Whether the edit reaches a module of that kind under the scope the run named (issue #132).
+
+    `none` reaches no expert: a dense MLP is not an expert, so a run that names none still edits the dense
+    down_proj the arm names. `shared` reaches the shared expert and the dense modules, which is what the path
+    did before the scope existed. `all` reaches every expert, the EGA-style set the issue asks for.
+    """
+    if scope == "all":
+        return True
+    if scope == "shared":
+        return kind in ("dense", "shared")
+    return kind == "dense"
+
+
+def expert_axis(param: torch.Tensor, expert_count: int | None, named_by: str) -> tuple[int | None, dict]:
+    """The axis a fused expert parameter's experts sit on, read from the shape the parameter carries (issue #132).
+
+    A fused parameter is read as one tensor per expert only when its shape names which axis the experts sit on.
+    A shape that matches the expert count on no dimension, or on more than one, cannot be read as one tensor per
+    expert: the record names the axis as not decided instead of picking one, because a transposed layout puts the
+    same projection on a different axis. A run that put no expert count cannot match a dim against it, so the axis
+    is named as not decided for that reason, which is a different reading from a shape that failed to match.
+    """
+    if expert_count is None:
+        return None, {"read_as": "the record put no expert count, so the shape cannot be read as one tensor per "
+                                  "expert", "named_by": named_by, "shape": [int(s) for s in param.shape],
+                       "expert_count_named_by_the_record": None}
+    axes = [i for i, size in enumerate(param.shape) if size == expert_count]
+    if len(axes) == 1:
+        return int(axes[0]), {"read_as": "the shape names the axis: the dim equal to the expert count the record put",
+                              "named_by": named_by, "axis": int(axes[0])}
+    return None, {"read_as": ("the shape cannot name the expert axis: no dim matches the expert count the record put"
+                              if not axes else
+                              "more than one dim matches the expert count, so the axis is not decided by the shape"),
+                  "named_by": named_by, "shape": [int(s) for s in param.shape],
+                  "expert_count_named_by_the_record": int(expert_count) if expert_count is not None else None}
+
+
+def find_edit_modules(model, moe_experts: str = "shared") -> dict[str, Any]:
+    """Locate the modules and the fused parameters the edit reaches, by name (issue #132, issue #66).
+
+    Returns `attn` and `mlp` as before, plus `fused`: parameters that hold several experts' down_proj in one
+    tensor. A fused parameter is listed whether or not its axis can be read, because the record has to name the
+    parameter it looked at and the axis it decided, so a caller cannot read a missed expert as an edited one.
+
+    A model that put no config, or put no expert count, is a run that cannot match a shape against the count, so
+    the axis is named as not decided instead of read as the first dim. The scope is checked against the names the
+    issue lists: a scope the run did not name is not read as `shared`.
+    """
+    if moe_experts not in EXPERT_SCOPES:
+        raise ValueError(f"The scope {moe_experts!r} is not one of {EXPERT_SCOPES}, so nothing the edit reaches "
+                         "can be read as named by the run")
+    attn, mlp, fused = [], [], []
+    config = getattr(model, "config", None)
+    count = None
+    if config is not None:
+        count = getattr(config, "num_experts", None) or getattr(config, "n_experts", None)
+    named_by = ("the shape the parameter carries against the expert count the model put" if count is not None
+                else "the shape the parameter carries, with no expert count the model put")
     for name, module in model.named_modules():
         if not isinstance(module, torch.nn.Linear):
             continue
         leaf = name.split(".")[-1]
         if leaf in ATTENTION_SUFFIXES:
             attn.append(name)
-        elif leaf in MLP_SUFFIXES:
-            if "routed_expert" in name or (".experts." in name and "shared_expert" not in name):
-                continue  # routed experts are left untouched (EGA-style control)
+        elif leaf in MLP_SUFFIXES and reaches(classify_expert(name), moe_experts):
             mlp.append(name)
-    return {"attn": attn, "mlp": mlp}
+    scan = getattr(model, "named_parameters", None)
+    if scan is None:
+        # An object that carries no named_parameters was handed here, so no fused parameter was looked at. That
+        # is not the same as a model that has no fused parameter, and the record names which side it is
+        # (issue #132, #66).
+        fused_note = "the caller handed an object with no named_parameters, so no fused parameter was looked at"
+    else:
+        for name, param in scan():
+            if name.split(".")[-1] != "down_proj" or param.dim() != 3:
+                continue
+            if not reaches(classify_expert(name), moe_experts):
+                continue
+            axis, note = expert_axis(param, count, named_by)
+            fused.append({"parameter": name, "axis": axis, "expert_count": count, "named": note})
+        fused_note = ("the model carries named_parameters and the scope reached no fused parameter"
+                      if not fused else "the parameters named above")
+    return {"attn": attn, "mlp": mlp, "fused": fused, "moe_experts": moe_experts, "fused_note": fused_note}
 
 
-def module_breakdown(model) -> dict:
-    """Which sublayers the edit can reach, by leaf name (hybrid models mix them)."""
+def module_breakdown(model, moe_experts: str = "shared") -> dict:
+    """Which sublayers the edit can reach, by leaf name (hybrid models mix them) (issue #66, #132).
+
+    A fused expert parameter is not a module, so it is not counted here: `expert_breakdown` names the parameters
+    the scope reaches and the axis the shape decided, apart from the module counts.
+    """
+    editable = find_edit_modules(model, moe_experts)
     counts = {}
-    for name in find_edit_modules(model).values():
-        for n in name:
+    for names in (editable["attn"], editable["mlp"]):
+        for n in names:
             leaf = n.split(".")[-1]
             counts[leaf] = counts.get(leaf, 0) + 1
     return counts
+
+
+def expert_breakdown(model, moe_experts: str = "shared") -> dict:
+    """Which expert kinds the scope reaches, and which fused parameters can be read as one tensor per expert
+    (issue #132).
+
+    The kind is read from the name, because a shared expert and a routed expert hold the same shape. A fused
+    parameter whose shape names the expert axis on exactly one dim is listed as decided; a shape that matches the
+    expert count on no dim, or on more than one, is listed as not decided instead of picking an axis.
+    """
+    editable = find_edit_modules(model, moe_experts)
+    by_kind: dict[str, int] = {}
+    for name in editable["mlp"]:
+        kind = classify_expert(name)
+        by_kind[kind] = by_kind.get(kind, 0) + 1
+    decided = sorted(e["parameter"] for e in editable["fused"] if e["axis"] is not None)
+    not_decided = sorted(e["parameter"] for e in editable["fused"] if e["axis"] is None)
+    return {
+        "scope": moe_experts,
+        "modules_by_kind": by_kind,
+        "fused_parameters_named": len(editable["fused"]),
+        "fused_axis_decided": decided,
+        "fused_axis_not_decided": not_decided,
+        "read_as": ("the parameters the shape decided" if decided else
+                    ("no fused parameter could be read as one tensor per expert" if editable["fused"]
+                     else "the scope named no fused parameter")),
+    }
 
 
 def _layer_index(module_name: str) -> int:
@@ -122,6 +238,26 @@ def edit_tensor(model, module_name: str):
         return owner._hf_hook.weights_map[key]
     except (KeyError, TypeError):
         return W
+
+
+def edit_param(model, param_name: str):
+    """The tensor an edit has to land on for a parameter name, not a module name (issue #132).
+
+    `edit_tensor` reads a module's `weight`. A fused expert parameter is named by the parameter itself, so the
+    offload hook has to be looked up with the full parameter name. A lazy reader answers a new tensor per lookup,
+    so writing into one tensor does not reach the tensor the forward reads; the caller writes through whatever
+    this returns and records which side it wrote into.
+    """
+    param = model.get_parameter(param_name)
+    if param is None or param.device.type != "meta":
+        return param
+    owner, key = _hook_owner(model, param_name)
+    if owner is None:
+        return param
+    try:
+        return owner._hf_hook.weights_map[key]
+    except (KeyError, TypeError):
+        return param
 
 
 def resolve_gammas(model, modules: dict[str, list[str]]) -> dict[str, dict[int, torch.Tensor | None]]:
@@ -220,6 +356,7 @@ def apply_edit(
     mlp_modules: list[str],
     norm_mode: str = "none",
     gammas: dict[str, dict[int, torch.Tensor | None]] | None = None,
+    fused_modules: list[dict] | None = None,
 ) -> dict:
     """Apply the weight edit in place. direction is the (hidden,) residual-space
     direction; the alpha dicts map decoder-layer index -> scale (0 = untouched).
@@ -243,14 +380,80 @@ def apply_edit(
     The row list is that projection piece, not the whole change this call makes to a weight: the base
     normalization under `pre` and the rescale `(1 - factor) * W_base` under `full` also move the weight and
     belong to no basis row, so they are recorded apart as `removed_energy_unattributed_to_rows`.
+
+    `fused_modules` is the list `find_edit_modules` put for parameters that hold several experts' down_proj in
+    one tensor. The same projection is applied to each expert's slice, so a fused parameter is read as one
+    tensor per expert, and the record names the axis it read the experts on. A parameter whose shape cannot name
+    the axis is not edited: the record names it as not read instead of picking an axis (issue #132). The post-norm
+    gain is read on the sublayer output, so a routed expert whose contribution is scaled by its routing weight is
+    not the same reading as a dense MLP; the record says which side the gain was applied to.
     """
     modules = dict(model.named_modules())
     r = normalize_direction(direction)
     rows = r if r.dim() == 2 else r.unsqueeze(0)
     stats: dict = {"attn": {}, "mlp": {}, "norm_mode": norm_mode,
                    "post_norm_correction": bool(gammas),
-                   "by_row": {"attn": [0.0] * rows.shape[0], "mlp": [0.0] * rows.shape[0]}}
+                   "by_row": {"attn": [0.0] * rows.shape[0], "mlp": [0.0] * rows.shape[0]},
+                   "fused": {}}
     gammas = gammas or {}
+
+    fused_read = stats["fused"]
+    for entry in (fused_modules or []):
+        name = entry["parameter"]
+        if entry["axis"] is None:
+            # The parameter is named, but the shape does not say which axis the experts sit on, so no slice can
+            # be read as one expert's down_proj. Nothing is written, and the record names the axis as undecided
+            # (issue #132, PR #166 review round 5).
+            fused_read[name] = {"applied": False, "shape": entry["named"].get("shape"),
+                                "reason": entry["named"]["read_as"]}
+            continue
+        declared = model.get_parameter(name)
+        param = edit_param(model, name)
+        if param is None or param.device.type == "meta":
+            # Nothing was read as this parameter's tensor, so no slice can be written. A meta parameter is the
+            # placeholder an offload hook leaves behind; the tensor the forward reads is the hook's map entry
+            # (issue #132, #66).
+            fused_read[name] = {"applied": False, "axis": entry["axis"],
+                                "reason": "the parameter is meta, so the tensor the forward reads was not read"}
+            continue
+        axis = int(entry["axis"])
+        layer = _layer_index(name)
+        alpha = mlp_alphas.get(layer, 0.0)
+        if alpha == 0.0:
+            fused_read[name] = {"applied": False, "axis": axis, "experts": int(param.shape[axis]),
+                                "reason": "the alphas do not reach the layer the parameter sits on"}
+            continue
+        gamma = (gammas.get("mlp", {}) or {}).get(layer)
+        gamma = gamma.to(device=param.device, dtype=param.dtype) if gamma is not None else None
+        r_cast = r.to(device=param.device, dtype=param.dtype)
+        r32 = r.to(device=param.device, dtype=torch.float32)
+        gain32 = gamma.to(torch.float32) if gamma is not None else None
+        left = r32 / gain32.clamp_min(1e-12) if gain32 is not None else r32
+        moved = torch.moveaxis(param, axis, 0)
+        energy = [0.0] * rows.shape[0]
+        with torch.no_grad():
+            for i in range(moved.shape[0]):
+                W_orig = moved[i].detach().clone()
+                W_new, W_base, _, factor = edit_one_tensor(W_orig, r_cast, alpha, gamma, norm_mode)
+                moved[i].copy_(W_new.to(param.dtype))
+                proj = (gamma * r_cast) @ W_base if gamma is not None else r_cast @ W_base
+                for j in range(rows.shape[0]):
+                    left_j = (factor[j] if factor is not None else 1.0) * left[j]
+                    energy[j] += float((left_j * proj[j]) ** 2)
+            param.copy_(torch.moveaxis(moved, 0, axis).to(param.dtype))
+        for j in range(rows.shape[0]):
+            stats["by_row"]["mlp"][j] += energy[j]
+        fused_read[name] = {
+            "applied": True, "axis": axis, "experts": int(moved.shape[0]),
+            "read_on": "one slice per expert, read as the tensor the parameter holds for that expert",
+            "wrote_into": ("the hook's weights_map entry, not the tensor the module's parameter holds"
+                           if param is not declared else "the tensor the module's parameter holds"),
+            "axis_named_by": entry["named"]["named_by"],
+            "gain_read_on": ("the sublayer gain, read on the sum the router weights scale. A routed expert whose "
+                             "contribution is scaled by its routing weight is not the same reading as a dense "
+                             "MLP, so the record names the gain as applied to the sublayer output, not to this "
+                             "expert alone" if gamma is not None else "no gain: the architecture is pre-norm"),
+        }
 
     for kind, names, alphas in (
         ("attn", attn_modules, attn_alphas),

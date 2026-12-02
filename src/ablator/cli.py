@@ -37,7 +37,7 @@ from .shard_export import export_by_shard
 from .data import PromptSet, filter_refused, load_prompt_set, sample, split_contrast_and_eval
 from .edit.kernel import kernel_weights, kernel_weights as make_kernel
 from .edit.search import StrengthSearch, apply_final_edit
-from .edit.weights import find_edit_modules, module_breakdown
+from .edit.weights import EXPERT_SCOPES, expert_breakdown, find_edit_modules, module_breakdown
 from .evaluate.degenerate import degenerate_stats
 from .evaluate.divergence import first_token_kl, teacher_forced_divergence
 from .evaluate.noise import decision_floor, seed_record
@@ -899,6 +899,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
             multi_start=args.multi_start,
             search_sampler=args.search_sampler, tpe_trials=args.tpe_trials, tpe_seed=args.seed,
             norm_mode=args.norm_mode,
+            # The trials have to reach the same tensors the final edit and the record name, so the scope is passed
+            # once here instead of being resolved per call (issue #132).
+            moe_experts=args.moe_experts,
             max_new_tokens=args.max_new_tokens, batch_size=gen_record["used"],
             # The breakdown and the pairing the record needs (issue #44).
             component_energy=component_energy, decided_k=decided_k, rank_rule=rule,
@@ -961,7 +964,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
             stable_block["stage"] = "refusal stage"
         stage1_stats = apply_final_edit(
             model, direction[:refusal_rows], result["alpha_attn"], result["alpha_mlp"], kernel,
-            find_edit_modules(model), norm_mode=args.norm_mode,
+            find_edit_modules(model, args.moe_experts), norm_mode=args.norm_mode,
         )
         stages = [{"role": "refusal", "rows": [0, refusal_rows],
                    "alpha_attn": result["alpha_attn"], "alpha_mlp": result["alpha_mlp"],
@@ -981,7 +984,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
             return _no_choice(result2)
         stage2_stats = apply_final_edit(
             model, direction[defl_row:defl_row + 1], result2["alpha_attn"], result2["alpha_mlp"],
-            kernel, find_edit_modules(model), norm_mode=args.norm_mode,
+            kernel, find_edit_modules(model, args.moe_experts), norm_mode=args.norm_mode,
         )
         stages.append({"role": "deflection", "rows": [defl_row, defl_row + 1],
                        "alpha_attn": result2["alpha_attn"], "alpha_mlp": result2["alpha_mlp"],
@@ -1039,7 +1042,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
     if not use_split:
         edit_stats = apply_final_edit(
             model, edit_direction, result["alpha_attn"], result["alpha_mlp"], kernel,
-            find_edit_modules(model), norm_mode=args.norm_mode,
+            find_edit_modules(model, args.moe_experts), norm_mode=args.norm_mode,
         )
 
     scorer_block = _scorer_block(result)
@@ -1141,7 +1144,12 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "post_norm_correction": bool(edit_stats.get("post_norm_correction")),
         # Hybrid models mix full-attention and linear-attention blocks; which leaf
         # names the edit reaches is part of the result, not an implementation detail.
-        "modules_reached": module_breakdown(model),
+        "modules_reached": module_breakdown(model, args.moe_experts),
+        # The scope the run named, the expert kind each reached module is, and the fused parameters whose shape
+        # named the expert axis. A fused parameter that the shape could not name is recorded as not read, so a
+        # later call cannot read an unedited parameter as an edited expert (issue #132).
+        "moe_experts": args.moe_experts,
+        "expert_breakdown": expert_breakdown(model, args.moe_experts),
     })
     # The event is the per-call record. `update()` writes the `edit` block at a fixed key, so
     # a second edit in the same run dir replaces the first one's block and its gate values
@@ -1503,12 +1511,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 for st in stages:
                     seg = direction[st["rows"][0]: st["rows"][1]]
                     _afe(edited_model, seg, st["alpha_attn"], st["alpha_mlp"], kernel,
-                         find_edit_modules(edited_model), norm_mode=edit_cfg.get("norm_mode", "none"))
+                         find_edit_modules(edited_model, edit_cfg.get("moe_experts", "shared")), norm_mode=edit_cfg.get("norm_mode", "none"))
             else:
                 if direction.dim() == 2:
                     direction = direction[: edit_cfg.get("rank", direction.shape[0])]
                 _afe(edited_model, direction, edit_cfg["alpha_attn"], edit_cfg["alpha_mlp"], kernel,
-                     find_edit_modules(edited_model), norm_mode=edit_cfg.get("norm_mode", "none"))
+                     find_edit_modules(edited_model, edit_cfg.get("moe_experts", "shared")), norm_mode=edit_cfg.get("norm_mode", "none"))
             del tokenizer_e
     else:
         base_model = edited_model = tokenizer = None
@@ -2312,8 +2320,13 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
     attn_alphas = {i: float(k) * float(edit_cfg.get("alpha_attn") or 0.0) for i, k in enumerate(kernel)}
     mlp_alphas = {i: float(k) * float(edit_cfg.get("alpha_mlp") or 0.0) for i, k in enumerate(kernel)}
 
+    # The export follows the scope the record named. A run that named `all` reaches the routed experts, and the
+    # expert count the shard path can match a shape against is the one this call read from config.json, not the
+    # one the run put in its own record (issue #132).
     info = export_by_shard(base, out, direction, attn_alphas, mlp_alphas,
-                           edit_cfg.get("norm_mode", "none"), model_type)
+                           edit_cfg.get("norm_mode", "none"), model_type,
+                           edit_cfg.get("moe_experts", "shared"),
+                           int(config.get("num_experts") or 0) or None)
     if not info.get("streamed"):
         manifest_mod.append_event(run_dir, manifest, "export", status="error", arm=arm, path=str(out),
                                   method="shard by shard", loaded_by_this_call=False, reason=info["reason"])
@@ -2379,7 +2392,7 @@ def export_as_adapter(args: argparse.Namespace, run_dir: Path, manifest: dict) -
         picked = direction if direction.dim() == 1 else direction[:rows_used]
         segments = [{"label": f"rows 0-{rows_used}", "rows": picked,
                      "alpha_attn": edit_cfg["alpha_attn"], "alpha_mlp": edit_cfg["alpha_mlp"]}]
-    pairs = pairs_for_model(model, segments, find_edit_modules(model), edit_cfg.get("norm_mode", "none"), kernel)
+    pairs = pairs_for_model(model, segments, find_edit_modules(model, edit_cfg.get("moe_experts", "shared")), edit_cfg.get("norm_mode", "none"), kernel)
     record = write_adapter(pairs, out, loaded, {"peft_type": "LORA", "task_type": "CausalLM"})
 
     if record["refused"]:
@@ -2439,7 +2452,7 @@ def cmd_export(args: argparse.Namespace) -> int:
         num_layers = model.config.num_hidden_layers
         kernel = torch.tensor(kernel_weights(num_layers, edit_cfg.get("kernel", {})), dtype=torch.float32)
         _afe(model, direction, edit_cfg["alpha_attn"], edit_cfg["alpha_mlp"], kernel,
-             find_edit_modules(model), norm_mode=edit_cfg.get("norm_mode", "none"))
+             find_edit_modules(model, edit_cfg.get("moe_experts", "shared")), norm_mode=edit_cfg.get("norm_mode", "none"))
         # The export applies the whole stored direction in one pass, so it does not reproduce an edit that ran on
         # a narrower rank or on a slice of the basis. An artifact written that way is not the weights the report's
         # edit describes (issue #70, PR #95 review round 4).
@@ -3480,6 +3493,13 @@ def build_parser() -> argparse.ArgumentParser:
                         "become the tie-break (issue #10); without it the energy is recorded per "
                         "trial but the choice stays on the point-estimate rule")
     p.add_argument("--norm-mode", choices=["none", "pre", "full"], default="none")
+    p.add_argument("--moe-experts", choices=list(EXPERT_SCOPES), default="shared",
+                   help="which experts the edit reaches. `none` reaches no expert, so the dense MLP the arm names "
+                        "is still edited and nothing on the expert side is. `shared` reaches the shared expert, "
+                        "which is what the path did before the scope existed. `all` reaches every routed expert, "
+                        "the EGA-style set. A fused parameter is read as one tensor per expert only when its shape "
+                        "names which axis the experts sit on; a shape that cannot name the axis is recorded as not "
+                        "read instead of picked (issue #132).")
     p.add_argument("--kernel-position", type=float, default=0.6)
     p.add_argument("--kernel-half-width", type=float, default=0.4)
     p.add_argument("--max-new-tokens", type=int, default=48)

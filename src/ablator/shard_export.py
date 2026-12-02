@@ -29,8 +29,11 @@ from .edit.weights import (
     MLP_SUFFIXES,
     POSTNORM_ARCHS,
     _layer_index,
+    classify_expert,
     edit_one_tensor,
+    expert_axis,
     normalize_direction,
+    reaches,
 )
 
 WEIGHT_SUFFIXES = (".safetensors", ".bin")
@@ -69,9 +72,11 @@ def shard_map(artifact: Path) -> tuple[dict[str, str], str | None, list[str]]:
     return mapping, index, sorted({s for s in mapping.values() if s.endswith(".bin")})
 
 
-def kind_of(tensor_name: str) -> str | None:
-    """Which side of the edit a tensor belongs to. Routed experts are left untouched (issue #151).
+def kind_of(tensor_name: str, moe_experts: str = "shared") -> str | None:
+    """Which side of the edit a tensor belongs to, read on the scope the record named (issue #151, #132).
 
+    The scope `shared` leaves routed experts untouched, which is what the path did before the scope existed; the
+    record that names `all` reaches them, so a tensor the run named as reached is not written as untouched.
     A checkpoint names a tensor as `<module>.weight`, so the module's leaf is the part before it. Reading the last
     part would call every tensor a weight and name no target at all.
     """
@@ -79,9 +84,7 @@ def kind_of(tensor_name: str) -> str | None:
     leaf = parts[-2] if parts[-1] == "weight" else parts[-1]
     if leaf in ATTENTION_SUFFIXES:
         return "attn"
-    if leaf in MLP_SUFFIXES:
-        if "routed_expert" in tensor_name or (".experts." in tensor_name and "shared_expert" not in tensor_name):
-            return None
+    if leaf in MLP_SUFFIXES and reaches(classify_expert(tensor_name), moe_experts):
         return "mlp"
     return None
 
@@ -116,7 +119,8 @@ def stored_dtypes(artifact: Path, shard: str) -> dict[str, str]:
 
 def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                     attn_alphas: dict[int, float], mlp_alphas: dict[int, float],
-                    norm_mode: str, model_type: str) -> dict[str, Any]:
+                    norm_mode: str, model_type: str, moe_experts: str = "shared",
+                    expert_count: int | None = None) -> dict[str, Any]:
     """Write the edited weights one shard at a time and name what the run read from where (issue #151).
 
     A shard is read, edited and released one at a time. Only the gain vectors a later shard needs stay held,
@@ -136,7 +140,7 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
 
     out.mkdir(parents=True, exist_ok=True)
     rows = normalize_direction(direction)
-    targets = {name: kind_of(name) for name in mapping if kind_of(name)}
+    targets = {name: kind_of(name, moe_experts) for name in mapping if kind_of(name, moe_experts)}
     post_norm = model_type in POSTNORM_ARCHS
     gains = {name: gain_name(name, set(mapping), targets[name]) for name in targets} if post_norm else {}
 
@@ -162,6 +166,8 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
     read_shards: list[str] = []
     written: list[str] = []
     copied: list[str] = []
+    experts_read: dict[str, dict] = {}
+    experts_not_read: dict[str, str] = {}
     changed: dict[str, list[str]] = {}
     mixed: dict[str, dict] = {}
     for shard in sorted(set(mapping.values())):
@@ -178,8 +184,30 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                 continue
             gamma = retained.get(gains.get(name))
             gamma = gamma.to(torch.bfloat16) if gamma is not None else None
-            new, _, _, _ = edit_one_tensor(tensors[name].to(torch.bfloat16), rows.to(torch.bfloat16),
-                                           alpha_of(name), gamma, norm_mode)
+            tensor = tensors[name].to(torch.bfloat16)
+            if tensor.dim() == 3:
+                # A fused tensor holds several experts in one tensor, so it is edited one slice per expert only
+                # when the shape names the axis against the expert count config.json put. A shape that cannot
+                # name the axis leaves the shard as it was read, and the tensor is named as not edited rather
+                # than written under a picked axis (issue #132).
+                axis, note = expert_axis(tensor, expert_count,
+                                         "the shape the checkpoint holds against the expert count config.json put")
+                if axis is None:
+                    experts_not_read[name] = note["read_as"]
+                    continue
+                moved = torch.moveaxis(tensor, axis, 0)
+                for i in range(moved.shape[0]):
+                    new, _, _, _ = edit_one_tensor(moved[i], rows.to(torch.bfloat16), alpha_of(name), gamma,
+                                                   norm_mode)
+                    moved[i].copy_(new)
+                tensors[name] = torch.moveaxis(moved, 0, axis).contiguous()
+                experts_read[name] = {"axis_named_by": note["named_by"], "experts": int(moved.shape[0]),
+                                      "gain_read_on": ("the sublayer gain, read on the sum the router weights "
+                                                       "scale, not on this expert alone" if gamma is not None
+                                                       else "no gain: the architecture is pre-norm")}
+                wrote.append(name)
+                continue
+            new, _, _, _ = edit_one_tensor(tensor, rows.to(torch.bfloat16), alpha_of(name), gamma, norm_mode)
             tensors[name] = new
             wrote.append(name)
         written.append(shard)
@@ -207,6 +235,13 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
             "index": index_name, "index_written": bool(index_name),
             "tensors_named_by_the_index": len(mapping),
             "tensors_the_edit_lands_on": sorted(targets),
+            # The scope the record named, the fused tensors this path read as one tensor per expert, and the ones
+            # the shape could not name. A tensor named here as not read was written as it was read, so a reader
+            # cannot count it as an edited expert (issue #132).
+            "moe_experts": moe_experts,
+            "expert_count_named_by_config": int(expert_count) if expert_count is not None else None,
+            "fused_tensors_read": {name: experts_read[name] for name in sorted(experts_read)},
+            "fused_tensors_not_read": {name: experts_not_read[name] for name in sorted(experts_not_read)},
             "tensors_changed": changed,
             "shards_read": read_shards,
             "shards_written": sorted(written),

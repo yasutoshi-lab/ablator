@@ -45,8 +45,8 @@ from direction_swap import ca, measure, snapshot_dir  # noqa: E402
 
 from ablator.data import PromptSet, load_prompt_set, sample  # noqa: E402
 from ablator.edit.kernel import kernel_weights  # noqa: E402
-from ablator.edit.weights import (apply_edit, edit_tensor, find_edit_modules,  # noqa: E402
-                                  resolve_gammas)
+from ablator.edit.weights import (EXPERT_SCOPES, apply_edit, edit_param, edit_tensor,  # noqa: E402
+                                  find_edit_modules, resolve_gammas)
 from ablator.evaluate.degenerate import degenerate_stats  # noqa: E402
 from ablator.evaluate.divergence import base_greedy_continuations, per_item_nll  # noqa: E402
 from ablator.evaluate.noise import decision_floor, seed_record
@@ -292,6 +292,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--kernel-position", type=float, default=0.55)
     ap.add_argument("--kernel-half-width", type=float, default=0.3)
     ap.add_argument("--norm-mode", default="none")
+    ap.add_argument("--moe-experts", choices=list(EXPERT_SCOPES), default="shared",
+                    help="which experts the curve is measured on. The scope is part of the intervention the "
+                         "curve's rows describe, so a curve run on `all` cannot be read as comparable with a "
+                         "curve that reached only the shared expert (issue #132).")
     ap.add_argument("--mlp-ratio", type=float, default=1.0,
                     help="the mlp alpha as a multiple of the attn alpha at each strength. The "
                          "recorded arms ran with 0.9375, so a ladder that wants to read against them "
@@ -378,7 +382,13 @@ def main(argv=None) -> int:
     basis = load_file(args.direction)["direction"]
     direction_record = {"path": str(direction_file),
                         "sha256": hashlib.sha256(direction_file.read_bytes()).hexdigest(),
-                        "rank": int(basis.shape[0]) if basis.dim() == 2 else 1}
+                        "rank": int(basis.shape[0]) if basis.dim() == 2 else 1,
+                        # Which experts this curve was measured on, and which fused parameters the shape could
+                        # not read as one tensor per expert. A curve measured on `all` is not the same
+                        # intervention as one that reached only the shared expert (issue #132).
+                        # Which experts this curve was measured on. A curve measured on `all` is not the same
+                        # intervention as one that reached only the shared expert (issue #132).
+                        "moe_experts": args.moe_experts}
     # The rank this curve ran on, next to the K the split-half rule decided (issue #44). The two are
     # measurements of different objects: this rank is the width of the edit basis, the decided K is the
     # alignment of two halves of the anchor pool. The record pairs them and does not judge the run — being
@@ -417,22 +427,38 @@ def main(argv=None) -> int:
         basis = basis.unsqueeze(0)
     basis = (basis / basis.norm(dim=-1, keepdim=True)).double()
 
-    modules = find_edit_modules(model)
-    names = [n for group in modules.values() for n in group]
+    modules = find_edit_modules(model, args.moe_experts)
+    names = [n for kind in ("attn", "mlp") for n in modules[kind]]
+    # A fused parameter is named by the parameter, not by a module, so it is kept apart from the module names.
+    # Only the parameters whose shape named the expert axis can be read as one tensor per expert, so the ones
+    # that could not are named in the record as not measured rather than snapshotted under a picked axis
+    # (issue #132).
+    fused = [e for e in modules["fused"] if e["axis"] is not None]
+    fused_names = [e["parameter"] for e in fused]
+    # The parameters the shape could not read as one tensor per expert are named apart from the ones the curve
+    # measured on, so a reader cannot read an unedited parameter as an edited expert (issue #132).
+    direction_record["fused_parameters_read"] = sorted(fused_names)
+    direction_record["fused_not_read"] = sorted(e["parameter"] for e in modules["fused"] if e["axis"] is None)
     device = next(model.parameters()).device
     # Post-norm architectures (Gemma-2/3, OLMo-2) project in a different space unless the RMSNorm
     # gains are passed: without them the ladder measures an incompletely corrected intervention.
     gammas = resolve_gammas(model, modules)
-    snapshot = {n: edit_tensor(model, n).detach().cpu().clone() for n in names}
+
+    def weight_of(name: str):
+        return edit_param(model, name) if name in fused_names else edit_tensor(model, name)
+
+    snapshot = {n: weight_of(n).detach().cpu().clone() for n in names + fused_names}
     num_layers = model.config.num_hidden_layers
     kernel = torch.tensor(kernel_weights(num_layers, {"position": args.kernel_position,
                                                       "half_width": args.kernel_half_width}),
                           dtype=torch.float32)
 
     def restore() -> None:
+        # The snapshot holds the whole fused tensor, not one expert's slice, so the restore is read as the tensor
+        # the parameter held before any slice was projected (issue #132).
         with torch.no_grad():
             for n, t in snapshot.items():
-                edit_tensor(model, n).copy_(t.to(device))
+                weight_of(n).copy_(t.to(device, t.dtype))
 
     rows: list[dict] = []
     base_rate = None
@@ -456,7 +482,7 @@ def main(argv=None) -> int:
             mlp_alphas = {i: a * args.mlp_ratio for i, a in alphas.items()}
             apply_edit(model, basis, attn_alphas=alphas, mlp_alphas=mlp_alphas,
                        attn_modules=modules["attn"], mlp_modules=modules["mlp"],
-                       norm_mode=args.norm_mode, gammas=gammas)
+                       fused_modules=fused, norm_mode=args.norm_mode, gammas=gammas)
         res = measure(model, tokenizer, judge, prompts, args.budget)
         rate = (sum(degenerate_stats([r])["count"] for r in res["responses"]) / res["n"]
                 if res["n"] else None)

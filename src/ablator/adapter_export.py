@@ -112,8 +112,10 @@ def lora_pair(W: torch.Tensor, segments: list[dict], gamma: torch.Tensor | None,
     delta = b_side @ a_side
 
     stored = PRECISION.get(str(W.dtype).split(".")[-1], 1e-6)
-    error = float((current - (W + delta)).abs().max())
-    exact = error <= stored * max(1.0, float(W.abs().max()))
+    # The weight arrives as a registered Parameter, so the read has to detach before it becomes a number: a
+    # reduction on a tensor that still carries grad is not the value the record names (issue #132).
+    error = float((current - (W + delta)).abs().max().detach())
+    exact = error <= stored * max(1.0, float(W.abs().max().detach()))
 
     out: dict[str, Any] = {"module_dtype": str(W.dtype), "rank": len(a_rows), "exact": exact,
                             "error": round(error, 8), "error_read_at": f"the storage precision ({stored})",
@@ -147,14 +149,16 @@ def pairs_for_model(model, segments: list[dict], modules: dict[str, list[str]], 
     """The pair for each module the edit reaches, on the rows and strengths this run chose (issue #149).
 
     A module the edit does not reach is not written. Routed experts stay out, as the shard path leaves them
-    (issue #151): a pair for a module the run did not edit would be read as an edit on that module. The rows are
+    (issue #151): a pair for a module the run did not edit would be read as an edit on that module. A fused
+    expert parameter is not a module, and a LoRA pair is one tensor per target, so the adapter path cannot write
+    one pair per expert for it; the record names those parameters as not exported (issue #132). The rows are
     the ones the record names — the rank the search chose, or the rows each stage ran on — not the whole stored
     basis, so an adapter for a capped run is not read as an edit that used the rows past the cap.
     """
     gammas = resolve_gammas(model, modules)
     pairs = {}
-    for kind, names in modules.items():
-        for name in names:
+    for kind in ("attn", "mlp"):
+        for name in modules[kind]:
             W = edit_tensor(model, name)
             if W is None:
                 continue
