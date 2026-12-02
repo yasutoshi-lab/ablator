@@ -42,6 +42,7 @@ class RouterCounters:
         self.probability_sum: dict[int, list[float]] = {}
         self.probability_not_read: dict[int, str] = {}
         self.experts_named_by: dict[int, str] = {}
+        self.max_index_seen: dict[int, int] = {}
         self.tokens_read: dict[int, int] = {}
         self.rows_read: dict[int, int] = {}
 
@@ -77,7 +78,15 @@ class RouterCounters:
             ints = [t for t in tensors if not t.is_floating_point()]
             if ints:
                 picked = ints[0]
-                if picked.dim() == 2:
+                # A router that flattened the tokens answers (batch * seq, k); the split is read from the mask,
+                # the same way the logits are reshaped (issue #133, PR #169 review round 2).
+                if picked.dim() == 2 and mask is not None and mask.ndim == 2:
+                    batch, seq = int(mask.shape[0]), int(mask.shape[1])
+                    if int(picked.shape[0]) == batch * seq:
+                        picked = picked.reshape(batch, seq, int(picked.shape[1]))
+                    else:
+                        picked = picked.unsqueeze(1)
+                elif picked.dim() == 2:
                     picked = picked.unsqueeze(1)
                 if picked.dim() != 3:
                     return None, None, None, ("the tuple's integer element is not (batch, seq, k), so no row can "
@@ -119,10 +128,35 @@ class RouterCounters:
         if mask is not None and int(mask.shape[0]) != batch:
             raise ValueError(f"The selection carries {batch} rows and the mask names {int(mask.shape[0])}, so "
                              "the count cannot name which rows the forward read (issue #133)")
-        if experts_named_by:
-            self.experts_named_by[layer] = experts_named_by
+        # The router that answers with indices puts no shape the expert count can be read from. The count uses
+        # the count the config put when it put one; otherwise it grows the array to the largest index a batch
+        # put, and names that as a reading that grew rather than the model's expert count (issue #133, PR #169
+        # review round 2).
+        if self.expert_count is not None:
+            experts = int(self.expert_count)
+            named_by = "the expert count the config put"
+        elif self.max_index_seen.get(layer, -1) + 1 > experts:
+            experts = self.max_index_seen[layer] + 1
+            named_by = "the largest index a batch put, grown from the first batch's reading"
+        else:
+            named_by = experts_named_by
         row_counts = self.counts.setdefault(layer, [0] * experts)
         row_sums = self.probability_sum.setdefault(layer, [0.0] * experts)
+        # A layer's table can be longer than the count this call read, because another batch grew it. The two
+        # sides have to be read on the same length before a mapping compares them (issue #133, PR #169 review
+        # round 2).
+        before = len(row_counts)
+        if before and experts > before:
+            # The first batch's largest index sized the table, and a later batch put a higher one. The length is
+            # then a reading the run grew, not the expert count the model has, and the record says which (issue
+            # #133, PR #169 review round 2).
+            named_by = ("the table grew from the first batch's largest index, which is not the expert count the "
+                        "model has")
+        self.experts_named_by[layer] = named_by
+        if len(row_counts) < experts:
+            row_counts.extend([0] * (experts - len(row_counts)))
+        if len(row_sums) < experts:
+            row_sums.extend([0.0] * (experts - len(row_sums)))
         if probs is None:
             # The router put a selection and no probability mass: the sum is named as nothing read, not as zeros
             # that a later mapping could divide by (issue #133, PR #169 review round 1).
@@ -135,7 +169,11 @@ class RouterCounters:
             self.tokens_read[layer] = self.tokens_read.get(layer, 0) + len(places)
             for pos in places:
                 for index in picked[row, pos].tolist():
+                    index = int(index)
+                    if index >= len(row_counts):
+                        row_counts.append(0)
                     row_counts[index] += 1
+                    self.max_index_seen[layer] = max(self.max_index_seen.get(layer, -1), index)
                 if probs is not None:
                     for i, p in enumerate(probs[row, pos].tolist()):
                         row_sums[i] += float(p)
@@ -178,22 +216,34 @@ def expert_scale(counters_by_side: dict[str, RouterCounters], mapping: str = "di
     harmful, benign = ("harmful", "benign") if {"harmful", "benign"} <= set(sides) else (sides[0], sides[1])
     per_layer: dict[int, dict[str, Any]] = {}
     for layer in sorted(counters_by_side[harmful].counts):
-        counts = {side: counters_by_side[side].counts[layer] for side in (harmful, benign)}
-        sums = {side: counters_by_side[side].probability_sum[layer] for side in (harmful, benign)}
+        # The two sides can have grown to different lengths, so the comparison reads the longer one and names
+        # which side decided it. A side that never selected an expert put a count of zero there, which is a read
+        # the other side can compare against (issue #133, PR #169 review round 2).
+        lengths = {side: len(counters_by_side[side].counts[layer]) for side in (harmful, benign)}
+        experts = max(lengths.values())
+        aligned_from = max(lengths, key=lambda side: lengths[side])
+        counts = {side: list(counters_by_side[side].counts[layer]) + [0] * (experts - lengths[side])
+                  for side in (harmful, benign)}
+        sums = {side: list(counters_by_side[side].probability_sum[layer]) + [0.0] * (experts - lengths[side])
+                for side in (harmful, benign)}
         total = {side: sum(counts[side]) for side in (harmful, benign)}
-        experts = len(counts[harmful])
-        values, excluded = [], []
+        values, excluded, weights_not_applied = [], [], []
         tokens = {side: counters_by_side[side].tokens_read.get(layer, 0) for side in (harmful, benign)}
-        probability_missing = any(layer in counters_by_side[side].probability_not_read
-                                    for side in (harmful, benign))
+        probability_missing = any(layer in counters_by_side[side].probability_not_read for side in (harmful, benign))
         for e in range(experts):
             weight = float(sums[harmful][e])
-            if mapping != "smoothed_ratio" and weight < min_weight:
+            if mapping != "smoothed_ratio" and not probability_missing and weight < min_weight:
                 excluded.append({"expert": e,
                                  "reason": f"the cumulative router weight {round(weight, 6)} is under the "
                                            f"{min_weight} the run named"})
                 values.append(None)
                 continue
+            if probability_missing:
+                # A router that answered with indices put no probability mass, so the weight rule has nothing to
+                # read on. The count-based mapping still answers on the counts the sides put; the record names
+                # the rule as not applied here, so a reader cannot read the value as a weight the sides measured
+                # (issue #133, PR #169 review round 2).
+                weights_not_applied.append(e)
             if mapping == "difference":
                 value = (counts[harmful][e] / total[harmful] - counts[benign][e] / total[benign]
                          if total[harmful] and total[benign] else None)
@@ -214,9 +264,12 @@ def expert_scale(counters_by_side: dict[str, RouterCounters], mapping: str = "di
         note = (". The probability side names nothing read, so the mean cannot be computed there"
                 if probability_missing and mapping == "weighted_mean" else "")
         per_layer[layer] = {"scale": [None if v is None else round(v, 6) for v in values],
+                            "experts_length_named_by": aligned_from,
                             "excluded": excluded,
                             "read_as": (f"{mapping} between {harmful!r} and {benign!r} on the counts they put"
-                                        + note)}
+                                        + (f". The weight rule read nothing on experts {weights_not_applied} "
+                                           "because no probability mass was put there" if weights_not_applied
+                                           else "") + note)}
     return {"mapping": mapping, "eps": float(eps), "min_weight": float(min_weight),
             "sides_named": [harmful, benign], "per_layer": per_layer,
             "read_as": "the scale was computed on the counts the two sides put"}

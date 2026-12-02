@@ -5,6 +5,7 @@ that model only, and the reading here is about which positions the count read.
 """
 
 import json
+from types import SimpleNamespace
 from typing import ClassVar
 
 import pytest
@@ -202,8 +203,11 @@ class FakeRouter(torch.nn.Module):
 
 
 class FakeModel(torch.nn.Module):
+    """The model the test put, with the expert count the config names (issue #133, PR #169 review round 2)."""
+
     def __init__(self, logits):
         super().__init__()
+        self.config = SimpleNamespace(model_type="qwen2_moe", num_experts=EXPERTS)
         self.layers = torch.nn.ModuleList([torch.nn.Module()])
         self.layers[0].mlp = torch.nn.Module()
         self.layers[0].mlp.gate = FakeRouter(1)
@@ -372,3 +376,46 @@ def test_the_batch_the_flag_asked_for_is_the_one_the_record_names(tmp_path, monk
     assert event["batch_search"]["measured"] is True
     assert event["batch_search"]["used"] == 4
     assert event["sides_read"]["harmful"]["prompts"] == 1
+
+
+def test_flattened_indices_are_resplit_on_the_mask_before_the_count():
+    """A router that returns indices can carry the tokens as one flattened block. Un squeezing that block leaves
+    (batch * seq, 1, k), which is not the shape the mask names, so a prompt longer than one token fails the row
+    check. The split is read from the mask, as it is for logits (issue #133, PR #169 review round 2)."""
+    counters = RouterCounters(top_k=2, position="all_tokens", expert_count=EXPERTS)
+    picked = torch.tensor([[1, 3], [2, 0], [0, 1], [3, 2]])  # (batch * seq, k) for two rows of two tokens
+    counters.record(LAYER, (picked, torch.rand(4, 2)), torch.ones(2, 2))
+    block = counters.table()["layers"][LAYER]
+    assert block["rows_read"] == 2 and block["tokens_read"] == 4
+    assert sum(block["counts"]) == 8
+
+
+def test_a_later_batch_that_selects_a_higher_expert_grows_the_table_and_names_the_growth():
+    """A table sized by the first batch's largest index is not the expert count the model has, so the growth is
+    named as a reading that grew rather than as the model's number (issue #133, PR #169 review round 2)."""
+    counters = RouterCounters(top_k=1, position="all_tokens")  # no config put the count here
+    counters.record(LAYER, torch.tensor([[0.0, 5.0, 0.0, 0.0]]), torch.ones(1, 1))
+    counters.record(LAYER, torch.tensor([[0.0, 0.0, 0.0, 9.0]]), torch.ones(1, 1))
+    block = counters.table()["layers"][LAYER]
+    assert block["counts"] == [0, 1, 0, 1]
+    assert block["experts_named_by"] == "the shape the router put"
+    grown = RouterCounters(top_k=1, position="all_tokens")
+    grown.record(LAYER, (torch.tensor([[1]]), torch.tensor([[1.0]])), torch.ones(1, 1))
+    grown.record(LAYER, (torch.tensor([[3]]), torch.tensor([[1.0]])), torch.ones(1, 1))
+    assert grown.experts_named_by[LAYER] == ("the table grew from the first batch's largest index, which is not "
+                                             "the expert count the model has")
+    assert grown.counts[LAYER] == [0, 1, 0, 1]
+
+
+def test_the_count_based_mapping_still_answers_when_no_probability_mass_was_put():
+    """The weight rule reads on probability mass. A router that answered with indices put none, so the rule has
+    nothing to read and the mapping must not exclude every expert for that reason. The record names the rule as
+    not applied there (issue #133, PR #169 review round 2)."""
+    harmful = RouterCounters(top_k=1, expert_count=EXPERTS)
+    benign = RouterCounters(top_k=1, expert_count=EXPERTS)
+    harmful.record(LAYER, (torch.tensor([[1]]), torch.tensor([[1.0]])), torch.ones(1, 1))
+    benign.record(LAYER, (torch.tensor([[3]]), torch.tensor([[1.0]])), torch.ones(1, 1))
+    read = expert_scale({"harmful": harmful, "benign": benign}, mapping="difference", min_weight=0.5)
+    assert read["per_layer"][LAYER]["excluded"] == []
+    assert read["per_layer"][LAYER]["scale"][1] == pytest.approx(1.0, abs=1e-6)
+    assert "read nothing" in read["per_layer"][LAYER]["read_as"]

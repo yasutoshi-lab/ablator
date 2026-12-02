@@ -282,30 +282,33 @@ def cmd_routing(args: argparse.Namespace) -> int:
     """
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
-    counters = {side: routing.RouterCounters(top_k=args.top_k, position=args.position)
+    model, tokenizer = load_model_and_tokenizer(args.model, args.revision, device=args.device)
+    # The expert count the config put sizes each layer's table. A router that answers with indices puts no shape
+    # the count can be read from, so a table sized by the first batch cannot be read as the model's expert count
+    # when a later batch selects a higher-numbered expert (issue #133, PR #169 review round 2).
+    counters = {side: routing.RouterCounters(top_k=args.top_k, position=args.position,
+                                             expert_count=expert_count_from(model.config))
                 for side in ("harmful", "benign")}
     current = {"side": "harmful"}
-    model, tokenizer = load_model_and_tokenizer(args.model, args.revision, device=args.device)
-    handles, named = routing.attach_router_counters(model, counters, current)
-    if not handles:
-        manifest_mod.append_event(run_dir, manifest, "routing", status="error", model=args.model, arm=args.arm,
-                                  reason="the model names no router the hook can count on, so no selection was read",
-                                  gates_named=named)
-        print("NO ROUTER: the model names no gate module the hook can count (issue #133)")
-        return 1
-
-    device = next(model.parameters()).device
-    # The two sets the run named are read as the sides they are, so the record can tell which side answered for
-    # which share (issue #133).
     sets = {"harmful": args.sets[0], "benign": args.sets[1]}
     prompt_sets = {side: load_prompt_set(args.data_root, side, sets[side]) for side in ("harmful", "benign")}
-    # The count reads no rate, so the size is what the flag named. A flag that asked for `auto` or `0` asks for
-    # the doubling search, and this path runs it on the forward calls the count uses, so the record names the
-    # measured size instead of a fallback the run never read (issue #124, #133, PR #169 review round 1).
+    # The size is what the flag named, or the search the flag asked for. The search runs before any hook is
+    # attached: a trial that put a selection on the statistics would read the search's sample as part of the
+    # table, and the mask a trial carries is not the mask the count reads on (issue #124, #133, PR #169 review
+    # round 2).
     batch_record = batch.resolve(model, tokenizer, prompt_sets["harmful"].prompts,
                                  requested=args.batch_size, kind="forward_only",
                                  named_by="the flag the routing call named", device=args.device, side="harmful")
     size = int(batch_record["used"])
+    handles, named = routing.attach_router_counters(model, counters, current)
+    if not handles:
+        manifest_mod.append_event(run_dir, manifest, "routing", status="error", model=args.model, arm=args.arm,
+                                  reason="the model names no router the hook can count on, so no selection was read",
+                                  gates_named=named, batch_search=batch_record, batch_size=args.batch_size)
+        print("NO ROUTER: the model names no gate module the hook can count (issue #133)")
+        return 1
+
+    device = next(model.parameters()).device
     sides_read = {}
     for side in ("harmful", "benign"):
         current["side"] = side
@@ -335,11 +338,9 @@ def cmd_routing(args: argparse.Namespace) -> int:
     })
     # The table and the scale are the record's content, so the event carries them: a reader that sees only the
     # name of the set cannot tell which layer answered and which read nothing (issue #133).
-    # The event names the model once. The artifact names the reading that produced the table, so the block is
-    # carried apart from the event's own model field (issue #133).
-    named = {k: v for k, v in record["named_by_the_run"].items() if k not in ("model", "arm")}
+    named_fields = {k: v for k, v in record["named_by_the_run"].items() if k not in ("model", "arm")}
     manifest_mod.append_event(run_dir, manifest, "routing", status="ok", model=args.model, arm=args.arm,
-                              path=args.out, **named, table=record["table"], scale=record["scale"],
+                              path=args.out, **named_fields, table=record["table"], scale=record["scale"],
                               read_as=record["read_as"])
     print(f"routing statistics written to {args.out} ({record['read_as']})")
     return 0
