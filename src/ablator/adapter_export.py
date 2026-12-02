@@ -93,7 +93,10 @@ def lora_pair(W: torch.Tensor, segments: list[dict], gamma: torch.Tensor | None,
             # The norms are reduced in float32, as the merged path does: a float16 row can round a small norm to
             # zero or overflow a large one, and the next pass would then build its pair on a weight the run did
             # not write (issue #97, PR #165 review round 2).
-            factor = (row_norms(current) / row_norms(projected)).reshape(-1)
+            # A row the projection removes entirely has no norm to divide by, so the guard the merged path puts
+            # on the denominator is needed here too: an infinite factor turns the next pass's base into a value
+            # the run did not write (issue #97, PR #165 review round 3).
+            factor = (row_norms(current) / row_norms(projected).clamp_min(1e-12)).reshape(-1)
             factors.append([round(float(v), 8) for v in factor])
             projected = projected * factor.to(W.dtype).reshape(-1, 1)
         current = projected
@@ -293,8 +296,16 @@ def apply_adapter(model, adapter_dir: Path, verified_base: dict | None = None) -
             if owner is None:
                 missing.append({"module": module, "reason": "the offloaded weight has no hook map to write into"})
                 continue
-            target = plain_weights_map(owner._hf_hook, owner)[map_key]
-            wrote_into = f"the hook map entry the forward reads ({map_key})"
+            hook = owner._hf_hook
+            # A lazy map loads a fresh tensor on each lookup, so the rekey has to be installed before it is
+            # edited. Otherwise the write lands on a temporary copy, the next forward reads the original weight,
+            # and the record names the module as applied for a pair the forward never saw (issue #154, #125,
+            # PR #165 review round 3).
+            rekeyed = not isinstance(hook.weights_map, dict)
+            hook.weights_map = plain_weights_map(hook, owner)
+            target = hook.weights_map[map_key]
+            wrote_into = (f"the hook map entry the forward reads ({map_key}), through the rekey"
+                          if rekeyed else f"the hook map entry the forward reads ({map_key})")
         else:
             target = param
             wrote_into = "the module's parameter"

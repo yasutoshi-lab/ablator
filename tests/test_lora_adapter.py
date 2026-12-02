@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from types import SimpleNamespace
 
 import torch
@@ -518,3 +519,51 @@ def test_the_refused_adapter_is_the_reason_a_section_names():
     assert _unmeasured_reason("the class has no output head", refused) == "the class has no output head"
     # A call that read no adapter names no reason for it, because a path the run did not take is not a reading.
     assert _unmeasured_reason(None, None) is None
+
+
+def test_a_lazy_map_is_installed_before_the_pair_is_written(tmp_path):
+    """A map that answers each lookup with a fresh tensor cannot be edited through the copy the rekey made. The
+    rekey has to be installed on the hook, or the next forward reads the weight the pair did not change while the
+    record names the module as applied (issue #154, #125, PR #165 review round 3)."""
+    W = base_weight()
+    r = unit(1)
+    pair = lora_pair(W, [seg(r, 1.0)], None, "none")
+    write_adapter({MODULE: pair}, tmp_path, BASE, {"peft_type": "LORA"})
+
+    class FreshMap(LazyMap):
+        def __getitem__(self, name):
+            return self.entries[name].clone()  # a lazy reader answers with a new tensor, not the stored one
+
+    fresh = FreshMap({"weight": W.clone(), "bias": torch.nn.Linear(H, H).bias.clone()})
+    model = FakeModel([MODULE], torch.nn.Parameter(torch.empty_like(W, device="meta")), hook=FakeHook(fresh))
+    out = apply_adapter(model, tmp_path, BASE)
+    assert len(out["applied"]) == 1
+    assert "rekey" in out["applied"][0]["wrote_into"]
+    # The hook now reads the installed map, so the entry it answers with is the tensor the pair changed.
+    read_by_forward = model._named[MODULE]._hf_hook.weights_map["weight"]
+    assert torch.allclose(read_by_forward, merged(W, r, 1.0, None, "none"), atol=width(W))
+    assert not torch.allclose(fresh.entries["weight"], merged(W, r, 1.0, None, "none"), atol=width(W))
+
+
+def test_a_row_the_projection_removes_entirely_keeps_the_guard_on_the_denominator():
+    """A weight row that is already zero, or a row the direction removes, leaves no norm to divide by. The guard
+    the merged path puts on the denominator is what keeps the factor finite, because a non-finite factor corrupts
+    the next pass's base and the error the record reads (issue #97, PR #165 review round 3)."""
+    from ablator.edit.weights import _row_norms as row_norms
+    from ablator.edit.weights import project_out_rows
+
+    torch.manual_seed(9)
+    W = torch.randn(H, H, dtype=torch.float32)
+    r = torch.zeros(H, dtype=torch.float32)
+    r[0] = 1.0  # the strength that removes a row entirely leaves that row with no norm to divide by
+    pair = lora_pair(W, [seg(r, 1.0)], None, "full")
+    assert all(math.isfinite(v) for v in pair["factors_per_pass"][0])
+    assert pair["factors_per_pass"][0][0] == round(float(row_norms(W)[0] / 1e-12), 8)
+    # Here the factor is one on every row but the removed one, and the removed row is zero on both sides, so the
+    # pair is exact. Without the guard the factor on that row is not a number the record can read.
+    assert pair["exact"] is True
+    assert pair["error"] <= width(W)
+    # The guard is read as the merged path reads it, so the two paths cannot name different factors.
+    expected = row_norms(W) / row_norms(project_out_rows(W, r, 1.0)).clamp_min(1e-12)
+    assert pair["factors_per_pass"][0] == [round(float(v), 8) for v in expected]
+    assert pair["factors_per_pass"][0] == [round(float(v), 8) for v in expected]
