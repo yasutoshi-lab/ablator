@@ -12,8 +12,6 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-import tomllib
-
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = PROJECT_ROOT / ".github" / "workflows" / "tests.yml"
 RULE_SECONDS = 60
@@ -25,7 +23,9 @@ def _text() -> str:
 
 def test_ci_runs_the_documented_entry_point_without_its_own_worker_count():
     text = _text()
-    assert "python -m pytest tests -q" in text
+    # The gate calls the documented command through subprocess, so the entry point is what the run step
+    # hands to it, not a line the job writes for a shell (issue #94, PR #122 review round 1).
+    assert "\"pytest\", \"tests\", \"-q\"" in text
     # A count written into the job makes CI the place that decides the default, and a run that follows the docs then
     # measures under a different count than the job that enforces the rule (issue #94).
     assert not re.search(r"pytest[^\n]*-n[ ]+\d", text), "the job carries a worker count of its own"
@@ -35,10 +35,21 @@ def test_ci_gates_the_suite_as_a_whole_and_keeps_the_two_decisions_apart():
     text = _text()
     assert str(RULE_SECONDS) in text
     # The suite's own result and the timing are separate decisions: a run that failed for a real reason is not read
-    # as a rule breach, and a run that passed past the rule is (issue #94, issue #50).
-    assert re.search(r"\|\|\s*status=\$\?", text), "the pytest exit code is not kept apart from the timing"
-    assert re.search(r"if \[ \"\$\{status\}\" -ne 0 \]", text)
-    assert re.search(r"if \[ \"\$\{elapsed\}\" -gt 60 \]", text)
+    # as a rule breach, and a run that passed past the rule is (issue #94, issue #50). The status check has to come
+    # first, because a job that decided the rule before running the suite would report a rule breach for a run that
+    # never ran.
+    assert re.search(r"status = subprocess\.call\(", text), "the pytest exit code is not kept"
+    assert text.index("if status != 0:") < text.index("if elapsed > RULE_SECONDS:")
+
+
+def test_the_gate_measures_the_time_it_decides_on_at_subsecond_precision():
+    # A clock that reads whole seconds truncates both ends, so 60.5 s can show as 60 s and pass the rule it broke
+    # (issue #94, PR #122 review round 1).
+    text = _text()
+    assert "time.monotonic()" in text
+    assert "elapsed = time.monotonic() - start" in text
+    assert "{elapsed:.2f}" in text
+    assert not re.search(r"\$\(date \+%", text), "the gate reads a whole-second clock"
 
 
 def test_ci_names_what_decided_the_run_it_measured():
@@ -47,20 +58,30 @@ def test_ci_names_what_decided_the_run_it_measured():
     # run that went past the rule shows whether the count or the load time decided it (issue #94).
     assert "worker count read from pyproject addopts" in text
     assert "cores on this runner" in text
+    # tomllib is 3.11 and up while the package names 3.10, so the gate reads the config as text (issue #94,
+    # PR #122 review round 1).
+    assert "import tomllib" not in text
 
 
 def test_ci_installs_the_extras_the_suite_needs():
     text = _text()
     assert "--extra dev" in text and "--extra report" in text
-    addopts = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert "-n" in addopts["tool"]["pytest"]["ini_options"]["addopts"]
+    pyproject = (PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert re.search(r'^addopts = "-n \d+"', pyproject, re.MULTILINE)
 
 
 def test_the_fixture_names_the_rule_the_workers_run_under():
     # The fixture is where the suite's time is spent, so the doc has to say what decides it: each worker builds its
-    # own model, and a shared session fixture is not shared across processes (issue #94).
+    # own model, and a session-scoped fixture is not shared across processes (issue #94).
     conftest = (PROJECT_ROOT / "tests" / "conftest.py").read_text(encoding="utf-8")
     assert "one-minute rule" in conftest and "worker" in conftest
+
+
+def test_the_docs_name_the_clock_the_gate_reads():
+    # The docs are where the rule is read, so they have to name the clock the gate measures on. A whole-second clock
+    # and a subsecond clock decide different runs (issue #94, PR #122 review round 1).
+    docs = (PROJECT_ROOT / "docs" / "development-workflow.md").read_text(encoding="utf-8")
+    assert "monotonic clock" in docs and "subsecond" in docs
 
 
 def test_the_gate_and_the_docs_name_the_same_rule():

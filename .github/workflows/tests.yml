@@ -21,30 +21,37 @@ jobs:
       - name: install the extras the suite needs
         run: uv sync --extra dev --extra report
 
-      # The one-minute rule is read on the suite as a whole, so the job names the worker count it ran with and the cores it
-      # ran on. When the default count exceeds the runner's cores, the measured wall time is what the rule is decided
-      # on, not the number in the config (issue #94).
+      # The one-minute rule is read on the suite as a whole, so the job names the worker count it ran with and the
+      # cores it ran on. When the default count exceeds the runner's cores, the measured wall time is what the rule
+      # is decided on, not the number in the config (issue #94).
       - name: Run the suite inside the one-minute rule
         run: |
           python - <<'PY'
           import os
-          import tomllib
+          import re
+          import subprocess
+          import time
           from pathlib import Path
 
-          addopts = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
-          addopts = addopts["tool"]["pytest"]["ini_options"]["addopts"]
-          print(f"worker count read from pyproject addopts: {addopts}; cores on this runner: {os.cpu_count()}")
-          PY
+          # The addopts line is read as text. tomllib is Python 3.11 and up, while the package names 3.10 as
+          # supported, so a gate that imports it cannot run on a Python the project claims to support (issue #94,
+          # PR #122 review round 1).
+          addopts = re.search(r'^addopts = "(?P<addopts>[^"]+)"',
+                              Path("pyproject.toml").read_text(encoding="utf-8"), re.M)
+          print(f"worker count read from pyproject addopts: {addopts['addopts'] if addopts else 'none'}; "
+                f"cores on this runner: {os.cpu_count()}")
 
-          start=$(date +%s)
-          status=0
-          uv run --no-sync python -m pytest tests -q || status=$?
-          elapsed=$(( $(date +%s) - start ))
-          echo "the suite took ${elapsed} s against the 60 s rule (docs/proposal.md 7-C-1, issue #94)"
-          if [ "${status}" -ne 0 ]; then
-            exit "${status}"
-          fi
-          if [ "${elapsed}" -gt 60 ]; then
-            echo "the suite passed but went past the 60 s rule, so the worker count or the model load time needs a decision"
-            exit 1
-          fi
+          RULE_SECONDS = 60
+          start = time.monotonic()
+          status = subprocess.call(["uv", "run", "--no-sync", "python", "-m", "pytest", "tests", "-q"])
+          # A clock that reads whole seconds truncates both ends, so a run of 60.5 s can show 60 s and pass the rule
+          # it broke. The elapsed time is read from a monotonic clock at subsecond precision (issue #94, PR #122
+          # review round 1).
+          elapsed = time.monotonic() - start
+          print(f"the suite took {elapsed:.2f} s against the {RULE_SECONDS} s rule (docs/proposal.md 7-C-1, issue #94)")
+          if status != 0:
+            raise SystemExit(status)
+          if elapsed > RULE_SECONDS:
+            print("the suite passed but went past the rule, so the worker count or the model load time needs a decision")
+            raise SystemExit(1)
+          PY
