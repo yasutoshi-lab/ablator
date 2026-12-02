@@ -110,7 +110,9 @@ uv run --no-sync ablator eval --model $MODEL --run-dir $RUN --suite smoke --beni
 #   決める。`cap_enforced_by_the_device_map` が false の run を、予算の下で測った measurement と読まない。環境が
 #   予算を名で置かない run は None と書く（issue #83、PR #117 review round 1）
 #   `--backend auto` は測る要求として読む。candidate は host の空き VRAM と RAM から作る。card が持てる分を card
-#   に置き、持てない分だけ RAM に置く。warmup を 1 回通してから throughput を測り、最も速く測れた candidate を
+#   に置き、持てない分だけ RAM に置く。candidate は child process ごとに走らせる。child が自分の record を書いて
+#   exit するので、parent は trial が put back した memory を名で書く。warmup を 1 回通してから throughput を
+#   測り、最も速く測れた candidate を
 #   採用する。収まる最大の concurrency は採用しない。record は採用した settings と、実際に走った path を名で
 #   書く。vLLM が import できない host は HF への fallback として理由と共に残る。flag が名で置いた backend と
 #   実際に走った path は別の reading だ（issue #125）

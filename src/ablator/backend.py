@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -254,37 +255,83 @@ def vllm_candidates(snapshot: dict[str, Any], model_bytes: int | None, budget: i
     return out
 
 
-def tune(candidates: list[dict[str, Any]], build: Callable[[dict], Any],
-         measure: Callable[[Any, dict], tuple[int, int]], warmup: int = 1,
-         clock: Callable[[], float] = time.monotonic) -> dict[str, Any]:
-    """Run each candidate once with a warmup, then keep the fastest measured (issue #125).
+def card_free(index: int) -> int:
+    """The memory one card has left at the moment this is read (issue #83's reading of free memory)."""
+    import torch
 
-    `measure` answers (tokens, seconds) for one trial, so tokens/s is a rate the run measured, not a rate it
-    estimated from a size. The warmup is not counted in the rate: a first call pays the compile and the cache, and
-    a rate that reads it would name a measurement the run did not make. A candidate that fails is recorded as
-    failed with the reason and the others still run.
+    if not torch.cuda.is_available():
+        return 0
+    return int(torch.cuda.mem_get_info(index)[0])
+
+
+TRIAL_SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "backend_trial.py"
+
+
+def run_trial_child(model: str, settings: dict[str, Any], prompts: list[str], budget: int,
+                    warmup: int = 1, timeout: int | None = None, device_index: int = 0) -> dict[str, Any]:
+    """Run one candidate in a child process and record what that process answered (issue #125, PR #127 round 1).
+
+    A candidate is decided on the memory its own process had. The child writes its record and exits with its
+    allocation, so the parent can name the memory the trial put back instead of calling a resident engine's shape
+    the candidate's shape. A child that answers no record, or that is killed by a timeout, is recorded as failed
+    with the reason, and one failed trial does not stop the others.
+    """
+    import json
+    import subprocess
+    import tempfile
+
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as handle:
+        json.dump(list(prompts), handle)
+        prompts_file = handle.name
+    cmd = [sys.executable, "-I", str(TRIAL_SCRIPT), "--model", str(model),
+           "--settings-json", json.dumps(settings, ensure_ascii=False),
+           "--prompts-file", prompts_file, "--budget", str(budget), "--warmup", str(warmup),
+           "--device-index", str(device_index)]
+    record = {"settings": dict(settings), "command": cmd}
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        record.update({"status": "failed", "reason": f"the child timed out after {timeout} s"})
+        Path(prompts_file).unlink(missing_ok=True)
+        return record
+
+    line = (proc.stdout or "").strip().splitlines()[-1] if (proc.stdout or "").strip() else ""
+    answered = None
+    if line:
+        try:
+            answered = json.loads(line)
+        except ValueError:
+            answered = None
+    if answered is None:
+        record.update({"status": "failed", "reason": f"the child answered no record (exit {proc.returncode})",
+                       "stderr": (proc.stderr or "")[-400:]})
+    else:
+        record.update(answered)
+        if record.get("status") != "measured":
+            record.setdefault("reason", f"the child exited with code {proc.returncode}")
+    Path(prompts_file).unlink(missing_ok=True)
+    return record
+
+
+def tune(candidates: list[dict[str, Any]], run_trial: Callable[[dict], dict]) -> dict[str, Any]:
+    """Run each candidate and keep the fastest measured (issue #125, PR #127 review round 1).
+
+    A candidate is weighed on the memory the environment can give at the moment of its load. An engine kept
+    resident while the next candidate loads makes that candidate fail for a reason the record would read as the
+    candidate's own shape, so each trial runs in a child process and the parent records what the child put back.
+    `run_trial` answers the trial's own record: status, the count it generated, the seconds it took, and the free
+    memory it read before and after. A trial that failed is recorded as failed with the reason, and one failed
+    trial does not stop the others. The warmup is not counted in the rate: a first call pays the compile and the
+    cache, so a rate that read it would name a measurement the run did not make.
     """
     trials = []
     for settings in candidates:
         trial = dict(settings)
-        trial["settings"] = dict(settings)  # the candidate as it was weighed, before the trial's own numbers
-        try:
-            engine = build(settings)
-            for _ in range(max(warmup, 0)):
-                measure(engine, settings)
-            tokens, seconds = measure(engine, settings)
-            trial["status"] = "measured"
-            trial["tokens"] = int(tokens)
-            trial["seconds"] = float(seconds)
-            trial["tokens_per_s"] = round(tokens / seconds, 3) if seconds else None
-            trial["warmup_trials"] = int(max(warmup, 0))
-        except Exception as exc:  # noqa: BLE001 - a candidate the environment could not make, recorded as failed
-            trial["status"] = "failed"
-            trial["reason"] = f"{type(exc).__name__}: {exc}"
+        trial["settings"] = dict(settings)
+        result = run_trial(settings)
+        trial.update(result)
         trials.append(trial)
-        engine = None
-        release()
-    measured = [t for t in trials if t["status"] == "measured" and t["tokens_per_s"]]
+    measured = [t for t in trials if t.get("status") == "measured" and t.get("tokens_per_s")]
     chosen = max(measured, key=lambda t: t["tokens_per_s"]) if measured else None
     return {
         "trials": trials,
@@ -292,15 +339,17 @@ def tune(candidates: list[dict[str, Any]], build: Callable[[dict], Any],
         "chosen_from": "the fastest measured trial" if chosen else None,
         "candidates_weighed": len(candidates),
         "candidates_measured": len(measured),
-        "candidates_failed": len([t for t in trials if t["status"] == "failed"]),
-        "candidates_without_a_rate": len(trials) - len(measured) - len([t for t in trials if t["status"] == "failed"]),
+        "candidates_failed": len([t for t in trials if t.get("status") == "failed"]),
+        "candidates_without_a_rate": len(trials) - len(measured) - len([t for t in trials if t.get("status") == "failed"]),
+        "trial_read_through": "one child process per candidate, so the memory a trial put back is readable",
+        "memory_put_back": sum(t.get("put_back_bytes", 0) for t in trials if t.get("put_back_bytes")),
+        "trials_with_memory_reading": [t for t in trials if t.get("put_back_bytes") is not None],
         "note": "the fastest measured is adopted, not the biggest that fit (issue #125)",
     }
 
 
 def decide_backend(requested: str, model: str, budget: int,
-                   build_engine: Callable[[dict], Any],
-                   measure: Callable[[Any, dict], tuple[int, int]],
+                   run_trial: Callable[[dict], dict],
                    snapshot: dict[str, Any] | None = None,
                    size: int | None = None, size_from: str | None = None,
                    trials_limit: int = 6, warmup: int = 1) -> dict[str, Any]:
@@ -311,8 +360,9 @@ def decide_backend(requested: str, model: str, budget: int,
     path with the reason, because the number the reader sees was produced by the path that ran, not by the path
     the flag named. A run that asked for `auto` and measured nothing cannot call a candidate its choice.
 
-    `build_engine` and `measure` are the two things the environment has to answer. The tuner does not know a
-    model's shape on its own, so the size it decided from is named on the record.
+    `run_trial` is the thing the environment has to answer: it takes one candidate and returns the trial's own
+    record. The tuner does not know a model's shape on its own, so the size it decided from is named on the
+    record.
     """
     snap = snapshot or hardware_snapshot()
     if requested == "hf":
@@ -332,7 +382,15 @@ def decide_backend(requested: str, model: str, budget: int,
                 "hardware_named": hardware_block(snap), "trials": [], "chosen": None,
                 "weight_size": size, "weight_size_from": size_from,
                 "tuning_status": "no candidate"}
-    decision = tune(candidates, build_engine, measure, warmup=warmup)
+    def weighed(settings: dict) -> dict:
+        record = run_trial(settings)
+        # The child runs the warmup, so what the parent can name is what the run asked the child to warm up and
+        # what the child actually did. A rate read on the warmup call would name a measurement the run did not
+        # make (issue #125, PR #127 review round 1).
+        record["warmup_asked"] = warmup
+        return record
+
+    decision = tune(candidates, weighed)
     decision["requested"] = requested
     decision["weight_size"] = size
     decision["weight_size_from"] = size_from
@@ -530,6 +588,8 @@ def backend_record(decision: dict[str, Any]) -> dict[str, Any]:
         "read_from": decision.get("read_from"),
         "fallback_reason": decision.get("fallback_reason"),
         "tuning_status": decision.get("tuning_status"),
+        "trial_read_through": decision.get("trial_read_through"),
+        "memory_put_back": decision.get("memory_put_back"),
         "trials": decision.get("trials"),
         "weight_size": decision.get("weight_size"),
         "weight_size_from": decision.get("weight_size_from"),

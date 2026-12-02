@@ -8,7 +8,6 @@ that a path which ran as a fallback is not called the backend the flag named.
 
 from __future__ import annotations
 
-import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -76,13 +75,15 @@ def test_the_size_the_tuner_decided_from_is_named_as_measured_or_estimated(tmp_p
 def test_the_fastest_measured_is_adopted_not_the_biggest_that_fit(monkeypatch):
     monkeypatch.setattr(backend, "vllm_available", lambda: True)
     s = snap([(48 * GIB, 49 * GIB)])
-    candidates = backend.vllm_candidates(s, 8 * GIB, 256)[:2]
-    rates = {candidates[0]["max_num_seqs"]: (2048, 2.0), candidates[1]["max_num_seqs"]: (2048, 8.0)}
+    rates = {1: (2048, 2.0), 2: (2048, 8.0)}
 
-    def measure(engine, settings):
-        return rates[settings["max_num_seqs"]]
+    def run_trial(settings):
+        tokens, seconds = rates[settings["max_num_seqs"]]
+        return {"status": "measured", "tokens": tokens, "seconds": seconds,
+                "tokens_per_s": round(tokens / seconds, 3)}
 
-    decision = backend.decide_backend("auto", "model", 256, fake_engine, measure, snapshot=s, size=8 * GIB)
+    decision = backend.decide_backend("auto", "model", 256, run_trial, snapshot=s, size=8 * GIB,
+                                      trials_limit=2)
     chosen = decision["chosen"]
     assert chosen["tokens_per_s"] == 1024.0
     assert decision["backend"] == "vllm"
@@ -92,35 +93,37 @@ def test_the_fastest_measured_is_adopted_not_the_biggest_that_fit(monkeypatch):
     assert chosen["max_num_seqs"] != max(rates)
 
 
-def test_the_warmup_is_not_counted_in_the_rate():
-    # A first call pays the compile and the cache; a rate that read it would name a measurement the run did not
-    # make (issue #125).
+def test_the_warmup_the_run_asks_for_is_recorded_apart_from_the_rate(monkeypatch):
+    # The child runs the warmup and answers the rate it read after it. What the parent can name is what the run
+    # asked for and what the child recorded, and a rate read on the warmup call would name a measurement the run
+    # did not make (issue #125, PR #127 review round 1).
+    monkeypatch.setattr(backend, "vllm_available", lambda: True)
     s = snap([(48 * GIB, 49 * GIB)])
-    candidate = backend.vllm_candidates(s, 8 * GIB, 256)[0]
-    calls = []
 
-    def measure(engine, settings):
-        calls.append(len(calls))
-        return (128, 1.0) if len(calls) > 1 else (128, 10.0)
+    def run_trial(settings):
+        return {"status": "measured", "tokens": 128, "seconds": 1.0, "tokens_per_s": 128.0,
+                "warmup_trials": 2, "put_back_bytes": 4096}
 
-    tuned = backend.tune([candidate], fake_engine, measure, warmup=1)
-    trial = tuned["trials"][0]
-    assert trial["warmup_trials"] == 1
-    assert trial["tokens_per_s"] == 128.0
-    assert len(calls) == 2
+    decision = backend.decide_backend("auto", "model", 256, run_trial, snapshot=s, size=8 * GIB,
+                                      trials_limit=1, warmup=2)
+    trial = decision["trials"][0]
+    assert trial["warmup_asked"] == 2
+    assert trial["warmup_trials"] == 2
+    assert decision["trial_read_through"] == "one child process per candidate, so the memory a trial put back is readable"
+    assert decision["memory_put_back"] == 4096
 
 
 def test_a_failed_candidate_is_recorded_and_the_others_still_run(monkeypatch):
     monkeypatch.setattr(backend, "vllm_available", lambda: True)
     s = snap([(48 * GIB, 49 * GIB)])
-    candidates = backend.vllm_candidates(s, 8 * GIB, 256)[:2]
 
-    def build(settings):
-        if settings["max_num_seqs"] == candidates[0]["max_num_seqs"]:
-            raise RuntimeError("out of memory on the card the candidate named")
-        return fake_engine(settings)
+    def run_trial(settings):
+        if settings["max_num_seqs"] == 1:
+            return {"status": "failed", "reason": "RuntimeError: out of memory on the card the child named"}
+        return {"status": "measured", "tokens": 512, "seconds": 1.0, "tokens_per_s": 512.0}
 
-    decision = backend.decide_backend("auto", "model", 256, build, lambda e, s: (512, 1.0), snapshot=s, size=8 * GIB, trials_limit=2)
+    decision = backend.decide_backend("auto", "model", 256, run_trial, snapshot=s, size=8 * GIB,
+                                      trials_limit=2)
     trials = decision["trials"]
     assert trials[0]["status"] == "failed"
     assert "out of memory" in trials[0]["reason"]
@@ -132,7 +135,9 @@ def test_a_failed_candidate_is_recorded_and_the_others_still_run(monkeypatch):
 
 def test_a_host_without_vllm_is_recorded_as_a_fallback_with_the_reason():
     s = snap([(48 * GIB, 49 * GIB)])
-    decision = backend.decide_backend("auto", "model", 256, fake_engine, lambda e, s: (1, 1), snapshot=s)
+    decision = backend.decide_backend("auto", "model", 256,
+                                     lambda st: {"status": "failed", "reason": "no engine could be built"},
+                                     snapshot=s)
     assert decision["backend"] == "hf"
     assert decision["read_from"] == "the fallback that ran"
     assert "not importable" in decision["fallback_reason"]
@@ -143,11 +148,15 @@ def test_a_flag_that_named_the_backend_is_not_read_as_a_measurement(monkeypatch)
     # A run that asked for `auto` and measured nothing cannot call a candidate its choice.
     monkeypatch.setattr(backend, "vllm_available", lambda: True)
     s = snap([(48 * GIB, 49 * GIB)])
-    decision = backend.decide_backend("auto", "model", 256, fake_engine, lambda e, s: (0, 0), snapshot=s, size=8 * GIB)
+    decision = backend.decide_backend("auto", "model", 256,
+                                     lambda st: {"status": "measured", "tokens": 0, "seconds": 0.0,
+                                                 "tokens_per_s": None},
+                                     snapshot=s, size=8 * GIB)
     assert decision["chosen"] is None
     assert decision["tuning_status"] == "measured, nothing adopted"
     assert decision["fallback_reason"] == "no candidate produced a rate"
-    plain = backend.decide_backend("hf", "model", 256, fake_engine, lambda e, s: (1, 1), snapshot=s)
+    plain = backend.decide_backend("hf", "model", 256,
+                                   lambda st: {"status": "measured", "tokens_per_s": 1.0}, snapshot=s)
     assert plain["read_from"] == "the flag named hf"
     assert plain["tuning_status"] == "not run, the flag named the backend"
 
@@ -167,7 +176,10 @@ def test_the_vllm_concurrency_is_not_the_hf_batch_size(monkeypatch):
     monkeypatch.setattr(backend, "vllm_available", lambda: True)
     s = snap([(48 * GIB, 49 * GIB)])
     candidate = backend.vllm_candidates(s, 8 * GIB, 256)[0]
-    decision = backend.decide_backend("auto", "model", 256, fake_engine, lambda e, s: (256, 1.0), snapshot=s, size=8 * GIB)
+    decision = backend.decide_backend("auto", "model", 256,
+                                     lambda st: {"status": "measured", "tokens": 256, "seconds": 1.0,
+                                                 "tokens_per_s": 256.0},
+                                     snapshot=s, size=8 * GIB, trials_limit=1)
     record = backend.backend_record(decision)
     assert record["model_backend"] == "vllm"
     assert record["model_loading"]["max_num_seqs"] == candidate["max_num_seqs"]
@@ -306,9 +318,14 @@ def test_the_eval_record_names_the_path_the_judge_actually_ran_on(tiny_model_and
     rates = {1: (2, 1.0), 2: (4, 1.0), 4: (8, 1.0), 8: (16, 1.0), 16: (18, 1.0), 32: (10, 1.0)}
     monkeypatch.setattr(backend, "vllm_available", lambda: True)
     monkeypatch.setattr(backend, "build_vllm_engine", lambda settings, model: FakeEngine(settings))
-    monkeypatch.setattr(backend, "measure_throughput",
-                        lambda engine, prompts, budget, sampling=None, clock=time.monotonic:
-                        rates[engine.settings["max_num_seqs"]])
+    monkeypatch.setattr(backend, "run_trial_child", lambda model, settings, prompts, budget, warmup=1,
+                        timeout=None, device_index=0: {
+                            "status": "measured", "settings": settings, "tokens": rates[settings["max_num_seqs"]][0],
+                            "seconds": rates[settings["max_num_seqs"]][1],
+                            "tokens_per_s": round(rates[settings["max_num_seqs"]][0] /
+                                                  rates[settings["max_num_seqs"]][1], 3),
+                            "warmup_trials": warmup, "pid": settings["max_num_seqs"],
+                            "put_back_bytes": 1024 * settings["max_num_seqs"]})
 
     assert main(["eval", *common, "--backend", "auto", "--tune-n", "3"]) == 0
     asr = json.loads((run_dir / "eval" / "harmfulness.json").read_text(encoding="utf-8"))
@@ -330,6 +347,13 @@ def test_the_eval_record_names_the_path_the_judge_actually_ran_on(tiny_model_and
     assert any(lbl == "harmless" for lbl in asr["labels"])
     assert block["tune_sample"]["prompts"] == 3
     assert block["tune_sample"]["seed"] == 7
+    # The trial ran in a child process, so the labels are decided on the engine the parent built with the adopted
+    # settings. The record names which of the two produced them (issue #125, PR #127 review round 1).
+    assert block["trial_read_through"] == ("one child process per candidate, so the memory a trial put back is "
+                                           "readable")
+    assert block["memory_put_back"] == 1024 * sum(rates)
+    assert block["labels_came_from"] == "the engine the parent built with the adopted settings"
+    assert [t["pid"] for t in block["trials"]] == list(rates)
     event = [e for e in load_manifest(run_dir)["events"] if e["event"] == "eval"][-1]["details"]
     assert event["model_backend"] == "vllm" and event["model_loading"]["max_num_seqs"] == 16
     assert backend.cross_backend_guard({"model_backend": "hf", "model_loading": None}, event)
@@ -346,12 +370,22 @@ def test_the_trial_releases_its_engine_before_the_next_candidate_loads(monkeypat
     monkeypatch.setattr(backend, "vllm_available", lambda: True)
     s = snap([(48 * GIB, 49 * GIB)])
     candidates = backend.vllm_candidates(s, 8 * GIB, 256, steps=(1, 2))
-    released = []
-    monkeypatch.setattr(backend, "release", lambda: released.append(1))
-    backend.tune(candidates, fake_engine, lambda e, st: (128, 1.0))
-    # An engine kept resident while the next candidate loads makes that candidate fail for a reason the record
-    # would read as the candidate's own shape (issue #125, PR #127 review round 1).
-    assert len(released) == len(candidates)
+    calls = []
+
+    def run_trial(settings):
+        calls.append(settings)
+        return {"status": "measured", "tokens": 128, "seconds": 1.0, "tokens_per_s": 128.0,
+                "free_before_bytes": 48 * GIB, "free_after_bytes": 48 * GIB + 128 * GIB,
+                "put_back_bytes": 128 * GIB, "pid": 1000 + len(calls)}
+
+    tuned = backend.tune(candidates, run_trial)
+    # A candidate is decided on the memory its own process had, so the child's reading of free memory is what the
+    # record names, and the memory it put back is readable (issue #125, PR #127 review round 1).
+    assert tuned["trial_read_through"] == ("one child process per candidate, so the memory a trial put back is "
+                                           "readable")
+    assert tuned["memory_put_back"] == 2 * 128 * GIB
+    assert [t["pid"] for t in tuned["trials"]] == [1001, 1002]
+    assert all(t["status"] == "measured" for t in tuned["trials"])
 
 
 def test_the_judge_uses_the_sampling_the_engine_expects(monkeypatch):

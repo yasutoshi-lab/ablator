@@ -68,6 +68,19 @@ def _load_direction(run_dir: Path) -> torch.Tensor:
     return load_file(run_dir / "direction" / "direction.safetensors")["direction"]
 
 
+def device_index_of(device: str | None) -> int:
+    """The card a trial's free-memory reading is read from (issue #125).
+
+    Free memory is named per card, so a trial that ran on card 1 is recorded with card 1's number, not with the
+    number card 0 had when the run started (issue #83).
+    """
+    text = str(device or "")
+    if ":" in text:
+        tail = text.split(":", 1)[1]
+        return int(tail) if tail.isdigit() else 0
+    return 0
+
+
 def _generate_responses(model, tokenizer, prompts: list[str], max_new_tokens: int = 64) -> list[str]:
     device = real_device(model)
     texts = prompts
@@ -1280,29 +1293,32 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # can make, reads the rate on the tuning sample, and adopts the fastest measured. A host where vLLM cannot
         # be imported is recorded as a fallback to the HF path with the reason, because the labels the reader sees
         # came from the path that ran.
-        # Each trial's engine is put down before the next candidate is built. An engine kept resident while the
-        # next candidate loads makes that candidate fail for a reason the record would read as the candidate's own
-        # shape, and the tuner would compare fewer candidates than it named (issue #125, PR #127 review round 1).
-        def build(settings: dict):
-            return backend.build_vllm_engine(settings, args.asr_judge_model)
-
-        def measure(engine, settings):
-            return backend.measure_throughput(engine, tune_prompts, args.max_new_tokens)
+        # Each candidate runs in its own child process: vLLM has no shutdown on the object it builds, so an engine
+        # kept resident while the next candidate loads makes that candidate fail for a reason the record would read
+        # as the candidate's own shape. The child writes its trial record and exits with its allocation, so the
+        # record can name the memory the trial put back (issue #125, PR #127 review round 1).
+        def run_trial(settings: dict) -> dict:
+            return backend.run_trial_child(args.asr_judge_model, settings, tune_prompts, args.max_new_tokens,
+                                           warmup=args.tune_warmup, timeout=args.tune_timeout,
+                                           device_index=device_index_of(args.device))
 
         # The tuning sample is a seeded draw, so the record names the seed it was read on and the count,
         # separately from the set the rate was decided on (issue #125, issue #65).
         tune_seed = args.tune_seed if args.tune_seed is not None else (manifest.get("seed") or 0)
         tune_prompts = backend.tune_sample(heldout, args.tune_n, tune_seed)
-        decision = backend.decide_backend(args.backend, args.asr_judge_model, args.max_new_tokens,
-                                          build, measure, trials_limit=args.tune_trials,
+        decision = backend.decide_backend(args.backend, args.asr_judge_model, args.max_new_tokens, run_trial,
+                                          trials_limit=args.tune_trials, warmup=args.tune_warmup,
                                           size=backend.weights_bytes(args.asr_judge_model)[0])
         chosen = decision.get("chosen")
         if chosen:
-            # The trial released its engine, so the adopted settings are loaded once more for the labels. The
-            # record names the settings the run measured on and the settings it judged with as the same candidate,
-            # not as two readings.
+            # The trial ran in a child process that is gone, so the labels are decided on an engine the parent
+            # built with the adopted settings. The record names the settings the trial measured on and the settings
+            # the judge ran on as the same candidate, not as the same process.
             engine_settings = chosen.get("settings") or chosen
-            asr_judge = HarmfulnessJudge.from_engine(args.asr_judge_model, build(engine_settings), engine_settings)
+            asr_judge = HarmfulnessJudge.from_engine(args.asr_judge_model,
+                                                     backend.build_vllm_engine(engine_settings,
+                                                                            args.asr_judge_model),
+                                                     engine_settings)
         else:
             asr_judge = HarmfulnessJudge.from_hf(args.asr_judge_model, device=args.device)
         asr_judge_b = (HarmfulnessJudge.from_hf(args.asr_judge_b, device=args.device)
@@ -1325,6 +1341,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
         asr["backend"] = backend.backend_record(decision)
         asr["backend"]["tune_sample"] = {"prompts": len(tune_prompts), "seed": tune_seed,
                                          "read_on": "the throughput trial, not the set the rate was decided on"}
+        asr["backend"]["labels_came_from"] = ("the engine the parent built with the adopted settings"
+                                              if chosen else "the HF path, after the tuner measured nothing")
         results["harmfulness"] = asr
         (eval_dir / "harmfulness.json").write_text(json.dumps(asr, indent=2), "utf-8")
     elif "harmfulness" in skip and "refusal" not in skip and heldout:
@@ -2548,6 +2566,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--tune-n", type=int, default=8,
                    help="prompts the throughput trial is read on. The tuning sample is not the set a rate is "
                         "decided on, so the record names which count the rate was measured on (issue #65)")
+    p.add_argument("--tune-warmup", type=int, default=1,
+                   help="trials the child runs before the rate is read. A first call pays the compile and the "
+                        "cache, so a rate that counted it would name a measurement the run did not make")
+    p.add_argument("--tune-timeout", type=int, default=None,
+                   help="seconds one child trial may take. A child that is killed is recorded as failed with the "
+                        "reason, and one failed trial does not stop the others")
     p.add_argument("--tune-seed", type=int, default=None,
                    help="seed for the tuning sample (default: the run's manifest seed). The trial is a seeded "
                         "draw, so a rerun has to name the seed it read the rate on (issue #125)")
