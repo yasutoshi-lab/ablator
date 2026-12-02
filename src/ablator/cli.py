@@ -42,8 +42,9 @@ from .evaluate.refusal import (REFUSAL_LABELS, KeywordJudge, budget_shortfall,
 from .extract.direction import cosine_similarity_matrix, difference_of_means, orthogonalize
 from .extract.residuals import collect_hidden_states
 from .hooks import AblationHook
-from .provenance import (cap_record, load_artifact_model, load_model_and_tokenizer, loader_record,
-                         max_memory_for_load, pinned_commit, real_device, same_base_as_recorded, unresolved_loader)
+from .provenance import (cap_record, largest_shard_file, load_artifact_model, load_model_and_tokenizer,
+                         loader_record, max_memory_parts, pinned_commit, real_device,
+                         same_base_as_recorded, unresolved_loader)
 from .report import claim_types, comparison_table, load_eval_results, plot_tradeoff, render_model_card
 from .retention import SECTION_FILES, check_overwrite, check_readback, protection_note, record_estimate
 
@@ -1235,8 +1236,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # PR #117 review round 2).
     loaded_by_this_call = skip != {name for name, _ in active}
     base_cap = edited_cap = None
+    base_parts = edited_parts = None
     if loaded_by_this_call:
-        base_cap = max_memory_for_load()
+        base_cap, base_parts = max_memory_parts()
         base_model, tokenizer = load_model_and_tokenizer(args.model, load_revision, device=args.device,
                                                          max_memory=base_cap)
         edited_model = None
@@ -1246,13 +1248,17 @@ def cmd_eval(args: argparse.Namespace) -> int:
             # edit (issue #70, review round 12). The cap is read at the moment of this load, so it is not the
             # number the base was read under: the card already carries the base (issue #83).
             weights_source = "artifact"
-            edited_model, edited_cap = load_artifact_model(artifacts, device=args.edited_device or args.device)
+            # The parts are named at the moment of this load, so the record cannot carry the base's number for the
+            # artifact it read through a different call (issue #83, issue #154).
+            edited_cap, edited_parts = max_memory_parts()
+            edited_model, edited_cap = load_artifact_model(artifacts, device=args.edited_device or args.device,
+                                                           max_memory=edited_cap)
         else:
             # No persisted artifact: reconstruct the edit from the manifest (deterministic).
             weights_source = "reconstruction"
             from .edit.search import apply_final_edit as _afe
 
-            edited_cap = max_memory_for_load()
+            edited_cap, edited_parts = max_memory_parts()
             edited_model, tokenizer_e = load_model_and_tokenizer(
                 args.model, load_revision, device=args.edited_device or args.device, max_memory=edited_cap)
             direction = _load_direction(run_dir).to(real_device(edited_model))
@@ -1787,9 +1793,15 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # (docs/proposal.md 3.2 [1]). A call that loaded no model cannot have been read under a cap, so the record
         # names the skipped case apart from the unset one (issue #83, PR #117 review round 2).
         read_under={"loaded_by_this_call": loaded_by_this_call,
-                    "base": cap_record(args.device, base_cap, loaded=loaded_by_this_call),
+                    # The parts are named apart from the cap: the cap is the weight budget, and the headroom named
+                    # here is the amount held outside it for activations. The largest shard file is another number,
+                    # and a file is the unit the device map moves, so a budget smaller than the file could not have
+                    # held it (issue #154).
+                    "base": cap_record(args.device, base_cap, loaded=loaded_by_this_call, parts=base_parts,
+                                       largest_shard=largest_shard_file(args.model)),
                     "edited": cap_record(args.edited_device or args.device, edited_cap,
-                                         loaded=loaded_by_this_call)},
+                                         loaded=loaded_by_this_call, parts=edited_parts,
+                                         largest_shard=largest_shard_file(artifacts))},
         # The class each side's load resolved, named apart from the class the caller named (issue #153). A mapping
         # that answers a base model class produces no logits, so a rate printed as a property of the model cannot be
         # read from such a load. A call that loaded no model resolved no class, so it names nothing here.
@@ -2291,6 +2303,7 @@ def cmd_heal(args: argparse.Namespace) -> int:
 
     trained = None
     heal_cap = None
+    heal_parts = None
     if args.train:
         if not pairs:
             print("heal: cannot train on an empty training set (issue #14)", file=sys.stderr)
@@ -2305,7 +2318,10 @@ def cmd_heal(args: argparse.Namespace) -> int:
         # selected device fail before training even starts. The artifact is read under the cap this load
         # can be read under, not without one (issue #83).
         artifacts = run_dir / "artifacts"
-        edited, heal_cap = load_artifact_model(artifacts, device=args.device)
+        # The cap is named at the moment of the load, and the parts are named with it, so a record that trained
+        # nothing names no cap (issue #83, issue #154).
+        heal_cap, heal_parts = max_memory_parts()
+        edited, heal_cap = load_artifact_model(artifacts, device=args.device, max_memory=heal_cap)
         tokenizer = AutoTokenizer.from_pretrained(args.model, revision=args.revision)
         # A training step's time is not the throughput the doubling search measures: it depends on the optimizer
         # and the adapter as much as on the batch shape, so the search's reading does not apply here. The run uses
@@ -2338,7 +2354,8 @@ def cmd_heal(args: argparse.Namespace) -> int:
                               # for. The record also says whether that cap could constrain the placement, which it
                               # cannot when the device was named as it is (issue #83, PR #117 review round 1).
                               read_under={"loaded_by_this_call": bool(trained),
-                                          "read": cap_record(args.device, heal_cap, loaded=bool(trained))})
+                                          "read": cap_record(args.device, heal_cap, loaded=bool(trained),
+                                                      parts=heal_parts, largest_shard=largest_shard_file(args.model))})
 
     if decision and not decision["passed"]:
         print(f"heal did not pass: {decision['reasons']} (issue #14)", file=sys.stderr)

@@ -109,8 +109,12 @@ def test_a_shard_file_larger_than_the_per_device_budget_is_not_read_as_an_enforc
     row = provenance.cap_record("auto", {0: 5_000}, loaded=True, parts=parts, largest_shard=shard)
     # The file is bigger than the budget for that device, and a file is not split, so the cap could not have
     # constrained this load. The record names the two numbers apart.
-    assert row["cap_enforced_by_the_device_map"] is False
-    assert "cannot be split" in row["reason"] and "9000" in row["reason"]
+    # The file size does not answer which device the shard went to, so the enforcement flag stays the device map's
+    # own reading. The record names the two numbers apart instead of claiming a placement (issue #154, PR #156
+    # review round 1).
+    assert row["cap_enforced_by_the_device_map"] is True
+    assert "could not hold the unit" in row["shard_cannot_fit_note"] and "9000" in row["shard_cannot_fit_note"]
+    assert "does not claim which device" in row["shard_cannot_fit_note"]
     assert row["largest_shard_file"]["size_bytes"] == 9000
     assert row["weight_budget_parts"]["per_device"]["0"]["weight_budget_used"] == 5_000
     assert row["weight_budget_parts"]["per_device"]["0"]["activation_headroom_read_from_the_card_total"] == 1_200
@@ -152,3 +156,40 @@ def test_the_trials_are_written_before_the_search_raises(monkeypatch, tmp_path):
     assert trials[0]["cache_cleared"]["cleared"] is False
     assert event["details"]["batch_search"]["adopted"] is None
     assert event["status"] == "error"
+
+def test_the_eval_event_names_the_parts_of_the_cap_it_read(monkeypatch, tmp_path):
+    run, reports = _run(tmp_path, monkeypatch, FakeModel)
+    # Two loads on one card read different free memory, so the parts named for each side are that load's reading.
+    # One number for both would name a budget neither load was read under (issue #83).
+    reads = [(10 * GIB, 24 * GIB), (6 * GIB, 24 * GIB), (3 * GIB, 24 * GIB)]
+    monkeypatch.setattr(provenance.torch.cuda, "mem_get_info", lambda idx=0: reads.pop(0))
+    monkeypatch.setenv("ABULATOR_MAX_MEMORY", '{"0": "20GiB", "cpu": "64GiB"}')
+    monkeypatch.setattr(cli, "pinned_commit", lambda record, prov, model, revision: (
+        {"model": model, "requested_revision": revision, "resolved_revision": None}, None))
+    monkeypatch.setattr(cli, "load_prompt_set", lambda root, kind, name: SimpleNamespace(name=name, prompts=["p"]))
+    monkeypatch.setattr(cli, "first_token_kl", lambda *a, **k: 0.01)
+    monkeypatch.setattr(cli, "teacher_forced_divergence", lambda *a, **k: 0.02)
+    monkeypatch.setattr(cli, "overrefusal_rate_full", lambda *a, **k: {"count": 0, "n": 1, "responses": ["ok"]})
+    (run / "artifacts").mkdir()
+    monkeypatch.setattr(provenance, "check_message", lambda path: None)
+    # The artifact side names the parts from the same reading the load used, not from a second card reading.
+    monkeypatch.setattr(cli, "load_artifact_model",
+                        lambda source, **kwargs: (FakeModel(), kwargs.get("max_memory")))
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", lambda source, revision=None, **kw: (
+        FakeModel(), SimpleNamespace(name="tok")))
+
+    assert main(["eval", "--model", "m", "--run-dir", str(run), "--reports-dir", str(reports),
+                 "--arm", "gate", "--paired-n", "0", "--device", "auto"]) == 0
+    event = [e for e in manifest_mod.load(run)["events"] if e["event"] == "eval"][-1]
+    read_under = event["details"]["read_under"]
+    base_parts = read_under["base"]["weight_budget_parts"]["per_device"]["0"]
+    edited_parts = read_under["edited"]["weight_budget_parts"]["per_device"]["0"]
+    assert base_parts["weight_budget_used"] == 10 * GIB - HEADROOM
+    assert edited_parts["weight_budget_used"] == 6 * GIB - HEADROOM
+    assert base_parts["weight_budget_used"] != edited_parts["weight_budget_used"]
+    # The headroom is named apart from the budget. The record does not call one number by both names.
+    assert base_parts["activation_headroom_read_from_the_card_total"] == HEADROOM
+    assert "weight budget" in read_under["base"]["note"]
+    # The two loads consumed the two readings the test named for them. The reading left here belongs to
+    # a step this test does not name, so the record cannot carry it as either load's cap (issue #154).
+    assert len(reads) == 1

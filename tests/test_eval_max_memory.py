@@ -145,10 +145,12 @@ def test_eval_records_the_cap_each_side_was_read_under(tmp_path, monkeypatch):
                 SimpleNamespace(name="tok"))
 
     monkeypatch.setattr(cli, "load_model_and_tokenizer", fake_model)
+    # The cap the record names is the number the load was given, so the fake answers with the value it received
+    # instead of reading the card a second time. A second reading would put two numbers in one record for one card
+    # (issue #154, PR #156 review round 1).
     monkeypatch.setattr(cli, "load_artifact_model",
                         lambda source, **kwargs: (SimpleNamespace(name=str(source), under=kwargs.get("max_memory"),
-                                                                  lm_head=object()),
-                                                  provenance.max_memory_for_load()))
+                                                                  lm_head=object()), kwargs.get("max_memory")))
     # The class name here is the test's own fake answering, not the environment's mapping. The record keeps who
     # answered as a field the caller fills, so this suite names itself (issue #153).
     monkeypatch.setattr(cli, "loader_record", lambda model, *, named_by: provenance.loader_record(

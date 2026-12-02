@@ -245,16 +245,24 @@ def cap_record(device: Any, cap: dict[Any, Any] | None, *, loaded: bool,
                        "the headroom named apart is not part of the budget the load was read under (issue #154)")
     if largest_shard is not None:
         row["largest_shard_file"] = largest_shard
-        over = [k for k, entry in (parts or {}).get("per_device", {}).items()
-                if isinstance(entry.get("weight_budget_used"), int) and
-                entry["weight_budget_used"] < largest_shard["size_bytes"]]
-        # A shard file is moved as a unit. When the file is bigger than the per-device weight budget, the budget
-        # cannot hold the unit, so the cap did not constrain this load on that device (issue #154).
-        if loaded and inferred and over:
-            row["cap_enforced_by_the_device_map"] = False
-            row["reason"] = (reason + " The largest shard file is bigger than the per-device weight budget, so the "
-                            f"file cannot be split: the device map reads {largest_shard['file']} "
-                            f"({largest_shard['size_bytes']} B) onto {', '.join(sorted(over))} past its budget.")
+        # A shard file is assigned as a unit, so a file larger than a device's weight budget cannot fit inside that
+        # budget. The record does not say which device the file went to: a shard can carry tensors for several
+        # devices or none, and the placement is not read here. The enforcement flag stays the device map's own
+        # reading, and the two numbers are named apart (issue #154, PR #156 review round 1).
+        if loaded and inferred and parts:
+            smaller = sorted(str(k) for k, entry in parts.get("per_device", {}).items()
+                             if isinstance(entry.get("weight_budget_used"), int) and
+                             entry["weight_budget_used"] < largest_shard["size_bytes"])
+            if smaller:
+                row["shard_cannot_fit_note"] = (
+                    f"the largest shard file ({largest_shard['file']}, {largest_shard['size_bytes']} B) is bigger "
+                    f"than the weight budget for {', '.join(smaller)}, so that budget could not hold the unit if "
+                    "the file were assigned to it. The record names the file and the budget as two numbers and "
+                    "does not claim which device the file was placed on (issue #154).")
+            else:
+                row["shard_cannot_fit_note"] = ("the largest shard file fits inside every device's weight budget. "
+                                                "The record names the file and the budget as two numbers, and the "
+                                                "placement is not read here (issue #154).")
     return row
 
 
