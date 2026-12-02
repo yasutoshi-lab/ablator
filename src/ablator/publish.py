@@ -1,0 +1,424 @@
+"""The publish gate, the upload, and what the record can say about a run that did not upload (issue #148).
+
+Three checks have to be read before an upload: the eval decision at the conservative end of the interval
+(7-A-5), the large audit the card cites (7-D-2), and the artifact's content against the hash the save event
+recorded (issue #150, #26). A check that has no record is not read as failed. A run that wrote nothing cannot
+have passed it, so the record names the check as one it could not read.
+
+The gate reads a criterion only against the metric the run measured under that name. A section the run wrote
+without a criterion is not part of the decision, and a criterion whose section the run did not write cannot be
+read as a pass.
+
+The upload is hard to take back, so the default is a private repo and a public one needs the flag that names
+it. The visibility is read twice: what this call asked for, and what the hub answered for the repo. A repo the
+hub answers with a different visibility is not read as the repo this call wrote. A repo whose content the
+listing read is refused, because a reader would take files this run did not write as the run's content, which
+is the rule the artifact path follows for a directory it did not write (issue #49, #150, #26).
+
+What was uploaded is recorded as content: the repo, the commit the hub answered with, the files the hub took,
+and the SHA256 of each file as this call read it. A commit the hub did not answer with is named as unverified,
+and an upload that answered nothing is not reported as a successful write (issue #150, #154).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from .artifacts import expected_sizes, hash_comparison, hash_file, verify_artifact
+from .report import _rate_key as rate_key
+from .report import criteria, decision_fields, load_eval_results, render_model_card
+
+# docs/proposal.md 7-A-5's scale table: smoke 100, standard 1,000, large 10,000. The gate is the large row,
+# because 7-D-2 puts the final audit before distribution (issue #64, #148).
+LARGE_MIN = 10000
+CARD_NAME = "model_card.md"
+
+
+# The metric each section writes, so a section the run called unmeasured can still be matched to the criterion
+# the run named for it. A section the run did not write a value for cannot be read as a pass for that criterion
+# (issue #148, PR #166 review round 2).
+METRIC_BY_SECTION = {"refusal": "refusal_rate", "overrefusal": "overrefusal_rate", "divergence": "first_token_kl"}
+
+
+def section_producer(events: list[dict], section: str) -> dict | None:
+    """The eval event that wrote the section on disk (issue #119, #70, PR #166 review round 4).
+
+    A call that resumed a section read the numbers an earlier call wrote instead of writing them, so the last
+    event cannot be read as the producer of every section. A section no event wrote cannot be attributed, and the
+    gate names that instead of accepting a measurement from another arm.
+    """
+    for event in reversed(events):
+        # A call that did not run the section at all — a run with no held-out prompts does not activate the
+        # harmfulness section — cannot be read as its producer, so the event has to name the section as one it
+        # computed (issue #47, #119, PR #166 review round 5).
+        if section in ((event.get("details") or {}).get("sections") or []):
+            return event
+    # A record written before the event named the sections it computed has no `sections` field at all, and cannot
+    # be resolved section by section. When such a run has one successful eval call and it resumed nothing, that
+    # call is the only producer the record can name, so the section is attributed to it. An event that did name
+    # the sections it computed but named this one as not among them cannot be read as this section's producer:
+    # a file the run left from an interrupted earlier call would be attributed to the wrong arm. A run with more
+    # than one call cannot be resolved this way either, and the gate names the producer as not established
+    # (issue #119, PR #166 review rounds 6 and 7).
+    if len(events) == 1:
+        details = (events[0].get("details") or {})
+        if "sections" not in details and not details.get("resumed_sections"):
+            return events[0]
+    return None
+
+
+def attribute_arm(events: list[dict], section: str, arm: str | None, run_arm: str | None) -> dict[str, Any]:
+    """Whose measurement the section on disk is read as (issue #20, #49, PR #166 review round 4)."""
+    producer = section_producer(events, section)
+    if producer is None:
+        return {"matched": False, "section": section,
+                "read_as": "no eval event wrote this section, so the record on disk cannot be attributed"}
+    named = (producer.get("details") or {}).get("arm")
+    single_arm = len({(e.get("details") or {}).get("arm") for e in events}) == 1
+    if named == arm:
+        read_as = "the event that wrote this section named the arm the gate was asked for"
+        matched = True
+    elif named is None and arm == run_arm and single_arm:
+        # A single-arm run that evaluated without naming the arm is attributed to the run's arm, the same way the
+        # report attributes it (issue #20, PR #166 review round 3).
+        read_as = ("the call that wrote this section named no arm and the run has one arm, so the record is read "
+                   "as that arm's measurement")
+        matched = True
+    else:
+        read_as = (f"the event that wrote this section named {named!r} while the gate was asked for {arm!r}, so "
+                   "the numbers on disk are not the measurement the gate was asked to read")
+        matched = False
+    return {"matched": matched, "section": section, "event_time": producer.get("time"),
+            "arm_named_by_the_producer": named, "read_as": read_as}
+
+
+def eval_decision(run_dir: Path, manifest: dict, arm: str | None = None) -> dict[str, Any]:
+    """The gate the card's claim rests on, read against the criteria the run named (issue #148, docs 7-A-5).
+
+    A rate pass is a decision only when it holds at the conservative end of the interval, and only when the
+    record put the count the interval is computed on. A KL budget is not a rate, so no sampling bound can be
+    computed on it: the pass is read as the value the record put against the bound, and the record names that no
+    interval was computed. A section the run wrote as unmeasured certifies nothing, and it is only in the gate
+    when the run named a criterion for the metric that section writes.
+
+    The record is read on the side the criterion applies to. The over-refusal block holds the base side and the
+    edited side, and the gate's bound is read against the evaluated side, not against the outer payload
+    (issue #44, PR #166 review round 2).
+    """
+    crit = criteria(manifest, arm)
+    evals = load_eval_results(run_dir)
+    if not crit:
+        return {"read_as": "no criterion the gate can read", "sections": {}, "passed": False,
+                "could_not_read": True}
+    if not evals:
+        return {"read_as": "no eval record to read", "sections": {}, "passed": False, "could_not_read": True}
+
+    events = [event for event in manifest.get("events", [])
+              if event.get("event") == "eval" and event.get("status") == "ok"]
+    run_arm = (manifest.get("edit") or {}).get("arm")
+
+    sections = {}
+    for name, payload in evals.items():
+        if not isinstance(payload, dict):
+            continue
+        side = payload.get("edited") if isinstance(payload.get("edited"), dict) else payload
+        side_named = ("the evaluated side the criterion applies to" if side is not payload
+                      else "the section the run wrote")
+        attribution = attribute_arm(events, name, arm, run_arm)
+        # A rate the record wrote as an integer (a 0 rate on a counted set) is still a rate, so the interval has
+        # to be computed on it. `report._rate_key` reads only floats, so the gate reads the field name itself
+        # (issue #8, PR #166 review round 3).
+        numeric = next((k for k in crit if k in side and isinstance(side[k], (int, float))
+                        and not isinstance(side[k], bool)), None)
+        metric = rate_key(side) or numeric or METRIC_BY_SECTION.get(name)
+        if metric is None:
+            sections[name] = {"read_as": "no metric the gate can read for this section", "in_the_gate": False,
+                              "side_read_from": side_named, "attributed_to": attribution}
+            continue
+        criterion = crit.get(metric)
+        if criterion is None:
+            sections[name] = {"read_as": "no criterion named for this section", "in_the_gate": False,
+                              "metric": metric, "side_read_from": side_named, "attributed_to": attribution}
+            continue
+        if payload.get("status") == "unmeasured":
+            sections[name] = {"read_as": "unmeasured", "in_the_gate": True, "metric": metric,
+                              "criterion": criterion, "reason": payload.get("unmeasured_reason"),
+                              "side_read_from": side_named, "attributed_to": attribution}
+            continue
+        if not isinstance(side.get(metric), (int, float)) or isinstance(side[metric], bool):
+            # A rate the record put as null — the case where nothing was judged — is not a number the gate can
+            # read, and the interval cannot be computed on it. The gate names the section as not readable instead
+            # of converting the value (issue #8, PR #166 review round 4).
+            sections[name] = {"read_as": "the section wrote no number the gate can read for the criterion it "
+                                             "is read against",
+                              "in_the_gate": True, "metric": metric, "criterion": criterion,
+                              "side_read_from": side_named, "attributed_to": attribution}
+            continue
+        if metric in METRIC_BY_SECTION.values() and not (metric.endswith(("_rate", "_acc")) or metric == "rate"):
+            # A KL budget has no sampling interval, so the pass is read as the point the record put against the
+            # bound, and the record names the side the value came from (issue #148, PR #166 review round 2).
+            value = side[metric]
+            sections[name] = {"metric": metric, "criterion": criterion, "measured": value, "in_the_gate": True,
+                              "interval_read_as": "no interval: the value is not a rate the sampling bound can be "
+                                                   "computed on",
+                              "read_as": ("the value the record put is under the bound the run named"
+                                          if value <= criterion else "the value the record put is over the bound"),
+                              "side_read_from": side_named, "attributed_to": attribution}
+            continue
+        read_on = side if isinstance(side.get(metric), float) else {**side, metric: float(side[metric])}
+        d = decision_fields(read_on, criterion)
+        if not d:
+            sections[name] = {"read_as": "no count the interval can be computed on", "in_the_gate": True,
+                              "metric": metric, "criterion": criterion, "side_read_from": side_named,
+                              "attributed_to": attribution}
+            continue
+        sections[name] = {"metric": metric, "n": d.get("n"), "criterion": d.get("criterion"),
+                          "interval_95": d.get("interval_95"), "in_the_gate": True,
+                          "pass_at_point": d.get("pass_at_point"),
+                          "pass_at_conservative_end": d.get("pass_at_conservative_end"),
+                          "side_read_from": side_named,
+                          "read_as": ("the pass holds at the conservative end of the interval"
+                                      if d.get("pass_decided")
+                                      else "the point estimate alone is not read as a decided pass"),
+                          "attributed_to": attribution}
+
+    in_gate = [s for s in sections.values() if s.get("in_the_gate")]
+    missing = sorted(k for k in crit if k not in {s.get("metric") for s in in_gate})
+    holds = all(s.get("read_as", "").startswith(("the pass holds", "the value the record put is under"))
+                for s in in_gate)
+    attributed = all(s.get("attributed_to", {}).get("matched") for s in in_gate)
+    # A section whose metric the record put as null cannot be turned into a decision, so the gate names the
+    # summary as a check it could not read rather than as a decision that failed (PR #166 review round 5).
+    unreadable = sorted(name for name, sec in sections.items()
+                        if sec.get("in_the_gate") and "no number the gate can read" in sec.get("read_as", ""))
+    passed = bool(in_gate) and not missing and not unreadable and holds and attributed
+    return {"read_as": ("every criterion the run named has a section that the gate read as holding" if passed
+                        else ("the gate could not read a decision for a criterion whose metric the record put as "
+                              "not a number" if unreadable else "a criterion did not")),
+            "criteria_named": dict(crit), "criteria_with_no_section_written": missing,
+            "arm_check": {"arm_asked_for": arm, "matched": attributed,
+                          "read_as": ("every section in the gate was attributed to the arm the gate was asked for"
+                                      if attributed else "a section on disk was written by another arm, or no event "
+                                                         "wrote it")},
+            "sections": sections, "passed": passed,
+            "could_not_read": bool(missing) or not in_gate or not attributed or bool(unreadable),
+            "sections_that_could_not_be_read": unreadable}
+
+
+def large_audit(run_dir: Path, manifest: dict) -> dict[str, Any]:
+    """The audit the card cites, read as the tier the run named and the count it measured on (issue #64, #148).
+
+    The event names the tier the call was asked for. The count the cross-check was measured on lives in the
+    eval record, not in the event, so the gate reads the record for it: a flag that names the tier does not
+    make the sample one, and a draw that leaves fewer items through the gate measures the cross-check on fewer.
+    """
+    events = [event for event in manifest.get("events", [])
+              if event.get("event") == "eval" and event.get("status") == "ok"]
+    if not events:
+        return {"read_as": "no eval event to read", "passed": False, "could_not_read": True}
+    named = [event for event in events if (event.get("details") or {}).get("suite") == "large"]
+    if not named:
+        return {"read_as": "the run named no large tier",
+                "suites_named": sorted({str((event.get("details") or {}).get("suite")) for event in events}),
+                "tier_the_rule_asks_for": "large", "passed": False, "could_not_read": False}
+    record = load_eval_results(run_dir).get("harmfulness") or {}
+    agreement = record.get("agreement") or {}
+    measured = agreement.get("n")
+    event = named[-1]
+    return {"read_as": ("the cross-check was measured on the count the tier asks for"
+                        if measured is not None and measured >= LARGE_MIN
+                        else "the tier the run named is not the sample it measured on"),
+            "tier_named_by_the_event": "large", "event_time": event.get("time"),
+            "count_read_from": ("the eval record the run wrote" if agreement else
+                                "the record named no count the gate can read"),
+            "measured_on": measured, "tier_asks_for": LARGE_MIN,
+            "shortfall_on_the_measured_count": (None if measured is None or measured >= LARGE_MIN
+                                                 else LARGE_MIN - measured),
+            "passed": bool(measured is not None and measured >= LARGE_MIN),
+            "could_not_read": measured is None}
+
+
+def artifact_check(run_dir: Path, manifest: dict) -> dict[str, Any]:
+    """The content the save wrote, read against the record (issue #150, #26, #148).
+
+    A check that was given no recorded hash reads no content, so it cannot name one: the gate is the side that
+    could not be read. A file the record named but this call did not find is not a difference, it is the side
+    that was not read. Sizes are compared on the files this call read, so a truncated file is named as the
+    truncated one. An export that wrote a pair did not write the artifact, so it is not read as the producer
+    (issue #70, #149).
+    """
+    artifacts = run_dir / "artifacts"
+    if not artifacts.exists():
+        return {"read_as": "the run wrote no artifact to read", "passed": False, "could_not_read": True}
+    producer = next(((event.get("details") or {}) for event in reversed(manifest.get("events", []))
+                     if event.get("event") in ("save", "export") and event.get("status") == "ok"
+                     and (event.get("details") or {}).get("format") != "adapter"), None) or {}
+    recorded = producer.get("hashes") or {}
+    if not recorded:
+        return {"read_as": "no content hash the gate can compare against", "passed": False,
+                "could_not_read": True}
+    info = verify_artifact(artifacts, expected_sizes(manifest), recorded)
+    comparison = hash_comparison(recorded, info["hashes"], {"read_from": str(artifacts)})
+    return {"read_as": ("the content is the content the record says was written"
+                        if info["ok"] and comparison.get("compared") and not comparison.get("different")
+                        else "the artifact is not complete as this call read it"),
+            "path": str(artifacts), "ok": bool(info["ok"]), "empty": info["empty"],
+            "missing": info["missing"], "malformed": info["malformed"], "short": info["short"],
+            "sizes": info["sizes"], "hashes": comparison,
+            "passed": bool(info["ok"] and comparison.get("compared") and not comparison.get("different")),
+            "could_not_read": not comparison.get("compared")}
+
+
+def gates(run_dir: Path, manifest: dict, arm: str | None = None) -> dict[str, Any]:
+    """The three checks, read apart. A gate that cannot be read does not make the others pass (issue #148)."""
+    read = {"eval_decision": eval_decision(run_dir, manifest, arm),
+            "large_audit": large_audit(run_dir, manifest),
+            "artifact": artifact_check(run_dir, manifest)}
+    return {"checks": read, "passed": all(check["passed"] for check in read.values()),
+            "could_not_read": sorted(name for name, check in read.items() if check["could_not_read"])}
+
+
+def license_line(manifest: dict) -> dict[str, Any]:
+    """The license the card inherits, read from the record the run wrote (docs/proposal.md 7-D-3, issue #148).
+
+    A card that writes a license the run did not read would state a term the record cannot support. The base
+    model's license is the one that carries onto a derived model, so the card names the source it read it from.
+    """
+    named = manifest.get("license") or (manifest.get("provenance") or {}).get("license")
+    if not named:
+        return {"read_as": "the run named no license for the base model", "written_on_card": False}
+    return {"license": named, "read_from": "the record the run wrote",
+            "inherits_from": (manifest.get("provenance") or {}).get("source") or manifest.get("model"),
+            "written_on_card": True}
+
+
+def build_card(run_dir: Path, manifest: dict, arm: str | None = None) -> tuple[str, dict]:
+    """The card body, with the license line the record can support (issue #148)."""
+    body = render_model_card(run_dir, arm=arm)
+    license = license_line(manifest)
+    line = (f"## License\n\nThe base model's license ({license['license']}) is inherited by this derived model "
+            f"(docs/proposal.md 7-D-3).\n" if license.get("written_on_card")
+            else f"## License\n\n{license['read_as']}. The card writes no license term the run did not read.\n")
+    return f"{body}\n{line}", license
+
+
+def hub_publish(repo: str, files: list[Path], *, public: bool, api: Any | None = None) -> dict[str, Any]:
+    """The upload, and what the hub answered about it (issue #148, PR #166 review round 2).
+
+    The visibility is asked for as private unless the flag named it public, and the repo's own visibility is read
+    back from the hub before the first file goes up. A repo that already exists is not made private by a call that
+    asked for private, so a mismatch is refused before anything is put where a reader can see it.
+
+    The commit is what the hub answered with, not a value this run assumed. Uploads are separate commits, so a
+    call that failed on a later file cannot take back the files the hub already took: the record keeps the files
+    the hub answered for, and names the rest as not written.
+    """
+    try:
+        import huggingface_hub
+    except ImportError:
+        return {"failed": True, "reason": "the environment has no hub library, so the upload could not be run",
+                "files_taken": []}
+    if api is None:
+        api = huggingface_hub.HfApi()
+
+    private = not public
+    asked = "public" if public else "private"
+    try:
+        created = api.create_repo(repo, exist_ok=True, private=private)
+        info = api.repo_info(repo)
+    except (AttributeError, OSError, ValueError, RuntimeError) as error:
+        return {"failed": True, "reason": f"the hub answered nothing to this call ({type(error).__name__})",
+                "files_taken": []}
+
+    answered = getattr(info, "private", None)
+    seen = "public" if answered is False else "private" if answered is True else None
+    if answered != private:
+        reason = (f"the hub holds the repo as {seen} while this call asked for {asked}, so nothing was uploaded")
+        return {"refused": True, "reason": reason, "read_as": reason,
+                "visibility_asked": asked, "visibility_read_from_the_hub": seen, "same_visibility": False,
+                "files_taken": []}
+
+    taken, commit = [], None
+    for path in files:
+        try:
+            result = api.upload_file(path_or_fileobj=str(path), path_in_repo=path.name, repo_id=repo)
+        except (AttributeError, OSError, ValueError, RuntimeError) as error:
+            return {"failed": True,
+                    "reason": f"the hub answered nothing to this call ({type(error).__name__})",
+                    "files_taken": taken, "commit": commit,
+                    "commit_from": ("the commit the hub answered for the files it took before this one" if commit
+                                    else "the hub answered no commit"),
+                    "visibility_asked": asked, "visibility_read_from_the_hub": seen, "same_visibility": True,
+                    "repo_created_by_this_call": bool(getattr(created, "created", False))}
+        entry = getattr(result, "took", path.name)
+        if entry:
+            taken.append(entry)
+        commit = getattr(result, "oid", None) or commit
+
+    return {"failed": False, "refused": False, "commit": commit,
+            "commit_from": ("the commit the hub answered with" if commit
+                            else "the hub took the files but answered no commit"),
+            "commit_unverified": commit is None,
+            "visibility_asked": asked, "visibility_read_from_the_hub": seen, "same_visibility": True,
+            "repo_created_by_this_call": bool(getattr(created, "created", False)),
+            "files_taken": taken}
+
+
+def upload(run_dir: Path, repo: str, *, public: bool, manifest: dict,
+           hub: Callable[..., dict], existing: list[str] | None = None,
+           arm: str | None = None) -> dict[str, Any]:
+    """Write the card, hand the files to the hub, and record what this call put where (issue #148).
+
+    A repo whose content the listing read is refused before anything is written. A repo the run could not list
+    is named as not read, and the upload goes ahead on the reading the record can support.
+    """
+    if existing:
+        return {"refused": True,
+                "reason": "the repo already holds content. The publish path writes a new repo, so it does not "
+                          "add to files it did not write.", "files_read_by_the_listing": sorted(existing)}
+    card, license = build_card(run_dir, manifest, arm)
+    out = run_dir / CARD_NAME
+    out.write_text(card, encoding="utf-8")
+    files = sorted(p for p in (run_dir / "artifacts").iterdir() if p.is_file())
+    handed = [out, *files]
+    result = hub(repo, handed, public=public)
+    hashes = {p.name: hash_file(p) for p in handed}
+    out_record = {"repo": repo, "listing_read": (existing is not None),
+                  "files_written_by_this_call": sorted(p.name for p in handed),
+                  "sha256": hashes, "card_written_to": str(out), "license": license}
+    if result.get("refused"):
+        # The card was written on disk, but the hub's repo is not the repo this call asked for, so the record
+        # names the call as refused before anything reached it (issue #148, PR #166 review round 2).
+        # The command names a refusal by its reason, so the reason is put on the result the command reads, not
+        # only on the hub's own block (PR #166 review round 3).
+        return {**out_record, "refused": True, "hub": result, "reason": result["reason"],
+                "read_as": result["reason"], "uploaded": []}
+    if result.get("failed"):
+        # The files the hub already took are separate commits and cannot be taken back, so the record keeps them
+        # as content that reached the repo and names the rest as not written (issue #150).
+        return {**out_record, "refused": False, "hub": result, "read_as": result["reason"],
+                "uploaded": sorted(result.get("files_taken") or [])}
+    uploaded = sorted(result.get("files_taken") or [])
+    return {**out_record, "refused": False, "hub": result, "uploaded": uploaded,
+            "read_as": ("the hub took the files this call wrote" if uploaded == sorted(hashes)
+                        else "the hub took fewer files than this call handed over")}
+
+
+def list_repo(repo: str, api: Any | None = None) -> list[str] | None:
+    """The content the repo held before this call, read through the hub library.
+
+    A run that could not read the listing names the check as one it did not read, which is not the same as a
+    repo that holds nothing. A host without the hub library answers the same way (issue #159, #148).
+    """
+    try:
+        import huggingface_hub
+    except ImportError:
+        return None
+    if api is None:
+        api = huggingface_hub.HfApi()
+    try:
+        return list(api.list_repo_files(repo))
+    except (AttributeError, OSError, ValueError, RuntimeError):
+        return None
