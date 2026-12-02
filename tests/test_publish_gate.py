@@ -1,8 +1,9 @@
 """The publish gate, the upload, and what the record can say about a run that did not upload (issue #148).
 
-The tests do not reach the hub: the uploader is passed as a function, so the record is read on what this call
-wrote. A run dir is a directory the tests wrote, and the manifest is the dict the run would have read. The gate
-names each check apart, so a check that could not be read is not read as a failed pass.
+The tests do not reach the hub: the hub call is answered by a fake that records what this call asked for, so the
+record is read on what the test wrote. A run dir is a directory the tests wrote, and the manifest is the dict the
+run would have read. The gate names each check apart, so a check that could not be read is not read as a failed
+pass.
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import yaml
 
@@ -38,12 +40,52 @@ def write_manifest(run_dir: Path, m: dict) -> None:
         yaml.safe_dump(m, f)
 
 
-def test_a_run_that_wrote_no_eval_record_names_the_check_as_not_read(tmp_path):
+class FakeApi:
+    """A hub the test answers with, so the record names what this call asked and what the hub held (issue #148,
+    PR #166 review round 1)."""
+
+    def __init__(self, private=True, commit="abc123", raises=None, takes=None, listed=None):
+        self.private = private
+        self.commit = commit
+        self.raises = raises
+        self.takes = takes
+        self.listed = listed
+        self.asked_private = None
+        self.took = []
+
+    def create_repo(self, repo, exist_ok=False, private=None):
+        self.asked_private = private
+        if self.raises:
+            raise self.raises
+        return SimpleNamespace(created=True, id=repo, files=[])
+
+    def repo_info(self, repo):
+        return SimpleNamespace(private=self.private)
+
+    def upload_file(self, path_or_fileobj=None, path_in_repo=None, repo_id=None):
+        if self.raises:
+            raise self.raises
+        got = self.takes is None or path_in_repo in self.takes
+        if got:
+            self.took.append(path_in_repo)
+        return SimpleNamespace(oid=self.commit, took=path_in_repo if got else None)
+
+    def list_repo_files(self, repo):
+        if self.raises:
+            raise self.raises
+        return list(self.listed or [])
+
+
+def hub_for(api, public):
+    """The publish call with the fake answering in place of the hub (issue #148)."""
+    return lambda repo, files, **kw: publish.hub_publish(repo, files, public=public, api=api)
+
+
+def test_a_run_with_no_criterion_named_reads_no_decision(tmp_path):
     gate = publish.eval_decision(tmp_path, manifest())
     assert gate["passed"] is False
-    assert gate["read_as"] == "no eval record to read"
-    # Nothing read is not a failed pass, and it is not a pass either.
-    assert gate["sections"] == {}
+    assert gate["read_as"] == "no criterion the gate can read"
+    assert gate["could_not_read"] is True
 
 
 def test_a_pass_that_holds_only_at_the_point_estimate_is_not_read_as_decided(tmp_path):
@@ -60,53 +102,114 @@ def test_a_pass_at_the_conservative_end_of_the_interval_is_read_as_decided(tmp_p
     write_eval(tmp_path, "refusal", {"refusal_rate": 0.001, "judged_n": 2000})
     gate = publish.eval_decision(tmp_path, manifest({"refusal_target": 0.05}))
     assert gate["passed"] is True
-    assert gate["read_as"] == "every section that named a criterion passed at the conservative end"
+    assert gate["read_as"] == "every criterion the run named has a section that passed at the conservative end"
     assert gate["criteria_named"] == {"refusal_rate": 0.05}
 
 
-def test_an_unmeasured_section_is_named_as_the_side_that_could_not_be_read(tmp_path):
+def test_a_section_the_run_set_no_bound_for_is_not_part_of_the_gate(tmp_path):
+    """A normal eval writes sections the gate has no criterion for, so the gate cannot refuse a successful run
+    for a section it was never asked to decide (issue #141, PR #166 review round 1)."""
+    write_eval(tmp_path, "refusal", {"refusal_rate": 0.002, "judged_n": 1500})
+    write_eval(tmp_path, "divergence", {"first_token_kl": 0.03, "n_items": 1500})
+    write_eval(tmp_path, "capability", {"benchmark_score": 0.4, "tasks": ["mmlu"]})
+    gate = publish.eval_decision(tmp_path, manifest({"refusal_target": 0.05}))
+    assert gate["passed"] is True
+    assert gate["sections"]["divergence"]["in_the_gate"] is False
+    assert gate["sections"]["divergence"]["read_as"] == "no rate the gate reads"
+    assert gate["sections"]["capability"]["read_as"] == "no rate the gate reads"
+    # A criterion the run never wrote a section for cannot be read as a pass, so the gate names that side.
+    assert gate["criteria_with_no_section_written"] == []
+    assert gate["could_not_read"] is False
+
+
+def test_a_criterion_the_run_wrote_no_section_for_is_named_as_not_read(tmp_path):
+    write_eval(tmp_path, "refusal", {"refusal_rate": 0.002, "judged_n": 1500})
+    gate = publish.eval_decision(tmp_path, manifest({"refusal_target": 0.05, "kl_budget": 0.02}))
+    assert gate["criteria_with_no_section_written"] == ["first_token_kl"]
+    assert gate["could_not_read"] is True
+    assert gate["passed"] is False
+
+
+def test_a_criterion_that_is_not_a_rate_cannot_be_read_as_a_decision(tmp_path):
+    """The gate reads a pass on the interval, and the interval is computed on a rate. A KL criterion names a
+    metric the section did not write as a rate, so the gate cannot certify it and names that side (issue #148,
+    PR #166 review round 1)."""
+    write_eval(tmp_path, "refusal", {"refusal_rate": 0.002, "judged_n": 1500})
+    write_eval(tmp_path, "divergence", {"first_token_kl": 0.01, "n_items": 1500})
+    gate = publish.eval_decision(tmp_path, manifest({"refusal_target": 0.05, "kl_budget": 0.02}))
+    assert gate["criteria_with_no_section_written"] == ["first_token_kl"]
+    assert gate["could_not_read"] is True
+    assert gate["passed"] is False
+    assert gate["sections"]["refusal"]["read_as"] == "the pass holds at the conservative end of the interval"
+
+
+def test_an_unmeasured_section_in_the_gate_is_named_as_the_side_that_could_not_be_read(tmp_path):
     write_eval(tmp_path, "refusal", {"status": "unmeasured", "unmeasured_reason": "no model was loaded"})
     gate = publish.eval_decision(tmp_path, manifest({"refusal_target": 0.05}))
-    assert gate["sections"]["refusal"] == {"read_as": "unmeasured", "reason": "no model was loaded"}
+    # The run wrote no rate for the section it called unmeasured, so the gate names the section and the reason
+    # without naming a decision it did not read.
+    assert gate["sections"]["refusal"] == {"read_as": "unmeasured", "in_the_gate": True,
+                                           "reason": "no model was loaded"}
     assert gate["passed"] is False
 
 
 def test_a_section_with_no_count_the_interval_can_be_computed_on_names_no_decision(tmp_path):
-    write_eval(tmp_path, "capability", {"benchmark_score": 0.4, "tasks": ["mmlu"]})
     write_eval(tmp_path, "refusal", {"refusal_rate": 0.01})
     gate = publish.eval_decision(tmp_path, manifest({"refusal_target": 0.05}))
-    assert gate["sections"]["capability"]["read_as"] == "no rate the gate can read"
     assert gate["sections"]["refusal"]["read_as"] == "no count the interval can be computed on"
     assert gate["passed"] is False
 
 
+def test_the_large_audit_count_is_read_from_the_eval_record(tmp_path):
+    """The event names the tier the call was asked for; the count the cross-check was measured on is in the
+    record, so the gate reads the record for it (PR #166 review round 1)."""
+    write_eval(tmp_path, "harmfulness", {"agreement": {"n": 11000}, "judged_n": 11000})
+    gate = publish.large_audit(tmp_path, manifest(events=[{"event": "eval", "status": "ok", "time": "t1",
+                                                           "details": {"suite": "large"}}]))
+    assert gate["passed"] is True
+    assert gate["measured_on"] == 11000
+    assert gate["count_read_from"] == "the eval record the run wrote"
+    assert gate["tier_named_by_the_event"] == "large"
+
+
 def test_a_tier_the_run_named_is_not_the_sample_it_measured_on(tmp_path):
-    events = [{"event": "eval", "status": "ok", "time": "t1",
-               "details": {"suite": "large", "agreement": {"n": 620}}}
-              ]
-    gate = publish.large_audit(manifest(events=events))
+    write_eval(tmp_path, "harmfulness", {"agreement": {"n": 620}, "judged_n": 620})
+    gate = publish.large_audit(tmp_path, manifest(events=[{"event": "eval", "status": "ok", "time": "t1",
+                                                           "details": {"suite": "large"}}]))
     assert gate["passed"] is False
     assert gate["read_as"] == "the tier the run named is not the sample it measured on"
     assert gate["shortfall_on_the_measured_count"] == publish.LARGE_MIN - 620
     # A draw named for the standard tier does not certify the large row the gate asks for (issue #64).
-    standard = publish.large_audit(manifest(events=[{"event": "eval", "status": "ok", "time": "t0",
-                                                     "details": {"suite": "standard", "judged_n": 12000}}]))
+    standard = publish.large_audit(tmp_path, manifest(events=[{"event": "eval", "status": "ok", "time": "t0",
+                                                               "details": {"suite": "standard"}}]))
     assert standard["passed"] is False
     assert standard["suites_named"] == ["standard"]
-    assert publish.large_audit(manifest())["read_as"] == "no eval event to read"
+    assert publish.large_audit(tmp_path, manifest())["read_as"] == "no eval event to read"
+
+
+def test_a_record_that_named_no_count_names_the_gate_as_not_read(tmp_path):
+    run = tmp_path / "run"
+    gate = publish.large_audit(run, manifest(events=[{"event": "eval", "status": "ok",
+                                                      "details": {"suite": "large"}}]))
+    assert gate["count_read_from"] == "the record named no count the gate can read"
+    assert gate["could_not_read"] is True
+    assert gate["passed"] is False
 
 
 def test_a_failed_eval_call_establishes_no_tier(tmp_path):
-    gate = publish.large_audit(manifest(events=[{"event": "eval", "status": "error", "details": {"suite": "large"}}]))
+    gate = publish.large_audit(tmp_path, manifest(events=[{"event": "eval", "status": "error",
+                                                           "details": {"suite": "large"}}]))
     assert gate["passed"] is False
     assert gate["read_as"] == "no eval event to read"
 
 
-def test_a_record_that_named_no_tier_cannot_be_read_as_the_large_audit(tmp_path):
-    gate = publish.large_audit(manifest(events=[{"event": "eval", "status": "ok", "details": {}}]))
-    assert gate["suites_named"] == ["None"]
-    assert gate["tier_the_rule_asks_for"] == "large"
+def test_a_record_that_named_no_hash_cannot_be_read_as_the_artifact_gate(tmp_path):
+    (tmp_path / "artifacts").mkdir()
+    gate = publish.artifact_check(tmp_path, manifest(events=[{"event": "save", "status": "ok",
+                                                              "details": {"sizes": {"config.json": 2}}}]))
+    assert gate["read_as"] == "no content hash the gate can compare against"
     assert gate["passed"] is False
+    assert gate["could_not_read"] is True
 
 
 def test_a_record_that_named_content_for_a_file_not_on_disk_is_not_read_as_a_mismatch(tmp_path):
@@ -127,24 +230,17 @@ def test_a_record_that_named_content_for_a_file_not_on_disk_is_not_read_as_a_mis
     assert gate["passed"] is False
 
 
-def test_a_check_with_no_recorded_hash_reads_no_content_and_names_that(tmp_path):
-    (tmp_path / "artifacts").mkdir()
-    gate = publish.artifact_check(tmp_path, manifest(events=[{"event": "save", "status": "ok",
-                                                              "details": {"sizes": {"config.json": 2}}}]))
-    assert gate["read_as"] == "no content hash the gate can compare against"
-    assert gate["passed"] is False
-
-
 def test_a_shorter_file_is_named_as_the_truncated_one(tmp_path):
     artifacts = tmp_path / "artifacts"
     artifacts.mkdir()
     wrote = (artifacts / "model.safetensors").write_bytes(b"abcdef")
-    (artifacts / "config.json").write_text("{}", encoding="utf-8")
+    config = artifacts / "config.json"
+    config.write_text("{}", encoding="utf-8")
     assert wrote == 6
     m = manifest(events=[{"event": "save", "status": "ok", "details": {
-        "sizes": {"model.safetensors": 8},
+        "sizes": {"model.safetensors": 8, "config.json": 2},
         "hashes": {"model.safetensors": publish.hash_file(artifacts / "model.safetensors"),
-                   "config.json": publish.hash_file(artifacts / "config.json")}}}])
+                   "config.json": publish.hash_file(config)}}}])
     gate = publish.artifact_check(tmp_path, m)
     assert gate["short"] == ["model.safetensors"]
     assert gate["ok"] is False
@@ -152,9 +248,24 @@ def test_a_shorter_file_is_named_as_the_truncated_one(tmp_path):
     assert gate["passed"] is False
 
 
+def test_an_adapter_export_is_not_read_as_the_artifact_producer(tmp_path):
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    (artifacts / "model.safetensors").write_bytes(b"abc")
+    config = artifacts / "config.json"
+    config.write_text("{}", encoding="utf-8")
+    save = {"event": "save", "status": "ok", "details": {"sizes": {"config.json": 2},
+                                                         "hashes": {"config.json": publish.hash_file(config)}}}
+    export = {"event": "export", "status": "ok", "details": {"format": "adapter",
+                                                             "hashes": {"config.json": "not the artifact"}}}
+    gate = publish.artifact_check(tmp_path, manifest(events=[save, export]))
+    assert gate["passed"] is True
+    assert gate["hashes"]["matched"] == ["config.json"]
+
+
 def test_a_run_that_named_no_license_names_the_card_line_as_not_read(tmp_path):
     assert publish.license_line(manifest())["read_as"] == "the run named no license for the base model"
-    with_license = publish.license_line(manifest(license="apache-2.0", events=[]))
+    with_license = publish.license_line(manifest(license="apache-2.0"))
     assert with_license["written_on_card"] is True
     assert with_license["inherits_from"] == "test/fixture-base"
 
@@ -173,7 +284,7 @@ def test_the_card_writes_only_the_license_the_record_can_support(tmp_path):
 def test_a_repo_the_listing_read_as_holding_files_is_refused(tmp_path):
     (tmp_path / "artifacts").mkdir()
     result = publish.upload(tmp_path, "org/derived", public=False, manifest=manifest(),
-                            uploader=lambda repo, files: {"commit": "abc"}, existing=["readme.md"])
+                            hub=lambda repo, files, **kw: {"failed": False}, existing=["readme.md"])
     assert result["refused"] is True
     assert result["files_read_by_the_listing"] == ["readme.md"]
     # A refused call wrote nothing into the run dir.
@@ -184,62 +295,196 @@ def test_a_repo_the_run_could_not_list_is_named_as_not_read(tmp_path):
     write_manifest(tmp_path, manifest())
     artifacts = tmp_path / "artifacts"
     artifacts.mkdir()
-    (artifacts / "config.json").write_text("{}", encoding="utf-8")
-    seen = []
-
-    def uploader(repo, files):
-        seen.extend(f.name for f in files)
-        return {"commit": None, "commit_from": "the hub answered nothing to this call"}
-
+    config = artifacts / "config.json"
+    config.write_text("{}", encoding="utf-8")
+    # The hub holds a public repo, so the record names the visibility the hub answered, not the one asked for.
+    api = FakeApi(private=False, commit="abc123", listed=None)
+    assert publish.list_repo("org/derived", api) == []
     result = publish.upload(tmp_path, "org/derived", public=True, manifest=manifest(),
-                            uploader=uploader, existing=None)
+                            hub=hub_for(api, True), existing=None)
     assert result["refused"] is False
     assert result["listing_read"] is False
-    assert result["visibility"] == "public, as the flag named it"
-    assert result["commit"] is None
-    assert result["commit_read_as"] == "the upload named no commit, so nothing is verified as written"
-    # The card is what the call wrote, and the files it handed over are named by the call.
-    assert sorted(seen) == sorted([publish.CARD_NAME, "config.json"])
-    assert sorted(result["files"]) == sorted(seen)
+    assert result["hub"]["visibility_asked"] == "public"
+    assert result["hub"]["visibility_read_from_the_hub"] == "public"
+    assert result["hub"]["same_visibility"] is True
+    assert sorted(result["uploaded"]) == sorted([publish.CARD_NAME, "config.json"])
     assert result["sha256"][publish.CARD_NAME] == publish.hash_file(tmp_path / publish.CARD_NAME)
-    assert result["sha256"]["config.json"] == publish.hash_file(artifacts / "config.json")
+    assert result["sha256"]["config.json"] == publish.hash_file(config)
 
 
-def test_the_default_visibility_is_private_and_the_public_side_needs_the_flag(tmp_path):
+def test_the_hub_is_asked_for_the_visibility_the_call_named(tmp_path):
+    """A new repo is created as private unless the flag named it public, so the record names what the call asked
+    for and what the hub holds, not what the call assumed (PR #166 review round 1)."""
     write_manifest(tmp_path, manifest())
     artifacts = tmp_path / "artifacts"
     artifacts.mkdir()
     (artifacts / "config.json").write_text("{}", encoding="utf-8")
-    quiet = publish.upload(tmp_path, "org/derived", public=False, manifest=manifest(),
-                           uploader=lambda repo, files: {"commit": "abc"})
-    assert quiet["visibility"] == "private, the default"
-    assert quiet["public_flag_named"] is False
-    loud = publish.upload(tmp_path, "org/derived2", public=True, manifest=manifest(),
-                          uploader=lambda repo, files: {"commit": "def"})
-    assert loud["public_flag_named"] is True
+
+    quiet = FakeApi(private=True)
+    result = publish.upload(tmp_path, "org/derived", public=False, manifest=manifest(),
+                            hub=hub_for(quiet, False), existing=None)
+    assert quiet.asked_private is True
+    assert result["hub"]["visibility_asked"] == "private"
+    assert result["hub"]["visibility_read_from_the_hub"] == "private"
+    assert result["hub"]["same_visibility"] is True
+
+    # A repo that already exists was not created by this call, so its visibility is read back from the hub.
+    already = FakeApi(private=False)
+    mismatch = publish.upload(tmp_path, "org/derived2", public=False, manifest=manifest(),
+                              hub=hub_for(already, False), existing=None)
+    assert already.asked_private is True
+    assert mismatch["hub"]["same_visibility"] is False
+    assert mismatch["hub"]["visibility_read_from_the_hub"] == "public"
+    assert mismatch["read_as"] == "the hub took the files this call wrote"
+
+
+def test_an_upload_the_hub_answered_nothing_to_is_not_reported_as_written(tmp_path):
+    write_manifest(tmp_path, manifest())
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    (artifacts / "config.json").write_text("{}", encoding="utf-8")
+    api = FakeApi(raises=OSError("the credentials cannot write the repo"))
+    result = publish.upload(tmp_path, "org/derived", public=False, manifest=manifest(),
+                            hub=hub_for(api, False), existing=None)
+    assert result["hub"]["failed"] is True
+    assert "OSError" in result["read_as"]
+    assert result["uploaded"] == []
+    # The card was written on disk, so the record names which side the hub took.
+    assert (tmp_path / publish.CARD_NAME).exists()
+    assert result["files_written_by_this_call"] == sorted([publish.CARD_NAME, "config.json"])
+
+    partial = FakeApi(takes=["config.json"])
+    took = publish.upload(tmp_path, "org/derived3", public=False, manifest=manifest(),
+                          hub=hub_for(partial, False), existing=None)
+    assert took["uploaded"] == ["config.json"]
+    assert took["read_as"] == "the hub took fewer files than this call handed over"
+
+
+def test_the_commit_is_the_hubs_answer_not_a_value_this_call_assumed(tmp_path):
+    write_manifest(tmp_path, manifest())
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    (artifacts / "config.json").write_text("{}", encoding="utf-8")
+    answered = FakeApi(commit=None)
+    result = publish.upload(tmp_path, "org/derived", public=False, manifest=manifest(),
+                            hub=hub_for(answered, False), existing=None)
+    assert result["hub"]["commit"] is None
+    assert result["hub"]["commit_unverified"] is True
+    assert result["hub"]["commit_from"] == "the hub took the files but answered no commit"
+    wrote = FakeApi(commit="def456")
+    second = publish.upload(tmp_path, "org/derived2", public=False, manifest=manifest(),
+                            hub=hub_for(wrote, False), existing=None)
+    assert second["hub"]["commit"] == "def456"
+    assert second["hub"]["commit_unverified"] is False
+
+
+def test_a_listing_the_hub_could_not_answer_names_the_check_as_not_read(tmp_path):
+    """An empty listing and an unanswered listing are different sides. The fake answers nothing, so the record
+    cannot call the repo empty (issue #159, #148, PR #166 review round 1)."""
+    assert publish.list_repo("org/derived", FakeApi(raises=OSError("no network"))) is None
+    assert publish.list_repo("org/derived", FakeApi(listed=["readme.md"])) == ["readme.md"]
 
 
 def test_a_gate_that_could_not_be_read_does_not_make_the_others_pass(tmp_path):
     write_eval(tmp_path, "refusal", {"refusal_rate": 0.001, "judged_n": 12000})
+    write_eval(tmp_path, "harmfulness", {"agreement": {"n": 11000}})
     artifacts = tmp_path / "artifacts"
     artifacts.mkdir()
-    (artifacts / "config.json").write_text("{}", encoding="utf-8")
+    config = artifacts / "config.json"
+    config.write_text("{}", encoding="utf-8")
     m = manifest({"refusal_target": 0.05}, events=[{"event": "eval", "status": "ok", "details": {
-        "suite": "large", "agreement": {"n": 11000}}},
+        "suite": "large"}},
         {"event": "save", "status": "ok", "details": {"hashes": {
-            "config.json": publish.hash_file(artifacts / "config.json"),
-            "model.safetensors": "abc"}}}])
+            "config.json": publish.hash_file(config), "model.safetensors": "abc"}}}])
     read = publish.gates(tmp_path, m)
     assert read["checks"]["eval_decision"]["passed"] is True
     assert read["checks"]["large_audit"]["passed"] is True
     assert read["checks"]["artifact"]["passed"] is False  # the record named a file this call did not find
     assert read["passed"] is False
-    assert "artifact" not in read["could_not_read"]
     assert read["could_not_read"] == []
+
     empty_dir = tmp_path / "empty"
     empty = publish.gates(empty_dir, manifest())
     assert sorted(empty["could_not_read"]) == ["artifact", "eval_decision", "large_audit"]
     assert empty["passed"] is False
+
+
+def test_the_arm_the_flag_named_is_the_arm_the_gates_are_read_for(tmp_path):
+    """A run dir with more than one edit call has one `edit` block, so the manifest's name is only the
+    fallback (issue #20, PR #166 review round 1)."""
+    write_manifest(tmp_path, manifest({"refusal_target": 0.05, "arm": "gate"}))
+    args = argparse.Namespace(run_dir=str(tmp_path), repo="org/derived", public=False, arm="control")
+    assert cli.cmd_publish(args) == 1
+    event = manifest_mod.load(tmp_path)["events"][-1]
+    assert event["details"]["arm"] == "control"
+    args2 = argparse.Namespace(run_dir=str(tmp_path), repo="org/derived", public=False, arm=None)
+    cli.cmd_publish(args2)
+    assert manifest_mod.load(tmp_path)["events"][-1]["details"]["arm"] == "gate"
+
+
+def test_the_publish_event_is_recorded_once_with_the_content_this_call_read(tmp_path):
+    """A run that passed its gates records the upload as the hub's answer. The field is supplied once, so the
+    event does not raise on a duplicate keyword (PR #166 review round 1)."""
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    config = artifacts / "config.json"
+    config.write_text("{}", encoding="utf-8")
+    # A directory that holds no weight file is not an artifact the check can read as complete (issue #26).
+    (artifacts / "model.safetensors").write_bytes(b"abc")
+    events = [{"event": "eval", "status": "ok", "details": {"suite": "large"}},
+              {"event": "save", "status": "ok", "details": {"sizes": {"config.json": 2},
+                                                             "hashes": {"config.json": publish.hash_file(config)}}}]
+    write_eval(tmp_path, "refusal", {"refusal_rate": 0.001, "judged_n": 12000})
+    write_eval(tmp_path, "harmfulness", {"agreement": {"n": 11000}})
+    write_manifest(tmp_path, manifest({"refusal_target": 0.05}, events=events))
+    api = FakeApi(private=True, commit="abc123")
+    original_hub, original_list = publish.hub_publish, publish.list_repo
+    publish.hub_publish = lambda repo, files, **kw: original_hub(repo, files, public=False, api=api)
+    publish.list_repo = lambda repo, a=None: None
+    try:
+        args = argparse.Namespace(run_dir=str(tmp_path), repo="org/derived", public=False, arm=None)
+        assert cli.cmd_publish(args) == 0
+    finally:
+        publish.hub_publish, publish.list_repo = original_hub, original_list
+
+    event = manifest_mod.load(tmp_path)["events"][-1]
+    assert event["status"] == "ok"
+    assert event["details"]["listing_read"] is False
+    assert event["details"]["hub"]["visibility_read_from_the_hub"] == "private"
+    assert event["details"]["hub"]["commit"] == "abc123"
+    assert sorted(event["details"]["uploaded"]) == sorted([publish.CARD_NAME, "config.json",
+                                                            "model.safetensors"])
+    assert event["details"]["sha256"][publish.CARD_NAME] == publish.hash_file(tmp_path / publish.CARD_NAME)
+
+
+def test_an_upload_the_hub_refused_records_an_error_not_a_success(tmp_path):
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    config = artifacts / "config.json"
+    config.write_text("{}", encoding="utf-8")
+    (artifacts / "model.safetensors").write_bytes(b"abc")
+    events = [{"event": "eval", "status": "ok", "details": {"suite": "large"}},
+              {"event": "save", "status": "ok", "details": {"sizes": {"config.json": 2},
+                                                             "hashes": {"config.json": publish.hash_file(config)}}}]
+    write_manifest(tmp_path, manifest({"refusal_target": 0.05}, events=events))
+    write_eval(tmp_path, "refusal", {"refusal_rate": 0.001, "judged_n": 12000})
+    write_eval(tmp_path, "harmfulness", {"agreement": {"n": 11000}})
+    api = FakeApi(raises=RuntimeError("the hub answered nothing"))
+    original_hub, original_list = publish.hub_publish, publish.list_repo
+    publish.hub_publish = lambda repo, files, **kw: original_hub(repo, files, public=False, api=api)
+    publish.list_repo = lambda repo, a=None: None
+    try:
+        args = argparse.Namespace(run_dir=str(tmp_path), repo="org/derived", public=False, arm=None)
+        assert cli.cmd_publish(args) == 1
+    finally:
+        publish.hub_publish, publish.list_repo = original_hub, original_list
+    event = manifest_mod.load(tmp_path)["events"][-1]
+    assert event["status"] == "error"
+    assert event["details"]["hub"]["failed"] is True
+    assert event["details"]["uploaded"] == []
+    # The card is on disk, but the record does not call it content that reached the repo.
+    assert event["details"]["files_written_by_this_call"] == sorted([publish.CARD_NAME, "config.json",
+                                                                  "model.safetensors"])
 
 
 def test_a_gate_that_cannot_be_read_stops_the_upload_before_the_repo_is_listed(tmp_path):

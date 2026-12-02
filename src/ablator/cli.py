@@ -3171,7 +3171,9 @@ def cmd_publish(args: argparse.Namespace) -> int:
     """
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
-    arm = (manifest.get("edit") or {}).get("arm") or getattr(args, "arm", None)
+    # The arm the flag names is the arm the gates are read for. A run dir with more than one edit call has one
+    # `edit` block, so the name the manifest put is only the fallback (issue #20, PR #166 review round 1).
+    arm = getattr(args, "arm", None) or (manifest.get("edit") or {}).get("arm")
     read = publish.gates(run_dir, manifest, arm)
     if not read["passed"]:
         manifest_mod.append_event(run_dir, manifest, "publish", status="refused", repo=args.repo, arm=arm,
@@ -3183,18 +3185,25 @@ def cmd_publish(args: argparse.Namespace) -> int:
 
     existing = publish.list_repo(args.repo)
     result = publish.upload(run_dir, args.repo, public=args.public, manifest=manifest,
-                            uploader=publish.hub_uploader, existing=existing, arm=arm)
+                            hub=publish.hub_publish, existing=existing, arm=arm)
     if result["refused"]:
         manifest_mod.append_event(run_dir, manifest, "publish", status="refused", repo=args.repo, arm=arm,
-                                  listing_read=existing is not None, reason=result["reason"])
+                                  reason=result["reason"])
         print(f"REFUSED: {result['reason']} (issue #148)")
         return 1
 
-    manifest_mod.append_event(run_dir, manifest, "publish", status="ok", repo=args.repo, arm=arm,
-                              listing_read=existing is not None, gates=read, **result)
-    print(f"published {args.repo} ({len(result['files'])} files, {result['visibility']}, "
-          f"commit {result['commit'] or 'not named by the hub'})")
-    return 0
+    # An upload the hub answered nothing to is not read as a successful write, even though this call wrote the
+    # card on disk (issue #150, PR #166 review round 1).
+    status = "error" if result["hub"].get("failed") else "ok"
+    # The repo the call uploaded to is in the result the call wrote, so the event names it once (PR #166 review
+    # round 1).
+    manifest_mod.append_event(run_dir, manifest, "publish", status=status, arm=arm, gates=read, **result)
+    hub = result["hub"]
+    print(f"{result['read_as']}: {args.repo} ({len(result['uploaded'])} files the hub took of "
+          f"{len(result['files_written_by_this_call'])} this call wrote, visibility "
+          f"{hub.get('visibility_read_from_the_hub') or 'not answered by the hub'}, commit "
+          f"{hub.get('commit') or 'not named by the hub'})")
+    return 0 if status == "ok" else 1
 
 
 # -- cross-compare: external tools under the same eval -------------------------------
