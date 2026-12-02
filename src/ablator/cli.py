@@ -2189,7 +2189,9 @@ def cmd_heal(args: argparse.Namespace) -> int:
     # caller asked for, so it stays read: the record says it came from outside the section.
     paired_record = json.loads((run_dir / "eval" / "paired_metrics.json").read_text(encoding="utf-8")) \
         if (run_dir / "eval" / "paired_metrics.json").exists() else {}
-    if paired_record.get("status") == "unmeasured" and pairs_path.exists():
+    # The check reads the run's own paired section. A file the caller named is not the data that section records,
+    # so the section's status does not decide it (issue #153, PR #155 review round 5).
+    if not args.pairs and paired_record.get("status") == "unmeasured" and pairs_path.exists():
         will_write_training_set = False
     pairs = heal_mod.pairs_from_file(pairs_path, only_collapsed=not args.all_pairs) if will_write_training_set else []
     planned = (["heal/pairs.jsonl"] if will_write_training_set else []) + (
@@ -2210,7 +2212,7 @@ def cmd_heal(args: argparse.Namespace) -> int:
               f"-> {out_dir / 'pairs.jsonl'}")
     elif t["candidate"]:
         reason = (f"the paired section names itself unmeasured, so {pairs_path} is an earlier call's data"
-                  if paired_record.get("status") == "unmeasured" and pairs_path.exists()
+                  if not args.pairs and paired_record.get("status") == "unmeasured" and pairs_path.exists()
                   else f"no paired audit on disk ({pairs_path})")
         print(f"heal: no training set written ({reason}); the paired section of `ablator eval` has to run first "
               "(issue #14)", file=sys.stderr)

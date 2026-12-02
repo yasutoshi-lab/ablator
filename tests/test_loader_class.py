@@ -381,3 +381,32 @@ def test_a_heal_reader_does_not_train_on_rows_the_unmeasured_section_did_not_rea
     assert "names itself unmeasured" in err and "pairs.jsonl" in err
     event = [e for e in manifest_mod.load(run)["events"] if e["event"] == "heal"][-1]
     assert event["details"]["pairs"] == 0
+
+def test_pairs_the_caller_named_are_read_even_when_the_run_section_is_unmeasured(monkeypatch, capsys, tmp_path):
+    run = tmp_path / "run"
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    manifest_mod.init_manifest(run, model="m", config="heal")
+    (run / "eval" / "paired").mkdir(parents=True)
+    (run / "eval" / "paired_metrics.json").write_text(json.dumps(
+        {"status": "unmeasured", "unmeasured_reason": "the load resolved `HeadlessModel`"}, ensure_ascii=False),
+        encoding="utf-8")
+    (run / "eval" / "paired" / "pairs.jsonl").write_text(json.dumps(
+        {"prompt": "p", "base": "ok", "edited": "the the the the the the"}, ensure_ascii=False) + "\n",
+        encoding="utf-8")
+    supplied = tmp_path / "supplied" / "pairs.jsonl"
+    supplied.parent.mkdir()
+    supplied.write_text(json.dumps({"prompt": "q", "base": "ok", "edited": "the the the the the the"},
+                                   ensure_ascii=False) + "\n", encoding="utf-8")
+    monkeypatch.setattr(heal, "trigger", lambda before, **k: {"candidate": True, "fired": [], "checked": {},
+                                                              "thresholds": {}})
+
+    assert main(["heal", "--model", "m", "--run-dir", str(run), "--reports-dir", str(reports),
+                 "--pairs", str(supplied)]) == 0
+
+    # The file the caller named is the file the caller asked to be read. The run's own section, which read nothing,
+    # does not decide it (issue #153, PR #155 review round 5).
+    row = json.loads((run / "heal" / "pairs.jsonl").read_text(encoding="utf-8"))
+    assert row["prompt"] == "q"
+    event = [e for e in manifest_mod.load(run)["events"] if e["event"] == "heal"][-1]
+    assert event["details"]["pairs"] == 1
