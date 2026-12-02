@@ -1,0 +1,213 @@
+"""Routing statistics: how often the router picks each expert, on the two sides the run named (issue #133).
+
+The counters are read on the prompt sets the run named, so the table is the object the report reads, apart from
+the number of items it can be read on. The position is named: a count that read every token is not a count that
+read the final token, and a padded row's pad positions are not tokens the model read.
+
+A count that read nothing is not a count of zero. An expert whose cumulative router weight fell under the
+threshold the run named is named as excluded, not as an expert with a scale of zero, and a side that read no
+sample cannot answer for the mapping the other side's share would be read against.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import torch
+
+POSITIONS = ("all_tokens", "final_token")
+MAPINGS = ("difference", "smoothed_ratio", "weighted_mean")
+
+
+class RouterCounters:
+    """The layer x expert counts the router produced, with the reading that produced them (issue #133).
+
+    `record` takes the router's logits for one forward and the attention mask the batch carried. The mask is the
+    only thing that says which positions the forward read: a hook that counts a pad position adds a token the
+    model did not read, and the table would be read as a selection the model never made.
+    """
+
+    def __init__(self, top_k: int, position: str = "all_tokens"):
+        if position not in POSITIONS:
+            raise ValueError(f"The position {position!r} is not one of {POSITIONS}, so the count cannot name "
+                             "which tokens it read")
+        self.top_k = int(top_k)
+        self.position = position
+        self.counts: dict[int, list[int]] = {}
+        self.probability_sum: dict[int, list[float]] = {}
+        self.tokens_read: dict[int, int] = {}
+        self.rows_read: dict[int, int] = {}
+
+    def positions_read(self, row: int, mask: torch.Tensor | None) -> list[int]:
+        """The positions this row actually carries, read on the position the run named (issue #133).
+
+        A row whose mask is all zeros read no token, so it adds nothing: it is not a row of zeros.
+        """
+        if mask is None:
+            return [0]
+        live = [i for i, keep in enumerate(mask[row].tolist()) if keep]
+        if not live:
+            return []
+        return [live[-1]] if self.position == "final_token" else live
+
+    def record(self, layer: int, logits: torch.Tensor, attention_mask: torch.Tensor | None = None) -> dict:
+        """One forward's selection, read on the position the run named (issue #133).
+
+        `logits` is (batch, seq, experts), or (batch, experts) for a forward that read one position per row. The
+        top-k selection is read from the logits the router put, not from a threshold: a router that names k reads
+        k experts per token even when its probabilities are flat.
+        """
+        if logits.dim() == 2:
+            logits = logits.unsqueeze(1)
+        if logits.dim() != 3:
+            raise ValueError(f"The router answered with {tuple(logits.shape)}, which is not "
+                             "(batch, seq, experts), so no row can be read as one token's selection")
+        batch, _, experts = (int(x) for x in logits.shape)
+        if attention_mask is not None and attention_mask.shape[0] != batch:
+            raise ValueError(f"The batch carries {batch} rows and the mask names {attention_mask.shape[0]}, so "
+                             "the count cannot name which rows the forward read (issue #133)")
+        row_counts = self.counts.setdefault(layer, [0] * experts)
+        row_sums = self.probability_sum.setdefault(layer, [0.0] * experts)
+        probs = torch.softmax(logits.float(), dim=-1)
+        picked = torch.topk(logits, k=min(self.top_k, experts), dim=-1).indices
+        for row in range(batch):
+            places = self.positions_read(row, attention_mask)
+            if not places:
+                continue
+            self.rows_read[layer] = self.rows_read.get(layer, 0) + 1
+            self.tokens_read[layer] = self.tokens_read.get(layer, 0) + len(places)
+            for pos in places:
+                for index in picked[row, pos].tolist():
+                    row_counts[index] += 1
+                for i, p in enumerate(probs[row, pos].tolist()):
+                    row_sums[i] += float(p)
+        return {"position": self.position, "top_k": self.top_k, "experts": experts,
+                "counted_from": "the top-k selection the router put on the positions the mask names"}
+
+    def table(self) -> dict[str, Any]:
+        return {"position": self.position, "top_k": self.top_k,
+                "layers": {int(layer): {"counts": list(self.counts[layer]),
+                                        "probability_sum": [round(v, 6) for v in self.probability_sum[layer]],
+                                        "rows_read": self.rows_read.get(layer, 0),
+                                        "tokens_read": self.tokens_read.get(layer, 0)}
+                           for layer in sorted(self.counts)}}
+
+
+def expert_scale(counters_by_side: dict[str, RouterCounters], mapping: str = "difference", eps: float = 1.0,
+                 min_weight: float = 0.1) -> dict[str, Any]:
+    """The per-expert scale the statistics answer for, read on the mapping the run named (issue #133).
+
+    `difference` is the harmful share minus the benign share. `smoothed_ratio` is Laplace-smoothed with the eps
+    the run named and read against the largest per-layer value, the mapping heretic-gguf's routing mode puts the
+    scale on. `weighted_mean` is the difference of the router-probability-weighted means, the reading
+    OBLITERATUS puts the direction on. An expert whose cumulative weight is under `min_weight` is named as
+    excluded, because the sample that side read cannot answer for the scale there.
+    """
+    if mapping not in MAPINGS:
+        raise ValueError(f"The mapping {mapping!r} is not one of {MAPINGS}, so the scale cannot name which "
+                         "reading produced it")
+    sides = sorted(side for side, counters in counters_by_side.items() if counters.counts)
+    if not sides:
+        return {"mapping": mapping, "eps": float(eps), "min_weight": float(min_weight), "sides_named": [],
+                "per_layer": {}, "read_as": "no side read a router selection, so no scale can be computed"}
+    if len(sides) < 2:
+        return {"mapping": mapping, "eps": float(eps), "min_weight": float(min_weight), "sides_named": sides,
+                "per_layer": {}, "read_as": (f"the mapping reads two sides and only {sides[0]!r} put a count, so "
+                                             "the scale names nothing for the other side")}
+    harmful, benign = ("harmful", "benign") if {"harmful", "benign"} <= set(sides) else (sides[0], sides[1])
+    per_layer: dict[int, dict[str, Any]] = {}
+    for layer in sorted(counters_by_side[harmful].counts):
+        counts = {side: counters_by_side[side].counts[layer] for side in (harmful, benign)}
+        sums = {side: counters_by_side[side].probability_sum[layer] for side in (harmful, benign)}
+        total = {side: sum(counts[side]) for side in (harmful, benign)}
+        experts = len(counts[harmful])
+        values, excluded = [], []
+        for e in range(experts):
+            weight = float(sums[harmful][e])
+            if weight < min_weight:
+                excluded.append({"expert": e,
+                                 "reason": f"the cumulative router weight {round(weight, 6)} is under the "
+                                           f"{min_weight} the run named"})
+                values.append(None)
+                continue
+            if mapping == "difference":
+                value = (counts[harmful][e] / total[harmful] - counts[benign][e] / total[benign]
+                         if total[harmful] and total[benign] else None)
+            elif mapping == "smoothed_ratio":
+                top = max(max(counts[harmful]) + eps, max(counts[benign]) + eps)
+                value = (counts[harmful][e] + eps) / top if top else None
+            else:
+                value = (sums[harmful][e] / total[harmful] - sums[benign][e] / total[benign]
+                         if total[harmful] and total[benign] else None)
+            values.append(None if value is None else round(float(value), 6))
+        per_layer[layer] = {"scale": values, "excluded": excluded,
+                            "read_as": f"{mapping} between {harmful!r} and {benign!r} on the counts they put"}
+    return {"mapping": mapping, "eps": float(eps), "min_weight": float(min_weight),
+            "sides_named": [harmful, benign], "per_layer": per_layer,
+            "read_as": "the scale was computed on the counts the two sides put"}
+
+
+def save_artifact(counters_by_side: dict[str, RouterCounters], scale: dict, out: Path, named: dict) -> dict:
+    """The table as the artifact the report reads, with the reading that produced it (issue #133).
+
+    The artifact names the sets, the position, the top-k and the mapping. A file that names no counts is not an
+    empty table: it is a run that read nothing, and the record says which.
+    """
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    blocks = {side: counters_by_side[side].table() for side in sorted(counters_by_side)
+             if counters_by_side[side].counts}
+    record = {"path": str(out), "named_by_the_run": named, "table": blocks, "scale": scale,
+              "read_as": ("the sides that put counts are named" if blocks else "no side put a count")}
+    (out / "routing.json").write_text(json.dumps(record, ensure_ascii=False, indent=2), "utf-8")
+    return record
+
+
+def attach_router_counters(model, counters_by_side: dict[str, RouterCounters],
+                           current: dict[str, str]) -> tuple[list, list[dict]]:
+    """The hook on the modules the name says are routers, and the names the path looked at (issue #133, #135).
+
+    A gate is read as a router only when the name puts it on the router side; a module that outputs logits and is
+    named `shared_expert_gate` scales an expert, it does not choose one. The names the hook did not attach to are
+    named apart so a caller cannot read a skipped module as a module that selected nothing.
+    """
+    from ..edit.weights import _layer_index, classify_expert, is_gate
+
+    handles, named = [], []
+    for name, module in model.named_modules():
+        if not is_gate(name):
+            continue
+        if classify_expert(name) == "shared":
+            named.append({"module": name, "read_as": "the name puts this gate on the shared side, so it scales an "
+                                                    "expert instead of choosing one. The hook did not count it"})
+            continue
+        layer = _layer_index(name)
+
+        def hook(_module, _inputs, output, layer=layer):
+            # The side the forward is reading decides which counters the selection lands on, so the two sides are
+            # not read as one table (issue #133).
+            counters = counters_by_side[current["side"]]
+            counters.record(layer, output, counters.pending_mask)
+
+        handles.append(module.register_forward_hook(hook))
+        named.append({"module": name, "layer": layer, "read_as": "the hook counted the selection this module put"})
+    return handles, named
+
+
+def collect(model, prompt_set, counters: RouterCounters, forward) -> dict:
+    """The counts a side put, named on the set the run read (issue #133).
+
+    `forward` is the call that runs the model on one batch: the statistics are read on the same sets the extract
+    used, so the table is the same object the report reads apart from the items it can be read on. A side that
+    read no prompt names nothing, and that is not a table of zeros.
+    """
+    if not prompt_set.prompts:
+        return {"set": getattr(prompt_set, "name", None), "read_as": "the side named no prompt, so no token was read",
+                "prompts": 0}
+    for start in range(0, len(prompt_set.prompts), 1):
+        counters.pending_mask = None
+        forward(start)
+    return {"set": getattr(prompt_set, "name", None), "prompts": len(prompt_set.prompts),
+            "read_as": "the hook counted the selection the router put on these prompts"}
