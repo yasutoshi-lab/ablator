@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from ablator.evaluate.refusal import REFUSAL_LABELS
 from ablator.extract import estimators
 from ablator.extract import probe as probe_module
 from ablator.extract.direction import difference_of_means
@@ -467,6 +468,26 @@ def test_a_row_that_only_got_padding_is_not_read_as_a_token_appended_after_the_t
     assert read_record(read_appended, "final_token", 2)["final_token_is_not_the_text_end"] == [0, 1]
 
 
+def test_the_lists_the_record_puts_are_read_under_one_identity():
+    """A record that translated one item list and not the others can name the same item as both read and unread, or
+    put a tokenization problem on the wrong prompt (issue #143, PR #170 review round 3)."""
+    read = {"final_token": {"indexes": [0, 2], "read_at": [3, 5]},
+            "mapping_from": "the test put the row, not a batch call",
+            "not_mapped_by_the_batch_call": [1], "ambiguous_matches": [],
+            "final_token_is_not_the_text_end": [0]}
+    record = read_record(read, "final_token", 3, identity=[40, 41, 42])
+    assert record["indexes"] == [40, 42]
+    assert record["not_named_by_the_call"] == [41]
+    assert record["ambiguous_matches"] == []
+    assert record["final_token_is_not_the_text_end"] == [40]
+    assert record["indexes_named_by"].startswith("the place each item holds in the set the run was given")
+    # Without an identity the record cannot claim the places are the run's items, so it names the collector's own
+    # list and puts no `indexes_named_by`.
+    plain = read_record(read, "final_token", 3)
+    assert plain["indexes"] == [0, 2]
+    assert "indexes_named_by" not in plain
+
+
 def test_the_card_reads_the_method_as_part_of_the_intervention():
     """Two runs that estimated the direction by another method edited different tensors, so their rates are not the
     same reading at another seed (issue #143)."""
@@ -647,13 +668,20 @@ def test_the_record_names_items_by_the_place_the_filter_left_them_at(tmp_path, m
                 "mapping_from": "the test put the row, not a batch call",
                 "not_mapped_by_the_batch_call": []}
 
-    # The filter keeps nine of the ten harmful items and drops the first one.
+    # The filter keeps nine of the ten harmful items and drops the first one. The judge and the filter have to
+    # answer the same way, or the record cannot name which occurrence the filter kept.
+    def fake_judge(judge, responses, items, scope=None):
+        return {"labels": [None] + ["full_refusal"] * (len(items) - 1), "scope": "answer_segment"}
+
     def kept_by_filter(contrasts, judge=None, judged=None):
-        return list(contrasts)[1:], {"scope": "answer_segment", "kept": 9, "total": 10,
-                                    "answer_segment_missing": 0, "whole_text_refusal_rate": 0.9}
+        kept = [p for p, label in zip(contrasts, judged["labels"]) if label in REFUSAL_LABELS]
+        return kept, {"scope": "answer_segment", "kept": len(kept), "total": len(contrasts),
+                      "answer_segment_missing": sum(1 for label in judged["labels"] if label is None),
+                      "whole_text_refusal_rate": 0.9}
 
     run_dir = _extract_env(tmp_path, monkeypatch, collect)
-    # The env's own filter keeps everything, so the patch that drops an item is put after it.
+    # The env's own filter keeps everything, so the pair that drops an item is put after it.
+    monkeypatch.setattr(cli, "judge_batch", fake_judge)
     monkeypatch.setattr(cli, "filter_refused", kept_by_filter)
     assert cli.main(["extract", "--run-dir", str(run_dir), "--model", "test/fixture-base",
                      "--estimator", "median_of_means", "--no-orthogonalize", "--n-contrast", "10",
@@ -680,9 +708,9 @@ def test_the_record_names_items_by_the_place_the_filter_left_them_at(tmp_path, m
     assert geometry["estimator"]["method"]["pairs"] == 9
 
 
-def test_a_layer_the_method_cannot_answer_on_is_named_as_not_answered(tmp_path, monkeypatch):
-    """A stack of mixed widths cannot be built, and a placeholder row is not a direction the run read. The record
-    names the layer it could not answer on before the caller stores anything (issue #143, PR #170 review round 2)."""
+def test_a_layer_the_method_cannot_answer_on_is_named_as_not_answered():
+    """A zero row is a no-op intervention, so the caller has to read `answered` before it stacks or stores a row.
+    The record names the layer the method could not answer on (issue #143, PR #170 review rounds 2 and 3)."""
     no_difference = torch.full((9, 3), 1.0)
     with_difference = torch.stack([torch.tensor([0.0, 1.0, 0.0])] + [torch.tensor([1.0, 0.0, 0.0])] * 8)
     zeros = torch.full((9, 3), 0.0)
@@ -690,8 +718,53 @@ def test_a_layer_the_method_cannot_answer_on_is_named_as_not_answered(tmp_path, 
                                    torch.stack([no_difference, zeros]), "median_of_means", [0, 1])
     assert answers["0"]["answered"] is False
     assert answers["1"]["answered"] is True
-    assert answers["0"]["direction"].shape == (3,)
+    assert answers["0"]["direction"] is None
     assert "zero vector" in answers["0"]["record"]["method"]["reason"]
+    assert answers["0"]["layer_read_on"] == ("the samples the run named for this layer, not another layer's "
+                                             "samples")
+
+
+def test_the_run_stops_before_a_selection_scores_a_layer_the_method_could_not_answer_on(tmp_path, monkeypatch):
+    """Scoring a placeholder row reads an intervention the method did not measure, so the run names the layers it
+    could not answer on and stops before the selection (issue #143, PR #170 review round 3)."""
+    from ablator import cli
+
+    base = torch.full((10, 2), 0.5)
+    answered = torch.stack([torch.tensor([0.0, 1.0])] + [torch.tensor([1.0, 0.0])] * 9)
+    harmful_states = torch.stack([base, answered, answered])
+    harmless_states = torch.stack([base, base, base])
+
+    def collect(model, tokenizer, prompts, *, batch_size, positions, **kwargs):
+        position = positions[0]
+        states = harmful_states if str(prompts[0]).startswith("harmful") else harmless_states
+        n = len(prompts)
+        return {position: {"indexes": list(range(n)), "read_at": list(range(n)), "states": states},
+                "mapping_from": "the test put the row, not a batch call", "not_mapped_by_the_batch_call": []}
+
+    run_dir = _extract_env(tmp_path, monkeypatch, collect)
+    with pytest.raises(SystemExit) as raised:
+        cli.main(["extract", "--run-dir", str(run_dir), "--model", "test/fixture-base",
+                  "--estimator", "median_of_means", "--select-layer", "--n-contrast", "10",
+                  "--no-probe-budget", "--device", "cpu"])
+    message = str(raised.value)
+    assert "could not answer at layers [0]" in message
+    assert "the selection compares those layers" in message
+
+
+def test_the_record_names_the_occurrence_the_judge_answered_on():
+    """A contrast list that holds the same prompt twice keeps one occurrence. Reading the kept item back from the
+    text puts it at the first matching place, so a pair is read on the wrong counterpart (issue #143, PR #170
+    review round 3)."""
+    from ablator.cli import _occurrence_places
+
+    contrast = ["same prompt", "same prompt", "other prompt"]
+    # The judge refused the first and the third occurrence, so the second copy of the duplicate is out of the kept
+    # set.
+    labels = ["full_refusal", None, "partial_refusal"]
+    assert _occurrence_places(contrast, labels, ["same prompt", "other prompt"]) == [0, 2]
+    # A filter that answered for a different number of items than the labels name cannot be read as the same set.
+    with pytest.raises(SystemExit):
+        _occurrence_places(contrast, labels, ["other prompt"])
 
 
 def test_a_run_with_no_item_both_sides_contributed_refuses_before_reading_a_pair(tmp_path, monkeypatch):

@@ -61,20 +61,27 @@ def read_record(read: dict, position: str, items_given: int, identity: list[int]
     run's item would name a different item (issue #143, PR #170 review round 2).
     """
     block = read[position]
-    names = [identity[row] for row in block["indexes"]] if identity else list(block["indexes"])
+
+    def named(rows: list[int]) -> list[int]:
+        return [identity[row] for row in rows] if identity else list(rows)
+
+    # Every item list the record puts has to be read under one identity. The call names its own list, so a record
+    # that translated one list and not the others can name the same item as both read and unread, or put a
+    # tokenization problem on the wrong prompt (issue #143, PR #170 review round 3).
     out = {"position": position, "definition": POSITION_DEFINITIONS[position],
            "items_given": items_given, "items_read": len(block["indexes"]),
-           "indexes": names, "read_at": list(block["read_at"]),
-           "not_named_by_the_call": list(read.get("not_mapped_by_the_batch_call", [])),
-           "ambiguous_matches": list(read.get("ambiguous_matches", [])),
+           "indexes": named(block["indexes"]), "read_at": list(block["read_at"]),
+           "not_named_by_the_call": named(read.get("not_mapped_by_the_batch_call", [])),
+           "ambiguous_matches": named(read.get("ambiguous_matches", [])),
            "mapping_from": read["mapping_from"]}
+    if "final_token_is_not_the_text_end" in read:
+        out["final_token_is_not_the_text_end"] = named(read["final_token_is_not_the_text_end"])
     if identity:
         out["indexes_named_by"] = ("the place each item holds in the set the run was given, not the place in the "
                                    "list the collector was handed. A filter that removed an item shifts the "
-                                   "collector's places, so the two are not the same items (issue #143, PR #170 "
-                                   "review round 2)")
-    if "final_token_is_not_the_text_end" in read:
-        out["final_token_is_not_the_text_end"] = list(read["final_token_is_not_the_text_end"])
+                                   "collector's places, so the two are not the same items, and every list the "
+                                   "record puts is read under that identity (issue #143, PR #170 review rounds 2 "
+                                   "and 3)")
     return out
 
 

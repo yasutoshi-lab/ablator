@@ -279,20 +279,16 @@ def per_layer(harmful: torch.Tensor, harmless: torch.Tensor, estimator: str, lay
     review round 2). Each layer's quantile, median and covariance are decided on that layer's own samples, so one
     layer's number cannot be put on another.
 
-    A layer the method could not answer on is named as not answered, and the placeholder row is the hidden width,
-    not the number of samples: a stack of mixed widths cannot be built. The caller has to read `answered` before it
-    stores a direction.
+    A layer the method could not answer on holds no direction. The caller has to read `answered` before it stacks
+    or stores a row: a zero vector is a no-op intervention, and a selection that scores it is reading an
+    intervention the method did not estimate (issue #143, PR #170 review round 3).
     """
-    hidden = int(harmful.shape[-1])
     answers: dict[str, dict] = {}
     for layer in layers:
         side_h, side_l = harmful[layer], harmless[layer]
         direction, record, working = estimate(side_h, side_l, estimator, winsorize_percentile=winsorize_percentile,
                                               ridge=ridge, paired_by=paired_by, unclipped=(side_h, side_l))
-        answers[str(int(layer))] = {"answered": direction is not None,
-                                    "direction": direction if direction is not None else torch.zeros(hidden,
-                                                                                                     dtype=torch.float32),
-                                    "record": record,
+        answers[str(int(layer))] = {"answered": direction is not None, "direction": direction, "record": record,
                                     "samples": (working[0], working[1]),
                                     "layer_read_on": "the samples the run named for this layer, not another "
                                                       "layer's samples"}

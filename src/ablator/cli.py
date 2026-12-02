@@ -346,6 +346,22 @@ def cmd_routing(args: argparse.Namespace) -> int:
     return 0
 
 
+def _occurrence_places(contrast: list[str], labels: list[str | None], kept: list[str]) -> list[int]:
+    """The place in the contrast list each kept item came from, read on the occurrences the judge answered on
+    (issue #143, PR #170 review round 3).
+
+    Reading the kept items back from the prompt text would put a duplicate prompt at the first matching place, so a
+    pair is read on the wrong counterpart. The labels are per occurrence, so the places they name are the items the
+    filter kept.
+    """
+    places = [place for place, label in enumerate(labels) if label in REFUSAL_LABELS]
+    if len(places) != len(kept):
+        raise SystemExit(f"the filter answered for {len(kept)} items and the labels name {len(places)} "
+                         f"occurrences, so the items the run read cannot be named (issue #143, PR #170 review "
+                         f"round 3).")
+    return places
+
+
 def _pair_rows(harmful_indexes: list[int], harmless_indexes: list[int]) -> tuple[dict, tuple[list[int], list[int]]]:
     """The items both sides contributed, in the order the record names them, and the rows they sit on (issue #143,
     PR #170 review round 1).
@@ -499,14 +515,14 @@ def cmd_extract(args: argparse.Namespace) -> int:
     # place is not the place in the contrast list the run was given: the filter shifts every item after it. The
     # record names items by the contrast list, so a pair is read on the items both sides contributed under that
     # identity and not on two rows that happen to carry the same number (issue #143, PR #170 review round 2).
-    wanted: dict[str, int] = {}
-    for prompt in kept:
-        wanted[prompt] = wanted.get(prompt, 0) + 1
-    kept_positions = []
-    for place, prompt in enumerate(harmful_contrast):
-        if wanted.get(prompt, 0) > 0:
-            kept_positions.append(place)
-            wanted[prompt] -= 1
+    #
+    # The places come from the occurrences the judge answered on, not from the prompt text: a contrast list that
+    # holds the same prompt twice keeps one occurrence, and reading the text back would put the kept item at the
+    # first matching place and pair it with the wrong counterpart (issue #143, PR #170 review round 3).
+    if filter_stats.get("fallback"):
+        kept_positions = list(range(len(kept)))
+    else:
+        kept_positions = _occurrence_places(harmful_contrast, labels, kept)
 
     direction_reading = {"position": position,
                          "definition": POSITION_DEFINITIONS[position],
@@ -547,9 +563,21 @@ def cmd_extract(args: argparse.Namespace) -> int:
                                    winsorize_percentile=args.winsorize_percentile, ridge=args.covariance_ridge,
                                    paired_by=pairing["paired_by"])
     reads_method = args.estimator != "dom" or args.winsorize_percentile is not None
-    chosen = (torch.stack([answers[str(layer)]["direction"] for layer in layers_needed])
-              if reads_method and args.select_layer else
-              (answers[str(fixed_layer + 1)]["direction"] if reads_method else directions))
+    if reads_method:
+        # A layer the method could not answer on holds no direction. A zero row is a no-op intervention, so the run
+        # stops before a selection scores it, rather than scoring a row the method did not estimate (issue #143,
+        # PR #170 review round 3).
+        not_answered = sorted(int(key) for key, value in answers.items() if not value["answered"])
+        if not_answered:
+            which = ("the selection compares those layers" if args.select_layer
+                     else "those are the layers the run would store")
+            raise SystemExit(f"the method the run named ({args.estimator}) could not answer at layers "
+                             f"{not_answered}. The run stops there: {which}, so a placeholder row cannot be read "
+                             f"as an intervention the method measured (issue #143, PR #170 review round 3).")
+        chosen = (torch.stack([answers[str(layer)]["direction"] for layer in layers_needed])
+                  if args.select_layer else answers[str(fixed_layer + 1)]["direction"])
+    else:
+        chosen = directions
 
     # Taxonomy split (案B): a second direction for RL-style deflection
     # (non-refusal dodging), estimated from the deflection-classified samples.
@@ -609,14 +637,9 @@ def cmd_extract(args: argparse.Namespace) -> int:
     layer_index = direction_layer_used + 1
     answer = answers[str(layer_index)]
     # The record names the layer the run stored, and the reading that answered there is the one the selection
-    # compared when the run compared layers at all (issue #143, PR #170 review rounds 1 and 2). A method that could
-    # not answer at that layer does not fall back to the placeholder row: the record would name a reading the run
-    # did not do.
-    if reads_method and not answer["answered"]:
-        raise SystemExit(f"the method the run named ({args.estimator}) could not answer at layer "
-                         f"{direction_layer_used}: {answer['record']['method'].get('reason')}. The baseline is not "
-                         f"a substitute, because the record would name a reading the run did not do (issue #143, "
-                         f"PR #170 review round 2).")
+    # compared when the run compared layers at all (issue #143, PR #170 review rounds 1 and 2). The run stopped
+    # before this point if the method could not answer at a layer it needed, so the row stored here is a row the
+    # method measured.
     direction = chosen if chosen.dim() == 1 else chosen[layer_index]
     estimator_record = dict(answer["record"])
     # The harmless mode is read on the samples as they came, not on the clipped set the method read, so the record
