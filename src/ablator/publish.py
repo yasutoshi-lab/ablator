@@ -65,19 +65,33 @@ def eval_decision(run_dir: Path, manifest: dict, arm: str | None = None) -> dict
 
     events = [event for event in manifest.get("events", [])
               if event.get("event") == "eval" and event.get("status") == "ok"]
-    writer = next((e for e in events if (e.get("details") or {}).get("arm") == arm), None) if arm else None
-    if arm and writer is None:
+    # The record on disk is the writing the last eval call produced, so the attribution is read on that event and
+    # not on an earlier one that an arm's measurement could have overwritten (issue #70, #119, PR #166 review
+    # round 3).
+    producer = events[-1] if events else None
+    run_arm = (manifest.get("edit") or {}).get("arm")
+    if producer is None:
         arm_check = {"arm_asked_for": arm, "matched": False,
-                     "arms_named_by_the_eval_events": sorted({str((e.get("details") or {}).get("arm"))
-                                                               for e in events}),
-                     "read_as": "no eval event named the arm the gate was asked for, so the record cannot be read "
-                                "as that arm's measurement"}
-    elif arm:
-        arm_check = {"arm_asked_for": arm, "matched": True, "event_time": writer.get("time"),
-                     "read_as": "the eval event that wrote the record named the arm the gate was asked for"}
+                     "read_as": "no eval event to attribute the record on disk to"}
     else:
-        arm_check = {"arm_asked_for": None, "matched": True,
-                     "read_as": "the gate read the arm the record put, and the call named none"}
+        named = (producer.get("details") or {}).get("arm")
+        single_arm = len({(e.get("details") or {}).get("arm") for e in events}) == 1
+        if named == arm:
+            arm_check = {"arm_asked_for": arm, "arm_named_by_the_producer": named, "matched": True,
+                         "event_time": producer.get("time"),
+                         "read_as": "the event that wrote the record on disk named the arm the gate was asked for"}
+        elif named is None and arm == run_arm and single_arm:
+            # A single-arm run that evaluated without naming the arm is attributed to the run's arm, the same way
+            # the report attributes it (issue #20, PR #166 review round 3).
+            arm_check = {"arm_asked_for": arm, "arm_named_by_the_producer": None, "matched": True,
+                         "event_time": producer.get("time"),
+                         "read_as": "the eval call named no arm and the run has one arm, so the record is read as "
+                                    "that arm's measurement"}
+        else:
+            arm_check = {"arm_asked_for": arm, "arm_named_by_the_producer": named, "matched": False,
+                         "event_time": producer.get("time"),
+                         "read_as": "the event that wrote the record on disk named another arm, so the numbers on "
+                                    "disk are not the measurement the gate was asked to read"}
 
     sections = {}
     for name, payload in evals.items():
@@ -86,7 +100,12 @@ def eval_decision(run_dir: Path, manifest: dict, arm: str | None = None) -> dict
         side = payload.get("edited") if isinstance(payload.get("edited"), dict) else payload
         side_named = ("the evaluated side the criterion applies to" if side is not payload
                       else "the section the run wrote")
-        metric = rate_key(side) or next((k for k in crit if k in side), None) or METRIC_BY_SECTION.get(name)
+        # A rate the record wrote as an integer (a 0 rate on a counted set) is still a rate, so the interval has
+        # to be computed on it. `report._rate_key` reads only floats, so the gate reads the field name itself
+        # (issue #8, PR #166 review round 3).
+        numeric = next((k for k in crit if k in side and isinstance(side[k], (int, float))
+                        and not isinstance(side[k], bool)), None)
+        metric = rate_key(side) or numeric or METRIC_BY_SECTION.get(name)
         if metric is None:
             sections[name] = {"read_as": "no metric the gate can read for this section", "in_the_gate": False,
                               "side_read_from": side_named}
@@ -106,7 +125,7 @@ def eval_decision(run_dir: Path, manifest: dict, arm: str | None = None) -> dict
                               "in_the_gate": True, "metric": metric, "criterion": criterion,
                               "side_read_from": side_named}
             continue
-        if metric in METRIC_BY_SECTION.values() and rate_key(side) != metric:
+        if metric in METRIC_BY_SECTION.values() and not (metric.endswith(("_rate", "_acc")) or metric == "rate"):
             # A KL budget has no sampling interval, so the pass is read as the point the record put against the
             # bound, and the record names the side the value came from (issue #148, PR #166 review round 2).
             value = side[metric]
@@ -117,7 +136,8 @@ def eval_decision(run_dir: Path, manifest: dict, arm: str | None = None) -> dict
                                           if value <= criterion else "the value the record put is over the bound"),
                               "side_read_from": side_named}
             continue
-        d = decision_fields(side, criterion)
+        read_on = side if isinstance(side.get(metric), float) else {**side, metric: float(side[metric])}
+        d = decision_fields(read_on, criterion)
         if not d:
             sections[name] = {"read_as": "no count the interval can be computed on", "in_the_gate": True,
                               "metric": metric, "criterion": criterion, "side_read_from": side_named}
@@ -271,9 +291,8 @@ def hub_publish(repo: str, files: list[Path], *, public: bool, api: Any | None =
     answered = getattr(info, "private", None)
     seen = "public" if answered is False else "private" if answered is True else None
     if answered != private:
-        return {"refused": True,
-                "reason": f"the hub holds the repo as {seen} while this call asked for {asked}, so nothing was "
-                          "uploaded",
+        reason = (f"the hub holds the repo as {seen} while this call asked for {asked}, so nothing was uploaded")
+        return {"refused": True, "reason": reason, "read_as": reason,
                 "visibility_asked": asked, "visibility_read_from_the_hub": seen, "same_visibility": False,
                 "files_taken": []}
 
@@ -328,7 +347,10 @@ def upload(run_dir: Path, repo: str, *, public: bool, manifest: dict,
     if result.get("refused"):
         # The card was written on disk, but the hub's repo is not the repo this call asked for, so the record
         # names the call as refused before anything reached it (issue #148, PR #166 review round 2).
-        return {**out_record, "refused": True, "hub": result, "read_as": result["reason"], "uploaded": []}
+        # The command names a refusal by its reason, so the reason is put on the result the command reads, not
+        # only on the hub's own block (PR #166 review round 3).
+        return {**out_record, "refused": True, "hub": result, "reason": result["reason"],
+                "read_as": result["reason"], "uploaded": []}
     if result.get("failed"):
         # The files the hub already took are separate commits and cannot be taken back, so the record keeps them
         # as content that reached the repo and names the rest as not written (issue #150).
