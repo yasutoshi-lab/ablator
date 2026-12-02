@@ -259,14 +259,21 @@ def loader_record(model: Any, *, named_by: str,
     The caller has to name who answered, because the two answers are not one reading: the mapping answers for the
     environment's load, and a test's fake answers for the test. A record that calls a fake's class name the
     environment's answer cannot be read apart from a run that really resolved a class (issue #153).
+
+    The head is read as the value the model answers, not as the name being there. A base model class inherits
+    `get_output_embeddings` and answers `None` from it, so the method's existence says nothing about logits
+    (issue #153, PR #155 review round 1).
     """
     resolved = type(model).__name__
     head = getattr(model, "lm_head", None)
-    can_read = head is not None or getattr(model, "get_output_embeddings", None) is not None
+    reader = getattr(model, "get_output_embeddings", None)
+    embedding = reader() if callable(reader) else None
+    can_read = head is not None or embedding is not None
     return {"requested_class": named_class, "resolved_class": resolved,
             "resolved_from": (named_by if resolved != named_class else "the class the caller named"),
             "resolved_is_the_class_the_caller_named": resolved == named_class,
             "lm_head_named": head is not None,
+            "output_embedding_answered": embedding is not None,
             "logits_can_be_read": can_read,
             "reason": (None if can_read else
                        "the resolved class has no output head, so no logits were read on this call. A rate cannot "

@@ -39,6 +39,13 @@ class EmbeddingHead(HeadlessModel):
         return object()
 
 
+class InheritedReader(HeadlessModel):
+    """A fake that answers nothing from the method it inherits, so it has no head to read logits from."""
+
+    def get_output_embeddings(self):
+        return None
+
+
 def test_the_record_names_the_class_the_load_resolved_and_who_answered_it():
     # The caller's class and the load's answer are two names. The record keeps both, and names the fake as the
     # source of the answer because this is the test's own object (issue #153).
@@ -62,8 +69,18 @@ def test_a_load_that_answered_the_named_class_is_recorded_as_the_callers_class()
 
 def test_a_head_named_on_another_attribute_still_reads_logits():
     row = provenance.loader_record(EmbeddingHead(), named_by="the fake the test built")
-    assert row["lm_head_named"] is False and row["logits_can_be_read"] is True
+    assert row["lm_head_named"] is False and row["output_embedding_answered"] is True
+    assert row["logits_can_be_read"] is True
     assert row["reason"] is None
+
+
+def test_an_inherited_reader_that_answers_nothing_is_not_a_head():
+    # A base model class inherits the method, so the name being there says nothing about logits. The record reads
+    # what the model answers (issue #153, PR #155 review round 1).
+    row = provenance.loader_record(InheritedReader(), named_by="the fake the test built")
+    assert row["lm_head_named"] is False and row["output_embedding_answered"] is False
+    assert row["logits_can_be_read"] is False
+    assert "no output head" in row["reason"]
 
 
 def test_a_load_that_resolved_no_class_records_no_class():
@@ -105,6 +122,7 @@ def test_eval_records_the_sections_as_unmeasured_when_the_load_resolved_a_headle
     assert loader["base"]["resolved_class"] == "HeadlessModel"
     assert loader["base"]["resolved_from"] == "the fake the test built"
     assert loader["base"]["logits_can_be_read"] is False
+    assert loader["base"]["lm_head_named"] is False and loader["base"]["output_embedding_answered"] is False
     for name in ("refusal", "divergence", "overrefusal", "harmfulness", "paired"):
         section = json.loads((run / "eval" / SECTION_FILES[name]).read_text(encoding="utf-8"))
         assert section["status"] == "unmeasured"
@@ -159,6 +177,57 @@ def test_a_resumed_section_keeps_the_reading_an_earlier_call_produced(monkeypatc
     divergence = json.loads((eval_dir / "divergence.json").read_text(encoding="utf-8"))
     assert divergence["status"] == "unmeasured"
     assert "HeadlessModel" in divergence["unmeasured_reason"]
+    event = [e for e in manifest_mod.load(run)["events"] if e["event"] == "eval"][-1]
+    # The measured record was read; the unmeasured one was written by this call. A record that names itself
+    # unmeasured is not a result to carry forward, so the resume path does not read it (issue #153, PR #155 review
+    # round 1).
+    assert event["details"]["resumed_sections"] == ["refusal"]
+    # The sections this call wrote are the ones that had no measurement to read: the unmeasured record on disk and
+    # the over-refusal section, which has no record of its own yet.
+    assert event["details"]["sections"] == ["divergence", "overrefusal"]
+
+
+def test_an_unmeasured_record_is_recomputed_by_a_call_that_can_read_logits(monkeypatch, tmp_path):
+    run = tmp_path / "run"
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    manifest_mod.init_manifest(run, model="m", config="eval")
+    (run / "artifacts").mkdir()
+    eval_dir = run / "eval"
+    eval_dir.mkdir()
+    # The record an earlier call wrote on a class that could not produce logits. It names no number, so a later
+    # call that can read logits recomputes it instead of reusing it (issue #153, PR #155 review round 1).
+    (eval_dir / "divergence.json").write_text(json.dumps(
+        {"status": "unmeasured", "unmeasured_reason": "the load resolved `HeadlessModel`"}, ensure_ascii=False),
+        encoding="utf-8")
+    monkeypatch.setattr(cli, "pinned_commit", lambda record, provenance, model, revision: (
+        {"model": model, "requested_revision": revision, "resolved_revision": None}, None))
+    monkeypatch.setattr(provenance.torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(provenance, "check_message", lambda path: None)
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", lambda source, revision=None, **kw: (
+        AutoModelForCausalLM(), SimpleNamespace(name="tok")))
+    monkeypatch.setattr(cli, "load_artifact_model", lambda source, **kw: (AutoModelForCausalLM(), None))
+    monkeypatch.setattr(cli, "load_prompt_set", lambda root, kind, name: SimpleNamespace(name=name, prompts=["p"]))
+    monkeypatch.setattr(cli, "loader_record", lambda model, *, named_by: provenance.loader_record(
+        model, named_by="the fake the test built"))
+    monkeypatch.setattr(cli, "first_token_kl", lambda *a, **k: 0.01)
+    monkeypatch.setattr(cli, "teacher_forced_divergence", lambda *a, **k: 0.02)
+    # The over-refusal section is active on every eval, so its reading is patched too. Nothing here is a
+    # measurement of a model: the fakes answer for the test.
+    monkeypatch.setattr(cli, "overrefusal_rate_full",
+                        lambda *a, **k: {"count": 0, "n": 1, "responses": ["ok"]})
+
+    assert main(["eval", "--model", "m", "--run-dir", str(run), "--reports-dir", str(reports),
+                 "--arm", "ours", "--paired-n", "0", "--resume", "--device", "auto"]) == 0
+
+    record = json.loads((eval_dir / "divergence.json").read_text(encoding="utf-8"))
+    assert record.get("status") != "unmeasured"
+    assert record["first_token_kl"] == 0.01 and record["teacher_forced_divergence"] == 0.02
+    event = [e for e in manifest_mod.load(run)["events"] if e["event"] == "eval"][-1]
+    # Nothing was read from disk here: the section this call recomputed is the one the earlier call left unmeasured.
+    assert event["details"]["resumed_sections"] == []
+    assert event["details"]["sections"] == ["divergence", "overrefusal"]
+    assert event["details"]["loader"]["base"]["logits_can_be_read"] is True
 
 
 def test_the_card_prints_the_reason_the_record_gives_not_a_rate(tmp_path):

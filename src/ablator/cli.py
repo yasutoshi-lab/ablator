@@ -1131,10 +1131,18 @@ def cmd_eval(args: argparse.Namespace) -> int:
     def resume(name: str, filename: str) -> bool:
         """Reuse a section output written by an earlier (interrupted) run: an eval can
         take hours on its generation sections, so an interrupted run should not have to
-        recompute the parts that are already on disk."""
+        recompute the parts that are already on disk.
+
+        A record that names itself unmeasured holds no measurement, so it is not something to reuse. A later call
+        can recompute it, and a run that recorded every section as unmeasured must still load a model to do that
+        (issue #153, PR #155 review round 1).
+        """
         path = eval_dir / filename
         if args.resume and path.exists():
-            results[name] = json.loads(path.read_text(encoding="utf-8"))
+            record = json.loads(path.read_text(encoding="utf-8"))
+            if record.get("status") == "unmeasured":
+                return False
+            results[name] = record
             resumed.append(name)
             return True
         return False
