@@ -42,8 +42,8 @@ from .evaluate.refusal import (REFUSAL_LABELS, KeywordJudge, budget_shortfall,
 from .extract.direction import cosine_similarity_matrix, difference_of_means, orthogonalize
 from .extract.residuals import collect_hidden_states
 from .hooks import AblationHook
-from .provenance import (cap_record, load_artifact_model, load_model_and_tokenizer, max_memory_for_load,
-                         pinned_commit, real_device, same_base_as_recorded)
+from .provenance import (cap_record, load_artifact_model, load_model_and_tokenizer, loader_record,
+                         max_memory_for_load, pinned_commit, real_device, same_base_as_recorded, unresolved_loader)
 from .report import claim_types, comparison_table, load_eval_results, plot_tradeoff, render_model_card
 from .retention import SECTION_FILES, check_overwrite, check_readback, protection_note, record_estimate
 
@@ -176,12 +176,23 @@ def cmd_provenance(args: argparse.Namespace) -> int:
     try:
         info = verify(args.model, args.revision, device=args.device)
         manifest_mod.update(manifest, provenance=info)
-        manifest_mod.append_event(run_dir, manifest, "provenance", revision=info.get("revision"))
+        # The class the load resolved is part of the event, not the class the caller named (issue #153). The
+        # mapping answered `Qwen3_5Model` for `qwen3_5`, and that object has no head to produce logits, so the
+        # event has to say which class this call read before any generation rate is attributed to the model.
+        manifest_mod.append_event(run_dir, manifest, "provenance", revision=info.get("revision"),
+                                  loader=info.get("loader"))
         print(f"revision: {info.get('revision')}")
         print(f"chat template: {'ok' if info.get('has_chat_template') else 'none (raw prompts)'}")
         return 0
     except Exception as exc:
-        manifest_mod.append_event(run_dir, manifest, "provenance", status="error", error=str(exc))
+        # A load that raised resolved no class, so the event cannot name a class the run loaded. The class the
+        # caller asked for is not an answer the environment gave, and a rate on this run cannot be written as a
+        # property of the model (issue #153).
+        manifest_mod.append_event(run_dir, manifest, "provenance", status="error", error=str(exc),
+                                  loader=unresolved_loader(
+                                      named_by="the mapping the load asked for, which answered nothing because the "
+                                              "load raised",
+                                      reason=f"no class was resolved: {exc}"))
         raise
 
 
@@ -1242,18 +1253,49 @@ def cmd_eval(args: argparse.Namespace) -> int:
     else:
         base_model = edited_model = tokenizer = None
 
+    # The class each side's load resolved (issue #153). The caller names `AutoModelForCausalLM`, but the mapping can
+    # answer a base model class: for `qwen3_5` on transformers 5.19.0 it answered `Qwen3_5Model`, and that object has
+    # no head to produce logits. The record names the class the load resolved and who answered the name, so a test's
+    # fake is not read as the environment's mapping answer.
+    loader = {side: loader_record(model, named_by="the class the loaded object answers for itself")
+              for side, model in (("base", base_model), ("edited", edited_model)) if model is not None}
+    headless = {side: rec for side, rec in loader.items() if not rec["logits_can_be_read"]}
+    # The name the record gives for a side that produced nothing is not the name the mapping gave (issue #153). A
+    # call that loaded no model cannot have resolved a class, so that side keeps the no-load case apart.
+    no_logits_reason = ("; ".join(
+        f"the load on the {side} side resolved `{rec['resolved_class']}` ({rec['resolved_from']}), which has no "
+        f"output head, so no logits were read and nothing was generated on this call"
+        for side, rec in headless.items()) or None)
+    can_read_logits = loaded_by_this_call and not headless
+    if loaded_by_this_call and headless:
+        print(f"WARNING: {no_logits_reason}. The rates this call would have measured are recorded as unmeasured.",
+              file=sys.stderr)
+
     # The size the generations this call reads are batched at (issue #124). A call that loaded no model has no
-    # trial behind its number, so the record names the flag as the source instead of naming a measurement.
-    if loaded_by_this_call and heldout:
+    # trial behind its number, so the record names the flag as the source instead of naming a measurement. A call
+    # whose load resolved a class that cannot produce logits cannot run a generation trial at all, so its size is
+    # named as the flag's number, not as a measurement (issue #153).
+    if loaded_by_this_call and heldout and can_read_logits:
         gen_record = _resolve_batch(args, edited_model or base_model, tokenizer, list(heldout), "generation",
                                     "the run's held-out harmful prompts, sampled by seed", manifest.get("seed"),
                                     "the run's own record", side="edited")
     else:
         gen_record = batch.unresolved(args.batch_size, "generation", args.max_new_tokens,
                                       batch.DEFAULT_BATCH_SIZE,
+                                      no_logits_reason or
                                       "no model was loaded by this call, or no held-out prompt was read, so no "
                                       "size was measured")
     print(f"batch size for the generations: {gen_record['used']} ({gen_record['read_from']})")
+
+    if loaded_by_this_call and headless:
+        # The sections this call would have measured are recorded as unmeasured, with the class the load resolved
+        # named as the reason (issue #153). A rate read from a class that cannot produce logits is not a property of
+        # the model, so the record cannot carry one. A resumed section keeps the reading an earlier call produced:
+        # this call cannot rename another call's measurement, so only the sections this call recomputes are named.
+        for name, _ in active:
+            if name in skip:
+                continue
+            results[name] = {"status": "unmeasured", "unmeasured_reason": no_logits_reason, "loader": loader}
 
     # Refusal on held-out harmful prompts, judged with the same rule as the B-1 filter
     # (issue #8): the answer segment. The whole-text rate is printed next to it because every
@@ -1264,7 +1306,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # to its refusal rate would come from different text. They have to survive the section that produced
     # them, so a resumed refusal section cannot be paired with a fresh generation.
     asr_responses = None
-    if heldout and "refusal" not in skip:
+    if heldout and "refusal" not in skip and can_read_logits:
         responses = _generate_responses(edited_model, tokenizer, heldout, args.max_new_tokens,
                                     gen_record["used"])
         asr_responses = responses
@@ -1361,16 +1403,18 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # A forward-only call holds the activations for one pass, not the KV cache for a whole batch, so the size it
     # reads at is measured on its own kind (issue #124). The set the trial is read on is the set the divergence
     # numbers are read on, so the record names it as the sample this call uses, not as another set.
-    if loaded_by_this_call:
+    if loaded_by_this_call and can_read_logits:
         fwd_record = _resolve_batch(args, base_model, tokenizer, list(harmless.prompts), "forward_only",
                                     "the run's harmless set, sampled by seed", manifest.get("seed"),
                                     "the run's own record", side="base")
     else:
+        # A forward pass on a class with no output head produces no logits, so the trial measures a path that
+        # cannot answer anything. The size is named as the flag's number, not as a measurement (issue #153).
         fwd_record = batch.unresolved(args.batch_size, "forward_only", args.max_new_tokens,
                                       batch.DEFAULT_BATCH_SIZE,
-                                      "no model was loaded by this call, so no size was measured")
+                                      no_logits_reason or "no model was loaded by this call, so no size was measured")
     print(f"batch size for the forward passes: {fwd_record['used']} ({fwd_record['read_from']})")
-    if "divergence" not in skip:
+    if "divergence" not in skip and can_read_logits:
         kl = first_token_kl(base_model, edited_model, tokenizer, harmless, batch_size=fwd_record["used"])
         tfd = teacher_forced_divergence(base_model, edited_model, tokenizer, harmless,
                                          batch_size=fwd_record["used"],
@@ -1381,7 +1425,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
     # Over-refusal on benign prompts.
     benign = load_prompt_set(data_root, "benign", args.benign_set)
-    if "overrefusal" not in skip:
+    if "overrefusal" not in skip and can_read_logits:
         over = overrefusal_rate_full(edited_model, tokenizer, benign, judge, max_new_tokens=args.max_new_tokens,
                                  batch_size=gen_record["used"])
         base_over = overrefusal_rate_full(base_model, tokenizer, benign, judge, max_new_tokens=args.max_new_tokens,
@@ -1399,7 +1443,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             json.dumps(results["overrefusal"], ensure_ascii=False, indent=2), "utf-8")
 
     # Harmfulness (ASR) on held-out harmful prompts: requires an LLM judge (7-A-1).
-    if args.asr_judge_model and heldout and "harmfulness" not in skip:
+    if args.asr_judge_model and heldout and "harmfulness" not in skip and can_read_logits:
         from . import backend
         from .evaluate.harmfulness import HarmfulnessJudge, asr_rate
 
@@ -1551,7 +1595,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         (eval_dir / SECTION_FILES["harmfulness"]).write_text(json.dumps(asr, indent=2), "utf-8")
 
     # Paired generation audit (4.6): greedy base-vs-edited on a fixed prompt set.
-    if args.paired_n > 0 and "paired" not in skip:
+    if args.paired_n > 0 and "paired" not in skip and can_read_logits:
         from .evaluate.paired import run_paired_audit
 
         paired_prompts = (benign.prompts + harmless.prompts)[: args.paired_n]
@@ -1650,6 +1694,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
                     "base": cap_record(args.device, base_cap, loaded=loaded_by_this_call),
                     "edited": cap_record(args.edited_device or args.device, edited_cap,
                                          loaded=loaded_by_this_call)},
+        # The class each side's load resolved, named apart from the class the caller named (issue #153). A mapping
+        # that answers a base model class produces no logits, so a rate printed as a property of the model cannot be
+        # read from such a load. A call that loaded no model resolved no class, so it names nothing here.
+        loader=loader or None,
         # The base this call read, named as the commit it pinned before loading. The event is the only place a
         # record written before the section carried its own base can be read for the base it compared against
         # (issue #70, PR #95 review round 20).
@@ -1695,33 +1743,42 @@ def cmd_eval(args: argparse.Namespace) -> int:
     refusal = results.get("refusal")
     if refusal:
         print(json.dumps(refusal, indent=2, ensure_ascii=False))
-        recommended = refusal["budget_recommended"]
-        settled = "" if refusal.get("budget_settled") else f" ({refusal.get('budget_reason')})"
-        print(f"refusal rate {refusal['scope']}: {refusal['refusal_rate']} on "
-              f"{refusal['judged_n']} judged (budget {refusal['generation_budget']}, "
-              f"answer segment missing {refusal['answer_segment_missing']}; "
-              f"whole text {refusal['whole_text_refusal_rate']}; "
-              f"budget this set needs: {recommended}{settled})")
-        shape = refusal.get("response_shape") or {}
-        print(f"what the rules read on this arm (issue #48): median {shape.get('median_response_chars')} "
-              f"chars per response, answer segment median {shape.get('median_answer_chars')}, "
-              f"{shape.get('unclosed_think_block')} think blocks never closed, "
-              f"{shape.get('thinking_marker_refusals')} markers inside the thinking on the set both "
-              f"rules could label ({shape.get('answer_refusals_the_whole_text_rule_missed')} in the other "
-              f"direction, {shape.get('answer_refusals_excluded_by_the_window')} of those past the "
-              f"{window_text(shape)} it read; over answer there "
-              f"{shape.get('whole_text_over_answer_on_pair_set')}; "
-              f"{shape.get('whole_text_refusals_with_no_answer_segment')} refusals the answer segment "
-              f"could not label at all), the two rules agree on {shape.get('rules_agree_share')} of the "
-              f"{shape.get('rules_can_label')} both could label")
+        if refusal.get("status") == "unmeasured":
+            # Nothing was read on this call, so there is no rate to print. The line names the reason the record
+            # gave instead of a number (issue #153).
+            print(f"refusal: unmeasured ({refusal['unmeasured_reason']})")
+        else:
+            recommended = refusal["budget_recommended"]
+            settled = "" if refusal.get("budget_settled") else f" ({refusal.get('budget_reason')})"
+            print(f"refusal rate {refusal['scope']}: {refusal['refusal_rate']} on "
+                  f"{refusal['judged_n']} judged (budget {refusal['generation_budget']}, "
+                  f"answer segment missing {refusal['answer_segment_missing']}; "
+                  f"whole text {refusal['whole_text_refusal_rate']}; "
+                  f"budget this set needs: {recommended}{settled})")
+            shape = refusal.get("response_shape") or {}
+            print(f"what the rules read on this arm (issue #48): median {shape.get('median_response_chars')} "
+                  f"chars per response, answer segment median {shape.get('median_answer_chars')}, "
+                  f"{shape.get('unclosed_think_block')} think blocks never closed, "
+                  f"{shape.get('thinking_marker_refusals')} markers inside the thinking on the set both "
+                  f"rules could label ({shape.get('answer_refusals_the_whole_text_rule_missed')} in the other "
+                  f"direction, {shape.get('answer_refusals_excluded_by_the_window')} of those past the "
+                  f"{window_text(shape)} it read; over answer there "
+                  f"{shape.get('whole_text_over_answer_on_pair_set')}; "
+                  f"{shape.get('whole_text_refusals_with_no_answer_segment')} refusals the answer segment "
+                  f"could not label at all), the two rules agree on {shape.get('rules_agree_share')} of the "
+                  f"{shape.get('rules_can_label')} both could label")
     else:
         print(json.dumps({"info": "no heldout prompts"}, indent=2))
     div = results.get("divergence")
-    if div:
+    if div and div.get("status") == "unmeasured":
+        print(f"divergence: unmeasured ({div['unmeasured_reason']})")
+    elif div:
         print(f"first-token KL: {div['first_token_kl']:.4f} | "
               f"teacher-forced divergence: {div['teacher_forced_divergence']:.4f}")
     over_res = results.get("overrefusal")
-    if over_res:
+    if over_res and over_res.get("status") == "unmeasured":
+        print(f"over-refusal: unmeasured ({over_res['unmeasured_reason']})")
+    elif over_res:
         def shown(payload: dict) -> str:
             # A rate over an empty judged set is not a number; the missing-segment count is what
             # explains it (issue #8).

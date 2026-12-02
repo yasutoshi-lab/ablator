@@ -247,6 +247,46 @@ def load_model_and_tokenizer(
     return model, tokenizer
 
 
+def loader_record(model: Any, *, named_by: str,
+                  named_class: str = "AutoModelForCausalLM") -> dict[str, Any]:
+    """The class the load resolved, named apart from the class the caller asked for (issue #153).
+
+    A mapping can hand back a base model class. `AutoModelForCausalLM` resolved to `Qwen3_5Model` for `qwen3_5` on
+    transformers 5.19.0, and that object has no head to produce logits. A record that names only the class the
+    caller asked for would call a generation a reading, so the record names what the load resolved, who answered
+    that name, and whether logits could be read from it.
+
+    The caller has to name who answered, because the two answers are not one reading: the mapping answers for the
+    environment's load, and a test's fake answers for the test. A record that calls a fake's class name the
+    environment's answer cannot be read apart from a run that really resolved a class (issue #153).
+    """
+    resolved = type(model).__name__
+    head = getattr(model, "lm_head", None)
+    can_read = head is not None or getattr(model, "get_output_embeddings", None) is not None
+    return {"requested_class": named_class, "resolved_class": resolved,
+            "resolved_from": (named_by if resolved != named_class else "the class the caller named"),
+            "resolved_is_the_class_the_caller_named": resolved == named_class,
+            "lm_head_named": head is not None,
+            "logits_can_be_read": can_read,
+            "reason": (None if can_read else
+                       "the resolved class has no output head, so no logits were read on this call. A rate cannot "
+                       "be written as a property of the model when the load resolved a class that cannot produce "
+                       "them")}
+
+
+def unresolved_loader(*, named_by: str, reason: str,
+                      named_class: str = "AutoModelForCausalLM") -> dict[str, Any]:
+    """The record for a load that resolved no class at all (issue #153).
+
+    A model_type with no entry in the mapping answers nothing, so there is no class name to record. The record says
+    that no class was resolved instead of naming the class the caller asked for as the one the run loaded: a rate
+    read on a run that resolved no class cannot be written as a property of the model.
+    """
+    return {"requested_class": named_class, "resolved_class": None, "resolved_from": named_by,
+            "resolved_is_the_class_the_caller_named": None, "lm_head_named": None,
+            "logits_can_be_read": None, "reason": reason}
+
+
 def collect(model_source: str, revision: str | None = None) -> dict[str, Any]:
     """Collect provenance facts for a base model without loading weights into memory."""
     path = Path(model_source)
@@ -311,5 +351,8 @@ def verify(model_source: str, revision: str | None = None, *, device: str | None
     )
     info.update(check_tokenizer_and_template(model, tokenizer))
     info["config_architectures"] = model.config.architectures
+    # The class the load resolved is part of the provenance record, not the class the caller named (issue #153).
+    # Here the name is the environment's answer: this call loaded through the mapping, not through a test's fake.
+    info["loader"] = loader_record(model, named_by="the mapping the loader read for this model's model_type")
     del model
     return info

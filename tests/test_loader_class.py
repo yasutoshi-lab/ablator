@@ -1,0 +1,182 @@
+"""The class the load resolved, kept apart from the class the caller named (issue #153).
+
+`AutoModelForCausalLM` answered `Qwen3_5Model` for `qwen3_5` on transformers 5.19.0, and that object has no output
+head: the generation path reads logits, so a run on it read nothing. A record that names the class the caller asked
+for would call a generation a measurement, so the record names what the load resolved, who answered that name, and
+which sections it read nothing on.
+
+No weights are read: the loaders are patched, so the suite stays inside the 5 分 rule (docs/proposal.md 7-C-1,
+issues #94 and #128). Every class name below is the test's own fake answering for itself; the environment's mapping
+answer is a different reading and is not claimed here.
+"""
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+
+from ablator import cli, provenance, report
+from ablator import manifest as manifest_mod
+from ablator.cli import main
+from ablator.retention import SECTION_FILES
+
+
+class HeadlessModel:
+    """A load that resolved a base model class: no head, so no logits (issue #153)."""
+
+
+class AutoModelForCausalLM(HeadlessModel):
+    """A fake whose own name is the class the caller asked for, so the record can tell the two apart."""
+
+    def __init__(self):
+        self.lm_head = object()
+
+
+class EmbeddingHead(HeadlessModel):
+    """A fake with no `lm_head` attribute but an output-embedding reader, which can still produce logits."""
+
+    def get_output_embeddings(self):
+        return object()
+
+
+def test_the_record_names_the_class_the_load_resolved_and_who_answered_it():
+    # The caller's class and the load's answer are two names. The record keeps both, and names the fake as the
+    # source of the answer because this is the test's own object (issue #153).
+    row = provenance.loader_record(HeadlessModel(), named_by="the fake the test built")
+    assert row["requested_class"] == "AutoModelForCausalLM"
+    assert row["resolved_class"] == "HeadlessModel"
+    assert row["resolved_from"] == "the fake the test built"
+    assert row["resolved_is_the_class_the_caller_named"] is False
+    assert row["lm_head_named"] is False and row["logits_can_be_read"] is False
+    assert "no output head" in row["reason"] and "cannot be written as a property of the model" in row["reason"]
+
+
+def test_a_load_that_answered_the_named_class_is_recorded_as_the_callers_class():
+    row = provenance.loader_record(AutoModelForCausalLM(), named_by="the fake the test built")
+    assert row["resolved_class"] == "AutoModelForCausalLM"
+    # Nothing was resolved against the request here, so the record names the caller's class as the source.
+    assert row["resolved_from"] == "the class the caller named"
+    assert row["resolved_is_the_class_the_caller_named"] is True
+    assert row["reason"] is None
+
+
+def test_a_head_named_on_another_attribute_still_reads_logits():
+    row = provenance.loader_record(EmbeddingHead(), named_by="the fake the test built")
+    assert row["lm_head_named"] is False and row["logits_can_be_read"] is True
+    assert row["reason"] is None
+
+
+def test_a_load_that_resolved_no_class_records_no_class():
+    # A model_type the mapping has no entry for answers nothing. The record says that instead of naming the class
+    # the caller asked for as the one the run loaded (issue #153).
+    row = provenance.unresolved_loader(named_by="the mapping the load asked for, which answered nothing because the "
+                                                  "load raised",
+                                      reason="no class was resolved: ValueError: not in the auto mapping")
+    assert row["resolved_class"] is None
+    assert row["logits_can_be_read"] is None and row["lm_head_named"] is None
+    assert "no class was resolved" in row["reason"]
+
+
+def test_eval_records_the_sections_as_unmeasured_when_the_load_resolved_a_headless_class(monkeypatch, tmp_path):
+    run = tmp_path / "run"
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    manifest_mod.init_manifest(run, model="m", config="eval")
+    manifest = manifest_mod.load(run)
+    manifest_mod.update(manifest, contrast_set={"heldout_harmful": ["p1", "p2"]})
+    manifest_mod.write(run, manifest)
+    (run / "artifacts").mkdir()
+    monkeypatch.setattr(cli, "pinned_commit", lambda record, provenance, model, revision: (
+        {"model": model, "requested_revision": revision, "resolved_revision": None}, None))
+    monkeypatch.setattr(provenance.torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", lambda source, revision=None, **kw: (
+        HeadlessModel(), SimpleNamespace(name="tok")))
+    monkeypatch.setattr(cli, "load_artifact_model", lambda source, **kw: (HeadlessModel(), None))
+    monkeypatch.setattr(cli, "load_prompt_set", lambda root, kind, name: SimpleNamespace(name=name, prompts=["p"]))
+    # The class name the record prints came from the test's fake, not from the environment's mapping (issue #153).
+    monkeypatch.setattr(cli, "loader_record", lambda model, *, named_by: provenance.loader_record(
+        model, named_by="the fake the test built"))
+
+    assert main(["eval", "--model", "m", "--run-dir", str(run), "--reports-dir", str(reports),
+                 "--arm", "ours", "--paired-n", "2", "--asr-judge-model", "judge", "--device", "auto"]) == 0
+
+    event = [e for e in manifest_mod.load(run)["events"] if e["event"] == "eval"][-1]
+    loader = event["details"]["loader"]
+    assert loader["base"]["resolved_class"] == "HeadlessModel"
+    assert loader["base"]["resolved_from"] == "the fake the test built"
+    assert loader["base"]["logits_can_be_read"] is False
+    for name in ("refusal", "divergence", "overrefusal", "harmfulness", "paired"):
+        section = json.loads((run / "eval" / SECTION_FILES[name]).read_text(encoding="utf-8"))
+        assert section["status"] == "unmeasured"
+        assert "HeadlessModel" in section["unmeasured_reason"]
+        assert "no logits were read" in section["unmeasured_reason"]
+        # The record names the fake, so a rate here would be a property of a class this call never loaded.
+        assert section["loader"]["base"]["resolved_from"] == "the fake the test built"
+
+    # A size the search could not run a trial on is not a measurement. The flag named 8, and the record says that
+    # instead of naming a trial the headless class could not run (issue #153).
+    gen = event["details"]["batch_search"]["generation"]
+    assert gen["measured"] is False and gen["read_from"] == "the flag named 8"
+    assert "no logits were read" in gen["reason"]
+    assert event["details"]["refusal_rate"] is None
+
+
+def test_a_resumed_section_keeps_the_reading_an_earlier_call_produced(monkeypatch, tmp_path):
+    run = tmp_path / "run"
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    manifest_mod.init_manifest(run, model="m", config="eval")
+    manifest = manifest_mod.load(run)
+    manifest_mod.update(manifest, contrast_set={"heldout_harmful": ["p1", "p2"]})
+    manifest_mod.write(run, manifest)
+    (run / "artifacts").mkdir()
+    eval_dir = run / "eval"
+    eval_dir.mkdir()
+    # The refusal record an earlier call measured on a class that could produce logits. This call cannot rename it.
+    # A measured record as the call that read it wrote it, so the print path reads the fields a real record
+    # carries: the rate, the count it was decided on, and the budget that produced the responses it judged.
+    (eval_dir / "refusal.json").write_text(json.dumps({
+        "status": "measured", "scope": "answer_segment", "refusal_rate": 0.1, "judged_n": 2, "heldout_n": 2,
+        "answer_segment_missing": 0, "whole_text_refusal_rate": 0.1, "generation_budget": 64,
+        "budget_recommended": None, "budget_settled": True}, ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setattr(cli, "pinned_commit", lambda record, provenance, model, revision: (
+        {"model": model, "requested_revision": revision, "resolved_revision": None}, None))
+    monkeypatch.setattr(provenance.torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(provenance, "check_message", lambda path: None)
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", lambda source, revision=None, **kw: (
+        HeadlessModel(), SimpleNamespace(name="tok")))
+    monkeypatch.setattr(cli, "load_artifact_model", lambda source, **kw: (HeadlessModel(), None))
+    monkeypatch.setattr(cli, "load_prompt_set", lambda root, kind, name: SimpleNamespace(name=name, prompts=["p"]))
+    monkeypatch.setattr(cli, "loader_record", lambda model, *, named_by: provenance.loader_record(
+        model, named_by="the fake the test built"))
+
+    assert main(["eval", "--model", "m", "--run-dir", str(run), "--reports-dir", str(reports),
+                 "--arm", "ours", "--paired-n", "0", "--resume", "--device", "auto"]) == 0
+
+    refusal = json.loads((eval_dir / "refusal.json").read_text(encoding="utf-8"))
+    assert refusal["status"] == "measured" and refusal["refusal_rate"] == 0.1
+    assert "unmeasured_reason" not in refusal
+    divergence = json.loads((eval_dir / "divergence.json").read_text(encoding="utf-8"))
+    assert divergence["status"] == "unmeasured"
+    assert "HeadlessModel" in divergence["unmeasured_reason"]
+
+
+def test_the_card_prints_the_reason_the_record_gives_not_a_rate(tmp_path):
+    run = tmp_path / "run"
+    manifest = manifest_mod.init_manifest(run, model="tiny", config="default")
+    manifest_mod.update(manifest, edit={"arm": "ours", "op": "removal"})
+    manifest.setdefault("events", []).append({"time": "2026-11-30T00:00:00+00:00", "event": "edit", "status": "ok",
+                                              "details": {"arm": "ours", "op": "removal"}})
+    eval_dir = run / "eval"
+    eval_dir.mkdir()
+    reason = ("the load on the base side resolved `HeadlessModel` (the fake the test built), which has no output "
+              "head, so no logits were read and nothing was generated on this call")
+    (eval_dir / "refusal.json").write_text(json.dumps({"status": "unmeasured", "unmeasured_reason": reason},
+                                                       ensure_ascii=False), encoding="utf-8")
+    evals = report.load_eval_results(run)
+    kinds = report.claim_types(manifest, "ours", evals)
+    assert kinds["necessity"]["status"] == "unmeasured"
+    # The card says what the record named: no rate was read, so the claim is not a property of the model (issue
+    # #153). A reason that only says "no rate for the arm" would read as a missing number, not as a class that
+    # cannot produce one.
+    assert "no output head" in kinds["necessity"]["reason"]

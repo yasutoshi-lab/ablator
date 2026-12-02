@@ -392,6 +392,11 @@ def _behavioural_reading(manifest: dict, evals: dict, arm_name: str | None,
     if not payload:
         return None, ("the arm performed the operation but the record carries no behavioural reading for it, "
                       "so the card cannot say what happened to the behaviour")
+    if payload.get("status") == "unmeasured":
+        # A section that names itself unmeasured carries no number to read (issue #153). The reason the record gives
+        # is the reason the card prints: the load resolved a class that cannot produce logits, so the rate would be a
+        # property of a model this call never read. A retained section keeps the reading an earlier call produced.
+        return None, payload.get("unmeasured_reason") or "the section record names itself as unmeasured"
     sides = {name: side for name, side in payload.items() if isinstance(side, dict) and _rate_key(side)}
     # The keys the section record itself writes are not arms: `base` is the base side and `degeneration` is the
     # degeneracy block. An arm named `base` is read at the top level, where the edited model's result is recorded,
