@@ -161,23 +161,26 @@ def main() -> None:
         the sample the record names, so the trial and the record describe the same items.
         """
         target = next(model.parameters()).device
-        texts = batch.render_once(tokenizer, trial_sample)
-        # The count is read on the CPU copy so no device allocation is held while the collector allocates its own.
-        # A retained copy here would measure a memory shape the run does not allocate (PR #131 review round 2).
-        counted = tokenizer(texts, return_tensors="pt", padding=True, padding_side="left")
+        # The collector is handed the prompts, not an already rendered text. It renders them itself, so the trial
+        # reads the same input the run reads (issue #125's rule, applied here by PR #131 review round 3).
+        part = trial_sample[:size]
+        # The count is read on the rendering and the batch partition the collector reads, so a sample of different
+        # prompt lengths does not pad the counted batch to an item the collector never read in that batch. The CPU
+        # copy is released before the timed call so no allocation the run does not make is held (PR #131 review
+        # round 2).
+        counted = tokenizer(batch.render_once(tokenizer, part), return_tensors="pt", padding=True,
+                            padding_side="left")
         tokens = int(counted["input_ids"].numel())
         del counted
         batch.sync_device(target)
         start = time.monotonic()
-        collect_position_states(model, tokenizer, texts, batch_size=size, device=args.device,
+        collect_position_states(model, tokenizer, part, batch_size=size, device=args.device,
                                 positions=PROBE_POSITIONS)
         batch.sync_device(target)
         elapsed = time.monotonic() - start
-        # The collector reads the whole sample in one call when the size reaches it, so the items the trial read
-        # are the sample itself, not the size it was named for.
         return dict(batch.trial_rate(tokens, elapsed),
-                    count_named_as="input tokens the collector's batch call read, with hidden states kept",
-                    batch_size_asked=size, items_the_trial_read=min(size, len(trial_sample)),
+                    count_named_as="input tokens the collector's batch call read, padded to the batch it read",
+                    batch_size_asked=size, items_the_trial_read=len(part),
                     device_named=str(target))
 
     sample = list(cal_harmful) + list(cal_harmless)

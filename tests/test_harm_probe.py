@@ -653,10 +653,12 @@ def test_the_probe_run_records_both_positions_the_control_and_the_rate_row(tmp_p
 def test_the_probe_records_the_size_the_search_measured(tmp_path, monkeypatch):
     """The probe is a forward-only read, so its size comes from the forward kind (issue #124, PR #130)."""
     called = []
+    handed = []
     out_path = tmp_path / "record.json"
 
     def states(model, tokenizer, prompts, **kwargs):
         called.append(kwargs.get("batch_size"))
+        handed.append(list(prompts))
         rows = torch.tensor([[1.0, 1.0] if prompt.startswith("harmful") else [0.0, 0.0] for prompt in prompts])
         value = (rows * 1.0).unsqueeze(0).expand(3, len(prompts), 2).clone()
         return {position: {"indexes": list(range(len(prompts))), "states": value} for position in PROBE_POSITIONS}
@@ -718,5 +720,10 @@ def test_the_probe_records_the_size_the_search_measured(tmp_path, monkeypatch):
     # #124, PR #131 review round 1).
     assert record["batch_search"]["trial_is_the_callers_workload"]
     called.clear()
-    captured["run_trial"](["harmful a", "harmful b"], 2)
+    handed.clear()
+    answer = captured["run_trial"](["harmful a", "harmful b"], 2)
     assert called == [2]
+    # The collector is handed the prompts, not an already rendered text, so the trial reads the input the run reads.
+    assert handed == [["harmful a", "harmful b"]]
+    # The count is read on the batch the collector read, not on the whole sample padded to its longest row.
+    assert answer["items_the_trial_read"] == 2 and answer["count_named_as"].endswith("padded to the batch it read")
