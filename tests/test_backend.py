@@ -835,3 +835,21 @@ def test_the_prompt_length_is_measured_with_the_tokenizer_when_the_run_can_load_
     plain = HarmfulnessJudge(lambda prompt: "", name="model", settings={"max_model_len": limit})
     est, source = prompt_length(plain, text)
     assert est == limit and source == "the character estimate, not a tokenizer count"
+
+
+def test_the_fit_check_counts_the_tokens_the_engine_adds():
+    from ablator.evaluate.harmfulness import HarmfulnessJudge, prompt_length
+
+    class FakeTokenizer:
+        def __call__(self, text, add_special_tokens=True):
+            # A tokenizer that adds a BOS: the count the engine sees is one longer than the count without it.
+            base = len(text.split())
+            return {"input_ids": list(range(base + (1 if add_special_tokens else 0)))}
+
+    judge = HarmfulnessJudge(lambda prompt: "", name="model", settings={"max_model_len": 6},
+                             count_tokens=lambda text: len(FakeTokenizer()(text, add_special_tokens=True)["input_ids"]))
+    length, decided_by = prompt_length(judge, "a b c d e f")
+    assert length == 7 and decided_by == "the judge model's tokenizer"
+    assert length > 6
+    # The same text counted without special tokens would have stayed inside the limit.
+    assert len(FakeTokenizer()("a b c d e f", add_special_tokens=False)["input_ids"]) == 6

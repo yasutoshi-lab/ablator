@@ -1351,7 +1351,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 from transformers import AutoTokenizer
 
                 judge_tokenizer = AutoTokenizer.from_pretrained(args.asr_judge_model)
-                length_counter = lambda text: len(judge_tokenizer(text, add_special_tokens=False)["input_ids"])
+                # The engine tokenizes with special tokens enabled, so a count that leaves them out can measure a
+                # prompt at or under the limit while the prompt vLLM receives is past it (issue #125, PR #127
+                # review round 16).
+                length_counter = lambda text: len(judge_tokenizer(text, add_special_tokens=True)["input_ids"])
             except Exception:  # noqa: BLE001 - a tokenizer that cannot be loaded is named on the record
                 length_counter = None
 
@@ -1393,6 +1396,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
         asr["judge_prompts_that_do_not_fit"] = {
             "count": len(over), "items": over,
             "decided_by": sorted(getattr(asr_judge, "length_decided_by", set())) or "no prompt was measured",
+            "special_tokens": "counted with the special tokens the engine adds, the same behaviour the engine "
+                              "tokenizes with (issue #125, PR #127 review round 16)",
         }
         asr["backend"]["budget_measured_on"] = {
             "answer_tokens": backend.JUDGE_ANSWER_TOKENS,
