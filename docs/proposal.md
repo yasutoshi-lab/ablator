@@ -195,6 +195,7 @@ ablator/
 
 - BF16 重みを主成果物とする。GGUF は変換後にもう一度だけ軽量評価（残存拒否＋退化検出）を通し、別モデルとして記録
 - chat template はベースモデルからコピーし、stale ファイルを持ち込まない
+- 決定（2026-12-03, issue #151): `export --streaming` は model を load せずに、index が name する shard を 1 本ずつ read して、編集が land する tensor だけ書く。Arithmetic は全体 load path と同じ函数（`edit.weights.edit_one_tensor`）を通る。同じ record から二つの path が別の number を書くことはない。Copy した shard は read した shard ではない。Record は copy した側と read した側を分けて名で書く。Gain は checkpoint が name する tensor から read する。Checkpoint が name しない gain は read なかったと名で書き、correction を適用しない。Pickled checkpoint は 1 本ずつ read できないので、path が run できなかった case として名で書く。Dtype は BF16 のまま。
 
 **[6] モデルカード生成**（`report.py`）
 

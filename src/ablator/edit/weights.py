@@ -176,6 +176,33 @@ def project_out_rows(W: torch.Tensor, r: torch.Tensor, alpha: float,
     return projected / gamma.unsqueeze(-1).clamp_min(1e-12)
 
 
+def edit_one_tensor(W: torch.Tensor, r: torch.Tensor, alpha: float, gamma: torch.Tensor | None,
+                    norm_mode: str) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """The weight one tensor gets, the base the projection read, the row norms, and the rescale factor.
+
+    The whole-model path and the shard path have to write the same numbers, so the arithmetic lives here once
+    (issue #151). `pre` normalizes the base rows first, `full` rescales the rows back after the projection, and
+    `none` projects as it is. The factor is None when the path did not rescale, so a caller cannot read a missing
+    factor as a factor of one. The base is returned because the energy a row takes is measured on the base the
+    edit actually used.
+    """
+    W_orig = W.detach()
+    W_base = W_orig / W_orig.norm(dim=1, keepdim=True).clamp_min(1e-12) if norm_mode == "pre" else W_orig
+    W_new = project_out_rows(W_base, r, alpha, gamma)
+    row_norms = _row_norms(W_orig)
+    factor = None
+    if norm_mode == "full":
+        factor = (row_norms / _row_norms(W_new).clamp_min(1e-12)).reshape(-1)
+        W_new = W_new * factor.to(W.dtype).reshape(-1, 1)
+    return W_new.to(W.dtype), W_base, row_norms, factor
+
+
+def edited_weight(W: torch.Tensor, r: torch.Tensor, alpha: float,
+                  gamma: torch.Tensor | None, norm_mode: str) -> torch.Tensor:
+    """The weight one tensor gets, read in the weight's own dtype (issue #151)."""
+    return edit_one_tensor(W, r, alpha, gamma, norm_mode)[0]
+
+
 def normalize_direction(direction: torch.Tensor) -> torch.Tensor:
     """Row-wise L2 normalization; accepts (hidden,) and (rank, hidden)."""
     if direction.dim() == 1:
@@ -240,15 +267,9 @@ def apply_edit(
             gamma = (gammas.get(kind, {}) or {}).get(_layer_index(name))
             gamma = gamma.to(device=W.device, dtype=W.dtype) if gamma is not None else None
             W_orig = W.detach().clone()
-            W_base = W_orig / W_orig.norm(dim=1, keepdim=True).clamp_min(1e-12) if norm_mode == "pre" else W_orig
-            W_new = project_out_rows(W_base, r_device, alpha, gamma)
-            row_norms = _row_norms(W_orig)
-            factor = None
-            if norm_mode == "full":
-                # The rescale is per output row, so it needs one value per row, not a full-size copy: the
-                # factor is read from the row norms and applied in the weight's own dtype.
-                factor = (row_norms / _row_norms(W_new).clamp_min(1e-12)).reshape(-1)
-                W_new = W_new * factor.to(W.dtype).reshape(-1, 1)
+            # The same arithmetic the shard path runs, so the two paths cannot write different numbers for the
+            # same tensor (issue #151, PR #161 rule).
+            W_new, W_base, row_norms, factor = edit_one_tensor(W_orig, r_device, alpha, gamma, norm_mode)
             with torch.no_grad():
                 W.copy_(W_new.to(W.dtype))
             # The projection is measured on the base the edit actually used, in that weight's own dtype and
