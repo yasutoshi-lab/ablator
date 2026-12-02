@@ -140,6 +140,45 @@ def test_git_names_are_read_without_quoting(tmp_path, monkeypatch):
     assert retention.tracked_paths(tmp_path, [name]) == {name}
 
 
+
+def test_a_record_type_is_preserved_only_when_every_file_of_it_is_tracked(tmp_path, monkeypatch):
+    """One force-added log does not make the other logs of the same type survive a cleanup, so the type is read on
+    the files it holds (issue #79, PR #123 review round 3)."""
+    from ablator import retention
+
+    checkout = tmp_path / "checkout"
+    run = checkout / "runs" / "m" / "gate"
+    logs = run / "eval" / "capability"
+    logs.mkdir(parents=True)
+    for name in ("samples_gsm8k_0.jsonl", "samples_gsm8k_1.jsonl"):
+        (logs / name).write_text('{"doc_id": 0}\n', encoding="utf-8")
+
+    def fake_run(cmd, **kwargs):
+        if "--show-toplevel" in cmd:
+            return SimpleNamespace(returncode=0, stdout=(str(checkout) + "\n").encode("utf-8"))
+        # Only the first log is in the repo.
+        names = [part for part in cmd[6:] if part.endswith("_0.jsonl")]
+        return SimpleNamespace(returncode=0, stdout=b"\0".join(part.encode("utf-8") for part in names))
+
+    monkeypatch.setattr(retention.subprocess, "run", fake_run)
+    held = retention.inventory(run)
+    entry = held["parts"]["per_item_log"]
+    assert entry["untracked_paths"] == ["eval/capability/samples_gsm8k_1.jsonl"]
+    assert entry["in_repo"] is False
+    assert "per_item_log" in held["surviving_only_on_disk"]
+    assert held["partially_tracked"] == ["per_item_log"]
+
+    def fake_all(cmd, **kwargs):
+        if "--show-toplevel" in cmd:
+            return SimpleNamespace(returncode=0, stdout=(str(checkout) + "\n").encode("utf-8"))
+        return SimpleNamespace(returncode=0, stdout=b"\0".join(part.encode("utf-8") for part in cmd[6:]))
+
+    monkeypatch.setattr(retention.subprocess, "run", fake_all)
+    held = retention.inventory(run)
+    assert held["parts"]["per_item_log"]["untracked_paths"] == []
+    assert held["parts"]["per_item_log"]["in_repo"] is True
+    assert held["partially_tracked"] == []
+
 def test_the_repo_is_read_at_the_reports_location_and_not_at_the_package(tmp_path, monkeypatch):
     """An installed ablator can be pointed at a checkout that is not the package, so answering from `__file__` asks
     the wrong directory (issue #79, PR #123 review round 1)."""

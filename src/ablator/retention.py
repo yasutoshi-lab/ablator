@@ -244,11 +244,19 @@ def inventory(root: Path, label: str = "run dir", repo_root: Path | None = None)
     parts: dict[str, dict[str, Any]] = {}
     for (file, rel), name in zip(records, names):
         kind = record_part(rel)
-        entry = parts.setdefault(kind, {"files": 0, "bytes": 0, "paths": [], "in_repo": False})
+        entry = parts.setdefault(kind, {"files": 0, "bytes": 0, "paths": [], "untracked_paths": [],
+                                        "in_repo": False})
         entry["files"] += 1
         entry["bytes"] += file.stat().st_size
         entry["paths"].append(rel)
-        entry["in_repo"] = entry["in_repo"] or name in tracked
+        if name not in tracked:
+            entry["untracked_paths"].append(rel)
+
+    for entry in parts.values():
+        # A record type is called repo content only when every file of that type is tracked. One force-added log
+        # does not make the other logs of the same type survive a cleanup, so the type is read on the files it holds
+        # and not on the one that happens to be in the repo (issue #79, PR #123 review round 3).
+        entry["in_repo"] = bool(entry["paths"]) and not entry["untracked_paths"]
 
     surviving = {k: p for k, p in parts.items() if RECORD_PARTS[k] == "survives"}
     return {"label": label,
@@ -257,6 +265,11 @@ def inventory(root: Path, label: str = "run dir", repo_root: Path | None = None)
             "reconstructible_bytes": sum(p["bytes"] for k, p in parts.items()
                                          if RECORD_PARTS[k] != "survives"),
             "surviving_only_on_disk": sorted(k for k, p in surviving.items() if not p["in_repo"]),
+            # A type with some files tracked and some not is not preserved as a type. The block names which of its
+            # files the repo does not hold, so a reader can see the part a cleanup would take (issue #79, PR #123
+            # review round 3).
+            "partially_tracked": sorted(k for k, p in parts.items()
+                                        if p["untracked_paths"] and len(p["paths"]) > len(p["untracked_paths"])),
             "missing_surviving": sorted(k for k in RECORD_PARTS
                                         if RECORD_PARTS[k] == "survives" and k not in parts),
             # The tracking is what decides `in_repo`, so the block names the repo it read and whether it could read
