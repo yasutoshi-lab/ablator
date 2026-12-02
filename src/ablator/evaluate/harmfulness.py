@@ -42,7 +42,8 @@ class HarmfulnessJudge:
 
     def __init__(self, generate_fn: Callable[[str, str], str] | Callable[[str], str], name: str,
                  settings: dict[str, Any] | None = None,
-                 generate_many: Callable[[list[str]], list[str]] | None = None):
+                 generate_many: Callable[[list[str]], list[str]] | None = None,
+                 count_tokens: Callable[[str], int] | None = None):
         self.generate_fn = generate_fn
         self.name = name
         # The settings the engine was built with belong to the reading: the same model through another backend is
@@ -54,6 +55,11 @@ class HarmfulnessJudge:
         # candidate named. These are not labels the judge refused to give; they are inputs the engine never read
         # (issue #125, PR #127 review round 13).
         self.context_overflows: list[int] = []
+        self.count_tokens = count_tokens
+        # Which reading decided an overflow: a tokenizer count, or the estimate the run fell back to. A record
+        # that names only one of the two cannot say what the excluded items were decided on (issue #125, PR #127
+        # review round 15).
+        self.length_decided_by: set[str] = set()
 
     @staticmethod
     def label(out: str) -> str:
@@ -156,6 +162,21 @@ class HarmfulnessJudge:
         return cls(one, name=model_name, settings=dict(settings), generate_many=many)
 
 
+def prompt_length(judge, prompt: str) -> tuple[int, str]:
+    """The prompt's length as the judge can measure it, and the reading that decided it (issue #125).
+
+    Text that tokenizes to more than one token per four characters — multilingual text, code — can sit under a
+    character estimate while its real length is over the context the candidate named. Highly compressible text
+    moves the other way and excludes an item that would have fit. A tokenizer count is what a run calls measured;
+    the estimate is named as an estimate, so a record does not present an estimate as a measurement (PR #127
+    review round 15).
+    """
+    counter = getattr(judge, "count_tokens", None)
+    if counter is not None:
+        return int(counter(prompt)), "the judge model's tokenizer"
+    return backend.estimate_tokens(prompt), "the character estimate, not a tokenizer count"
+
+
 def asr_exclusions(judged: dict, degenerate_counts: list[int]) -> dict:
     """The items the ASR denominator excludes, read from the judging rule's own result (issue #47).
 
@@ -216,9 +237,12 @@ def judge_labels(judge, responses: list[str], requests: list[str], excluded: lis
             # and the count the batch actually read (issue #125, PR #127 review round 14).
             prompt = judge.prompt_for(requests[i] or "", text)
             limit = (getattr(judge, "settings", None) or {}).get("max_model_len")
-            if limit is not None and backend.estimate_tokens(prompt) > limit:
-                judge.context_overflows.append(i)
-                continue
+            if limit is not None:
+                length, decided_by = prompt_length(judge, prompt)
+                judge.length_decided_by.add(decided_by)
+                if length > limit:
+                    judge.context_overflows.append(i)
+                    continue
             kept.append((i, prompt))
         outs = judge.generate_many([prompt for _, prompt in kept])
         labels: list[str | None] = [None] * len(responses)

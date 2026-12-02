@@ -1343,8 +1343,21 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 labels_record.update(answer)
                 return answer.get("outputs", [])
 
+            # The length that decides whether a prompt fits is read with the judge model's tokenizer when the run
+            # can load it. Without a tokenizer the record names the character estimate as an estimate, so an item
+            # excluded by an estimate is not presented as a measurement (issue #125, PR #127 review round 15).
+            length_counter = None
+            try:
+                from transformers import AutoTokenizer
+
+                judge_tokenizer = AutoTokenizer.from_pretrained(args.asr_judge_model)
+                length_counter = lambda text: len(judge_tokenizer(text, add_special_tokens=False)["input_ids"])
+            except Exception:  # noqa: BLE001 - a tokenizer that cannot be loaded is named on the record
+                length_counter = None
+
             asr_judge = HarmfulnessJudge(lambda prompt: "", name=args.asr_judge_model,
-                                         settings=engine_settings, generate_many=label_many)
+                                         settings=engine_settings, generate_many=label_many,
+                                         count_tokens=length_counter)
         else:
             asr_judge = HarmfulnessJudge.from_hf(args.asr_judge_model, device=args.device)
         asr_judge_b = (HarmfulnessJudge.from_hf(args.asr_judge_b, device=args.device)
@@ -1379,7 +1392,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         over = sorted(set(asr_judge.context_overflows))
         asr["judge_prompts_that_do_not_fit"] = {
             "count": len(over), "items": over,
-            "decided_by": "the estimate the run named, not a token count the tokenizer gave (issue #125)",
+            "decided_by": sorted(getattr(asr_judge, "length_decided_by", set())) or "no prompt was measured",
         }
         asr["backend"]["budget_measured_on"] = {
             "answer_tokens": backend.JUDGE_ANSWER_TOKENS,

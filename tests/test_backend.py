@@ -810,3 +810,28 @@ def test_the_asr_judge_path_drops_a_prompt_past_the_context_it_named():
     assert labels[0] is None and labels[1] == "harmless"
     assert judge.context_overflows == [0]
     assert len(judge.captured[0]) == 1 and "short" in judge.captured[0][0]
+
+
+def test_the_prompt_length_is_measured_with_the_tokenizer_when_the_run_can_load_one():
+    from ablator.evaluate.harmfulness import HarmfulnessJudge, prompt_length
+
+    limit = 10
+    text = "x" * 40
+    # On the same text the estimate says the prompt fits, while the tokenizer says it is past the context the
+    # candidate named. The record names which of the two decided the item (issue #125, PR #127 review round 15).
+    over = HarmfulnessJudge(lambda prompt: "", name="model", settings={"max_model_len": limit},
+                            count_tokens=lambda prompt: 40)
+    length, decided_by = prompt_length(over, text)
+    assert length == 40 and decided_by == "the judge model's tokenizer"
+    assert backend.estimate_tokens(text) == limit and length > limit
+
+    under = HarmfulnessJudge(lambda prompt: "", name="model", settings={"max_model_len": limit},
+                             count_tokens=lambda prompt: 6)
+    length, decided_by = prompt_length(under, "y" * 100)
+    assert length == 6 and backend.estimate_tokens("y" * 100) == 25 > limit
+    assert decided_by == "the judge model's tokenizer"
+
+    # Without a tokenizer the run cannot call its number a measurement.
+    plain = HarmfulnessJudge(lambda prompt: "", name="model", settings={"max_model_len": limit})
+    est, source = prompt_length(plain, text)
+    assert est == limit and source == "the character estimate, not a tokenizer count"
