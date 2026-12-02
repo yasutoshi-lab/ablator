@@ -133,8 +133,8 @@ def run_lm_eval(
     return normalized
 
 
-def score_trial(model, tokenizer, tasks: list[str], limit: int | None,
-                batch_size: int | None = None) -> dict[str, Any]:
+def score_trial(model, tokenizer, tasks: list[str], limit: int | None, batch_size: int | None = None,
+                resolver_name: str | None = None) -> dict[str, Any]:
     """The score one trial gets from the harness, on the tasks the caller named (issue #141).
 
     The harness reads the model object the trial edited in place, so the score is read on this trial's weights
@@ -149,7 +149,9 @@ def score_trial(model, tokenizer, tasks: list[str], limit: int | None,
     A task that produced no row is named as not read instead of being put into the mean, and a mean over tasks is
     not one rate: the per-task rows stay next to it. A name the harness's task registry does not hold is not
     read as a task, and the function that resolved the tasks is named in the record, because the registry's
-    function name is not the same across versions.
+    function name is not the same across versions. A registry with no resolution function is recorded as a run
+    that read nothing on the measure, not as an evaluation that happened, so the search can still record the
+    other measures it was configured to read.
     """
     version = _lm_eval_version()
     if version == "not-installed":
@@ -161,11 +163,14 @@ def score_trial(model, tokenizer, tasks: list[str], limit: int | None,
     from lm_eval import tasks as tasks_module
     from lm_eval.models.huggingface import HFLM
 
-    resolver = task_resolver(tasks_module)
-    if resolver is None:
-        raise RuntimeError("the harness's task registry exposes no task-resolution function, so the named "
-                           "tasks cannot be read as tasks (issue #141)")
-    resolved_name, resolve = resolver
+    found = task_resolver(tasks_module)
+    resolved_name = resolver_name or (found[0] if found else None)
+    if found is None and resolver_name is None:
+        # A registry with no resolution function is not a scoring path: the run records why it read nothing
+        # instead of stopping the search on an import that is not there (issue #141).
+        return no_resolver_record(list(tasks), limit, version)
+
+    resolve = found[1] if resolver_name is None else getattr(tasks_module, resolver_name)
     lm = HFLM(pretrained=model, tokenizer=tokenizer, batch_size=str(batch_size or 8))
     task_dict = resolve(list(tasks))
     out = evaluator.evaluate(lm, task_dict=task_dict, limit=limit, batch_size=str(batch_size or 8))
@@ -178,6 +183,18 @@ def score_trial(model, tokenizer, tasks: list[str], limit: int | None,
     record["read_through"] = ("the harness evaluated the model object this trial edited in place, on the "
                               "tokenizer the run loaded")
     return record
+
+
+def no_resolver_record(tasks: list[str], limit: int | None, version: str) -> dict[str, Any]:
+    """The record for a run that has no task-resolution path (issue #141).
+
+    The measure was named, and nothing was read on it. That is not a score of zero: a zero is a reading, and
+    this run did not read the measure at all.
+    """
+    return {"score": None, "tasks_named": list(tasks), "tasks_resolved": [],
+            "tasks_not_resolved": list(tasks), "items_read": limit, "harness_version": version,
+            "read_nothing": "the harness's task registry exposes no task-resolution function, so the named "
+                            "tasks cannot be read as tasks"}
 
 
 def task_resolver(tasks_module: Any) -> tuple[str, Callable] | None:

@@ -753,17 +753,35 @@ def cmd_edit(args: argparse.Namespace) -> int:
                 f"the benchmark measure named tasks {tasks_named} and items {items_named}, so the trials read "
                 "no score")
         else:
-            from .evaluate.capability import harness_version, score_trial
+            from .evaluate.capability import harness_version, score_trial, task_resolver
 
-            benchmark_read_through = {"tasks": list(tasks_named), "items_per_trial": int(items_named),
-                                      "harness_version": harness_version("lm_eval"),
-                                      "tokenizer_read_by_this_call": getattr(tokenizer, "name_or_path", None),
-                                      "read_through": "the harness evaluated the model object each trial edited "
-                                                      "in place, on the tokenizer this run loaded"}
+            version = harness_version("lm_eval")
+            if version == "not-installed":
+                instrument_not_read = ((instrument_not_read + "; ") if instrument_not_read else "") + (
+                    "the harness is not installed in this environment, so the benchmark measure read nothing")
+            else:
+                # The function the registry exposes is decided before the first trial, so a run that has no
+                # resolution path records the reason instead of stopping the search (issue #141).
+                import importlib
 
-            def benchmark_score_fn(responses, requests):
-                return score_trial(model, tokenizer, list(tasks_named), int(items_named),
-                                   gen_record["used"])["score"]
+                resolver = task_resolver(importlib.import_module("lm_eval.tasks"))
+                if resolver is None:
+                    instrument_not_read = ((instrument_not_read + "; ") if instrument_not_read else "") + (
+                        "the harness's task registry exposes no task-resolution function, so the named tasks "
+                        "cannot be read as tasks")
+                else:
+                    resolver_name = resolver[0]
+                    benchmark_read_through = {"tasks": list(tasks_named), "items_per_trial": int(items_named),
+                                              "harness_version": version, "task_resolver_named": resolver_name,
+                                              "tokenizer_read_by_this_call": getattr(tokenizer, "name_or_path",
+                                                                                     None),
+                                              "read_through": "the harness evaluated the model object each "
+                                                              "trial edited in place, on the tokenizer this run "
+                                                              "loaded"}
+
+                    def benchmark_score_fn(responses, requests):
+                        return score_trial(model, tokenizer, list(tasks_named), int(items_named),
+                                           gen_record["used"], resolver_name)["score"]
 
     def _scorer_block(result: dict) -> dict:
         """The measures and the rule as the record has to carry them (issue #141).

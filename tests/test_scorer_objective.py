@@ -455,6 +455,17 @@ def test_the_harness_score_is_named_as_read_through_the_harness_the_run_has(monk
         capability.score_trial(None, None, ["gsm8k"], 8)
 
 
+def test_a_run_with_no_task_resolution_path_records_that_it_read_nothing():
+    from ablator.evaluate.capability import no_resolver_record
+
+    rec = no_resolver_record(["gsm8k"], 8, "0.4.8")
+    # Nothing was read on the measure, so the record does not put a score of zero there.
+    assert rec["score"] is None
+    assert "no task-resolution function" in rec["read_nothing"]
+    assert rec["tasks_not_resolved"] == ["gsm8k"]
+    assert rec["tasks_resolved"] == []
+
+
 def test_the_task_resolver_the_registry_exposes_is_named_as_the_path_the_run_used():
     from types import SimpleNamespace
 
