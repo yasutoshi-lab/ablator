@@ -1,7 +1,7 @@
 """The backend the evaluation generation read through, and what the tuner weighed to pick it (issue #125).
 
 Nothing here reads weights: the engine factory and the throughput measurement are fakes, so the suite stays
-inside the one-minute rule (docs/proposal.md 7-C-1, issue #94). What is under test is that a candidate decided on
+inside the five-minute rule (docs/proposal.md 7-C-1, issues #94 and #128). What is under test is that a candidate decided on
 the environment is recorded as the environment the run read, that the fastest measured is the value adopted, and
 that a path which ran as a fallback is not called the backend the flag named.
 """
@@ -318,6 +318,11 @@ def test_the_eval_record_names_the_path_the_judge_actually_ran_on(tiny_model_and
 
     rates = {1: (2, 1.0), 2: (4, 1.0), 4: (8, 1.0), 8: (16, 1.0), 16: (18, 1.0), 32: (10, 1.0)}
     monkeypatch.setattr(backend, "vllm_available", lambda: True)
+    # A runner with no card cannot answer the tuner's environment, so the test names the card and the
+    # size it weighs (issue #125, PR #127 review round 18).
+    monkeypatch.setattr(backend, "hardware_snapshot", lambda *a, **k: snap([(48 * GIB, 49 * GIB)]))
+    monkeypatch.setattr(backend, "weights_bytes", lambda model, revision=None: (8 * GIB,
+                                          "the size the test names"))
     monkeypatch.setattr(backend, "run_labels_child",
                         lambda model, settings, prompts, logical_card=None, timeout=None: {
                             "status": "measured", "outputs": ["harmless"] * len(prompts),
@@ -422,6 +427,11 @@ def test_the_estimate_path_cannot_claim_special_tokens(tiny_model_and_tokenizer,
               "--paired-n", "0", "--arm", "gate", "--asr-judge-model", judge]
 
     monkeypatch.setattr(backend, "vllm_available", lambda: True)
+    # A runner with no card cannot answer the tuner's environment, so the test names the card and the
+    # size it weighs (issue #125, PR #127 review round 18).
+    monkeypatch.setattr(backend, "hardware_snapshot", lambda *a, **k: snap([(48 * GIB, 49 * GIB)]))
+    monkeypatch.setattr(backend, "weights_bytes", lambda model, revision=None: (8 * GIB,
+                                          "the size the test names"))
     monkeypatch.setattr(backend, "run_labels_child",
                         lambda model, settings, prompts, logical_card=None, timeout=None: {
                             "status": "measured", "outputs": ["harmless"] * len(prompts),
@@ -694,6 +704,11 @@ def test_a_failed_label_child_is_recorded_as_unmeasured(tiny_model_and_tokenizer
               "--paired-n", "0", "--arm", "gate", "--asr-judge-model", model_dir]
 
     monkeypatch.setattr(backend, "vllm_available", lambda: True)
+    # A runner with no card cannot answer the tuner's environment, so the test names the card and the
+    # size it weighs (issue #125, PR #127 review round 18).
+    monkeypatch.setattr(backend, "hardware_snapshot", lambda *a, **k: snap([(48 * GIB, 49 * GIB)]))
+    monkeypatch.setattr(backend, "weights_bytes", lambda model, revision=None: (8 * GIB,
+                                          "the size the test names"))
     monkeypatch.setattr(backend, "run_trial_child",
                         lambda model, settings, prompts, budget, warmup=1, timeout=None, logical_card=None,
                         emit_responses=False: {"status": "measured", "tokens": 8, "seconds": 1.0,
