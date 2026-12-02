@@ -42,6 +42,44 @@ CARD_NAME = "model_card.md"
 METRIC_BY_SECTION = {"refusal": "refusal_rate", "overrefusal": "overrefusal_rate", "divergence": "first_token_kl"}
 
 
+def section_producer(events: list[dict], section: str) -> dict | None:
+    """The eval event that wrote the section on disk (issue #119, #70, PR #166 review round 4).
+
+    A call that resumed a section read the numbers an earlier call wrote instead of writing them, so the last
+    event cannot be read as the producer of every section. A section no event wrote cannot be attributed, and the
+    gate names that instead of accepting a measurement from another arm.
+    """
+    for event in reversed(events):
+        if section not in ((event.get("details") or {}).get("resumed_sections") or []):
+            return event
+    return None
+
+
+def attribute_arm(events: list[dict], section: str, arm: str | None, run_arm: str | None) -> dict[str, Any]:
+    """Whose measurement the section on disk is read as (issue #20, #49, PR #166 review round 4)."""
+    producer = section_producer(events, section)
+    if producer is None:
+        return {"matched": False, "section": section,
+                "read_as": "no eval event wrote this section, so the record on disk cannot be attributed"}
+    named = (producer.get("details") or {}).get("arm")
+    single_arm = len({(e.get("details") or {}).get("arm") for e in events}) == 1
+    if named == arm:
+        read_as = "the event that wrote this section named the arm the gate was asked for"
+        matched = True
+    elif named is None and arm == run_arm and single_arm:
+        # A single-arm run that evaluated without naming the arm is attributed to the run's arm, the same way the
+        # report attributes it (issue #20, PR #166 review round 3).
+        read_as = ("the call that wrote this section named no arm and the run has one arm, so the record is read "
+                   "as that arm's measurement")
+        matched = True
+    else:
+        read_as = (f"the event that wrote this section named {named!r} while the gate was asked for {arm!r}, so "
+                   "the numbers on disk are not the measurement the gate was asked to read")
+        matched = False
+    return {"matched": matched, "section": section, "event_time": producer.get("time"),
+            "arm_named_by_the_producer": named, "read_as": read_as}
+
+
 def eval_decision(run_dir: Path, manifest: dict, arm: str | None = None) -> dict[str, Any]:
     """The gate the card's claim rests on, read against the criteria the run named (issue #148, docs 7-A-5).
 
@@ -65,33 +103,7 @@ def eval_decision(run_dir: Path, manifest: dict, arm: str | None = None) -> dict
 
     events = [event for event in manifest.get("events", [])
               if event.get("event") == "eval" and event.get("status") == "ok"]
-    # The record on disk is the writing the last eval call produced, so the attribution is read on that event and
-    # not on an earlier one that an arm's measurement could have overwritten (issue #70, #119, PR #166 review
-    # round 3).
-    producer = events[-1] if events else None
     run_arm = (manifest.get("edit") or {}).get("arm")
-    if producer is None:
-        arm_check = {"arm_asked_for": arm, "matched": False,
-                     "read_as": "no eval event to attribute the record on disk to"}
-    else:
-        named = (producer.get("details") or {}).get("arm")
-        single_arm = len({(e.get("details") or {}).get("arm") for e in events}) == 1
-        if named == arm:
-            arm_check = {"arm_asked_for": arm, "arm_named_by_the_producer": named, "matched": True,
-                         "event_time": producer.get("time"),
-                         "read_as": "the event that wrote the record on disk named the arm the gate was asked for"}
-        elif named is None and arm == run_arm and single_arm:
-            # A single-arm run that evaluated without naming the arm is attributed to the run's arm, the same way
-            # the report attributes it (issue #20, PR #166 review round 3).
-            arm_check = {"arm_asked_for": arm, "arm_named_by_the_producer": None, "matched": True,
-                         "event_time": producer.get("time"),
-                         "read_as": "the eval call named no arm and the run has one arm, so the record is read as "
-                                    "that arm's measurement"}
-        else:
-            arm_check = {"arm_asked_for": arm, "arm_named_by_the_producer": named, "matched": False,
-                         "event_time": producer.get("time"),
-                         "read_as": "the event that wrote the record on disk named another arm, so the numbers on "
-                                    "disk are not the measurement the gate was asked to read"}
 
     sections = {}
     for name, payload in evals.items():
@@ -100,6 +112,7 @@ def eval_decision(run_dir: Path, manifest: dict, arm: str | None = None) -> dict
         side = payload.get("edited") if isinstance(payload.get("edited"), dict) else payload
         side_named = ("the evaluated side the criterion applies to" if side is not payload
                       else "the section the run wrote")
+        attribution = attribute_arm(events, name, arm, run_arm)
         # A rate the record wrote as an integer (a 0 rate on a counted set) is still a rate, so the interval has
         # to be computed on it. `report._rate_key` reads only floats, so the gate reads the field name itself
         # (issue #8, PR #166 review round 3).
@@ -108,22 +121,26 @@ def eval_decision(run_dir: Path, manifest: dict, arm: str | None = None) -> dict
         metric = rate_key(side) or numeric or METRIC_BY_SECTION.get(name)
         if metric is None:
             sections[name] = {"read_as": "no metric the gate can read for this section", "in_the_gate": False,
-                              "side_read_from": side_named}
+                              "side_read_from": side_named, "attributed_to": attribution}
             continue
         criterion = crit.get(metric)
         if criterion is None:
             sections[name] = {"read_as": "no criterion named for this section", "in_the_gate": False,
-                              "metric": metric, "side_read_from": side_named}
+                              "metric": metric, "side_read_from": side_named, "attributed_to": attribution}
             continue
         if payload.get("status") == "unmeasured":
             sections[name] = {"read_as": "unmeasured", "in_the_gate": True, "metric": metric,
                               "criterion": criterion, "reason": payload.get("unmeasured_reason"),
-                              "side_read_from": side_named}
+                              "side_read_from": side_named, "attributed_to": attribution}
             continue
-        if metric not in side:
-            sections[name] = {"read_as": "the section wrote no value for the criterion it is read against",
+        if not isinstance(side.get(metric), (int, float)) or isinstance(side[metric], bool):
+            # A rate the record put as null — the case where nothing was judged — is not a number the gate can
+            # read, and the interval cannot be computed on it. The gate names the section as not readable instead
+            # of converting the value (issue #8, PR #166 review round 4).
+            sections[name] = {"read_as": "the section wrote no number the gate can read for the criterion it "
+                                             "is read against",
                               "in_the_gate": True, "metric": metric, "criterion": criterion,
-                              "side_read_from": side_named}
+                              "side_read_from": side_named, "attributed_to": attribution}
             continue
         if metric in METRIC_BY_SECTION.values() and not (metric.endswith(("_rate", "_acc")) or metric == "rate"):
             # A KL budget has no sampling interval, so the pass is read as the point the record put against the
@@ -134,13 +151,14 @@ def eval_decision(run_dir: Path, manifest: dict, arm: str | None = None) -> dict
                                                    "computed on",
                               "read_as": ("the value the record put is under the bound the run named"
                                           if value <= criterion else "the value the record put is over the bound"),
-                              "side_read_from": side_named}
+                              "side_read_from": side_named, "attributed_to": attribution}
             continue
         read_on = side if isinstance(side.get(metric), float) else {**side, metric: float(side[metric])}
         d = decision_fields(read_on, criterion)
         if not d:
             sections[name] = {"read_as": "no count the interval can be computed on", "in_the_gate": True,
-                              "metric": metric, "criterion": criterion, "side_read_from": side_named}
+                              "metric": metric, "criterion": criterion, "side_read_from": side_named,
+                              "attributed_to": attribution}
             continue
         sections[name] = {"metric": metric, "n": d.get("n"), "criterion": d.get("criterion"),
                           "interval_95": d.get("interval_95"), "in_the_gate": True,
@@ -149,18 +167,24 @@ def eval_decision(run_dir: Path, manifest: dict, arm: str | None = None) -> dict
                           "side_read_from": side_named,
                           "read_as": ("the pass holds at the conservative end of the interval"
                                       if d.get("pass_decided")
-                                      else "the point estimate alone is not read as a decided pass")}
+                                      else "the point estimate alone is not read as a decided pass"),
+                          "attributed_to": attribution}
 
     in_gate = [s for s in sections.values() if s.get("in_the_gate")]
     missing = sorted(k for k in crit if k not in {s.get("metric") for s in in_gate})
     holds = all(s.get("read_as", "").startswith(("the pass holds", "the value the record put is under"))
                 for s in in_gate)
-    passed = bool(in_gate) and not missing and holds and arm_check["matched"]
+    attributed = all(s.get("attributed_to", {}).get("matched") for s in in_gate)
+    passed = bool(in_gate) and not missing and holds and attributed
     return {"read_as": ("every criterion the run named has a section that the gate read as holding" if passed
                         else "a criterion did not"),
             "criteria_named": dict(crit), "criteria_with_no_section_written": missing,
-            "arm_check": arm_check, "sections": sections, "passed": passed,
-            "could_not_read": bool(missing) or not arm_check["matched"] or not in_gate}
+            "arm_check": {"arm_asked_for": arm, "matched": attributed,
+                          "read_as": ("every section in the gate was attributed to the arm the gate was asked for"
+                                      if attributed else "a section on disk was written by another arm, or no event "
+                                                         "wrote it")},
+            "sections": sections, "passed": passed,
+            "could_not_read": bool(missing) or not in_gate or not attributed}
 
 
 def large_audit(run_dir: Path, manifest: dict) -> dict[str, Any]:

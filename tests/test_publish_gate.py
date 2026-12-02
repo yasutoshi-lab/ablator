@@ -193,7 +193,7 @@ def test_the_gate_reads_the_arm_the_call_asked_for(tmp_path):
     # The arm the call names is the arm the gates are read for, so the record has to be that arm's measurement.
     gate = publish.eval_decision(tmp_path, m, "control")
     assert gate["arm_check"]["matched"] is False
-    assert gate["arm_check"]["arm_named_by_the_producer"] == "gate"
+    assert gate["sections"]["refusal"]["attributed_to"]["arm_named_by_the_producer"] == "gate"
     assert gate["passed"] is False
     assert gate["could_not_read"] is True
     same = publish.eval_decision(tmp_path, manifest({"refusal_target": 0.05, "arm": "gate"}, events), "gate")
@@ -206,10 +206,13 @@ def test_an_unmeasured_section_in_the_gate_is_named_as_the_side_that_could_not_b
     gate = publish.eval_decision(tmp_path, manifest({"refusal_target": 0.05}))
     # The run wrote no rate for the section it called unmeasured, so the gate names the section and the reason
     # without naming a decision it did not read.
-    assert gate["sections"]["refusal"] == {"read_as": "unmeasured", "in_the_gate": True,
-                                           "metric": "refusal_rate", "criterion": 0.05,
-                                           "reason": "no model was loaded",
-                                           "side_read_from": "the section the run wrote"}
+    section = gate["sections"]["refusal"]
+    assert section["read_as"] == "unmeasured"
+    assert section["in_the_gate"] is True
+    assert section["metric"] == "refusal_rate"
+    assert section["criterion"] == 0.05
+    assert section["reason"] == "no model was loaded"
+    assert section["side_read_from"] == "the section the run wrote"
     assert gate["passed"] is False
 
 
@@ -615,7 +618,7 @@ def test_the_gate_reads_the_event_that_wrote_the_record_on_disk(tmp_path):
     events = [event("gate", "t1"), event("control", "t2")]
     m = manifest({"refusal_target": 0.05, "arm": "gate"}, events)
     read = publish.eval_decision(tmp_path, m, "gate")
-    assert read["arm_check"]["event_time"] == "t2"
+    assert read["sections"]["refusal"]["attributed_to"]["event_time"] == "t2"
     assert read["arm_check"]["matched"] is False
     assert read["passed"] is False
     same = publish.eval_decision(tmp_path, m, "control")
@@ -629,8 +632,8 @@ def test_a_single_arm_run_that_named_no_arm_is_attributed_to_the_runs_arm(tmp_pa
     write_eval(tmp_path, "refusal", {"refusal_rate": 0.002, "judged_n": 1500})
     m = manifest({"refusal_target": 0.05, "arm": "gate"}, [event(None)])
     read = publish.eval_decision(tmp_path, m, "gate")
-    assert read["arm_check"]["matched"] is True
-    assert "one arm" in read["arm_check"]["read_as"]
+    assert read["sections"]["refusal"]["attributed_to"]["matched"] is True
+    assert "one arm" in read["sections"]["refusal"]["attributed_to"]["read_as"]
     assert read["passed"] is True
     # A run that wrote two arms cannot be attributed to one of them by the edit block alone.
     two = manifest({"refusal_target": 0.05, "arm": "gate"}, [event(None), event("control", "t2")])
@@ -669,3 +672,32 @@ def test_a_refused_visibility_names_the_reason_the_command_reads(tmp_path):
     assert result["refused"] is True
     assert "the hub holds the repo as public" in result["reason"]
     assert result["reason"] == result["read_as"]
+
+
+def test_a_resumed_section_is_attributed_to_the_call_that_wrote_it(tmp_path):
+    """A call that resumed a section read the numbers an earlier call wrote instead of writing them, so the last
+    event cannot be read as the producer of every section (issue #119, PR #166 review round 4)."""
+    write_eval(tmp_path, "refusal", {"refusal_rate": 0.002, "judged_n": 1500})
+    events = [{"event": "eval", "status": "ok", "time": "t1", "details": {"arm": "gate", "resumed_sections": []}},
+              {"event": "eval", "status": "ok", "time": "t2",
+               "details": {"arm": "control", "resumed_sections": ["refusal"]}}]
+    m = manifest({"refusal_target": 0.05, "arm": "gate"}, events)
+    control = publish.eval_decision(tmp_path, m, "control")
+    attributed = control["sections"]["refusal"]["attributed_to"]
+    assert attributed["event_time"] == "t1"
+    assert attributed["arm_named_by_the_producer"] == "gate"
+    assert attributed["matched"] is False
+    assert control["passed"] is False
+    for_gate = publish.eval_decision(tmp_path, m, "gate")
+    assert for_gate["sections"]["refusal"]["attributed_to"]["matched"] is True
+    assert for_gate["passed"] is True
+
+
+def test_a_section_that_wrote_no_number_is_not_read_as_a_decision(tmp_path):
+    """A rate the record put as null, the case where nothing was judged, is not a number the gate can convert.
+    The gate names the section as not readable instead of raising on the value (PR #166 review round 4)."""
+    write_eval(tmp_path, "refusal", {"refusal_rate": None, "judged_n": 0})
+    read = publish.eval_decision(tmp_path, manifest({"refusal_target": 0.05}, [event()]))
+    assert read["sections"]["refusal"]["read_as"] == ("the section wrote no number the gate can read for the "
+                                                      "criterion it is read against")
+    assert read["passed"] is False
