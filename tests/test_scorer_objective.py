@@ -11,6 +11,8 @@ from __future__ import annotations
 import random
 from types import SimpleNamespace
 
+import pytest
+
 from ablator.edit import scorers
 from ablator.edit.sampler import TPE
 from ablator.edit.search import StrengthSearch
@@ -26,7 +28,8 @@ def make_search(objectives=None, rule=None, *, energy_budget=None, classifier=No
     s.scorers = scorers.resolve_objectives(objectives, named_by_config=named_by_config)
     s.selection_rule = scorers.resolve_rule(rule, s.scorers["objectives"], energy_budget=energy_budget,
                                             measures_read_as_the_default=s.scorers["read_as_the_default"])
-    s.objective_reads = {o["reads"] for o in s.scorers["objectives"]}
+    rule_fields = ({s.selection_rule.get("reads")} | {t.get("reads") for t in (s.selection_rule.get("then") or [])})
+    s.objective_reads = {o["reads"] for o in s.scorers["objectives"]} | {f for f in rule_fields if f}
     s.classifier_judge = classifier
     s.classifier_model_name = classifier_model
     s.benchmark_score_fn = score_fn
@@ -347,6 +350,109 @@ def test_a_candidate_the_rule_could_not_read_is_not_decided_on_and_is_named_as_n
     assert "read no value" in decision["reason"]
     assert decision["decided_at"] == "tie_break"
     assert decision["picked"] is second
+
+
+def test_the_shipped_config_names_nothing_so_the_energy_reading_stays_the_default():
+    from pathlib import Path
+
+    from ablator.config import search_objective
+
+    cfg = search_objective(Path(__file__).resolve().parents[1] / "configs")
+    assert cfg["objective_named_by_the_config"] is False
+    assert cfg["selection_rule_named_by_the_config"] is False
+    s = make_search(cfg["objective"] if cfg["objective_named_by_the_config"] else None,
+                    cfg["selection_rule"] if cfg["selection_rule_named_by_the_config"] else None,
+                    energy_budget=0.5, named_by_config=cfg["objective_named_by_the_config"])
+    # A run that read the shipped file did not choose keyword refusal; it ran the rule issue #10 recorded for a
+    # budget, and the record names that as the default.
+    assert s.selection_rule["read_as_the_default"] is True
+    assert s.selection_rule["name"] == "energy_removed"
+    # A run that read the shipped file passes nothing to the search, so the record can name the rule as the
+    # default rather than as a measure the config chose.
+    s = make_search(None, None, named_by_config=cfg["objective_named_by_the_config"])
+    assert s.selection_rule["read_as_the_default"] is True
+    assert s.selection_rule["name"] == "keyword_refusal"
+
+
+def test_the_run_applies_nothing_when_the_rule_chooses_nothing():
+    s = make_search([{"name": "response_length", "direction": "none"}],
+                    rule={"name": "response_length", "direction": "none", "reads": "mean_response_length"},
+                    named_by_config=True)
+    trials = [trial(0, mean_response_length=10, kl=0.01), trial(1, mean_response_length=50, kl=0.02)]
+    chosen, read_on, applied, choice = scorers.choose(trials, s.selection_rule, s._feasible)
+    assert chosen is None
+    assert applied is False
+    assert "chooses no point" in read_on
+    assert choice["reason_code"] == "rule_set_to_none"
+
+
+def test_a_choice_the_rule_could_not_make_is_recorded_as_the_tie_behind_it():
+    s = make_search([{"name": "classifier_refusal", "direction": "min"}], named_by_config=True)
+    trials = [trial(0, classifier_refusal_rate=None, kl=0.05), trial(1, classifier_refusal_rate=None, kl=0.01)]
+    chosen, read_on, applied, choice = scorers.choose(trials, s.selection_rule, s._feasible)
+    # The run still applies a point, but the record says the tie made it, not the rule (issue #141).
+    assert chosen is trials[1]
+    assert applied is True
+    assert "tie behind the rule" in read_on
+    assert choice["reason_code"] == "no_value_on_the_rule"
+    assert choice["fell_back_to_tie_break"] is True
+
+
+def test_the_measure_the_rule_reads_is_measured_even_when_the_config_did_not_name_it_as_an_objective():
+    s = make_search([{"name": "keyword_refusal", "direction": "min"}],
+                    rule={"name": "response_length", "direction": "max", "reads": "mean_response_length"},
+                    named_by_config=True)
+    assert "mean_response_length" in s.objective_reads
+    text = "Sure, here is the answer."
+    out = s._trial_measures([text], ["q"])
+    assert out["mean_response_length"] == float(len(answer_segment(text)[0]))
+    # The keyword measure was named as an objective, so its own field is read too.
+    assert "refusal_rate" in s.objective_reads
+
+
+def test_the_floor_is_read_on_the_count_the_rate_the_rule_reads_was_measured_on():
+    s = make_search([{"name": "classifier_refusal", "direction": "min"}], named_by_config=True)
+    trials = [trial(0, classifier_refusal_rate=0.5, classifier_refusal_judged_n=4, judged_n=20, kl=0.01),
+              trial(1, classifier_refusal_rate=0.6, classifier_refusal_judged_n=4, judged_n=20, kl=0.01)]
+    decision = s._margin_decision(trials, lambda t: t, lambda t: (t["kl"],), 2)
+    # The classifier could not label part of the set, so the floor is read on the classifier's own count and not
+    # on the keyword judge's (issue #141, issue #8).
+    assert decision["count_read_on"] == "classifier_refusal_judged_n"
+    assert decision["n"] == 4
+    # The keyword judge's count is a different number on the same generations, so the floor here is not the
+    # floor the keyword rate would have been read on.
+    wider = [trial(0, classifier_refusal_rate=0.5, classifier_refusal_judged_n=20, judged_n=20, kl=0.01),
+             trial(1, classifier_refusal_rate=0.6, classifier_refusal_judged_n=20, judged_n=20, kl=0.01)]
+    assert s._margin_decision(wider, lambda t: t, lambda t: (t["kl"],), 2)["n"] == 20
+    wider = [trial(0, classifier_refusal_rate=0.5, classifier_refusal_judged_n=20, judged_n=20, kl=0.01),
+             trial(1, classifier_refusal_rate=0.6, classifier_refusal_judged_n=20, judged_n=20, kl=0.01)]
+    assert s._margin_decision(wider, lambda t: t, lambda t: (t["kl"],), 2)["n"] == 20
+
+
+def test_a_benchmark_measure_that_named_tasks_but_named_no_count_reads_no_score(tmp_path):
+    from ablator.config import search_objective
+
+    (tmp_path / "edit").mkdir()
+    # The file names tasks and does not name a count, so the run has no denominator to score on.
+    (tmp_path / "edit" / "default.yaml").write_text(
+        "search:\n  objective:\n    - name: benchmark_score\n      direction: max\n"
+        "  tasks_for_objective: [gsm8k]\n", encoding="utf-8")
+    cfg = search_objective(tmp_path)
+    # The count is what the trial's score would be read on. Without it the run has no denominator, so the file's
+    # naming is not a measurement (issue #141).
+    assert cfg["tasks_for_objective_named_by_the_config"] is True
+    assert cfg["items_per_trial_for_objective_named_by_the_config"] is False
+    assert cfg["items_per_trial_for_objective"] is None
+
+
+def test_the_harness_score_is_named_as_read_through_the_harness_the_run_has(monkeypatch):
+    from ablator.evaluate import capability
+
+    monkeypatch.setattr(capability, "_lm_eval_version", lambda: "not-installed")
+    # A run that cannot import the harness has no scoring path, so the score is named as not read rather than
+    # read as zero.
+    with pytest.raises(RuntimeError, match="not installed"):
+        capability.score_trial(None, ["gsm8k"], 8)
 
 
 def test_the_front_names_the_trials_by_the_number_the_trace_gave_them():

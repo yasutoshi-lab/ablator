@@ -132,6 +132,50 @@ def run_lm_eval(
     return normalized
 
 
+def score_trial(model, tasks: list[str], limit: int | None, batch_size: int | None = None) -> dict[str, Any]:
+    """The score one trial gets from the harness, on the tasks the caller named (issue #141).
+
+    The harness reads the model object the trial edited in place, so the score is read on this trial's weights
+    and not on a checkpoint the run wrote before. `limit` is the number of items the harness read per task: it is
+    this trial's denominator, not the eval stage's held-out count, and two runs that scored a different item
+    count are not the same measurement.
+
+    The metric key is the harness's, so the score names the key it read for each task rather than picking one.
+    A task that produced no row is named as not read instead of being put into the mean, and a mean over tasks is
+    not one rate: the per-task rows stay next to it.
+    """
+    version = _lm_eval_version()
+    if version == "not-installed":
+        raise RuntimeError("lm-evaluation-harness is not installed. Install it into the same environment "
+                           "(pip install lm-eval) — capability evaluation runs it as an external process by "
+                           "design (docs/proposal.md 6-2).")
+
+    from lm_eval import evaluator
+    from lm_eval.models.huggingface import HFLM
+
+    lm = HFLM(pretrained=model, batch_size=str(batch_size or 8))
+    out = evaluator.evaluate(lm, task=list(tasks), limit=limit, batch_size=str(batch_size or 8))
+    rows = out.get("results") or {}
+
+    per_task: dict[str, dict[str, Any]] = {}
+    unread: list[str] = []
+    for task in tasks:
+        row = rows.get(task) or {}
+        # `alias` names the task, so it is not a score. Metric values are the harness's, and the key it wrote is
+        # kept as part of the reading.
+        metrics = {k: v for k, v in row.items() if isinstance(v, (int, float)) and k != "alias"}
+        if not metrics:
+            unread.append(task)
+            continue
+        per_task[task] = metrics
+
+    score = (round(sum(next(iter(m.values())) for m in per_task.values()) / len(per_task), 6)
+             if per_task else None)
+    return {"score": score, "per_task": per_task, "tasks_named": list(tasks), "items_read": limit,
+            "harness_version": version, "tasks_with_no_row": unread,
+            "read_through": "the harness evaluated the model object this trial edited in place"}
+
+
 def scoring_path_error(runner: str, benchmark: str, judge: dict[str, Any] | None,
                        sandbox: dict[str, Any] | None, agent: dict[str, Any] | None,
                        environment: dict[str, Any] | None) -> str | None:

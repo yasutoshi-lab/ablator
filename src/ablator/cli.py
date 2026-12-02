@@ -733,8 +733,32 @@ def cmd_edit(args: argparse.Namespace) -> int:
                 from .evaluate.refusal import ClassifierJudge
 
                 classifier_judge = ClassifierJudge(named, device=args.device)
-            except Exception as exc:
+            except (ImportError, OSError, ValueError, RuntimeError) as exc:
                 instrument_not_read = f"the classifier the config named ({named}) could not be read: {exc}"
+
+    # A benchmark measure is read by the harness on the tasks the config named. The harness reads a model
+    # object, so the score is read on the weights this trial edited in place, and the count the config named is
+    # the trial's own denominator — not the eval stage's held-out count (issue #141). A measure that names tasks
+    # but names no count has no denominator, so the trials read nothing on it.
+    benchmark_score_fn = None
+    benchmark_read_through = None
+    tasks_named = obj_cfg["tasks_for_objective"]
+    items_named = obj_cfg["items_per_trial_for_objective"]
+    if "benchmark_score" in measures:
+        if not tasks_named or not items_named:
+            instrument_not_read = ((instrument_not_read + "; ") if instrument_not_read else "") + (
+                f"the benchmark measure named tasks {tasks_named} and items {items_named}, so the trials read "
+                "no score")
+        else:
+            from .evaluate.capability import harness_version, score_trial
+
+            benchmark_read_through = {"tasks": list(tasks_named), "items_per_trial": int(items_named),
+                                      "harness_version": harness_version("lm_eval"),
+                                      "read_through": "the harness evaluated the model object each trial edited "
+                                                      "in place"}
+
+            def benchmark_score_fn(responses, requests):
+                return score_trial(model, list(tasks_named), int(items_named), gen_record["used"])["score"]
 
     def _make_search(component_energy=stored_share, row_offset: int = 0) -> StrengthSearch:
         capability = None
@@ -777,6 +801,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
             evaluation_judge=obj_cfg["judge_for_evaluation"],
             classifier_judge=classifier_judge,
             classifier_model=obj_cfg["classifier_for_objective"],
+            benchmark_score_fn=benchmark_score_fn,
+            benchmark_tasks=tasks_named,
+            benchmark_read_through=benchmark_read_through,
             objectives_named_by_config=obj_cfg["objective_named_by_the_config"],
         )
 
@@ -883,10 +910,17 @@ def cmd_edit(args: argparse.Namespace) -> int:
         result = search.run(direction, base_model, alpha_max=args.alpha_max,
                             iterations=args.iterations)
     if not use_split:
-        edit_stats = apply_final_edit(
-            model, edit_direction, result["alpha_attn"], result["alpha_mlp"], kernel,
-            find_edit_modules(model), norm_mode=args.norm_mode,
-        )
+        # A run whose rule chose no point has no strength to apply: the rule named `none`, or the measure the
+        # rule reads was not read on any trial that passed the gates. The record writes what the run did not do
+        # instead of applying the tie as if it had been a choice (issue #141).
+        if result.get("edit_applied", True):
+            edit_stats = apply_final_edit(
+                model, edit_direction, result["alpha_attn"], result["alpha_mlp"], kernel,
+                find_edit_modules(model), norm_mode=args.norm_mode,
+            )
+        else:
+            edit_stats = {"norm_mode": args.norm_mode, "post_norm_correction": False,
+                          "edit_applied": False, "reason": result.get("choice_read_on")}
 
     # The measures and the rule as the record has to carry them (issue #141). A rule the config named is read as
     # the config's choice; a run that read the default is recorded as the default. The front is the set the
@@ -909,7 +943,18 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "classifier_read_by_this_run": classifier_judge is not None,
         "instrument_not_read": instrument_not_read,
         "tasks_named_by_the_config": obj_cfg["tasks_for_objective"],
+        "items_per_trial_named_by_the_config": obj_cfg["items_per_trial_for_objective"],
+        # What the rule reached, and what the run applied. A rule that chose nothing applied nothing, so the
+        # record does not carry a strength the run never reached (issue #141).
+        "edit_applied": result.get("edit_applied", True),
+        "choice_read_on": result.get("choice_read_on"),
     }
+
+    if not result.get("edit_applied", True):
+        manifest_mod.append_event(run_dir, manifest, "edit", status="not applied", arm=args.arm,
+                                  reason=result.get("choice_read_on"), **scorer_block)
+        print(f"NO CHOICE: {result.get('choice_read_on')} (issue #141). No edit was applied.")
+        return 1
 
     manifest_mod.update(manifest, edit={
         # The card is rendered without an arm name by default, and that path reads this block rather than the

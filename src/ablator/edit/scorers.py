@@ -20,7 +20,8 @@ such a trial behind every trial that has a value, and the front names it apart f
 
 from __future__ import annotations
 
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 DIRECTIONS = ("min", "max", "none")
 
@@ -28,6 +29,11 @@ DIRECTIONS = ("min", "max", "none")
 # corrected floor (issue #12). A measure read on a deterministic quantity has no sampling floor: the decision is
 # the measure itself (issue #10, #141).
 RATE_MEASURES = {"refusal_rate", "classifier_refusal_rate", "degeneration_rate"}
+
+# The count each rate was read on. The keyword rate and the classifier rate can be read on different numbers of
+# answers, so the floor a decision is read against has to come from the count that belongs to the rate the rule
+# reads (issue #141, issue #8).
+COUNT_FIELD_BY_MEASURE = {"classifier_refusal_rate": "classifier_refusal_judged_n"}
 
 # The measures a config can name. Every measure reads a field the trial already wrote, so a scorer does not
 # re-run a pass the trial made; a measure whose instrument the run did not have reads no value and is named
@@ -117,7 +123,7 @@ def resolve_rule(named: dict[str, Any] | None, measures: list[dict[str, Any]], *
 
 def value_of(trial: dict[str, Any], reads: str) -> float | None:
     """The measure as this trial wrote it. A field the trial did not write is no measurement."""
-    return trial.get(reads)
+    return trial.get(reads) if reads else None
 
 
 def rule_key(trial: dict[str, Any], rule: dict[str, Any],
@@ -131,7 +137,10 @@ def rule_key(trial: dict[str, Any], rule: dict[str, Any],
     entries = [rule] + list(rule.get("then") or [])
     key = []
     for entry in entries:
-        value = read(trial, entry["reads"])
+        # A rule the registry does not hold has no field to read, so it reads no value: the trial is not put
+        # ahead of a trial the rule could read (issue #141).
+        field = entry.get("reads")
+        value = read(trial, field) if field else None
         if value is None:
             key.append((1, 0.0))
             continue
@@ -194,24 +203,54 @@ def select(trials: list[dict[str, Any]], rule: dict[str, Any], feasible_fn: Call
     to `none` chooses nothing, which is not the same as a rule that found no feasible trial.
     """
     if rule.get("not_read"):
-        return {"rule": rule, "chosen": None, "reason": "the rule names a measure the registry does not hold"}
+        return {"rule": rule, "chosen": None, "reason": "the rule names a measure the registry does not hold",
+                "reason_code": "rule_not_read", "fell_back_to_tie_break": False}
     if rule["direction"] == "none":
-        return {"rule": rule, "chosen": None, "reason": "the config set the rule's measure to none, so the "
-                                                        "rule chooses nothing",
+        return {"rule": rule, "chosen": None,
+                "reason": "the config set the rule's measure to none, so the rule chooses nothing",
+                "reason_code": "rule_set_to_none", "fell_back_to_tie_break": False,
                 "trials_read": [t.get("trial_id") for t in trials if feasible_fn(t)]}
     feasible = [t for t in trials if feasible_fn(t)]
     if not feasible:
         return {"rule": rule, "chosen": None, "reason": "no trial passed every gate",
+                "reason_code": "no_feasible_trial", "fell_back_to_tie_break": True,
                 "trials_read": [t.get("trial_id") for t in trials]}
     on_rule = [t for t in feasible if read(t, rule["reads"]) is not None]
     if not on_rule:
+        # The rule could not be applied, so any point the run reached came from the tie behind the rule and not
+        # from the rule itself (issue #141).
         return {"rule": rule, "chosen": None, "reason": "the rule reads a measure no feasible trial has",
+                "reason_code": "no_value_on_the_rule", "fell_back_to_tie_break": True,
                 "trials_read": [t.get("trial_id") for t in feasible]}
-    best = min(feasible, key=lambda t: rule_key(t, rule, read))
-    return {"rule": rule, "chosen": best.get("trial_id"),
-            "value_at_choice": read(best, rule["reads"]),
+    best = min(on_rule, key=lambda t: rule_key(t, rule, read))
+    return {"rule": rule, "chosen": best.get("trial_id"), "reason_code": "chose_on_the_rule",
+            "fell_back_to_tie_break": False, "value_at_choice": read(best, rule["reads"]),
             "trials_read": [t.get("trial_id") for t in feasible],
             "not_read_on_the_rule": [t.get("trial_id") for t in feasible if read(t, rule["reads"]) is None]}
+
+
+def choose(trials: list[dict[str, Any]], rule: dict[str, Any],
+          feasible_fn: Callable[[dict[str, Any]], bool],
+          read: Callable[[dict[str, Any], str], float | None] = value_of) -> tuple[dict | None, str, bool,
+                                                                                   dict[str, Any]]:
+    """The point the run applies, and what the choice was read on (issue #141).
+
+    The rule's choice when the rule could be applied; the tie behind the rule when it could not; nothing when
+    the config set the rule to `none`. A run that reaches no point applies no edit, so the record and the run
+    agree instead of the record saying the rule chose nothing while the run wrote a strength anyway.
+    """
+    choice = select(trials, rule, feasible_fn, read)
+    if choice["reason_code"] in ("rule_not_read", "rule_set_to_none"):
+        return None, "nothing: the rule chooses no point, so no edit was applied", False, choice
+    named = choice.get("chosen")
+    trial = next((t for t in trials if t.get("trial_id") == named), None) if named is not None else None
+    if trial is not None:
+        return trial, "the measure the rule reads", True, choice
+    # A trace that does not carry the number the rule named cannot be pointed at, so the run falls back to the
+    # ordering behind the rule and says so (issue #141).
+    pool = [t for t in trials if feasible_fn(t)] or list(trials)
+    return (min(pool, key=lambda t: rule_key(t, rule, read)),
+            "the tie behind the rule; the rule could not be applied to these trials", True, choice)
 
 
 def judge_record(objective_judge: str | None, evaluation_judge: str | None,

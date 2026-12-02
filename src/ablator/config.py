@@ -36,6 +36,9 @@ OBJECTIVE_DEFAULTS = {
     "judge_for_evaluation": "classifier",
     "classifier_for_objective": None,
     "tasks_for_objective": None,
+    # The number of items the harness reads per trial. A benchmark measure names tasks but no count, so the
+    # search has no denominator to score on and reads nothing (issue #141).
+    "items_per_trial_for_objective": None,
 }
 
 
