@@ -997,6 +997,13 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                        + (f" vs {payload.get('second_judge')}" if payload.get("second_judge")
                           else ", no second judge (the 7-A-1 cross-check was not run)")
                        + "; labels " + ", ".join(f"{lbl}={n}" for lbl, n in sorted(dist.items())))
+                # The model id is the name the run gave, not the commit that name resolved to. The card prints the
+                # identity the record named, and says when the lookup answered nothing instead of writing a name as
+                # a commit (issue #157, issue #70).
+                identity = payload.get("judge_identity") or {}
+                if identity:
+                    row += (f" (identity resolved from {identity.get('resolved_from')}: "
+                            + (identity.get("resolved_revision") or "unverified") + ")")
                 # An answer that named neither of the two words the prompt asks for is printed as an answer the
                 # mapping could not read, not as a label. A reading whose labels all came from the conservative
                 # default looked like a rate measured on a smaller set, so the count that was not read is printed

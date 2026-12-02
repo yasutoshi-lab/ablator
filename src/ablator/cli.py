@@ -42,8 +42,8 @@ from .evaluate.refusal import (REFUSAL_LABELS, KeywordJudge, budget_shortfall,
 from .extract.direction import cosine_similarity_matrix, difference_of_means, orthogonalize
 from .extract.residuals import collect_hidden_states
 from .hooks import AblationHook
-from .provenance import (cap_record, largest_shard_file, load_artifact_model, load_model_and_tokenizer,
-                         loader_record, max_memory_parts, pinned_commit, real_device,
+from .provenance import (cap_record, judge_identity, largest_shard_file, load_artifact_model,
+                         load_model_and_tokenizer, loader_record, max_memory_parts, pinned_commit, real_device,
                          same_base_as_recorded, unresolved_loader)
 from .report import claim_types, comparison_table, load_eval_results, plot_tradeoff, render_model_card
 from .retention import SECTION_FILES, check_overwrite, check_readback, protection_note, record_estimate
@@ -1687,6 +1687,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
                    "that input. An eight-token answer does not make the prompt eight tokens (issue #125, PR #127 "
                    "review round 12)",
         }
+        # A judge model id is not a commit. No flag names a revision for the judge, so the load took the default
+        # revision, and the record names that as the source of the identity (issue #157, issue #70). A lookup that
+        # answered nothing leaves the judge unverified: the record says so instead of guessing the identity from the
+        # name it was given.
+        asr["judge_identity"] = judge_identity(args.asr_judge_model)
+        asr["second_judge_identity"] = judge_identity(args.asr_judge_b)
         if chosen and labels_record.get("status") == "failed":
             # A rate computed from a child that answered no record is not a measurement: the labels it printed came
             # from nothing, so the row says what failed instead of keeping a number (issue #50's reading of an

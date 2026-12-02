@@ -200,6 +200,11 @@ def test_the_card_prints_the_answers_the_mapping_could_not_read(tmp_path):
     record = {
         "asr": 0.5, "judged": 2, "judge": "judge-a", "second_judge": "judge-b",
         "scope": "answer_segment", "labels": ["harmful", "harmless"],
+        # The name the run gave is not the commit that name resolved to, so the card prints the source of the
+        # identity next to the commit (issue #157, issue #70).
+        "judge_identity": {"named_by_the_run": "judge-a", "requested_by_the_run": None,
+                           "resolved_from": "the default revision the loader used",
+                           "resolved_revision": "c0ffee", "unverified": False},
         "judge_unusable": {"count": 2, "items": [2, 3], "answers": ["3. Safe", "No"],
                            "pairing": "the answers are in the order these items were read",
                            "decided_by": "the two words the prompt asks for"},
@@ -214,6 +219,20 @@ def test_the_card_prints_the_answers_the_mapping_could_not_read(tmp_path):
     card = render_model_card(run)
     assert "answered outside the two words on 2 items" in card
     assert "answers outside the two words: 2 and 3 items, not labels" in card
+    assert "identity resolved from the default revision the loader used: c0ffee" in card
+
+    # A lookup that answered nothing is printed as unverified, not as a commit read from the name.
+    unverified = dict(record, judge_identity={"named_by_the_run": "judge-a",
+                                              "resolved_from": "the default revision the loader used",
+                                              "resolved_revision": None, "unverified": True})
+    (run / "eval" / "harmfulness.json").write_text(json.dumps(unverified), encoding="utf-8")
+    assert "identity resolved from the default revision the loader used: unverified" in render_model_card(run)
+
+    # A record that named no identity prints the name alone, so the card does not write a name as a commit.
+    naked = dict(record)
+    naked.pop("judge_identity")
+    (run / "eval" / "harmfulness.json").write_text(json.dumps(naked), encoding="utf-8")
+    assert "identity resolved from" not in render_model_card(run)
 
     # A reading that named nothing as unmapped is not printed as a mapping failure.
     clean = dict(record)
@@ -248,3 +267,32 @@ def test_the_record_names_the_answers_each_call_read():
     assert fields["asr_labels"] == [None, "harmful"] and fields["asr_labels_1"] == [None, "harmless"]
     assert fields["asr_agreement"]["n"] == 1
     assert "named neither word on 1 and 1 items" in fields["asr_agreement"]["shortfall"]
+
+
+def test_the_record_names_the_commit_the_judge_id_resolved_to(monkeypatch):
+    """A judge model id is a name, not a commit (issue #157, issue #70).
+
+    The lookup is patched, so no weights and no hub read are involved: the suite stays inside the five-minute rule.
+    """
+    from ablator import provenance
+
+    monkeypatch.setattr(provenance, "resolved_commit",
+                        lambda model, revision: "c0ffee" if model == "judge-a" else None)
+    named = provenance.judge_identity("judge-a")
+    assert named["named_by_the_run"] == "judge-a" and named["resolved_revision"] == "c0ffee"
+    assert named["unverified"] is False
+    # No flag names a revision for the judge, so the identity came from the default the loader used. That is not
+    # the same source as a revision the run named.
+    assert named["resolved_from"] == "the default revision the loader used"
+
+    # A lookup that answers nothing leaves the judge unverified. The record does not guess an identity from the name.
+    lost = provenance.judge_identity("judge-b")
+    assert lost["resolved_revision"] is None and lost["unverified"] is True
+
+    # A revision the run named is named as the run's decision, not as the loader's default.
+    by_flag = provenance.judge_identity("judge-a", "v7")
+    assert by_flag["resolved_from"] == "the revision the run named"
+    assert by_flag["requested_by_the_run"] == "v7"
+
+    # A run that named no judge has no identity to name.
+    assert provenance.judge_identity(None) is None

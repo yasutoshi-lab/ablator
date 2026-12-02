@@ -85,6 +85,27 @@ def resolved_commit(source: str, revision: str | None) -> str | None:
         return None
 
 
+def judge_identity(model: str | None, revision: str | None = None) -> dict | None:
+    """The judge the run named, and the commit that name resolved to before the judge was read (issue #157).
+
+    A model id is not a commit. The judge is read by the revision the run named, or by the default when no flag
+    names one for it, so the record says which of the two decided the identity. A lookup that answers nothing — an
+    HTTP error, a cache miss while offline — leaves the judge unverified instead of guessing the identity from the
+    name. A local directory is the sentinel the record uses. A run that named no judge has no identity to name.
+    """
+    if model is None:
+        return None
+    commit = resolved_commit(model, revision)
+    return {
+        "named_by_the_run": model,
+        "requested_by_the_run": revision,
+        "resolved_from": ("the revision the run named" if revision is not None
+                          else "the default revision the loader used"),
+        "resolved_revision": commit,
+        "unverified": commit is None,
+    }
+
+
 def pinned_commit(record: dict, provenance: dict, model: str, revision: str | None) -> tuple[dict, str | None]:
     """The base the call is about to read, and the revision to load it by (issue #70, PR #95 review round 20).
 
