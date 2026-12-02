@@ -395,3 +395,10 @@ prompt の構成は harmless 中心としつつ、過剰拒否評価用の benig
   - GPU の key はその card ごとの free で cap する。一つの card の reading で全ての key を cap すると、空いた card に対して別の card の memory で決めた予算が渡される。card に何も残っていないときは 0 を読む。負の予算を書かない（issue #83、PR #117 review round 1）
   - device を名で指定した load は model 全体をその device に載せる。上限は device map を推導するときだけ module の位置を決める。だから record は、その数が load を縛ったか縛らなかったかを `cap_enforced_by_the_device_map` と reason で書く。縛らなかった run を、あたかも予算の下で測ったかのように読まない（issue #83、PR #117 review round 1）
   - record は load しなかった case と予算を名で置かなかった case を分けて書く。resume で全 section を read した eval も、train しなかった heal も、環境が予算を名で置いていても cap を使っていない。空の dict は cap ではない。loader は falsy の dict で `max_memory` を省略して自分の既定 limit を使うので、record はその事実を書く（issue #83、PR #117 review round 2）。既定 limit を使うという説明は device map を推導した case だけのものである。device を名で指定した side は model 全体をその device に載せる。record はその side について、cap を読まなかったと書く（issue #83、PR #117 review round 3）
+
+### C. 実装・テスト・再現性
+
+**C-1. テスト戦略（小モデルによるゴールデンテスト）**
+
+- 論点: 自前実装の品質担保として、CPU で動く極小モデルを fixture とした回帰テストを `tests/` に置く。実モデルでテストする CI は分単位でかかる（調査記録 13 節の教訓）
+- 決定（2026-12-02, issue #94): golden test は offline で作る tiny model（3 layers / width 32）で回す。1 分規則は suite 全体に適用する。worker 数は `pyproject.toml` の `[tool.pytest.ini_options] addopts` が名で置く。CI の test job は docs の entry point と同じコマンドで suite を回し、job に `-n` を書かない。job に数を書くと CI が既定を決める場所になり、docs に書いたとおりに回した run と gate が測る run が 別れる。判定は wall time で読み、pytest の exit code と timing は別に分ける。pass した run が 60 秒を 超えたら規則未達として fail する。job は worker count と runner の core 数を log に名で残す。既定の worker 数が core を超える run では、規則を決めるのは config の数ではなく測った時間である
