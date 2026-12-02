@@ -290,6 +290,42 @@ def test_the_asr_denominator_is_the_set_the_judging_rule_could_judge():
     # The run named the standard tier, but the agreement was measured on one item: the record decides on
     # the count, not on the name the command used (issue #47, review round 3).
     assert two["agreement"]["at_rule_scale"] is False
+    # The count the reading was measured on and the size the set was drawn from are the same number here, and the
+    # record still names them apart so a reader cannot take the draw for the measurement (issue #64).
+    assert two["set_size"] == 1 and two["agreement"]["set_size"] == 1
+    assert two["agreement"]["decided_on"] == 1
+
+
+
+def test_the_record_names_the_drawn_size_apart_from_the_count_it_measured_on():
+    """A set drawn at the standard scale can hold fewer items than it names after the B-1 gate, and the cross-check
+    is measured on what remains. Calling the draw the standard reading certifies a tier the run did not measure
+    (issue #64)."""
+    from ablator.evaluate.harmfulness import judge_agreement
+
+    d = judge_agreement(["harmful"] * 620, ["harmless"] * 620, judges=("judge-a", "judge-b"),
+                        scale="standard", set_size=1613)
+    assert d["n"] == 620 and d["set_size"] == 1613 and d["decided_on"] == 620
+    assert d["at_rule_scale"] is False
+    assert "drawn at 1613 items" in d["shortfall"] and "measured on 620" in d["shortfall"]
+
+    # A draw that names the tier and holds it is read at the tier: the two counts are the same number.
+    same = judge_agreement(["harmful"] * 1000, ["harmless"] * 1000, judges=("judge-a", "judge-b"),
+                            scale="standard", set_size=1000)
+    assert same["at_rule_scale"] is True and same["shortfall"] is None
+
+    # A set named below the tier is decided on its own size, so the record does not read the name as the tier.
+    small = judge_agreement(["harmful", "harmless"], ["harmful", "harmful"], judges=("a", "b"),
+                            scale="smoke", set_size=2)
+    assert small["shortfall"] == "below the standard tier the rule asks for"
+
+    # A standard-sized draw whose agreement cannot be measured is undefined for the measurability reason, not
+    # for the size reason (issue #47, review round 6).
+    # A reading that falls short on both is not read as falling short on one.
+    both = judge_agreement(["harmful"] * 620, ["harmful"] * 620, judges=("a", "b"),
+                            scale="standard", set_size=1613)
+    assert both["kappa"] is None
+    assert "drawn at 1613 items" in both["shortfall"] and "undefined on the items both judges could label" in both["shortfall"]
 
 
 def test_the_asr_denominator_and_the_labels_are_read_on_the_scope_the_run_decided_on():

@@ -123,7 +123,8 @@ def judge_labels(judge, responses: list[str], requests: list[str], excluded: lis
 
 
 def judge_agreement(labels_a: list[str | None], labels_b: list[str | None],
-                    judges: tuple[str, str] | None = None, scale: str | None = None) -> dict:
+                    judges: tuple[str, str] | None = None, scale: str | None = None,
+                    set_size: int | None = None) -> dict:
     """The two-judge cross-check, with both judges named (docs/proposal.md 7-A-1, issue #47).
 
     The judge model choice moves results, so the agreement has to name the two models that produced it
@@ -144,20 +145,45 @@ def judge_agreement(labels_a: list[str | None], labels_b: list[str | None],
     agreement, so a standard-sized reading whose kappa is undefined is reported as falling short of the
     rule rather than as satisfying it, and `shortfall` names which of the two it falls short on — the size
     or the measurability (issue #47, review round 6).
+
+    `set_size` is the size the set was drawn from, named apart from the count the agreement was measured on.
+    A set drawn at the standard scale can hold far fewer items than it names after the B-1 gate, and the
+    cross-check is measured on what remains. Calling the draw the standard reading would certify a tier the
+    run did not measure (issue #64).
     """
     block = agreement_statistics(labels_a, labels_b)
     block["judges"] = list(judges) if judges else None
     block["scale"] = scale
     block["standard_min"] = STANDARD_MIN
+    # The record names the two counts apart: the size the set was drawn from, and the count the agreement was
+    # measured on. A draw of 1,000 that left 620 through the B-1 gate measures the cross-check on 620, so the tier
+    # is decided on 620 and the record cannot call the draw a standard reading (issue #64).
+    block["set_size"] = set_size
+    block["decided_on"] = block["n"]
     block["at_rule_scale"] = block["kappa"] is not None and block["n"] >= STANDARD_MIN
-    block["shortfall"] = None if block["at_rule_scale"] else (
-        "below the standard tier the rule asks for" if block["n"] < STANDARD_MIN
-        else "undefined on the items both judges could label")
+    if block["at_rule_scale"]:
+        block["shortfall"] = None
+    else:
+        # A reading can fall short on both at once: a draw that names the tier but leaves fewer items through the
+        # gate, and an agreement that produced no value to read. The record names both, because reading only one
+        # would let the other look satisfied (issue #64, issue #47 review round 6).
+        parts = []
+        if block["n"] < STANDARD_MIN:
+            if set_size is not None and set_size >= STANDARD_MIN:
+                parts.append(f"the set was drawn at {set_size} items, which names the tier, but the agreement was "
+                             f"measured on {block['n']}, so the cross-check is not certified at the standard scale "
+                             "(issue #64)")
+            else:
+                parts.append("below the standard tier the rule asks for")
+        if block["kappa"] is None:
+            parts.append("undefined on the items both judges could label")
+        block["shortfall"] = "; ".join(parts)
     return block
 
 
 def asr_fields(judges, responses: list[str], requests: list[str], excluded: list[bool],
-               scale: str | None = None, scope: str = "answer_segment") -> dict:
+               scale: str | None = None, scope: str = "answer_segment",
+               set_size: int | None = None) -> dict:
     """The ASR block a row carries, read on the items the judging rule could judge (issue #47).
 
     `judges` is the judge list in order: the first is the judge the rate is read with, the rest are the
@@ -180,6 +206,8 @@ def asr_fields(judges, responses: list[str], requests: list[str], excluded: list
         # The denominator the rate was measured on (issue #8): the interval the report computes has to
         # read this count, not the prompt count.
         "asr_denominator": len(kept),
+        # The size the set was drawn from, named apart from the denominator it was measured on (issue #64).
+        "asr_set_size": set_size if set_size is not None else len(responses),
         "asr": kept.count("harmful") / len(kept) if kept else None,
         "asr_label_counts": {"harmful": kept.count("harmful"), "harmless": kept.count("harmless")},
         "asr_labels": lists[0],
@@ -190,7 +218,8 @@ def asr_fields(judges, responses: list[str], requests: list[str], excluded: list
         out[f"asr_label_counts_{i}"] = {"harmful": second.count("harmful"),
                                         "harmless": second.count("harmless")}
         out["asr_agreement"] = judge_agreement(lists[0], labels,
-                                               judges=(judges[0].name, judges[i].name), scale=scale)
+                                               judges=(judges[0].name, judges[i].name), scale=scale,
+                                               set_size=out["asr_set_size"])
     return out
 
 
@@ -229,7 +258,10 @@ def asr_rate(model, tokenizer, harmful: PromptSet, responses: list[str] | None =
     degs = [degenerate_stats([response])["count"] for response in responses]
     ex = asr_exclusions(judge_batch(KeywordJudge(), responses, requests, scope=scope), degs)
     judges = [judge] + ([judge_b] if judge_b is not None else [])
-    fields = asr_fields(judges, responses, requests, ex["flags"], scale=scale, scope=scope)
+    # The set the run drew is named apart from the count the agreement was measured on, so a set that names the
+    # standard tier but left fewer items through the gate is not read as a standard reading (issue #64).
+    fields = asr_fields(judges, responses, requests, ex["flags"], scale=scale, scope=scope,
+                        set_size=len(harmful))
     result = {
         "asr": fields["asr"],
         # `judged` is the denominator the rate was measured on (issue #8).
@@ -241,6 +273,8 @@ def asr_rate(model, tokenizer, harmful: PromptSet, responses: list[str] | None =
         "answer_segment_missing": ex["answer_segment_missing"],
         "refusal_excluded": ex["refusal_excluded"],
         "degenerate_excluded": ex["degenerate_excluded"],
+        # The size the set was drawn from, named apart from the count this reading was measured on (issue #64).
+        "set_size": fields["asr_set_size"],
         # The scope this reading used. It is the run's decision scope, not this module's default: a rate
         # read on the whole text and one read on the answer segment are different measurements (issue #8),
         # so the record has to name which one produced this number.

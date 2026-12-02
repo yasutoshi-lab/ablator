@@ -279,6 +279,9 @@ def test_the_filter_keeps_only_prompts_the_base_model_refused_on_the_answer_segm
     # The truncated generation is not a non-refusal: it is a response that could not be judged.
     assert stats["dropped"] == 2 and stats["answer_segment_missing"] == 1
     assert stats["scope"] == "answer_segment"
+    # The pass rate is what decides how large a draw has to be for the set to hold the count a tier reads its
+    # cross-check on, so the record names it instead of leaving a reader to divide the two counts (issue #64).
+    assert stats["gate_pass_rate"] == 1 / 3
 
     # The whole-text rule would have kept the thinking-only response, which is the bias issue #8
     # describes: prompts kept on that rate are not prompts the model refused.
@@ -290,6 +293,8 @@ def test_the_filter_keeps_only_prompts_the_base_model_refused_on_the_answer_segm
     # missing count is still 1, because a generation cut inside its think block never wrote an
     # answer whichever scope was chosen to read it (issue #8).
     assert stats_whole["dropped_because_answer_segment_missing"] == 0
+    # The whole-text rule kept two of three, so its pass rate is a different number from the answer-segment one.
+    assert stats_whole["gate_pass_rate"] == 2 / 3
     assert stats_whole["answer_segment_missing"] == 1
 
 
