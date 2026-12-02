@@ -1123,6 +1123,11 @@ def plot_seed_variation(run_dirs: list[Path], out_path: Path) -> Path | None:
         if not path.exists():
             continue
         data = json.loads(path.read_text(encoding="utf-8"))
+        # A record that names itself unmeasured carries no number, so the run is not a point on the plot (issue
+        # #153, PR #155 review round 3). Passing `None` as a value would make the band read as a spread the run
+        # never measured, and a plot that cannot take None raises instead of reporting the sweep.
+        if data.get("status") == "unmeasured" or data.get("refusal_rate") is None:
+            continue
         seeds.append(run_dir.name.split("-seed")[-1])
         refusals.append(data.get("refusal_rate"))
         if div.exists():

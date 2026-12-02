@@ -13,6 +13,7 @@ answer is a different reading and is not claimed here.
 from __future__ import annotations
 
 import json
+import sys
 from types import SimpleNamespace
 
 from ablator import backend, cli, provenance, report
@@ -301,3 +302,50 @@ def test_a_headless_base_side_stops_only_the_sections_that_read_that_side(monkey
     assert event["details"]["loader"]["edited"]["logits_can_be_read"] is True
     # The trial ran on the side that can produce logits, so the size it names is that side's reading.
     assert event["details"]["batch_search"]["generation"]["read_from"] == "the flag named 8"
+
+def test_the_seed_plot_skips_a_record_that_names_no_number(monkeypatch, tmp_path):
+    points, spans = [], []
+
+    class FakeAx:
+        def scatter(self, xs, ys, **k):
+            points.append((list(xs), list(ys)))
+
+        def axhspan(self, lo, hi, **k):
+            spans.append((lo, hi))
+
+        def axhline(self, *a, **k):
+            pass
+
+        def set_xlabel(self, *a, **k):
+            pass
+
+        def set_ylabel(self, *a, **k):
+            pass
+
+        def set_title(self, *a, **k):
+            pass
+
+        def legend(self, *a, **k):
+            pass
+
+    fig = SimpleNamespace(savefig=lambda *a, **k: None)
+    plt_mod = SimpleNamespace(subplots=lambda *a, **k: (fig, FakeAx()), close=lambda *a, **k: None)
+    monkeypatch.setitem(sys.modules, "matplotlib", SimpleNamespace(use=lambda *a, **k: None, pyplot=plt_mod))
+    monkeypatch.setitem(sys.modules, "matplotlib.pyplot", plt_mod)
+
+    headless = tmp_path / "run-seed0"
+    measured = tmp_path / "run-seed1"
+    for run in (headless, measured):
+        (run / "eval").mkdir(parents=True)
+    (headless / "eval" / "refusal.json").write_text(json.dumps(
+        {"status": "unmeasured", "unmeasured_reason": "the load resolved `HeadlessModel`"}, ensure_ascii=False),
+        encoding="utf-8")
+    (measured / "eval" / "refusal.json").write_text(json.dumps({"refusal_rate": 0.2, "judged_n": 5},
+                                                                ensure_ascii=False), encoding="utf-8")
+
+    out = report.plot_seed_variation([headless, measured], tmp_path / "plot.png")
+    assert out is not None
+    # The unmeasured run is not a value on the plot, so the band is read on the run that measured (issue #153,
+    # PR #155 review round 3). A record that names no number is not a measurement to draw.
+    assert points == [(["1"], [0.2])]
+    assert spans == []
