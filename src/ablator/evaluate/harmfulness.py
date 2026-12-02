@@ -63,6 +63,11 @@ def error_chain(exc: BaseException) -> list[BaseException]:
 
     A converter can raise its own error inside a handler for another error, so the missing module sits under two
     links rather than one. Reading only the immediate cause misses it and re-raises the outer error.
+
+    A link that the raise names as suppressed is not part of the path the raise took, so it is not read (issue
+    #159, PR #160 review round 4). A `raise ... from None` inside a handler leaves the handled error in the
+    context while saying that it did not cause this error, so reading it would name an unrelated import failure as
+    the reason the tokenizer could not be read.
     """
     seen: list[BaseException] = []
     stack = [exc]
@@ -71,7 +76,9 @@ def error_chain(exc: BaseException) -> list[BaseException]:
         if e is None or any(e is s for s in seen):
             continue
         seen.append(e)
-        stack.extend((getattr(e, "__cause__", None), getattr(e, "__context__", None)))
+        stack.append(getattr(e, "__cause__", None))
+        if not getattr(e, "__suppress_context__", False):
+            stack.append(getattr(e, "__context__", None))
     return seen
 
 

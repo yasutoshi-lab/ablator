@@ -19,7 +19,7 @@ from ablator import cli
 from ablator import manifest as manifest_mod
 from ablator.cli import main
 from ablator.evaluate import harmfulness
-from ablator.evaluate.harmfulness import TokenizerReadError, tokenizer_path
+from ablator.evaluate.harmfulness import TokenizerReadError, error_chain, tokenizer_path
 from ablator.report import render_model_card
 
 
@@ -284,6 +284,33 @@ def test_the_missing_module_is_read_through_the_context_as_well_as_the_cause(mon
         assert exc.record["chain_read"] == ["ImportError"]
     else:
         raise AssertionError("a one-link read was named as a longer chain")
+
+
+def test_a_suppressed_context_is_not_read_as_the_reason_the_tokenizer_could_not_be_read(monkeypatch):
+    """A raise that names no cause with `from None` says the error it was handling did not cause it, while leaving
+    that error in the context (issue #159, PR #160 review round 4). Reading the context anyway records an unrelated
+    import failure as a missing module, so the run keeps going as unmeasured instead of propagating the conversion
+    error.
+
+    The suppressed link is not in the chain the test read, so the record cannot name it.
+    """
+    import transformers
+
+    def suppressed(name, **kwargs):
+        try:
+            raise ImportError("an unrelated module is missing")
+        except ImportError:
+            raise ValueError("the tokenizer file cannot be parsed") from None
+
+    monkeypatch.setattr(transformers, "AutoTokenizer", SimpleNamespace(from_pretrained=suppressed))
+    try:
+        harmfulness.HarmfulnessJudge.from_hf("judge-f", device="cpu")
+    except TokenizerReadError:
+        raise AssertionError("a suppressed context was read as a missing module")
+    except ValueError as exc:
+        assert error_chain(exc) == [exc]
+    else:
+        raise AssertionError("a conversion error that named no missing module did not propagate")
 
 
 def test_the_second_judge_is_not_loaded_when_the_first_read_no_tokenizer(monkeypatch):
