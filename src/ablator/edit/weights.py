@@ -165,6 +165,18 @@ def module_breakdown(model, moe_experts: str = "shared") -> dict:
     return counts
 
 
+def fused_not_read(modules: dict, alphas_by_layer: dict[int, float]) -> dict[str, str]:
+    """The fused parameters the scope reached, the shape could not name the axis for, and the strengths reach
+    (issue #132, PR #167 review round 5).
+
+    A parameter the strengths do not reach was not supposed to change, so a write that named it as a target it
+    could not read would reject a reproduction that did what the run asked for. The mapping is what the record
+    has to carry: without it a reader sees a failed reproduction and cannot tell which parameter decided it.
+    """
+    return {entry["parameter"]: entry["named"]["read_as"] for entry in (modules.get("fused") or [])
+            if entry["axis"] is None and alphas_by_layer.get(_layer_index(entry["parameter"]), 0.0) != 0.0}
+
+
 def expert_breakdown(model, moe_experts: str = "shared") -> dict:
     """Which expert kinds the scope reaches, and which fused parameters can be read as one tensor per expert
     (issue #132).

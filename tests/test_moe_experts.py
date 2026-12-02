@@ -377,3 +377,38 @@ def test_a_write_that_could_not_read_the_expert_axis_is_not_read_as_the_recorded
                                         fused_not_written=undecidable) is False
     assert cli.reproduced_recorded_edit(base, {}, 1, loaded, [], path="export",
                                         fused_not_written={}) is True
+
+
+def test_a_parameter_the_strengths_do_not_reach_is_not_named_as_not_read():
+    """A fused parameter on a layer every strength ran at zero was not supposed to change, so naming it as a
+    target the write could not read would reject a reproduction that did what the run asked for (issue #132,
+    PR #167 review round 5)."""
+    from ablator.edit.weights import fused_not_read
+
+    entry = {"parameter": "layers.0.mlp.experts.down_proj", "axis": None,
+             "named": {"read_as": "no dim matches the expert count the model put"}}
+    modules = {"attn": [], "mlp": [], "fused": [entry], "moe_experts": "all"}
+    reason = entry["named"]["read_as"]
+    assert fused_not_read(modules, {0: 0.6}) == {entry["parameter"]: reason}
+    assert fused_not_read(modules, {0: 0.0}) == {}
+    assert fused_not_read(modules, {}) == {}
+
+
+def test_the_export_event_names_the_parameter_that_decided_the_failed_reproduction(tmp_path):
+    """A record that reads a reproduction as failed has to name the parameter that decided it, and on what. The
+    mapping is put in the event, not only in the check (issue #132, PR #167 review round 5)."""
+    from safetensors.torch import save_file
+
+    from ablator import artifacts
+    from ablator import manifest as manifest_mod
+
+    class FakeWriter:
+        def save_pretrained(self, path, safe_serialization=True):
+            save_file({"a": torch.zeros(1)}, str(path / "a.safetensors"))
+
+    run_dir = tmp_path / "run"
+    manifest = manifest_mod.init_manifest(run_dir, model="test/fixture-base", config="export", seed=0)
+    artifacts.save_and_verify(FakeWriter(), FakeWriter(), run_dir / "artifact", run_dir, manifest, event="export",
+                              arm="gate", fused_not_read={"layers.0.mlp.experts.down_proj": "no dim matches"})
+    event = manifest_mod.load(run_dir)["events"][-1]
+    assert event["details"]["fused_not_read"] == {"layers.0.mlp.experts.down_proj": "no dim matches"}

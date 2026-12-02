@@ -38,7 +38,7 @@ from .data import PromptSet, filter_refused, load_prompt_set, sample, split_cont
 from .edit.kernel import kernel_weights, kernel_weights as make_kernel
 from .edit.search import StrengthSearch, apply_final_edit
 from .edit.weights import (EXPERT_SCOPES, expert_breakdown, expert_count_from, find_edit_modules,
-                           module_breakdown)
+                           fused_not_read, module_breakdown)
 from .evaluate.degenerate import degenerate_stats
 from .evaluate.divergence import first_token_kl, teacher_forced_divergence
 from .evaluate.noise import decision_floor, seed_record
@@ -1428,6 +1428,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # source of its own.
     weights_source = None
     reconstructed = None
+    # A run that read an artifact, or ran no reconstruction, looked at no fused parameter. The record names that as a
+    # side it did not read, not as a check that found none (issue #132, PR #167 review round 5).
+    fused_not_read_e = None
     # What the adapter path read, when this call read one. A call that read no adapter names nothing here,
     # because a path the run did not take is not a reading (issue #149).
     adapter_read = None
@@ -1507,8 +1510,14 @@ def cmd_eval(args: argparse.Namespace) -> int:
             # shape names no expert axis is left unchanged, so the weights this call measured are not the edit
             # the record describes for that parameter (issue #132, PR #167 review round 5).
             modules_e = find_edit_modules(edited_model, edit_cfg.get("moe_experts", "shared"))
-            fused_not_read_e = {e["parameter"]: e["named"]["read_as"] for e in modules_e["fused"]
-                                if e["axis"] is None}
+            # The strength a stage applies is what reaches a layer, so a parameter on a layer every stage ran at
+            # zero was not supposed to change here (issue #132, PR #167 review round 5).
+            if edit_cfg.get("taxonomy_stages"):
+                stage_alphas = {i: sum(float(st["alpha_mlp"]) * float(kernel[i])
+                                       for st in edit_cfg["taxonomy_stages"]) for i in range(num_layers)}
+            else:
+                stage_alphas = {i: float(k) * float(edit_cfg["alpha_mlp"]) for i, k in enumerate(kernel)}
+            fused_not_read_e = fused_not_read(modules_e, stage_alphas)
             reconstructed = reproduced_recorded_edit(edit_cfg, manifest.get("provenance", {}),
                                                      direction.shape[0] if direction.dim() == 2 else 1,
                                                      loaded, manifest.get("events", []), path="reconstruction",
@@ -1745,6 +1754,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 # borrowing the provenance. A run that records no base verifies nothing.
                 "verified_base": same_base_as_recorded(loaded, read_record, manifest.get("provenance", {})),
                 "reproduced_recorded_edit": reconstructed,
+                # The record names the parameter that decided a failed reproduction, so a reader can tell which
+                # fused tensor the shape could not name and why (issue #132, PR #167 review round 5).
+                "fused_not_read": fused_not_read_e,
                 # The producer names the arm whose edit produced the artifact, so its base is read from the same
                 # event (issue #70, PR #95 review rounds 2 and 19).
                 "artifact_arm": producer.get("arm") if weights_source == "artifact" else None,
@@ -2472,9 +2484,11 @@ def cmd_export(args: argparse.Namespace) -> int:
         kernel = torch.tensor(kernel_weights(num_layers, edit_cfg.get("kernel", {})), dtype=torch.float32)
         modules = find_edit_modules(model, edit_cfg.get("moe_experts", "shared"))
         # A fused parameter the shape could not name is not edited by this path, so the artifact does not carry
-        # the edit the record describes for it. The record names those parameters before the write (issue #132,
-        # PR #167 review round 5).
-        fused_not_read = {e["parameter"]: e["named"]["read_as"] for e in modules["fused"] if e["axis"] is None}
+        # the edit the record describes for it. Only the layers the strengths reach count as reached, and the
+        # mapping is put in the event: a reader has to be able to tell which parameter decided the failed
+        # reproduction, and on what (issue #132, PR #167 review round 5).
+        mlp_alphas_e = {i: float(k) * float(edit_cfg["alpha_mlp"]) for i, k in enumerate(kernel)}
+        not_read = fused_not_read(modules, mlp_alphas_e)
         _afe(model, direction, edit_cfg["alpha_attn"], edit_cfg["alpha_mlp"], kernel,
              modules, norm_mode=edit_cfg.get("norm_mode", "none"))
         # The export applies the whole stored direction in one pass, so it does not reproduce an edit that ran on
@@ -2484,7 +2498,7 @@ def cmd_export(args: argparse.Namespace) -> int:
         # rows, so a rank-one edit is reproduced by applying it (issue #70, PR #95 review round 5).
         stored_rows = direction.shape[0] if direction.dim() == 2 else 1
         reproduced = reproduced_recorded_edit(edit_cfg, provenance, stored_rows, loaded,
-                                              manifest.get("events", []), fused_not_written=fused_not_read)
+                                              manifest.get("events", []), fused_not_written=not_read)
         # The export reconstructs the edit block, so the artifact's producer is the arm that block records, not
         # the label this command was given (issue #70, PR #95 review round 7). The event names the base this call
         # loaded, so a later evaluation reads the artifact against this call's base instead of the block a later
@@ -2496,7 +2510,8 @@ def cmd_export(args: argparse.Namespace) -> int:
         recorded = expected_artifact(manifest)
         info = save_and_verify(model, tokenizer, out, run_dir, manifest, event="export",
                                arm=edit_cfg.get("arm") or args.arm, reproduced_recorded_edit=reproduced,
-                               applied_rows=stored_rows, compare_against=recorded, **loaded)
+                               applied_rows=stored_rows, compare_against=recorded, fused_not_read=not_read,
+                               **loaded)
         print(f"exported BF16 weights to {out}")
         if not info["ok"]:
             print(f"INCOMPLETE: {check_message(out)} (issue #26)")
