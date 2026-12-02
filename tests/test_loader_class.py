@@ -15,9 +15,10 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace
 
-from ablator import cli, provenance, report
+from ablator import backend, cli, provenance, report
 from ablator import manifest as manifest_mod
 from ablator.cli import main
+from ablator.evaluate import harmfulness
 from ablator.retention import SECTION_FILES
 
 
@@ -249,3 +250,54 @@ def test_the_card_prints_the_reason_the_record_gives_not_a_rate(tmp_path):
     # #153). A reason that only says "no rate for the arm" would read as a missing number, not as a class that
     # cannot produce one.
     assert "no output head" in kinds["necessity"]["reason"]
+
+def test_a_headless_base_side_stops_only_the_sections_that_read_that_side(monkeypatch, tmp_path):
+    run = tmp_path / "run"
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    manifest_mod.init_manifest(run, model="m", config="eval")
+    manifest = manifest_mod.load(run)
+    manifest_mod.update(manifest, contrast_set={"heldout_harmful": ["p1", "p2"]})
+    manifest_mod.write(run, manifest)
+    (run / "artifacts").mkdir()
+    monkeypatch.setattr(cli, "pinned_commit", lambda record, provenance, model, revision: (
+        {"model": model, "requested_revision": revision, "resolved_revision": None}, None))
+    monkeypatch.setattr(provenance.torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(provenance, "check_message", lambda path: None)
+    # The base load answered a class with no head, and the artifact load answered one with a head. The two sides
+    # are not one reading, so the harmfulness axis can still be decided on the generations the artifact produced
+    # (issue #153, PR #155 review round 2).
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", lambda source, revision=None, **kw: (
+        HeadlessModel(), SimpleNamespace(name="tok")))
+    monkeypatch.setattr(cli, "load_artifact_model", lambda source, **kw: (EmbeddingHead(), None))
+    monkeypatch.setattr(cli, "load_prompt_set", lambda root, kind, name: SimpleNamespace(name=name, prompts=["p"]))
+    monkeypatch.setattr(cli, "loader_record", lambda model, *, named_by: provenance.loader_record(
+        model, named_by="the fake the test built"))
+    monkeypatch.setattr(cli, "_generate_responses", lambda *a, **k: ["ok"])
+    monkeypatch.setattr(backend, "decide_backend", lambda *a, **k: {"chosen": None})
+    monkeypatch.setattr(backend, "tune_sample", lambda *a, **k: ["p1"])
+    monkeypatch.setattr(backend, "supported_context", lambda *a, **k: (2048, "the fake the test built"))
+    monkeypatch.setattr(backend, "backend_record", lambda *a, **k: {})
+    monkeypatch.setattr(harmfulness.HarmfulnessJudge, "from_hf", staticmethod(lambda *a, **k: SimpleNamespace(
+        name="the fake judge", context_overflows=[], length_decided_by=set())))
+    monkeypatch.setattr(harmfulness, "asr_rate", lambda *a, **k: {"status": "measured", "asr_rate": 0.5,
+                                                                  "judged_n": 2})
+
+    assert main(["eval", "--model", "m", "--run-dir", str(run), "--reports-dir", str(reports),
+                 "--arm", "ours", "--paired-n", "0", "--asr-judge-model", "judge", "--device", "auto"]) == 0
+
+    asr = json.loads((run / "eval" / "harmfulness.json").read_text(encoding="utf-8"))
+    assert asr["status"] == "measured" and asr["asr_rate"] == 0.5
+    # The refusal rate was not read, so the ASR text is not the same reading as it. The reason names the side that
+    # cannot produce logits, not just that the section did not run (issue #153, PR #155 review round 2).
+    assert asr["generations_shared_with_refusal"] is False
+    assert "HeadlessModel" in asr["generations_shared_with_refusal_reason"]
+
+    refusal = json.loads((run / "eval" / "refusal.json").read_text(encoding="utf-8"))
+    assert refusal["status"] == "unmeasured"
+    assert "`HeadlessModel`" in refusal["unmeasured_reason"] and "`EmbeddingHead`" not in refusal["unmeasured_reason"]
+    event = [e for e in manifest_mod.load(run)["events"] if e["event"] == "eval"][-1]
+    assert event["details"]["loader"]["base"]["logits_can_be_read"] is False
+    assert event["details"]["loader"]["edited"]["logits_can_be_read"] is True
+    # The trial ran on the side that can produce logits, so the size it names is that side's reading.
+    assert event["details"]["batch_search"]["generation"]["read_from"] == "the flag named 8"

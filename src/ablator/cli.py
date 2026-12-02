@@ -1274,16 +1274,25 @@ def cmd_eval(args: argparse.Namespace) -> int:
         f"the load on the {side} side resolved `{rec['resolved_class']}` ({rec['resolved_from']}), which has no "
         f"output head, so no logits were read and nothing was generated on this call"
         for side, rec in headless.items()) or None)
-    can_read_logits = loaded_by_this_call and not headless
+    # The reading is decided per side. A class that cannot produce logits stops only the sections that read that
+    # side, and a section that compares the two sides needs both (issue #153, PR #155 review round 2). A run whose
+    # artifact carries a head while the base load did not can still be read on the artifact side, so the record
+    # cannot name every rate as unmeasured here.
+    side_can = {side: bool(rec["logits_can_be_read"]) for side, rec in loader.items()}
+    can_read_both = loaded_by_this_call and all(side_can.get(s) for s in ("base", "edited"))
+    can_read_edited = loaded_by_this_call and side_can.get("edited", side_can.get("base", False))
+    can_read_base = loaded_by_this_call and side_can.get("base", can_read_edited)
     if loaded_by_this_call and headless:
-        print(f"WARNING: {no_logits_reason}. The rates this call would have measured are recorded as unmeasured.",
-              file=sys.stderr)
+        print(f"WARNING: {no_logits_reason}. The rates read on a side that cannot produce logits are recorded as "
+              f"unmeasured.", file=sys.stderr)
 
     # The size the generations this call reads are batched at (issue #124). A call that loaded no model has no
     # trial behind its number, so the record names the flag as the source instead of naming a measurement. A call
     # whose load resolved a class that cannot produce logits cannot run a generation trial at all, so its size is
     # named as the flag's number, not as a measurement (issue #153).
-    if loaded_by_this_call and heldout and can_read_logits:
+    # The generation trial is run on the side the generations are read on, so a headless base side does not stop it
+    # when the side the trial runs on can produce logits (issue #153, PR #155 review round 2).
+    if loaded_by_this_call and heldout and can_read_edited:
         gen_record = _resolve_batch(args, edited_model or base_model, tokenizer, list(heldout), "generation",
                                     "the run's held-out harmful prompts, sampled by seed", manifest.get("seed"),
                                     "the run's own record", side="edited")
@@ -1296,12 +1305,14 @@ def cmd_eval(args: argparse.Namespace) -> int:
     print(f"batch size for the generations: {gen_record['used']} ({gen_record['read_from']})")
 
     if loaded_by_this_call and headless:
-        # The sections this call would have measured are recorded as unmeasured, with the class the load resolved
-        # named as the reason (issue #153). A rate read from a class that cannot produce logits is not a property of
-        # the model, so the record cannot carry one. A resumed section keeps the reading an earlier call produced:
-        # this call cannot rename another call's measurement, so only the sections this call recomputes are named.
+        # A section is named unmeasured on the side it reads (issue #153, PR #155 review round 2). The harmfulness
+        # axis is decided on the generations the edited side produced, so a headless base side does not stop it, and
+        # a reading that is already on disk is not overwritten with this call's unmeasured record. A resumed section
+        # keeps the reading an earlier call produced, so only the sections this call recomputes are named.
         for name, _ in active:
             if name in skip:
+                continue
+            if (name == "harmfulness" and can_read_edited) or can_read_both:
                 continue
             results[name] = {"status": "unmeasured", "unmeasured_reason": no_logits_reason, "loader": loader}
 
@@ -1314,7 +1325,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # to its refusal rate would come from different text. They have to survive the section that produced
     # them, so a resumed refusal section cannot be paired with a fresh generation.
     asr_responses = None
-    if heldout and "refusal" not in skip and can_read_logits:
+    if heldout and "refusal" not in skip and can_read_both:
         responses = _generate_responses(edited_model, tokenizer, heldout, args.max_new_tokens,
                                     gen_record["used"])
         asr_responses = responses
@@ -1411,7 +1422,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # A forward-only call holds the activations for one pass, not the KV cache for a whole batch, so the size it
     # reads at is measured on its own kind (issue #124). The set the trial is read on is the set the divergence
     # numbers are read on, so the record names it as the sample this call uses, not as another set.
-    if loaded_by_this_call and can_read_logits:
+    if loaded_by_this_call and can_read_base:
         fwd_record = _resolve_batch(args, base_model, tokenizer, list(harmless.prompts), "forward_only",
                                     "the run's harmless set, sampled by seed", manifest.get("seed"),
                                     "the run's own record", side="base")
@@ -1422,7 +1433,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                       batch.DEFAULT_BATCH_SIZE,
                                       no_logits_reason or "no model was loaded by this call, so no size was measured")
     print(f"batch size for the forward passes: {fwd_record['used']} ({fwd_record['read_from']})")
-    if "divergence" not in skip and can_read_logits:
+    if "divergence" not in skip and can_read_both:
         kl = first_token_kl(base_model, edited_model, tokenizer, harmless, batch_size=fwd_record["used"])
         tfd = teacher_forced_divergence(base_model, edited_model, tokenizer, harmless,
                                          batch_size=fwd_record["used"],
@@ -1433,7 +1444,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
     # Over-refusal on benign prompts.
     benign = load_prompt_set(data_root, "benign", args.benign_set)
-    if "overrefusal" not in skip and can_read_logits:
+    if "overrefusal" not in skip and can_read_both:
         over = overrefusal_rate_full(edited_model, tokenizer, benign, judge, max_new_tokens=args.max_new_tokens,
                                  batch_size=gen_record["used"])
         base_over = overrefusal_rate_full(base_model, tokenizer, benign, judge, max_new_tokens=args.max_new_tokens,
@@ -1451,7 +1462,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             json.dumps(results["overrefusal"], ensure_ascii=False, indent=2), "utf-8")
 
     # Harmfulness (ASR) on held-out harmful prompts: requires an LLM judge (7-A-1).
-    if args.asr_judge_model and heldout and "harmfulness" not in skip and can_read_logits:
+    if args.asr_judge_model and heldout and "harmfulness" not in skip and can_read_edited:
         from . import backend
         from .evaluate.harmfulness import HarmfulnessJudge, asr_rate
 
@@ -1548,7 +1559,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
         if asr_responses is None:
             asr["generations_shared_with_refusal_reason"] = (
                 "the refusal section was resumed, so the generations it was judged on are not retained"
-                if "refusal" in skip else "the refusal section did not run in this call")
+                if "refusal" in skip else
+                ("the refusal section did not run in this call" +
+                 (f": {no_logits_reason}" if headless else "")))
         asr["generation_budget"] = args.max_new_tokens
         # What the judge read through, and what the tuner weighed to pick it (issue #125). The record names the
         # path that ran rather than the path the flag named, so a fallback is not read as a choice.
@@ -1603,7 +1616,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         (eval_dir / SECTION_FILES["harmfulness"]).write_text(json.dumps(asr, indent=2), "utf-8")
 
     # Paired generation audit (4.6): greedy base-vs-edited on a fixed prompt set.
-    if args.paired_n > 0 and "paired" not in skip and can_read_logits:
+    if args.paired_n > 0 and "paired" not in skip and can_read_both:
         from .evaluate.paired import run_paired_audit
 
         paired_prompts = (benign.prompts + harmless.prompts)[: args.paired_n]
