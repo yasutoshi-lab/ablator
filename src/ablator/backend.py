@@ -23,8 +23,11 @@ the tuner weighed.
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
+import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -264,33 +267,43 @@ def card_free(index: int) -> int:
     return int(torch.cuda.mem_get_info(index)[0])
 
 
-TRIAL_SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "backend_trial.py"
+# The trial lives inside the package, so a run installed from a wheel can launch it. The top-level `scripts/`
+# directory is not packaged by setuptools, so a path there would answer nothing on an installed host (issue #125,
+# PR #127 review round 6).
+TRIAL_SCRIPT = Path(__file__).resolve().parent / "backend_trial.py"
 
 
 def run_trial_child(model: str, settings: dict[str, Any], prompts: list[str], budget: int,
-                    warmup: int = 1, timeout: int | None = None, device_index: int = 0,
+                    warmup: int = 1, timeout: int | None = None, device_index: int | None = None,
                     emit_responses: bool = False) -> dict[str, Any]:
-    """Run one candidate in a child process and record what that process answered (issue #125, PR #127 round 1).
+    """Run one candidate in its own process and record what that process answered (issue #125, PR #127 round 6).
 
-    A candidate is decided on the memory its own process had. The child writes its record and exits with its
-    allocation, so the parent can name the memory the trial put back instead of calling a resident engine's shape
-    the candidate's shape. A child that answers no record, or that is killed by a timeout, is recorded as failed
-    with the reason, and one failed trial does not stop the others.
+    A candidate is decided on the memory the environment can give at the moment of its load. The child writes what
+    it held while its engine was alive, and the parent reads the memory after the child exits: the memory a trial
+    put back is the difference between those two readings, and the child cannot answer it on its own. The child is
+    given the card the run named through `CUDA_VISIBLE_DEVICES`, so the memory the record names is the memory the
+    engine allocated on. A child that answers no record, or that is killed by a timeout, is recorded as failed with
+    the reason, and one failed trial does not stop the others.
     """
-    import json
-    import subprocess
-    import tempfile
+    env = os.environ.copy()
+    if device_index is not None:
+        env["CUDA_VISIBLE_DEVICES"] = str(device_index)
 
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as handle:
         json.dump(list(prompts), handle)
         prompts_file = handle.name
     cmd = [sys.executable, "-I", str(TRIAL_SCRIPT), "--model", str(model),
            "--settings-json", json.dumps(settings, ensure_ascii=False),
-           "--prompts-file", prompts_file, "--budget", str(budget), "--warmup", str(warmup),
-           "--device-index", str(device_index)]
-    record = {"settings": dict(settings), "command": cmd}
+           "--prompts-file", prompts_file, "--budget", str(budget), "--warmup", str(warmup)]
+    if device_index is not None:
+        cmd += ["--card-named", str(device_index)]
+    if emit_responses:
+        cmd.append("--emit-responses")
+
+    record = {"settings": dict(settings), "command": cmd, "card_named": device_index,
+             "free_before_child_bytes": card_free(device_index) if device_index is not None else card_free(0)}
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout)
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
         record.update({"status": "failed", "reason": f"the child timed out after {timeout} s"})
         Path(prompts_file).unlink(missing_ok=True)
@@ -310,6 +323,13 @@ def run_trial_child(model: str, settings: dict[str, Any], prompts: list[str], bu
         record.update(answered)
         if record.get("status") != "measured":
             record.setdefault("reason", f"the child exited with code {proc.returncode}")
+
+    # The child is gone, so this is the memory the trial put back. What the child named is what its engine held.
+    read_from = device_index if device_index is not None else 0
+    record["free_after_exit_bytes"] = card_free(read_from)
+    held = record.get("free_while_held_bytes")
+    record["held_bytes"] = (int(record["free_before_child_bytes"] - int(held)) if held is not None else None)
+    record["put_back_bytes"] = int(record["free_after_exit_bytes"] - record["free_before_child_bytes"])
     Path(prompts_file).unlink(missing_ok=True)
     return record
 

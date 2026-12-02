@@ -8,6 +8,7 @@ that a path which ran as a fallback is not called the backend the flag named.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -354,6 +355,8 @@ def test_the_eval_record_names_the_path_the_judge_actually_ran_on(tiny_model_and
     assert block["memory_put_back"] == 1024 * sum(rates)
     assert block["labels_came_from"] == "the engine the parent built with the adopted settings"
     assert [t["pid"] for t in block["trials"]] == list(rates)
+    # What the run asked the child to warm up and what the child recorded are named apart.
+    assert block["trials"][0]["warmup_asked"] == 1
     event = [e for e in load_manifest(run_dir)["events"] if e["event"] == "eval"][-1]["details"]
     assert event["model_backend"] == "vllm" and event["model_loading"]["max_num_seqs"] == 16
     assert backend.cross_backend_guard({"model_backend": "hf", "model_loading": None}, event)
@@ -512,3 +515,39 @@ def test_a_direct_weights_file_is_not_read_as_a_repository_id(tmp_path):
     # called a size the run read.
     assert backend.weights_bytes(tmp_path / "not-a-repo") == (None,
                                                               "no size named (nothing cached for this repository)")
+
+
+def test_the_trial_entry_point_is_the_one_an_installed_run_can_launch(tmp_path, monkeypatch):
+    # setuptools packages the modules under `src`, not the repository's top-level `scripts/` directory, so a trial
+    # path there answers nothing on an installed host (issue #125, PR #127 review round 6).
+    assert "backend_trial.py" in str(backend.TRIAL_SCRIPT)
+    assert str(backend.TRIAL_SCRIPT).endswith("src/ablator/backend_trial.py")
+
+    seen = {}
+
+    def fake_run(cmd, capture_output=True, text=True, check=False, timeout=None, env=None):
+        seen["cmd"] = cmd
+        seen["env"] = env
+
+        class Proc:
+            returncode = 0
+            stdout = json.dumps({"status": "measured", "tokens": 128, "seconds": 1.0,
+                                 "tokens_per_s": 128.0, "free_while_held_bytes": 40 * GIB,
+                                 "pid": 4242, "settings": {"max_num_seqs": 8}})
+            stderr = ""
+
+        return Proc()
+
+    monkeypatch.setattr(backend.subprocess, "run", fake_run)
+    reads = [48 * GIB, 47 * GIB]
+    monkeypatch.setattr(backend, "card_free", lambda idx: reads.pop(0) if reads else 48 * GIB)
+    record = backend.run_trial_child("model", {"max_num_seqs": 8}, ["p"], 256, device_index=1)
+    assert record["status"] == "measured"
+    assert record["card_named"] == 1 and seen["env"]["CUDA_VISIBLE_DEVICES"] == "1"
+    # The child named what its engine held; the parent names what the process put back after it exited.
+    # The child named what its engine held while it was alive; the parent named what the process put back after
+    # it exited. The two are not the same number (issue #125, PR #127 review round 6).
+    assert record["held_bytes"] == 8 * GIB
+    assert record["free_before_child_bytes"] == 48 * GIB and record["free_after_exit_bytes"] == 47 * GIB
+    assert record["put_back_bytes"] == 47 * GIB - 48 * GIB
+    assert "-I" in seen["cmd"]

@@ -1,0 +1,78 @@
+"""Run one backend candidate in its own process and print what that process measured (issue #125).
+
+vLLM has no shutdown on the object it builds, so an engine kept resident while the next candidate loads makes
+that candidate fail for a reason the record would read as the candidate's own shape. A candidate is decided on the
+memory the memory the environment can give at the moment of its load, so each trial runs in its own process: the
+process writes what it read while its engine was alive, and the parent reads the memory after the process exits.
+The memory a trial put back is the difference between those two readings, and it is not a number this script can
+answer on its own — the script is still holding its engine when it writes.
+
+The parent's own reading is not this script's reading. The labels a run prints are decided by the engine the
+parent built with the adopted settings, and the run's record names which of the two produced them.
+
+Usage:
+  python -I -m ablator.backend_trial --model Qwen/Qwen3-4B-Instruct-2507 \
+      --settings-json '{"max_num_seqs": 8}' --prompts-file prompts.json --budget 256 --warmup 1
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+if (ROOT / "src").is_dir():
+    sys.path.insert(0, str(ROOT / "src"))
+
+from ablator import backend
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--settings-json", required=True)
+    parser.add_argument("--prompts-file", required=True)
+    parser.add_argument("--budget", type=int, required=True)
+    parser.add_argument("--warmup", type=int, default=1,
+                        help="trials run before the rate is read. A first call pays the compile and the cache, "
+                             "so a rate that counted it would name a measurement the run did not make")
+    parser.add_argument("--emit-responses", action="store_true",
+                        help="put the text this process generated in the record, so a comparison can be read on "
+                             "the same text the trial ran on. Off by default: a trial record names the count it "
+                             "was measured on, not the text it generated")
+    parser.add_argument("--card-named", default=None,
+                        help="the physical card the parent set aside for this trial. The process sees it as its "
+                             "own first device, so the record names the physical card and the view separately "
+                             "(issue #125, PR #127 review round 6)")
+    args = parser.parse_args(argv)
+
+    settings = json.loads(args.settings_json)
+    prompts = json.loads(Path(args.prompts_file).read_text(encoding="utf-8"))
+    record = {"pid": os.getpid(), "settings": settings, "prompts": len(prompts),
+             "card_named": args.card_named, "view_index": 0,
+             "free_before_bytes": backend.card_free(0)}
+    try:
+        engine = backend.build_vllm_engine(settings, args.model)
+        for _ in range(max(args.warmup, 0)):
+            backend.generate_and_measure(engine, prompts[:1], args.budget)
+        tokens, seconds, texts = backend.generate_and_measure(engine, prompts, args.budget, args.emit_responses)
+        record.update({"status": "measured", "tokens": int(tokens), "seconds": round(float(seconds), 3),
+                       "tokens_per_s": round(tokens / seconds, 3) if seconds else None,
+                       "warmup_trials": int(max(args.warmup, 0))})
+        if args.emit_responses:
+            record["responses"] = texts
+    except Exception as exc:  # noqa: BLE001 - the process records what it could not make
+        record.update({"status": "failed", "reason": f"{type(exc).__name__}: {exc}"})
+
+    # The engine is still alive here, so this is what the trial held, not what it put back. The parent reads the
+    # memory after this process exits and names the two apart (issue #125, PR #127 review round 6).
+    record["free_while_held_bytes"] = backend.card_free(0)
+    print(json.dumps(record, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
