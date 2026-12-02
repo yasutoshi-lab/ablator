@@ -5,8 +5,8 @@ depending on whether `--save` was used. What is under test is that the cap is re
 that a saved artifact is loaded under it, and that the record names the value each side was read under instead of
 the value the environment asked for.
 
-No weights are read: the loaders are patched, so the suite stays inside the 1 分 rule (docs/proposal.md 7-C-1,
-issue #94).
+No weights are read: the loaders are patched, so the suite stays inside the 5 分 rule (docs/proposal.md 7-C-1,
+issues #94 and #128).
 """
 
 from __future__ import annotations

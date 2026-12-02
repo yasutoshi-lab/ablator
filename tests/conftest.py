@@ -2,7 +2,7 @@
 
 Golden tests run on a locally created tiny model so the suite needs no network. Each xdist worker builds its own
 copy, because a session-scoped fixture is not shared across processes, so the worker count and the load time are
-what decide whether the suite stays inside the one-minute rule (docs/proposal.md 7-C-1, issue #94).
+what decide whether the suite stays inside the five-minute rule (docs/proposal.md 7-C-1, issues #94 and #128).
 """
 
 from __future__ import annotations

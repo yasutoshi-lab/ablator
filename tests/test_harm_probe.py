@@ -4,8 +4,8 @@ The probe reads a state at a token position, not the answer the model wrote, so 
 refusal rate row and neither stands in for the other. What is under test is which items a position can be read
 on, how a status is decided against the control, and what the record names when a position cannot be read.
 
-Model weights are read only in the tests that run the tiny fixture, so the suite stays inside the 1 分 rule
-(docs/proposal.md 7-C-1, issue #94).
+Model weights are read only in the tests that run the tiny fixture, so the suite stays inside the 5 分 rule
+(docs/proposal.md 7-C-1, issues #94 and #128).
 """
 
 from __future__ import annotations
