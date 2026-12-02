@@ -143,6 +143,7 @@ class StrengthSearch:
     benchmark_score_fn: Callable | None = None
     benchmark_tasks: list[str] | None = None
     benchmark_read_through: dict | None = None
+    benchmark_not_read: str | None = None
 
     def __init__(
         self,
@@ -190,6 +191,10 @@ class StrengthSearch:
         # What the harness read the score through: the tasks the config named, the count per trial, and the
         # harness's own version (issue #141). Naming these is not scoring; the trials that read a value carry it.
         benchmark_read_through: dict | None = None,
+        # Why this run could not read the benchmark measure, as the caller found it: a missing harness, a
+        # registry with no resolution function, or a measure named without tasks. The trial record names that
+        # reason instead of falling back to "no task named" when tasks were named (issue #141).
+        benchmark_not_read: str | None = None,
         objectives_named_by_config: bool = False,
     ):
         self.model = model
@@ -247,6 +252,7 @@ class StrengthSearch:
         self.benchmark_score_fn = benchmark_score_fn
         self.benchmark_tasks = benchmark_tasks
         self.benchmark_read_through = benchmark_read_through
+        self.benchmark_not_read = benchmark_not_read
         self._rank_in_use = 1
         self._alpha_max = 1.0
         self.trace = self._new_trace()
@@ -441,7 +447,11 @@ class StrengthSearch:
         if "benchmark_score" in self.objective_reads:
             if self.benchmark_score_fn is None:
                 out["benchmark_score"] = None
-                out["benchmark_score_not_read"] = "the config named the measure but named no task to score"
+                # The reason the run could not read the measure is the caller's, not the trial's guess: a run
+                # that named tasks and had no harness has a different reason from one that named no tasks
+                # (issue #141).
+                out["benchmark_score_not_read"] = (self.benchmark_not_read
+                                                   or "the config named the measure but named no task to score")
             else:
                 out["benchmark_score"] = self.benchmark_score_fn(responses, requests)
                 # A score the eval stage read on the held-out set is not this trial's value: the trial was

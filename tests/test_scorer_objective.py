@@ -21,7 +21,7 @@ from ablator.evaluate.refusal import answer_segment
 
 def make_search(objectives=None, rule=None, *, energy_budget=None, classifier=None, classifier_model=None,
                 score_fn=None, named_by_config=False, objective_judge="keyword", evaluation_judge=None,
-                sampler="binary"):
+                sampler="binary", benchmark_not_read=None):
     """A search with no model, so the rule and the record can be read on their own (issue #141)."""
     s = object.__new__(StrengthSearch)
     s.energy_budget = energy_budget
@@ -33,6 +33,7 @@ def make_search(objectives=None, rule=None, *, energy_budget=None, classifier=No
     s.classifier_judge = classifier
     s.classifier_model_name = classifier_model
     s.benchmark_score_fn = score_fn
+    s.benchmark_not_read = benchmark_not_read
     s.objective_judge = objective_judge
     s.evaluation_judge = evaluation_judge
     s.search_sampler = sampler
@@ -459,11 +460,24 @@ def test_a_run_with_no_task_resolution_path_records_that_it_read_nothing():
     from ablator.evaluate.capability import no_resolver_record
 
     rec = no_resolver_record(["gsm8k"], 8, "0.4.8")
-    # Nothing was read on the measure, so the record does not put a score of zero there.
+    # Nothing was read on the measure, so the record does not put a score of zero there, and the number the
+    # config asked for is not a denominator the run read (issue #141).
     assert rec["score"] is None
+    assert rec["items_read"] == 0
+    assert rec["items_requested"] == 8
     assert "no task-resolution function" in rec["read_nothing"]
     assert rec["tasks_not_resolved"] == ["gsm8k"]
     assert rec["tasks_resolved"] == []
+
+
+def test_the_trial_names_the_reason_the_caller_found_and_not_the_trial_s_guess():
+    reason = "the harness's task registry exposes no task-resolution function"
+    s = make_search([{"name": "benchmark_score", "direction": "max"}], named_by_config=True,
+                    benchmark_not_read=reason)
+    out = s._trial_measures(["a"], ["b"])
+    # Tasks were named, so a trial that says "no task named" contradicts the run's own reason (issue #141).
+    assert out["benchmark_score_not_read"] == reason
+    assert out["benchmark_score"] is None
 
 
 def test_the_task_resolver_the_registry_exposes_is_named_as_the_path_the_run_used():

@@ -189,10 +189,12 @@ def no_resolver_record(tasks: list[str], limit: int | None, version: str) -> dic
     """The record for a run that has no task-resolution path (issue #141).
 
     The measure was named, and nothing was read on it. That is not a score of zero: a zero is a reading, and
-    this run did not read the measure at all.
+    this run did not read the measure at all. The count the config asked for stays as `items_requested`,
+    because a request is not a denominator the run read.
     """
     return {"score": None, "tasks_named": list(tasks), "tasks_resolved": [],
-            "tasks_not_resolved": list(tasks), "items_read": limit, "harness_version": version,
+            "tasks_not_resolved": list(tasks), "items_read": 0, "items_requested": limit,
+            "harness_version": version,
             "read_nothing": "the harness's task registry exposes no task-resolution function, so the named "
                             "tasks cannot be read as tasks"}
 

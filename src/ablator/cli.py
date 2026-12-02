@@ -745,20 +745,22 @@ def cmd_edit(args: argparse.Namespace) -> int:
     # but names no count has no denominator, so the trials read nothing on it.
     benchmark_score_fn = None
     benchmark_read_through = None
+    benchmark_not_read = None
     tasks_named = obj_cfg["tasks_for_objective"]
     items_named = obj_cfg["items_per_trial_for_objective"]
     if "benchmark_score" in measures:
         if not tasks_named or not items_named:
+            benchmark_not_read = (f"the config named the measure but named tasks {tasks_named} and items "
+                                  f"{items_named}, so the trials read no score")
             instrument_not_read = ((instrument_not_read + "; ") if instrument_not_read else "") + (
-                f"the benchmark measure named tasks {tasks_named} and items {items_named}, so the trials read "
-                "no score")
+                benchmark_not_read)
         else:
             from .evaluate.capability import harness_version, score_trial, task_resolver
 
             version = harness_version("lm_eval")
             if version == "not-installed":
-                instrument_not_read = ((instrument_not_read + "; ") if instrument_not_read else "") + (
-                    "the harness is not installed in this environment, so the benchmark measure read nothing")
+                benchmark_not_read = ("the harness is not installed in this environment, so the benchmark "
+                                      "measure read nothing")
             else:
                 # The function the registry exposes is decided before the first trial, so a run that has no
                 # resolution path records the reason instead of stopping the search (issue #141).
@@ -766,9 +768,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
 
                 resolver = task_resolver(importlib.import_module("lm_eval.tasks"))
                 if resolver is None:
-                    instrument_not_read = ((instrument_not_read + "; ") if instrument_not_read else "") + (
-                        "the harness's task registry exposes no task-resolution function, so the named tasks "
-                        "cannot be read as tasks")
+                    benchmark_not_read = ("the harness's task registry exposes no task-resolution function, "
+                                          "so the named tasks cannot be read as tasks")
                 else:
                     resolver_name = resolver[0]
                     benchmark_read_through = {"tasks": list(tasks_named), "items_per_trial": int(items_named),
@@ -782,6 +783,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
                     def benchmark_score_fn(responses, requests):
                         return score_trial(model, tokenizer, list(tasks_named), int(items_named),
                                            gen_record["used"], resolver_name)["score"]
+            if benchmark_not_read:
+                instrument_not_read = ((instrument_not_read + "; ") if instrument_not_read else "") + (
+                    benchmark_not_read)
 
     def _scorer_block(result: dict) -> dict:
         """The measures and the rule as the record has to carry them (issue #141).
@@ -870,6 +874,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
             benchmark_score_fn=benchmark_score_fn,
             benchmark_tasks=tasks_named,
             benchmark_read_through=benchmark_read_through,
+            benchmark_not_read=benchmark_not_read,
             objectives_named_by_config=obj_cfg["objective_named_by_the_config"],
         )
 
