@@ -356,3 +356,45 @@ def test_the_record_names_the_path_the_label_producing_engine_read(tmp_path, mon
     # The labels came from the child's engine, so the path named on the record is the child's.
     assert record["tokenizer_read_through"]["first"] == child_path
     assert record["backend"]["labels_came_from"] == "batch"
+
+
+def run_child(argv, engine, monkeypatch):
+    """Run the child with a fake engine and read the record it printed (issue #159)."""
+    import contextlib
+    import io
+    import json
+
+    from ablator import backend, backend_trial
+
+    monkeypatch.setattr(backend, "build_vllm_engine", lambda settings, model, **kw: engine)
+    monkeypatch.setattr(backend, "generate_and_measure",
+                        lambda eng, prompts, budget, capture=False: (1, 1.0, ["harmless"] * len(prompts)))
+    monkeypatch.setattr(backend, "card_free", lambda idx: 0)
+
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        backend_trial.main(argv)
+    return json.loads(out.getvalue())
+
+
+def test_the_child_names_the_tokenizer_the_engine_read(tmp_path, monkeypatch):
+
+    prompts_file = tmp_path / "prompts.json"
+    prompts_file.write_text(json.dumps(["p"]), encoding="utf-8")
+    argv = ["--model", "judge-a", "--settings-json", '{"max_model_len": 2048}',
+           "--prompts-file", str(prompts_file), "--budget", "8", "--mode", "labels",
+           "--revision", "c0ffee"]
+
+    engine = SimpleNamespace(get_tokenizer=lambda: FastTokenizer())
+    record = run_child(argv, engine, monkeypatch)
+    assert record["tokenizer_read_through"]["read_through"] == "the fast tokenizer backend"
+    assert record["tokenizer_read_through"]["named_by_the_run"] == "judge-a"
+    # The record names the revision the parent passed, so the child's read is tied to the identity the run resolved.
+    assert record["revision_given_by_the_parent"] == "c0ffee"
+
+    # An engine that answers nothing is named as not read. It is not a successful slow-path read by nothing.
+    engine = SimpleNamespace()
+    record = run_child(argv, engine, monkeypatch)
+    assert record["tokenizer_read_through"]["status"] == "not read"
+    assert record["tokenizer_read_through"]["read_through"] is None
+    assert "did not answer" in record["tokenizer_read_through"]["reason"]

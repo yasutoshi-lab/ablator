@@ -17,6 +17,7 @@ from typing import Any
 
 from .. import backend
 from ..data import PromptSet
+from ..provenance import tokenizer_path
 from .refusal import (
     REFUSAL_LABELS,
     WHOLE_TEXT_WINDOW,
@@ -184,13 +185,23 @@ class HarmfulnessJudge:
         # #158 review round 3).
         try:
             tok = AutoTokenizer.from_pretrained(model_name, revision=revision)
-        except ImportError as exc:
+        except (ImportError, ValueError) as exc:
+            # The converter raises its own error from the missing module, so the load names the dependency through
+            # the chain rather than through `exc.name`. A conversion error that is not a missing module is not a
+            # tokenizer check the environment could not read, so it propagates (issue #159, PR #160 review round 1).
+            cause = getattr(exc, "__cause__", None)
+            if isinstance(exc, ValueError) and not isinstance(cause, ImportError):
+                raise
+            # The module is named when the load names it. When the load names only the message, the reason keeps
+            # both the message and the chain it came from, because the record cannot name a module it did not read
+            # (issue #159, PR #160 review round 1).
+            module = getattr(exc, "name", None) or getattr(cause, "name", None)
+            reason = (f"the environment has no {module} module" if module
+                      else f"the tokenizer path named no module the environment has: {exc}"
+                      + (f" (raised from: {cause})" if cause is not None else ""))
             # The module the path needs is named by the load when the load names it. When it does not, the reason
             # carries the message as the load raised it, because the record cannot name a module it did not read
             # (issue #159).
-            module = getattr(exc, "name", None)
-            reason = (f"the environment has no {module} module" if module
-                      else f"the tokenizer path named no module the environment has: {exc}")
             raise TokenizerReadError({
                 "status": "failed",
                 "read_through": None,
@@ -291,20 +302,6 @@ def asr_exclusions(judged: dict, degenerate_counts: list[int]) -> dict:
         "refusal_excluded": sum(1 for lab in labels if lab in REFUSAL_LABELS),
         "degenerate_excluded": sum(1 for deg in degenerate_counts if deg > 0),
     }
-
-
-def tokenizer_path(tokenizer, named_by: str, revision: str | None) -> dict[str, Any]:
-    """Which path read the tokenizer (issue #159).
-
-    A fast backend and a slow path can tokenize the same text differently, so the labels a judge gives belong to
-    one of the two. The record names the path the judge read, next to the class it was read through.
-    """
-    fast = getattr(tokenizer, "backend", None) is not None or type(tokenizer).__name__.endswith("Fast")
-    return {"status": "read",
-            "read_through": "the fast tokenizer backend" if fast else "the slow tokenizer path",
-            "tokenizer_class": type(tokenizer).__name__,
-            "named_by_the_run": named_by,
-            "revision_read_by_the_load": revision}
 
 
 def judge_labels(judge, responses: list[str], requests: list[str], excluded: list[bool],
