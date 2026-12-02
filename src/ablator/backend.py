@@ -1,0 +1,508 @@
+"""Backend choice and throughput tuning for evaluation generation (issue #125).
+
+bf16 stays fixed on both paths. Quantization is not a cheaper reading of the same measurement: a level is the
+same weights read through a different converter, so the run would compare a quantized arm against a BF16 arm
+(docs/proposal.md 7-A-3, memory rule). On a host where the model does not fit in VRAM the weight part is put in
+RAM instead, and the record names the amount it was read with.
+
+Splitting across cards is preferred over offload because the transfer is what makes the generation slow. vLLM
+puts an equal share of the layers on each card it is given, so a share is only asked of a card that can hold it;
+a card that cannot holds a different number of layers, which is the pipeline split, and the rest goes to RAM.
+
+The number the run asks for is not the number it was read under. `gpu_memory_utilization` is a fraction of what
+the card had when the load happened, and `cpu_offload_gb` is capped by the RAM the environment could actually
+give, so both are recorded as the values the load used (issue #83's reading of the memory cap).
+
+Throughput decides the candidate. The fastest measured is the one the run adopts, not the biggest that fit: on
+an offloaded model a bigger batch can be slower than a smaller one, because the transfer cost grows with it. A
+candidate that failed is recorded as failed with the reason, and one failed candidate does not stop the others
+(issue #50's reading of a level the run could not make). A candidate that was never run is not called a candidate
+the tuner weighed.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+GIB = 2 ** 30
+# A card keeps headroom for activations; the same reading as the memory cap in provenance.py (issue #83).
+HEADROOM_DIVISOR = 20
+
+
+def vllm_available() -> bool:
+    """Whether the vLLM path can be built here, read from the environment the run executes in.
+
+    A package that is importable is not a package that runs on this host's driver, so this answers only whether
+    the module is present. What the import did is recorded, not what the tuner assumed.
+    """
+    return importlib.util.find_spec("vllm") is not None
+
+
+def headroom_bytes(total: int) -> int:
+    return max(total // HEADROOM_DIVISOR, 0)
+
+
+def hardware_snapshot(read: Callable[[int], tuple[int, int]] | None = None,
+                     ram: Callable[[], int] | None = None,
+                     clock: Callable[[], float] | None = None,
+                     count: Callable[[], int] | None = None) -> dict[str, Any]:
+    """What the cards have left at the moment the run asks, and what RAM the kernel can give.
+
+    `read(idx)` answers free and total for one card. Free is read per card, so a number named for card 0 is not
+    handed to card 1: a second load on the same card gets a smaller number than a card that is free (issue #83).
+    The snapshot is not a property of the machine over the run: it is the state at the instant it was read, so the
+    record carries the clock it was read on and says the number can be different at the next load.
+    """
+    import torch
+
+    clock = clock or time.monotonic
+    read = read or (lambda idx: torch.cuda.mem_get_info(idx))
+    ram = ram or available_ram_bytes
+    count = count or (lambda: torch.cuda.device_count())
+    cards = []
+    for idx in range(count()):
+        free, total = read(idx)
+        cards.append({"index": idx, "free_bytes": int(free), "total_bytes": int(total),
+                      "headroom_bytes": headroom_bytes(int(total))})
+    return {"gpus": cards, "ram_available_bytes": int(ram()), "read_at": clock(),
+            "clock": "monotonic", "device_count": len(cards)}
+
+
+def available_ram_bytes() -> int:
+    """MemAvailable from the kernel, not the total the machine has."""
+    try:
+        values = {}
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            key, _, rest = line.partition(":")
+            values[key.strip()] = int(rest.split()[0]) * 1024
+        return values.get("MemAvailable", 0)
+    except OSError:
+        return 0
+
+
+def weights_bytes(source: str | Path) -> tuple[int | None, str]:
+    """The weight size on disk, or an estimate when nothing is on disk.
+
+    A safetensors index names the size of each shard, so the sum is the size the load reads. When the model is a
+    remote id nothing is on disk, so the size is estimated from the parameter count and bf16's 2 bytes, and the
+    record says which of the two the number came from. An estimate is not a measurement: a candidate decided on it
+    is a candidate the tuner weighed against a number the environment did not confirm.
+    """
+    path = Path(source)
+    index = path / "model.safetensors.index.json"
+    if path.is_dir() and index.is_file():
+        try:
+            meta = (json_loads(index) or {}).get("metadata") or {}
+            size = meta.get("total_size")
+            if size:
+                return int(size), "measured from the shard index"
+        except (ValueError, OSError):
+            pass
+        shards = [f for f in path.glob("*.safetensors")]
+        if shards:
+            return sum(f.stat().st_size for f in shards), "measured from the files on disk"
+    single = path.suffix == ".safetensors" and path.is_file()
+    if single:
+        return path.stat().st_size, "measured from the file on disk"
+    config = path / "config.json" if path.is_dir() else None
+    if config is not None and config.is_file():
+        params = (json_loads(config) or {}).get("num_parameters") or estimate_params(json_loads(config) or {})
+        if params:
+            return int(params) * 2, "estimated from the config, not measured"
+    return None, "no size named"
+
+
+def json_loads(path: Path) -> dict | None:
+    import json
+
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (ValueError, OSError):
+        return None
+
+
+def estimate_params(config: dict) -> int | None:
+    """A parameter count from the shape the config names, when the config carries no count itself."""
+    layers = config.get("num_hidden_layers")
+    hidden = config.get("hidden_size")
+    if not layers or not hidden:
+        return None
+    vocab = config.get("vocab_size") or 0
+    per_layer = hidden * hidden * 4
+    total = int(layers) * per_layer + int(vocab) * hidden
+    return total or None
+
+
+CONCURRENCY_STEPS = (1, 2, 4, 8, 16, 32, 64, 128)
+PROMPT_ROOM = 1024
+RAM_RESERVE = 2 * GIB
+
+
+def share_for_card(card: dict, share: int) -> bool:
+    """Whether one card can hold an equal share of the weights.
+
+    vLLM's tensor split puts the same number of layers on each card, so a share is only asked of a card that can
+    hold it after the headroom. A card that cannot is not handed the same number: the split that lets cards hold
+    different amounts is the pipeline split.
+    """
+    return card_capacity(card) >= share
+
+
+def card_capacity(card: dict) -> int:
+    """What one card can be asked to hold, after the headroom for activations (issue #83)."""
+    return max(card["free_bytes"] - card["headroom_bytes"], 0)
+
+
+def split_plan(snapshot: dict[str, Any], model_bytes: int, ram_reserve_bytes: int = RAM_RESERVE) -> dict[str, Any]:
+    """Equal shares first, then a split that lets cards hold different amounts, then RAM (issue #125).
+
+    The transfer between CPU and GPU is what makes the generation slow, so the cards are asked for the weights
+    before RAM is. A tensor split is only chosen when every card it names can hold the same share; a card that
+    cannot is not handed that number, and the split that fits a smaller card is the pipeline split. Only the part
+    no card can hold is put in RAM, and the RAM a candidate asks for is capped by what the kernel could give. A
+    candidate decided on a number the environment could not give is not the same measurement as one the run read.
+    """
+    cards = snapshot["gpus"]
+    caps = [card_capacity(c) for c in cards]
+    tp = 1
+    for n in range(len(cards), 1, -1):
+        if all(cap >= model_bytes / n for cap in caps[:n]):
+            tp = n
+            break
+    pp = len(cards) if tp == 1 and len(cards) > 1 and sum(caps) > 0 else 1
+    capacity = sum(caps)
+    ram_cap = max(snapshot.get("ram_available_bytes", 0) - ram_reserve_bytes, 0)
+    offload = max(0, model_bytes - capacity)
+    return {"tensor_parallel_size": tp, "pipeline_parallel_size": pp,
+            "cards_used": [c["index"] for c in cards if card_capacity(c) > 0],
+            "cards_that_cannot_hold_the_equal_share": [c["index"] for c in cards if card_capacity(c) < model_bytes / tp],
+            "capacity_bytes": int(capacity), "offload_bytes": int(min(offload, ram_cap)),
+            "offload_capped_by_ram": offload > ram_cap, "ram_cap_bytes": int(ram_cap)}
+
+
+def vllm_candidates(snapshot: dict[str, Any], model_bytes: int | None, budget: int,
+                    size_from: str = "named by the caller", steps: tuple[int, ...] = CONCURRENCY_STEPS) -> list[dict[str, Any]]:
+    """The settings the tuner can weigh, built from what the environment has rather than from a fixed default.
+
+    The concurrency is stepped the way the batch search does it (issue #124): a candidate is a pair the run can
+    actually try, and the fastest measured is adopted rather than the biggest that fit. `max_num_seqs` is vLLM's
+    concurrency; it is not the HF generation batch size, so the two are named apart on the record.
+    """
+    if model_bytes is None or not snapshot.get("gpus"):
+        return []
+    plan = split_plan(snapshot, model_bytes)
+    out = []
+    for step in steps:
+        utilization = round(min(0.95, 0.80 + (max(plan["capacity_bytes"] - model_bytes, 0) / model_bytes) * 0.15), 2)
+        out.append({**plan, "max_num_seqs": step,
+                    "max_num_batched_tokens": step * (budget + PROMPT_ROOM),
+                    "max_model_len": budget + PROMPT_ROOM,
+                    "gpu_memory_utilization": utilization,
+                    "cpu_offload_gb": round(plan["offload_bytes"] / GIB, 2),
+                    "weight_size": int(model_bytes), "weight_size_from": size_from})
+    return out
+
+
+def tune(candidates: list[dict[str, Any]], build: Callable[[dict], Any],
+         measure: Callable[[Any, dict], tuple[int, int]], warmup: int = 1,
+         clock: Callable[[], float] = time.monotonic) -> dict[str, Any]:
+    """Run each candidate once with a warmup, then keep the fastest measured (issue #125).
+
+    `measure` answers (tokens, seconds) for one trial, so tokens/s is a rate the run measured, not a rate it
+    estimated from a size. The warmup is not counted in the rate: a first call pays the compile and the cache, and
+    a rate that reads it would name a measurement the run did not make. A candidate that fails is recorded as
+    failed with the reason and the others still run.
+    """
+    trials = []
+    for settings in candidates:
+        trial = dict(settings)
+        trial["settings"] = dict(settings)  # the candidate as it was weighed, before the trial's own numbers
+        try:
+            engine = build(settings)
+            for _ in range(max(warmup, 0)):
+                measure(engine, settings)
+            tokens, seconds = measure(engine, settings)
+            trial["status"] = "measured"
+            trial["tokens"] = int(tokens)
+            trial["seconds"] = float(seconds)
+            trial["tokens_per_s"] = round(tokens / seconds, 3) if seconds else None
+            trial["warmup_trials"] = int(max(warmup, 0))
+        except Exception as exc:  # noqa: BLE001 - a candidate the environment could not make, recorded as failed
+            trial["status"] = "failed"
+            trial["reason"] = f"{type(exc).__name__}: {exc}"
+        trials.append(trial)
+    measured = [t for t in trials if t["status"] == "measured" and t["tokens_per_s"]]
+    chosen = max(measured, key=lambda t: t["tokens_per_s"]) if measured else None
+    return {
+        "trials": trials,
+        "chosen": chosen,
+        "chosen_from": "the fastest measured trial" if chosen else None,
+        "candidates_weighed": len(candidates),
+        "candidates_measured": len(measured),
+        "candidates_failed": len([t for t in trials if t["status"] == "failed"]),
+        "candidates_without_a_rate": len(trials) - len(measured) - len([t for t in trials if t["status"] == "failed"]),
+        "note": "the fastest measured is adopted, not the biggest that fit (issue #125)",
+    }
+
+
+def decide_backend(requested: str, model: str, budget: int,
+                   build_engine: Callable[[dict], Any],
+                   measure: Callable[[Any, dict], tuple[int, int]],
+                   snapshot: dict[str, Any] | None = None,
+                   size: int | None = None, size_from: str | None = None,
+                   trials_limit: int = 6, warmup: int = 1) -> dict[str, Any]:
+    """The backend this call reads through, and what the tuner weighed to pick it (issue #125).
+
+    `auto` is a request to measure, not a name for a backend: the run builds each candidate, reads throughput on
+    it, and adopts the fastest measured. A host where vLLM cannot be imported is recorded as a fallback to the HF
+    path with the reason, because the number the reader sees was produced by the path that ran, not by the path
+    the flag named. A run that asked for `auto` and measured nothing cannot call a candidate its choice.
+
+    `build_engine` and `measure` are the two things the environment has to answer. The tuner does not know a
+    model's shape on its own, so the size it decided from is named on the record.
+    """
+    snap = snapshot or hardware_snapshot()
+    if requested == "hf":
+        return {"requested": "hf", "backend": "hf", "read_from": "the flag named hf",
+                "hardware_named": hardware_block(snap), "trials": [], "chosen": None,
+                "tuning_status": "not run, the flag named the backend"}
+    if not vllm_available():
+        return {"requested": requested, "backend": "hf", "read_from": "the fallback that ran",
+                "fallback_reason": "vllm is not importable in this environment",
+                "hardware_named": hardware_block(snap), "trials": [], "chosen": None,
+                "tuning_status": "no candidate could be built"}
+    size, size_from = (size, size_from) if size is not None else weights_bytes(model)
+    candidates = vllm_candidates(snap, size, budget, size_from)[:max(trials_limit, 0)]
+    if not candidates:
+        return {"requested": requested, "backend": "hf", "read_from": "the fallback that ran",
+                "fallback_reason": f"no candidate could be built from a model size named {size_from}",
+                "hardware_named": hardware_block(snap), "trials": [], "chosen": None,
+                "weight_size": size, "weight_size_from": size_from,
+                "tuning_status": "no candidate"}
+    decision = tune(candidates, build_engine, measure, warmup=warmup)
+    decision["requested"] = requested
+    decision["weight_size"] = size
+    decision["weight_size_from"] = size_from
+    decision["hardware_named"] = hardware_block(snap)
+    decision["read_from"] = "the tuner's measured trials" if decision["chosen"] else None
+    if not decision["chosen"]:
+        decision["backend"] = "hf"
+        decision["fallback_reason"] = ("every candidate failed, so the HF path is what the run read with"
+                                       if decision["candidates_failed"] == decision["candidates_weighed"] else
+                                       "no candidate produced a rate")
+        decision["tuning_status"] = "measured, nothing adopted"
+    else:
+        decision["backend"] = "vllm"
+        decision["tuning_status"] = "measured"
+    return decision
+
+
+def build_vllm_engine(settings: dict[str, Any], model: str):
+    """Build one vLLM engine from the settings a candidate named (issue #125).
+
+    The dtype is bf16 on both paths and no quantization is passed, so an engine built here reads the same weights
+    the HF path reads. The settings are the values the load used, not a request the environment answered
+    differently: `gpu_memory_utilization` is a fraction of what the card had at that moment.
+    """
+    from vllm import LLM  # lazy: a host without vLLM still runs the HF path
+
+    return LLM(model=model, dtype="bfloat16",
+               tensor_parallel_size=settings.get("tensor_parallel_size", 1),
+               pipeline_parallel_size=settings.get("pipeline_parallel_size", 1),
+               cpu_offload_gb=settings.get("cpu_offload_gb", 0),
+               gpu_memory_utilization=settings.get("gpu_memory_utilization", 0.9),
+               max_model_len=settings.get("max_model_len"),
+               max_num_seqs=settings.get("max_num_seqs", 8),
+               max_num_batched_tokens=settings.get("max_num_batched_tokens"))
+
+
+def model_args_for(settings: dict[str, Any], model: str) -> str:
+    """The `model_args` string lm-eval reads for the vLLM backend (issue #125).
+
+    lm-eval takes `--model vllm` with these settings as one comma-separated string, so the candidate the tuner
+    adopted has to be written the same way the record names it. A setting the run did not adopt is not put in the
+    string, because the string is what the harness actually loaded with.
+    """
+    parts = [f"pretrained={model}", "dtype=bfloat16"]
+    for key in ("tensor_parallel_size", "pipeline_parallel_size", "cpu_offload_gb",
+                "gpu_memory_utilization", "max_model_len", "max_num_seqs", "max_num_batched_tokens"):
+        value = settings.get(key)
+        if value is not None:
+            parts.append(f"{key}={value}")
+    return ",".join(parts)
+
+
+def measure_throughput(engine: Any, prompts: list[str], budget: int,
+                       sampling: Any | None = None,
+                       clock: Callable[[], float] = time.monotonic) -> tuple[int, int]:
+    """Tokens the engine answered and the seconds the trial took (issue #125).
+
+    The rate is read on the prompts the trial generated, so the record names the count it was measured on: a rate
+    on a sample is not the throughput of the set. A trial that generated nothing has no rate.
+    """
+    if sampling is None:
+        from vllm import SamplingParams
+
+        sampling = SamplingParams(temperature=0.0, max_tokens=budget)
+
+    start = clock()
+    outs = engine.generate(prompts, sampling)
+    seconds = clock() - start
+    tokens = sum(len(out.outputs[0].token_ids or []) for out in outs)
+    return tokens, seconds
+
+
+def tune_sample(prompts: list[str], n: int, seed: int = 0) -> list[str]:
+    """The prompts a tuning trial is read on, named as a sample (issue #125).
+
+    The tuning sample is not the set a rate is decided on. It is the set the throughput was measured on, and the
+    record says which of the two it was, so a candidate chosen on a sample is not read as a measurement of the
+    whole set (issue #65's reading of a reference on a sample).
+    """
+    import random
+
+    pool = list(prompts)
+    if not pool:
+        return []
+    return random.Random(seed).sample(pool, min(n, len(pool)))
+
+
+def derive_settings(requested: str, model: str, budget: int,
+                    snapshot: dict[str, Any] | None = None,
+                    size: int | None = None, size_from: str | None = None) -> dict[str, Any]:
+    """The settings a path the run cannot measure is handed (issue #125).
+
+    A throughput trial is what makes `auto` a measurement. On the lm-eval path the harness loads the model itself,
+    so a run that measured a candidate here would have to load it twice, and the rate it printed would come from a
+    load the harness did not make. The settings are named as numbers the environment answered, and the record says
+    no throughput was measured on them instead of calling a derived value a measurement.
+    """
+    snap = snapshot or hardware_snapshot()
+    size, size_from = (size, size_from) if size is not None else weights_bytes(model)
+    candidates = vllm_candidates(snap, size, budget, size_from)
+    chosen = candidates[0] if candidates else None
+    backend_name = "vllm" if chosen and requested in ("vllm", "auto") and vllm_available() else "hf"
+    return {"requested": requested, "backend": backend_name, "chosen": chosen,
+            "read_from": "the environment numbers, not a measured rate",
+            "tuning_status": "not measured: the harness loads the model itself",
+            "weight_size": size, "weight_size_from": size_from,
+            "hardware_named": hardware_block(snap), "trials": [],
+            "candidates_weighed": len(candidates), "candidates_measured": 0,
+            "candidates_failed": 0, "candidates_without_a_rate": 0,
+            "fallback_reason": None if backend_name == "vllm" or requested == "hf" else
+            ("vllm is not importable in this environment" if not vllm_available() else
+             f"no candidate could be built from a model size named {size_from}")}
+
+
+def hardware_block(snap: dict[str, Any]) -> dict[str, Any]:
+    """The environment numbers the candidates were decided from, named as they were read."""
+    return {"clock": snap.get("clock"), "read_at": snap.get("read_at"),
+            "gpus": [{"index": c["index"], "free_bytes": c["free_bytes"], "total_bytes": c["total_bytes"],
+                      "headroom_bytes": c["headroom_bytes"]} for c in snap.get("gpus", [])],
+            "ram_available_bytes": snap.get("ram_available_bytes")}
+
+
+def backend_record(decision: dict[str, Any]) -> dict[str, Any]:
+    """The block a run writes for what it read the generation through (issue #125).
+
+    `model_backend` and `model_loading` are the names the noise record compares, so a run that read through vLLM
+    and a run that read through HF on the same checkpoint are not one measurement read twice. A fallback is
+    written as a fallback with the reason, not as the backend the run chose: the record has to say which reading
+    produced the number. The hardware numbers are written as the snapshot read them, because a candidate was
+    decided on the state at that instant and the next load can see a different number.
+    """
+    chosen = (decision.get("chosen") or {}).get("settings") or {}
+    loading = {key: value for key, value in sorted(chosen.items())
+               if key in ("tensor_parallel_size", "pipeline_parallel_size", "cpu_offload_gb",
+                          "gpu_memory_utilization", "max_model_len", "max_num_seqs",
+                          "max_num_batched_tokens")} or None
+    return {
+        "model_backend": decision.get("backend"),
+        "model_loading": loading,
+        "requested": decision.get("requested"),
+        "read_from": decision.get("read_from"),
+        "fallback_reason": decision.get("fallback_reason"),
+        "tuning_status": decision.get("tuning_status"),
+        "trials": decision.get("trials"),
+        "weight_size": decision.get("weight_size"),
+        "weight_size_from": decision.get("weight_size_from"),
+        "hardware_named": hardware_block(decision.get("hardware_named") or {}),
+        "concurrency_named_as": "max_num_seqs is vLLM's concurrency; it is not the HF generation batch size "
+                                "(issue #124 reads that on the HF path)",
+    }
+
+
+VLLM_NEEDED = ("config.json", "tokenizer_config.json", "tokenizer.json")
+
+
+def vllm_readable(artifact: str | Path) -> dict[str, Any]:
+    """Whether a directory the export wrote is one vLLM can read (issue #125).
+
+    vLLM reads a HF-format directory: the config, the tokenizer files and the weight shards. A run dir that carries
+    only the direction, or an artifact whose weights sit in a format vLLM does not read, is named as the file that
+    is missing instead of failing inside a loader. An edited arm is read through the same backend as the base, so
+    a backend that cannot open the artifact is a condition of the comparison, not a detail of the run.
+    """
+    path = Path(artifact)
+    present = sorted(f.name for f in path.iterdir()) if path.is_dir() else []
+    missing = [name for name in VLLM_NEEDED if name not in present]
+    shards = [name for name in present if name.endswith(".safetensors")]
+    index = path / "model.safetensors.index.json"
+    named = set()
+    if index.is_file():
+        named = {str(v).split("/")[-1] for v in (json_loads(index) or {}).values() if str(v).endswith(".safetensors")}
+    weights = [n for n in present if n.endswith(".safetensors") and (n in named or n.startswith("model"))]
+    if not weights:
+        missing.append("a weight shard, not a direction file")
+    return {"artifact": str(path), "files": present, "missing": missing,
+            "status": "readable" if not missing else "not readable",
+            "weights_format": "safetensors" if shards else "none named"}
+
+
+def cross_backend_guard(record: dict[str, Any], run: dict[str, Any]) -> list[str]:
+    """What a record and a run disagree on when the generation was read through different backends (issue #125).
+
+    The condition fields already carry `model_backend` and `model_loading`, so a comparison across backends is not
+    read as one measurement. What is added here is the reading that names the difference itself: a rate read
+    through vLLM and a rate read through HF on the same text can still be printed side by side in a table, and a
+    table that does so has to say which backend produced which number. A field one side names and the other does
+    not is not called a match.
+    """
+    parts = []
+    for field in ("model_backend", "model_loading"):
+        recorded, running = record.get(field), run.get(field)
+        if recorded is None and running is None:
+            continue
+        if recorded is None or running is None:
+            parts.append(f"{field} is named by one side only, so the backend cannot be attributed")
+        elif recorded != running:
+            parts.append(f"{field} ({recorded} against {running})")
+    return parts
+
+
+def backend_difference(hf_labels: list[str | None], vllm_labels: list[str | None],
+                       hf_rate: float | None, vllm_rate: float | None, model: str) -> dict[str, Any]:
+    """The difference between the two backends on the same text, recorded as a reading of one measurement.
+
+    The same generations are read twice, once through each backend, so the difference is attributable to the
+    backend alone. An item one side could not label is not counted as agreement: the number is written on the
+    items both sides labelled, and the record names that count. Nothing was measured when the two sides share no
+    labelled item, so the record says so instead of printing a rate.
+    """
+    pairs = [(a, b) for a, b in zip(hf_labels, vllm_labels) if a is not None and b is not None]
+    agree = sum(1 for a, b in pairs if a == b)
+    return {
+        "model": model,
+        "items_both_labelled": len(pairs),
+        "agreement_share": round(agree / len(pairs), 6) if pairs else None,
+        "disagreements": len(pairs) - agree,
+        "hf_rate": hf_rate,
+        "vllm_rate": vllm_rate,
+        "movement_pp": round((vllm_rate - hf_rate) * 100, 4) if hf_rate is not None and vllm_rate is not None else None,
+        "read_on": "the same text read through both backends",
+        "note": "a difference on a sample names the sample; it is not the rate of the set (issue #65)",
+    }

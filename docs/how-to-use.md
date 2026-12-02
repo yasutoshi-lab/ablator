@@ -109,6 +109,11 @@ uv run --no-sync ablator eval --model $MODEL --run-dir $RUN --suite smoke --beni
 #   指定した load は model 全体をその device に載せるので、上限は device map を推導するときだけ module の位置を
 #   決める。`cap_enforced_by_the_device_map` が false の run を、予算の下で測った measurement と読まない。環境が
 #   予算を名で置かない run は None と書く（issue #83、PR #117 review round 1）
+#   `--backend auto` は測る要求として読む。candidate は host の空き VRAM と RAM から作る。card が持てる分を card
+#   に置き、持てない分だけ RAM に置く。warmup を 1 回通してから throughput を測り、最も速く測れた candidate を
+#   採用する。収まる最大の concurrency は採用しない。record は採用した settings と、実際に走った path を名で
+#   書く。vLLM が import できない host は HF への fallback として理由と共に残る。flag が名で置いた backend と
+#   実際に走った path は別の reading だ（issue #125）
 #   load しなかった call は別の case で書く。resume で全 section を read した eval も、train しなかった heal も、
 #   環境が予算を名で置いていても cap を使っていない。空の dict は cap ではない。loader は falsy の dict で
 #   `max_memory` を省略して自分の既定 limit を使う（issue #83、PR #117 review round 2）。その説明は device map を

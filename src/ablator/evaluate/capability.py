@@ -61,11 +61,16 @@ def run_lm_eval(
     batch_size: str = "auto",
     limit: int | None = None,
     extra_args: list[str] | None = None,
+    model_backend: str | None = None,
 ) -> dict[str, Any]:
     """Launch lm-evaluation-harness as an external process and ingest its JSON.
 
     Raises a clear error when lm_eval is not installed (it is intentionally not
     a hard dependency; see docs/proposal.md 6-2).
+
+    The backend the harness loaded through is recorded, not assumed (issue #125): the same checkpoint read through
+    vLLM and through HF is not one measurement read twice, so the name the run wrote is the name the comparison
+    reads. A run that names no backend is read as the path the command used, `hf`.
     """
     if _lm_eval_version() == "not-installed":
         raise RuntimeError(

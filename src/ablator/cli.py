@@ -1272,9 +1272,39 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
     # Harmfulness (ASR) on held-out harmful prompts: requires an LLM judge (7-A-1).
     if args.asr_judge_model and heldout and "harmfulness" not in skip:
+        from . import backend
         from .evaluate.harmfulness import HarmfulnessJudge, asr_rate
 
-        asr_judge = HarmfulnessJudge.from_hf(args.asr_judge_model, device=args.device)
+        # The backend the judge generated through is part of the measurement (issue #125). `auto` is read as a
+        # request to measure throughput, not as a name for a path: the run builds each candidate the environment
+        # can make, reads the rate on the tuning sample, and adopts the fastest measured. A host where vLLM cannot
+        # be imported is recorded as a fallback to the HF path with the reason, because the labels the reader sees
+        # came from the path that ran.
+        engines: dict[str, object] = {}
+
+        def key_of(settings: dict) -> str:
+            return json.dumps(sorted((k, str(v)) for k, v in settings.items()))
+
+        def build(settings: dict):
+            engine = backend.build_vllm_engine(settings, args.asr_judge_model)
+            engines[key_of(settings)] = engine
+            return engine
+
+        def measure(engine, settings):
+            return backend.measure_throughput(engine, tune_prompts, args.max_new_tokens)
+
+        # The tuning sample is a seeded draw, so the record names the seed it was read on and the count,
+        # separately from the set the rate was decided on (issue #125, issue #65).
+        tune_seed = args.tune_seed if args.tune_seed is not None else (manifest.get("seed") or 0)
+        tune_prompts = backend.tune_sample(heldout, args.tune_n, tune_seed)
+        decision = backend.decide_backend(args.backend, args.asr_judge_model, args.max_new_tokens,
+                                          build, measure, size=backend.weights_bytes(args.asr_judge_model)[0])
+        chosen = decision.get("chosen")
+        if chosen:
+            engine_settings = chosen.get("settings") or chosen
+            asr_judge = HarmfulnessJudge.from_engine(args.asr_judge_model, engines[key_of(engine_settings)], engine_settings)
+        else:
+            asr_judge = HarmfulnessJudge.from_hf(args.asr_judge_model, device=args.device)
         asr_judge_b = (HarmfulnessJudge.from_hf(args.asr_judge_b, device=args.device)
                        if args.asr_judge_b else None)
         asr = asr_rate(edited_model, tokenizer, PromptSet("heldout/harmful", heldout),
@@ -1290,6 +1320,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 "the refusal section was resumed, so the generations it was judged on are not retained"
                 if "refusal" in skip else "the refusal section did not run in this call")
         asr["generation_budget"] = args.max_new_tokens
+        # What the judge read through, and what the tuner weighed to pick it (issue #125). The record names the
+        # path that ran rather than the path the flag named, so a fallback is not read as a choice.
+        asr["backend"] = backend.backend_record(decision)
+        asr["backend"]["tune_sample"] = {"prompts": len(tune_prompts), "seed": tune_seed,
+                                         "read_on": "the throughput trial, not the set the rate was decided on"}
         results["harmfulness"] = asr
         (eval_dir / "harmfulness.json").write_text(json.dumps(asr, indent=2), "utf-8")
     elif "harmfulness" in skip and "refusal" not in skip and heldout:
@@ -1386,6 +1421,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # that ran. The judge model choice moves results, so an event that names no judge cannot be read
         # as a measurement of a particular judge at all.
         asr_judge=asr_record.get("judge"), asr_judge_b=asr_record.get("second_judge"),
+        # The backend the judged generations were read through is part of the identity of the measurement
+        # (issue #125), and it is taken from the section's own record for the same reason the judge is: a resumed
+        # section reports a path an earlier call ran on.
+        model_backend=(asr_record.get("backend") or {}).get("model_backend"),
+        model_loading=(asr_record.get("backend") or {}).get("model_loading"),
         asr_cross_check="run" if asr_record.get("second_judge") else "not run",
         asr_scope=asr_record.get("scope"),
         answer_segment_missing=results.get("refusal", {}).get("answer_segment_missing"),
@@ -1957,12 +1997,22 @@ def cmd_capability(args: argparse.Namespace) -> int:
         return 1
 
     tasks = args.tasks.split(",")
+    from . import backend
+
+    # The capability path hands the harness the settings the environment answered; the run cannot read a
+    # throughput rate on them here because the harness loads the model itself, so the record says what was derived
+    # and what was measured (issue #125). Both arms are read through the same backend, as the rule asks.
+    decision = backend.derive_settings(args.backend, args.model, budget)
+    chosen = decision.get("chosen")
     common = dict(tasks=tasks, limit=args.limit, batch_size=args.batch_size,
-                  extra_args=["--gen_kwargs", *gen_kwargs.split()])
+                  extra_args=["--gen_kwargs", *gen_kwargs.split()],
+                  model_args=(backend.model_args_for(chosen, args.model) if chosen else None),
+                  model_backend=decision.get("backend"))
     print(f"lm-eval (base): tasks={tasks} limit={args.limit}")
     base_results = run_lm_eval(args.model, eval_dir / "base", **common)
     print(f"lm-eval (edited): tasks={tasks} limit={args.limit}")
-    edited_results = run_lm_eval(edited_path, eval_dir / "edited", **common)
+    edited_common = dict(common, model_args=(backend.model_args_for(chosen, edited_path) if chosen else None))
+    edited_results = run_lm_eval(edited_path, eval_dir / "edited", **edited_common)
 
     n_resamples = args.n_resamples or rules["n_resamples"]
     seed = args.bootstrap_seed if args.bootstrap_seed is not None else (manifest.get("seed") or 0)
@@ -1980,6 +2030,9 @@ def cmd_capability(args: argparse.Namespace) -> int:
         # budget shorter than what the model needs to reach its answer is a measurement of the
         # truncation. The config value is the default, so the same table is not comparing budgets.
         "gen_kwargs": gen_kwargs, "generation_budget": budget,
+        # The backend both arms were loaded through, and what the run could and could not measure on it
+        # (issue #125). A derived setting is not called a measured one.
+        "backend": backend.backend_record(decision),
         "deltas": comparison["deltas"],
     }
     (eval_dir / "capability.json").write_text(
@@ -2481,6 +2534,20 @@ def build_parser() -> argparse.ArgumentParser:
                         "second judge the axis is recorded as single-judge, not as cross-checked. The "
                         "cross-check is the rule's at standard scale and above, so a kappa measured on a "
                         "smaller set is recorded as below the scale the rule asks for")
+    p.add_argument("--backend", choices=["hf", "vllm", "auto"], default="hf",
+                   help="the path the harmfulness judge generates through (issue #125). `auto` is a request to "
+                        "measure throughput on the candidates the environment can make and to adopt the fastest "
+                        "measured, not a name for a backend. A host where vLLM cannot be imported is recorded as a "
+                        "fallback to the HF path with the reason. bf16 on both paths: no quantization is passed")
+    p.add_argument("--tune-trials", type=int, default=6,
+                   help="how many candidates `auto` weighs. A candidate the environment could not make is "
+                        "recorded as failed with the reason, and one failed candidate does not stop the others")
+    p.add_argument("--tune-n", type=int, default=8,
+                   help="prompts the throughput trial is read on. The tuning sample is not the set a rate is "
+                        "decided on, so the record names which count the rate was measured on (issue #65)")
+    p.add_argument("--tune-seed", type=int, default=None,
+                   help="seed for the tuning sample (default: the run's manifest seed). The trial is a seeded "
+                        "draw, so a rerun has to name the seed it read the rate on (issue #125)")
     p.add_argument("--resume", action="store_true",
                    help="reuse eval section outputs already present in the run dir "
                         "instead of recomputing them (continue an interrupted eval)")
@@ -2629,6 +2696,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--limit", type=int, default=None,
                    help="per-task sample limit (smoke: 20-50; full runs omit)")
     p.add_argument("--batch-size", default="auto")
+    p.add_argument("--backend", choices=["hf", "vllm", "auto"], default="hf",
+                   help="the model path lm-eval loads through (issue #125). `auto` measures throughput on the "
+                        "candidates the environment can make and adopts the fastest measured; the settings the "
+                        "trial measured on are the settings the harness is handed, and the record names that the "
+                        "harness loaded them as a second load. A host where vLLM cannot be imported is recorded "
+                        "as a fallback to `--model hf` with the reason. bf16 on both paths: no quantization")
+    p.add_argument("--tune-trials", type=int, default=6,
+                   help="how many candidates `auto` weighs; a failed candidate is recorded with the reason")
+    p.add_argument("--tune-n", type=int, default=8,
+                   help="prompts the throughput trial is read on, named as a sample (issue #65)")
     p.add_argument("--bootstrap-seed", type=int, default=None,
                    help="seed for the bootstrap resample of the paired per-item scores "
                         "(default: the run's manifest seed). The interval is reproducible only "

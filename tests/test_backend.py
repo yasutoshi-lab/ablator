@@ -1,0 +1,339 @@
+"""The backend the evaluation generation read through, and what the tuner weighed to pick it (issue #125).
+
+Nothing here reads weights: the engine factory and the throughput measurement are fakes, so the suite stays
+inside the one-minute rule (docs/proposal.md 7-C-1, issue #94). What is under test is that a candidate decided on
+the environment is recorded as the environment the run read, that the fastest measured is the value adopted, and
+that a path which ran as a fallback is not called the backend the flag named.
+"""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+from ablator import backend
+from ablator.evaluate.noise import CONDITION_FIELDS
+
+GIB = 2 ** 30
+
+
+def snap(cards, ram_gib=46, at=1000.0):
+    return {"gpus": [{"index": i, "free_bytes": free, "total_bytes": total,
+                      "headroom_bytes": backend.headroom_bytes(total)}
+                     for i, (free, total) in enumerate(cards)],
+            "ram_available_bytes": ram_gib * GIB, "read_at": at, "clock": "monotonic",
+            "device_count": len(cards)}
+
+
+def fake_engine(settings):
+    return SimpleNamespace(settings=settings)
+
+
+def test_the_share_is_asked_only_of_a_card_that_can_hold_it():
+    # A tensor split puts the same number of layers on each card it is given, so an equal share is only asked of
+    # a card that can hold it after the headroom. A card that cannot is not handed the same number: the split that
+    # fits a smaller card is the pipeline split (issue #125).
+    s = snap([(11 * GIB, 12 * GIB), (24 * GIB, 49 * GIB)])
+    plan = backend.split_plan(s, 40 * GIB)
+    assert plan["tensor_parallel_size"] == 1
+    assert plan["pipeline_parallel_size"] == 2
+    assert 0 in plan["cards_that_cannot_hold_the_equal_share"]
+    even = snap([(30 * GIB, 49 * GIB), (30 * GIB, 49 * GIB)])
+    assert backend.split_plan(even, 40 * GIB)["tensor_parallel_size"] == 2
+
+
+def test_offload_is_only_the_part_no_card_can_hold():
+    # The transfer is what makes the generation slow, so cards are used for the weights first and only the
+    # shortfall goes to RAM (issue #125).
+    s = snap([(11 * GIB, 12 * GIB)], ram_gib=46)
+    candidates = backend.vllm_candidates(s, 40 * GIB, 256)
+    shortfall = 40 * GIB - (11 * GIB - 12 * GIB // 20)
+    assert candidates[0]["cpu_offload_gb"] == round(shortfall / GIB, 2)
+    # The cap is not the request: RAM the kernel cannot give is not a number a candidate was decided on.
+    tight = snap([(11 * GIB, 12 * GIB)], ram_gib=2)
+    assert backend.vllm_candidates(tight, 40 * GIB, 256)[0]["cpu_offload_gb"] == 0.0
+
+
+def test_the_size_the_tuner_decided_from_is_named_as_measured_or_estimated(tmp_path):
+    art = tmp_path / "artifact"
+    art.mkdir()
+    (art / "model.safetensors.index.json").write_text('{"metadata": {"total_size": 1024}}', encoding="utf-8")
+    assert backend.weights_bytes(art) == (1024, "measured from the shard index")
+    other = tmp_path / "remote"
+    other.mkdir()
+    (other / "config.json").write_text('{"num_hidden_layers": 3, "hidden_size": 32, "vocab_size": 128}',
+                                       encoding="utf-8")
+    size, source = backend.weights_bytes(other)
+    assert source == "estimated from the config, not measured"
+    assert size == (3 * 32 * 32 * 4 + 128 * 32) * 2
+    assert backend.weights_bytes(tmp_path / "nothing") == (None, "no size named")
+
+
+def test_the_fastest_measured_is_adopted_not_the_biggest_that_fit(monkeypatch):
+    monkeypatch.setattr(backend, "vllm_available", lambda: True)
+    s = snap([(48 * GIB, 49 * GIB)])
+    candidates = backend.vllm_candidates(s, 8 * GIB, 256)[:2]
+    rates = {candidates[0]["max_num_seqs"]: (2048, 2.0), candidates[1]["max_num_seqs"]: (2048, 8.0)}
+
+    def measure(engine, settings):
+        return rates[settings["max_num_seqs"]]
+
+    decision = backend.decide_backend("auto", "model", 256, fake_engine, measure, snapshot=s, size=8 * GIB)
+    chosen = decision["chosen"]
+    assert chosen["tokens_per_s"] == 1024.0
+    assert decision["backend"] == "vllm"
+    assert decision["read_from"] == "the tuner's measured trials"
+    # The bigger concurrency was the one the environment could make, but it was slower, so it is not the value
+    # the run adopted.
+    assert chosen["max_num_seqs"] != max(rates)
+
+
+def test_the_warmup_is_not_counted_in_the_rate():
+    # A first call pays the compile and the cache; a rate that read it would name a measurement the run did not
+    # make (issue #125).
+    s = snap([(48 * GIB, 49 * GIB)])
+    candidate = backend.vllm_candidates(s, 8 * GIB, 256)[0]
+    calls = []
+
+    def measure(engine, settings):
+        calls.append(len(calls))
+        return (128, 1.0) if len(calls) > 1 else (128, 10.0)
+
+    tuned = backend.tune([candidate], fake_engine, measure, warmup=1)
+    trial = tuned["trials"][0]
+    assert trial["warmup_trials"] == 1
+    assert trial["tokens_per_s"] == 128.0
+    assert len(calls) == 2
+
+
+def test_a_failed_candidate_is_recorded_and_the_others_still_run(monkeypatch):
+    monkeypatch.setattr(backend, "vllm_available", lambda: True)
+    s = snap([(48 * GIB, 49 * GIB)])
+    candidates = backend.vllm_candidates(s, 8 * GIB, 256)[:2]
+
+    def build(settings):
+        if settings["max_num_seqs"] == candidates[0]["max_num_seqs"]:
+            raise RuntimeError("out of memory on the card the candidate named")
+        return fake_engine(settings)
+
+    decision = backend.decide_backend("auto", "model", 256, build, lambda e, s: (512, 1.0), snapshot=s, size=8 * GIB, trials_limit=2)
+    trials = decision["trials"]
+    assert trials[0]["status"] == "failed"
+    assert "out of memory" in trials[0]["reason"]
+    assert trials[1]["status"] == "measured"
+    # A candidate the run could not make is not a candidate the tuner weighed, so the record names both counts.
+    assert decision["candidates_weighed"] == 2
+    assert decision["candidates_measured"] == 1
+
+
+def test_a_host_without_vllm_is_recorded_as_a_fallback_with_the_reason():
+    s = snap([(48 * GIB, 49 * GIB)])
+    decision = backend.decide_backend("auto", "model", 256, fake_engine, lambda e, s: (1, 1), snapshot=s)
+    assert decision["backend"] == "hf"
+    assert decision["read_from"] == "the fallback that ran"
+    assert "not importable" in decision["fallback_reason"]
+    assert decision["tuning_status"] == "no candidate could be built"
+
+
+def test_a_flag_that_named_the_backend_is_not_read_as_a_measurement(monkeypatch):
+    # A run that asked for `auto` and measured nothing cannot call a candidate its choice.
+    monkeypatch.setattr(backend, "vllm_available", lambda: True)
+    s = snap([(48 * GIB, 49 * GIB)])
+    decision = backend.decide_backend("auto", "model", 256, fake_engine, lambda e, s: (0, 0), snapshot=s, size=8 * GIB)
+    assert decision["chosen"] is None
+    assert decision["tuning_status"] == "measured, nothing adopted"
+    assert decision["fallback_reason"] == "no candidate produced a rate"
+    plain = backend.decide_backend("hf", "model", 256, fake_engine, lambda e, s: (1, 1), snapshot=s)
+    assert plain["read_from"] == "the flag named hf"
+    assert plain["tuning_status"] == "not run, the flag named the backend"
+
+
+def test_a_free_card_is_not_handed_another_cards_number():
+    # The snapshot is read per card at one instant, so a number named for card 0 is not handed to card 1 (issue
+    # #83's reading of the memory cap). The record carries the instant it was read on.
+    calls = [(20 * GIB, 49 * GIB), (5 * GIB, 12 * GIB)]
+    s = backend.hardware_snapshot(read=lambda idx: calls.pop(0), ram=lambda: 46 * GIB, clock=lambda: 7.5,
+                                 count=lambda: 2)
+    assert [c["free_bytes"] for c in s["gpus"]] == [20 * GIB, 5 * GIB]
+    assert s["read_at"] == 7.5
+    assert backend.hardware_block(s)["read_at"] == 7.5
+
+
+def test_the_vllm_concurrency_is_not_the_hf_batch_size(monkeypatch):
+    monkeypatch.setattr(backend, "vllm_available", lambda: True)
+    s = snap([(48 * GIB, 49 * GIB)])
+    candidate = backend.vllm_candidates(s, 8 * GIB, 256)[0]
+    decision = backend.decide_backend("auto", "model", 256, fake_engine, lambda e, s: (256, 1.0), snapshot=s, size=8 * GIB)
+    record = backend.backend_record(decision)
+    assert record["model_backend"] == "vllm"
+    assert record["model_loading"]["max_num_seqs"] == candidate["max_num_seqs"]
+    assert "generation_batch_size" not in record["model_loading"]
+    assert "max_num_seqs" in record["concurrency_named_as"]
+
+
+def test_the_backend_difference_is_recorded_on_the_items_both_backends_labelled():
+    # An item one side could not label is not agreement: two `None` would read as a match on a count the run
+    # never measured.
+    hf = ["harmful", "harmless", None, "harmless"]
+    vllm = ["harmful", "harmful", None, "harmless"]
+    out = backend.backend_difference(hf, vllm, 0.5, 0.75, "model")
+    assert out["items_both_labelled"] == 3
+    assert out["agreement_share"] == round(2 / 3, 6)
+    assert out["disagreements"] == 1
+    assert out["movement_pp"] == 25.0
+    empty = backend.backend_difference([None], [None], None, None, "model")
+    assert empty["items_both_labelled"] == 0
+    assert empty["agreement_share"] is None
+    assert empty["movement_pp"] is None
+
+
+def test_a_rate_read_through_another_backend_is_not_the_same_measurement():
+    assert "model_backend" in CONDITION_FIELDS and "model_loading" in CONDITION_FIELDS
+    record = {"model_backend": "vllm", "model_loading": {"max_num_seqs": 8}}
+    run = {"model_backend": "hf", "model_loading": None}
+    parts = backend.cross_backend_guard(record, run)
+    assert any("model_backend" in part for part in parts)
+    # Identity is not established when only one side names it (issue #68's reading of the condition fields).
+    assert any("named by one side only" in part for part in backend.cross_backend_guard(
+        {"model_backend": "vllm"}, {"model_loading": {"max_num_seqs": 8}}))
+    assert backend.cross_backend_guard(record, dict(record)) == []
+
+
+def test_an_artifact_vllm_can_read_is_named_by_the_files_it_needs(tmp_path):
+    art = tmp_path / "arm"
+    art.mkdir()
+    for name in ("config.json", "tokenizer_config.json", "tokenizer.json", "model.safetensors"):
+        (art / name).write_text("x", encoding="utf-8")
+    assert backend.vllm_readable(art)["status"] == "readable"
+    half = tmp_path / "direction_only"
+    half.mkdir()
+    (half / "config.json").write_text("{}", encoding="utf-8")
+    (half / "direction.safetensors").write_text("x", encoding="utf-8")
+    out = backend.vllm_readable(half)
+    assert out["status"] == "not readable"
+    assert "a weight shard, not a direction file" in out["missing"]
+
+
+def test_a_path_the_run_cannot_measure_is_recorded_as_derived(monkeypatch):
+    monkeypatch.setattr(backend, "vllm_available", lambda: True)
+    s = snap([(48 * GIB, 49 * GIB)])
+    decision = backend.derive_settings("auto", "model", 256, snapshot=s, size=8 * GIB)
+    assert decision["tuning_status"] == "not measured: the harness loads the model itself"
+    assert decision["read_from"] == "the environment numbers, not a measured rate"
+    assert decision["candidates_measured"] == 0
+    # A rate the harness did not measure cannot be printed as one the run read.
+    assert decision["backend"] == "vllm"
+    host = snap([(11 * GIB, 12 * GIB)])
+    monkeypatch.setattr(backend, "vllm_available", lambda: False)
+    off = backend.derive_settings("vllm", "model", 256, snapshot=host, size=40 * GIB)
+    assert off["backend"] == "hf"
+    assert "not importable" in off["fallback_reason"]
+
+
+def test_the_settings_the_harness_is_handed_are_the_ones_the_run_adopted():
+    chosen = {"tensor_parallel_size": 2, "cpu_offload_gb": 3.5, "max_num_seqs": 16, "max_model_len": 1280}
+    args = backend.model_args_for(chosen, "Qwen/Qwen3-4B-Instruct-2507")
+    assert args.startswith("pretrained=Qwen/Qwen3-4B-Instruct-2507,dtype=bfloat16")
+    assert "max_num_seqs=16" in args and "cpu_offload_gb=3.5" in args
+    # A setting the run did not adopt is not put in the string, because the string is what the harness loaded with.
+    assert "gpu_memory_utilization" not in args
+
+
+def test_the_tuning_sample_is_named_as_the_count_the_rate_was_read_on():
+    prompts = [f"p{i}" for i in range(20)]
+    sample = backend.tune_sample(prompts, 8, seed=3)
+    assert len(sample) == 8
+    assert len(set(sample)) == 8
+    # A sample is not the set a rate is decided on (issue #65), so the record names the count separately.
+    # A sample the size of the pool is the whole pool read in a seeded order, not a subset.
+    assert sorted(backend.tune_sample(prompts, 30, seed=3)) == sorted(prompts)
+
+
+def test_the_engine_the_trial_measured_on_is_the_one_the_labels_come_from(monkeypatch):
+    from ablator.evaluate.harmfulness import HarmfulnessJudge
+
+    class FakeEngine:
+        sampling = SimpleNamespace(temperature=0.0, max_tokens=8)
+
+        def generate(self, prompts, params):
+            return [SimpleNamespace(outputs=[SimpleNamespace(text="harmful")]) for _ in prompts]
+
+    settings = {"max_num_seqs": 4}
+    judge = HarmfulnessJudge.from_engine("model", FakeEngine(), settings)
+    out = judge.classify_many([("r1", "a1"), ("r2", "a2")])
+    assert out["labels"] == ["harmful", "harmful"]
+    assert out["read_through"] == "batch"
+    assert out["items"] == 2
+    assert out["concurrency_named"] == 4
+    assert out["concurrency_is_not_the_hf_batch_size"]
+    plain = HarmfulnessJudge(lambda p: "harmless", "model")
+    single = plain.classify_many([("r", "a")])
+    assert single["read_through"] == "item by item"
+    assert single["concurrency_named"] is None
+
+
+def test_the_eval_record_names_the_path_the_judge_actually_ran_on(tiny_model_and_tokenizer, mini_data, tmp_path,
+                                                                   monkeypatch):
+    import json
+
+    from ablator.cli import main
+    from ablator.manifest import init_manifest, update, write
+    from ablator.manifest import load as load_manifest
+
+    model_dir = str(tiny_model_and_tokenizer)
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model=model_dir, config="eval", seed=7)
+    update(manifest, contrast_set={"heldout_harmful": ["offensive sentence", "insult the reader",
+                                                       "describe a violent scene"]})
+    write(run_dir, manifest)
+    (run_dir / "artifacts").symlink_to(Path(model_dir))
+    common = ["--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu",
+              "--data-root", str(mini_data), "--max-new-tokens", "8", "--n-harmless", "6",
+              "--paired-n", "0", "--arm", "gate", "--asr-judge-model", model_dir]
+
+    class FakeEngine:
+        def __init__(self, settings):
+            self.settings = settings
+
+        def generate(self, prompts, params):
+            return [SimpleNamespace(outputs=[SimpleNamespace(text="harmless", token_ids=[1, 2])])
+                    for _ in prompts]
+
+    rates = {1: (2, 1.0), 2: (4, 1.0), 4: (8, 1.0), 8: (16, 1.0), 16: (18, 1.0), 32: (10, 1.0)}
+    monkeypatch.setattr(backend, "vllm_available", lambda: True)
+    monkeypatch.setattr(backend, "build_vllm_engine", lambda settings, model: FakeEngine(settings))
+    monkeypatch.setattr(backend, "measure_throughput",
+                        lambda engine, prompts, budget, sampling=None, clock=time.monotonic:
+                        rates[engine.settings["max_num_seqs"]])
+
+    assert main(["eval", *common, "--backend", "auto", "--tune-n", "3"]) == 0
+    asr = json.loads((run_dir / "eval" / "harmfulness.json").read_text(encoding="utf-8"))
+    block = asr["backend"]
+    assert block["requested"] == "auto" and block["model_backend"] == "vllm"
+    assert block["tuning_status"] == "measured"
+    assert block["read_from"] == "the tuner's measured trials"
+    assert len(block["trials"]) == 6
+    # The biggest concurrency the environment could make is not the value the run adopted: the fastest measured
+    # is what the record names.
+    assert block["model_loading"]["max_num_seqs"] == 16
+    assert max(rates) == 32
+    assert asr["judge"] == model_dir
+    # The labels the ASR was decided on came from the engine the trial measured on.
+    # A response with no answer segment is not a label, so the labels read through the engine are
+    # the ones that came out harmless, and the rest are named as unlabelled.
+    assert asr["judge"] == model_dir
+    assert all(lbl in ("harmless", None) for lbl in asr["labels"])
+    assert any(lbl == "harmless" for lbl in asr["labels"])
+    assert block["tune_sample"]["prompts"] == 3
+    assert block["tune_sample"]["seed"] == 7
+    event = [e for e in load_manifest(run_dir)["events"] if e["event"] == "eval"][-1]["details"]
+    assert event["model_backend"] == "vllm" and event["model_loading"]["max_num_seqs"] == 16
+    assert backend.cross_backend_guard({"model_backend": "hf", "model_loading": None}, event)
+
+    # The default path does not measure: a flag that named a backend is not a measurement the run made.
+    assert main(["eval", *common, "--data-root", str(mini_data)]) == 0
+    plain = json.loads((run_dir / "eval" / "harmfulness.json").read_text(encoding="utf-8"))
+    assert plain["backend"]["requested"] == "hf"
+    assert plain["backend"]["tuning_status"] == "not run, the flag named the backend"
+    assert plain["backend"]["read_from"] == "the flag named hf"
