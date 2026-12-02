@@ -1840,6 +1840,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
         model_loading=(asr_record.get("backend") or {}).get("model_loading"),
         asr_cross_check="run" if asr_record.get("second_judge") else "not run",
         asr_scope=asr_record.get("scope"),
+        # The answers the mapping could not read, named apart from the labels it read. A record that names only the
+        # labels reads a judge that answered in its own vocabulary as a rate measured on a smaller set, so the two
+        # counts are kept apart here as well (issue #157). A section that ran no judge names no count.
+        asr_judge_unusable=(asr_record.get("judge_unusable") or {}).get("count") if asr_record.get("judge") else None,
+        asr_second_judge_unusable=(asr_record.get("second_judge_unusable") or {}).get("count")
+        if asr_record.get("second_judge") else None,
         answer_segment_missing=results.get("refusal", {}).get("answer_segment_missing"),
         # The identity of the prompts the rates were measured on. A count does not establish that two
         # measurements used the same prompts, and a heal is read as before/after on the same prompts
