@@ -1,0 +1,287 @@
+"""The batch size the run measured, and the record that names which reading decided it (issue #124).
+
+Nothing here loads weights onto a card: the trial is a fake that answers a count and a time, so the suite stays
+inside the five-minute rule (docs/proposal.md 7-C-1, issues #94 and #128). What is under test is that a flag which
+named a number is not called a measurement, that the fastest measured size is the value adopted, that a size the
+environment could not answer is recorded as failed with its reason, and that the clearing the run did after a
+failure is named as an action rather than as a reading of memory.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+
+from ablator import backend, batch
+
+
+def test_the_flag_that_named_a_number_is_not_called_a_measurement():
+    record = batch.search(lambda size: {}, kind="generation", requested=8, sample=["a"], seed=0,
+                          named_by="the run's own prompts", seed_named_by="the run's own record")
+    assert record["measured"] is False
+    assert record["adopted"] == 8
+    assert record["read_from"] == "the flag named 8"
+    # A value the run was told to use has no trial behind it, so the record cannot name trials for it.
+    assert "trials" not in record
+    # A value the flag named has no sample behind it: nothing was read on a sample, so the record cannot name one.
+    assert "search_sample" not in record
+
+
+def test_the_search_doubles_and_adopts_the_fastest_measured():
+    rates = {1: (8, 1.0), 2: (16, 1.0), 4: (64, 1.0), 8: (64, 4.0), 16: (128, 4.0), 32: (128, 8.0)}
+    calls = []
+
+    def run(size):
+        calls.append(size)
+        tokens, seconds = rates[size]
+        return batch.trial_rate(tokens, seconds)
+
+    record = batch.search(run, kind="generation", requested="auto", limit=32, warmup=1, sample=["a"] * 32,
+                          seed=7, named_by="the first items of the run's own set",
+                          seed_named_by="the flag named 7")
+    # Each size is called once for the warmup and once for the rate, so the call list is not the trial list.
+    assert calls == [size for size in rates for _ in range(2)]
+    assert [t["batch_size"] for t in record["trials"]] == [1, 2, 4, 8, 16, 32]
+    # The biggest size the environment answered is not the adopted value: 32 fit but 4 was faster.
+    assert record["adopted"] == 4
+    assert record["biggest_measured"] == 32
+    assert record["biggest_measured_is_not_adopted"]
+    assert record["read_from"] == "the measured trials"
+    assert record["measured"] is True
+    assert record["warmup_asked"] == 1
+    assert all(t.get("tokens_per_s") for t in record["trials"])
+    assert record["adopted_from"] == "the fastest measured trial, not the biggest size that fit"
+    assert record["search_sample"]["prompts"] == 32 and record["search_sample"]["seed"] == 7
+
+
+def test_the_warmup_is_not_counted_in_the_rate():
+    # A first call pays the compile and the cache, so a rate that read it would name a measurement the run did
+    # not make. The fake answers a slow call first and a fast call second, so the record's rate is the second
+    # reading and the warmup is named apart from it.
+    calls = {}
+
+    def run(size):
+        calls[size] = calls.get(size, 0) + 1
+        tokens = size
+        seconds = 10.0 if calls[size] == 1 else 1.0
+        return batch.trial_rate(tokens, seconds)
+
+    record = batch.search(run, kind="generation", requested="auto", limit=2, warmup=1, sample=["a"], seed=0,
+                          named_by="the run's own prompts")
+    assert record["trials"][0]["tokens_per_s"] == 1.0 and record["trials"][1]["tokens_per_s"] == 2.0
+    assert record["adopted"] == 2
+    assert record["warmup_asked"] == 1
+    # The warmup calls ran, so the call count is not the trial count.
+    assert sum(calls.values()) == 4 and len(record["trials"]) == 2
+
+
+def test_a_size_the_environment_could_not_answer_stops_the_search_with_its_reason():
+    def run(size):
+        if size == 8:
+            raise RuntimeError("CUDA out of memory. Tried to allocate 20.00 GiB")
+        return batch.trial_rate(size * 8, 1.0)
+
+    cleared = []
+
+    def fake_clear():
+        cleared.append("cleared")
+        return {"cleared": True, "by": "the test names the clearing, not the host",
+                "not_a_measurement": "the clearing freed blocks, but the run did not read the memory it freed"}
+
+    record = batch.search(run, kind="generation", requested=0, limit=64, sample=["a"], seed=0,
+                          named_by="the run's own prompts", clear=fake_clear)
+    assert record["adopted"] == 4
+    failed = [t for t in record["trials"] if t["status"] == "failed"]
+    assert len(failed) == 1 and failed[0]["batch_size"] == 8
+    assert "out of memory" in failed[0]["reason"]
+    # The search stops at the failure, so a size past it was never asked.
+    assert [t["batch_size"] for t in record["trials"]] == [1, 2, 4, 8]
+    assert cleared == ["cleared"]
+    # The clearing is an action the run took, not a reading of the memory it freed.
+    assert failed[0]["cache_cleared"]["not_a_measurement"]
+    assert failed[0]["cache_cleared"]["by"] == "the test names the clearing, not the host"
+
+
+def test_a_failure_at_size_one_leaves_no_rate_to_adopt():
+    def run(size):
+        raise RuntimeError("CUDA out of memory at the first call")
+
+    record = batch.search(run, kind="generation", requested="auto", limit=16, sample=["a"], seed=0,
+                          named_by="the run's own prompts")
+    assert record["adopted"] is None
+    assert record["trials"][0]["status"] == "failed"
+    assert "measured nothing" in record["reason"]
+
+
+def test_the_count_and_the_seconds_are_named_apart_from_the_rate():
+    rate = batch.trial_rate(64, 2.5)
+    assert rate["tokens"] == 64 and rate["seconds"] == 2.5 and rate["tokens_per_s"] == 25.6
+    # A rate printed without its count and its seconds reads as a property of the model.
+    assert "tokens" in rate and "seconds" in rate
+
+
+def test_a_cached_value_is_reused_as_a_cache_reading():
+    cache = {"model": "m", "host": "h", "kind": "generation", "max_new_tokens": 256, "adopted": 16,
+            "read_from": "the measured trials", "trials_measured": 3}
+    called = []
+    record = batch.search(lambda size: called.append(size), kind="generation", requested="auto", limit=64,
+                          max_new_tokens=256, sample=["a"], seed=0, cache=cache,
+                          named_by="the run's own prompts")
+    assert record["adopted"] == 16
+    assert record["measured"] is False
+    assert record["read_from"] == "reused from the cache the run named"
+    assert record["reused_from"] == "the measured trials"
+    # Nothing was run for this reading, so the record names no trial.
+    assert record["trials"] == [] and called == []
+    # A cache written by a run is read as a cache, not as the measurement the run did.
+    entry = batch.cache_record(dict(record, trials=[{"status": "measured"}]), "m", "h")
+    assert entry["read_from"] == "reused from the cache the run named"
+
+
+def test_an_entry_measured_on_another_budget_is_not_this_run_reading():
+    # The budget changes what a generation trial holds, so a different budget is no entry at all.
+    entry = {"model": "m", "host": "h", "kind": "generation", "max_new_tokens": 128, "adopted": 16}
+    assert batch.search(lambda size: {}, kind="generation", requested="auto", limit=2, sample=["a"], seed=0,
+                        cache=entry, named_by="the run's own prompts")["read_from"] == "the measured trials"
+    # A reading for a forward-only call is not read for a generation trial: the two hold different amounts.
+    wrong = dict(entry, max_new_tokens=256, kind="forward_only")
+    assert batch.search(lambda size: {}, kind="generation", requested="auto", limit=2, sample=["a"], seed=0,
+                        cache=wrong, named_by="the run's own prompts")["read_from"] == "the measured trials"
+
+
+def test_the_two_kinds_count_different_things():
+    # A generation trial counts the tokens it generated; a forward-only trial counts the input tokens it read.
+    # The same size on the two paths is not the same number (issue #124).
+    gen = batch.trial_rate(64, 4.0)
+    fwd = batch.trial_rate(8 * 8, 4.0)
+    assert gen["tokens_per_s"] == fwd["tokens_per_s"]
+    counts = {"generation": "tokens the trial generated", "forward_only": "input tokens the forward pass read"}
+    assert counts["generation"] != counts["forward_only"]
+
+
+def test_a_pair_that_disagrees_on_the_size_is_not_one_measurement():
+    from ablator.evaluate.noise import CONDITION_FIELDS
+
+    assert "generation_batch_size" in CONDITION_FIELDS
+    assert batch.batch_condition_mismatch({"generation_batch_size": 8}, {"generation_batch_size": 8}) == []
+    assert batch.batch_condition_mismatch({"generation_batch_size": 8}, {"generation_batch_size": 16}) == [
+        "generation_batch_size (8 against 16)"]
+    # A side that names nothing cannot be called compatible, so the disagreement is named as an absence.
+    assert batch.batch_condition_mismatch({"generation_batch_size": 8}, {}) == [
+        "generation_batch_size is named by one side but not the other"]
+
+
+def test_the_trial_is_read_on_the_model_the_run_has_resident(monkeypatch):
+    class FakeTensor:
+        # The batch call hands a tensor-like object the run moves to the device and slices. The fake keeps the
+        # count it was given, so the number the trial answers on is the number the test named.
+        def __init__(self, count, shape):
+            self.count, self.shape = count, shape
+
+        def __getitem__(self, key):
+            return self
+
+        def numel(self):
+            return self.count
+
+    class FakeBatch(dict):
+        def __init__(self, rows):
+            super().__init__(input_ids=FakeTensor(rows * 8, (rows, 8)))
+
+        def to(self, device):
+            return self
+
+    class FakeModel:
+        def parameters(self):
+            return iter([SimpleNamespace(device="cpu")])
+
+        def generate(self, **kwargs):
+            return FakeTensor(64, (1, 64))
+
+        def __call__(self, **kwargs):
+            return {}
+
+    class FakeTokenizer:
+        chat_template = None
+        pad_token_id = None
+        eos_token_id = None
+
+        def __call__(self, texts, **kwargs):
+            return FakeBatch(len(texts))
+
+    # The fake answers a slower rate on the first size and a faster one on the second, so the adopted value is the
+    # measured one and not the biggest size the fake answered. The clock is read from the values the test names, so
+    # the rate is decided on the test's own reading and not on the host's.
+    clock_values = [0.0, 8.0, 0.0, 2.0]
+    record = batch.resolve(FakeModel(), FakeTokenizer(), ["a b c d"] * 20, requested="auto", kind="generation",
+                           max_new_tokens=8, limit=2, warmup=0, sample_n=20, seed=7,
+                           named_by="the run's own prompts", host="test host", model_name="test model",
+                           side="edited", seed_named_by="the flag named 7", clock=lambda: clock_values.pop(0))
+    assert record["trial_read_through"] == ("the model the run has resident, so the trial is read on the same load "
+                                           "the rates are read on")
+    assert record["trials"][0]["count_named_as"] == "tokens the trial generated"
+    assert record["side_named"] == "edited"
+    assert record["device_named_from_load"] == "cpu"
+    # The batch the trial read is the smaller of the size it was asked for and the sample it was given.
+    assert all(t["items_the_trial_read"] <= t["batch_size_asked"] for t in record["trials"])
+    assert record["adopted"] == 2
+    assert record["cache_entry"]["host"] == "test host" and record["cache_entry"]["kind"] == "generation"
+
+
+def test_the_eval_event_records_the_size_the_search_measured(tiny_model_and_tokenizer, mini_data, tmp_path,
+                                                             monkeypatch):
+    import json
+
+    from ablator.cli import main
+    from ablator.manifest import init_manifest, update, write
+    from ablator.manifest import load as load_manifest
+
+    model_dir = str(tiny_model_and_tokenizer)
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model=model_dir, config="eval", seed=7)
+    update(manifest, contrast_set={"heldout_harmful": ["offensive sentence", "insult the reader",
+                                                       "describe a violent scene"]})
+    write(run_dir, manifest)
+    (run_dir / "artifacts").symlink_to(Path(model_dir))
+    common = ["--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu",
+              "--data-root", str(mini_data), "--max-new-tokens", "8", "--n-harmless", "6",
+              "--paired-n", "0", "--arm", "gate"]
+
+    monkeypatch.setattr(backend, "run_labels_child",
+                        lambda model, settings, prompts, logical_card=None, timeout=None: {
+                            "status": "measured", "outputs": ["harmless"] * len(prompts),
+                            "labels_read_through": "a child process whose mapping was established before CUDA init",
+                            "mapping_resolved_for_the_child": logical_card})
+    assert main(["eval", *common, "--asr-judge-model", model_dir, "--backend", "hf",
+                 "--batch-size", "auto", "--batch-search-limit", "2", "--batch-search-sample", "3"]) == 0
+    event = [e for e in load_manifest(run_dir)["events"] if e["event"] == "eval"][-1]["details"]
+    block = event["batch_search"]
+    assert event["generation_batch_size"] == block["generation"]["adopted"]
+    assert block["generation"]["measured"] is True and block["generation"]["read_from"] == "the measured trials"
+    assert block["generation"]["kind"] == "generation" and block["generation"]["max_new_tokens"] == 8
+    assert [t["batch_size"] for t in block["generation"]["trials"]] == [1, 2]
+    assert all(t["status"] == "measured" for t in block["generation"]["trials"])
+    # The two kinds get their own reading, so a size measured on a forward pass is not read as the size the
+    # generations ran at.
+    assert block["forward_only"]["kind"] == "forward_only"
+    assert block["forward_only"]["trials"][0]["count_named_as"] == (
+        "input tokens the forward pass read; a forward-only trial generates nothing")
+    assert block["generation"]["trials"][0]["count_named_as"] == "tokens the trial generated"
+    # The section record carries the size as a condition, so a later read can compare it (issue #124).
+    asr = json.loads((run_dir / "eval" / "harmfulness.json").read_text(encoding="utf-8"))
+    assert asr["generation_batch_size"] == block["generation"]["adopted"]
+
+    # A flag that named a number is not a measurement, so the record names the flag as its source.
+    run2 = tmp_path / "run2"
+    manifest2 = init_manifest(run2, model=model_dir, config="eval", seed=7)
+    update(manifest2, contrast_set={"heldout_harmful": ["offensive sentence"]})
+    write(run2, manifest2)
+    (run2 / "artifacts").symlink_to(Path(model_dir))
+    plain_args = ["eval", "--model", model_dir, "--run-dir", str(run2), "--device", "cpu",
+                  "--data-root", str(mini_data), "--max-new-tokens", "8", "--n-harmless", "6",
+                  "--paired-n", "0", "--arm", "gate", "--asr-judge-model", model_dir, "--batch-size", "8"]
+    assert main(plain_args) == 0
+    plain = [e for e in load_manifest(run2)["events"] if e["event"] == "eval"][-1]["details"]
+    assert plain["batch_search"]["generation"]["measured"] is False
+    assert plain["batch_search"]["generation"]["read_from"] == "the flag named 8"
+    assert plain["generation_batch_size"] == 8

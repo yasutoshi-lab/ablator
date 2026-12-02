@@ -1,0 +1,260 @@
+"""The batch size a run measured, not the value the flag named (issue #124).
+
+`--batch-size` takes a number or `auto`. A number is read as the value the run was told to use: the record names
+the flag as its source and does not call the value a measurement. `auto` runs a doubling search, the shape heretic
+uses (`src/heretic/main.py` 419–480): from 1, doubling to the limit, one warmup call per size before the rate is
+read, and the fastest measured size is adopted. The biggest size that fit is not adopted, because a batch that
+fits is not a batch that runs fastest — an offloaded model spends the extra time moving weights, so a smaller
+batch can beat a larger one on the same card.
+
+A size that fails is recorded as failed with the reason and the search stops there. The failure is usually memory:
+the run clears the cache it can see before it moves on, and the record names the clearing as an action the run
+took, not as a measurement of what the environment had free. A size 1 that fails is not a search result: the run
+raises, because nothing behind it was measured.
+
+The search is read per kind of processing. A generation call holds the KV cache for the whole batch, while a
+forward-only call holds the activations for one pass, so the same size answers differently on the two, and the
+record keeps a reading for each. `max_new_tokens` is kept with the kind because a budget changes what a generation
+trial holds.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+MAX_BATCH_SIZE = 128
+DEFAULT_WARMUP = 1
+SEARCH_SAMPLE = 8
+
+# What the record can claim about a size: a number the flag named, or a number the search measured.
+REQUESTED_AUTO = ("auto", 0)
+
+
+def search_steps(limit: int = MAX_BATCH_SIZE) -> list[int]:
+    """The sizes the search can try, doubled from 1 (issue #124).
+
+    The doubling is the search's shape, not a list of plausible values: a limit below the current size stops the
+    search at the sizes it could reach, so the record does not name a size the environment was never asked for.
+    """
+    steps = []
+    size = 1
+    while size <= max(limit, 1):
+        steps.append(size)
+        size *= 2
+    return steps
+
+
+def clear_cache(device: str | None = None) -> dict[str, Any]:
+    """The clearing a run does after a failed size, named as an action (issue #124).
+
+    A cache clearing is not a reading of memory. It does not answer what the environment had free before or after
+    it, so the record cannot use it as the number a failed size was decided on.
+    """
+    not_a_measurement = ("the clearing freed blocks, but the run did not read the memory it freed")
+    try:
+        import torch
+    except ImportError:
+        return {"cleared": False, "reason": "torch could not be imported, so no cache was cleared",
+                "not_a_measurement": not_a_measurement}
+    if not torch.cuda.is_available():
+        return {"cleared": False, "reason": "no cuda device is visible to this process, so there is no cache to "
+                                            "clear", "not_a_measurement": not_a_measurement}
+    torch.cuda.empty_cache()
+    return {"cleared": True, "by": "torch.cuda.empty_cache()", "device_named": device,
+            "not_a_measurement": not_a_measurement}
+
+
+def search(run_trial: Callable[[int], dict[str, Any]], *, kind: str, max_new_tokens: int | None = None,
+           requested: Any = None, limit: int = MAX_BATCH_SIZE, warmup: int = DEFAULT_WARMUP,
+           sample: list[str] | None = None, seed: int | None = None, named_by: str | None = None,
+           seed_named_by: str | None = None, cache: dict[str, Any] | None = None,
+           clear: Callable[[], dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Run the doubling search and keep the fastest measured size (issue #124, PR #128's reading of the flag).
+
+    `run_trial(size)` answers the trial's own record: the count it processed, the seconds it took, and the status.
+    A trial that raises is recorded as failed with the reason, the cache is cleared, and the search stops there.
+    """
+    record: dict[str, Any] = {"requested": requested, "kind": kind, "max_new_tokens": max_new_tokens,
+                              "limit_named": limit, "warmup_asked": warmup}
+    if requested is not None and not _is_auto(requested):
+        record["read_from"] = f"the flag named {requested}"
+        record["measured"] = False
+        record["adopted"] = int(requested)
+        return record
+
+    record["read_from"] = "the measured trials"
+    record["measured"] = True
+    if sample is not None:
+        # The seed is named with what decided it: a flag, or the run's own record. A count and a seed that came
+        # from different places cannot be read as the same sample.
+        record["search_sample"] = {"prompts": len(sample), "seed": seed,
+                                   "seed_named_by": seed_named_by or "the run named nothing",
+                                   "named_by": named_by, "is_not_the_set_a_rate_is_decided_on": True}
+    # An entry is read as this run's only when it names the same kind and the same budget: a forward-only reading
+    # holds a different amount, and a different budget changes what a generation trial holds.
+    if (cache is not None and cache.get("adopted") is not None and cache.get("kind") == kind
+            and cache.get("max_new_tokens") == max_new_tokens):
+        # A reused value is not a measurement this run made. The record names the earlier run that measured it.
+        record["adopted"] = int(cache["adopted"])
+        record["read_from"] = "reused from the cache the run named"
+        record["measured"] = False
+        record["reused_from"] = cache.get("read_from") or "the cache named no source"
+        record["trials"] = []
+        return record
+
+    trials: list[dict[str, Any]] = []
+    for size in search_steps(limit):
+        trial: dict[str, Any] = {"batch_size": size, "warmup_asked": warmup}
+        try:
+            for _ in range(max(warmup, 0)):
+                run_trial(size)
+            answer = run_trial(size)
+            trial.update(answer)
+            trial["status"] = "measured"
+        except Exception as exc:  # noqa: BLE001 - a size the environment cannot answer is a result to record
+            trial["status"] = "failed"
+            trial["reason"] = f"{type(exc).__name__}: {exc}"
+            trial["cache_cleared"] = (clear or clear_cache)()
+            trials.append(trial)
+            break
+        trials.append(trial)
+
+    record["trials"] = trials
+    measured = [t for t in trials if t.get("status") == "measured" and t.get("tokens_per_s")]
+    if not measured:
+        record["adopted"] = None
+        record["reason"] = ("the search measured nothing, so the run has no rate to adopt on; a size 1 that fails "
+                            "is not a search result")
+        return record
+    fastest = max(measured, key=lambda t: t["tokens_per_s"])
+    record["adopted"] = int(fastest["batch_size"])
+    record["adopted_from"] = "the fastest measured trial, not the biggest size that fit"
+    biggest = max(t["batch_size"] for t in measured)
+    record["biggest_measured"] = int(biggest)
+    record["biggest_measured_is_not_adopted"] = biggest != record["adopted"]
+    return record
+
+
+def _is_auto(requested: Any) -> bool:
+    return isinstance(requested, str) and requested.lower() in {"auto"} or requested == 0
+
+
+def trial_rate(tokens: int, seconds: float) -> dict[str, Any]:
+    """The rate a trial answered on, with the count and the seconds named apart (issue #124).
+
+    A rate printed without its count and its seconds reads as a property of the model. It is a property of the
+    trial: the same size on a different sample or a different budget answers a different number.
+    """
+    return {"tokens": int(tokens), "seconds": round(float(seconds), 3),
+            "tokens_per_s": round(tokens / seconds, 3) if seconds else None}
+
+
+def cache_record(result: dict[str, Any], model: str, host: str) -> dict[str, Any]:
+    """The entry a search writes so another run on the same host can read it (issue #124).
+
+    A cached value is written with the reading that produced it. A run that reads the cache reuses the number and
+    names the source instead of calling it its own measurement.
+    """
+    measured = [t for t in result.get("trials") or [] if t.get("status") == "measured"]
+    return {"model": model, "host": host, "kind": result.get("kind"),
+            "max_new_tokens": result.get("max_new_tokens"), "adopted": result.get("adopted"),
+            "read_from": result.get("read_from"), "trials_measured": len(measured)}
+
+
+def read_cache(path: Path | None, model: str, host: str, kind: str, max_new_tokens: int | None) -> dict[str, Any] | None:
+    """The cache entry for the same host, model, kind and budget (issue #124).
+
+    An entry measured under another budget is not this run's reading: the budget changes what a generation trial
+    holds, so a different budget is read as no entry rather than as a reusable number.
+    """
+    if path is None or not path.is_file():
+        return None
+    entries = json.loads(path.read_text(encoding="utf-8"))
+    for entry in entries if isinstance(entries, list) else []:
+        if (entry.get("model") == model and entry.get("host") == host and entry.get("kind") == kind
+                and entry.get("max_new_tokens") == max_new_tokens and entry.get("adopted") is not None):
+            return entry
+    return None
+
+
+def batch_condition_mismatch(first: dict[str, Any], second: dict[str, Any]) -> list[str]:
+    """The two runs' batch sizes, read as conditions (issue #124).
+
+    A batch size changes the padding and the kernel the run selects, so two runs that disagree on it are not one
+    measurement read twice. The field is already in `evaluate/noise.py`'s `CONDITION_FIELDS`; this names the
+    disagreement for a pair the run compares directly, where the noise floor is not consulted.
+    """
+    a, b = first.get("generation_batch_size"), second.get("generation_batch_size")
+    if a is None or b is None:
+        return [f"{field} is named by one side but not the other"
+                for field, side in (("generation_batch_size", a), ("generation_batch_size", b)) if side is None]
+    if a == b:
+        return []
+    return [f"generation_batch_size ({a} against {b})"]
+
+
+def render_once(tokenizer, prompts: list[str]) -> list[str]:
+    """The trial's text, rendered one time (issue #124, PR #127 review round 7's rule).
+
+    A search that rendered per size would compare sizes on different text. The trial reads the same rendering the
+    rates are read on, so a difference between two sizes is the size's own effect.
+    """
+    if getattr(tokenizer, "chat_template", None):
+        return [tokenizer.apply_chat_template([{"role": "user", "content": p}], tokenize=False,
+                                              add_generation_prompt=True) for p in prompts]
+    return list(prompts)
+
+
+def resolve(model, tokenizer, prompts: list[str], *, requested: Any, kind: str,
+            max_new_tokens: int | None = None, limit: int = MAX_BATCH_SIZE, warmup: int = DEFAULT_WARMUP,
+            sample_n: int = SEARCH_SAMPLE, seed: int = 0, named_by: str | None = None,
+            cache: dict[str, Any] | None = None, clock: Callable[[], float] = time.monotonic,
+            device: str | None = None, host: str | None = None, model_name: str | None = None,
+            side: str | None = None, seed_named_by: str | None = None) -> dict[str, Any]:
+    """The batch size the run uses, and the reading that decided it (issue #124).
+
+    A number the flag named is returned as the flag named it. `auto` runs the search on the resident model, so the
+    trial is read on the same load the rates are read on. The count a trial answers on is named by the kind: a
+    generation trial counts the tokens it generated, a forward-only trial counts the input tokens it read, and the
+    two are not the same number.
+    """
+    from .backend import tune_sample
+
+    sample = tune_sample(prompts, sample_n, seed)
+    texts = render_once(tokenizer, sample)
+
+    def trial(size: int) -> dict[str, Any]:
+        target = next(model.parameters()).device
+        inputs = tokenizer(texts[: size], return_tensors="pt", padding=True, padding_side="left").to(target)
+        prompt_len = int(inputs["input_ids"].shape[1])
+        start = clock()
+        if kind == "generation":
+            out = model.generate(**inputs, max_new_tokens=max_new_tokens or 8, do_sample=False,
+                                 pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id)
+            count = int(out[:, prompt_len:].numel())
+            count_named_as = "tokens the trial generated"
+        else:
+            model(**inputs)
+            count = int(inputs["input_ids"].numel())
+            count_named_as = "input tokens the forward pass read; a forward-only trial generates nothing"
+        return dict(trial_rate(count, clock() - start), count_named_as=count_named_as,
+                    batch_size_asked=size, items_the_trial_read=min(size, len(texts)),
+                    device_named=str(target))
+
+    record = search(trial, kind=kind, max_new_tokens=max_new_tokens, requested=requested, limit=limit,
+                    warmup=warmup, sample=sample, seed=seed, named_by=named_by, cache=cache,
+                    seed_named_by=seed_named_by, clear=lambda: clear_cache(device))
+    record["trial_read_through"] = ("the model the run has resident, so the trial is read on the same load the "
+                                    "rates are read on")
+    record["side_named"] = side or "the run named no side"
+    # A run that measured nothing read no device: the device it names is the one the flag gave, and a number the
+    # run never read cannot be written as a reading (issue #124).
+    record["device_named_from_load"] = (str(next(model.parameters()).device) if record.get("measured")
+                                        else "the device the flag named, which no trial read")
+    if record.get("measured") and record.get("adopted") is not None:
+        record["cache_entry"] = cache_record(record, model_name or "the model the run named", host or "the host the run named")
+    return record

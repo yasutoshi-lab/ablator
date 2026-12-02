@@ -99,10 +99,13 @@ def seed_conditions(manifest: dict, data: dict, side: dict | None = None) -> dic
     # The side being reported names its own conditions; the section's own record is the fallback when the side
     # names nothing (issue #73, PR #103 review round 13).
     named = {name: (side.get(name) if side.get(name) is not None else data.get(name))
-             for name in ("generation_budget", "scope", "judged_n", "heldout_n", "n", "prompt_set_id")}
+             for name in ("generation_budget", "generation_batch_size", "scope", "judged_n", "heldout_n", "n",
+                          "prompt_set_id")}
     return {
         "model": manifest.get("model"), "config": manifest.get("config"), "seed": manifest.get("seed"),
         "generation_budget": named.get("generation_budget"), "judge_scope": named.get("scope"),
+        # The batch the read was produced on moves the number, so it is a condition the pool compares (issue #124).
+        "generation_batch_size": named.get("generation_batch_size"),
         "heldout_pool": contrast.get("heldout_pool"), "harmful_pool": contrast.get("harmful_pool"),
         "benign_set": data.get("benign_set"),
         "judged_n": named.get("judged_n") or named.get("heldout_n") or named.get("n"),

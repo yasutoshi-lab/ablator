@@ -116,6 +116,15 @@ uv run --no-sync ablator eval --model $MODEL --run-dir $RUN --suite smoke --beni
 #   採用する。収まる最大の concurrency は採用しない。record は採用した settings と、実際に走った path を名で
 #   書く。vLLM が import できない host は HF への fallback として理由と共に残る。flag が名で置いた backend と
 #   実際に走った path は別の reading だ（issue #125）
+#   `--batch-size` に数を与えた run は、その数を flag が名で置いた値として record に書く。`auto`（または `0`）は
+#   倍々探索として読む。1 から始めて limit まで 2 倍ずつ試し、size ごとに warmup を 1 回通してから rate を読み、
+#   最も速く測れた size を採用する。収まる最大の size は採用しない。探索は処理の種類ごとに読む。生成 call は batch
+#   分の cache を保持し、forward-only call は 1 pass の activation を保持するので、同じ size は 2 つの path で別の
+#   答を出す。record は kind と budget を分けて名で書く。trial が実際に読んだ item 数と asked した size は別の
+#   number で、record は smaller の側を名で書く。failed size は理由付きで残って打ち切る。size 1 が failed なら run
+#   は raise する。OOM の後の後片付けは run が took action として名で書き、memory の reading と呼ばない。cache の
+#   entry を再利用した run は、その数を自分の measurement と呼ばず、測った run の名として書く。retained record に
+#   この call の size を書かない。measure したのは earlier call だ（issue #124）
 #   load しなかった call は別の case で書く。resume で全 section を read した eval も、train しなかった heal も、
 #   環境が予算を名で置いていても cap を使っていない。空の dict は cap ではない。loader は falsy の dict で
 #   `max_memory` を省略して自分の既定 limit を使う（issue #83、PR #117 review round 2）。その説明は device map を
