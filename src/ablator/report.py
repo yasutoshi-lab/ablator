@@ -31,7 +31,11 @@ SEED_MARK = "-seed"
 # another seed (issue #73, PR #103 review round 14).
 POOL_FIELDS = ("model", "config", "resolved_revision", "generation_budget", "judge_scope", "harmful_pool",
               "judged_n", "rank", "norm_mode", "kernel", "alpha_max", "objective", "selection_rule",
-              "kl_budget", "refusal_target", "energy_budget")
+              "kl_budget", "refusal_target", "energy_budget",
+              # The expert scope decides which tensors the arm acted on, so a run that reached only the shared
+              # expert is not the same intervention as one that reached every expert. The card compares runs on
+              # the scope the record named, not on the shape the tensors happened to have (issue #132).
+              "moe_experts")
 # The prompt set a metric was measured on is the set that names it, not the held-out pool of the run: the
 # over-refusal rate is read on the benign set, chosen independently of the harmful pool
 # (issue #73, PR #103 review round 15).

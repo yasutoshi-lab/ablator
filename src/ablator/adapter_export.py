@@ -175,6 +175,26 @@ def pairs_for_model(model, segments: list[dict], modules: dict[str, list[str]], 
     return pairs
 
 
+def fused_omitted(model, segments: list[dict], modules: dict, kernel) -> dict[str, str]:
+    """The fused parameters the scope reached but the pair form cannot hold (issue #132, PR #167 review round 1).
+
+    A pair is one tensor per target, so a parameter that holds several experts' projections has no pair to write.
+    Naming them is not writing them: the record has to say the adapter lacks them, and a caller cannot read the
+    write as a reproduction of an edit that acted on those experts. A parameter the alphas did not reach is not
+    an omission — nothing was edited there, so the adapter is read as the whole edit for that layer.
+    """
+    omitted = {}
+    for entry in (modules.get("fused") or []):
+        name = entry["parameter"]
+        layer = layer_index(name)
+        strengths = [float(seg["alpha_mlp"]) * float(kernel[layer]) for seg in segments]
+        if all(s == 0.0 for s in strengths):
+            continue
+        omitted[name] = ("the pair form holds one tensor per target, so a fused parameter has no pair. The write "
+                         "does not carry the edit this run applied to its experts")
+    return omitted
+
+
 def write_adapter(pairs: dict[str, dict[str, Any]], out: Path, base: dict, config: dict) -> dict:
     """Write the adapter in PEFT's form and record what the pair could not represent (issue #149).
 

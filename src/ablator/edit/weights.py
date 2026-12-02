@@ -39,12 +39,13 @@ def classify_expert(name: str) -> str:
     The name is the only thing that says it. A shared expert and a routed expert hold the same shape, so the
     tensor cannot tell them apart, and a dense MLP in a non-MoE model has no expert part in its name at all.
     The shared side is read first: a name that carries both `experts` and `shared_expert` names the shared
-    expert, not one of the routed ones.
+    expert, not one of the routed ones. A family that names its routed block `routed_expert` instead of an
+    `experts` path component is still routed, which is what the path read before the scope existed (issue #66).
     """
     parts = name.split(".")
     if "shared_expert" in parts:
         return "shared"
-    if "experts" in parts:
+    if "experts" in parts or "routed_expert" in name:
         return "routed"
     return "dense"
 
@@ -87,6 +88,22 @@ def expert_axis(param: torch.Tensor, expert_count: int | None, named_by: str) ->
                   "expert_count_named_by_the_record": int(expert_count) if expert_count is not None else None}
 
 
+def expert_count_from(config) -> int | None:
+    """The expert count the model put, read from the keys the families use (issue #132, PR #167 review round 1).
+
+    A config that names the count under one key and a checkpoint that names it under another would decide the
+    axis on one side and leave the fused tensor unchanged on the other, so both sides read through this. A
+    config that put no count is named as nothing put, not as a count of zero.
+    """
+    if config is None:
+        return None
+    for key in ("num_experts", "n_experts"):
+        value = config.get(key) if isinstance(config, dict) else getattr(config, key, None)
+        if value:
+            return int(value)
+    return None
+
+
 def find_edit_modules(model, moe_experts: str = "shared") -> dict[str, Any]:
     """Locate the modules and the fused parameters the edit reaches, by name (issue #132, issue #66).
 
@@ -103,9 +120,7 @@ def find_edit_modules(model, moe_experts: str = "shared") -> dict[str, Any]:
                          "can be read as named by the run")
     attn, mlp, fused = [], [], []
     config = getattr(model, "config", None)
-    count = None
-    if config is not None:
-        count = getattr(config, "num_experts", None) or getattr(config, "n_experts", None)
+    count = expert_count_from(config)
     named_by = ("the shape the parameter carries against the expert count the model put" if count is not None
                 else "the shape the parameter carries, with no expert count the model put")
     for name, module in model.named_modules():
@@ -245,8 +260,10 @@ def edit_param(model, param_name: str):
 
     `edit_tensor` reads a module's `weight`. A fused expert parameter is named by the parameter itself, so the
     offload hook has to be looked up with the full parameter name. A lazy reader answers a new tensor per lookup,
-    so writing into one tensor does not reach the tensor the forward reads; the caller writes through whatever
-    this returns and records which side it wrote into.
+    so the rekey has to be installed on the hook before the tensor is handed back: writing into a tensor the hook
+    does not hold would be recorded as an edit while the next forward reads the original weight (issue #132,
+    PR #167 review round 1, following the rule issue #149 set for the adapter path). The caller writes through
+    whatever this returns and records which side it wrote into.
     """
     param = model.get_parameter(param_name)
     if param is None or param.device.type != "meta":
@@ -254,8 +271,11 @@ def edit_param(model, param_name: str):
     owner, key = _hook_owner(model, param_name)
     if owner is None:
         return param
+    hook = owner._hf_hook
+    plain = _plain_weights_map(hook, owner)
+    hook.weights_map = plain
     try:
-        return owner._hf_hook.weights_map[key]
+        return plain[key]
     except (KeyError, TypeError):
         return param
 
@@ -425,29 +445,44 @@ def apply_edit(
             continue
         gamma = (gammas.get("mlp", {}) or {}).get(layer)
         gamma = gamma.to(device=param.device, dtype=param.dtype) if gamma is not None else None
-        r_cast = r.to(device=param.device, dtype=param.dtype)
-        r32 = r.to(device=param.device, dtype=torch.float32)
+        r32 = rows.to(device=param.device, dtype=torch.float32)
+        r_cast = rows.to(device=param.device, dtype=param.dtype)
+        r_one = r.to(device=param.device, dtype=param.dtype)
         gain32 = gamma.to(torch.float32) if gamma is not None else None
-        left = r32 / gain32.clamp_min(1e-12) if gain32 is not None else r32
+        left_all = r32 / gain32.clamp_min(1e-12) if gain32 is not None else r32
         moved = torch.moveaxis(param, axis, 0)
         energy = [0.0] * rows.shape[0]
+        fro_before = float(moved.detach().norm().item())
         with torch.no_grad():
             for i in range(moved.shape[0]):
                 W_orig = moved[i].detach().clone()
-                W_new, W_base, _, factor = edit_one_tensor(W_orig, r_cast, alpha, gamma, norm_mode)
+                # The same arithmetic the module path and the shard path run on one tensor, so a fused slice is
+                # not edited by a different reading than the dense path (issue #151, #132).
+                W_new, W_base, _, factor = edit_one_tensor(W_orig, r_one, alpha, gamma, norm_mode)
                 moved[i].copy_(W_new.to(param.dtype))
-                proj = (gamma * r_cast) @ W_base if gamma is not None else r_cast @ W_base
+                # A row's contribution is read as the product of two squared vector norms, the same way the
+                # module path reads it. `left_j` and `proj[j]` here are rows of the matrix, not scalars: the
+                # slice is a matrix, so squaring the elementwise product would sum a different object and
+                # raise when the row is a vector (issue #132, PR #167 review round 1).
+                proj_all = (gamma * r_cast) @ W_base if gamma is not None else r_cast @ W_base
+                factor32 = factor.to(torch.float32).reshape(-1) if factor is not None else None
+                left_i = left_all * factor32 if factor32 is not None else left_all
+                taken = (left_i ** 2).sum(dim=1) * (proj_all.to(torch.float32) ** 2).sum(dim=1)
                 for j in range(rows.shape[0]):
-                    left_j = (factor[j] if factor is not None else 1.0) * left[j]
-                    energy[j] += float((left_j * proj[j]) ** 2)
+                    energy[j] += float(alpha ** 2 * taken[j])
             param.copy_(torch.moveaxis(moved, 0, axis).to(param.dtype))
         for j in range(rows.shape[0]):
             stats["by_row"]["mlp"][j] += energy[j]
         fused_read[name] = {
             "applied": True, "axis": axis, "experts": int(moved.shape[0]),
+            "alpha": float(alpha), "gamma_corrected": gamma is not None,
+            "fro_before": round(fro_before, 6), "fro_after": round(float(param.norm().item()), 6),
+            "removed_energy_by_row": [round(v, 6) for v in energy],
+            "energy_read_on": "the mlp kind the row list reports. A fused parameter is not a module, so the "
+                               "record has no module kind to name it under (issue #132)",
             "read_on": "one slice per expert, read as the tensor the parameter holds for that expert",
-            "wrote_into": ("the hook's weights_map entry, not the tensor the module's parameter holds"
-                           if param is not declared else "the tensor the module's parameter holds"),
+            "wrote_into": ("the hook's weights_map entry the rekey installed, not the tensor the module's "
+                           "parameter holds" if param is not declared else "the tensor the module's parameter holds"),
             "axis_named_by": entry["named"]["named_by"],
             "gain_read_on": ("the sublayer gain, read on the sum the router weights scale. A routed expert whose "
                              "contribution is scaled by its routing weight is not the same reading as a dense "

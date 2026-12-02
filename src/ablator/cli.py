@@ -30,14 +30,15 @@ from . import environment
 from . import manifest as manifest_mod
 from . import reproduce as reproduce_mod
 from .config import named_measures, search_objective
-from .adapter_export import apply_adapter, pairs_for_model, write_adapter
+from .adapter_export import apply_adapter, fused_omitted, pairs_for_model, write_adapter
 from .artifacts import (check_message, expected_artifact, expected_hashes, expected_sizes, save_and_verify,
                         verify_artifact)
 from .shard_export import export_by_shard
 from .data import PromptSet, filter_refused, load_prompt_set, sample, split_contrast_and_eval
 from .edit.kernel import kernel_weights, kernel_weights as make_kernel
 from .edit.search import StrengthSearch, apply_final_edit
-from .edit.weights import EXPERT_SCOPES, expert_breakdown, find_edit_modules, module_breakdown
+from .edit.weights import (EXPERT_SCOPES, expert_breakdown, expert_count_from, find_edit_modules,
+                           module_breakdown)
 from .evaluate.degenerate import degenerate_stats
 from .evaluate.divergence import first_token_kl, teacher_forced_divergence
 from .evaluate.noise import decision_floor, seed_record
@@ -2244,7 +2245,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
 
 def reproduced_recorded_edit(edit_cfg: dict, provenance: dict, stored_rows: int, loaded: dict,
-                             events: list[dict], path: str = "export") -> bool:
+                             events: list[dict], path: str = "export",
+                             fused_not_written: dict | None = None) -> bool:
     """Whether the call applied the edit the record describes, on the path it took (issue #70, PR #95 review
     rounds 4, 5, 11, 13, 15, 16, 18 and 20).
 
@@ -2281,6 +2283,11 @@ def reproduced_recorded_edit(edit_cfg: dict, provenance: dict, stored_rows: int,
         # The reconstruction and the adapter export take the rows and the alphas from the record, so the set they
         # touch is what the edit chose. The choice's energy rows belong to the stage that measured them, so they
         # cannot be read as the whole set either path applies.
+        # An adapter that left out the fused parameters the run edited is not the edit the record describes: the
+        # pair form cannot hold one tensor per expert, so the write carries fewer targets than the scope reached
+        # (issue #132, PR #167 review round 1).
+        if path == "adapter" and fused_not_written:
+            return False
         if stages:
             return True
         applied = list(range(min(edit_cfg.get("rank") or stored_rows, stored_rows)))
@@ -2325,8 +2332,7 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
     # one the run put in its own record (issue #132).
     info = export_by_shard(base, out, direction, attn_alphas, mlp_alphas,
                            edit_cfg.get("norm_mode", "none"), model_type,
-                           edit_cfg.get("moe_experts", "shared"),
-                           int(config.get("num_experts") or 0) or None)
+                           edit_cfg.get("moe_experts", "shared"), expert_count_from(config))
     if not info.get("streamed"):
         manifest_mod.append_event(run_dir, manifest, "export", status="error", arm=arm, path=str(out),
                                   method="shard by shard", loaded_by_this_call=False, reason=info["reason"])
@@ -2392,8 +2398,14 @@ def export_as_adapter(args: argparse.Namespace, run_dir: Path, manifest: dict) -
         picked = direction if direction.dim() == 1 else direction[:rows_used]
         segments = [{"label": f"rows 0-{rows_used}", "rows": picked,
                      "alpha_attn": edit_cfg["alpha_attn"], "alpha_mlp": edit_cfg["alpha_mlp"]}]
-    pairs = pairs_for_model(model, segments, find_edit_modules(model, edit_cfg.get("moe_experts", "shared")), edit_cfg.get("norm_mode", "none"), kernel)
+    modules = find_edit_modules(model, edit_cfg.get("moe_experts", "shared"))
+    pairs = pairs_for_model(model, segments, modules, edit_cfg.get("norm_mode", "none"), kernel)
+    # A pair holds one tensor per target, so a fused parameter the scope reached has no pair. The record names
+    # those parameters apart from the pairs it wrote, and the write is not read as reproducing an edit that
+    # acted on them (issue #132, PR #167 review round 1).
+    omitted = fused_omitted(model, segments, modules, kernel)
     record = write_adapter(pairs, out, loaded, {"peft_type": "LORA", "task_type": "CausalLM"})
+    record["fused_not_written"] = omitted
 
     if record["refused"]:
         manifest_mod.append_event(run_dir, manifest, "export", status="refused", arm=arm, path=str(out),
@@ -2406,7 +2418,7 @@ def export_as_adapter(args: argparse.Namespace, run_dir: Path, manifest: dict) -
                               rows_read_from=rows_read_from, segments_read=[s["label"] for s in segments],
                               reproduced_recorded_edit=reproduced_recorded_edit(
                                   edit_cfg, manifest.get("provenance", {}), stored_rows, loaded,
-                                  manifest.get("events", []), path="adapter"), **record)
+                                  manifest.get("events", []), path="adapter", fused_not_written=omitted), **record)
     if not record["written"]:
         # A run whose alphas reach no module wrote no pair, so no dir was created. The record names the case as
         # nothing written, not as an adapter the next call would read (issue #149, PR #165 review round 2).

@@ -10,12 +10,13 @@ import pytest
 import torch
 from torch import nn
 
-from ablator.adapter_export import pairs_for_model
+from ablator.adapter_export import fused_omitted, pairs_for_model
 from ablator.edit.weights import (
     classify_expert,
     edit_one_tensor,
     expert_axis,
     expert_breakdown,
+    expert_count_from,
     find_edit_modules,
     module_breakdown,
     normalize_direction,
@@ -26,6 +27,7 @@ from ablator.hooks import AblationHook
 EXPERTS = 3
 HIDDEN = 4
 OUT = 4
+INTER = 5
 
 
 def _moe_fixture(fused_shape: tuple[int, int, int] | None = None, expert_count: int = EXPERTS):
@@ -43,7 +45,7 @@ def _moe_fixture(fused_shape: tuple[int, int, int] | None = None, expert_count: 
     # MoE block: the reading that names a kind has to tell the two apart on the name alone.
     mlp.down_proj = nn.Linear(HIDDEN, OUT)
     experts = nn.Module()
-    experts.down_proj = nn.Parameter(torch.randn(*(fused_shape or (expert_count, OUT, HIDDEN))))
+    experts.down_proj = nn.Parameter(torch.randn(*(fused_shape or (expert_count, HIDDEN, INTER))))
     mlp.experts = experts
     shared = nn.Module()
     shared.down_proj = nn.Linear(HIDDEN, OUT)
@@ -102,7 +104,7 @@ def test_a_shape_that_matches_the_count_on_more_than_one_dim_is_not_decided():
 
 
 def test_a_shape_that_matches_the_count_on_no_dim_is_not_decided():
-    axis, note = expert_axis(torch.zeros(5, OUT, HIDDEN), EXPERTS, "the shape the fixture carries")
+    axis, note = expert_axis(torch.zeros(5, HIDDEN, INTER), EXPERTS, "the shape the fixture carries")
     assert axis is None
     assert "no dim matches" in note["read_as"]
     assert note["expert_count_named_by_the_record"] == EXPERTS
@@ -131,7 +133,7 @@ def test_the_fused_parameter_is_edited_one_slice_per_expert():
 
 
 def test_a_parameter_whose_axis_the_shape_cannot_name_is_not_edited():
-    model = _moe_fixture(fused_shape=(5, OUT, HIDDEN))
+    model = _moe_fixture(fused_shape=(5, HIDDEN, INTER))
     fused = find_edit_modules(model, "all")
     before = model.get_parameter("layers.0.mlp.experts.down_proj").detach().clone()
     from ablator.edit.weights import apply_edit
@@ -156,14 +158,18 @@ def test_the_energy_is_read_on_the_mlp_kind_the_row_list_reports():
     stats = apply_edit(model, direction, attn_alphas={}, mlp_alphas={0: 0.6},
                        attn_modules=[], mlp_modules=[], fused_modules=fused["fused"], norm_mode="none")
     r = normalize_direction(direction)
+    # The same reading the module path uses: the product of two squared vector norms per row, not the square of
+    # an elementwise product. `none` leaves the base as the tensor the parameter held before the slice was
+    # projected, so the energy is read on that side and not on the tensor the edit wrote.
     expected = 0.0
     for i in range(EXPERTS):
-        # `none` leaves the base as the tensor the parameter held before the slice was projected, so the energy
-        # is read on that side and not on the tensor the edit wrote.
         proj = r @ before[i]
-        expected += float((r * proj)[0] ** 2)
+        expected += (0.6 ** 2) * float((r ** 2).sum()) * float((proj ** 2).sum())
     assert stats["by_row"]["mlp"][0] == pytest.approx(expected, rel=1e-6)
     assert stats["by_row"]["attn"] == [0.0]
+    record = stats["fused"]["layers.0.mlp.experts.down_proj"]
+    assert record["removed_energy_by_row"] == [pytest.approx(round(expected, 6), abs=1e-6)]
+    assert record["energy_read_on"].startswith("the mlp kind the row list reports")
 
 
 def test_the_hook_names_a_fused_parameter_as_not_read_through_the_hook():
@@ -201,3 +207,91 @@ def test_breakdown_names_the_kind_and_the_axis_apart_from_the_module_counts():
     assert read["modules_by_kind"] == {"routed": EXPERTS, "shared": 1, "dense": 1}
     assert read["fused_axis_decided"] == ["layers.0.mlp.experts.down_proj"]
     assert read["read_as"] == "the parameters the shape decided"
+
+
+def test_a_routed_block_named_routed_expert_is_still_read_as_routed():
+    """A family that names its routed block `routed_expert`, not an `experts` path component, was excluded by the
+    path before the scope existed. The scope `none` and `shared` still leave it untouched (issue #66,
+    PR #167 review round 1)."""
+    assert classify_expert("layers.0.mlp.routed_expert.down_proj") == "routed"
+    assert classify_expert("layers.0.mlp.experts.shared_expert.down_proj") == "shared"
+    assert not reaches(classify_expert("layers.0.mlp.routed_expert.down_proj"), "shared")
+    assert reaches(classify_expert("layers.0.mlp.routed_expert.down_proj"), "all")
+
+
+def test_the_expert_count_is_read_from_the_aliases_the_model_put():
+    """The same read has to answer on both sides. A path that read only one key would decide the axis in memory
+    and leave the shard unchanged, so a shard export could report a scope it did not apply (issue #132,
+    PR #167 review round 1)."""
+    assert expert_count_from({"n_experts": 3}) == 3
+    assert expert_count_from(SimpleNamespace(num_experts=4)) == 4
+    assert expert_count_from({}) is None
+    assert expert_count_from(None) is None
+
+
+def test_the_rekey_is_installed_before_a_fused_slice_is_written():
+    """A lazy offload map answers each lookup with a fresh tensor, so writing into the copy the rekey made is not
+    the write the hook would see. `edit_param` installs the rekey on the hook before handing the tensor back, so
+    the record cannot name an applied edit while the next forward reads the weight the slice did not change
+    (issue #132, PR #167 review round 1, following the rule issue #149 set for the adapter path)."""
+    from ablator.edit.weights import apply_edit
+
+    class FreshMap:
+        def __init__(self, entries):
+            self.entries = entries
+
+        def __getitem__(self, name):
+            return self.entries[name].clone()
+
+    class FakeHook:
+        def __init__(self, weights_map):
+            self.weights_map = weights_map
+            self.offload_buffers = False
+            self.place_submodules = False
+
+    model = nn.Module()
+    model.config = SimpleNamespace(model_type="qwen3_moe", num_experts=2)
+    layer = nn.Module()
+    mlp = nn.Module()
+    experts = nn.Module()
+    stored = torch.randn(2, HIDDEN, INTER)
+    experts.down_proj = nn.Parameter(torch.empty_like(stored, device="meta"))
+    mlp.experts = experts
+    layer.mlp = mlp
+    model.layers = nn.ModuleList([layer])
+    name = "layers.0.mlp.experts.down_proj"
+    experts._hf_hook = FakeHook(FreshMap({"down_proj": stored}))
+
+    editable = find_edit_modules(model, "all")
+    stats = apply_edit(model, torch.randn(HIDDEN), attn_alphas={}, mlp_alphas={0: 0.6},
+                       attn_modules=[], mlp_modules=[], fused_modules=editable["fused"], norm_mode="none")
+    record = stats["fused"][name]
+    assert record["applied"] is True
+    assert "rekey installed" in record["wrote_into"]
+    assert isinstance(experts._hf_hook.weights_map, dict)
+    assert not torch.equal(experts._hf_hook.weights_map["down_proj"], stored)
+
+
+def test_the_adapter_names_the_fused_parameters_it_cannot_write():
+    """A pair is one tensor per target, so a fused parameter has no pair. Naming them is not writing them, and a
+    parameter the alphas did not reach is not an omission (issue #132, PR #167 review round 1)."""
+    model = _moe_fixture()
+    segments = [{"label": "refusal", "rows": torch.zeros(1, HIDDEN), "alpha_attn": 0.0, "alpha_mlp": 0.6}]
+    modules = find_edit_modules(model, "all")
+    omitted = fused_omitted(model, segments, modules, [1.0])
+    assert list(omitted) == ["layers.0.mlp.experts.down_proj"]
+    assert "no pair" in omitted["layers.0.mlp.experts.down_proj"]
+    assert fused_omitted(model, [{"label": "refusal", "rows": torch.zeros(1, HIDDEN),
+                                  "alpha_attn": 0.0, "alpha_mlp": 0.0}], modules, [1.0]) == {}
+
+
+def test_an_adapter_that_omitted_an_active_fused_parameter_is_not_read_as_the_recorded_edit():
+    """The write cannot be read as a reproduction of an edit that acted on the experts the pair form cannot hold
+    (issue #132, PR #167 review round 1)."""
+    from ablator import cli
+
+    loaded = {"model": "test/fixture-base", "resolved_revision": "abc"}
+    base = {"model": "test/fixture-base", "resolved_revision": "abc"}
+    assert cli.reproduced_recorded_edit(base, {}, 1, loaded, [], path="adapter") is True
+    assert cli.reproduced_recorded_edit(base, {}, 1, loaded, [], path="adapter",
+                                        fused_not_written={"layers.0.mlp.experts.down_proj": "no pair"}) is False
