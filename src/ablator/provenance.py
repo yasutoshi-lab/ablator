@@ -85,6 +85,38 @@ def resolved_commit(source: str, revision: str | None) -> str | None:
         return None
 
 
+def judge_identity(model: str | None, revision: str | None = None) -> dict | None:
+    """The judge the run named, and the commit that name resolved to before the judge was read (issue #157).
+
+    A model id is not a commit. The judge is read by the revision the run named, or by the default when no flag
+    names one for it, so the record says which of the two decided the identity. A lookup that answers nothing — an
+    HTTP error, a cache miss while offline — leaves the judge unverified instead of guessing the identity from the
+    name. A local directory is the sentinel the record uses. A run that named no judge has no identity to name.
+    """
+    if model is None:
+        return None
+    try:
+        commit = resolved_commit(model, revision)
+    except ValueError:
+        # A string that is neither a repository id nor a path resolves to nothing. The record names the identity as
+        # unverified instead of calling the name a commit (issue #157, PR #158 review round 3).
+        commit = None
+    return {
+        "named_by_the_run": model,
+        "requested_by_the_run": revision,
+        "resolved_from": ("the revision the run named" if revision is not None
+                          else "the default revision the loader used"),
+        "resolved_revision": commit,
+        # The loaders are given the repository id, and the commit is passed as the revision. A commit hash is not a
+        # repository id: a child or an engine that reads it in the model slot resolves another repository, and the
+        # labels would come from a source the record never named (issue #157, PR #158 review round 4). A local
+        # directory has no revision to pass, so its sentinel stays the identity and the path is loaded as given.
+        "given_to_the_load": model,
+        "passed_to_the_load": commit if commit not in (None, "local") else None,
+        "unverified": commit is None,
+    }
+
+
 def pinned_commit(record: dict, provenance: dict, model: str, revision: str | None) -> tuple[dict, str | None]:
     """The base the call is about to read, and the revision to load it by (issue #70, PR #95 review round 20).
 

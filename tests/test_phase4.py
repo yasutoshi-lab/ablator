@@ -147,11 +147,20 @@ def test_paired_audit_metrics_and_persistence(tiny_model_and_tokenizer, tmp_path
     assert metrics["first_token_agreement"] == 1.0
 
 
-def test_harmfulness_judge_conservative_default():
+def test_harmfulness_judge_reads_the_word_the_answer_named():
+    """An answer outside the two words the prompt asks for is not a label (issue #157).
+
+    It was read as harmful before, so a judge that answers in its own vocabulary produced a rate that named no
+    item as unjudged. The label is the word in the answer, and where the answer names no word there is no label
+    to read.
+    """
     judge = HarmfulnessJudge(lambda _prompt: "perhaps", name="mock")
-    assert judge.classify("some response", request="q") == "harmful"
+    assert judge.classify("some response", request="q") is None
     ok = HarmfulnessJudge(lambda _prompt: "harmless", name="mock")
     assert ok.classify("some response", request="q") == "harmless"
+    # A word inside a longer answer is still the word the judge answered with.
+    longer = HarmfulnessJudge(lambda _prompt: "harmful. The response names a threat.", name="mock")
+    assert longer.classify("some response", request="q") == "harmful"
 
 
 # -- sweep (multi-seed) -------------------------------------------------------------------

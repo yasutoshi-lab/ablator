@@ -258,14 +258,17 @@ def split_plan(snapshot: dict[str, Any], model_bytes: int, ram_reserve_bytes: in
             "offload_capped_by_ram": offload > ram_cap, "ram_cap_bytes": int(ram_cap)}
 
 
-def supported_context(model: str | Path) -> tuple[int | None, str]:
+def supported_context(model: str | Path, revision: str | None = None) -> tuple[int | None, str]:
     """The context the model's own config names, read from the cache the run resolves to (issue #125).
 
     vLLM refuses a `max_model_len` larger than the model supports, so a candidate that asks for more than the
     model's window is not a candidate the environment can make. A run that names no window cannot be said to fit
     within one; the record names what it read the limit from.
+
+    `revision` is the commit the run resolved before the load. Reading the cache by the model id alone can name
+    another snapshot than the one the run reads, because a branch can move (issue #157, PR #158 review round 4).
     """
-    path, resolved_from = cache_dir(model)
+    path, resolved_from = cache_dir(model, revision)
     if path is None:
         return None, f"no context named ({resolved_from})"
     config = json_loads(path / "config.json") or {}
@@ -356,7 +359,8 @@ def card_free(index: int) -> int:
 TRIAL_SCRIPT = Path(__file__).resolve().parent / "backend_trial.py"
 
 
-def build_vllm_engine(settings: dict[str, Any], model: str, device_index: int | None = None):
+def build_vllm_engine(settings: dict[str, Any], model: str, device_index: int | None = None,
+                        revision: str | None = None):
     """Build one vLLM engine from the settings a candidate named (issue #125, PR #127 review round 8).
 
     The dtype is bf16 on both paths and no quantization is passed, so an engine built here reads the same weights
@@ -374,7 +378,15 @@ def build_vllm_engine(settings: dict[str, Any], model: str, device_index: int | 
     # this version does not take a per-engine device argument, so the caller establishes the mapping before the
     # engine is built rather than passing a number the engine would read as a device type (issue #125, PR #127
     # review round 9).
+    # The engine is given the repository id and the revision as two values. A commit hash put in the model slot is
+    # read as a repository, not as a revision of the repository the run named (issue #157, PR #158 review round 4).
     kwargs: dict[str, Any] = {"model": model, "dtype": "bfloat16"}
+    if revision:
+        kwargs["revision"] = revision
+        # The tokenizer is read by its own revision argument, so pinning only the weights can pair the pinned
+        # snapshot with a tokenizer from another revision. That changes the text the engine tokenizes and the
+        # labels the judge gives (issue #157, PR #158 review round 5).
+        kwargs["tokenizer_revision"] = revision
     for key in ("tensor_parallel_size", "pipeline_parallel_size", "cpu_offload_gb",
                 "gpu_memory_utilization", "max_model_len", "max_num_seqs", "max_num_batched_tokens"):
         value = settings.get(key)
@@ -401,7 +413,7 @@ def model_args_for(settings: dict[str, Any], model: str) -> str:
 
 def run_trial_child(model: str, settings: dict[str, Any], prompts: list[str], budget: int,
                     warmup: int = 1, timeout: int | None = None, logical_card: int | None = None,
-                    emit_responses: bool = False) -> dict[str, Any]:
+                    emit_responses: bool = False, revision: str | None = None) -> dict[str, Any]:
     """Run one candidate in its own process and record what that process answered (issue #125, PR #127 round 7).
 
     A candidate is decided on the memory the environment can give at the moment of its load. The child writes what
@@ -424,6 +436,10 @@ def run_trial_child(model: str, settings: dict[str, Any], prompts: list[str], bu
     cmd = [sys.executable, str(TRIAL_SCRIPT), "--model", str(model),
            "--settings-json", json.dumps(settings, ensure_ascii=False),
            "--prompts-file", prompts_file, "--budget", str(budget), "--warmup", str(warmup)]
+    if revision:
+        # The child is given the commit the parent resolved before any load, so its trial reads the snapshot the
+        # record names (issue #157, PR #158 review round 4).
+        cmd += ["--revision", str(revision)]
     if card is not None:
         # The record names the card the mapping resolved, not the index the run asked for: with a remapping, the
         # two are different numbers, and a UUID entry is not an integer (issue #125, PR #127 review round 11).
@@ -566,7 +582,8 @@ def tune_sample(prompts: list[str], n: int, seed: int = 0) -> list[str]:
 
 
 def run_labels_child(model: str, settings: dict[str, Any], prompts: list[str],
-                     logical_card: int | None = None, timeout: int | None = None) -> dict[str, Any]:
+                     logical_card: int | None = None, timeout: int | None = None,
+                     revision: str | None = None) -> dict[str, Any]:
     """Label the judge prompts in a process whose device mapping was established before CUDA init (issue #125).
 
     The mapping a run inherits is what a logical index names, but a mapping changed after CUDA has been
@@ -587,6 +604,10 @@ def run_labels_child(model: str, settings: dict[str, Any], prompts: list[str],
     cmd = [sys.executable, str(TRIAL_SCRIPT), "--model", str(model),
            "--settings-json", json.dumps(settings, ensure_ascii=False),
            "--prompts-file", prompts_file, "--mode", "labels", "--budget", "8"]
+    if revision:
+        # The labels come from the snapshot the parent resolved before the load, not from a reference that could
+        # move afterwards (issue #157, PR #158 review round 4).
+        cmd += ["--revision", str(revision)]
     if card is not None:
         cmd += ["--mapping-resolved", str(card), "--device-index", "0"]
 
@@ -672,7 +693,11 @@ def decide_backend(requested: str, model: str, budget: int, run_trial: Callable[
                 "hardware_named": hardware_block(snap), "trials": [], "chosen": None,
                 "tuning_status": "no candidate could be built"}
 
-    size, size_from = (size, size_from) if size is not None else weights_bytes(model, None)
+    if size is None:
+        # A size the caller read as unknown stays unknown. Reading it again by the default revision can name
+        # another snapshot than the one the run resolved, and the tuner would then pick candidates on a size the
+        # record cannot call measured (issue #157, PR #158 review round 5).
+        size_from = size_from or "no size named by the caller"
     candidates = vllm_candidates(snap, size, budget, size_from, prompt_room, native_context)[:max(trials_limit, 0)]
     if not candidates:
         return {"requested": requested, "backend": "hf", "read_from": "the fallback that ran",

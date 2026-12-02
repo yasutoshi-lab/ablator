@@ -34,6 +34,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", required=True)
     parser.add_argument("--settings-json", required=True)
+    parser.add_argument("--revision", default=None,
+                        help="the commit the parent resolved before this process loaded anything. A "
+                             "repository id is the model slot; a commit belongs in the revision slot, so the "
+                             "engine reads the snapshot the record names (issue #157, PR #158 review round 4)")
     parser.add_argument("--prompts-file", required=True)
     parser.add_argument("--budget", type=int, required=True)
     parser.add_argument("--warmup", type=int, default=1,
@@ -63,11 +67,13 @@ def main(argv: list[str] | None = None) -> int:
     settings = json.loads(args.settings_json)
     prompts = json.loads(Path(args.prompts_file).read_text(encoding="utf-8"))
     record = {"pid": os.getpid(), "settings": settings, "prompts": len(prompts), "mode": args.mode,
+              "model_named": args.model, "revision_given_by_the_parent": args.revision,
               "mapping_resolved_by_the_parent": args.mapping_resolved,
               "device_index_in_the_child": args.device_index,
               "free_before_bytes": backend.card_free(args.device_index)}
     try:
-        engine = backend.build_vllm_engine(settings, args.model, device_index=args.device_index)
+        engine = backend.build_vllm_engine(settings, args.model, device_index=args.device_index,
+                                     revision=args.revision)
         for _ in range(max(args.warmup, 0)):
             backend.generate_and_measure(engine, prompts[:1], args.budget)
         tokens, seconds, texts = backend.generate_and_measure(

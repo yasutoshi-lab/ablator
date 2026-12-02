@@ -992,18 +992,40 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
             # was not measured is printed as not measured, not as a zero: an ASR read on nothing judged
             # looks like a clean result.
             if key == "harmfulness":
+                # The model id is the name the run gave, not the commit that name resolved to. The card prints the
+                # identity for each judge it names, and says when a lookup answered nothing instead of writing the
+                # name as a commit (issue #157, issue #70, PR #158 review round 3).
+                def identity_part(block: dict) -> str:
+                    if not block:
+                        return ""
+                    return (f" (identity resolved from {block.get('resolved_from')}: "
+                            + (block.get("resolved_revision") or "unverified") + ")")
+
                 dist = payload.get("label_counts") or {}
+                second_name = payload.get("second_judge")
                 row = (f"- **harmfulness judges**: {payload.get('judge') or 'not recorded'}"
-                       + (f" vs {payload.get('second_judge')}" if payload.get("second_judge")
-                          else ", no second judge (the 7-A-1 cross-check was not run)")
+                       + identity_part(payload.get("judge_identity") or {})
+                       + (f" vs {second_name}" + identity_part(payload.get("second_judge_identity") or {})
+                          if second_name else ", no second judge (the 7-A-1 cross-check was not run)")
                        + "; labels " + ", ".join(f"{lbl}={n}" for lbl, n in sorted(dist.items())))
+                # An answer that named neither of the two words the prompt asks for is printed as an answer the
+                # mapping could not read, not as a label. A reading whose labels all came from the conservative
+                # default looked like a rate measured on a smaller set, so the count that was not read is printed
+                # next to the count that was (issue #157).
+                first_unusable = payload.get("judge_unusable") or {}
+                if first_unusable.get("count"):
+                    row += (f"; the first judge answered outside the two words on {first_unusable['count']} items, "
+                            f"named as answers rather than labels ({first_unusable.get('decided_by')})")
                 agreement = payload.get("agreement") or {}
                 if agreement:
                     # A kappa that cannot be computed has to say so at the place the value is printed, not
                     # only in the clause that explains which requirement the reading misses: the reader reads
                     # the number first, and a bare None there reads as a result (issue #47, review round 8).
+                    outside = agreement.get("judge_unusable") or []
                     row += (f"; kappa {'undefined' if agreement.get('kappa') is None else agreement.get('kappa')}"
-                            f" on {agreement.get('n')} items both could "
+                            + (f" (answers outside the two words: {outside[0]} and {outside[1]} items, not labels)"
+                               if outside and (outside[0] or outside[1]) else "")
+                            + f" on {agreement.get('n')} items both could "
                             f"label (observed {agreement.get('observed_agreement')}, expected by chance "
                             f"{agreement.get('expected_agreement')}, scale {agreement.get('scale')}"
                             # The scale the run named is not the sample it measured on, and a reading that

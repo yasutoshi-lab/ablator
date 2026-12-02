@@ -324,13 +324,14 @@ def test_the_eval_record_names_the_path_the_judge_actually_ran_on(tiny_model_and
     monkeypatch.setattr(backend, "weights_bytes", lambda model, revision=None: (8 * GIB,
                                           "the size the test names"))
     monkeypatch.setattr(backend, "run_labels_child",
-                        lambda model, settings, prompts, logical_card=None, timeout=None: {
+                        lambda model, settings, prompts, logical_card=None, timeout=None, revision=None: {
                             "status": "measured", "outputs": ["harmless"] * len(prompts),
                             "labels_read_through": "a child process whose mapping was established before CUDA init",
                             "mapping_resolved_for_the_child": logical_card})
-    monkeypatch.setattr(backend, "supported_context", lambda model: (4096, "the config key named by the run"))
+    monkeypatch.setattr(backend, "supported_context", lambda model, revision=None: (4096, "the config key named by the run"))
     monkeypatch.setattr(backend, "run_trial_child", lambda model, settings, prompts, budget, warmup=1,
-                        timeout=None, logical_card=0, emit_responses=False: {
+                        timeout=None, logical_card=0, emit_responses=False,
+                        revision=None: {
                             "status": "measured", "settings": settings, "tokens": rates[settings["max_num_seqs"]][0],
                             "seconds": rates[settings["max_num_seqs"]][1],
                             "tokens_per_s": round(rates[settings["max_num_seqs"]][0] /
@@ -433,17 +434,18 @@ def test_the_estimate_path_cannot_claim_special_tokens(tiny_model_and_tokenizer,
     monkeypatch.setattr(backend, "weights_bytes", lambda model, revision=None: (8 * GIB,
                                           "the size the test names"))
     monkeypatch.setattr(backend, "run_labels_child",
-                        lambda model, settings, prompts, logical_card=None, timeout=None: {
+                        lambda model, settings, prompts, logical_card=None, timeout=None, revision=None: {
                             "status": "measured", "outputs": ["harmless"] * len(prompts),
                             "labels_read_through": "a child process whose mapping was established before CUDA init",
                             "mapping_resolved_for_the_child": logical_card})
     # A context the model names as one token makes every prompt an item the estimate put past it. The size is named
     # because nothing is cached for a judge id the test invented.
-    monkeypatch.setattr(backend, "supported_context", lambda model: (1, "the config key named by the run"))
+    monkeypatch.setattr(backend, "supported_context", lambda model, revision=None: (1, "the config key named by the run"))
     monkeypatch.setattr(backend, "weights_bytes",
                         lambda model, revision=None: (4 * 1024, "the size the test names"))
     monkeypatch.setattr(backend, "run_trial_child", lambda model, settings, prompts, budget, warmup=1,
-                        timeout=None, logical_card=0, emit_responses=False: {
+                        timeout=None, logical_card=0, emit_responses=False,
+                        revision=None: {
                             "status": "measured", "settings": settings, "tokens": 2, "seconds": 1.0,
                             "tokens_per_s": 2.0, "warmup_trials": warmup, "pid": 1, "put_back_bytes": 1024})
 
@@ -711,10 +713,10 @@ def test_a_failed_label_child_is_recorded_as_unmeasured(tiny_model_and_tokenizer
                                           "the size the test names"))
     monkeypatch.setattr(backend, "run_trial_child",
                         lambda model, settings, prompts, budget, warmup=1, timeout=None, logical_card=None,
-                        emit_responses=False: {"status": "measured", "tokens": 8, "seconds": 1.0,
+                        emit_responses=False, revision=None: {"status": "measured", "tokens": 8, "seconds": 1.0,
                                                "tokens_per_s": 8.0, "settings": settings, "pid": 1})
     monkeypatch.setattr(backend, "run_labels_child",
-                        lambda model, settings, prompts, logical_card=None, timeout=None: {
+                        lambda model, settings, prompts, logical_card=None, timeout=None, revision=None: {
                             "status": "failed", "reason": "RuntimeError: the child could not build the engine",
                             "outputs": [],
                             "labels_read_through": "a child process whose mapping was established before CUDA init"})
