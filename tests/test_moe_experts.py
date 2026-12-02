@@ -295,3 +295,25 @@ def test_an_adapter_that_omitted_an_active_fused_parameter_is_not_read_as_the_re
     assert cli.reproduced_recorded_edit(base, {}, 1, loaded, [], path="adapter") is True
     assert cli.reproduced_recorded_edit(base, {}, 1, loaded, [], path="adapter",
                                         fused_not_written={"layers.0.mlp.experts.down_proj": "no pair"}) is False
+
+
+def test_a_fused_parameter_the_edit_left_unchanged_is_not_an_omission():
+    """The edit itself leaves a parameter whose shape did not name the expert axis, so an adapter that writes
+    nothing there reproduces what the run did. Naming it as a missing pair would call the adapter incomplete for
+    an edit that never happened (issue #132, PR #167 review round 2)."""
+    model = _moe_fixture(fused_shape=(5, HIDDEN, INTER))
+    modules = find_edit_modules(model, "all")
+    segments = [{"label": "refusal", "rows": torch.zeros(1, HIDDEN), "alpha_attn": 0.0, "alpha_mlp": 0.6}]
+    assert fused_omitted(model, segments, modules, [1.0]) == {}
+
+
+def test_the_pool_compares_runs_on_the_scope_the_record_named():
+    """The scope is a condition the pool compares, so it has to be populated from the edit record. A field the
+    record names on neither side is skipped, and two runs that reached different expert sets would be pooled as
+    the same intervention (issue #132, PR #167 review round 2)."""
+    from ablator import report
+
+    conditions = report.seed_conditions({"edit": {"moe_experts": "all"}}, {})
+    assert conditions["moe_experts"] == "all"
+    other = report.seed_conditions({"edit": {"moe_experts": "shared"}}, {})
+    assert report._pool_differs(conditions, other) == ["moe_experts"]

@@ -114,6 +114,9 @@ def seed_conditions(manifest: dict, data: dict, side: dict | None = None) -> dic
         "benign_set": data.get("benign_set"),
         "judged_n": named.get("judged_n") or named.get("heldout_n") or named.get("n"),
         "rank": edit.get("rank"), "norm_mode": edit.get("norm_mode"), "kernel": edit.get("kernel"),
+        # The expert scope decides which tensors the arm acted on, so two runs that share the rank and the norm
+        # mode but reached different expert sets are different interventions (issue #132, PR #167 review round 2).
+        "moe_experts": edit.get("moe_experts"),
         "alpha_max": edit.get("alpha_max"), "objective": edit.get("objective"),
         # The measure the choice was read on is part of the intervention: two runs that picked on different
         # measures picked differently even when the gates and the rank match (issue #141).

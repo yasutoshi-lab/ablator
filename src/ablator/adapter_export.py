@@ -181,11 +181,15 @@ def fused_omitted(model, segments: list[dict], modules: dict, kernel) -> dict[st
     A pair is one tensor per target, so a parameter that holds several experts' projections has no pair to write.
     Naming them is not writing them: the record has to say the adapter lacks them, and a caller cannot read the
     write as a reproduction of an edit that acted on those experts. A parameter the alphas did not reach is not
-    an omission — nothing was edited there, so the adapter is read as the whole edit for that layer.
+    an omission — nothing was edited there, so the adapter is read as the whole edit for that layer. A parameter
+    whose shape did not name the expert axis is not an omission either: the edit itself left it unchanged, so the
+    adapter that writes nothing there reproduces what the run did (issue #132, PR #167 review round 2).
     """
     omitted = {}
     for entry in (modules.get("fused") or []):
         name = entry["parameter"]
+        if entry["axis"] is None:
+            continue
         layer = layer_index(name)
         strengths = [float(seg["alpha_mlp"]) * float(kernel[layer]) for seg in segments]
         if all(s == 0.0 for s in strengths):
