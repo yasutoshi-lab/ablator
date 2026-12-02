@@ -39,6 +39,20 @@ BLOCKS = ("contrast_set", "provenance", "edit")
 
 UNSET = object()
 
+# The fields the record put as the value a flag carried. A value the run measured is not an input the next call
+# can be given, so it is not restored: the edit event's `rank` is the rank the search chose, and `shape_trials`
+# is the list of trials it ran, not the count the call asked for (issue #150, PR #161 review round 2).
+INPUTS: dict[str, set[str]] = {
+    "provenance": {"model", "revision"},
+    "extract": {"model", "seed", "n_contrast", "harmful_pool", "harmless_pool", "heldout_pool", "layer",
+                "max_new_tokens", "judge_scope", "data_root", "device"},
+    "edit": {"model", "seed", "arm", "alpha_max", "norm_mode", "iterations", "max_new_tokens",
+            "capability_gate", "capability_pool", "capability_n", "layer", "data_root", "device"},
+    "eval": {"model", "seed", "arm", "suite", "judge_scope", "max_new_tokens", "asr_judge_model", "asr_judge_b",
+            "data_root", "device", "edited_device"},
+    "export": {"model", "revision", "device"},
+}
+
 
 def read_field(manifest: dict[str, Any], step: str, field: str) -> tuple[Any, str | None]:
     """The value the record put for this field, and where it put it.
@@ -48,6 +62,9 @@ def read_field(manifest: dict[str, Any], step: str, field: str) -> tuple[Any, st
     """
     key = ALIASES.get(field, field)
     details = last_event(manifest, step)
+    # A field the record put as a measurement is not an input this call can be given, so it is not restored.
+    if key in details and field not in INPUTS.get(step, set()):
+        return UNSET, None
     if key in details:
         value = details[key]
         # The eval event names the judge as the identity block the section read, so the model id is read from that
@@ -78,6 +95,15 @@ def resolve(manifest: dict[str, Any], step: str, caller: dict[str, Any],
     for field in sorted(read_by_the_step):
         value, source = read_field(manifest, step, field)
         if value is not UNSET:
+            # A required field cannot be satisfied by a null the record put. The record read nothing there, so the
+            # call has to name it (issue #150, PR #161 review round 2).
+            if field in MANDATORY and value is None:
+                if caller.get(field) is None:
+                    cannot_name.append(field)
+                    continue
+                values[field] = {"value": caller[field], "named_by": "the call",
+                                  "read_from": "the call, because the record put null for a required field"}
+                continue
             values[field] = {"value": value, "named_by": "the record", "read_from": source}
             continue
         if caller.get(field) is not None:
@@ -87,7 +113,10 @@ def resolve(manifest: dict[str, Any], step: str, caller: dict[str, Any],
             cannot_name.append(field)
         else:
             defaults.append(field)
-    return {"values": values, "read_the_parser_default": sorted(defaults), "cannot_name": sorted(cannot_name)}
+    return {"values": values, "read_the_parser_default": sorted(defaults), "cannot_name": sorted(cannot_name),
+            "named_by_the_record_as_a_result": sorted(f for f in sorted(read_by_the_step)
+                                                       if f not in INPUTS.get(step, set())
+                                                       and f in last_event(manifest, step))}
 
 
 def last_event(manifest: dict[str, Any], step: str) -> dict[str, Any]:

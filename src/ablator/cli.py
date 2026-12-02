@@ -2906,13 +2906,16 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
                               "diff": severity},
               "values": reproduce_mod.compare(original, reproduced, severity["severity"]),
               "artifact": reproduce_mod.artifact_compare(original, reproduced)}
-    manifest_mod.append_event(out_dir, reproduced, "reproduce", status="ok", **record)
+    code = next((s["exit_code"] for s in steps if s["status"] == "stopped"), 0)
+    manifest_mod.append_event(out_dir, reproduced, "reproduce", status="stopped" if code else "ok", **record)
 
     print(f"reproduced into {out_dir}. environment: {severity['severity']}")
     for step in steps:
         if step["status"] != "run":
             print(f"[{step['step']}] {step['status']}: {step['reason']}")
-    return 0
+    # A run that stopped at a step is not a successful reproduction, even though the record it wrote names the
+    # steps that ran (issue #150, PR #161 review round 2).
+    return code
 
 
 # -- parser -----------------------------------------------------------------------

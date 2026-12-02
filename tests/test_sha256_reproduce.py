@@ -248,8 +248,12 @@ def test_a_step_that_returned_a_nonzero_code_is_not_recorded_as_a_successful_ste
     for step in reproduce_mod.PIPELINE_STEPS:
         code = 1 if step == "extract" else 0
         monkeypatch.setattr(f"ablator.cli.cmd_{step}", lambda ns, c=code: c)
-    main(["reproduce", "--run-dir", str(tmp_path / "original"), "--into", str(tmp_path / "second")])
-    event = manifest_mod.load(tmp_path / "second")["events"][-1]["details"]
+    assert main(["reproduce", "--run-dir", str(tmp_path / "original"), "--into", str(tmp_path / "second")]) == 1
+    event = manifest_mod.load(tmp_path / "second")["events"][-1]
+    # A run that stopped at a step is not read as a successful reproduction, so the event and the exit code both
+    # name the stop (issue #150, PR #161 review round 2).
+    assert event["status"] == "stopped"
+    event = event["details"]
     steps = {s["step"]: s for s in event["steps"]}
     assert steps["extract"]["status"] == "stopped"
     assert steps["extract"]["exit_code"] == 1
@@ -345,3 +349,32 @@ def test_the_export_event_names_the_record_it_compared_the_content_against(tmp_p
     no_record = run_named("")["hashes_against_the_record"]
     assert no_record["compared"] is False
     assert "named no content hash" in no_record["reason"]
+
+
+def test_a_field_the_record_put_as_a_measurement_is_not_restored_as_an_input():
+    """The edit event's `rank` is the rank the search chose, not the cap the next call can be given, and
+    `shape_trials` is the list of trials it ran, not the count it asked for (issue #150, PR #161 review round 2).
+
+    Restoring a measurement as an input changes the search the reproduce run runs, so the record names the field
+    as a result it did not restore.
+    """
+    manifest = {"model": "test-model", "seed": 7, "events": [{"event": "edit", "details": {
+        "rank": 4, "shape_trials": [1, 2], "iterations": 12, "generation_budget": 256}}]}
+    fields = {"rank", "shape_trials", "iterations", "max_new_tokens"}
+    plan = reproduce_mod.resolve(manifest, "edit", {}, fields)
+    assert plan["named_by_the_record_as_a_result"] == ["rank", "shape_trials"]
+    assert plan["read_the_parser_default"] == ["rank", "shape_trials"]
+    assert plan["values"]["iterations"]["named_by"] == "the record"
+    assert plan["values"]["max_new_tokens"]["value"] == 256
+
+
+def test_a_null_the_record_put_for_a_required_field_falls_back_to_the_call():
+    """A null the record put is a value for an optional field, but a required field cannot be satisfied by
+    nothing: the call has to name it (issue #150, PR #161 review round 2).
+    """
+    fields = {"model"}
+    caller = {"model": "test-model-from-the-call"}
+    plan = reproduce_mod.resolve({"model": None, "events": []}, "edit", caller, fields)
+    assert plan["values"]["model"] == {"value": "test-model-from-the-call", "named_by": "the call",
+                                       "read_from": "the call, because the record put null for a required field"}
+    assert reproduce_mod.resolve({"model": None, "events": []}, "edit", {}, fields)["cannot_name"] == ["model"]
