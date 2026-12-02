@@ -2906,16 +2906,21 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
                               "diff": severity},
               "values": reproduce_mod.compare(original, reproduced, severity["severity"]),
               "artifact": reproduce_mod.artifact_compare(original, reproduced)}
+    # A step that stopped with a code, and a step that no side could name, are both an unsuccessful reproduction.
+    # Reading only the steps that ran would let a run that produced no record look like a reproduction (issue
+    # #150, PR #161 review round 3).
     code = next((s["exit_code"] for s in steps if s["status"] == "stopped"), 0)
-    manifest_mod.append_event(out_dir, reproduced, "reproduce", status="stopped" if code else "ok", **record)
+    unrun = [s for s in steps if s["status"] == "not_run"]
+    status = "stopped" if code else ("not_run" if unrun else "ok")
+    manifest_mod.append_event(out_dir, reproduced, "reproduce", status=status, **record)
 
     print(f"reproduced into {out_dir}. environment: {severity['severity']}")
     for step in steps:
         if step["status"] != "run":
             print(f"[{step['step']}] {step['status']}: {step['reason']}")
     # A run that stopped at a step is not a successful reproduction, even though the record it wrote names the
-    # steps that ran (issue #150, PR #161 review round 2).
-    return code
+    # steps that ran (issue #150, PR #161 review rounds 2 and 3).
+    return code or (1 if unrun else 0)
 
 
 # -- parser -----------------------------------------------------------------------

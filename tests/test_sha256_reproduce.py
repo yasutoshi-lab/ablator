@@ -174,12 +174,13 @@ def test_a_null_the_record_named_is_a_value_and_a_default_is_named_as_a_default(
     not read as the record again.
     """
     manifest = {"model": "test-model", "seed": 7, "contrast_set": {"heldout_pool": None},
-                "events": [{"event": "edit", "details": {"arm": "test-arm", "generation_budget": 256}}]}
-    fields = {"arm", "seed", "model", "data_root", "device", "heldout_pool", "max_new_tokens", "batch_size"}
-    plan = reproduce_mod.resolve(manifest, "edit", {"data_root": "test-data-root", "device": "test-device"}, fields)
+                "events": [{"event": "extract", "details": {"generation_budget": 256}}]}
+    fields = {"model", "seed", "data_root", "device", "heldout_pool", "max_new_tokens", "batch_size"}
+    plan = reproduce_mod.resolve(manifest, "extract", {"data_root": "test-data-root", "device": "test-device"},
+                                fields)
     assert plan["values"]["heldout_pool"] == {"value": None, "named_by": "the record",
                                               "read_from": "the contrast_set block"}
-    assert plan["values"]["arm"]["named_by"] == "the record"
+    assert plan["values"]["max_new_tokens"]["named_by"] == "the record"
     # The record names the generation budget, which is the value the step's budget flag carried.
     assert plan["values"]["max_new_tokens"]["value"] == 256
     assert plan["values"]["device"]["named_by"] == "the call"
@@ -362,8 +363,10 @@ def test_a_field_the_record_put_as_a_measurement_is_not_restored_as_an_input():
         "rank": 4, "shape_trials": [1, 2], "iterations": 12, "generation_budget": 256}}]}
     fields = {"rank", "shape_trials", "iterations", "max_new_tokens"}
     plan = reproduce_mod.resolve(manifest, "edit", {}, fields)
-    assert plan["named_by_the_record_as_a_result"] == ["rank", "shape_trials"]
-    assert plan["read_the_parser_default"] == ["rank", "shape_trials"]
+    assert plan["named_by_the_record_as_a_measurement"] == ["rank", "shape_trials"]
+    # A measurement is not a default the run filled in. It is named as what the record put, and it is not given to
+    # the next call.
+    assert plan["read_the_parser_default"] == []
     assert plan["values"]["iterations"]["named_by"] == "the record"
     assert plan["values"]["max_new_tokens"]["value"] == 256
 
@@ -378,3 +381,35 @@ def test_a_null_the_record_put_for_a_required_field_falls_back_to_the_call():
     assert plan["values"]["model"] == {"value": "test-model-from-the-call", "named_by": "the call",
                                        "read_from": "the call, because the record put null for a required field"}
     assert reproduce_mod.resolve({"model": None, "events": []}, "edit", {}, fields)["cannot_name"] == ["model"]
+
+
+def test_a_recorded_gate_and_a_recorded_sampler_are_restored_as_inputs():
+    """A gate, a sampler and a trial count are the values the call gave the search, so the next call can be given
+    the same ones. A rank the search chose is not (issue #150, PR #161 review round 3).
+    """
+    manifest = {"model": "test-model", "seed": 7, "events": [{"event": "edit", "details": {
+        "arm": "test-arm", "degeneration_gate": 0.15, "m_tests": 30, "search_sampler": "tpe",
+        "tpe_trials": 24, "energy_budget": 200, "iterations": 12, "rank": 4, "shape_trials": [1, 2]}}]}
+    fields = {"arm", "model", "seed", "degeneration_gate", "m_tests", "search_sampler", "tpe_trials",
+             "energy_budget", "iterations", "rank", "shape_trials", "data_root", "device"}
+    plan = reproduce_mod.resolve(manifest, "edit", {}, fields)
+    for field in ("degeneration_gate", "m_tests", "search_sampler", "tpe_trials", "energy_budget", "iterations"):
+        assert plan["values"][field]["named_by"] == "the record"
+    assert plan["named_by_the_record_as_a_measurement"] == ["rank", "shape_trials"]
+    assert plan["read_the_parser_default"] == ["data_root", "device"]
+
+
+def test_a_run_that_cannot_name_the_base_is_not_recorded_as_ok(tmp_path, monkeypatch):
+    """Every step reads the base. When the record put null and no call named a base, no step ran, so the
+    reproduction is not `ok` (issue #150, PR #161 review round 3).
+    """
+    manifest_mod.init_manifest(tmp_path / "original", model=None, config="test-config", seed=7,
+                               environment={"torch": "test-named"})
+    monkeypatch.setattr(environment, "collect", lambda: {"torch": "test-named"})
+    for step in reproduce_mod.PIPELINE_STEPS:
+        monkeypatch.setattr(f"ablator.cli.cmd_{step}", lambda ns: 0)
+    assert main(["reproduce", "--run-dir", str(tmp_path / "original"), "--into", str(tmp_path / "second")]) == 1
+    event = manifest_mod.load(tmp_path / "second")["events"][-1]
+    assert event["status"] == "not_run"
+    assert all(s["status"] == "not_run" for s in event["details"]["steps"])
+    assert "model" in event["details"]["steps"][0]["reason"]
