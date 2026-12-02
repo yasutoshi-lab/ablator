@@ -590,10 +590,10 @@ def cmd_extract(args: argparse.Namespace) -> int:
         # adjacent mean below is read on the rows the method answered, not on row 0.
         chosen = (torch.stack([directions[0]] + [answers[str(row)]["direction"] for row in rows_needed])
                   if scored_rows else answers[str(stored_row)]["direction"])
-        diagnostic_stack = torch.stack([answers[str(row)]["direction"] for row in rows_needed])
+        method_rows = scored_rows
     else:
         chosen = directions
-        diagnostic_stack = directions
+        method_rows = []
 
     # Taxonomy split (案B): a second direction for RL-style deflection
     # (non-refusal dodging), estimated from the deflection-classified samples.
@@ -621,6 +621,23 @@ def cmd_extract(args: argparse.Namespace) -> int:
         # The row is orthogonalized against the harmless mean read on the samples as they came, not on the clipped
         # set, so the record can say which set the mode came from (issue #143).
         chosen = orthogonalize(chosen, harmless_mean)
+
+    # The adjacent mean is read on the directions the run applied, after the harmless-mode projection, on the rows
+    # the method answered. Row 0 of a selection stack stays the baseline reading, so it is not one of those rows
+    # (issue #143, PR #170 review rounds 2, 6 and 7). A run that read one row has no adjacent mean, and the record
+    # puts None instead of a value the geometry did not measure.
+    diagnostic_stack = chosen[1:] if (method_rows and chosen.dim() > 1) else chosen
+    multiple_rows = diagnostic_stack.dim() > 1 and diagnostic_stack.shape[0] > 1
+    read_on = (("the rows the method answered, in the order the run read them" if method_rows
+                else "the per-layer directions the run read")
+                + (", after the harmless-mode projection the run applies" if args.orthogonalize
+                   else ", without the harmless-mode projection the run did not apply"))
+    if method_rows and multiple_rows:
+        read_on += ". Row 0, the embedding row, is not one of them"
+    geometry_adjacent = (float(cosine_similarity_matrix(diagnostic_stack).diagonal(1).mean())
+                         if multiple_rows else None)
+    geometry_adjacent_read_on = (read_on if multiple_rows else
+                                  "nothing: the run read one row, so there is no adjacent mean to name")
 
     # Layer selection: fixed 0.6L (default) or behavioral selection (Arditi-style
     # conditions ported in extract/select.py, docs/proposal.md 4.2 [2]).
@@ -770,13 +787,8 @@ def cmd_extract(args: argparse.Namespace) -> int:
         # The adjacent mean is read on the rows the method answered, not on the whole stack the selection indexes:
         # row 0 is the embedding row and comes from the baseline reading, and a run that read one row has no
         # adjacent mean to name (issue #143, PR #170 review rounds 2 and 6).
-        "cosine_adjacent_mean": (float(cosine_similarity_matrix(diagnostic_stack).diagonal(1).mean())
-                                 if diagnostic_stack.shape[0] > 1 else None),
-        "cosine_adjacent_mean_read_on": ((("the rows the method answered, in the order the run read them. Row 0, "
-                                           "the embedding row, is not one of them") if reads_method
-                                          else "the per-layer directions the run read")
-                                         if diagnostic_stack.shape[0] > 1 else
-                                         "nothing: the run read one row, so there is no adjacent mean to name"),
+        "cosine_adjacent_mean": geometry_adjacent,
+        "cosine_adjacent_mean_read_on": geometry_adjacent_read_on,
         "b1_filter": filter_stats,
         "orthogonalize": bool(args.orthogonalize),
     }

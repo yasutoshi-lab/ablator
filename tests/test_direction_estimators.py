@@ -19,7 +19,7 @@ import torch
 from ablator.evaluate.refusal import REFUSAL_LABELS
 from ablator.extract import estimators
 from ablator.extract import probe as probe_module
-from ablator.extract.direction import difference_of_means
+from ablator.extract.direction import cosine_similarity_matrix, difference_of_means
 from ablator.extract.probe import collect_position_states, position_indices, read_record
 from ablator.extract.stability import MIN_SAMPLES_PER_COMPONENT, subspace_similarity
 from ablator.report import _pool_differs, seed_conditions
@@ -446,9 +446,10 @@ def test_the_layer_selection_reads_the_direction_the_method_answered(tmp_path, m
 
     geometry = json.loads((run_dir / "direction" / "geometry.json").read_text(encoding="utf-8"))
     assert geometry["estimator"]["layers_read"].startswith("the method ran at the rows the selection scores")
-    # The adjacent mean is read on the rows the method answered, not on the whole stack the selection indexes.
-    assert geometry["cosine_adjacent_mean_read_on"] == ("the rows the method answered, in the order the run read "
-                                                        "them. Row 0, the embedding row, is not one of them")
+    # The adjacent mean is read on the rows the method answered, in the order the run read them, and not on row 0.
+    assert geometry["cosine_adjacent_mean_read_on"] == (
+        "the rows the method answered, in the order the run read them, without the harmless-mode projection the "
+        "run did not apply. Row 0, the embedding row, is not one of them")
 
 
 def test_a_row_that_only_got_padding_is_not_read_as_a_token_appended_after_the_text():
@@ -790,7 +791,44 @@ def test_the_selection_is_not_stopped_by_the_embedding_row_it_does_not_score(tmp
     assert geometry["estimator"]["layers_read"].startswith("the method ran at the rows the selection scores")
 
 
-def test_a_layer_outside_the_candidate_range_is_not_a_row_the_run_needs(tmp_path, monkeypatch):
+def test_the_adjacent_mean_is_read_on_the_directions_the_run_applied(tmp_path, monkeypatch):
+    """A run that applies the harmless-mode projection cannot report geometry for directions it did not apply, so
+    the adjacent mean is read after the projection (issue #143, PR #170 review round 7)."""
+    import json
+
+    from ablator import cli
+    from ablator.extract import select
+
+    same = torch.full((10, 2), 0.5)
+    answered = torch.stack([torch.tensor([0.0, 1.0])] + [torch.tensor([1.0, 0.0])] * 8
+                            + [torch.tensor([9.0, 0.0])])
+
+    def fake_select(model, tokenizer, direction, harmful, harmless, **kwargs):
+        return {"layer": 2, "scores": [{"layer": 2, "non_refusal_rate": 0.5, "judged": 4, "kl": 0.05}],
+                "judge_scope": "answer_segment", "decidable": True, "reason": "the test put it",
+                "floor": 0.1, "m_tests": 1, "threshold": 0.2, "fixed_layer": 2}
+
+    monkeypatch.setattr(select, "select_layer", fake_select)
+    same = torch.full((10, 2), 0.5)
+    # Two rows whose median directions differ before the projection and land on the same direction after it, so the
+    # recorded mean shows which side the geometry read.
+    row_a = torch.stack([torch.tensor([0.0, 1.0])] + [torch.tensor([1.0, 0.0])] * 9)
+    row_b = torch.stack([torch.tensor([0.1, 0.8])] + [torch.tensor([1.5, 0.2])] * 9)
+    run_dir = _extract_env(tmp_path, monkeypatch, _row_states([same, row_a, row_b, row_a, row_b], [same] * 5),
+                           layers=4)
+    assert cli.main(["extract", "--run-dir", str(run_dir), "--model", "test/fixture-base",
+                     "--estimator", "median_of_means", "--select-layer", "--n-contrast", "10",
+                     "--no-probe-budget", "--device", "cpu"]) == 0
+
+    geometry = json.loads((run_dir / "direction" / "geometry.json").read_text(encoding="utf-8"))
+    assert geometry["cosine_adjacent_mean_read_on"] == (
+        "the rows the method answered, in the order the run read them, after the harmless-mode projection the run "
+        "applies. Row 0, the embedding row, is not one of them")
+    medians = [estimators.median_of_means(row, same, paired_by="the test put them in order")[0]
+               for row in (row_a, row_b, row_a)]
+    unprojected = float(cosine_similarity_matrix(torch.stack(medians)).diagonal(1).mean())
+    assert abs(geometry["cosine_adjacent_mean"] - 1.0) < 1e-6
+    assert abs(geometry["cosine_adjacent_mean"] - unprojected) > 0.1
     """A run that selects a layer stores a layer it scored. `--layer` outside the candidate range is ignored by the
     selection, so an unanswered reading there cannot stop an otherwise valid run (issue #143, PR #170 review
     round 6)."""
