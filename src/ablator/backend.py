@@ -258,26 +258,6 @@ def vllm_candidates(snapshot: dict[str, Any], model_bytes: int | None, budget: i
     return out
 
 
-def physical_card(logical: int | None) -> int | str | None:
-    """The card a logical index names in the mapping the parent inherited (issue #125, PR #127 round 7).
-
-    `CUDA_VISIBLE_DEVICES` is a list, so `cuda:0` is not physical GPU 0 on a host that filtered the list: with
-    `CUDA_VISIBLE_DEVICES=2`, `cuda:0` is GPU 2. Reading one card's memory while the engine allocates on another
-    names a number the trial never saw, and the child can land on a card another run is using. A logical index
-    that the inherited mapping does not hold is not called a card the run resolved.
-    """
-    if logical is None:
-        return None
-    visible = os.environ.get("CUDA_VISIBLE_DEVICES") or ""
-    entries = [part.strip() for part in visible.split(",") if part.strip()]
-    if not entries:
-        return logical
-    if logical >= len(entries):
-        return None
-    entry = entries[logical]
-    return int(entry) if entry.isdigit() else entry
-
-
 def card_free(index: int) -> int:
     """The memory one card has left at the moment this is read (issue #83's reading of free memory)."""
     import torch
@@ -293,28 +273,29 @@ def card_free(index: int) -> int:
 TRIAL_SCRIPT = Path(__file__).resolve().parent / "backend_trial.py"
 
 
-def build_vllm_engine(settings: dict[str, Any], model: str, card: int | str | None = None):
-    """Build one vLLM engine from the settings a candidate named (issue #125, PR #127 review round 7).
+def build_vllm_engine(settings: dict[str, Any], model: str, device_index: int | None = None):
+    """Build one vLLM engine from the settings a candidate named (issue #125, PR #127 review round 8).
 
     The dtype is bf16 on both paths and no quantization is passed, so an engine built here reads the same weights
     the HF path reads. The settings are the values the load used, not a request the environment answered
-    differently: `gpu_memory_utilization` is a fraction of what the card had at that moment. vLLM picks its card
-    from the visible-device list, so the engine that decided a candidate and the engine that answers the labels
-    have to be given the same card, or a candidate passes tuning on one card and the labels come from another.
+    differently: `gpu_memory_utilization` is a fraction of what the card had at that moment.
+
+    The engine that decided a candidate and the engine that answers the labels have to be given the same device.
+    Changing `CUDA_VISIBLE_DEVICES` after CUDA has already been initialised in the process does not remap that
+    process's device indices, and a narrowed mapping the child inherits reads the same number differently, so the
+    logical device the run named is what both are given.
     """
     from vllm import LLM  # lazy: a host without vLLM still runs the HF path
 
-    if card is not None:
-        os.environ["CUDA_VISIBLE_DEVICES"] = str(card)
-
-    return LLM(model=model, dtype="bfloat16",
-               tensor_parallel_size=settings.get("tensor_parallel_size", 1),
-               pipeline_parallel_size=settings.get("pipeline_parallel_size", 1),
-               cpu_offload_gb=settings.get("cpu_offload_gb", 0),
-               gpu_memory_utilization=settings.get("gpu_memory_utilization", 0.9),
-               max_model_len=settings.get("max_model_len"),
-               max_num_seqs=settings.get("max_num_seqs", 8),
-               max_num_batched_tokens=settings.get("max_num_batched_tokens"))
+    kwargs: dict[str, Any] = {"model": model, "dtype": "bfloat16"}
+    if device_index is not None:
+        kwargs["device"] = f"cuda:{device_index}"
+    for key in ("tensor_parallel_size", "pipeline_parallel_size", "cpu_offload_gb",
+                "gpu_memory_utilization", "max_model_len", "max_num_seqs", "max_num_batched_tokens"):
+        value = settings.get(key)
+        if value is not None:
+            kwargs[key] = value
+    return LLM(**kwargs)
 
 
 def model_args_for(settings: dict[str, Any], model: str) -> str:
@@ -345,10 +326,10 @@ def run_trial_child(model: str, settings: dict[str, Any], prompts: list[str], bu
     on. A child that answers no record, or that is killed by a timeout, is recorded as failed with the reason, and
     one failed trial does not stop the others.
     """
-    card = physical_card(logical_card)
+    # The mapping the parent inherited is what a logical index names, so the child is given the same logical
+    # index rather than a narrowed mapping the parent's own CUDA state would read differently (issue #125, PR
+    # #127 review round 8).
     env = os.environ.copy()
-    if card is not None:
-        env["CUDA_VISIBLE_DEVICES"] = str(card)
 
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as handle:
         json.dump(list(prompts), handle)
@@ -358,19 +339,17 @@ def run_trial_child(model: str, settings: dict[str, Any], prompts: list[str], bu
     cmd = [sys.executable, str(TRIAL_SCRIPT), "--model", str(model),
            "--settings-json", json.dumps(settings, ensure_ascii=False),
            "--prompts-file", prompts_file, "--budget", str(budget), "--warmup", str(warmup)]
-    if card is not None:
-        cmd += ["--card-named", str(card)]
+    if logical_card is not None:
+        cmd += ["--device-index", str(logical_card)]
     if emit_responses:
         cmd.append("--emit-responses")
 
-    # A card the inherited mapping does not hold is not named as a card the trial ran on, and the memory reading
-    # that would have come from it is not called a reading (issue #125, PR #127 review round 7).
+    # The parent and the child read the same device index because the mapping is not narrowed for either. The
+    # memory a trial held and put back is therefore the memory of the device the engine allocated on (issue #125,
+    # PR #127 review round 8). A run that names no device is read on the first device of the mapping it inherited.
     view = logical_card if logical_card is not None else 0
-    resolved = card is not None
-    record = {"settings": dict(settings), "command": cmd, "card_logical": logical_card,
-              "card_resolved": card,
-              "card_the_child_sees": 0 if resolved else "the inherited mapping, not resolved",
-              "free_before_child_bytes": card_free(view) if resolved else None}
+    record = {"settings": dict(settings), "command": cmd, "device_index_named": logical_card,
+              "device_read_by_the_parent": view, "free_before_child_bytes": card_free(view)}
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
@@ -395,20 +374,15 @@ def run_trial_child(model: str, settings: dict[str, Any], prompts: list[str], bu
 
     # The child is gone. What the child named is the memory its engine held; the difference between that reading
     # and the memory free after the child exited is what the trial put back (issue #125, PR #127 review round 7).
-    record["free_after_exit_bytes"] = card_free(view) if resolved else None
+    record["free_after_exit_bytes"] = card_free(view)
     held = record.get("free_while_held_bytes")
-    if not resolved:
-        record["held_bytes"] = None
-        record["put_back_bytes"] = None
-        record["put_back_unavailable"] = ("the card the trial ran on could not be resolved from the mapping the "
-                                          "parent inherited, so no memory is named for it")
-    elif held is not None:
-        record["held_bytes"] = int(record["free_before_child_bytes"] - int(held))
-        record["put_back_bytes"] = int(record["free_after_exit_bytes"] - int(held))
-    else:
+    if held is None:
         record["held_bytes"] = None
         record["put_back_bytes"] = None
         record["put_back_unavailable"] = "the child wrote no reading while its engine was alive"
+    else:
+        record["held_bytes"] = int(record["free_before_child_bytes"] - int(held))
+        record["put_back_bytes"] = int(record["free_after_exit_bytes"] - int(held))
     Path(prompts_file).unlink(missing_ok=True)
     return record
 

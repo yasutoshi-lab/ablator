@@ -1297,8 +1297,6 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # kept resident while the next candidate loads makes that candidate fail for a reason the record would read
         # as the candidate's own shape. The child writes its trial record and exits with its allocation, so the
         # record can name the memory the trial put back (issue #125, PR #127 review round 1).
-        card = backend.physical_card(device_index_of(args.device))
-
         def run_trial(settings: dict) -> dict:
             return backend.run_trial_child(args.asr_judge_model, settings, tune_prompts, args.max_new_tokens,
                                            warmup=args.tune_warmup, timeout=args.tune_timeout,
@@ -1323,7 +1321,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
             # review round 7).
             asr_judge = HarmfulnessJudge.from_engine(args.asr_judge_model,
                                                      backend.build_vllm_engine(engine_settings,
-                                                                            args.asr_judge_model, card=card),
+                                                                            args.asr_judge_model,
+                                                                            device_index=device_index_of(args.device)),
                                                      engine_settings)
         else:
             asr_judge = HarmfulnessJudge.from_hf(args.asr_judge_model, device=args.device)

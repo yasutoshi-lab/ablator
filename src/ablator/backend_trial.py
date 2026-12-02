@@ -43,19 +43,19 @@ def main(argv: list[str] | None = None) -> int:
                         help="put the text this process generated in the record, so a comparison can be read on "
                              "the same text the trial ran on. Off by default: a trial record names the count it "
                              "was measured on, not the text it generated")
-    parser.add_argument("--card-named", default=None,
-                        help="the physical card the parent set aside for this trial. The process sees it as its "
-                             "own first device, so the record names the physical card and the view separately "
-                             "(issue #125, PR #127 review round 6)")
+    parser.add_argument("--device-index", type=int, default=0,
+                        help="the device this process reads its free memory from, the same index the engine was "
+                             "given. The mapping is not narrowed here, so the parent and this process name the "
+                             "same device (issue #125, PR #127 review round 8)")
     args = parser.parse_args(argv)
 
     settings = json.loads(args.settings_json)
     prompts = json.loads(Path(args.prompts_file).read_text(encoding="utf-8"))
     record = {"pid": os.getpid(), "settings": settings, "prompts": len(prompts),
-             "card_named": args.card_named, "view_index": 0,
-             "free_before_bytes": backend.card_free(0)}
+              "device_index_named": args.device_index,
+              "free_before_bytes": backend.card_free(args.device_index)}
     try:
-        engine = backend.build_vllm_engine(settings, args.model)
+        engine = backend.build_vllm_engine(settings, args.model, device_index=args.device_index)
         for _ in range(max(args.warmup, 0)):
             backend.generate_and_measure(engine, prompts[:1], args.budget)
         tokens, seconds, texts = backend.generate_and_measure(engine, prompts, args.budget, args.emit_responses)
@@ -69,7 +69,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # The engine is still alive here, so this is what the trial held, not what it put back. The parent reads the
     # memory after this process exits and names the two apart (issue #125, PR #127 review round 6).
-    record["free_while_held_bytes"] = backend.card_free(0)
+    record["free_while_held_bytes"] = backend.card_free(args.device_index)
     print(json.dumps(record, ensure_ascii=False))
     return 0
 

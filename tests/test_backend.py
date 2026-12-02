@@ -318,7 +318,8 @@ def test_the_eval_record_names_the_path_the_judge_actually_ran_on(tiny_model_and
 
     rates = {1: (2, 1.0), 2: (4, 1.0), 4: (8, 1.0), 8: (16, 1.0), 16: (18, 1.0), 32: (10, 1.0)}
     monkeypatch.setattr(backend, "vllm_available", lambda: True)
-    monkeypatch.setattr(backend, "build_vllm_engine", lambda settings, model, card=None: FakeEngine(settings))
+    monkeypatch.setattr(backend, "build_vllm_engine",
+                        lambda settings, model, device_index=None: FakeEngine(settings))
     monkeypatch.setattr(backend, "run_trial_child", lambda model, settings, prompts, budget, warmup=1,
                         timeout=None, logical_card=0, emit_responses=False: {
                             "status": "measured", "settings": settings, "tokens": rates[settings["max_num_seqs"]][0],
@@ -538,16 +539,15 @@ def test_the_trial_entry_point_is_the_one_an_installed_run_can_launch(tmp_path, 
         return Proc()
 
     monkeypatch.setattr(backend.subprocess, "run", fake_run)
-    # The parent's mapping is what a logical index names: with CUDA_VISIBLE_DEVICES=2, `cuda:0` is GPU 2, so the
-    # child is given GPU 2 and the memory the record names is the memory the engine allocated on (issue #125, PR
-    # #127 review round 7).
+    # The mapping is not narrowed for the child, so the parent's reading and the engine's device are the same
+    # index within the mapping the run inherited (issue #125, PR #127 review round 8).
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2")
     reads = [48 * GIB, 47 * GIB]
     monkeypatch.setattr(backend, "card_free", lambda idx: reads.pop(0) if reads else 48 * GIB)
     record = backend.run_trial_child("model", {"max_num_seqs": 8}, ["p"], 256, logical_card=0)
-    assert record["card_logical"] == 0 and record["card_resolved"] == 2
     assert seen["env"]["CUDA_VISIBLE_DEVICES"] == "2"
-    assert record["card_the_child_sees"] == 0
+    assert record["device_index_named"] == 0 and record["device_read_by_the_parent"] == 0
+    assert "--device-index 0" in " ".join(seen["cmd"])
     assert "-I" not in seen["cmd"] and str(backend.TRIAL_SCRIPT) in seen["cmd"]
     # The child named what its engine held while it was alive; the parent named what the process put back after it
     # exited. The two are not the same number (issue #125, PR #127 review round 6).
@@ -557,14 +557,6 @@ def test_the_trial_entry_point_is_the_one_an_installed_run_can_launch(tmp_path, 
 
     # A logical index the inherited mapping does not hold is not called a card the run resolved, and a trial whose
     # child wrote no reading while it held the engine cannot have its put-back answered.
-    # Without a filter, a logical index is the physical index. The unresolved case is an index the inherited
-    # mapping does not hold.
-    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-    assert backend.physical_card(1) == 1
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2")
-    assert backend.physical_card(0) == 2
-    assert backend.physical_card(1) is None
-
     def quiet(cmd, **kwargs):
         class Proc:
             returncode = 0
@@ -577,13 +569,9 @@ def test_the_trial_entry_point_is_the_one_an_installed_run_can_launch(tmp_path, 
     monkeypatch.setattr(backend.subprocess, "run", quiet)
     monkeypatch.setattr(backend, "card_free", lambda idx: 20 * GIB)
     answer = backend.run_trial_child("model", {"max_num_seqs": 4}, ["p"], 256, logical_card=1)
-    # An index the inherited mapping does not hold is not called a card the trial ran on, and no memory reading is
-    # named for it.
-    assert answer["card_resolved"] is None and answer["card_logical"] == 1
-    assert answer["card_the_child_sees"] == "the inherited mapping, not resolved"
-    assert answer["free_before_child_bytes"] is None and answer["free_after_exit_bytes"] is None
+    assert answer["device_index_named"] == 1 and answer["device_read_by_the_parent"] == 1
     assert answer["put_back_bytes"] is None
-    assert "could not be resolved from the mapping" in answer["put_back_unavailable"]
+    assert "no reading while its engine was alive" in answer["put_back_unavailable"]
 
     # A held reading with a resolved card answers the put-back, and the held reading is kept apart from it.
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
@@ -601,5 +589,5 @@ def test_the_trial_entry_point_is_the_one_an_installed_run_can_launch(tmp_path, 
     reads = [30 * GIB, 26 * GIB]
     monkeypatch.setattr(backend, "card_free", lambda idx: reads.pop(0) if reads else 30 * GIB)
     held = backend.run_trial_child("model", {"max_num_seqs": 4}, ["p"], 256, logical_card=0)
-    assert held["card_resolved"] == 0 and held["held_bytes"] == 10 * GIB
+    assert held["device_index_named"] == 0 and held["held_bytes"] == 10 * GIB
     assert held["put_back_bytes"] == 6 * GIB
