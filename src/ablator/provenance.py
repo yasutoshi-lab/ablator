@@ -154,15 +154,36 @@ def max_memory_parts() -> tuple[dict[Any, Any] | None, dict[str, Any]]:
     return parsed, parts
 
 
-def largest_shard_file(source: Any) -> dict[str, Any] | None:
-    """The largest single file the load reads as one unit (issue #154).
+def shard_source_dir(source: Any, revision: str | None = None) -> tuple[Path | None, str]:
+    """The dir the load reads weight files from, and how the record knows it (issue #154, PR #156 review round 3).
 
-    A shard file is assigned to a device as a unit, so a per-device weight budget smaller than the file cannot be
-    enforced: the load puts the whole file there. The size is read from the files the run names, not from the
-    index's total, because the total is spread over files and a file is the unit the device map moves.
+    A repo id is not a dir on disk, but the load resolves a snapshot in the Hub cache. The record names which side
+    it read: the dir the run named, the cache entry the run resolved, or nothing when no entry was there. A record
+    that names a file for a repo id it never resolved reads as a reading the run did not take.
     """
     path = Path(source)
-    if not path.is_dir():
+    if path.is_dir():
+        return path, "the dir the run named"
+    cache = Path(os.environ.get("HF_HUB_CACHE") or Path.home() / ".cache" / "huggingface" / "hub")
+    entry = cache / f"models--{str(source).replace('/', '--')}"
+    if not entry.is_dir():
+        return None, "the run named a repo id, and no cache entry was read"
+    snapshots = sorted((entry / "snapshots").glob("*"))
+    if not snapshots:
+        return None, "the cache entry has no snapshot dir, so no weight file was read"
+    picked = next((s for s in snapshots if revision and s.name == revision), snapshots[0])
+    return picked, f"the cache entry the run resolved for the repo id the run named ({picked.name})"
+
+
+def largest_shard_file(source: Any, revision: str | None = None) -> dict[str, Any] | None:
+    """The largest single file the load reads (issue #154).
+
+    A shard file is not the unit the device map moves: the device map assigns modules, and a shard can carry tensors
+    for several modules. The size is read from the files the run resolved, not from the index's total, because the
+    total is spread over files (issue #154, PR #156 review round 2).
+    """
+    path, read_from = shard_source_dir(source, revision)
+    if path is None:
         return None
     index = path / "model.safetensors.index.json"
     if index.is_file():
@@ -175,7 +196,7 @@ def largest_shard_file(source: Any) -> dict[str, Any] | None:
         return None
     name, size = max(sizes, key=lambda row: row[1])
     return {"file": name, "size_bytes": int(size), "files_read": len(sizes),
-            "read_from": "the file sizes on the disk the run names",
+            "read_from": f"the file sizes on {read_from}",
             "is_not_the_unit_the_device_map_moves": ("a shard file can carry tensors for several modules, and the "
                                                      "device map assigns modules, not files (issue #154, PR #156 "
                                                      "review round 2)")}
@@ -256,27 +277,35 @@ def cap_record(device: Any, cap: dict[Any, Any] | None, *, loaded: bool,
             smaller = sorted(str(k) for k, entry in parts.get("per_device", {}).items()
                              if isinstance(entry.get("weight_budget_used"), int) and
                              entry["weight_budget_used"] < largest_shard["size_bytes"])
-            smaller, not_compared, compared = [], [], []
+            smaller, bigger, equal, not_compared = [], [], [], []
             for k, entry in parts.get("per_device", {}).items():
                 budget = entry.get("weight_budget_used")
                 if isinstance(budget, int):
                     if budget < largest_shard["size_bytes"]:
                         smaller.append(str(k))
+                    elif budget > largest_shard["size_bytes"]:
+                        bigger.append(str(k))
                     else:
-                        compared.append(str(k))
+                        equal.append(str(k))
                 else:
                     # A budget the record cannot read as a number is not a budget the file was compared against.
                     not_compared.append(str(k))
+            named = []
+            if smaller:
+                named.append(f"the file is bigger than the weight budget for {', '.join(smaller)}")
+            if bigger:
+                named.append(f"the file fits inside the weight budget for {', '.join(bigger)}")
+            if equal:
+                named.append(f"the file equals the weight budget for {', '.join(equal)}")
+            if not_compared:
+                named.append(f"{', '.join(not_compared)} names a budget the record cannot compare as a number")
+            if not named:
+                named.append("no budget was read, so the file was not compared")
             row["shard_note"] = (
                 f"the largest shard file ({largest_shard['file']}, {largest_shard['size_bytes']} B) is a file size, "
                 "not a unit the device map moves: a shard can carry tensors for several modules, so the record "
-                "does not claim which device the file went to. "
-                + (f"The file is bigger than the weight budget for {', '.join(smaller)}. " if smaller else
-                   ("Every budget the record read is bigger than the file. " if compared else
-                   "No budget was compared against the file. "))
-                + (f"{', '.join(not_compared)} names a budget the record cannot compare. " if not_compared else
-                   "Every budget in the record was compared. ")
-                + "(issue #154, PR #156 review round 2)")
+                "does not claim which device the file went to. " + "; ".join(named) +
+                ". Only the budgets the record read as numbers are named here (issue #154, PR #156 review round 3).")
     return row
 
 

@@ -154,7 +154,11 @@ def _resolve_batch(args, model, tokenizer, prompts, kind: str, named_by: str, se
         record["cache_written_to"] = str(path)
     if record.get("adopted") is None:
         if run_dir is not None and manifest is not None:
-            manifest_mod.append_event(run_dir, manifest, event or "batch", status="error",
+            # The trials are recorded, but not as a completed eval: readers pick the latest `eval` event without
+            # checking its status, so a failure written under that name would take the conditions, the prompt
+            # identity and the retention estimate of an earlier successful eval away from the record (issue #154,
+            # PR #156 review round 3).
+            manifest_mod.append_event(run_dir, manifest, "batch_search", status="error", for_event=event,
                                       batch_search=record, error=record.get("reason"))
         raise RuntimeError(record.get("reason"))
     record["used"] = int(record["adopted"])
@@ -1244,7 +1248,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         base_cap, base_parts = max_memory_parts()
         base_model, tokenizer = load_model_and_tokenizer(args.model, load_revision, device=args.device,
                                                          max_memory=base_cap)
-        base_shard = largest_shard_file(args.model)
+        base_shard = largest_shard_file(args.model, load_revision)
         edited_model = None
         if artifacts.exists():
             # The artifact is read as it stands, even when the run has no save or export event that produced it
@@ -1264,9 +1268,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
             from .edit.search import apply_final_edit as _afe
 
             edited_cap, edited_parts = max_memory_parts()
-            # A reconstruction read no artifact, so the shard size is named for the model the mapping loaded (issue
-            # #154, PR #156 review round 2).
-            edited_shard = largest_shard_file(args.model)
+            # A reconstruction read no artifact, so the shard size is named for the model the mapping loaded, on
+            # the revision this call pinned before loading (issue #154, PR #156 review rounds 2 and 3).
+            edited_shard = largest_shard_file(args.model, load_revision)
             edited_model, tokenizer_e = load_model_and_tokenizer(
                 args.model, load_revision, device=args.edited_device or args.device, max_memory=edited_cap)
             direction = _load_direction(run_dir).to(real_device(edited_model))

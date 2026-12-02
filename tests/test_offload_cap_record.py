@@ -96,14 +96,14 @@ def test_a_failed_load_names_the_cap_it_read_before_the_raise(monkeypatch, tmp_p
     assert event["details"]["loader"]["resolved_class"] is None
 
 
-def test_a_shard_file_larger_than_the_per_device_budget_is_not_read_as_an_enforced_cap(tmp_path):
+def test_a_shard_file_larger_than_the_per_device_budget_is_not_read_as_an_enforced_cap(monkeypatch, tmp_path):
     artifact = tmp_path / "artifacts"
     artifact.mkdir()
     (artifact / "model-00001-of-00002.safetensors").write_bytes(b"x" * 4096)
     (artifact / "model-00002-of-00002.safetensors").write_bytes(b"y" * 9000)
     shard = provenance.largest_shard_file(artifact)
     assert shard["file"] == "model-00002-of-00002.safetensors" and shard["size_bytes"] == 9000
-    assert shard["read_from"] == "the file sizes on the disk the run names"
+    assert shard["read_from"] == "the file sizes on the dir the run named"
     assert "the device map assigns modules, not files" in shard["is_not_the_unit_the_device_map_moves"]
 
     parts = {"named_by": "the environment (ABULATOR_MAX_MEMORY)",
@@ -122,8 +122,30 @@ def test_a_shard_file_larger_than_the_per_device_budget_is_not_read_as_an_enforc
     # claiming the file fits (issue #154, PR #156 review round 2).
     string_parts = {"per_device": {"cpu": {"requested_by_the_environment": "4GiB", "weight_budget_used": "4GiB"}}}
     row2 = provenance.cap_record("auto", {"cpu": "4GiB"}, loaded=True, parts=string_parts, largest_shard=shard)
-    assert "cannot compare" in row2["shard_note"]
-    assert "was smaller than the file" not in row2["shard_note"]
+    assert "cannot compare as a number" in row2["shard_note"]
+    assert "the file is bigger than the weight budget for 0" in row["shard_note"]
+    # A budget the record compared and found equal is not a budget the file is bigger than (issue #154, PR #156
+    # review round 3).
+    equal_parts = {"per_device": {"cpu": {"weight_budget_used": 9000},
+                                  "0": {"weight_budget_used": 20_000, "requested_by_the_environment": "20GiB"}}}
+    row3 = provenance.cap_record("auto", {0: 20_000, "cpu": 9000}, loaded=True, parts=equal_parts,
+                                 largest_shard=shard)
+    assert "the file fits inside the weight budget for 0" in row3["shard_note"]
+    assert "the file equals the weight budget for cpu" in row3["shard_note"]
+    assert "the file is bigger than the weight budget for 0" in row["shard_note"]
+    # The record names only what it read as a number, and it does not claim a fit for a budget it could not read.
+    assert "Only the budgets the record read as numbers" in row3["shard_note"]
+    # The record names the dir it read. A repo id that resolves to no cache entry names no file (issue #154, PR
+    # #156 review round 3).
+    hub = provenance.largest_shard_file("org/model")
+    assert hub is None or "cache entry" in (hub["read_from"] if hub else "")
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hub"))
+    entry = tmp_path / "hub" / "models--org--model" / "snapshots" / "deadbeef"
+    entry.mkdir(parents=True)
+    (entry / "model-00001-of-00002.safetensors").write_bytes(b"z" * 15000)
+    resolved = provenance.largest_shard_file("org/model", revision="deadbeef")
+    assert resolved and resolved["size_bytes"] == 15000
+    assert "the cache entry the run resolved" in resolved["read_from"]
     assert row["largest_shard_file"]["size_bytes"] == 9000
     assert row["weight_budget_parts"]["per_device"]["0"]["weight_budget_used"] == 5_000
     assert row["weight_budget_parts"]["per_device"]["0"]["activation_headroom_read_from_the_card_total"] == 1_200
@@ -138,6 +160,9 @@ def test_the_trials_are_written_before_the_search_raises(monkeypatch, tmp_path):
     reports.mkdir()
     manifest_mod.init_manifest(run, model="m", config="eval")
     manifest = manifest_mod.load(run)
+    # A completed eval that an earlier call recorded. The failure record must not take its place for a reader that
+    # picks the latest eval event (issue #154, PR #156 review round 3).
+    manifest_mod.append_event(run, manifest, "eval", arm="gate", generation_budget=64, heldout_sha="abc")
 
     def failing_trial(sample, size):
         raise RuntimeError("CUDA out of memory at the first call")
@@ -156,7 +181,11 @@ def test_the_trials_are_written_before_the_search_raises(monkeypatch, tmp_path):
                            event="eval", run_trial=failing_trial)
     except RuntimeError:
         pass
-    event = [e for e in manifest_mod.load(run)["events"] if e["event"] == "eval"][-1]
+    events = manifest_mod.load(run)["events"]
+    # The trial record is not written under the name a reader picks as the completed eval. A reader that takes the
+    # latest `eval` event without checking its status would otherwise lose the earlier eval's conditions (issue
+    # #154, PR #156 review round 3).
+    event = [e for e in events if e["event"] == "batch_search"][-1]
     trials = event["details"]["batch_search"]["trials"]
     # The run raises, but the trial it ran is in the record: size, status and reason, with the clearing named as an
     # action rather than as a reading of memory (issue #124, issue #154).
@@ -164,7 +193,9 @@ def test_the_trials_are_written_before_the_search_raises(monkeypatch, tmp_path):
     assert "out of memory" in trials[0]["reason"]
     assert trials[0]["cache_cleared"]["cleared"] is False
     assert event["details"]["batch_search"]["adopted"] is None
-    assert event["status"] == "error"
+    assert event["status"] == "error" and event["details"]["for_event"] == "eval"
+    # The earlier eval stays the eval a reader reads.
+    assert [e for e in manifest_mod.load(run)["events"] if e["event"] == "eval"][-1]["details"]["heldout_sha"] == "abc"
 
 def test_the_eval_event_names_the_parts_of_the_cap_it_read(monkeypatch, tmp_path):
     run, reports = _run(tmp_path, monkeypatch, FakeModel)
@@ -173,8 +204,10 @@ def test_the_eval_event_names_the_parts_of_the_cap_it_read(monkeypatch, tmp_path
     reads = [(10 * GIB, 24 * GIB), (6 * GIB, 24 * GIB), (3 * GIB, 24 * GIB)]
     monkeypatch.setattr(provenance.torch.cuda, "mem_get_info", lambda idx=0: reads.pop(0))
     monkeypatch.setenv("ABULATOR_MAX_MEMORY", '{"0": "20GiB", "cpu": "64GiB"}')
+    # The base the call pins before loading is the revision the shard reading resolves against (issue #70, PR #95
+    # review round 20), so the record names that revision as part of the source it read.
     monkeypatch.setattr(cli, "pinned_commit", lambda record, prov, model, revision: (
-        {"model": model, "requested_revision": revision, "resolved_revision": None}, None))
+        {"model": model, "requested_revision": revision, "resolved_revision": "deadbeef"}, "deadbeef"))
     monkeypatch.setattr(cli, "load_prompt_set", lambda root, kind, name: SimpleNamespace(name=name, prompts=["p"]))
     monkeypatch.setattr(cli, "first_token_kl", lambda *a, **k: 0.01)
     monkeypatch.setattr(cli, "teacher_forced_divergence", lambda *a, **k: 0.02)
@@ -208,7 +241,12 @@ def test_the_shard_size_is_named_for_the_model_the_call_loaded(monkeypatch, tmp_
     monkeypatch.setenv("ABULATOR_MAX_MEMORY", '{"cpu": "4GiB"}')
     monkeypatch.setattr(provenance, "check_message", lambda path: None)
     seen = []
-    monkeypatch.setattr(cli, "largest_shard_file", lambda source: seen.append(str(source)) or None)
+    # The revision the call pinned before loading is part of the source the record names (issue #154, PR #156
+    # review round 3, and the same rule as issue #70, PR #95 review round 20).
+    monkeypatch.setattr(cli, "pinned_commit", lambda record, prov, model, revision: (
+        {"model": model, "requested_revision": revision, "resolved_revision": "deadbeef"}, "deadbeef"))
+    monkeypatch.setattr(cli, "largest_shard_file",
+                        lambda source, revision=None: seen.append(f"{source}@{revision}" if revision else str(source)) or None)
     # The reconstruction path reads no artifact, so the shard size can only be named for the model this call loaded
     # through the mapping (issue #154, PR #156 review round 2).
     fake_direction = SimpleNamespace(dim=lambda: 1, shape=[0])
@@ -236,7 +274,7 @@ def test_the_shard_size_is_named_for_the_model_the_call_loaded(monkeypatch, tmp_
                  "--arm", "gate", "--paired-n", "0", "--device", "auto"]) == 0
     # Both sides read through the mapping here, so both name the same source. The record cannot name an artifact
     # this call did not read (issue #154, PR #156 review round 2).
-    assert seen == ["m", "m"]
+    assert seen == ["m@deadbeef", "m@deadbeef"]
 
     # The artifact path names the artifact it actually read.
     seen.clear()
@@ -244,7 +282,9 @@ def test_the_shard_size_is_named_for_the_model_the_call_loaded(monkeypatch, tmp_
     monkeypatch.setattr(cli, "load_artifact_model", lambda source, **kwargs: (model, kwargs.get("max_memory")))
     assert main(["eval", "--model", "m", "--run-dir", str(run), "--reports-dir", str(reports),
                  "--arm", "gate", "--paired-n", "0", "--device", "auto"]) == 0
-    assert seen[-1] == str(run / "artifacts") and seen[0] == "m"
+    # The artifact is read as it stands, so no revision is named for it; the base side names the revision it
+    # pinned (issue #154, PR #156 review round 3).
+    assert seen[-1] == str(run / "artifacts") and seen[0] == "m@deadbeef"
 
 def test_heal_names_the_artifact_it_loaded_and_not_a_shard_it_read_nothing_from(monkeypatch, tmp_path):
     run = tmp_path / "run"
@@ -254,9 +294,9 @@ def test_heal_names_the_artifact_it_loaded_and_not_a_shard_it_read_nothing_from(
     (run / "artifacts").mkdir()
     seen = []
 
-    def fake_shard(source):
+    def fake_shard(source, revision=None):
         source = str(source)
-        seen.append(source)
+        seen.append(f"{source}@{revision}" if revision else source)
         # The fake answers only for the dir the run read. A repo id is not a dir on disk, so nothing is read there.
         return None if "artifacts" not in source else {"file": "model.safetensors", "size_bytes": 9000,
                                                        "files_read": 1, "read_from": "the fake the test built",
