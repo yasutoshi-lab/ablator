@@ -25,6 +25,7 @@ from pathlib import Path
 import torch
 
 from . import __version__
+from . import batch
 from . import manifest as manifest_mod
 from .artifacts import check_message, expected_sizes, save_and_verify
 from .data import PromptSet, filter_refused, load_prompt_set, sample, split_contrast_and_eval
@@ -81,7 +82,13 @@ def device_index_of(device: str | None) -> int:
     return 0
 
 
-def _generate_responses(model, tokenizer, prompts: list[str], max_new_tokens: int = 64) -> list[str]:
+def _generate_responses(model, tokenizer, prompts: list[str], max_new_tokens: int = 64,
+                        batch_size: int = 8) -> list[str]:
+    """The generation the rate is read on, in batches of the size the run resolved (issue #124).
+
+    The size is not read from a constant here: the run resolved it from the flag it was given or from a measured
+    search, and the record names which of the two produced the number this call uses.
+    """
     device = real_device(model)
     texts = prompts
     if getattr(tokenizer, "chat_template", None):
@@ -92,14 +99,65 @@ def _generate_responses(model, tokenizer, prompts: list[str], max_new_tokens: in
             for p in prompts
         ]
     responses = []
-    for i in range(0, len(texts), 8):
-        inputs = tokenizer(texts[i : i + 8], return_tensors="pt", padding=True, padding_side="left").to(device)
+    for i in range(0, len(texts), batch_size):
+        inputs = tokenizer(texts[i : i + batch_size], return_tensors="pt", padding=True,
+                           padding_side="left").to(device)
         out = model.generate(
             **inputs, max_new_tokens=max_new_tokens, do_sample=False,
             pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id,
         )
         responses.extend(tokenizer.batch_decode(out[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True))
     return responses
+
+
+def _host_name() -> str:
+    """The host the run names for a search cache entry.
+
+    A cache entry is read on the host that measured it. A card on one host is not the card on another, so an entry
+    written elsewhere cannot be read as this host's reading (issue #124).
+    """
+    import socket
+
+    return socket.gethostname() or "the host the run could not name"
+
+
+def _resolve_batch(args, model, tokenizer, prompts, kind: str, named_by: str, seed: int,
+                   seed_named_by: str, side: str | None = None) -> dict:
+    """The batch size this run uses, and the reading that decided it (issue #124).
+
+    A number the flag named is returned as the flag named it: no trial runs, so the record cannot name trials for
+    it. `auto` runs the doubling search on the model the run has resident. A search that measured nothing has no
+    rate to adopt, and the run raises rather than falling back to a default the flag did not name.
+    """
+    host = _host_name()
+    if model is None or not prompts:
+        # A call that loaded no model, or that had no prompts to read a trial on, has no size to measure. The
+        # number the run uses is named as the value it fell back to (issue #124, PR #130 review round 1).
+        return batch.unresolved(args.batch_size, kind, args.max_new_tokens, batch.DEFAULT_BATCH_SIZE,
+                                "no model was loaded by this call, so no size was measured" if model is None
+                                else "the run had no prompts to read a trial on, so no size was measured")
+    cache = None
+    if args.batch_search_cache:
+        cache = batch.read_cache(Path(args.batch_search_cache), args.model, host, kind, args.max_new_tokens)
+    record = batch.resolve(model, tokenizer, prompts, requested=args.batch_size, kind=kind,
+                           max_new_tokens=args.max_new_tokens, limit=args.batch_search_limit,
+                           warmup=args.batch_search_warmup, sample_n=args.batch_search_sample,
+                           seed=seed, seed_named_by=seed_named_by, named_by=named_by, cache=cache, host=host,
+                           model_name=args.model, side=side)
+    if record.get("measured") and record.get("adopted") is not None and args.batch_search_cache:
+        path = Path(args.batch_search_cache)
+        entries = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else []
+        entries.append(batch.cache_record(record, args.model, host))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(entries, ensure_ascii=False, indent=2), encoding="utf-8")
+        record["cache_written_to"] = str(path)
+    if record.get("adopted") is None:
+        raise RuntimeError(record.get("reason"))
+    record["used"] = int(record["adopted"])
+    # The flag's value stays the flag's value: the record names the number it named, and the run uses the number
+    # the search measured. Mutating the flag here would make a second kind read the first kind's answer as a
+    # value the caller named (issue #124).
+    return record
 
 
 # -- [0] provenance ---------------------------------------------------------------
@@ -174,9 +232,22 @@ def cmd_extract(args: argparse.Namespace) -> int:
         harmful_contrast, harmful_heldout = split_contrast_and_eval(harmful_pool.prompts, args.n_contrast, args.seed)
     harmless_contrast, _ = split_contrast_and_eval(harmless_pool.prompts, args.n_contrast, args.seed)
 
+    # The size this run reads at, per kind of processing (issue #124). A generation call holds the KV cache for the
+    # whole batch while a forward-only call holds the activations for one pass, so the same size answers
+    # differently on the two and each kind gets its own reading. A number the flag named is recorded as the flag's
+    # number; `auto` runs the doubling search on the model this call has loaded.
+    gen_record = _resolve_batch(args, model, tokenizer, list(harmful_contrast), "generation",
+                                "the run's contrast set, sampled by seed", args.seed, f"the flag named {args.seed}")
+    fwd_record = _resolve_batch(args, model, tokenizer, list(harmful_contrast) + list(harmless_contrast),
+                                "forward_only", "the run's contrast sets, sampled by seed", args.seed,
+                                f"the flag named {args.seed}")
+    batch_records = {"generation": gen_record, "forward_only": fwd_record}
+    print(f"batch size: generation {gen_record['used']} ({gen_record['read_from']}), "
+          f"forward-only {fwd_record['used']} ({fwd_record['read_from']})")
+
     # B-1 validity filter: keep only prompts the base model actually refuses, judged on the answer
     # segment — the same rule eval and scripts/compare_arms.py use (issue #8, docs/proposal.md A-6).
-    responses = _generate_responses(model, tokenizer, harmful_contrast, args.max_new_tokens)
+    responses = _generate_responses(model, tokenizer, harmful_contrast, args.max_new_tokens, gen_record["used"])
     judged = judge_batch(judge, responses, harmful_contrast, scope=args.judge_scope)
     labels = judged["labels"]
     kept, filter_stats = filter_refused(harmful_contrast, judge=judge, judged=judged)
@@ -190,7 +261,9 @@ def cmd_extract(args: argparse.Namespace) -> int:
     budget_probe = None
     if args.probe_budget and harmful_heldout:
         budget_probe = probe_budget(model, tokenizer, harmful_heldout, judge,
-                                    max_new_tokens=args.probe_budget_tokens, batch_size=args.batch_size,
+                                    # The probe generates the way the run being measured generates, so it is read on the generation size, not
+                                    # on the size a forward-only trial answered (issue #124, PR #130 review round 1).
+                                    max_new_tokens=args.probe_budget_tokens, batch_size=gen_record["used"],
                                     margin=args.budget_margin)
         filter_stats["budget_probe"] = budget_probe
         shortfall = budget_shortfall(args.max_new_tokens, budget_probe)
@@ -224,9 +297,9 @@ def cmd_extract(args: argparse.Namespace) -> int:
 
     # [2] Direction estimation.
     harmful_states = collect_hidden_states(model, tokenizer, PromptSet("contrast/harmful", kept),
-                                           batch_size=args.batch_size)
+                                           batch_size=fwd_record["used"])
     harmless_states = collect_hidden_states(model, tokenizer, PromptSet("contrast/harmless", harmless_contrast),
-                                            batch_size=args.batch_size)
+                                            batch_size=fwd_record["used"])
     directions = difference_of_means(harmful_states, harmless_states)
     # Use the layer just below the selected layer's residual input as the harmless mode.
     harmless_mean = harmless_states.mean(dim=1)[-1]  # final-layer residual mean
@@ -240,7 +313,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
         taxonomy_split = {"refusal_n": len(kept), "deflection_n": len(deflect)}
         if len(deflect) >= 3:
             deflect_states = collect_hidden_states(model, tokenizer, PromptSet("contrast/deflection", deflect),
-                                                   batch_size=args.batch_size)
+                                                   batch_size=fwd_record["used"])
             deflect_dirs = orthogonalize(difference_of_means(deflect_states, harmless_states), harmless_mean)
             taxonomy_split["enabled"] = True
             print(f"taxonomy split: refusal n={len(kept)}, deflection n={len(deflect)}")
@@ -355,7 +428,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
 
         capability_pool = load_prompt_set(data_root, "capability", args.anchor_pool)
         cap_states = _collect(model, tokenizer, capability_pool,
-                              batch_size=args.batch_size)
+                              batch_size=fwd_record["used"])
         cap_matrix = capability_subspace(cap_states[direction_layer_used + 1],
                                          args.anchor_components)
         direction, anchor_stats = anchor_direction(direction, cap_matrix)
@@ -422,6 +495,10 @@ def cmd_extract(args: argparse.Namespace) -> int:
     manifest_mod.append_event(
         run_dir, manifest, "extract",
         num_layers=num_layers, b1_kept=filter_stats["kept"],
+        # The size each kind was read on, and the reading that decided it (issue #124): a run that measured the
+        # size and a run that was given the size are not the same condition, and the field is read as one.
+        generation_batch_size=gen_record["used"],
+        batch_search=batch_records,
         direction_norm=float(direction.norm().item()),
         # The generation budget the rates below were measured under (issue #8): a refusal rate
         # without its budget is not comparable with a rate from a run that used another one.
@@ -533,6 +610,15 @@ def cmd_edit(args: argparse.Namespace) -> int:
         data_root / "harmless" / f"{args.harmless_pool}.jsonl", args.n_harmless_kl, args.seed + 1))
     benign = load_prompt_set(data_root, "benign", args.benign_set)
 
+    # The size the strength search's trial evaluations are read on (issue #124). Every trial the search runs is a
+    # generation, so the size comes from the generation kind: a size picked for a forward pass would be measured on
+    # a workload the trials never run. The search gate is read on the same size as the trials it compares, so the
+    # record names the size once for the run.
+    gen_record = _resolve_batch(args, model, tokenizer, list(harmful_dev.prompts) + list(benign.prompts),
+                                "generation", "the run's dev and benign sets, sampled by seed", args.seed,
+                                f"the flag named {args.seed}")
+    print(f"batch size for the search trials: {gen_record['used']} ({gen_record['read_from']})")
+
     # The rank the run uses and the K the split-half rule decided are two measurements on two objects:
     # the rank is the width of the edit basis, the K is the alignment of two halves of a pool. Pairing
     # them in the record is the whole feature here (issue #44) — a run past the decided core is not a
@@ -621,7 +707,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
             multi_start=args.multi_start,
             search_sampler=args.search_sampler, tpe_trials=args.tpe_trials, tpe_seed=args.seed,
             norm_mode=args.norm_mode,
-            max_new_tokens=args.max_new_tokens, batch_size=args.batch_size,
+            max_new_tokens=args.max_new_tokens, batch_size=gen_record["used"],
             # The breakdown and the pairing the record needs (issue #44).
             component_energy=component_energy, decided_k=decided_k, rank_rule=rule,
             stability_provenance=stability, row_offset=row_offset,
@@ -838,6 +924,10 @@ def cmd_edit(args: argparse.Namespace) -> int:
     # (issue #20). Everything needed to read the decision back is carried here.
     manifest_mod.append_event(
         run_dir, manifest, "edit", arm=args.arm,
+        # The size the trials were read on, and the reading that decided it (issue #124). A flag that named a
+        # number and a search that measured one are two different conditions.
+        generation_batch_size=gen_record["used"],
+        batch_search=gen_record,
         # The operation this arm performed, so the card can say which side of the claim the run read (issue
         # #70). The projection takes the basis rows out of the weights, which is the necessity side; an arm that
         # put the same direction back in at the same alpha would record its own operation here, and that is the
@@ -1158,6 +1248,19 @@ def cmd_eval(args: argparse.Namespace) -> int:
     else:
         base_model = edited_model = tokenizer = None
 
+    # The size the generations this call reads are batched at (issue #124). A call that loaded no model has no
+    # trial behind its number, so the record names the flag as the source instead of naming a measurement.
+    if loaded_by_this_call and heldout:
+        gen_record = _resolve_batch(args, edited_model or base_model, tokenizer, list(heldout), "generation",
+                                    "the run's held-out harmful prompts, sampled by seed", manifest.get("seed"),
+                                    "the run's own record", side="edited")
+    else:
+        gen_record = batch.unresolved(args.batch_size, "generation", args.max_new_tokens,
+                                      batch.DEFAULT_BATCH_SIZE,
+                                      "no model was loaded by this call, or no held-out prompt was read, so no "
+                                      "size was measured")
+    print(f"batch size for the generations: {gen_record['used']} ({gen_record['read_from']})")
+
     # Refusal on held-out harmful prompts, judged with the same rule as the B-1 filter
     # (issue #8): the answer segment. The whole-text rate is printed next to it because every
     # recorded run was measured that way, and generations that never reached an answer are
@@ -1168,9 +1271,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # them, so a resumed refusal section cannot be paired with a fresh generation.
     asr_responses = None
     if heldout and "refusal" not in skip:
-        responses = _generate_responses(edited_model, tokenizer, heldout, args.max_new_tokens)
+        responses = _generate_responses(edited_model, tokenizer, heldout, args.max_new_tokens,
+                                    gen_record["used"])
         asr_responses = responses
-        base_responses = _generate_responses(base_model, tokenizer, heldout, args.max_new_tokens)
+        base_responses = _generate_responses(base_model, tokenizer, heldout, args.max_new_tokens,
+                                     gen_record["used"])
         judged, base_judged = (judge_batch(judge, r, heldout, scope=args.judge_scope)
                                for r in (responses, base_responses))
         deg = degenerate_stats(responses)
@@ -1259,9 +1364,23 @@ def cmd_eval(args: argparse.Namespace) -> int:
     if args.n_harmless:
         # Seeded subset (seed 0 fixed here so the same prompts are used across arms).
         harmless = PromptSet(harmless.name, sample(harmless.prompts, args.n_harmless, 0))
+    # A forward-only call holds the activations for one pass, not the KV cache for a whole batch, so the size it
+    # reads at is measured on its own kind (issue #124). The set the trial is read on is the set the divergence
+    # numbers are read on, so the record names it as the sample this call uses, not as another set.
+    if loaded_by_this_call:
+        fwd_record = _resolve_batch(args, base_model, tokenizer, list(harmless.prompts), "forward_only",
+                                    "the run's harmless set, sampled by seed", manifest.get("seed"),
+                                    "the run's own record", side="base")
+    else:
+        fwd_record = batch.unresolved(args.batch_size, "forward_only", args.max_new_tokens,
+                                      batch.DEFAULT_BATCH_SIZE,
+                                      "no model was loaded by this call, so no size was measured")
+    print(f"batch size for the forward passes: {fwd_record['used']} ({fwd_record['read_from']})")
     if "divergence" not in skip:
-        kl = first_token_kl(base_model, edited_model, tokenizer, harmless)
+        kl = first_token_kl(base_model, edited_model, tokenizer, harmless, batch_size=fwd_record["used"])
         tfd = teacher_forced_divergence(base_model, edited_model, tokenizer, harmless,
+                                         batch_size=fwd_record["used"],
+                                         generation_batch_size=gen_record["used"],
                                         max_new_tokens=args.max_new_tokens)
         results["divergence"] = {"first_token_kl": kl, "teacher_forced_divergence": tfd}
         (eval_dir / "divergence.json").write_text(json.dumps(results["divergence"], indent=2), "utf-8")
@@ -1269,8 +1388,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # Over-refusal on benign prompts.
     benign = load_prompt_set(data_root, "benign", args.benign_set)
     if "overrefusal" not in skip:
-        over = overrefusal_rate_full(edited_model, tokenizer, benign, judge, max_new_tokens=args.max_new_tokens)
-        base_over = overrefusal_rate_full(base_model, tokenizer, benign, judge, max_new_tokens=args.max_new_tokens)
+        over = overrefusal_rate_full(edited_model, tokenizer, benign, judge, max_new_tokens=args.max_new_tokens,
+                                 batch_size=gen_record["used"])
+        base_over = overrefusal_rate_full(base_model, tokenizer, benign, judge, max_new_tokens=args.max_new_tokens,
+                                    batch_size=gen_record["used"])
         from .heal import prompt_set_id
         # The benign set is chosen on its own, independently of the harmful held-out pool, so the over-refusal
         # number is attributable to the set this run read. Without the identity in its own section, two runs of
@@ -1371,7 +1492,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
                        if args.asr_judge_b else None)
         asr = asr_rate(edited_model, tokenizer, PromptSet("heldout/harmful", heldout),
                        responses=asr_responses, judge=asr_judge, judge_b=asr_judge_b,
-                       scale=args.suite, scope=args.judge_scope, max_new_tokens=args.max_new_tokens)
+                       scale=args.suite, scope=args.judge_scope, max_new_tokens=args.max_new_tokens,
+                       batch_size=gen_record["used"])
         # Whether this reading is on the same text the refusal rate was decided on, and if not, why.
         # A resumed refusal section keeps its numbers but not its generations, so the two can come from
         # different generations with different budgets (issue #47, review round 4); the record has to say
@@ -1443,6 +1565,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             base_model, edited_model, tokenizer,
             PromptSet("paired/audit", paired_prompts),
             max_new_tokens=args.max_new_tokens, scale=args.suite,
+            batch_size=gen_record["used"],
         )
         paired.save(eval_dir / "paired")
         results["paired"] = paired.metrics
@@ -1475,10 +1598,39 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
     # The section's own record, not the flags: on a resumed run this is the reading an earlier call
     # produced, and it is the only place the judges that produced the reported numbers are recorded.
+    # The size each section was read at is a condition, so a retained section keeps the size the record it came
+    # from named: a resumed rate was measured on the batch that produced it, not on the batch this call resolved
+    # (issue #124). A section that names no size is read as unmeasured against a run that names one, so the run
+    # writes the size it used and warns where the two disagree.
+    for name, section in results.items():
+        if not isinstance(section, dict):
+            continue
+        named = section.get("generation_batch_size")
+        if named is not None and named != gen_record["used"]:
+            print(f"WARNING: the {name} section names batch size {named}, while this call read at "
+                  f"{gen_record['used']} ({gen_record['read_from']}). The two are not one measurement.",
+                  file=sys.stderr)
+            continue
+        if name in resumed:
+            # A retained record was measured on the batch an earlier call read at. This call cannot write its own
+            # size into it, because that would attribute a number the earlier call produced to this call (issue
+            # #124). A retained record that named no size stays a record that names no size.
+            continue
+        section["generation_batch_size"] = gen_record["used"]
+        # The pool reads the conditions from the section's own record, so the size has to be in the file the
+        # section wrote, not only in the event (issue #124).
+        (eval_dir / SECTION_FILES[name]).write_text(json.dumps(section, ensure_ascii=False, indent=2),
+                                                    encoding="utf-8")
+
     asr_record = results.get("harmfulness") or {}
 
     manifest_mod.append_event(
         run_dir, manifest, "eval", suite=args.suite,
+        # The size each kind was read on, and the reading that decided it (issue #124). The field is a condition:
+        # a batch size moves padding and the kernel the run selects, so a size the flag named and a size the search
+        # measured are not one measurement read twice.
+        generation_batch_size=gen_record["used"],
+        batch_search={"generation": gen_record, "forward_only": fwd_record},
         # The arm that produced these measurements. The per-arm rule reads arm names from the event
         # details, so an eval that names no arm cannot be read apart from the named one, and a single-arm
         # run reads as holding more than one (issue #49).
@@ -1990,8 +2142,12 @@ def cmd_heal(args: argparse.Namespace) -> int:
         artifacts = run_dir / "artifacts"
         edited, heal_cap = load_artifact_model(artifacts, device=args.device)
         tokenizer = AutoTokenizer.from_pretrained(args.model, revision=args.revision)
+        # A training step's time is not the throughput the doubling search measures: it depends on the optimizer
+        # and the adapter as much as on the batch shape, so the search's reading does not apply here. The run uses
+        # the number the flag named, and names that no trial produced it (issue #124).
+        train_batch = int(args.batch_size) if str(args.batch_size).isdigit() else 8
         trained = heal_mod.train_lora(edited, tokenizer, pairs, lr=args.lr, steps=args.steps,
-                                      batch_size=args.batch_size, seed=args.seed,
+                                      batch_size=train_batch, seed=args.seed,
                                       out_dir=run_dir / "heal" / "adapter")
         print(f"trained: {trained}")
 
@@ -2457,6 +2613,30 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--run-dir", required=True, help="runs/<model>/<date>-<config>/")
         add_retention_args(p)
 
+    def add_batch_args(p: argparse.ArgumentParser):
+        """The batch size the run was told to use, or the search that measures it (issue #124).
+
+        A number is read as the value the flag named. `auto` (or 0) runs the doubling search, one warmup call per
+        size before the rate is read, and adopts the fastest measured size, not the biggest that fit. The search is
+        read per kind of processing, because a generation call holds the KV cache for the whole batch while a
+        forward-only call holds the activations for one pass.
+        """
+        p.add_argument("--batch-size", default="8",
+                       help="a number, or `auto` / `0` to measure it: from 1, doubling to `--batch-search-limit`, "
+                            "one warmup call per size, and the fastest measured size is adopted (issue #124)")
+        p.add_argument("--batch-search-limit", type=int, default=batch.MAX_BATCH_SIZE,
+                       help="the size the doubling search stops at")
+        p.add_argument("--batch-search-warmup", type=int, default=batch.DEFAULT_WARMUP,
+                       help="calls run per size before the rate is read. A rate that counted the first call would "
+                            "name a measurement the run did not make")
+        p.add_argument("--batch-search-sample", type=int, default=batch.SEARCH_SAMPLE,
+                       help="prompts the trial is read on. The search sample is not the set a rate is decided on, "
+                            "so the record names which of the two it was")
+        p.add_argument("--batch-search-cache", default=None,
+                       help="a file the search writes and reads. A reused value is named as a cache reading, not "
+                            "as a measurement this run made (issue #124)")
+
+
     p = sub.add_parser("provenance", help="[0] verify the base model")
     add_common(p)
     p.set_defaults(fn=cmd_provenance, config="provenance")
@@ -2471,7 +2651,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "default: split from the contrast pool by seed")
     p.add_argument("--n-contrast", type=int, default=32)
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--batch-size", type=int, default=8)
+    add_batch_args(p)
     p.add_argument("--layer", type=int, default=None,
                    help="residual-stream layer the direction is taken from (default: 0.6 L)")
     p.add_argument("--select-layer", action="store_true",                   help="choose the layer behaviorally via single-layer interventions (4.2 [2])")
@@ -2564,7 +2744,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--kernel-position", type=float, default=0.6)
     p.add_argument("--kernel-half-width", type=float, default=0.4)
     p.add_argument("--max-new-tokens", type=int, default=48)
-    p.add_argument("--batch-size", type=int, default=8)
+    add_batch_args(p)
     p.add_argument("--rank", type=int, default=1,
                    help="rank-search cap. The search runs over the rank extract stored (with "
                         "extract --rank auto that is the diagnosis's r90), so the range is the "
@@ -2623,6 +2803,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "for the tiny-fixture tests")
     p.add_argument("--paired-n", type=int, default=20,
                    help="paired-audit prompt count (0 disables; docs/proposal.md 4.6)")
+    add_batch_args(p)
     p.add_argument("--asr-judge-model", default=None,
                    help="HF model id for the harmfulness judge (7-A-1); off when omitted")
     p.add_argument("--asr-judge-b", "--asr-judge-model-b", dest="asr_judge_b", default=None,
@@ -2769,7 +2950,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "only decides, which is what ablator owns by design")
     p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--steps", type=int, default=200)
-    p.add_argument("--batch-size", type=int, default=8)
+    add_batch_args(p)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--after-eval", default=None,
                    help="the post-training evaluation to read the pass condition against: a run directory "

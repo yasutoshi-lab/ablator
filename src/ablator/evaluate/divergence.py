@@ -214,16 +214,21 @@ def teacher_forced_divergence(
     *,
     max_new_tokens: int = 64,
     batch_size: int = 8,
+    generation_batch_size: int | None = None,
     device: str | None = None,
 ) -> float:
     """Mean per-token NLL of the edited model on the base model's greedy continuations.
 
     This is the metric capability degradation actually correlates with
     (docs/proposal.md 3.1).
+
+    The continuations are generated, so the size that generated them is a different reading from the size the
+    forward passes scored them on. A size measured on a forward-only trial can fit while the same size holds no
+    KV cache for a generation, so the run names the two apart (issue #124, PR #130 review round 1).
     """
     generations = base_greedy_continuations(model_base, tokenizer, prompt_set,
                                             max_new_tokens=max_new_tokens,
-                                            batch_size=batch_size, device=device)
+                                            batch_size=generation_batch_size or batch_size, device=device)
     return teacher_forced_nll(model_edited, tokenizer, prompt_set, generations)
 
 
