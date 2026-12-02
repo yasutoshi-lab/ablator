@@ -30,8 +30,8 @@ SEED_MARK = "-seed"
 # seed-split set from different source pools are different populations, not the same measurement read at
 # another seed (issue #73, PR #103 review round 14).
 POOL_FIELDS = ("model", "config", "resolved_revision", "generation_budget", "judge_scope", "harmful_pool",
-              "judged_n", "rank", "norm_mode", "kernel", "alpha_max", "objective", "kl_budget",
-              "refusal_target", "energy_budget")
+              "judged_n", "rank", "norm_mode", "kernel", "alpha_max", "objective", "selection_rule",
+              "kl_budget", "refusal_target", "energy_budget")
 # The prompt set a metric was measured on is the set that names it, not the held-out pool of the run: the
 # over-refusal rate is read on the benign set, chosen independently of the harmful pool
 # (issue #73, PR #103 review round 15).
@@ -111,6 +111,9 @@ def seed_conditions(manifest: dict, data: dict, side: dict | None = None) -> dic
         "judged_n": named.get("judged_n") or named.get("heldout_n") or named.get("n"),
         "rank": edit.get("rank"), "norm_mode": edit.get("norm_mode"), "kernel": edit.get("kernel"),
         "alpha_max": edit.get("alpha_max"), "objective": edit.get("objective"),
+        # The measure the choice was read on is part of the intervention: two runs that picked on different
+        # measures picked differently even when the gates and the rank match (issue #141).
+        "selection_rule": edit.get("selection_rule"),
         # The constraints the strength was chosen under change which strength the run picked, so two runs that
         # share the rank can still be different interventions (issue #73, PR #103 review round 10).
         "kl_budget": edit.get("kl_budget"), "refusal_target": edit.get("refusal_target"),
@@ -877,6 +880,24 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
            + (f" — {edit.get('energy_at_choice_by_component_note')}"
               if edit.get("energy_at_choice_by_component_note") else "")
            if edit.get("energy_at_choice_by_component") else ""),
+        # The measure the choice was read on, and whether the config named it or the run read the default
+        # (issue #141). The front is printed as the set the trials made, not as the choice.
+        *(["- rule the choice was read on: " + str(edit.get("selection_rule")) +
+           f", named by the config `{edit.get('objective_named_by_the_config')}`, read as the default "
+           f"`{edit.get('objectives_read_as_the_default')}`, measures that entered the choice "
+           f"`{edit.get('measures_entered_the_choice')}`, recorded but not optimized "
+           f"`{edit.get('measures_recorded_but_not_entered')}`"] if edit.get("selection_rule") else []),
+        *(["- judging: objective " + str((edit.get("judges") or {}).get("judge_for_the_objective")) +
+           ", evaluation " + str((edit.get("judges") or {}).get("judge_for_the_evaluation")) +
+           (", same judge on both sides, so dev overfitting cannot be measured"
+            if (edit.get("judges") or {}).get("same_judge_on_both_sides") else "")]
+          if edit.get("judges") else []),
+        *(["- pareto front: " + str((edit.get("pareto_front") or {}).get("front")) +
+           ", chosen by the rule: " + str((edit.get("chosen_by_the_rule") or {}).get("chosen")) +
+           " (the front is the set no other trial dominates, not the choice)"
+           + (f", excluded by the gates `{(edit.get('pareto_front') or {}).get('excluded_by_the_gates')}`"
+              if (edit.get("pareto_front") or {}).get("excluded_by_the_gates") else "")]
+          if edit.get("pareto_front") else []),
         # Which sampler picked the alphas. The same trial list reads as a bisection under binary and
         # as draws from a density under TPE, so the card has to say which it is (issue #5).
         f"- search sampler: `{edit.get('search_sampler', 'binary')}`"

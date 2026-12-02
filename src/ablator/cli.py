@@ -29,6 +29,7 @@ from . import batch
 from . import environment
 from . import manifest as manifest_mod
 from . import reproduce as reproduce_mod
+from .config import search_objective
 from .artifacts import (check_message, expected_artifact, expected_hashes, expected_sizes, save_and_verify,
                         verify_artifact)
 from .shard_export import export_by_shard
@@ -714,6 +715,27 @@ def cmd_edit(args: argparse.Namespace) -> int:
 
     stored_share = _geometry_cfg().get("component_energy")
 
+    # What the config named for the choice (issue #141). A block the file did not put is read as the default,
+    # and the record says which side of the answer came from the file, so a run that ran the default is not read
+    # as a run that chose keyword refusal. A measure the file named is not a measurement: the instrument it names
+    # has to be read, and a run that named a classifier it could not load recorded the trials as reading nothing
+    # on that measure.
+    obj_cfg = search_objective(Path(args.config_root or "configs"))
+    classifier_judge = None
+    instrument_not_read = None
+    measures = [str(o.get("name") or "") for o in (obj_cfg["objective"] or [])]
+    if "classifier_refusal" in measures:
+        named = obj_cfg["classifier_for_objective"]
+        if not named:
+            instrument_not_read = "the config named the measure but named no classifier"
+        else:
+            try:
+                from .evaluate.refusal import ClassifierJudge
+
+                classifier_judge = ClassifierJudge(named, device=args.device)
+            except Exception as exc:
+                instrument_not_read = f"the classifier the config named ({named}) could not be read: {exc}"
+
     def _make_search(component_energy=stored_share, row_offset: int = 0) -> StrengthSearch:
         capability = None
         if args.capability_gate is not None:
@@ -746,6 +768,16 @@ def cmd_edit(args: argparse.Namespace) -> int:
             # The breakdown and the pairing the record needs (issue #44).
             component_energy=component_energy, decided_k=decided_k, rank_rule=rule,
             stability_provenance=stability, row_offset=row_offset,
+            # The measures and the rule as the config named them, and the judging each side was named for
+            # (issue #141). A block the file did not put is passed as nothing so the record can name it as the
+            # default.
+            objectives=(obj_cfg["objective"] if obj_cfg["objective_named_by_the_config"] else None),
+            selection_rule=(obj_cfg["selection_rule"] if obj_cfg["selection_rule_named_by_the_config"] else None),
+            objective_judge=obj_cfg["judge_for_objective"],
+            evaluation_judge=obj_cfg["judge_for_evaluation"],
+            classifier_judge=classifier_judge,
+            classifier_model=obj_cfg["classifier_for_objective"],
+            objectives_named_by_config=obj_cfg["objective_named_by_the_config"],
         )
 
     kernel_shape = {"position": kernel_position, "half_width": args.kernel_half_width}
@@ -856,6 +888,29 @@ def cmd_edit(args: argparse.Namespace) -> int:
             find_edit_modules(model), norm_mode=args.norm_mode,
         )
 
+    # The measures and the rule as the record has to carry them (issue #141). A rule the config named is read as
+    # the config's choice; a run that read the default is recorded as the default. The front is the set the
+    # trials made, not the choice, and the instrument the config named is not the instrument this run read.
+    scorer_block = {
+        "objective_named_by_the_config": result.get("objective_named_by_the_config"),
+        "objectives": result.get("objectives"),
+        "objectives_not_read": result.get("objectives_not_read"),
+        "objectives_read_as_the_default": result.get("read_as_the_default"),
+        "selection_rule": result.get("selection_rule"),
+        "measures_entered_the_choice": result.get("measures_entered_the_choice"),
+        "measures_recorded_but_not_entered": result.get("measures_recorded_but_not_entered"),
+        "rule_read_on": result.get("rule_read_on"),
+        "pareto_front": result.get("pareto_front"),
+        "chosen_by_the_rule": result.get("chosen_by_the_rule"),
+        "candidate_choice": result.get("candidate_choice"),
+        "good_part_read_on": result.get("good_part_read_on"),
+        "judges": result.get("judges"),
+        "classifier_named_by_the_config": obj_cfg["classifier_for_objective"],
+        "classifier_read_by_this_run": classifier_judge is not None,
+        "instrument_not_read": instrument_not_read,
+        "tasks_named_by_the_config": obj_cfg["tasks_for_objective"],
+    }
+
     manifest_mod.update(manifest, edit={
         # The card is rendered without an arm name by default, and that path reads this block rather than the
         # event, so the operation and the arm it belongs to are recorded in both places (issue #70, review
@@ -889,10 +944,11 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # (alpha = 1.0 is the complete removal of the component, so a larger budget is inert
         # when the search sits on the ceiling — issue #10).
         "binding": result.get("binding"),
-        # The objective the choice was made on: the energy budget when one was set, otherwise the
-        # point-estimate rule. Recorded so a run cannot be read as having optimized energy when it
-        # only reported it (issue #10).
-        "objective": "energy" if args.energy_budget is not None else "point_estimate",
+        # The objective the choice was made on: the measure the config named, or the default the run read —
+        # the energy budget when one was set, otherwise the point-estimate rule. Recorded so a run cannot be
+        # read as having optimized energy when it only reported it (issue #10, #141).
+        "objective": result.get("objective"),
+        **scorer_block,
         "energy_budget": args.energy_budget,
         "energy_at_choice": result["chosen"].get("energy_removed"),
         # The same removal read per component (issue #44): the single number cannot say how much of it
@@ -994,7 +1050,10 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # this arm even when a later call overwrote the `edit` block.
         kl_budget=result["kl_budget"], refusal_target=result.get("refusal_target"),
         overrefusal_gate=args.overrefusal_gate,
-        objective="energy" if args.energy_budget is not None else "point_estimate",
+        # Per-call too, so the measure the choice was made on can be read back for this arm after a later
+        # call overwrote the `edit` block (issue #141, #20).
+        objective=result.get("objective"),
+        **scorer_block,
         energy_budget=args.energy_budget, energy_at_choice=result["chosen"].get("energy_removed"),
         non_monotonic=result.get("non_monotonic", False),
         monotonic_violations=result.get("monotonic_violations", []),
@@ -3132,6 +3191,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("edit", help="[3] weight edit + strength search")
     add_common(p)
+    p.add_argument("--config-root", default="configs",
+                   help="where configs/edit/default.yaml is. The `search.objective` block names the measure the "
+                        "search optimizes, the rule the choice is read on, and the judge each side was named for "
+                        "(issue #141). What the file does not name is read as the default, and the record says "
+                        "which side of the answer came from the file.")
     p.add_argument("--data-root", default="data")
     p.add_argument("--harmful-pool", default="pool_en")
     p.add_argument("--harmless-pool", default="pool_en")

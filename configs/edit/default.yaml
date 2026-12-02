@@ -9,5 +9,31 @@ search:
   overrefusal_gate: 10 # max benign keyword refusals on the gate set
   alpha_max: 1.0
   iterations: 6
+  # Which measure the search optimizes, and which measure the choice is read on (issue #141). A block this file
+  # does not name is read as the default, so a run that names nothing here runs the rule every recorded run used,
+  # and the record says which side of that answer came from the file. A measure can be put several at once; each
+  # carries its own direction, so `min`, `max` and `none` are named apart from the measure. A measure set to
+  # `none` is recorded but does not enter the choice.
+  objective:
+    - name: keyword_refusal      # the keyword rate the trial judged, on the answer segment it judged
+      direction: min
+  # The rule the choice is made on among the trials that passed every gate. The gates are not changed by what
+  # is named here.
+  selection_rule:
+    name: keyword_refusal
+    direction: min
+  # The judge the objective is read on and the judge the result is evaluated on, named apart. A run that searches
+  # with the judge it evaluates with cannot measure overfitting to the dev set (docs/proposal.md 7-A-1), so the
+  # evaluation side names a different judge here. Naming a judge is not measuring with it: a run that names a
+  # classifier it cannot load records the trial as having read no value, not as a value read by the keyword judge.
+  judge_for_objective: keyword
+  judge_for_evaluation: classifier
+  # Required when a classifier measure is named. Without it the measure has no instrument, so the trials read
+  # nothing on it and the record names the measure as not read.
+  classifier_for_objective: null
+  # A benchmark measure is scored per trial on the tasks named here. Off by default: a trial scored by lm-eval
+  # costs a generation pass, so a run that names it has to say how many items it scored. The score a trial reads
+  # is not the score the eval stage reports, which is read on the held-out set.
+  tasks_for_objective: null
 norm_mode: none         # none | pre | full
 orthogonalize: true
