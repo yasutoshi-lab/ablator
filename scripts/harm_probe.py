@@ -163,24 +163,31 @@ def main() -> None:
         target = next(model.parameters()).device
         # The collector is handed the prompts, not an already rendered text. It renders them itself, so the trial
         # reads the same input the run reads (issue #125's rule, applied here by PR #131 review round 3).
-        part = trial_sample[:size]
-        # The count is read on the rendering and the batch partition the collector reads, so a sample of different
-        # prompt lengths does not pad the counted batch to an item the collector never read in that batch. The CPU
-        # copy is released before the timed call so no allocation the run does not make is held (PR #131 review
-        # round 2).
-        counted = tokenizer(batch.render_once(tokenizer, part), return_tensors="pt", padding=True,
-                            padding_side="left")
-        tokens = int(counted["input_ids"].numel())
-        del counted
+        # Every partition the run processes is read, not only the first one. A long prompt that comes later in the
+        # sample can fit no batch that the first partition fit, so a size measured on one partition is not a size
+        # the run ran on (PR #131 review round 4).
+        tokens = 0
+        partitions = 0
         batch.sync_device(target)
-        start = time.monotonic()
-        collect_position_states(model, tokenizer, part, batch_size=size, device=args.device,
-                                positions=PROBE_POSITIONS)
+        started = time.monotonic()
+        for offset in range(0, len(trial_sample), size):
+            part = trial_sample[offset:offset + size]
+            # The count is read on the rendering and the batch partition the collector processes, so a sample of
+            # different prompt lengths does not pad the counted batch to an item the collector never read in that
+            # batch. The CPU copy is released before the timed call so no allocation the run does not make is held
+            # (PR #131 review round 2).
+            counted = tokenizer(batch.render_once(tokenizer, part), return_tensors="pt", padding=True,
+                                padding_side="left")
+            tokens += int(counted["input_ids"].numel())
+            del counted
+            collect_position_states(model, tokenizer, part, batch_size=size, device=args.device,
+                                    positions=PROBE_POSITIONS)
+            partitions += 1
         batch.sync_device(target)
-        elapsed = time.monotonic() - start
+        elapsed = time.monotonic() - started
         return dict(batch.trial_rate(tokens, elapsed),
-                    count_named_as="input tokens the collector's batch call read, padded to the batch it read",
-                    batch_size_asked=size, items_the_trial_read=len(part),
+                    count_named_as="input tokens the collector's batch calls read, each padded to its own partition",
+                    batch_size_asked=size, items_the_trial_read=len(trial_sample), partitions_read=partitions,
                     device_named=str(target))
 
     sample = list(cal_harmful) + list(cal_harmless)

@@ -721,9 +721,12 @@ def test_the_probe_records_the_size_the_search_measured(tmp_path, monkeypatch):
     assert record["batch_search"]["trial_is_the_callers_workload"]
     called.clear()
     handed.clear()
-    answer = captured["run_trial"](["harmful a", "harmful b"], 2)
-    assert called == [2]
+    answer = captured["run_trial"](["harmful a", "harmful b", "harmful c"], 2)
+    # The trial reads every partition the run would process. A size measured on the first partition alone is not a
+    # size the run ran on, because a longer prompt later in the sample can fit it (PR #131 review round 4).
+    assert handed == [["harmful a", "harmful b"], ["harmful c"]]
+    assert called == [2, 2] and answer["partitions_read"] == 2
+    assert answer["items_the_trial_read"] == 3
     # The collector is handed the prompts, not an already rendered text, so the trial reads the input the run reads.
-    assert handed == [["harmful a", "harmful b"]]
-    # The count is read on the batch the collector read, not on the whole sample padded to its longest row.
-    assert answer["items_the_trial_read"] == 2 and answer["count_named_as"].endswith("padded to the batch it read")
+    assert all(prompt.startswith("harmful") for part in handed for prompt in part)
+    assert answer["count_named_as"].endswith("each padded to its own partition")
