@@ -25,6 +25,10 @@ report = ["matplotlib>=3.8"]
 train = ["peft>=0.11"]
 # The suite runs in parallel so it stays inside the 1-minute rule (docs/proposal.md 7-C-1, issue #94).
 dev = ["pytest>=8.0", "pytest-xdist>=3.6", "ruff>=0.4"]
+# Which tokenizer path a judge reads depends on the repository: a `tokenizer.json` is read by the fast backend, and
+# a `tokenizer.model` needs `tiktoken` or `sentencepiece`. A host with neither reads no tokenizer, so the record
+# names the check as failed instead of naming a rate (issue #159).
+judge = ["tiktoken>=0.7", "sentencepiece>=0.2"]
 
 [project.scripts]
 ablator = "ablator.cli:main"

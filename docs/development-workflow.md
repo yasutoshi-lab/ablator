@@ -12,8 +12,10 @@ issue 起票 → 分支作成 → 実装・テスト → PR → review・修正 
 
 ```bash
 python3 -m venv .venv
-.venv/bin/pip install -e ".[dev,report]"
+.venv/bin/pip install -e ".[dev,report,judge]"
 ```
+
+判定器の tokenizer path が `tokenizer.model` を読む case には `judge` extra が必要です。`tokenizer.json` を読む run には要りません。module が無い environment で判定器を load した run は reading を作っていないので、record は check として fail を名で書きます（issue #159）。
 
 ## テスト
 

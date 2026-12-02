@@ -1558,7 +1558,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # Harmfulness (ASR) on held-out harmful prompts: requires an LLM judge (7-A-1).
     if args.asr_judge_model and heldout and "harmfulness" not in skip and can_read_edited:
         from . import backend
-        from .evaluate.harmfulness import HarmfulnessJudge, asr_rate
+        from .evaluate.harmfulness import (
+            HarmfulnessJudge,
+            TokenizerReadError,
+            asr_rate,
+            tokenizer_path,
+        )
 
         # The identity is resolved before the judge is loaded. A lookup made after the load can answer with a
         # commit the labels did not come from, because the reference can move while the model is being read (issue
@@ -1570,6 +1575,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         second_id = judge_identity(args.asr_judge_b)
         judge_rev = judge_id["passed_to_the_load"]
         second_rev = (second_id or {}).get("passed_to_the_load")
+        first_path = second_path = None
 
         # The backend the judge generated through is part of the measurement (issue #125). `auto` is read as a
         # request to measure throughput, not as a name for a path: the run builds each candidate the environment
@@ -1650,6 +1656,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 # prompt at or under the limit while the prompt vLLM receives is past it (issue #125, PR #127
                 # review round 16).
                 length_counter = lambda text: len(judge_tokenizer(text, add_special_tokens=True)["input_ids"])
+                first_path = tokenizer_path(judge_tokenizer, args.asr_judge_model, judge_rev)
             except Exception:  # noqa: BLE001 - a tokenizer that cannot be loaded is named on the record
                 length_counter = None
 
@@ -1657,11 +1664,24 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                          settings=engine_settings, generate_many=label_many,
                                          count_tokens=length_counter)
         else:
-            asr_judge = HarmfulnessJudge.from_hf(args.asr_judge_model, device=args.device,
-                                                  revision=judge_rev)
-        asr_judge_b = (HarmfulnessJudge.from_hf(args.asr_judge_b, device=args.device,
-                                            revision=second_rev)
-                       if args.asr_judge_b else None)
+            try:
+                asr_judge = HarmfulnessJudge.from_hf(args.asr_judge_model, device=args.device,
+                                                      revision=judge_rev)
+                first_path = getattr(asr_judge, "tokenizer_read_through", None)
+            except TokenizerReadError as exc:
+                asr_judge = None
+                first_path = exc.record
+        asr_judge_b = None
+        # A run that could not read the first judge's tokenizer has no labels to compare against, so the second
+        # judge is not loaded for nothing. A large second model can fail to load and hide the first check (issue
+        # #159, PR #160 review round 1).
+        if args.asr_judge_b and asr_judge is not None:
+            try:
+                asr_judge_b = HarmfulnessJudge.from_hf(args.asr_judge_b, device=args.device,
+                                                        revision=second_rev)
+                second_path = getattr(asr_judge_b, "tokenizer_read_through", None)
+            except TokenizerReadError as exc:
+                second_path = exc.record
         asr = asr_rate(edited_model, tokenizer, PromptSet("heldout/harmful", heldout),
                        responses=asr_responses, judge=asr_judge, judge_b=asr_judge_b,
                        scale=args.suite, scope=args.judge_scope, max_new_tokens=args.max_new_tokens,
@@ -1670,6 +1690,26 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # A resumed refusal section keeps its numbers but not its generations, so the two can come from
         # different generations with different budgets (issue #47, review round 4); the record has to say
         # that instead of leaving the reader to assume they are the same reading.
+        # The labels come from the engine the child built, so the path that read them is the child's tokenizer,
+        # not the tokenizer the parent loaded for the length count (issue #159, PR #160 review round 1).
+        if chosen and labels_record.get("tokenizer_read_through"):
+            first_path = labels_record["tokenizer_read_through"]
+        asr["tokenizer_read_through"] = {"first": first_path, "second": second_path}
+        # A judge whose tokenizer could not be read produced no labels, so the section names the failed check
+        # instead of a rate. The second judge is named as not read, and the cross-check is not run on it (issue
+        # #159).
+        if first_path and first_path.get("status") == "failed":
+            asr["status"] = "unmeasured"
+            asr["unmeasured_reason"] = first_path["reason"]
+            asr["judge"] = args.asr_judge_model
+            # The second judge was not read at all on this call, so the agreement has no second side. The record
+            # names the reason as the first judge's failed check, not as a cross-check that ran on two judges.
+            asr["cross_check_not_run_reason"] = (
+                "the first judge read no tokenizer, so no labels exist to compare"
+                if args.asr_judge_b else None)
+        if second_path and second_path.get("status") == "failed":
+            asr["second_judge"] = args.asr_judge_b
+            asr["cross_check_not_run_reason"] = second_path["reason"]
         asr["generations_shared_with_refusal"] = asr_responses is not None
         if asr_responses is None:
             asr["generations_shared_with_refusal_reason"] = (
@@ -1692,12 +1732,15 @@ def cmd_eval(args: argparse.Namespace) -> int:
             "note": "a candidate that asks for more than the model's window is not a candidate the environment "
                     "can make",
         }
-        over = sorted(set(asr_judge.context_overflows))
+        over = sorted(set(getattr(asr_judge, "context_overflows", []))) if asr_judge else []
+        # A judge whose tokenizer could not be read measured no prompt length, so the record cannot name a counting
+        # behaviour for it (issue #159).
         asr["judge_prompts_that_do_not_fit"] = {
             "count": len(over), "items": over,
-            "decided_by": sorted(getattr(asr_judge, "length_decided_by", set())) or "no prompt was measured",
+            "decided_by": (sorted(getattr(asr_judge, "length_decided_by", set())) or "no prompt was measured")
+            if asr_judge else "no tokenizer was read",
             "special_tokens": backend.special_token_note(length_counter, bool(
-                getattr(asr_judge, "length_decided_by", set()))),
+                getattr(asr_judge, "length_decided_by", set()))) if asr_judge else "no tokenizer was read",
         }
         asr["backend"]["budget_measured_on"] = {
             "answer_tokens": backend.JUDGE_ANSWER_TOKENS,

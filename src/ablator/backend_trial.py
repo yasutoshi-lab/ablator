@@ -27,7 +27,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if (ROOT / "src").is_dir():
     sys.path.insert(0, str(ROOT / "src"))
 
-from ablator import backend
+from ablator import backend, provenance
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -74,6 +74,23 @@ def main(argv: list[str] | None = None) -> int:
     try:
         engine = backend.build_vllm_engine(settings, args.model, device_index=args.device_index,
                                      revision=args.revision)
+        # The engine answers which tokenizer it reads through `get_tokenizer()`. The record names that path,
+        # because the parent's tokenizer was loaded for the length count and is not the path the labels came from
+        # (issue #159, PR #160 review round 1). An engine that answers nothing is named as not read, so a missing
+        # tokenizer is not recorded as a successful slow-path read.
+        get_tokenizer = getattr(engine, "get_tokenizer", None)
+        engine_tokenizer = get_tokenizer() if callable(get_tokenizer) else None
+        if engine_tokenizer is None:
+            record["tokenizer_read_through"] = {
+                "status": "not read",
+                "read_through": None,
+                "reason": "the engine did not answer which tokenizer it read",
+                "named_by_the_run": args.model,
+                "revision_read_by_the_load": args.revision,
+            }
+        else:
+            record["tokenizer_read_through"] = provenance.tokenizer_path(
+                engine_tokenizer, args.model, args.revision)
         for _ in range(max(args.warmup, 0)):
             backend.generate_and_measure(engine, prompts[:1], args.budget)
         tokens, seconds, texts = backend.generate_and_measure(
