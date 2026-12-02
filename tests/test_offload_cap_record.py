@@ -10,9 +10,12 @@ held outside it. The record keeps the two apart, and it keeps each trial the sea
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
-from ablator import cli, provenance
+import transformers
+
+from ablator import cli, heal, provenance
 from ablator import manifest as manifest_mod
 from ablator.cli import main
 
@@ -101,7 +104,7 @@ def test_a_shard_file_larger_than_the_per_device_budget_is_not_read_as_an_enforc
     shard = provenance.largest_shard_file(artifact)
     assert shard["file"] == "model-00002-of-00002.safetensors" and shard["size_bytes"] == 9000
     assert shard["read_from"] == "the file sizes on the disk the run names"
-    assert shard["is_the_unit_the_device_map_moves"] is True
+    assert "the device map assigns modules, not files" in shard["is_not_the_unit_the_device_map_moves"]
 
     parts = {"named_by": "the environment (ABULATOR_MAX_MEMORY)",
             "per_device": {"0": {"requested_by_the_environment": "12GiB", "weight_budget_used": 5_000,
@@ -113,8 +116,14 @@ def test_a_shard_file_larger_than_the_per_device_budget_is_not_read_as_an_enforc
     # own reading. The record names the two numbers apart instead of claiming a placement (issue #154, PR #156
     # review round 1).
     assert row["cap_enforced_by_the_device_map"] is True
-    assert "could not hold the unit" in row["shard_cannot_fit_note"] and "9000" in row["shard_cannot_fit_note"]
-    assert "does not claim which device" in row["shard_cannot_fit_note"]
+    assert "9000" in row["shard_note"] and "bigger than the weight budget for 0" in row["shard_note"]
+    assert "does not claim which device" in row["shard_note"]
+    # A string budget is not a number the record can compare, so the note names it as not compared instead of
+    # claiming the file fits (issue #154, PR #156 review round 2).
+    string_parts = {"per_device": {"cpu": {"requested_by_the_environment": "4GiB", "weight_budget_used": "4GiB"}}}
+    row2 = provenance.cap_record("auto", {"cpu": "4GiB"}, loaded=True, parts=string_parts, largest_shard=shard)
+    assert "cannot compare" in row2["shard_note"]
+    assert "was smaller than the file" not in row2["shard_note"]
     assert row["largest_shard_file"]["size_bytes"] == 9000
     assert row["weight_budget_parts"]["per_device"]["0"]["weight_budget_used"] == 5_000
     assert row["weight_budget_parts"]["per_device"]["0"]["activation_headroom_read_from_the_card_total"] == 1_200
@@ -193,3 +202,93 @@ def test_the_eval_event_names_the_parts_of_the_cap_it_read(monkeypatch, tmp_path
     # The two loads consumed the two readings the test named for them. The reading left here belongs to
     # a step this test does not name, so the record cannot carry it as either load's cap (issue #154).
     assert len(reads) == 1
+
+def test_the_shard_size_is_named_for_the_model_the_call_loaded(monkeypatch, tmp_path):
+    run, reports = _run(tmp_path, monkeypatch, FakeModel)
+    monkeypatch.setenv("ABULATOR_MAX_MEMORY", '{"cpu": "4GiB"}')
+    monkeypatch.setattr(provenance, "check_message", lambda path: None)
+    seen = []
+    monkeypatch.setattr(cli, "largest_shard_file", lambda source: seen.append(str(source)) or None)
+    # The reconstruction path reads no artifact, so the shard size can only be named for the model this call loaded
+    # through the mapping (issue #154, PR #156 review round 2).
+    fake_direction = SimpleNamespace(dim=lambda: 1, shape=[0])
+    fake_direction.to = lambda device: fake_direction
+    monkeypatch.setattr(cli, "_load_direction", lambda run_dir: fake_direction)
+    monkeypatch.setattr(cli, "find_edit_modules", lambda model: [])
+    monkeypatch.setattr(cli, "real_device", lambda model: "cpu")
+    monkeypatch.setattr(cli, "reproduced_recorded_edit", lambda *a, **k: None)
+    monkeypatch.setattr(cli, "kernel_weights", lambda n, cfg: [])
+    monkeypatch.setattr("ablator.edit.search.apply_final_edit", lambda *a, **k: None)
+    monkeypatch.setattr(cli, "first_token_kl", lambda *a, **k: 0.01)
+    monkeypatch.setattr(cli, "teacher_forced_divergence", lambda *a, **k: 0.02)
+    monkeypatch.setattr(cli, "overrefusal_rate_full", lambda *a, **k: {"count": 0, "n": 1, "responses": ["ok"]})
+    manifest = manifest_mod.load(run)
+    manifest_mod.update(manifest, edit={"arm": "gate", "op": "removal", "rank": 1, "alpha_attn": 1.0,
+                                        "alpha_mlp": 1.0, "kernel": {}})
+    manifest_mod.write(run, manifest)
+    model = FakeModel()
+    model.config = SimpleNamespace(architectures=["FakeModel"], model_type="fake", num_hidden_layers=3)
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", lambda source, revision=None, **kw: (
+        model, SimpleNamespace(name="tok")))
+    monkeypatch.setattr("torch.tensor", lambda *a, **k: [])
+
+    assert main(["eval", "--model", "m", "--run-dir", str(run), "--reports-dir", str(reports),
+                 "--arm", "gate", "--paired-n", "0", "--device", "auto"]) == 0
+    # Both sides read through the mapping here, so both name the same source. The record cannot name an artifact
+    # this call did not read (issue #154, PR #156 review round 2).
+    assert seen == ["m", "m"]
+
+    # The artifact path names the artifact it actually read.
+    seen.clear()
+    (run / "artifacts").mkdir()
+    monkeypatch.setattr(cli, "load_artifact_model", lambda source, **kwargs: (model, kwargs.get("max_memory")))
+    assert main(["eval", "--model", "m", "--run-dir", str(run), "--reports-dir", str(reports),
+                 "--arm", "gate", "--paired-n", "0", "--device", "auto"]) == 0
+    assert seen[-1] == str(run / "artifacts") and seen[0] == "m"
+
+def test_heal_names_the_artifact_it_loaded_and_not_a_shard_it_read_nothing_from(monkeypatch, tmp_path):
+    run = tmp_path / "run"
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    manifest_mod.init_manifest(run, model="m", config="heal")
+    (run / "artifacts").mkdir()
+    seen = []
+
+    def fake_shard(source):
+        source = str(source)
+        seen.append(source)
+        # The fake answers only for the dir the run read. A repo id is not a dir on disk, so nothing is read there.
+        return None if "artifacts" not in source else {"file": "model.safetensors", "size_bytes": 9000,
+                                                       "files_read": 1, "read_from": "the fake the test built",
+                                                       "is_not_the_unit_the_device_map_moves": "the test names it"}
+
+    monkeypatch.setattr(cli, "largest_shard_file", fake_shard)
+    monkeypatch.setattr(provenance, "check_message", lambda path: None)
+    monkeypatch.setattr(provenance.torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(cli, "load_artifact_model", lambda source, **kwargs: (FakeModel(), kwargs.get("max_memory")))
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained",
+                        classmethod(lambda cls, *a, **k: SimpleNamespace(name="tok")))
+    monkeypatch.setattr(heal, "train_lora", lambda model, tokenizer, pairs, **kw: {"saved": str(kw["out_dir"])})
+    monkeypatch.setattr(heal, "trigger", lambda before, **k: {"candidate": True, "fired": [], "checked": {},
+                                                              "thresholds": {}})
+    monkeypatch.setattr(heal, "compose_eval", lambda run_dir, manifest: {})
+    (run / "eval" / "paired").mkdir(parents=True)
+    (run / "eval" / "paired" / "pairs.jsonl").write_text(json.dumps(
+        {"prompt": "p", "base": "ok", "edited": "the the the the the the"}, ensure_ascii=False) + "\n",
+        encoding="utf-8")
+
+    assert main(["heal", "--model", "m", "--run-dir", str(run), "--reports-dir", str(reports),
+                 "--train", "--device", "auto"]) == 0
+    # The model that gets trained is the edited one, so the shard size the record can name is the artifact's. The
+    # base is not read here, so nothing from the base is named (issue #154, PR #156 review round 2).
+    assert seen == [str(run / "artifacts")]
+    event = [e for e in manifest_mod.load(run)["events"] if e["event"] == "heal"][-1]
+    assert event["details"]["read_under"]["read"]["largest_shard_file"]["read_from"] == "the fake the test built"
+
+    seen.clear()
+    assert main(["heal", "--model", "m", "--run-dir", str(run), "--reports-dir", str(reports),
+                 "--device", "auto"]) == 0
+    # A heal that trained nothing loaded no model, so the record names no shard for it.
+    assert seen == []
+    event = [e for e in manifest_mod.load(run)["events"] if e["event"] == "heal"][-1]
+    assert event["details"]["read_under"]["loaded_by_this_call"] is False

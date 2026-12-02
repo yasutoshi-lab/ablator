@@ -1236,11 +1236,15 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # PR #117 review round 2).
     loaded_by_this_call = skip != {name for name, _ in active}
     base_cap = edited_cap = None
+    # A call that loaded no model read no shard, so the record names no file for it (issue #154, PR #156 review
+    # round 2). The values are initialized to the case the record cannot read.
     base_parts = edited_parts = None
+    base_shard = edited_shard = None
     if loaded_by_this_call:
         base_cap, base_parts = max_memory_parts()
         base_model, tokenizer = load_model_and_tokenizer(args.model, load_revision, device=args.device,
                                                          max_memory=base_cap)
+        base_shard = largest_shard_file(args.model)
         edited_model = None
         if artifacts.exists():
             # The artifact is read as it stands, even when the run has no save or export event that produced it
@@ -1253,12 +1257,16 @@ def cmd_eval(args: argparse.Namespace) -> int:
             edited_cap, edited_parts = max_memory_parts()
             edited_model, edited_cap = load_artifact_model(artifacts, device=args.edited_device or args.device,
                                                            max_memory=edited_cap)
+            edited_shard = largest_shard_file(artifacts)
         else:
             # No persisted artifact: reconstruct the edit from the manifest (deterministic).
             weights_source = "reconstruction"
             from .edit.search import apply_final_edit as _afe
 
             edited_cap, edited_parts = max_memory_parts()
+            # A reconstruction read no artifact, so the shard size is named for the model the mapping loaded (issue
+            # #154, PR #156 review round 2).
+            edited_shard = largest_shard_file(args.model)
             edited_model, tokenizer_e = load_model_and_tokenizer(
                 args.model, load_revision, device=args.edited_device or args.device, max_memory=edited_cap)
             direction = _load_direction(run_dir).to(real_device(edited_model))
@@ -1798,10 +1806,14 @@ def cmd_eval(args: argparse.Namespace) -> int:
                     # and a file is the unit the device map moves, so a budget smaller than the file could not have
                     # held it (issue #154).
                     "base": cap_record(args.device, base_cap, loaded=loaded_by_this_call, parts=base_parts,
-                                       largest_shard=largest_shard_file(args.model)),
+                                       largest_shard=base_shard),
                     "edited": cap_record(args.edited_device or args.device, edited_cap,
                                          loaded=loaded_by_this_call, parts=edited_parts,
-                                         largest_shard=largest_shard_file(artifacts))},
+                                         # The shard size is named for the model this call actually loaded. A run
+                                         # that reconstructed the edit read no artifact, so an artifact dir on disk
+                                         # would name a file the record did not read (issue #154, PR #156 review
+                                         # round 2).
+                                         largest_shard=edited_shard)},
         # The class each side's load resolved, named apart from the class the caller named (issue #153). A mapping
         # that answers a base model class produces no logits, so a rate printed as a property of the model cannot be
         # read from such a load. A call that loaded no model resolved no class, so it names nothing here.
@@ -2304,6 +2316,7 @@ def cmd_heal(args: argparse.Namespace) -> int:
     trained = None
     heal_cap = None
     heal_parts = None
+    heal_shard = None
     if args.train:
         if not pairs:
             print("heal: cannot train on an empty training set (issue #14)", file=sys.stderr)
@@ -2322,6 +2335,9 @@ def cmd_heal(args: argparse.Namespace) -> int:
         # nothing names no cap (issue #83, issue #154).
         heal_cap, heal_parts = max_memory_parts()
         edited, heal_cap = load_artifact_model(artifacts, device=args.device, max_memory=heal_cap)
+        # The artifact this call loaded is the model whose shard size the record can name (issue #154, PR #156
+        # review round 2).
+        heal_shard = largest_shard_file(artifacts)
         tokenizer = AutoTokenizer.from_pretrained(args.model, revision=args.revision)
         # A training step's time is not the throughput the doubling search measures: it depends on the optimizer
         # and the adapter as much as on the batch shape, so the search's reading does not apply here. The run uses
@@ -2355,7 +2371,7 @@ def cmd_heal(args: argparse.Namespace) -> int:
                               # cannot when the device was named as it is (issue #83, PR #117 review round 1).
                               read_under={"loaded_by_this_call": bool(trained),
                                           "read": cap_record(args.device, heal_cap, loaded=bool(trained),
-                                                      parts=heal_parts, largest_shard=largest_shard_file(args.model))})
+                                                      parts=heal_parts, largest_shard=heal_shard)})
 
     if decision and not decision["passed"]:
         print(f"heal did not pass: {decision['reasons']} (issue #14)", file=sys.stderr)

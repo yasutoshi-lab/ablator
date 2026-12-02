@@ -175,7 +175,10 @@ def largest_shard_file(source: Any) -> dict[str, Any] | None:
         return None
     name, size = max(sizes, key=lambda row: row[1])
     return {"file": name, "size_bytes": int(size), "files_read": len(sizes),
-            "read_from": "the file sizes on the disk the run names", "is_the_unit_the_device_map_moves": True}
+            "read_from": "the file sizes on the disk the run names",
+            "is_not_the_unit_the_device_map_moves": ("a shard file can carry tensors for several modules, and the "
+                                                     "device map assigns modules, not files (issue #154, PR #156 "
+                                                     "review round 2)")}
 
 
 def max_memory_for_load() -> dict[Any, Any] | None:
@@ -249,20 +252,31 @@ def cap_record(device: Any, cap: dict[Any, Any] | None, *, loaded: bool,
         # budget. The record does not say which device the file went to: a shard can carry tensors for several
         # devices or none, and the placement is not read here. The enforcement flag stays the device map's own
         # reading, and the two numbers are named apart (issue #154, PR #156 review round 1).
-        if loaded and inferred and parts:
+        if loaded and inferred and parts and parts.get("per_device"):
             smaller = sorted(str(k) for k, entry in parts.get("per_device", {}).items()
                              if isinstance(entry.get("weight_budget_used"), int) and
                              entry["weight_budget_used"] < largest_shard["size_bytes"])
-            if smaller:
-                row["shard_cannot_fit_note"] = (
-                    f"the largest shard file ({largest_shard['file']}, {largest_shard['size_bytes']} B) is bigger "
-                    f"than the weight budget for {', '.join(smaller)}, so that budget could not hold the unit if "
-                    "the file were assigned to it. The record names the file and the budget as two numbers and "
-                    "does not claim which device the file was placed on (issue #154).")
-            else:
-                row["shard_cannot_fit_note"] = ("the largest shard file fits inside every device's weight budget. "
-                                                "The record names the file and the budget as two numbers, and the "
-                                                "placement is not read here (issue #154).")
+            smaller, not_compared, compared = [], [], []
+            for k, entry in parts.get("per_device", {}).items():
+                budget = entry.get("weight_budget_used")
+                if isinstance(budget, int):
+                    if budget < largest_shard["size_bytes"]:
+                        smaller.append(str(k))
+                    else:
+                        compared.append(str(k))
+                else:
+                    # A budget the record cannot read as a number is not a budget the file was compared against.
+                    not_compared.append(str(k))
+            row["shard_note"] = (
+                f"the largest shard file ({largest_shard['file']}, {largest_shard['size_bytes']} B) is a file size, "
+                "not a unit the device map moves: a shard can carry tensors for several modules, so the record "
+                "does not claim which device the file went to. "
+                + (f"The file is bigger than the weight budget for {', '.join(smaller)}. " if smaller else
+                   ("Every budget the record read is bigger than the file. " if compared else
+                   "No budget was compared against the file. "))
+                + (f"{', '.join(not_compared)} names a budget the record cannot compare. " if not_compared else
+                   "Every budget in the record was compared. ")
+                + "(issue #154, PR #156 review round 2)")
     return row
 
 
