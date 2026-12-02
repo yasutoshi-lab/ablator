@@ -164,15 +164,18 @@ def shard_source_dir(source: Any, revision: str | None = None) -> tuple[Path | N
     path = Path(source)
     if path.is_dir():
         return path, "the dir the run named"
-    cache = Path(os.environ.get("HF_HUB_CACHE") or Path.home() / ".cache" / "huggingface" / "hub")
-    entry = cache / f"models--{str(source).replace('/', '--')}"
-    if not entry.is_dir():
-        return None, "the run named a repo id, and no cache entry was read"
-    snapshots = sorted((entry / "snapshots").glob("*"))
-    if not snapshots:
-        return None, "the cache entry has no snapshot dir, so no weight file was read"
-    picked = next((s for s in snapshots if revision and s.name == revision), snapshots[0])
-    return picked, f"the cache entry the run resolved for the repo id the run named ({picked.name})"
+    try:
+        import huggingface_hub
+
+        # The library resolves the cache location it uses (HF_HUB_CACHE, HF_HOME and the legacy setting), and the
+        # ref the run named to the snapshot the load read. A hand-built path in the default home dir can name a
+        # stale entry while the loader read another cache, and a branch or tag names several snapshots (issue #154,
+        # PR #156 review round 4). `local_files_only` keeps this a reading of what the run already has.
+        resolved = Path(huggingface_hub.snapshot_download(str(source), revision=revision, local_files_only=True))
+    except Exception as exc:  # noqa: BLE001 - a snapshot the cache cannot answer is a result to record
+        return None, (f"the run named a repo id ({source}), and the cache could not answer the snapshot the load "
+                      f"read ({type(exc).__name__}: {exc})")
+    return resolved, f"the cache entry the loader resolved for the repo id the run named ({resolved.name})"
 
 
 def largest_shard_file(source: Any, revision: str | None = None) -> dict[str, Any] | None:
@@ -485,7 +488,8 @@ def verify(model_source: str, revision: str | None = None, *, device: str | None
     device_used = device or ("cuda" if torch.cuda.is_available() else "cpu")
 
     def side(loaded: bool) -> dict[str, Any]:
-        return cap_record(device_used, cap, loaded=loaded, parts=parts, largest_shard=largest_shard_file(model_source))
+        return cap_record(device_used, cap, loaded=loaded, parts=parts,
+                          largest_shard=largest_shard_file(model_source, revision))
 
     if cap_slot is not None:
         cap_slot.update({"loaded_by_this_call": False, "read": side(False)})

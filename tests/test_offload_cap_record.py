@@ -137,15 +137,29 @@ def test_a_shard_file_larger_than_the_per_device_budget_is_not_read_as_an_enforc
     assert "Only the budgets the record read as numbers" in row3["shard_note"]
     # The record names the dir it read. A repo id that resolves to no cache entry names no file (issue #154, PR
     # #156 review round 3).
-    hub = provenance.largest_shard_file("org/model")
-    assert hub is None or "cache entry" in (hub["read_from"] if hub else "")
-    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hub"))
+    # The record names the snapshot the loader resolved, not a path the test built in the default home dir. The
+    # cache location the loader uses comes from the hub library, so the test names that reading (issue #154, PR #156
+    # review round 4).
+    import huggingface_hub
+
     entry = tmp_path / "hub" / "models--org--model" / "snapshots" / "deadbeef"
     entry.mkdir(parents=True)
     (entry / "model-00001-of-00002.safetensors").write_bytes(b"z" * 15000)
+    seen_rev = []
+    monkeypatch.setattr(huggingface_hub, "snapshot_download",
+                        lambda repo, revision=None, **kw: (seen_rev.append(revision), entry)[1])
     resolved = provenance.largest_shard_file("org/model", revision="deadbeef")
     assert resolved and resolved["size_bytes"] == 15000
-    assert "the cache entry the run resolved" in resolved["read_from"]
+    assert "the cache entry the loader resolved" in resolved["read_from"]
+    assert seen_rev == ["deadbeef"]
+
+    # A ref the cache cannot answer is not a snapshot the run read, so the record names no file for it.
+    def unanswerable(repo, revision=None, **kw):
+        raise OSError("cache entry for the requested revision was not found")
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", unanswerable)
+    missing = provenance.largest_shard_file("org/model", revision="main")
+    assert missing is None or "could not answer the snapshot" in missing["read_from"]
     assert row["largest_shard_file"]["size_bytes"] == 9000
     assert row["weight_budget_parts"]["per_device"]["0"]["weight_budget_used"] == 5_000
     assert row["weight_budget_parts"]["per_device"]["0"]["activation_headroom_read_from_the_card_total"] == 1_200
