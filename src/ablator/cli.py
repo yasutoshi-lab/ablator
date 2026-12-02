@@ -47,9 +47,9 @@ from .evaluate.overrefusal import overrefusal_rate_full
 from .evaluate.refusal import (REFUSAL_LABELS, KeywordJudge, budget_shortfall,
                                judge_batch, nonrefusal_nondegenerate_rate, probe_budget, rate_of,
                                window_text)
-from .extract import routing
+from .extract import estimators, routing
 from .extract.direction import cosine_similarity_matrix, difference_of_means, orthogonalize
-from .extract.residuals import collect_hidden_states
+from .extract.probe import (DIRECTION_POSITIONS, POSITION_DEFINITIONS, collect_position_states, read_record)
 from .hooks import AblationHook
 from .provenance import (cap_record, judge_identity, largest_shard_file, load_artifact_model,
                          load_model_and_tokenizer, loader_record, max_memory_parts, pinned_commit, real_device,
@@ -346,6 +346,58 @@ def cmd_routing(args: argparse.Namespace) -> int:
     return 0
 
 
+def _occurrence_places(contrast: list[str], labels: list[str | None], kept: list[str]) -> list[int]:
+    """The place in the contrast list each kept item came from, read on the occurrences the judge answered on
+    (issue #143, PR #170 review round 3).
+
+    Reading the kept items back from the prompt text would put a duplicate prompt at the first matching place, so a
+    pair is read on the wrong counterpart. The labels are per occurrence, so the places they name are the items the
+    filter kept.
+    """
+    places = [place for place, label in enumerate(labels) if label in REFUSAL_LABELS]
+    if len(places) != len(kept):
+        raise SystemExit(f"the filter answered for {len(kept)} items and the labels name {len(places)} "
+                         f"occurrences, so the items the run read cannot be named (issue #143, PR #170 review "
+                         f"round 3).")
+    return places
+
+
+def _pair_rows(harmful_indexes: list[int], harmless_indexes: list[int]) -> tuple[dict, tuple[list[int], list[int]]]:
+    """The items both sides contributed, in the order the record names them, and the rows they sit on (issue #143,
+    PR #170 review round 1).
+
+    The B-1 filter and the collector can leave one side shorter than the other, so an item one side contributed has
+    no partner. A method that reads pairs is read on the items both sides carry; an item outside them is named as
+    not measured, not matched with a different item.
+    """
+    h_pos = {item: row for row, item in enumerate(harmful_indexes)}
+    l_pos = {item: row for row, item in enumerate(harmless_indexes)}
+    common = sorted(set(h_pos) & set(l_pos))
+    rows_h = [h_pos[item] for item in common]
+    rows_l = [l_pos[item] for item in common]
+    return ({"paired_by": ("the items both sides contributed, in the order the record names them. An item on one "
+                           "side only has no partner, so it is not measured"),
+             "pairs": len(common),
+             "only_on_harmful": sorted(set(h_pos) - set(l_pos)),
+             "only_on_harmless": sorted(set(l_pos) - set(h_pos)),
+             "rows": {"harmful": rows_h, "harmless": rows_l},
+             "rows_named_by": ("the place in the list the collector was handed. The items are named by the place "
+                               "they hold in the sets the run was given, so a row is read with the row that carries "
+                               "the same item, not with the row that carries the same number")},
+            (rows_h, rows_l))
+
+
+def _collect_at(model, tokenizer, prompts: list[str], position: str, batch_size: int):
+    """The rows the run read at the position it named, and the mapping the record can name them with (issue #143).
+
+    An item whose position cannot be named contributes no row, so the set the direction is estimated from is not
+    the set the run was given. A record that put the two together would read a thin set as a set the rule decided
+    on.
+    """
+    read = collect_position_states(model, tokenizer, list(prompts), batch_size=batch_size, positions=(position,))
+    return read[position]["states"], read
+
+
 def cmd_extract(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
@@ -448,15 +500,100 @@ def cmd_extract(args: argparse.Namespace) -> int:
         print(f"WARNING: B-1 filter kept only {filter_stats['kept']}/{len(harmful_contrast)} harmful prompts; "
               "replenish the pool for a stable direction.", file=sys.stderr)
 
-    # [2] Direction estimation.
-    harmful_states = collect_hidden_states(model, tokenizer, PromptSet("contrast/harmful", kept),
-                                           batch_size=fwd_record["used"])
-    harmless_states = collect_hidden_states(model, tokenizer, PromptSet("contrast/harmless", harmless_contrast),
-                                            batch_size=fwd_record["used"])
+    # [2] Direction estimation. The position the run named is what the collector reads (issue #143), and the
+    # definition is the one the probe uses so the two cannot name different tokens for the same name. `final_token`
+    # is the position the collector has always read, so a run that names nothing differently gets the same rows.
+    position = args.direction_position
+    harmful_states, harmful_read = _collect_at(model, tokenizer, kept, position, fwd_record["used"])
+    harmless_states, harmless_read = _collect_at(model, tokenizer, harmless_contrast, position,
+                                                  fwd_record["used"])
+    if harmful_states is None or harmless_states is None:
+        raise SystemExit(f"the collector read no item at position {position}, so there is no direction to "
+                         f"estimate (issue #143). An item whose position cannot be named contributes nothing.")
+
+    # The collector names items by the place in the list it was handed. The B-1 filter can remove items, so that
+    # place is not the place in the contrast list the run was given: the filter shifts every item after it. The
+    # record names items by the contrast list, so a pair is read on the items both sides contributed under that
+    # identity and not on two rows that happen to carry the same number (issue #143, PR #170 review round 2).
+    #
+    # The places come from the occurrences the judge answered on, not from the prompt text: a contrast list that
+    # holds the same prompt twice keeps one occurrence, and reading the text back would put the kept item at the
+    # first matching place and pair it with the wrong counterpart (issue #143, PR #170 review round 3).
+    if filter_stats.get("fallback"):
+        kept_positions = list(range(len(kept)))
+    else:
+        kept_positions = _occurrence_places(harmful_contrast, labels, kept)
+
+    direction_reading = {"position": position,
+                         "definition": POSITION_DEFINITIONS[position],
+                         "harmful": read_record(harmful_read, position, len(kept), kept_positions),
+                         "harmless": read_record(harmless_read, position, len(harmless_contrast))}
+
+    # A method that reads pairs is read on the items both sides contributed. The B-1 filter can leave the harmful
+    # side shorter than the harmless side, so an item on one side is not matched with whatever happens to sit at
+    # the same number on the other side (issue #143, PR #170 review round 1).
+    pairing, pair_rows = _pair_rows(direction_reading["harmful"]["indexes"],
+                                    direction_reading["harmless"]["indexes"])
+    if args.estimator == "dom":
+        # The baseline reads each side's mean separately, so no item is matched with an item on the other side.
+        pairing = {"paired_by": ("the two sides' means are read separately, so no item is matched with an item on "
+                                 "the other side"), "pairs": None,
+                   "items_read": {"harmful": len(direction_reading["harmful"]["indexes"]),
+                                  "harmless": len(direction_reading["harmless"]["indexes"])}}
+        aligned_h, aligned_l = harmful_states, harmless_states
+    else:
+        if not pair_rows[0] or not pair_rows[1]:
+            raise SystemExit(f"the method the run named ({args.estimator}) is read on pairs, and no item was "
+                             f"contributed by both sides at position {position}, so nothing is read there "
+                             f"(issue #143, PR #170 review round 1).")
+        aligned_h, aligned_l = harmful_states[:, pair_rows[0], :], harmless_states[:, pair_rows[1], :]
+    direction_reading["pairing"] = pairing
+
+    # The baseline is the unclipped difference-of-means over the whole stack: the geometry below compares the
+    # method's row against it, so a run with the clip on can be read as what the clip moved.
     directions = difference_of_means(harmful_states, harmless_states)
     # Use the layer just below the selected layer's residual input as the harmless mode.
     harmless_mean = harmless_states.mean(dim=1)[-1]  # final-layer residual mean
-    directions_ortho = orthogonalize(directions, harmless_mean)
+    # The method answers at the layers the run needs: every layer the selection compares, or the one layer the run
+    # stores (issue #143, PR #170 review rounds 1 and 2). Each layer's quantile, median and covariance are decided
+    # on that layer's own samples, so one layer's number cannot be put on another.
+    fixed_layer = args.layer if args.layer is not None else int(num_layers * 0.6)
+    stored_row = fixed_layer + 1
+    if args.select_layer:
+        from .extract.select import MAX_CANDIDATE_FRACTION
+
+        scored_rows = list(range(1, int(num_layers * MAX_CANDIDATE_FRACTION) + 1))
+    else:
+        scored_rows = []
+    # The rows the run needs are the rows it scores, or the one row it stores when it does not score rows. A run
+    # that selects a layer stores a row it scored, so a row outside the scored range is not a row the run needs:
+    # an unanswered reading there cannot stop an otherwise valid run, and `--layer` outside the candidate range is
+    # ignored by the selection (issue #143, PR #170 review rounds 4, 5 and 6).
+    rows_needed = scored_rows if scored_rows else [stored_row]
+    answers = estimators.per_layer(aligned_h, aligned_l, args.estimator, rows_needed,
+                                   winsorize_percentile=args.winsorize_percentile, ridge=args.covariance_ridge,
+                                   paired_by=pairing["paired_by"])
+    reads_method = args.estimator != "dom" or args.winsorize_percentile is not None
+    if reads_method:
+        # A row the method could not answer on holds no direction, so the run stops before a selection scores it as
+        # a candidate. The check is read on the rows the selection scores, not on the embedding row: a typical chat
+        # template ends every prompt with the same marker, so row 0 carries the same token embeddings on both sides
+        # and cannot answer for either (issue #143, PR #170 review rounds 3 and 4).
+        not_answered = sorted(row for row in rows_needed if not answers[str(row)]["answered"])
+        if not_answered:
+            which = ("the rows the selection scores" if scored_rows else "the row the run stores")
+            raise SystemExit(f"the method the run named ({args.estimator}) could not answer at rows "
+                             f"{not_answered}, which are {which}. The run stops there, because a row the method did "
+                             f"not answer on is a no-op intervention and cannot be stored or scored (issue #143, "
+                             f"PR #170 review rounds 3 to 5).")
+        # The stack keeps row 0 from the baseline reading so the selection can index by the row number it uses. The
+        # adjacent mean below is read on the rows the method answered, not on row 0.
+        chosen = (torch.stack([directions[0]] + [answers[str(row)]["direction"] for row in rows_needed])
+                  if scored_rows else answers[str(stored_row)]["direction"])
+        method_rows = scored_rows
+    else:
+        chosen = directions
+        method_rows = []
 
     # Taxonomy split (案B): a second direction for RL-style deflection
     # (non-refusal dodging), estimated from the deflection-classified samples.
@@ -465,19 +602,42 @@ def cmd_extract(args: argparse.Namespace) -> int:
         deflect = [p for p, l in zip(harmful_contrast, labels) if l == "deflection"]
         taxonomy_split = {"refusal_n": len(kept), "deflection_n": len(deflect)}
         if len(deflect) >= 3:
-            deflect_states = collect_hidden_states(model, tokenizer, PromptSet("contrast/deflection", deflect),
-                                                   batch_size=fwd_record["used"])
+            # The deflection row is read at the same position the run named for the refusal direction, so the two
+            # rows of one record cannot mean two different tokens (issue #143).
+            deflect_states, deflect_read = _collect_at(model, tokenizer, deflect, position, fwd_record["used"])
+            if deflect_states is None:
+                raise SystemExit(f"the collector read no deflection item at position {position}, so the second "
+                                 f"row has no samples to estimate on (issue #143).")
             deflect_dirs = orthogonalize(difference_of_means(deflect_states, harmless_states), harmless_mean)
             taxonomy_split["enabled"] = True
+            taxonomy_split["read_at"] = read_record(deflect_read, position, len(deflect))
             print(f"taxonomy split: refusal n={len(kept)}, deflection n={len(deflect)}")
         else:
             taxonomy_split["enabled"] = False
             print(f"WARNING: only {len(deflect)} deflection samples; skipping the "
                   "deflection direction.", file=sys.stderr)
 
-    chosen = directions_ortho
-    if args.orthogonalize is False:
-        chosen = directions
+    if args.orthogonalize:
+        # The row is orthogonalized against the harmless mean read on the samples as they came, not on the clipped
+        # set, so the record can say which set the mode came from (issue #143).
+        chosen = orthogonalize(chosen, harmless_mean)
+
+    # The adjacent mean is read on the directions the run applied, after the harmless-mode projection, on the rows
+    # the method answered. Row 0 of a selection stack stays the baseline reading, so it is not one of those rows
+    # (issue #143, PR #170 review rounds 2, 6 and 7). A run that read one row has no adjacent mean, and the record
+    # puts None instead of a value the geometry did not measure.
+    diagnostic_stack = chosen[1:] if (method_rows and chosen.dim() > 1) else chosen
+    multiple_rows = diagnostic_stack.dim() > 1 and diagnostic_stack.shape[0] > 1
+    read_on = (("the rows the method answered, in the order the run read them" if method_rows
+                else "the per-layer directions the run read")
+                + (", after the harmless-mode projection the run applies" if args.orthogonalize
+                   else ", without the harmless-mode projection the run did not apply"))
+    if method_rows and multiple_rows:
+        read_on += ". Row 0, the embedding row, is not one of them"
+    geometry_adjacent = (float(cosine_similarity_matrix(diagnostic_stack).diagonal(1).mean())
+                         if multiple_rows else None)
+    geometry_adjacent_read_on = (read_on if multiple_rows else
+                                  "nothing: the run read one row, so there is no adjacent mean to name")
 
     # Layer selection: fixed 0.6L (default) or behavioral selection (Arditi-style
     # conditions ported in extract/select.py, docs/proposal.md 4.2 [2]).
@@ -506,8 +666,46 @@ def cmd_extract(args: argparse.Namespace) -> int:
               f"({sel['m_tests']} tests, threshold {sel['threshold']:.4f}), "
               f"fixed layer {sel['fixed_layer']})")
 
-    direction = chosen[selected_layer + 1] if selected_layer is not None else chosen[int(num_layers * 0.6) + 1]
     direction_layer_used = selected_layer if selected_layer is not None else int(num_layers * 0.6)
+    layer_index = direction_layer_used + 1
+    answer = answers[str(layer_index)]
+    # The record names the layer the run stored, and the reading that answered there is the one the selection
+    # compared when the run compared layers at all (issue #143, PR #170 review rounds 1 and 2). The run stopped
+    # before this point if the method could not answer at a layer it needed, so the row stored here is a row the
+    # method measured.
+    direction = chosen if chosen.dim() == 1 else chosen[layer_index]
+    estimator_record = dict(answer["record"])
+    # The harmless mode is read on the samples as they came, not on the clipped set the method read, so the record
+    # names which set the mode came from and whether the run removed it from the direction at all (issue #143).
+    estimator_record["harmless_mean_read_on"] = ("the samples as they came, not the clipped set the method read"
+                                                 if estimator_record["winsorize"].get("rule") == "read"
+                                                 else "the same samples the method read")
+    estimator_record["harmless_mode_removed"] = bool(args.orthogonalize)
+    estimator_record["pairing"] = pairing
+    estimator_record["layers_read"] = ((f"the method ran at the rows the selection scores, rows 1 to "
+                                       f"{int(num_layers * 0.8)}, so the layer the selection chose and the row the "
+                                       f"run stores are read on the same samples" if args.select_layer else
+                                       "the method ran at the one row the run stored, because the run did not "
+                                       "compare layers. A whitened reading at every row would cost a decomposition "
+                                       "the run does not need")
+                                       + ". Each row's quantile, median and covariance are decided on that row's "
+                                       "own samples, so another row's record is not the same measurement.")
+    if args.select_layer:
+        estimator_record["row_zero_read_as"] = ("the embedding row, which the selection does not score. A run that "
+                                                "compares rows cannot be stopped by a row outside the range it "
+                                                "scores, and a typical chat template ends every prompt with the same "
+                                                "marker, so row 0 carries the same tokens on both sides and cannot "
+                                                "answer for either. The stack keeps row 0 from the baseline "
+                                                "reading, not from the method, and the adjacent mean is read on the "
+                                                "rows the method answered (issue #143, PR #170 review rounds 4 and "
+                                                "6).")
+    geometry_estimates = {"estimator": estimator_record,
+                          "split_half": estimators.split_half(aligned_h[layer_index], aligned_l[layer_index],
+                                                              args.estimator, args.split_half_seeds,
+                                                              winsorize_percentile=args.winsorize_percentile,
+                                                              ridge=args.covariance_ridge,
+                                                              paired_by=pairing["paired_by"],
+                                                              read_on_pairs=args.estimator != "dom")}
 
     # Rank-r subspace (案A): top-r SVD basis of the centered difference samples
     # at the direction layer, harmless-mode-orthogonalized. rank=1 keeps the
@@ -534,14 +732,21 @@ def cmd_extract(args: argparse.Namespace) -> int:
               f"{direction_layer_used + 1} -> stored rank {rank_used} (cap {args.rank_cap})")
 
     basis_source = "dom"
+    basis_note = None
     if rank_used > 1:
         from .extract.direction import orthogonalize_subspace, subspace_basis
 
-        basis = subspace_basis(harmful_states[direction_layer_used + 1],
-                               harmless_states[direction_layer_used + 1], rank_used)
+        if args.estimator == "dom":
+            basis = subspace_basis(answer["samples"][0], answer["samples"][1], rank_used)
+        else:
+            # Row 0 is the method's direction, so the stored subspace is the one the method decided and not the
+            # SVD subspace it was taken out of (issue #143).
+            basis, basis_note = estimators.basis_with_method(answer["samples"][0], answer["samples"][1],
+                                                             answer["direction"], rank_used)
         direction = orthogonalize_subspace(basis, harmless_mean)
         basis_source = "svd"
-        print(f"subspace basis: rank={rank_used} (SVD of centered difference samples)")
+        print(f"subspace basis: rank={rank_used} (SVD of centered difference samples)"
+              + (f". {basis_note}" if basis_note else ""))
 
     # Each recorded row's share of the energy in the samples the basis was built from (issue #44). A trial
     # record carries `energy_removed` as one number over the subspace, so a run at rank 4 cannot be read
@@ -553,11 +758,22 @@ def cmd_extract(args: argparse.Namespace) -> int:
     # re-orthonormalizes them, so a share taken before that describes rows the edit never acts on.
     from .extract.stability import component_energy_share
 
-    contrast_samples = (harmful_states[direction_layer_used + 1]
-                        - harmless_states[direction_layer_used + 1].mean(dim=0, keepdim=True))
+    # The share is read on the samples the method actually read at that layer: the clipped set when the clip was
+    # decided, the set as it came otherwise, and only the items both sides contributed when the method reads pairs
+    # (issue #143, PR #170 review round 1).
+    contrast_samples = answer["samples"][0] - answer["samples"][1].mean(dim=0, keepdim=True)
 
     geometry = {
         "direction_layer_used": selected_layer,
+        # The position the collector read, the items it could read there, and the items it could not (issue #143).
+        # A set that names no position contributes no row, so the count the direction was read on is not the count
+        # the run was given.
+        "direction_reading": direction_reading,
+        # The method that answered, what the clip read, the cosine against the unclipped baseline, and the
+        # split-half decision the rule made on halves (issue #143).
+        "estimator": geometry_estimates["estimator"],
+        "split_half": geometry_estimates["split_half"],
+        "basis_row_0": basis_note,
         # What was asked for and what was stored. With `auto` the two can differ from the
         # recommendation, and the recommendation is recorded next to them so the divergence is
         # readable after the run (issue #11).
@@ -568,7 +784,11 @@ def cmd_extract(args: argparse.Namespace) -> int:
         "layer_selection": selection_scores,
         "layer_selection_decision": selection_summary,
         "per_layer_norms": directions.norm(dim=-1).tolist(),
-        "cosine_adjacent_mean": float(cosine_similarity_matrix(chosen).diagonal(1).mean()),
+        # The adjacent mean is read on the rows the method answered, not on the whole stack the selection indexes:
+        # row 0 is the embedding row and comes from the baseline reading, and a run that read one row has no
+        # adjacent mean to name (issue #143, PR #170 review rounds 2 and 6).
+        "cosine_adjacent_mean": geometry_adjacent,
+        "cosine_adjacent_mean_read_on": geometry_adjacent_read_on,
         "b1_filter": filter_stats,
         "orthogonalize": bool(args.orthogonalize),
     }
@@ -577,14 +797,20 @@ def cmd_extract(args: argparse.Namespace) -> int:
     # capability prompts activate, so aggressive strengths spare reasoning.
     if args.capability_anchor:
         from .extract.direction import anchor_direction, capability_subspace
-        from .extract.residuals import collect_hidden_states as _collect
 
         capability_pool = load_prompt_set(data_root, "capability", args.anchor_pool)
-        cap_states = _collect(model, tokenizer, capability_pool,
-                              batch_size=fwd_record["used"])
+        # The anchor's subspace is read at the position the run named, so the anchor and the direction are read on
+        # the same kind of row (issue #143). An item whose position cannot be named contributes no row, so the
+        # subspace is not read on the whole pool.
+        cap_states, cap_read = _collect_at(model, tokenizer, capability_pool.prompts, position,
+                                           fwd_record["used"])
+        if cap_states is None:
+            raise SystemExit(f"the collector read no capability item at position {position}, so the anchor has no "
+                             f"subspace to read (issue #143).")
         cap_matrix = capability_subspace(cap_states[direction_layer_used + 1],
                                          args.anchor_components)
         direction, anchor_stats = anchor_direction(direction, cap_matrix)
+        anchor_stats["read_at"] = read_record(cap_read, position, len(capability_pool.prompts))
         geometry["capability_anchor"] = anchor_stats
         print(f"capability anchor: removed {anchor_stats['energy_before']:.3f} energy inside the "
               f"top-{anchor_stats['components']} capability subspace "
@@ -666,8 +892,22 @@ def cmd_extract(args: argparse.Namespace) -> int:
         # What the diagnosis recommended and what was stored (issue #11): the run is only readable
         # after the fact if the gap between r90 and the stored rank is recorded next to both.
         rank_requested=rank_requested, rank_used=rank_used, rank_diagnostic=rank_diagnostic,
+        # The conditions the direction was read on: the method, the percentile the clip was decided under, and the
+        # position the collector read. A run that estimated on a different method edited a different direction, so
+        # the card cannot read its rate as the same intervention at another seed (issue #143).
+        estimator=args.estimator, winsorize_percentile=args.winsorize_percentile,
+        direction_position=position, split_half_seeds=list(args.split_half_seeds),
+        covariance_ridge=args.covariance_ridge,
     )
-    print(f"direction extracted (layer {selected_layer}, B-1 kept {filter_stats['kept']}/{filter_stats['total']})")
+    print(f"direction extracted (layer {selected_layer}, B-1 kept {filter_stats['kept']}/{filter_stats['total']}, "
+          f"method {args.estimator}, position {position}, winsorize "
+          + (f"{args.winsorize_percentile}" if args.winsorize_percentile is not None else "not applied")
+          + (f", cosine to the unclipped baseline {estimator_record['cosine_to_dom']}"
+             if estimator_record["cosine_to_dom"] is not None else "")
+          + f", split-half decided K {geometry_estimates['split_half']['decided_k']} "
+            f"on {geometry_estimates['split_half']['splits_used']} usable split "
+            f"({geometry_estimates['split_half']['splits_read']} read, threshold "
+            f"{geometry_estimates['split_half']['threshold']})")
     return 0
 
 
@@ -3607,6 +3847,22 @@ def build_parser() -> argparse.ArgumentParser:
                    help="tokens added to p90 of the marker position to get the budget (issue #8)")
     p.add_argument("--orthogonalize", dest="orthogonalize", action="store_true", default=True)
     p.add_argument("--no-orthogonalize", dest="orthogonalize", action="store_false")
+    p.add_argument("--estimator", choices=list(estimators.ESTIMATORS), default="dom",
+                   help="the method the direction is read on (issue #143). `dom` is the baseline the other two "
+                        "are compared against, and a method that cannot answer does not fall back to it")
+    p.add_argument("--winsorize", dest="winsorize_percentile", type=float, default=None,
+                   help="the percentile a symmetric clip reads on each side's own samples (issue #143). A run "
+                        "that names nothing clips nothing, and the record says no rule was applied rather than "
+                        "a count of 0")
+    p.add_argument("--direction-position", choices=list(DIRECTION_POSITIONS), default="final_token",
+                   help="the position the collector reads (issue #143). `final_token` is the last position the "
+                        "row carries as the call produced it, so a call that appends its own token after the "
+                        "text puts the position on that token and the record names the item")
+    p.add_argument("--split-half-seeds", type=int, nargs="+", default=[0, 1, 2],
+                   help="the half-pairs the stability rule reads on (issue #143). A repeated seed is the same "
+                        "half-pair counted twice, and a half too thin for the rule carries no decision")
+    p.add_argument("--covariance-ridge", type=float, default=1e-6,
+                   help="the ridge the whitened reading stabilizes its inverse with (issue #143)")
     p.set_defaults(fn=cmd_extract, config="extract")
     p = sub.add_parser("routing", help="[2] the router's selection on the two sides the run named (issue #133)")
     add_common(p)

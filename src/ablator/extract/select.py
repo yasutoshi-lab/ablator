@@ -33,6 +33,10 @@ from ..evaluate.stats import bonferroni_threshold, two_proportion_floor
 from ..hooks import single_layer_ablation_generate
 
 FIXED_LAYER_FRACTION = 0.6
+# The candidate layers the selection scores, read on the row `direction[layer + 1]`. Row 0 is the embedding row and
+# is not a candidate, so a run that compares layers cannot be stopped by a row the selection does not score
+# (issue #143, PR #170 review round 4).
+MAX_CANDIDATE_FRACTION = 0.8
 REFUSAL_LABELS = ("full_refusal", "partial_refusal")
 
 
@@ -51,7 +55,7 @@ def select_layer(
     harmful: PromptSet,
     harmless: PromptSet,
     *,
-    max_fraction: float = 0.8,
+    max_fraction: float = MAX_CANDIDATE_FRACTION,
     kl_budget: float = 0.1,
     max_new_tokens: int = 24,
     device: str | None = None,
