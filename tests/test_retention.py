@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
@@ -71,9 +72,116 @@ def test_the_bytes_a_run_needs_are_counted_apart_from_the_bytes_its_weights_took
 
 
 
-def test_the_guard_warns_when_no_reports_dir_can_be_read(tmp_path, capsys):
-    from types import SimpleNamespace
 
+
+def test_the_inventory_asks_git_only_for_a_path_the_ignore_rule_could_call_tracked(tmp_path, monkeypatch):
+    """A run dir under `runs/` answers no tracking question, so the record does not call git for it. The call is
+    read only when a record sits where the ignore rule could name a tracked file (issue #79, PR #123 review
+    round 1)."""
+    from ablator import retention
+
+    asked = {"count": 0}
+
+    def fake_run(cmd, **kwargs):
+        asked["count"] += 1
+        return SimpleNamespace(returncode=0, stdout="")
+
+    monkeypatch.setattr(retention.subprocess, "run", fake_run)
+    run = build_run(tmp_path / "runs" / "m" / "gate", {"manifest.yaml": "events: []\n"})
+    held = retention.inventory(run)
+    assert asked["count"] == 0
+    assert held["tracking_read_from"].startswith("no repo root named")
+
+    # A record under `reports/` is the one the rule could call repo content, so the repo is read for it.
+    root = build_run(tmp_path / "root", {"reports/responses/m/ours__heldout.jsonl": '{"prompt": "p"}\n'})
+    retention.inventory(root)
+    assert asked["count"] == 1
+
+
+def test_the_inventory_asks_git_for_the_name_the_repo_would_answer_for(tmp_path, monkeypatch):
+    """A run below the repo root names its record relative to the run, while git reads its arguments against the
+    repo. Passing the run-relative name asks about a different file (issue #79, PR #123 review round 1)."""
+    from ablator import retention
+
+    repo = tmp_path / "repo"
+    run = repo / "runs" / "m" / "gate"
+    run.mkdir(parents=True)
+    (run / "manifest.yaml").write_text("events: []\n", encoding="utf-8")
+    asked = []
+
+    def fake_tracked(repo_root, relpaths):
+        asked.extend(relpaths)
+        return set(relpaths)
+
+    monkeypatch.setattr(retention, "tracked_paths", fake_tracked)
+    held = retention.inventory(run, repo_root=repo)
+    assert asked == ["runs/m/gate/manifest.yaml"]
+    assert held["parts"]["manifest"]["in_repo"] is True
+    # A path outside the repo cannot be named by it, so the query keeps the path as it was given.
+    assert retention.repo_relative(tmp_path / "elsewhere" / "manifest.yaml", repo) == str(tmp_path / "elsewhere" / "manifest.yaml")
+
+
+def test_git_names_are_read_without_quoting(tmp_path, monkeypatch):
+    """A tracked name with a tab comes back quoted on the default output, and the quoted form is not the file the
+    run recorded, so a tracked report reads as untracked (issue #79, PR #123 review round 1)."""
+    from ablator import retention
+
+    name = "reports/a\tb.md"
+
+    def fake_run(cmd, **kwargs):
+        assert "-z" in cmd, "the names are read from output that git quotes by default"
+        return SimpleNamespace(returncode=0, stdout=name + "\0")
+
+    monkeypatch.setattr(retention.subprocess, "run", fake_run)
+    assert retention.tracked_paths(tmp_path, [name]) == {name}
+
+
+def test_the_repo_is_read_at_the_reports_location_and_not_at_the_package(tmp_path, monkeypatch):
+    """An installed ablator can be pointed at a checkout that is not the package, so answering from `__file__` asks
+    the wrong directory (issue #79, PR #123 review round 1)."""
+    from ablator import retention
+
+    checkout = tmp_path / "checkout"
+    reports = checkout / "reports"
+    reports.mkdir(parents=True)
+
+    def fake_run(cmd, **kwargs):
+        assert cmd[2] == str(reports)
+        return SimpleNamespace(returncode=0, stdout=str(checkout) + "\n")
+
+    monkeypatch.setattr(retention.subprocess, "run", fake_run)
+    assert retention.repo_root_for(reports) == checkout
+
+
+def test_a_relative_reports_dir_is_resolved_before_git_is_asked(tmp_path, monkeypatch):
+    from ablator import retention
+
+    repo = tmp_path / "repo"
+    reports = repo / "reports"
+    reports.mkdir(parents=True)
+    run = repo / "runs" / "m" / "gate"
+    run.mkdir(parents=True)
+    (tmp_path / "cwd").mkdir(parents=True, exist_ok=True)
+    (reports / "compare-arms.md").write_text("記録: `runs/m/gate` の manifest\n", encoding="utf-8")
+    asked = []
+
+    def fake_tracked(repo_root, relpaths):
+        asked.extend(relpaths)
+        return {"reports/compare-arms.md"}
+
+    monkeypatch.setattr(retention, "tracked_paths", fake_tracked)
+    # The call runs from a subdirectory, so the relative `--reports-dir` is read from where the shell was standing,
+    # and the name git is asked about has to be the repo's name for the same file (issue #79, PR #123 review
+    # round 1).
+    monkeypatch.chdir(tmp_path / "cwd")
+    basis = retention.protection_basis(run, Path("../repo/reports"), repo)
+    assert basis["cited_by"] == ["compare-arms.md"]
+    assert asked == ["reports/compare-arms.md"]
+    assert basis["cited_by_tracked"] == ["reports/compare-arms.md"]
+
+
+def test_the_guard_warns_when_no_reports_dir_can_be_read(tmp_path, capsys):
+    
     from ablator import cli
 
     run = build_run(tmp_path / "runs" / "m" / "gate", {"manifest.yaml": "events: []\n"})
@@ -86,8 +194,7 @@ def test_the_guard_warns_when_no_reports_dir_can_be_read(tmp_path, capsys):
 
 
 def test_the_guard_names_a_protection_that_this_machine_holds_alone(tmp_path, capsys):
-    from types import SimpleNamespace
-
+    
     from ablator import cli
 
     reports = tmp_path / "reports"
@@ -96,9 +203,11 @@ def test_the_guard_names_a_protection_that_this_machine_holds_alone(tmp_path, ca
     (reports / "compare-arms.md").write_text("記録: `runs/m/gate` の manifest\n", encoding="utf-8")
     args = SimpleNamespace(reports_dir=str(reports), overwrite_cited=False, arm="gate")
     assert cli._retention_guard(args, run, "eval", writes=["eval/refusal.json"]) is None
-    # The repo cannot be asked here, so nothing is called tracked. A citation on this machine protects this
-    # machine's disk only, and the warning says so (issue #79, PR #78).
-    assert "not repo content" in capsys.readouterr().out
+    # No repo can be read at the reports location here, so nothing is called tracked. A citation on this machine
+    # protects this machine's disk only, and the warning says so (issue #79, PR #123 review round 1).
+    out = capsys.readouterr().out
+    assert "not repo content" in out
+    assert "no repo could be read" in protection_basis(run, reports, repo_root=None)["tracking_read_from"]
 
 
 def test_a_record_under_reports_is_repo_content_only_when_the_repo_tracks_it(tmp_path):

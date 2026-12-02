@@ -46,11 +46,6 @@ from .provenance import (cap_record, load_artifact_model, load_model_and_tokeniz
 from .report import claim_types, comparison_table, load_eval_results, plot_tradeoff, render_model_card
 from .retention import SECTION_FILES, check_overwrite, check_readback, protection_note, record_estimate
 
-# The reports the guard reads are repo content only where this repo tracks them, so the guard names the repo it
-# asked. A run written in a fresh clone has no reports dir, and the protection it reads is not the protection the
-# repo carries (issue #79).
-REPO_ROOT = Path(__file__).resolve().parents[2]
-
 
 def _default_device() -> str:
     return "cuda" if torch.cuda.is_available() else "cpu"
@@ -465,7 +460,9 @@ def _retention_guard(args: argparse.Namespace, run_dir: Path, event: str,
     # The write is not refused when nothing cites the run, so the guard has no sentence to record. It still names
     # the case it could not read, because a run protected by nothing is a run whose next clear can take the only
     # copy of the judgement (issue #79).
-    note = protection_note(run_dir, Path(args.reports_dir), REPO_ROOT)
+    # The repo is asked only when a citation has to be read as repo content, so a run that cites nothing does not
+    # make the guard call git (issue #79, PR #123 review round 1).
+    note = protection_note(run_dir, Path(args.reports_dir))
     if note:
         print(note)
     return guard
@@ -1338,7 +1335,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
     prior_retention = ((prior_event or {}).get("details") or {}).get("retention") or {}
     retention = record_estimate(run_dir, Path(args.reports_dir), getattr(args, "arm", None),
                                 tokenizer, args.cost_per_million_tokens, prior_retention.get("generation_cost"),
-                                repo_root=REPO_ROOT)
+                                repo_root=None)
     # A fully resumed run loads nothing, so no tokenizer is in hand. The token part of the cost was measured
     # by the call that generated the responses, so this event carries that measurement forward instead of
     # replacing it with an unmeasured one. Only the measurement is carried: the price the caller gives now is

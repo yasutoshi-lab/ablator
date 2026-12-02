@@ -149,16 +149,56 @@ def tracked_paths(repo_root: Path | None, relpaths: list[str]) -> set[str]:
     if not relpaths or repo_root is None:
         return set()
     try:
-        proc = subprocess.run(["git", "-C", str(repo_root), "ls-files", "--", *relpaths],
+        proc = subprocess.run(["git", "-C", str(repo_root), "ls-files", "-z", "--", *relpaths],
                               capture_output=True, text=True, check=False)
     except OSError:
         return set()
     if proc.returncode != 0:
         return set()
-    return {line.strip() for line in proc.stdout.splitlines() if line.strip()}
+    # The names are read as the filesystem writes them. A path with a tab or a non-ASCII character is quoted and
+    # escaped on the default output, and the quoted form is not the file the run recorded, so a tracked report is
+    # called untracked (issue #79, PR #123 review round 1).
+    return {name for name in proc.stdout.split("\0") if name}
 
 
-def in_repo(relpath: str, repo_root: Path | None = None, tracked: set[str] | None = None) -> bool:
+def repo_relative(path: Path, repo_root: Path | None) -> str:
+    """The path as the repo would name it, read against the repo root (issue #79, PR #123 review round 1).
+
+    A run below the repo root names its files relative to the run, while `git -C <repo>` reads its arguments
+    against the repo. Passing the run-relative name asks about a different path: `manifest.yaml` answers for a file
+    at the repo root, not for the run's record, so a tracked record can be called disk-only and an unrelated
+    tracked file can make an untracked one look safe.
+
+    A path given relative to the working directory is resolved first. The shell changed where the name points, and
+    a relative `--reports-dir` such as `../reports` is not the same path as the repo root sees.
+    """
+    if repo_root is None:
+        return str(path)
+    resolved = Path(path).resolve()
+    root = Path(repo_root).resolve()
+    return str(resolved.relative_to(root)) if resolved.is_relative_to(root) else str(path)
+
+
+def repo_root_for(path: Path) -> Path | None:
+    """The repo that holds the files the check reads, read at their location (issue #79, PR #123 review round 1).
+
+    The package file is not the repo a run's reports sit in. An installed ablator reads a checkout somewhere else,
+    and a relative reports dir can point outside the package, so the tracking answer has to come from the directory
+    the files are in. When git cannot answer there, this names no repo.
+    """
+    start = Path(path)
+    if start.is_file():
+        start = start.parent
+    try:
+        proc = subprocess.run(["git", "-C", str(start), "rev-parse", "--show-toplevel"],
+                              capture_output=True, text=True, check=False)
+    except OSError:
+        return None
+    top = proc.stdout.strip() if proc.returncode == 0 else ""
+    return Path(top) if top else None
+
+
+def in_repo(path, repo_root: Path | None = None, tracked: set[str] | None = None) -> bool:
     """Whether the file is repo content, or only bytes on the machine that ran the run (issue #49, issue #79).
 
     `runs/` is gitignored, so a record inside a run dir survives only while the disk holds it. A record under
@@ -166,9 +206,10 @@ def in_repo(relpath: str, repo_root: Path | None = None, tracked: set[str] | Non
     record in `reports/responses/` can still be read back after the disk is cleared only when it is in the repo;
     otherwise it is on the same footing as a record in a run dir.
     """
+    name = repo_relative(Path(path), repo_root)
     if tracked is not None:
-        return relpath in tracked
-    return relpath in tracked_paths(repo_root, [relpath])
+        return name in tracked
+    return name in tracked_paths(repo_root, [name])
 
 
 def inventory(root: Path, label: str = "run dir", repo_root: Path | None = None) -> dict[str, Any]:
@@ -182,17 +223,25 @@ def inventory(root: Path, label: str = "run dir", repo_root: Path | None = None)
     (issue #79).
     """
     root = Path(root)
-    paths = [str(file.relative_to(root)) for file in sorted(root.rglob("*"))
-             if file.is_file() and record_part(str(file.relative_to(root))) is not None]
-    tracked = tracked_paths(repo_root, paths)
+    records = [(file, str(file.relative_to(root))) for file in sorted(root.rglob("*"))
+               if file.is_file() and record_part(str(file.relative_to(root))) is not None]
+    # A repo is asked for only when a record could be repo content, which is a path the ignore rule names as
+    # tracked. A run dir under `runs/` answers no tracking question, so the inventory does not call git for it
+    # (issue #79, PR #123 review round 1).
+    if repo_root is None and any(rel.startswith("reports/") for _, rel in records):
+        repo_root = repo_root_for(root)
+    # The query is the name the repo would answer for, not the name the run dir writes (issue #79, PR #123 review
+    # round 1).
+    names = [repo_relative(file, repo_root) for file, _ in records]
+    tracked = tracked_paths(repo_root, names)
     parts: dict[str, dict[str, Any]] = {}
-    for rel in paths:
+    for (file, rel), name in zip(records, names):
         kind = record_part(rel)
         entry = parts.setdefault(kind, {"files": 0, "bytes": 0, "paths": [], "in_repo": False})
         entry["files"] += 1
-        entry["bytes"] += (root / rel).stat().st_size
+        entry["bytes"] += file.stat().st_size
         entry["paths"].append(rel)
-        entry["in_repo"] = entry["in_repo"] or rel in tracked
+        entry["in_repo"] = entry["in_repo"] or name in tracked
 
     surviving = {k: p for k, p in parts.items() if RECORD_PARTS[k] == "survives"}
     return {"label": label,
@@ -383,10 +432,17 @@ def protection_basis(run_dir: Path, reports_dir: Path, repo_root: Path | None = 
     """
     reports_dir = Path(reports_dir)
     files = citing_files(run_dir, reports_dir)
-    paths = [str(f.relative_to(repo_root)) if repo_root and f.is_relative_to(repo_root) else str(f) for f in files]
+    # The repo is read at the location of the files the check reads, not at the package. An installed ablator
+    # answers for the wrong checkout otherwise (issue #79, PR #123 review round 1). It is asked only when a
+    # citation has to be read as repo content: a check that found no citation has no tracking to read, and asking
+    # git there answers a case the check already decided (issue #79, PR #123 review round 1).
+    root = Path(repo_root) if repo_root else (repo_root_for(reports_dir) if files else None)
+    paths = [repo_relative(f, root) for f in files]
     if tracked is None:
-        tracked = tracked_paths(repo_root, paths) if repo_root else set()
+        tracked = tracked_paths(root, paths) if root else set()
     basis = {"read_from": str(reports_dir),
+            "tracking_read_from": str(root) if root else
+                                  "no repo could be read at the reports location, so nothing can be called tracked",
             "reports_dir_exists": reports_dir.is_dir(),
             "cited_by": [f.name for f in files],
             "cited_by_tracked": sorted(name for name in paths if name in tracked)}
@@ -395,8 +451,11 @@ def protection_basis(run_dir: Path, reports_dir: Path, repo_root: Path | None = 
                            "protect (issue #79)" if basis["reports_dir_exists"] else
                            "the reports dir the check reads is not in this environment, so the protection could not "
                            "be read at all (issue #79)")
-    elif not tracked and repo_root:
-        basis["reason"] = ("the citing reports are on this machine but the repo does not track them, so they "
+    elif not tracked:
+        # A repo that cannot be read here cannot call a report repo content. The citation is then read as disk
+        # content, because that is what the check can see, and the record names which of the two it read
+        # (issue #79, PR #123 review round 1).
+        basis["reason"] = ("the citing reports are on this machine but nothing shows them as repo content, so they "
                            "protect this machine's disk only (issue #79)")
     return basis
 
@@ -413,7 +472,7 @@ def protection_note(run_dir: Path, reports_dir: Path, repo_root: Path | None = N
     if not basis["reports_dir_exists"]:
         return (f"warning: the reports dir the retention check reads is not there ({basis['read_from']}), so "
                 "nothing protects this run from a later clear (issue #79)")
-    if basis["cited_by"] and not basis["cited_by_tracked"] and repo_root:
+    if basis["cited_by"] and not basis["cited_by_tracked"]:
         return (f"warning: the reports that cite this run ({', '.join(basis['cited_by'])}) are not repo content, "
                 "so they protect this machine's disk only (issue #79)")
     return None
