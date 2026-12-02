@@ -48,21 +48,31 @@ POSITION_DEFINITIONS = {
 DIRECTION_POSITIONS = ("final_token", "last_user_token", "just_before_generation")
 
 
-def read_record(read: dict, position: str, items_given: int) -> dict:
+def read_record(read: dict, position: str, items_given: int, identity: list[int] | None = None) -> dict:
     """What the collector could read at one position, and what it could not (issue #143).
 
     `read` is the whole answer the collector gave, because the items it could not map are a fact about the call and
     not about one position: an item named there contributes no row at any position. An item whose position cannot
     be named contributes nothing, so the count is the items the run read and not the items it was given. A record
     that puts the two together would read a thin set as a set the rule decided on.
+
+    `identity` names the items by their place in the set the run was given. The collector names its own list, and a
+    filter that removed an item shifts every place after it, so a record that put the collector's place on the
+    run's item would name a different item (issue #143, PR #170 review round 2).
     """
     block = read[position]
+    names = [identity[row] for row in block["indexes"]] if identity else list(block["indexes"])
     out = {"position": position, "definition": POSITION_DEFINITIONS[position],
            "items_given": items_given, "items_read": len(block["indexes"]),
-           "indexes": list(block["indexes"]), "read_at": list(block["read_at"]),
+           "indexes": names, "read_at": list(block["read_at"]),
            "not_named_by_the_call": list(read.get("not_mapped_by_the_batch_call", [])),
            "ambiguous_matches": list(read.get("ambiguous_matches", [])),
            "mapping_from": read["mapping_from"]}
+    if identity:
+        out["indexes_named_by"] = ("the place each item holds in the set the run was given, not the place in the "
+                                   "list the collector was handed. A filter that removed an item shifts the "
+                                   "collector's places, so the two are not the same items (issue #143, PR #170 "
+                                   "review round 2)")
     if "final_token_is_not_the_text_end" in read:
         out["final_token_is_not_the_text_end"] = list(read["final_token_is_not_the_text_end"])
     return out

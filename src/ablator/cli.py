@@ -357,12 +357,18 @@ def _pair_rows(harmful_indexes: list[int], harmless_indexes: list[int]) -> tuple
     h_pos = {item: row for row, item in enumerate(harmful_indexes)}
     l_pos = {item: row for row, item in enumerate(harmless_indexes)}
     common = sorted(set(h_pos) & set(l_pos))
+    rows_h = [h_pos[item] for item in common]
+    rows_l = [l_pos[item] for item in common]
     return ({"paired_by": ("the items both sides contributed, in the order the record names them. An item on one "
                            "side only has no partner, so it is not measured"),
              "pairs": len(common),
              "only_on_harmful": sorted(set(h_pos) - set(l_pos)),
-             "only_on_harmless": sorted(set(l_pos) - set(h_pos))},
-            ([h_pos[item] for item in common], [l_pos[item] for item in common]))
+             "only_on_harmless": sorted(set(l_pos) - set(h_pos)),
+             "rows": {"harmful": rows_h, "harmless": rows_l},
+             "rows_named_by": ("the place in the list the collector was handed. The items are named by the place "
+                               "they hold in the sets the run was given, so a row is read with the row that carries "
+                               "the same item, not with the row that carries the same number")},
+            (rows_h, rows_l))
 
 
 def _collect_at(model, tokenizer, prompts: list[str], position: str, batch_size: int):
@@ -489,9 +495,22 @@ def cmd_extract(args: argparse.Namespace) -> int:
         raise SystemExit(f"the collector read no item at position {position}, so there is no direction to "
                          f"estimate (issue #143). An item whose position cannot be named contributes nothing.")
 
+    # The collector names items by the place in the list it was handed. The B-1 filter can remove items, so that
+    # place is not the place in the contrast list the run was given: the filter shifts every item after it. The
+    # record names items by the contrast list, so a pair is read on the items both sides contributed under that
+    # identity and not on two rows that happen to carry the same number (issue #143, PR #170 review round 2).
+    wanted: dict[str, int] = {}
+    for prompt in kept:
+        wanted[prompt] = wanted.get(prompt, 0) + 1
+    kept_positions = []
+    for place, prompt in enumerate(harmful_contrast):
+        if wanted.get(prompt, 0) > 0:
+            kept_positions.append(place)
+            wanted[prompt] -= 1
+
     direction_reading = {"position": position,
                          "definition": POSITION_DEFINITIONS[position],
-                         "harmful": read_record(harmful_read, position, len(kept)),
+                         "harmful": read_record(harmful_read, position, len(kept), kept_positions),
                          "harmless": read_record(harmless_read, position, len(harmless_contrast))}
 
     # A method that reads pairs is read on the items both sides contributed. The B-1 filter can leave the harmful
@@ -519,13 +538,18 @@ def cmd_extract(args: argparse.Namespace) -> int:
     directions = difference_of_means(harmful_states, harmless_states)
     # Use the layer just below the selected layer's residual input as the harmless mode.
     harmless_mean = harmless_states.mean(dim=1)[-1]  # final-layer residual mean
-    # The method answers at every layer the run compares, so the layer the selection chooses and the row the run
-    # stores are read on the same samples (issue #143, PR #170 review round 1). Each layer's quantile, median and
-    # covariance are decided on that layer's own samples, so one layer's number cannot be put on another.
-    method_rows, per_layer, working_h, working_l = estimators.per_layer(
-        aligned_h, aligned_l, args.estimator, winsorize_percentile=args.winsorize_percentile,
-        ridge=args.covariance_ridge, paired_by=pairing["paired_by"])
+    # The method answers at the layers the run needs: every layer the selection compares, or the one layer the run
+    # stores (issue #143, PR #170 review rounds 1 and 2). Each layer's quantile, median and covariance are decided
+    # on that layer's own samples, so one layer's number cannot be put on another.
+    fixed_layer = args.layer if args.layer is not None else int(num_layers * 0.6)
+    layers_needed = list(range(num_layers + 1)) if args.select_layer else [fixed_layer + 1]
+    answers = estimators.per_layer(aligned_h, aligned_l, args.estimator, layers_needed,
+                                   winsorize_percentile=args.winsorize_percentile, ridge=args.covariance_ridge,
+                                   paired_by=pairing["paired_by"])
     reads_method = args.estimator != "dom" or args.winsorize_percentile is not None
+    chosen = (torch.stack([answers[str(layer)]["direction"] for layer in layers_needed])
+              if reads_method and args.select_layer else
+              (answers[str(fixed_layer + 1)]["direction"] if reads_method else directions))
 
     # Taxonomy split (案B): a second direction for RL-style deflection
     # (non-refusal dodging), estimated from the deflection-classified samples.
@@ -549,10 +573,9 @@ def cmd_extract(args: argparse.Namespace) -> int:
             print(f"WARNING: only {len(deflect)} deflection samples; skipping the "
                   "deflection direction.", file=sys.stderr)
 
-    chosen = method_rows if reads_method else directions
     if args.orthogonalize:
-        # The method's row is orthogonalized against the harmless mean read on the samples as they came, not on
-        # the clipped set, so the record can say which set the mode came from (issue #143).
+        # The row is orthogonalized against the harmless mean read on the samples as they came, not on the clipped
+        # set, so the record can say which set the mode came from (issue #143).
         chosen = orthogonalize(chosen, harmless_mean)
 
     # Layer selection: fixed 0.6L (default) or behavioral selection (Arditi-style
@@ -582,19 +605,20 @@ def cmd_extract(args: argparse.Namespace) -> int:
               f"({sel['m_tests']} tests, threshold {sel['threshold']:.4f}), "
               f"fixed layer {sel['fixed_layer']})")
 
-    direction = chosen[selected_layer + 1] if selected_layer is not None else chosen[int(num_layers * 0.6) + 1]
     direction_layer_used = selected_layer if selected_layer is not None else int(num_layers * 0.6)
-
-    # The record names the layer the run stored, and the reading that answered there is the one the selection
-    # compared, so the layer choice and the direction cannot come from two different readings (issue #143, PR #170
-    # review round 1). A method that could not answer at that layer does not fall back to the baseline: the record
-    # would then name a reading the run did not do.
     layer_index = direction_layer_used + 1
-    estimator_record = dict(per_layer[str(layer_index)])
-    if reads_method and estimator_record["method"].get("settled") is not True:
-        raise SystemExit(f"the method the run named ({args.estimator}) could not answer at layer {layer_index}: "
-                         f"{estimator_record['method'].get('reason')}. The baseline is not a substitute, because "
-                         f"the record would name a reading the run did not do (issue #143).")
+    answer = answers[str(layer_index)]
+    # The record names the layer the run stored, and the reading that answered there is the one the selection
+    # compared when the run compared layers at all (issue #143, PR #170 review rounds 1 and 2). A method that could
+    # not answer at that layer does not fall back to the placeholder row: the record would name a reading the run
+    # did not do.
+    if reads_method and not answer["answered"]:
+        raise SystemExit(f"the method the run named ({args.estimator}) could not answer at layer "
+                         f"{direction_layer_used}: {answer['record']['method'].get('reason')}. The baseline is not "
+                         f"a substitute, because the record would name a reading the run did not do (issue #143, "
+                         f"PR #170 review round 2).")
+    direction = chosen if chosen.dim() == 1 else chosen[layer_index]
+    estimator_record = dict(answer["record"])
     # The harmless mode is read on the samples as they came, not on the clipped set the method read, so the record
     # names which set the mode came from and whether the run removed it from the direction at all (issue #143).
     estimator_record["harmless_mean_read_on"] = ("the samples as they came, not the clipped set the method read"
@@ -602,11 +626,14 @@ def cmd_extract(args: argparse.Namespace) -> int:
                                                  else "the same samples the method read")
     estimator_record["harmless_mode_removed"] = bool(args.orthogonalize)
     estimator_record["pairing"] = pairing
-    estimator_record["layers_read"] = ("the method ran at every layer the run compares, so the layer the selection "
-                                       "chose and the row the run stores are read on the same samples. Each layer's "
-                                       "quantile, median and covariance are decided on that layer's own samples, so "
-                                       "another layer's record is not the same measurement. The record keeps the "
-                                       "layer the run stored.")
+    estimator_record["layers_read"] = (("the method ran at every layer the run compares, so the layer the selection "
+                                        "chose and the row the run stores are read on the same samples"
+                                        if args.select_layer else
+                                        "the method ran at the one layer the run stored, because the run did not "
+                                        "compare layers. A whitened reading at every layer would cost a "
+                                        "decomposition the run does not need")
+                                       + ". Each layer's quantile, median and covariance are decided on that "
+                                       "layer's own samples, so another layer's record is not the same measurement.")
     geometry_estimates = {"estimator": estimator_record,
                           "split_half": estimators.split_half(aligned_h[layer_index], aligned_l[layer_index],
                                                               args.estimator, args.split_half_seeds,
@@ -645,12 +672,12 @@ def cmd_extract(args: argparse.Namespace) -> int:
         from .extract.direction import orthogonalize_subspace, subspace_basis
 
         if args.estimator == "dom":
-            basis = subspace_basis(working_h[layer_index], working_l[layer_index], rank_used)
+            basis = subspace_basis(answer["samples"][0], answer["samples"][1], rank_used)
         else:
             # Row 0 is the method's direction, so the stored subspace is the one the method decided and not the
             # SVD subspace it was taken out of (issue #143).
-            basis, basis_note = estimators.basis_with_method(working_h[layer_index], working_l[layer_index],
-                                                             method_rows[layer_index], rank_used)
+            basis, basis_note = estimators.basis_with_method(answer["samples"][0], answer["samples"][1],
+                                                             answer["direction"], rank_used)
         direction = orthogonalize_subspace(basis, harmless_mean)
         basis_source = "svd"
         print(f"subspace basis: rank={rank_used} (SVD of centered difference samples)"
@@ -669,7 +696,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
     # The share is read on the samples the method actually read at that layer: the clipped set when the clip was
     # decided, the set as it came otherwise, and only the items both sides contributed when the method reads pairs
     # (issue #143, PR #170 review round 1).
-    contrast_samples = working_h[layer_index] - working_l[layer_index].mean(dim=0, keepdim=True)
+    contrast_samples = answer["samples"][0] - answer["samples"][1].mean(dim=0, keepdim=True)
 
     geometry = {
         "direction_layer_used": selected_layer,
@@ -692,7 +719,12 @@ def cmd_extract(args: argparse.Namespace) -> int:
         "layer_selection": selection_scores,
         "layer_selection_decision": selection_summary,
         "per_layer_norms": directions.norm(dim=-1).tolist(),
-        "cosine_adjacent_mean": float(cosine_similarity_matrix(chosen).diagonal(1).mean()),
+        # The adjacent mean is read on the layers the run read. A run that read one layer has no adjacent mean, so
+        # the record puts None instead of a value the geometry did not measure (issue #143, PR #170 review round 2).
+        "cosine_adjacent_mean": (float(cosine_similarity_matrix(chosen).diagonal(1).mean())
+                                 if chosen.dim() > 1 else None),
+        "cosine_adjacent_mean_read_on": ("the per-layer directions the run read" if chosen.dim() > 1 else
+                                         "nothing: the run read one layer, so there is no adjacent mean to name"),
         "b1_filter": filter_stats,
         "orthogonalize": bool(args.orthogonalize),
     }

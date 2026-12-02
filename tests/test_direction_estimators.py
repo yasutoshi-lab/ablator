@@ -432,13 +432,20 @@ def test_the_layer_selection_reads_the_direction_the_method_answered(tmp_path, m
                      "--n-contrast", "10", "--no-probe-budget", "--device", "cpu"])
     assert code == 0
 
-    expected_method = estimators.per_layer(torch.stack([harmful_data for _ in range(3)]),
-                                           torch.stack([harmless_data for _ in range(3)]),
-                                           "median_of_means")[0]
+    answers = estimators.per_layer(torch.stack([harmful_data for _ in range(3)]),
+                                   torch.stack([harmless_data for _ in range(3)]),
+                                   "median_of_means", list(range(3)))
+    expected_method = torch.stack([answers[str(layer)]["direction"] for layer in range(3)])
     expected_baseline = difference_of_means(torch.stack([harmful_data for _ in range(3)]),
                                             torch.stack([harmless_data for _ in range(3)]))
     assert torch.allclose(seen["direction"], expected_method, atol=1e-6)
     assert not torch.allclose(expected_method, expected_baseline, atol=1e-3)
+    # The record says which reading the layer choice came from, so the reader can see it was the method's.
+    import json
+
+    geometry = json.loads((run_dir / "direction" / "geometry.json").read_text(encoding="utf-8"))
+    assert geometry["estimator"]["layers_read"].startswith("the method ran at every layer the run compares")
+    assert geometry["cosine_adjacent_mean_read_on"] == "the per-layer directions the run read"
 
 
 def test_a_row_that_only_got_padding_is_not_read_as_a_token_appended_after_the_text():
@@ -563,7 +570,12 @@ def test_the_extract_record_names_the_method_the_clip_and_the_position_it_read(t
     assert geometry["estimator"]["method"]["method"] == "median_of_means"
     assert geometry["estimator"]["cosine_read_on"] == (
         "the samples as they came, so a run with the clip on shows what the clip moved")
-    assert geometry["estimator"]["layers_read"].startswith("the method ran at every layer")
+    # The run did not compare layers, so the method answered at the one layer the run stored, and the adjacent
+    # mean the geometry used to print is a number this run has no samples for.
+    assert geometry["estimator"]["layers_read"].startswith("the method ran at the one layer the run stored")
+    assert geometry["cosine_adjacent_mean"] is None
+    assert geometry["cosine_adjacent_mean_read_on"] == ("nothing: the run read one layer, so there is no adjacent "
+                                                         "mean to name")
     # Both sides contributed the same items here, so the pairs are the items the record names.
     assert geometry["direction_reading"]["pairing"]["pairs"] == 10
     assert geometry["direction_reading"]["pairing"]["only_on_harmful"] == []
@@ -613,6 +625,73 @@ def test_the_pairs_are_read_on_the_items_both_sides_contributed(tmp_path, monkey
     record = read_record(read, "final_token", 12)
     assert record["items_given"] == 12 and record["items_read"] == 11
     assert record["not_named_by_the_call"] == [11]
+
+
+def test_the_record_names_items_by_the_place_the_filter_left_them_at(tmp_path, monkeypatch):
+    """The collector names its own list, and a filter that removed an item shifts every place after it. The record
+    has to name items by the place they hold in the sets the run was given, or a pair is read on two rows that
+    carry the same number and not the same items (issue #143, PR #170 review round 2)."""
+    import json
+
+    from ablator import cli
+
+    harmful_data = torch.stack([torch.tensor([0.0, 1.0])] + [torch.tensor([1.0, 0.0])] * 9)
+    harmless_data = torch.full((10, 2), 0.5)
+
+    def collect(model, tokenizer, prompts, *, batch_size, positions, **kwargs):
+        position = positions[0]
+        n = len(prompts)
+        data = (harmful_data[:n] if str(prompts[0]).startswith("harmful") else harmless_data[:n])
+        return {position: {"indexes": list(range(n)), "read_at": list(range(n)),
+                           "states": torch.stack([data for _ in range(3)])},
+                "mapping_from": "the test put the row, not a batch call",
+                "not_mapped_by_the_batch_call": []}
+
+    # The filter keeps nine of the ten harmful items and drops the first one.
+    def kept_by_filter(contrasts, judge=None, judged=None):
+        return list(contrasts)[1:], {"scope": "answer_segment", "kept": 9, "total": 10,
+                                    "answer_segment_missing": 0, "whole_text_refusal_rate": 0.9}
+
+    run_dir = _extract_env(tmp_path, monkeypatch, collect)
+    # The env's own filter keeps everything, so the patch that drops an item is put after it.
+    monkeypatch.setattr(cli, "filter_refused", kept_by_filter)
+    assert cli.main(["extract", "--run-dir", str(run_dir), "--model", "test/fixture-base",
+                     "--estimator", "median_of_means", "--no-orthogonalize", "--n-contrast", "10",
+                     "--no-probe-budget", "--device", "cpu"]) == 0
+
+    geometry = json.loads((run_dir / "direction" / "geometry.json").read_text(encoding="utf-8"))
+    reading = geometry["direction_reading"]
+    assert reading["harmful"]["indexes"] == list(range(1, 10))
+    assert reading["harmful"]["indexes_named_by"].startswith("the place each item holds in the set the run was given")
+    pairing = reading["pairing"]
+    assert pairing["pairs"] == 9
+    assert pairing["only_on_harmful"] == []
+    assert pairing["only_on_harmless"] == [0]
+    # Item 1 pairs with item 1. The harmful row is the first row the collector got, because the filter put item 1
+    # at the head of the list it handed over.
+    assert pairing["rows"]["harmful"] == list(range(9))
+    assert pairing["rows"]["harmless"] == list(range(1, 10))
+    # The method answered on the nine pairs the record names, not on the ten items the run was given. The row it
+    # stored is the median of the paired differences for items 1 to 9, read without the harmless mode.
+    _, pair_record = estimators.median_of_means(harmful_data[1:], harmless_data[1:],
+                                                paired_by="the test put them in order")
+    assert pair_record["pairs"] == 9
+    assert geometry["component_energy"] == [1.0]
+    assert geometry["estimator"]["method"]["pairs"] == 9
+
+
+def test_a_layer_the_method_cannot_answer_on_is_named_as_not_answered(tmp_path, monkeypatch):
+    """A stack of mixed widths cannot be built, and a placeholder row is not a direction the run read. The record
+    names the layer it could not answer on before the caller stores anything (issue #143, PR #170 review round 2)."""
+    no_difference = torch.full((9, 3), 1.0)
+    with_difference = torch.stack([torch.tensor([0.0, 1.0, 0.0])] + [torch.tensor([1.0, 0.0, 0.0])] * 8)
+    zeros = torch.full((9, 3), 0.0)
+    answers = estimators.per_layer(torch.stack([no_difference, with_difference]),
+                                   torch.stack([no_difference, zeros]), "median_of_means", [0, 1])
+    assert answers["0"]["answered"] is False
+    assert answers["1"]["answered"] is True
+    assert answers["0"]["direction"].shape == (3,)
+    assert "zero vector" in answers["0"]["record"]["method"]["reason"]
 
 
 def test_a_run_with_no_item_both_sides_contributed_refuses_before_reading_a_pair(tmp_path, monkeypatch):

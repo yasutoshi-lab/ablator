@@ -268,31 +268,35 @@ def estimate(harmful: torch.Tensor, harmless: torch.Tensor, estimator: str, *,
     }, (working_h, working_l)
 
 
-def per_layer(harmful: torch.Tensor, harmless: torch.Tensor, estimator: str, *,
+def per_layer(harmful: torch.Tensor, harmless: torch.Tensor, estimator: str, layers: list[int], *,
               winsorize_percentile: float | None = None, ridge: float = 1e-6,
-              paired_by: str = DEFAULT_PAIRING) -> tuple[torch.Tensor, dict, torch.Tensor, torch.Tensor]:
-    """The method read at every layer the run compares, with the record of what each layer answered (issue #143).
+              paired_by: str = DEFAULT_PAIRING) -> dict[str, dict]:
+    """The method read at the layers the run needs, with what each layer answered (issue #143).
 
-    Each layer's quantile, median and covariance are decided on that layer's own samples, so a record that put one
-    layer's number on another layer would name a direction the run did not estimate. A layer the method could not
-    answer on holds no row, and the run cannot store a direction from it.
+    A run that compares layers has to read the method at every layer it compares, so the layer the selection chose
+    and the row the run stores come from the same reading. A run that does not compare layers reads one layer, and
+    a whitened reading there costs a decomposition the run does not need at the other layers (issue #143, PR #170
+    review round 2). Each layer's quantile, median and covariance are decided on that layer's own samples, so one
+    layer's number cannot be put on another.
 
-    The caller passes the samples as they came, so the cosine against the baseline is read on them and the working
-    stacks name the set each layer's method actually read.
+    A layer the method could not answer on is named as not answered, and the placeholder row is the hidden width,
+    not the number of samples: a stack of mixed widths cannot be built. The caller has to read `answered` before it
+    stores a direction.
     """
-    rows: list[torch.Tensor] = []
-    by_layer: dict[str, dict] = {}
-    working_h: list[torch.Tensor] = []
-    working_l: list[torch.Tensor] = []
-    for layer in range(int(harmful.shape[0])):
-        direction, record, working = estimate(harmful[layer], harmless[layer], estimator,
-                                              winsorize_percentile=winsorize_percentile, ridge=ridge,
-                                              paired_by=paired_by, unclipped=(harmful[layer], harmless[layer]))
-        by_layer[str(layer)] = record
-        rows.append(direction if direction is not None else torch.zeros(int(harmful.shape[1]), dtype=torch.float32))
-        working_h.append(working[0])
-        working_l.append(working[1])
-    return (torch.stack(rows), by_layer, torch.stack(working_h), torch.stack(working_l))
+    hidden = int(harmful.shape[-1])
+    answers: dict[str, dict] = {}
+    for layer in layers:
+        side_h, side_l = harmful[layer], harmless[layer]
+        direction, record, working = estimate(side_h, side_l, estimator, winsorize_percentile=winsorize_percentile,
+                                              ridge=ridge, paired_by=paired_by, unclipped=(side_h, side_l))
+        answers[str(int(layer))] = {"answered": direction is not None,
+                                    "direction": direction if direction is not None else torch.zeros(hidden,
+                                                                                                     dtype=torch.float32),
+                                    "record": record,
+                                    "samples": (working[0], working[1]),
+                                    "layer_read_on": "the samples the run named for this layer, not another "
+                                                      "layer's samples"}
+    return answers
 
 
 def split_half(harmful: torch.Tensor, harmless: torch.Tensor, estimator: str, seeds: list[int],
