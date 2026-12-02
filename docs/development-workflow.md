@@ -33,7 +33,7 @@ uv run --no-sync python -m pytest tests/ -q
 
 CI の test job はこの entry point と同じコマンドで suite を回す。job には `-n` を書かない。worker 数は `pyproject.toml` の addopts から読む。job に数を書くと、CI が既定を決める場所になり、docs に書いたとおりに 回した run と gate が測る run が別れる（issue #94）。
 
-規則の判定は suite 全体の wall time で読む。job は pytest の exit code と timing を分けて決める。timing は monotonic clock で subsecond precision に読む。秒単位の clock は両端を truncate するので、60.5 秒の run が 60 秒と読めて規則を通す（issue #94、PR #122 review round 1）。job は config を text で読む。`tomllib` は Python 3.11 で入るが package は 3.10 を support するので、gate を import した日に suite が collect できない（issue #94、PR #122 review round 1）。fail した run を規則未達として読まず、pass した run が 60 秒を超えたら規則未達として fail する。job は worker count と runner の core 数を log に名で残す。既定の worker 数が core を超える run では、規則を決めるのは config の数 ではなく測った時間である（issue #94）。worker は各自に model を build するので、件数を増やす日は memory と load time を見る。
+規則の判定は suite 全体の wall time で読む。job は pytest の exit code と timing を分けて決める。timing は monotonic clock で subsecond precision に読む。秒単位の clock は両端を truncate するので、60.5 秒の run が 60 秒と読めて規則を通す（issue #94、PR #122 review round 1）。job は config を text で読む。読むのは addopts の値である。line 全体を照合すると、worker 数を残したまま 別の default を足した config を reject する（issue #94、PR #122 review round 2）。`tomllib` は Python 3.11 で入るが package は 3.10 を support するので、gate を import した日に suite が collect できない（issue #94、PR #122 review round 1）。fail した run を規則未達として読まず、pass した run が 60 秒を超えたら規則未達として fail する。job は worker count と runner の core 数を log に名で残す。既定の worker 数が core を超える run では、規則を決めるのは config の数 ではなく測った時間である（issue #94）。worker は各自に model を build するので、件数を増やす日は memory と load time を見る。
 
 ## 1. issue 起票
 

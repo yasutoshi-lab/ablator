@@ -21,6 +21,16 @@ def _text() -> str:
     return WORKFLOW.read_text(encoding="utf-8")
 
 
+def _addopts(text: str) -> str:
+    """The pytest default as the gate reads it: the value of the addopts line, not the whole line (issue #94).
+
+    The value can carry options beside the worker count, so deciding on the line as a whole rejects a config that
+    still names the count the gate measures on (issue #94, PR #122 review round 2).
+    """
+    match = re.search(r'^addopts = "(?P<addopts>[^"]*)"', text, re.MULTILINE)
+    return match["addopts"] if match else ""
+
+
 def test_ci_runs_the_documented_entry_point_without_its_own_worker_count():
     text = _text()
     # The gate calls the documented command through subprocess, so the entry point is what the run step
@@ -67,7 +77,10 @@ def test_ci_installs_the_extras_the_suite_needs():
     text = _text()
     assert "--extra dev" in text and "--extra report" in text
     pyproject = (PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert re.search(r'^addopts = "-n \d+"', pyproject, re.MULTILINE)
+    assert re.search(r"-n[ ]+\d", _addopts(pyproject)), "the config names no worker count"
+    # The same reading has to accept a default that carries another option, because the gate measures on the count
+    # and not on the shape of the line (issue #94, PR #122 review round 2).
+    assert re.search(r"-n[ ]+\d", _addopts('addopts = "-n 8 -ra"'))
 
 
 def test_the_fixture_names_the_rule_the_workers_run_under():
