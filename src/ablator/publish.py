@@ -55,12 +55,17 @@ def section_producer(events: list[dict], section: str) -> dict | None:
         # computed (issue #47, #119, PR #166 review round 5).
         if section in ((event.get("details") or {}).get("sections") or []):
             return event
-    # A record written before the event named the sections it computed cannot be resolved section by section.
-    # When the run has one successful eval call and it resumed nothing, that call is the only producer the
-    # record can name, so the section is attributed to it. A run with more than one call cannot be resolved this
-    # way, and the gate names the producer as not established (issue #119, PR #166 review round 6).
-    if len(events) == 1 and not (events[0].get("details") or {}).get("resumed_sections"):
-        return events[0]
+    # A record written before the event named the sections it computed has no `sections` field at all, and cannot
+    # be resolved section by section. When such a run has one successful eval call and it resumed nothing, that
+    # call is the only producer the record can name, so the section is attributed to it. An event that did name
+    # the sections it computed but named this one as not among them cannot be read as this section's producer:
+    # a file the run left from an interrupted earlier call would be attributed to the wrong arm. A run with more
+    # than one call cannot be resolved this way either, and the gate names the producer as not established
+    # (issue #119, PR #166 review rounds 6 and 7).
+    if len(events) == 1:
+        details = (events[0].get("details") or {})
+        if "sections" not in details and not details.get("resumed_sections"):
+            return events[0]
     return None
 
 

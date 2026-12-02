@@ -744,6 +744,19 @@ def test_a_single_eval_call_that_named_no_sections_is_the_only_producer_it_can_n
     assert second["passed"] is False
 
 
+def test_the_fallback_does_not_read_an_event_that_named_its_sections_and_left_this_one_out(tmp_path):
+    """The fallback is for records that named no sections at all. An event that named the sections it computed and
+    did not name this one is not this section's producer, so a file the run left from an interrupted earlier call
+    is not attributed to the arm that event named (issue #119, PR #166 review round 7)."""
+    write_eval(tmp_path, "refusal", {"refusal_rate": 0.002, "judged_n": 1500})
+    read = publish.eval_decision(tmp_path, manifest({"refusal_target": 0.05, "arm": "gate"},
+                                                     [event("gate", sections=("paired",))]), "gate")
+    assert "event_time" not in read["sections"]["refusal"]["attributed_to"]
+    assert read["sections"]["refusal"]["attributed_to"]["read_as"] == (
+        "no eval event wrote this section, so the record on disk cannot be attributed")
+    assert read["passed"] is False
+
+
 def test_the_gate_names_an_unreadable_metric_as_a_check_it_could_not_read(tmp_path):
     """A null metric is not a decision that failed; it is a check the gate could not read, so the summary names
     it as such (issue #8, PR #166 review round 6)."""
