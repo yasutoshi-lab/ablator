@@ -287,11 +287,13 @@ def unresolved_loader(*, named_by: str, reason: str,
 
     A model_type with no entry in the mapping answers nothing, so there is no class name to record. The record says
     that no class was resolved instead of naming the class the caller asked for as the one the run loaded: a rate
-    read on a run that resolved no class cannot be written as a property of the model.
+    read on a run that resolved no class cannot be written as a property of the model. Nothing was read from an
+    object here, so the head fields name no answer rather than a `False` the record could not have read (issue
+    #153, PR #155 review round 6).
     """
     return {"requested_class": named_class, "resolved_class": None, "resolved_from": named_by,
             "resolved_is_the_class_the_caller_named": None, "lm_head_named": None,
-            "logits_can_be_read": None, "reason": reason}
+            "output_embedding_answered": None, "logits_can_be_read": None, "reason": reason}
 
 
 def collect(model_source: str, revision: str | None = None) -> dict[str, Any]:

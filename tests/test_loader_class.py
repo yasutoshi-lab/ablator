@@ -93,10 +93,14 @@ def test_a_load_that_resolved_no_class_records_no_class():
                                       reason="no class was resolved: ValueError: not in the auto mapping")
     assert row["resolved_class"] is None
     assert row["logits_can_be_read"] is None and row["lm_head_named"] is None
+    # Nothing was read from an object here, so the head fields name no answer. A `False` would read as a reading
+    # that answered "no head" (issue #153, PR #155 review round 6).
+    assert row["output_embedding_answered"] is None
     assert "no class was resolved" in row["reason"]
 
 
-def test_eval_records_the_sections_as_unmeasured_when_the_load_resolved_a_headless_class(monkeypatch, tmp_path):
+def test_eval_records_the_sections_as_unmeasured_when_the_load_resolved_a_headless_class(monkeypatch, capsys,
+                                                                                           tmp_path):
     run = tmp_path / "run"
     reports = tmp_path / "reports"
     reports.mkdir()
@@ -139,6 +143,12 @@ def test_eval_records_the_sections_as_unmeasured_when_the_load_resolved_a_headle
         assert section["loader"]["base"]["resolved_from"] == "the fake the test built"
         if name == "paired":
             assert "an earlier call's data" in section["pairs_on_disk_not_written_by_this_call"]["reason"]
+
+    # The line has to say which call wrote the record. A record read back from disk reports an earlier call's
+    # decision, so a line that names no writer reads as this call's decision (issue #153, PR #155 review round 6).
+    out = capsys.readouterr().out
+    assert "refusal: unmeasured, recorded by this call" in out
+    assert "divergence: unmeasured, recorded by this call" in out
 
     # A size the search could not run a trial on is not a measurement. The flag named 8, and the record says that
     # instead of naming a trial the headless class could not run (issue #153).

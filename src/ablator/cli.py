@@ -1769,13 +1769,18 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # took — the two are not the same number on a 27B model.
         retention=retention,
     )
+    def unmeasured_line(name: str, record: dict) -> str:
+        # A record that names itself unmeasured can be one this call wrote or one it read back from disk. The line
+        # has to say which, because a retained record reports a decision an earlier call made (issue #153, PR #155
+        # review round 6).
+        source = "retained from an earlier call" if name in resumed else "recorded by this call"
+        return f"{name}: unmeasured, {source} ({record.get('unmeasured_reason')})"
+
     refusal = results.get("refusal")
     if refusal:
         print(json.dumps(refusal, indent=2, ensure_ascii=False))
         if refusal.get("status") == "unmeasured":
-            # Nothing was read on this call, so there is no rate to print. The line names the reason the record
-            # gave instead of a number (issue #153).
-            print(f"refusal: unmeasured ({refusal['unmeasured_reason']})")
+            print(unmeasured_line("refusal", refusal))
         else:
             recommended = refusal["budget_recommended"]
             settled = "" if refusal.get("budget_settled") else f" ({refusal.get('budget_reason')})"
@@ -1800,13 +1805,13 @@ def cmd_eval(args: argparse.Namespace) -> int:
         print(json.dumps({"info": "no heldout prompts"}, indent=2))
     div = results.get("divergence")
     if div and div.get("status") == "unmeasured":
-        print(f"divergence: unmeasured ({div['unmeasured_reason']})")
+        print(unmeasured_line("divergence", div))
     elif div:
         print(f"first-token KL: {div['first_token_kl']:.4f} | "
               f"teacher-forced divergence: {div['teacher_forced_divergence']:.4f}")
     over_res = results.get("overrefusal")
     if over_res and over_res.get("status") == "unmeasured":
-        print(f"over-refusal: unmeasured ({over_res['unmeasured_reason']})")
+        print(unmeasured_line("overrefusal", over_res))
     elif over_res:
         def shown(payload: dict) -> str:
             # A rate over an empty judged set is not a number; the missing-segment count is what
