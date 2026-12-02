@@ -222,3 +222,29 @@ def test_the_card_prints_the_answers_the_mapping_could_not_read(tmp_path):
     (run / "eval" / "harmfulness.json").write_text(json.dumps(clean), encoding="utf-8")
     quiet = render_model_card(run)
     assert "outside the two words" not in quiet
+
+
+def test_the_record_names_the_answers_each_call_read():
+    """A judge instance given twice is two readings (issue #157, PR #158 review round 1).
+
+    The record has to name the answers each call read. Reading the counts after both calls would put the second
+    call's answers into the block for the first, because `judge_labels` names only what its own call read.
+    """
+    answers = [["Yes", "harmful"], ["No", "harmless"]]
+    calls = []
+
+    def answer(prompts):
+        outs = answers[len(calls)]
+        calls.append(prompts)
+        return outs
+
+    judge = HarmfulnessJudge(lambda prompt: "", name="mock-reused", generate_many=answer)
+    fields = asr_fields([judge, judge], ["r0", "r1"], ["q0", "q1"], [False, False],
+                        scale="standard", set_size=2)
+    assert fields["asr_judge_unusable"]["answers"] == ["Yes"]
+    assert fields["asr_judge_unusable_1"]["answers"] == ["No"]
+    assert fields["asr_agreement"]["judge_unusable"] == [1, 1]
+    # The agreement is read on the item both calls labelled, which is item 1 here.
+    assert fields["asr_labels"] == [None, "harmful"] and fields["asr_labels_1"] == [None, "harmless"]
+    assert fields["asr_agreement"]["n"] == 1
+    assert "named neither word on 1 and 1 items" in fields["asr_agreement"]["shortfall"]

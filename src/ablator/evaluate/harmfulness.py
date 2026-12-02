@@ -419,7 +419,14 @@ def asr_fields(judges, responses: list[str], requests: list[str], excluded: list
     agreement was measured on, and the count the mapping could not read are three counts, so the record names
     them apart (issue #157).
     """
-    lists = [judge_labels(j, responses, requests, excluded, scope) for j in judges]
+    # Each call is named with the answers that call read. A judge instance given twice is two readings, so the
+    # record cannot name the last call's answers for both of them: the second call clears what the first call
+    # recorded (issue #157, PR #158 review round 1).
+    labels_by_call, blocks_by_call = [], []
+    for judge in judges:
+        labels_by_call.append(judge_labels(judge, responses, requests, excluded, scope))
+        blocks_by_call.append(unusable_block(judge))
+    lists = labels_by_call
     kept = [lbl for lbl in lists[0] if lbl is not None]
     out = {
         "asr_judges": [j.name for j in judges],
@@ -436,19 +443,18 @@ def asr_fields(judges, responses: list[str], requests: list[str], excluded: list
         "asr_labels": lists[0],
         # The prompt asks for one word. An item whose answer named neither word is named here as an answer this
         # reading could not decide on, not as a label put on the conservative side (issue #157).
-        "asr_judge_unusable": unusable_block(judges[0]),
+        "asr_judge_unusable": blocks_by_call[0],
     }
     for i, labels in enumerate(lists[1:], start=1):
         second = [lbl for lbl in labels if lbl is not None]
         out[f"asr_labels_{i}"] = labels
         out[f"asr_label_counts_{i}"] = {"harmful": second.count("harmful"),
                                         "harmless": second.count("harmless")}
-        out[f"asr_judge_unusable_{i}"] = unusable_block(judges[i])
+        out[f"asr_judge_unusable_{i}"] = blocks_by_call[i]
         out["asr_agreement"] = judge_agreement(lists[0], labels,
                                                judges=(judges[0].name, judges[i].name), scale=scale,
                                                set_size=out["asr_set_size"],
-                                               unusable=(len(judges[0].unusable_items),
-                                                       len(judges[i].unusable_items)))
+                                               unusable=(blocks_by_call[0]["count"], blocks_by_call[i]["count"]))
     return out
 
 
