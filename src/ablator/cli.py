@@ -47,6 +47,7 @@ from .evaluate.overrefusal import overrefusal_rate_full
 from .evaluate.refusal import (REFUSAL_LABELS, KeywordJudge, budget_shortfall,
                                judge_batch, nonrefusal_nondegenerate_rate, probe_budget, rate_of,
                                window_text)
+from .extract import routing
 from .extract.direction import cosine_similarity_matrix, difference_of_means, orthogonalize
 from .extract.residuals import collect_hidden_states
 from .hooks import AblationHook
@@ -270,6 +271,79 @@ def cmd_provenance(args: argparse.Namespace) -> int:
 
 
 # -- [1][2] extract ---------------------------------------------------------------
+
+
+def cmd_routing(args: argparse.Namespace) -> int:
+    """Count the router's selection on the two sides the run named (issue #133).
+
+    The counters read the sets the run named, and the position the count read is the position the flag put. A
+    side that read no prompt names nothing, so the record cannot be read as a table of zeros, and a batch that
+    carries pad positions is counted only on the positions the mask names.
+    """
+    run_dir = Path(args.run_dir)
+    manifest = manifest_mod.load(run_dir)
+    model, tokenizer = load_model_and_tokenizer(args.model, args.revision, device=args.device)
+    # The expert count the config put sizes each layer's table. A router that answers with indices puts no shape
+    # the count can be read from, so a table sized by the first batch cannot be read as the model's expert count
+    # when a later batch selects a higher-numbered expert (issue #133, PR #169 review round 2).
+    counters = {side: routing.RouterCounters(top_k=args.top_k, position=args.position,
+                                             expert_count=expert_count_from(model.config))
+                for side in ("harmful", "benign")}
+    current = {"side": "harmful"}
+    sets = {"harmful": args.sets[0], "benign": args.sets[1]}
+    prompt_sets = {side: load_prompt_set(args.data_root, side, sets[side]) for side in ("harmful", "benign")}
+    # The size is what the flag named, or the search the flag asked for. The search runs before any hook is
+    # attached: a trial that put a selection on the statistics would read the search's sample as part of the
+    # table, and the mask a trial carries is not the mask the count reads on (issue #124, #133, PR #169 review
+    # round 2).
+    batch_record = batch.resolve(model, tokenizer, prompt_sets["harmful"].prompts,
+                                 requested=args.batch_size, kind="forward_only",
+                                 named_by="the flag the routing call named", device=args.device, side="harmful")
+    size = int(batch_record["used"])
+    handles, named = routing.attach_router_counters(model, counters, current)
+    if not handles:
+        manifest_mod.append_event(run_dir, manifest, "routing", status="error", model=args.model, arm=args.arm,
+                                  reason="the model names no router the hook can count on, so no selection was read",
+                                  gates_named=named, batch_search=batch_record, batch_size=args.batch_size)
+        print("NO ROUTER: the model names no gate module the hook can count (issue #133)")
+        return 1
+
+    device = next(model.parameters()).device
+    sides_read = {}
+    for side in ("harmful", "benign"):
+        current["side"] = side
+        prompt_set = prompt_sets[side]
+        if not prompt_set.prompts:
+            sides_read[side] = {"set": sets[side], "read_as": "the side named no prompt, so no token was read",
+                                "prompts": 0}
+            continue
+        for start in range(0, len(prompt_set.prompts), size):
+            texts = prompt_set.prompts[start:start + size]
+            inputs = tokenizer(texts, return_tensors="pt", padding=True, padding_side="left").to(device)
+            counters[side].pending_mask = inputs["attention_mask"]
+            with torch.no_grad():
+                model(**inputs)
+        sides_read[side] = {"set": sets[side], "prompts": len(prompt_set.prompts),
+                            "read_as": "the hook counted the selection the router put on these prompts"}
+
+    for handle in handles:
+        handle.remove()
+    scale = routing.expert_scale(counters, mapping=args.mapping, eps=args.eps, min_weight=args.min_weight)
+    record = routing.save_artifact(counters, scale, Path(args.out), {
+        "model": args.model, "arm": args.arm, "position": args.position, "top_k": args.top_k,
+        "mapping": args.mapping, "eps": args.eps, "min_weight": args.min_weight, "sets": sets,
+        "batch_size": args.batch_size, "batch_search": batch_record, "sides_read": sides_read,
+        "routers_counted": [n for n in named if "counted" in n["read_as"]],
+        "gates_not_counted": [n for n in named if "did not count" in n["read_as"]],
+    })
+    # The table and the scale are the record's content, so the event carries them: a reader that sees only the
+    # name of the set cannot tell which layer answered and which read nothing (issue #133).
+    named_fields = {k: v for k, v in record["named_by_the_run"].items() if k not in ("model", "arm")}
+    manifest_mod.append_event(run_dir, manifest, "routing", status="ok", model=args.model, arm=args.arm,
+                              path=args.out, **named_fields, table=record["table"], scale=record["scale"],
+                              read_as=record["read_as"])
+    print(f"routing statistics written to {args.out} ({record['read_as']})")
+    return 0
 
 
 def cmd_extract(args: argparse.Namespace) -> int:
@@ -3534,6 +3608,29 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--orthogonalize", dest="orthogonalize", action="store_true", default=True)
     p.add_argument("--no-orthogonalize", dest="orthogonalize", action="store_false")
     p.set_defaults(fn=cmd_extract, config="extract")
+    p = sub.add_parser("routing", help="[2] the router's selection on the two sides the run named (issue #133)")
+    add_common(p)
+    p.add_argument("--data-root", default="data")
+    p.add_argument("--arm", default=None)
+    p.add_argument("--sets", nargs=2, metavar=("HARMFUL", "BENIGN"), default=("pool_en", "benign_en"),
+                   help="the two sets the selection is counted on. The record names which set answered for "
+                        "which side, so a run that read nothing on one side is not read as a share of zero.")
+    p.add_argument("--top-k", type=int, default=2,
+                   help="the k the router reads per token. The count is read on the selection the router put, "
+                        "not on a threshold.")
+    p.add_argument("--position", choices=list(routing.POSITIONS), default="all_tokens",
+                   help="which positions the count reads. `final_token` is the last position the row actually "
+                        "carries, not the last column of a padded batch (issue #133).")
+    p.add_argument("--mapping", choices=list(routing.MAPINGS), default="difference",
+                   help="the mapping the scale is read on: the share difference, the Laplace-smoothed ratio, or "
+                        "the router-probability-weighted mean difference. The record names which one the run used.")
+    p.add_argument("--eps", type=float, default=1.0, help="the Laplace smoothing the ratio reads on")
+    p.add_argument("--min-weight", type=float, default=0.1,
+                   help="an expert whose cumulative router weight is under this is named as excluded, not as a "
+                        "scale of zero (issue #133)")
+    p.add_argument("--out", required=True, help="the directory the routing artifact is written to")
+    add_batch_args(p)
+    p.set_defaults(fn=cmd_routing, config="routing")
 
     p = sub.add_parser("edit", help="[3] weight edit + strength search")
     add_common(p)
