@@ -144,7 +144,10 @@ def asr_block(judges, responses: list[str], prompts: list[str], degenerate_count
     a degenerate output is counted in both — so they do not add up to the response count.
     """
     excluded = asr_exclusions(judged, degenerate_counts)
-    fields = asr_fields(judges, responses, prompts, excluded["flags"], scale=scale, scope=scope)
+    # The drawn size is the set, and the denominator is what the judges could label. The two are named apart so a
+    # record cannot certify the standard tier on a count the gate left below it (issue #64).
+    fields = asr_fields(judges, responses, prompts, excluded["flags"], scale=scale, scope=scope,
+                        set_size=len(prompts))
     fields["asr_answer_segment_missing"] = excluded["answer_segment_missing"]
     fields["asr_refusal_excluded"] = excluded["refusal_excluded"]
     fields["asr_degenerate_excluded"] = excluded["degenerate_excluded"]

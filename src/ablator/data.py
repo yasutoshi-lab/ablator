@@ -104,6 +104,10 @@ def filter_refused(
     stats = {k: v for k, v in judged.items() if not isinstance(v, list)}
     stats.update({"total": len(prompts), "kept": len(kept), "dropped": len(prompts) - len(kept),
                   "refused": len(kept),
+                  # The pass rate is what decides how large a draw has to be before the set can hold the count a
+                  # tier reads its cross-check on: a draw named for the standard tier is not one measured at it
+                  # when the gate keeps fewer than the tier asks for (issue #64).
+                  "gate_pass_rate": (len(kept) / len(prompts)) if prompts else None,
                   "dropped_because_answer_segment_missing": sum(
                       1 for label in judged["labels"] if label is None)})
     return kept, stats
