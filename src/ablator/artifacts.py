@@ -12,6 +12,7 @@ package.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -22,12 +23,27 @@ WEIGHT_SUFFIXES = (".safetensors", ".bin")
 INDEX_NAMES = ("model.safetensors.index.json", "pytorch_model.bin.index.json")
 
 
-def verify_artifact(path: Path, expected: dict[str, int] | None = None) -> dict[str, Any]:
+def hash_file(path: Path) -> str:
+    """SHA256 of one file, read in chunks so a 50 GB shard is not put in memory (issue #150, issue #26)."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_artifact(path: Path, expected: dict[str, int] | None = None,
+                    expected_hashes: dict[str, str] | None = None) -> dict[str, Any]:
     """Sizes of the files in an artifact directory, plus what the index declares and is not on disk.
 
     `expected` is the sizes a save event recorded for this artifact. A file shorter than what the save
     wrote is the truncated one; a file the save did not record is not judged against the disk. Without
     `expected` the check can only say what is empty, unreadable or missing.
+
+    `expected_hashes` is the content hash the same save event recorded. A check that was given no hash reads
+    no content, so it cannot name one: `hashes` holds only the files this call read, and a recorded hash for a
+    file that is not on disk is named as missing rather than as a mismatch (issue #150). Hashing reads every
+    weight file again, so it happens only when a recorded hash puts it to use.
 
     A directory that saves a single shard writes no index, so the index is only reconciled when it is
     there; when it is there but empty, it declares nothing and the 0-byte check names it instead.
@@ -57,34 +73,108 @@ def verify_artifact(path: Path, expected: dict[str, int] | None = None) -> dict[
         missing.append("config.json")
     short = sorted(n for n, s in sizes.items() if expected and n in expected and s < expected[n])
 
+    # The content is read only when a recorded hash asks for it, so a check that read no content cannot name a
+    # hash (issue #150).
+    hashes = {name: hash_file(path / name) for name in sorted(expected_hashes or {}) if (path / name).is_file()}
+    # A name the record put for content, with no file on disk, is a file the check could not read. The index alone
+    # does not name it, so the content check names it (issue #150, PR #161 review round 1).
+    missing += sorted(n for n in (expected_hashes or {}) if not (path / n).is_file() and n not in missing)
+    mismatch = sorted(n for n, got in hashes.items() if got != (expected_hashes or {})[n])
+
     return {"path": str(path),
-            "ok": bool(weights) and "config.json" in sizes and not (empty or missing or malformed or short),
+            "ok": bool(weights) and "config.json" in sizes and not (empty or missing or malformed or short
+                                                                    or mismatch),
             "declared_shards": len(declared) or len(weights),
             "empty": sorted(empty),
             "missing": sorted(missing),
             "malformed": sorted(malformed),
             "short": short,
-            "sizes": sizes}
+            "sizes": sizes,
+            "content_read": bool(expected_hashes),
+            "hashes": hashes,
+            "hash_mismatch": mismatch}
+
+
+def weight_hashes(path: Path) -> dict[str, str]:
+    """The content hash of every weight file the directory holds, read at the moment the check is asked for it."""
+    path = Path(path)
+    return {p.name: hash_file(p) for p in sorted(path.iterdir())
+            if p.is_file() and p.name.endswith(WEIGHT_SUFFIXES)}
+
+
+def expected_artifact(manifest: dict[str, Any]) -> dict[str, Any]:
+    """The save or export event a later read compares against.
+
+    Sizes and content hash are one call's record, so the check reads both from the same event. An event that
+    named neither is not a record of the artifact (issue #150, issue #26).
+    """
+    for event in reversed(manifest.get("events") or []):
+        details = event.get("details") or {}
+        if event.get("event") in ("save", "export") and (details.get("sizes") or details.get("hashes")):
+            return event
+    return {}
 
 
 def expected_sizes(manifest: dict[str, Any]) -> dict[str, int]:
     """The sizes the last save (or export) event recorded, so a later read can tell a truncated file
     from one that was that size when it was written."""
-    for event in reversed(manifest.get("events") or []):
-        details = event.get("details") or {}
-        if event.get("event") in ("save", "export") and details.get("sizes"):
-            return dict(details["sizes"])
-    return {}
+    return dict((expected_artifact(manifest).get("details") or {}).get("sizes") or {})
 
 
-def check_message(path: Path, expected: dict[str, int] | None = None) -> str | None:
+def expected_hashes(manifest: dict[str, Any]) -> dict[str, str]:
+    """The content hash the same event recorded. When the save ran on a host that recorded no hash, the check has
+    nothing to compare against and names that instead of a match (issue #150)."""
+    return dict((expected_artifact(manifest).get("details") or {}).get("hashes") or {})
+
+
+def hash_comparison(recorded: dict[str, str], produced: dict[str, str],
+                    read_from: dict[str, str] | None = None) -> dict[str, Any]:
+    """Whether the content this call wrote is the content the record says was written (issue #150).
+
+    A name the record did not put is not judged. A name the record put but this call did not write is named as
+    not read rather than as a difference: the two checkpoint layouts can split the tensors differently, so a file
+    that is not there says nothing about the content it would have held. A difference here is a hint about where a
+    non-deterministic step sits, not a failed write.
+    """
+    named = {"named_by": read_from} if read_from else {}
+    if not recorded:
+        return {**named, "compared": False, "reason": "the record named no content hash to compare against"}
+    matched = sorted(n for n in recorded if produced.get(n) == recorded[n])
+    different = sorted(n for n in recorded if produced.get(n) is not None and produced[n] != recorded[n])
+    return {**named, "compared": bool(matched or different),
+            "files_named_by_the_record": sorted(recorded),
+            "matched": matched,
+            "different": different,
+            "not_read": sorted(n for n in recorded if produced.get(n) is None),
+            "not_named_by_the_record": sorted(n for n in produced if n not in recorded)}
+
+
+def comparison(record: dict[str, Any] | None, produced: dict[str, str], wrote: str) -> dict[str, Any]:
+    """The event field that names what this call compared its content against, or nothing when it compared
+    nothing (issue #150).
+
+    The record the content is read from is named as the event that wrote it, and the content this call wrote is
+    named as this call's own event. Two events that both put hashes are not one reading.
+    """
+    # A call that passed no record compared nothing, so the event names nothing. A call that passed an empty
+    # record had nothing to read on the other side, and that is the case the event names.
+    if record is None:
+        return {}
+    return {"hashes_against_the_record": hash_comparison((record.get("details") or {}).get("hashes") or {},
+                                                          produced, {"read_from_the_record": record.get("event"),
+                                                                   "written_by_this_call": wrote})}
+
+
+def check_message(path: Path, expected: dict[str, int] | None = None,
+                  expected_hashes: dict[str, str] | None = None) -> str | None:
     """The sentence the read side should print for a partial artifact, or None when it is complete."""
-    info = verify_artifact(path, expected)
+    info = verify_artifact(path, expected, expected_hashes)
     if info["ok"]:
         return None
     parts = []
     for label, names in (("empty", info["empty"]), ("missing", info["missing"]),
-                         ("unparseable", info["malformed"]), ("shorter than saved", info["short"])):
+                         ("unparseable", info["malformed"]), ("shorter than saved", info["short"]),
+                         ("content differs from the hash the save recorded", info["hash_mismatch"])):
         if names:
             parts.append(f"{label}: {', '.join(names)}")
     return f"artifact incomplete ({'; '.join(parts)}) — {info['path']}"
@@ -92,13 +182,21 @@ def check_message(path: Path, expected: dict[str, int] | None = None) -> str | N
 
 def save_and_verify(model_obj, tokenizer, out: Path, run_dir: Path | None = None,
                     manifest: dict | None = None, event: str = "save", arm: str | None = None,
-                    **extra) -> dict[str, Any]:
+                    compare_against: dict[str, str] | None = None, **extra) -> dict[str, Any]:
     """Write the artifact, verify it, and record the sizes with the event.
 
     The event is what makes a half-written artifact traceable later: the sizes the write produced are
     in it, so a file that is shorter than recorded can be told from a file that was never written. A
     disk that fills mid-write raises from `save_pretrained`, so the partial directory is verified and
     recorded before the exception is passed on.
+
+    The event names the content hash of the weight files it wrote. A later read can then tell a file that was
+    written the same way from a file that was rewritten, which the size alone cannot say (issue #150). The hash is
+    read from what is on disk at the moment of the check, so a write that stopped halfway names the content of the
+    partial file rather than the content the write meant to put there.
+
+    `compare_against` is the content hash an earlier event put. A call that passes nothing here records no
+    comparison, because a write cannot be compared against itself.
 
     The event names the arm whose edit produced the artifact. An evaluation reads the artifact as it stands, so
     the arm it measured is the arm that saved it, not the arm that edited last (issue #70, review round 9). The
@@ -115,14 +213,18 @@ def save_and_verify(model_obj, tokenizer, out: Path, run_dir: Path | None = None
         tokenizer.save_pretrained(out)
     except Exception as exc:
         info = verify_artifact(out)
+        info["hashes"] = weight_hashes(out)
         if manifest is not None:
             append_event(run_dir, manifest, event, status="error", path=str(out), error=str(exc),
-                         sizes=info["sizes"], empty=info["empty"], missing=info["missing"], arm=arm, **extra)
+                         sizes=info["sizes"], hashes=info["hashes"], empty=info["empty"],
+                         missing=info["missing"], arm=arm, **comparison(compare_against, info["hashes"], event), **extra)
         raise
 
     info = verify_artifact(out)
+    info["hashes"] = weight_hashes(out)
     if manifest is not None:
         append_event(run_dir, manifest, event, status="ok" if info["ok"] else "error",
-                     path=str(out), sizes=info["sizes"], empty=info["empty"], missing=info["missing"], arm=arm,
-                     **extra)
+                     path=str(out), sizes=info["sizes"], hashes=info["hashes"], empty=info["empty"],
+                     missing=info["missing"], arm=arm,
+                     **comparison(compare_against, info["hashes"], event), **extra)
     return info

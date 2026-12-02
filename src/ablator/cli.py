@@ -26,8 +26,10 @@ import torch
 
 from . import __version__
 from . import batch
+from . import environment
 from . import manifest as manifest_mod
-from .artifacts import check_message, expected_sizes, save_and_verify
+from . import reproduce as reproduce_mod
+from .artifacts import (check_message, expected_artifact, expected_hashes, expected_sizes, save_and_verify)
 from .data import PromptSet, filter_refused, load_prompt_set, sample, split_contrast_and_eval
 from .edit.kernel import kernel_weights, kernel_weights as make_kernel
 from .edit.search import StrengthSearch, apply_final_edit
@@ -177,7 +179,8 @@ def cmd_provenance(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
     if not (run_dir / manifest_mod.MANIFEST_NAME).exists():
-        manifest_mod.init_manifest(run_dir, model=args.model, config=args.config)
+        manifest_mod.init_manifest(run_dir, model=args.model, config=args.config,
+                             environment=environment.collect())
     manifest = manifest_mod.load(run_dir)
     # The provenance block is the record a report reads to say which revision the run was measured on, so a
     # second call into a cited run replaces it. The check is read before the write: a comparison that reaches
@@ -2076,17 +2079,23 @@ def cmd_export(args: argparse.Namespace) -> int:
         # the label this command was given (issue #70, PR #95 review round 7). The event names the base this call
         # loaded, so a later evaluation reads the artifact against this call's base instead of the block a later
         # call overwrote (issue #70, PR #95 review rounds 19 and 20).
+        # The reconstruction writes content, so a size alone cannot say whether it wrote what the earlier save
+        # wrote. The record it compares against is read before this call writes its own event, so the comparison
+        # is against the save event rather than against itself. A record that put no hash is named as a case it
+        # could not read rather than as a match (issue #150).
+        recorded = expected_artifact(manifest)
         info = save_and_verify(model, tokenizer, out, run_dir, manifest, event="export",
                                arm=edit_cfg.get("arm") or args.arm, reproduced_recorded_edit=reproduced,
-                               applied_rows=stored_rows, **loaded)
+                               applied_rows=stored_rows, compare_against=recorded, **loaded)
         print(f"exported BF16 weights to {out}")
         if not info["ok"]:
             print(f"INCOMPLETE: {check_message(out)} (issue #26)")
             return 1
     else:
         # An artifact that is already on disk is read as it stands, so it is checked against the sizes
-        # the save event recorded, before the GGUF stage tries to load a 0-byte shard (issue #26).
-        msg = check_message(out, expected_sizes(manifest))
+        # the save event recorded, before the GGUF stage tries to load a 0-byte shard (issue #26). The content is
+        # compared only when that record named a hash, because this call wrote nothing to compare (issue #150).
+        msg = check_message(out, expected_sizes(manifest), expected_hashes(manifest))
         if msg:
             print(msg + " (issue #26)")
             return 1
@@ -2610,7 +2619,8 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         run_dir.mkdir(parents=True, exist_ok=True)
         # A fresh manifest per seed (init skips if present).
         if not (run_dir / manifest_mod.MANIFEST_NAME).exists():
-            manifest_mod.init_manifest(run_dir, model=args.model, config=f"sweep-seed{seed}", seed=seed)
+            manifest_mod.init_manifest(run_dir, model=args.model, config=f"sweep-seed{seed}", seed=seed,
+                                environment=environment.collect())
         # The guard reads the committed reports, which is the directory the sweep's own table lives in, so
         # each seed is judged against the same reports the sweep would write (issue #49). The steps are
         # separate calls, so the overwrite the caller stated here has to travel with them: once the sweep's
@@ -2822,26 +2832,99 @@ def cmd_cross_compare(args: argparse.Namespace) -> int:
 
 
 def cmd_env(_args: argparse.Namespace) -> int:
-    """Print environment info for bug reports (the collect_env.py analog)."""
-    import platform
+    """Print environment info for bug reports (the collect_env.py analog).
 
-    info = {
-        "ablator": __version__,
-        "python": platform.python_version(),
-        "torch": torch.__version__,
-        "cuda_available": torch.cuda.is_available(),
-    }
-    if torch.cuda.is_available():
-        info["gpu"] = torch.cuda.get_device_name(0)
-        info["gpu_count"] = torch.cuda.device_count()
-    for module in ("transformers", "lm_eval"):
-        try:
-            info[module] = __import__(module).__version__
-        except (ImportError, AttributeError):
-            info[module] = "not-installed"
-    for key, value in info.items():
+    The same block a run writes into its record, so the printed values and the recorded values are one reading
+    rather than two that can disagree (issue #150).
+    """
+    for key, value in environment.collect().items():
         print(f"{key}: {value}")
     return 0
+
+
+def cmd_reproduce(args: argparse.Namespace) -> int:
+    """Re-run the steps the record describes, into another run dir, and compare the two readings (issue #150).
+
+    The values come from the record where the record named them. A value the record did not name can only come
+    from this call, so the record says which side named each one. A value neither side named is read as the
+    parser's default and named as that.
+
+    The destination is a run dir this call writes. A dir that already holds a record is refused, because the
+    record being reproduced is the one this call reads, and writing over it would replace a reading with a new
+    one (issue #150, PR #161 review round 1, issue #49).
+    """
+    original_run = Path(args.run_dir)
+    original = manifest_mod.load(original_run)
+    if args.into:
+        out_dir = Path(args.into)
+        if out_dir.resolve() == original_run.resolve():
+            print(f"refused: --into names the run whose record is read ({original_run}) (issue #150)")
+            return 1
+        if (out_dir / manifest_mod.MANIFEST_NAME).exists():
+            print(f"refused: {out_dir} already holds a record. A reproduce run writes a new run dir, so it "
+                  f"cannot write over a record it did not read (issue #150, issue #49)")
+            return 1
+    else:
+        out_dir = manifest_mod.create_run_dir(Path(args.runs_root), original.get("model") or "unnamed",
+                                             f"reproduce-{original.get('config')}")
+
+    env = environment.collect()
+    manifest_mod.init_manifest(out_dir, model=original.get("model"), config=original.get("config"),
+                               seed=original.get("seed"), environment=env)
+    severity = environment.diff(original.get("environment") or {}, env)
+    caller = {f: getattr(args, f, None) for f in reproduce_mod.CALL_FIELDS}
+    parser = build_parser()
+
+    steps: list[dict] = []
+    stopped: str | None = None
+    for step in reproduce_mod.PIPELINE_STEPS:
+        ns = parser.parse_args([step, "--model", str(caller["model"] or ""), "--run-dir", str(out_dir)])
+        # The step's own fields are what it reads. `fn`, `config`, `command` and the run dir are not conditions the
+        # record put, so they are not read as values this call resolved from the record.
+        read_by_the_step = {f for f in vars(ns) if f not in ("fn", "config", "command", "run_dir")}
+        plan = reproduce_mod.resolve(original, step, caller, {f: vars(ns)[f] for f in read_by_the_step})
+        entry = {"step": step, "values": plan["values"],
+                 "named_by_the_record_as_a_measurement": plan["named_by_the_record_as_a_measurement"],
+                 "read_the_parser_default": plan["read_the_parser_default"],
+                 "run_dir_named_by": "the call that started this run"}
+        if plan["cannot_name"]:
+            steps.append({**entry, "status": "not_run",
+                          "reason": f"no side named {', '.join(plan['cannot_name'])}"})
+            continue
+        for field, item in plan["values"].items():
+            setattr(ns, field, item["value"])
+        code = ns.fn(ns)
+        if code:
+            steps.append({**entry, "status": "stopped", "exit_code": code,
+                          "reason": f"the {step} step returned {code}. The steps that read its record are not run "
+                                    "on a step that did not produce a record."})
+            stopped = step
+            break
+        steps.append({**entry, "status": "run", "exit_code": 0})
+
+    reproduced = manifest_mod.load(out_dir)
+    record = {"compared_against": str(original_run), "wrote": str(out_dir), "steps": steps,
+              "stopped_at": stopped,
+              "environment": {"read_on_the_reproduce_run": env,
+                              "named_by_the_original_run": original.get("environment"),
+                              "diff": severity},
+              "values": reproduce_mod.compare(original, reproduced, severity["severity"]),
+              "artifact": reproduce_mod.artifact_compare(original, reproduced)}
+    # A step that stopped with a code, and a step that no side could name, are both an unsuccessful reproduction.
+    # Reading only the steps that ran would let a run that produced no record look like a reproduction (issue
+    # #150, PR #161 review round 3).
+    code = next((s["exit_code"] for s in steps if s["status"] == "stopped"), 0)
+    unrun = [s for s in steps if s["status"] == "not_run"]
+    status = "stopped" if code else ("not_run" if unrun else "ok")
+    manifest_mod.append_event(out_dir, reproduced, "reproduce", status=status, **record)
+
+    print(f"reproduced into {out_dir}. environment: {severity['severity']}")
+    for step in steps:
+        if step["status"] != "run":
+            print(f"[{step['step']}] {step['status']}: {step['reason']}")
+    # A run that stopped at a step is not a successful reproduction, even though the record it wrote names the
+    # steps that ran (issue #150, PR #161 review rounds 2 and 3).
+    return code or (1 if unrun else 0)
 
 
 # -- parser -----------------------------------------------------------------------
@@ -3357,6 +3440,25 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("env", help="print environment info for bug reports")
     p.set_defaults(fn=cmd_env, config="env")
+
+    p = sub.add_parser("reproduce", help="rerun the steps a record describes and compare the two readings "
+                                         "(issue #150)")
+    p.add_argument("--run-dir", required=True, help="the run whose record is read")
+    p.add_argument("--model", default=None,
+                   help="the base the record names. Without a flag the value is read from the record, so a call "
+                        "that names nothing here cannot run a step the record did not name")
+    p.add_argument("--into", default=None,
+                   help="the run dir the reproduce run writes. Without it a new dir is made under --runs-root, so "
+                        "the record that was read is not written over")
+    p.add_argument("--runs-root", default="runs")
+    p.add_argument("--data-root", default=None,
+                   help="where the prompt sets live. The record names the set names, not the directory they were "
+                        "read from, so only this call can name it")
+    p.add_argument("--device", default=None,
+                   help="the card the reproduce run reads on. The original run's card is in its record, so a "
+                        "different card here is read as a different environment")
+    p.add_argument("--suite", default=None, help="the eval tier the original run named")
+    p.set_defaults(fn=cmd_reproduce, config="reproduce")
 
     p = sub.add_parser("publish", help="upload to the Hugging Face Hub (manual gate)")
     add_common(p)

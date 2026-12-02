@@ -1,0 +1,228 @@
+"""Rerun the steps a record describes, into another run dir, and compare the two readings (issue #150).
+
+A record names what the run read. A value the record did not name can only come from the call, so the record of a
+reproduce run says which side named each value. A value neither the record nor the call can name stops the step,
+because a reproduce run that invented it is a different run rather than the record read again.
+
+The comparison reads values. `time` and the paths the two runs wrote are not one field for two runs, so they are
+not compared. A difference is named as a difference. It is not called a failed reproduction when the environment
+changes the reading, because two readings that moved on another card or another build are not the same measurement
+read twice.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from .artifacts import expected_artifact, hash_comparison
+
+# The steps the pipeline names (docs/proposal.md 4.1). [6] writes a card from a record, so a reproduce run does not
+# re-run it.
+PIPELINE_STEPS = ("provenance", "extract", "edit", "eval", "export")
+
+# Fields a pair of runs cannot share: the moment a call happened and where it wrote are not conditions.
+NOT_COMPARED = ("time", "path", "out", "run_dir", "error", "status")
+# The values the record cannot name on either side: only this call can put them. `model` is read from the
+# record where the record named it, so it is listed with the call fields as the place a call can name it.
+CALL_FIELDS = ("model", "data_root", "device", "suite")
+
+# A field the parser requires has no default that can stand for it, so a run that cannot name it is not a
+# reproduction of the record.
+MANDATORY = ("model",)
+
+# The names the record puts for values a step's flag carries. A record names the generation budget, not the flag
+# that asked for it, so the two are read as the same condition only through this mapping. The extract step names
+# the rank it was asked for as `rank_requested` and the rank it read as `rank_used`, so `rank` is read from the
+# first (issue #150, PR #161 review round 5).
+ALIASES = {("extract", "rank"): "rank_requested",
+           ("edit", "rank"): "rank",
+           ("eval", "asr_judge_model"): "asr_judge",
+           ("*", "max_new_tokens"): "generation_budget"}
+
+# A step reads a name from its own record. A name another step put is not this step's condition, so the extract
+# step does not read the edit search's chosen rank (issue #150, PR #161 review round 5).
+BLOCK_FOR_STEP = {"provenance": "provenance", "extract": "contrast_set", "edit": "edit"}
+
+UNSET = object()
+
+# The names the record puts as what the run read, not as the value a flag carried. A record can put both kinds in
+# the same block, so the kind is not read from where the value sits but from what the record says the value is
+# (issue #150, PR #161 review round 4). Names that are also flags the next call can be given are inputs; these
+# are not.
+# The flags the parser reads as numbers. The record writes some of them as text, so a value the record put as text
+# has to be put back into the type the step reads. A numeric rank the record put as "8" would otherwise be read as
+# not a number, and the step would fall back to rank 1 while the record says it reproduced the run (issue #150, PR
+# #161 review round 6). `auto` is a request, not a number, so it stays as the record put it.
+NUMERIC_FIELDS = {"rank", "rank_cap", "n_contrast", "seed", "m_tests", "tpe_trials", "iterations", "shape_trials",
+                  "capability_n", "max_new_tokens", "batch_search_limit", "batch_search_warmup",
+                  "batch_search_sample"}
+
+
+def as_the_type_the_step_reads(field: str, value: Any) -> tuple[Any, bool]:
+    if field in NUMERIC_FIELDS and isinstance(value, str) and value.isdigit():
+        return int(value), True
+    return value, False
+
+
+MEASURED_NAMES = {"rank", "shape_trials", "kernel", "batch_size", "chosen", "binding", "non_monotonic",
+                  "monotonic_violations", "search_trace", "rank_decision", "shape_decision", "stability_record",
+                  "rank_rule", "rank_rule_scope", "rank_against_decided_k", "rank_rule_applied", "multi_start_used",
+                  "generation_batch_size", "batch_search", "energy_at_choice", "energy_at_choice_by_component",
+                  "energy_at_choice_by_component_measured_on", "energy_at_choice_stage", "energy_at_choice_rows",
+                  "energy_at_choice_by_component_unmeasurable_kinds", "energy_at_choice_within_first_k_rows",
+                  "b1_filter", "budget_probe", "layer_selection", "refusal_rate", "first_token_kl",
+                  "teacher_forced_divergence", "overrefusal_rate", "model_backend", "model_loading",
+                  "asr_cross_check", "read_under", "loader", "energy_share_by_row",
+                  "capability_reference_nll", "capability_reference_se", "capability_gate_over_reference_se",
+                  "capability_gate_binding", "capability_choice_without_gate", "degeneration_reference_rate",
+                  "no_feasible_trial"}
+
+# The fields the record put as the value a flag carried. A name the event writes from `args` is an input the next
+# call can be given again. A name the event writes from the search's answer is a measurement, so it is not
+# restored: the edit event's `rank` is the rank the search chose, and `shape_trials` is the list of trials it ran,
+# not the count the call asked for (issue #150, PR #161 review rounds 2 and 3).
+INPUTS: dict[str, set[str]] = {
+    "provenance": {"model", "revision", "device", "seed", "layer", "judge_scope", "max_new_tokens", "budget_margin"},
+    "extract": {"model", "seed", "n_contrast", "harmful_pool", "harmless_pool", "heldout_pool", "layer",
+                "judge_scope", "max_new_tokens", "data_root", "device"},
+    "edit": {"model", "seed", "arm", "layer", "data_root", "device", "max_new_tokens",
+            "alpha_max", "energy_budget", "norm_mode", "iterations", "n_harmless_kl", "overrefusal_gate",
+            "degeneration_gate", "m_tests", "multi_start", "stable_core", "search_sampler", "tpe_trials",
+            "capability_gate", "capability_pool", "capability_n"},
+    "eval": {"model", "seed", "arm", "suite", "judge_scope", "max_new_tokens", "asr_judge_model", "asr_judge_b",
+            "data_root", "device", "edited_device"},
+    "export": {"model", "revision", "device", "data_root"},
+}
+
+
+def read_field(manifest: dict[str, Any], step: str, field: str) -> tuple[Any, str, str]:
+    """The value the record put for this field, where it put it, and what the record put it as.
+
+    A null the record put is a value the record named. It is not a missing input, because the original run read
+    nothing there and the reproduce run has to read nothing there too (issue #150, PR #161 review round 1).
+
+    `kind` is `input` when the field is a value a call can be given again, and `measurement` when the record put
+    what the run read. A chosen rank and a list of trials are not counts the next call can be given (issue #150,
+    PR #161 review round 3).
+
+    The value is read from the step's own event, then from the block that belongs to that step. A name another
+    step put is not read here, so the extraction record keeps its own rank (issue #150, PR #161 review round 5).
+    """
+    key = ALIASES.get((step, field), ALIASES.get(("*", field), field))
+    details = last_event(manifest, step)
+    if key in details:
+        # A name the event put is what the run read. A name the event put that is not a value a call can be given
+        # again is a measurement.
+        kind = "measurement" if key in MEASURED_NAMES else ("input" if field in INPUTS.get(step, set()) else "other")
+        value = details[key]
+        # The eval event names the judge as the identity block the section read, so the model id is read from that
+        # block rather than from a value this call was given (issue #157, issue #150).
+        if key == "asr_judge" and isinstance(value, dict):
+            return value.get("named_by_the_run"), f"the {step} event", kind
+        return value, f"the {step} event", kind
+    kind = "measurement" if key in MEASURED_NAMES else ("input" if field in INPUTS.get(step, set()) else "other")
+    block = BLOCK_FOR_STEP.get(step)
+    if block:
+        node = manifest.get(block)
+        if isinstance(node, dict) and key in node:
+            return node[key], f"the {block} block", kind
+    if key in manifest:
+        return manifest[key], "the manifest", kind
+    return UNSET, "", "not_named"
+
+
+def resolve(manifest: dict[str, Any], step: str, caller: dict[str, Any],
+            used_by_this_call: dict[str, Any]) -> dict[str, Any]:
+    """What the step needs, which side named it, and what this call put in its place (issue #150).
+
+    A field the record put as the value a flag carried is restored from the record, even when the record put null
+    there. A field the record put as a measurement is named as that and not restored: a reproduce run that takes
+    the chosen rank as the next call's cap runs a different search while claiming to read the same conditions. A
+    measurement is not restored, so the value this call used is its own default, and the record names both facts.
+    A field neither side named is read as the parser's default and named as that.
+    """
+    values: dict[str, Any] = {}
+    measurements: dict[str, Any] = {}
+    defaults: list[str] = []
+    cannot_name: list[str] = []
+    for field in sorted(used_by_this_call):
+        value, source, kind = read_field(manifest, step, field)
+        if value is not UNSET:
+            if kind == "measurement":
+                measurements[field] = {"value_named_by_the_record": value, "read_from": source,
+                                       "used_by_this_call": used_by_this_call[field],
+                                       "named_by": "the record as a measurement, not as an input"}
+                continue
+            if field in MANDATORY and value is None:
+                # A required field cannot be satisfied by a null the record put. The record read nothing there, so
+                # the call has to name it (issue #150, PR #161 review round 2).
+                if caller.get(field) is None:
+                    cannot_name.append(field)
+                    continue
+                values[field] = {"value": caller[field], "named_by": "the call",
+                                  "read_from": "the call, because the record put null for a required field"}
+                continue
+            value, put_as_text = as_the_type_the_step_reads(field, value)
+            values[field] = {"value": value, "named_by": "the record", "read_from": source}
+            if put_as_text:
+                values[field]["read_as"] = "the text the record put, put back into the number the step reads"
+            continue
+        if kind == "other":
+            # The record put a value here that this call does not read as a condition, so the call's own default
+            # stands. Both are named apart from a measurement the record put for a search condition.
+            defaults.append(field)
+            continue
+        if caller.get(field) is not None:
+            values[field] = {"value": caller[field], "named_by": "the call"}
+            continue
+        if field in MANDATORY:
+            cannot_name.append(field)
+        else:
+            defaults.append(field)
+    return {"values": values, "read_the_parser_default": sorted(defaults), "cannot_name": sorted(cannot_name),
+            "named_by_the_record_as_a_measurement": measurements}
+
+
+def last_event(manifest: dict[str, Any], step: str) -> dict[str, Any]:
+    for event in reversed(manifest.get("events") or []):
+        if event.get("event") == step:
+            return event.get("details") or {}
+    return {}
+
+
+def compare(original: dict[str, Any], reproduced: dict[str, Any], severity: str) -> dict[str, Any]:
+    """The values the two records named for the same step, kept apart by what the reading can be called.
+
+    A step the reproduce run did not run has no reading on one side, so nothing is compared for it. A difference
+    named under an environment that changes the reading is not a failed reproduction.
+    """
+    steps: dict[str, Any] = {}
+    for step in PIPELINE_STEPS:
+        a, b = last_event(original, step), last_event(reproduced, step)
+        if not a or not b:
+            steps[step] = {"compared": False, "reason": f"the {step} step was not read on one side"}
+            continue
+        fields = sorted((set(a) & set(b)) - set(NOT_COMPARED))
+        matched = [f for f in fields if a[f] == b[f]]
+        different = [f for f in fields if a[f] != b[f]]
+        steps[step] = {"compared": True, "matched": matched, "different": different,
+                       "values": {f: [a[f], b[f]] for f in different},
+                       "judged": "not judged" if severity == "changes_the_reading" else "judged"}
+    return steps
+
+
+def artifact_compare(original: dict[str, Any], reproduced: dict[str, Any]) -> dict[str, Any]:
+    """The content the two runs wrote for the same artifact, read as hashes (issue #150).
+
+    A run that wrote no artifact names no hash, so the comparison says which side named nothing.
+    """
+    # An export that reused an artifact wrote no event of its own, so the record that names the content is the
+    # event that wrote the artifact on each side, not the event named `export` (issue #150, PR #161 review
+    # round 1).
+    a, b = expected_artifact(original), expected_artifact(reproduced)
+    if not a or not b:
+        side = "original" if not a else "reproduce"
+        return {"compared": False, "reason": f"the {side} run named no record for the artifact"}
+    return hash_comparison((a.get("details") or {}).get("hashes") or {},
+                           (b.get("details") or {}).get("hashes") or {},
+                           {"original": a.get("event"), "reproduce": b.get("event")})

@@ -22,7 +22,9 @@ CLAIM_SIDES = ("necessity", "sufficiency")
 # v2: the `edit` event is the per-call record — it carries the arm name, the gates that call
 # searched against, and its own trace, so a second edit in the same run dir cannot erase the
 # first arm's decision (issue #20).
-MANIFEST_VERSION = 2
+# v3: the run names the environment it read on, so a second run that compares against this record
+# can say whether the two read on the same environment (issue #150).
+MANIFEST_VERSION = 3
 
 
 def _now() -> str:
@@ -38,13 +40,20 @@ def create_run_dir(runs_root: Path, model_name: str, config_name: str) -> Path:
     return run_dir
 
 
-def init_manifest(run_dir: Path, *, model: str, config: str, seed: int | None = None) -> dict[str, Any]:
+def init_manifest(run_dir: Path, *, model: str, config: str, seed: int | None = None,
+                  environment: dict[str, Any] | None = None) -> dict[str, Any]:
+    """The record a run dir starts with.
+
+    `environment` is what the run read on. A call that names nothing here records nothing, because a run cannot
+    record an environment it did not read (issue #150).
+    """
     manifest: dict[str, Any] = {
         "manifest_version": MANIFEST_VERSION,
         "created_at": _now(),
         "model": model,
         "config": config,
         "seed": seed,
+        "environment": environment,
         "events": [],
     }
     write(run_dir, manifest)

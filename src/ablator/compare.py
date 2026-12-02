@@ -20,6 +20,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from . import environment
 from . import manifest as manifest_mod
 from .data import load_jsonl, sample, split_contrast_and_eval
 from .evaluate.refusal import rate_of
@@ -153,7 +154,8 @@ def prepare_eval_run(
 ) -> None:
     """Build the minimal manifest for evaluating an external tool's output."""
     run_dir.mkdir(parents=True, exist_ok=True)
-    manifest_mod.init_manifest(run_dir, model=base_model, config=f"cross-{tool}")
+    manifest_mod.init_manifest(run_dir, model=base_model, config=f"cross-{tool}",
+                             environment=environment.collect())
     manifest = manifest_mod.load(run_dir)
     manifest_mod.update(manifest, contrast_set={"heldout_harmful": heldout_harmful})
     if tool_config:
