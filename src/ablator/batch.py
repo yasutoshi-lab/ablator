@@ -26,6 +26,18 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+
+def host_name() -> str:
+    """The host a search cache entry is read on.
+
+    A card on one host is not the card on another, so an entry written elsewhere cannot be read as this host's
+    reading (issue #124).
+    """
+    import socket
+
+    return socket.gethostname() or "the host the run could not name"
+
+
 MAX_BATCH_SIZE = 128
 DEFAULT_WARMUP = 1
 # A trial can only be read on as many items as the size it names, so the sample has to reach the search's limit.
@@ -49,6 +61,19 @@ def search_steps(limit: int = MAX_BATCH_SIZE) -> list[int]:
         steps.append(size)
         size *= 2
     return steps
+
+
+def sync_device(target: Any) -> None:
+    """Wait for the device the run read on, not for the current device (issue #124, PR #130 review round 1).
+
+    A device that queues work asynchronously needs a sync at both ends of a timer, or the elapsed time reads the
+    kernel submission rather than the execution. A sync without the device waits for the current device, which is
+    not the device a run named with `--edited-device` put the model on.
+    """
+    if getattr(target, "type", None) == "cuda":
+        import torch
+
+        torch.cuda.synchronize(target)
 
 
 def clear_cache(device: str | None = None) -> dict[str, Any]:
@@ -245,13 +270,19 @@ def resolve(model, tokenizer, prompts: list[str], *, requested: Any, kind: str,
             sample_n: int = SEARCH_SAMPLE, seed: int = 0, named_by: str | None = None,
             cache: dict[str, Any] | None = None, clock: Callable[[], float] = time.monotonic,
             device: str | None = None, host: str | None = None, model_name: str | None = None,
-            side: str | None = None, seed_named_by: str | None = None) -> dict[str, Any]:
+            side: str | None = None, seed_named_by: str | None = None,
+            run_trial: Callable[[list[str], int], dict[str, Any]] | None = None) -> dict[str, Any]:
     """The batch size the run uses, and the reading that decided it (issue #124).
 
     A number the flag named is returned as the flag named it. `auto` runs the search on the resident model, so the
     trial is read on the same load the rates are read on. The count a trial answers on is named by the kind: a
     generation trial counts the tokens it generated, a forward-only trial counts the input tokens it read, and the
     two are not the same number.
+
+    `run_trial(sample, size)` replaces the trial for a caller whose workload is not a plain forward call. A
+    collector that keeps every hidden state holds a different amount, so measuring a bare forward pass would name a
+    size the collector was never read on. The sample the runner is handed is the sample the record names, so the
+    trial and the record read the same items (issue #124, PR #131 review round 2).
     """
     from .backend import tune_sample
 
@@ -262,6 +293,10 @@ def resolve(model, tokenizer, prompts: list[str], *, requested: Any, kind: str,
         import torch
 
         target = next(model.parameters()).device
+        # The collector calls the run uses are reads under no_grad, so the trial has to be read in the same mode.
+        # A trial that kept autograd state would measure a memory shape the run never allocates (issue #124, PR
+        # #131 review round 2).
+        no_grad = torch.no_grad()
 
         def sync():
             # A device that queues work asynchronously needs a sync at both ends of the timer, or the elapsed time
@@ -275,27 +310,33 @@ def resolve(model, tokenizer, prompts: list[str], *, requested: Any, kind: str,
         prompt_len = int(inputs["input_ids"].shape[1])
         sync()
         start = clock()
-        if kind == "generation":
-            out = model.generate(**inputs, max_new_tokens=max_new_tokens or 8, do_sample=False,
-                                 pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id)
-            count = int(out[:, prompt_len:].numel())
-            count_named_as = "tokens the trial generated"
-        else:
-            model(**inputs)
-            count = int(inputs["input_ids"].numel())
-            count_named_as = "input tokens the forward pass read; a forward-only trial generates nothing"
+        with no_grad:
+            if kind == "generation":
+                out = model.generate(**inputs, max_new_tokens=max_new_tokens or 8, do_sample=False,
+                                     pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id)
+                count = int(out[:, prompt_len:].numel())
+                count_named_as = "tokens the trial generated"
+            else:
+                model(**inputs)
+                count = int(inputs["input_ids"].numel())
+                count_named_as = "input tokens the forward pass read; a forward-only trial generates nothing"
         sync()
         elapsed = clock() - start
         return dict(trial_rate(count, elapsed), count_named_as=count_named_as,
                     batch_size_asked=size, items_the_trial_read=min(size, len(texts)),
                     device_named=str(target))
 
-    record = search(trial, kind=kind, max_new_tokens=max_new_tokens, requested=requested, limit=limit,
+    runner = trial if run_trial is None else lambda size: run_trial(sample, size)
+    record = search(runner, kind=kind, max_new_tokens=max_new_tokens, requested=requested, limit=limit,
                     warmup=warmup, sample=sample, seed=seed, named_by=named_by, cache=cache,
                     seed_named_by=seed_named_by, clear=lambda: clear_cache(device))
     record["trial_read_through"] = ("the model the run has resident, so the trial is read on the same load the "
                                     "rates are read on")
     record["side_named"] = side or "the run named no side"
+    if run_trial is not None:
+        record["trial_is_the_callers_workload"] = ("the trial ran the collector the run uses, not a plain forward "
+                                                  "call, on the sample the record names")
+    record["gradient_mode"] = "torch.no_grad(), the mode the collector calls run under"
     # A run that measured nothing read no device: the device it names is the one the flag gave, and a number the
     # run never read cannot be written as a reading (issue #124).
     record["device_named_from_load"] = (str(next(model.parameters()).device) if record.get("measured")

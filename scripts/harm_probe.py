@@ -24,6 +24,7 @@ import argparse
 import gc
 import json
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +33,7 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from ablator import batch
 from ablator import manifest as manifest_mod
 from ablator.data import load_prompt_set, split_contrast_and_eval
 from ablator.extract.controls import norm_matched_random
@@ -110,7 +112,12 @@ def main() -> None:
                              "final residual and not a layer (issue #100)")
     parser.add_argument("--direction-position", default="just_before_generation",
                         choices=list(PROBE_POSITIONS), help="the position the direction the edit used is taken at")
-    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--batch-size", default="8",
+                        help="a number, or `auto` / `0` to measure it. The probe is a forward-only read, so the "
+                             "size it uses is measured on that kind (issue #124)")
+    parser.add_argument("--batch-search-limit", type=int, default=batch.MAX_BATCH_SIZE)
+    parser.add_argument("--batch-search-warmup", type=int, default=batch.DEFAULT_WARMUP)
+    parser.add_argument("--batch-search-sample", type=int, default=batch.SEARCH_SAMPLE)
     parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--n-resamples", type=int, default=2000)
     parser.add_argument("--run-dir", default=None, help="the run dir whose refusal rate row is put next to the probe")
@@ -144,6 +151,56 @@ def main() -> None:
     items = held_harmful + held_harmless
     labels = [True] * len(held_harmful) + [False] * len(held_harmless)
 
+    # The size the probe reads at, per kind. The calibration sets are the sample the trial runs on, so the record
+    # names them as the sample it read and not as the items the probe's own row is decided on (issue #124).
+    def collector_trial(trial_sample: list[str], size: int) -> dict:
+        """The trial the search reads, on the collector's own call (issue #124, PR #131 review round 1).
+
+        A plain forward call keeps no hidden states, so it holds a different amount than the collector does.
+        Measuring the bare call would name a size the collector was never read on. The sample this closure reads is
+        the sample the record names, so the trial and the record describe the same items.
+        """
+        target = next(model.parameters()).device
+        # The collector is handed the prompts, not an already rendered text. It renders them itself, so the trial
+        # reads the same input the run reads (issue #125's rule, applied here by PR #131 review round 3).
+        # Every partition the run processes is read, not only the first one. A long prompt that comes later in the
+        # sample can fit no batch that the first partition fit, so a size measured on one partition is not a size
+        # the run ran on (PR #131 review round 4).
+        tokens = 0
+        partitions = 0
+        # The count is read outside the timed call, on the same partitions the collector processes. A count read
+        # inside the timer measures work the run does not do, and it varies with the partition size, so the rate
+        # can name a batch that is not the fastest the collector ran on (PR #131 review round 5). The CPU copy is
+        # released before the timed call so no allocation the run does not make is held (PR #131 review round 2).
+        for offset in range(0, len(trial_sample), size):
+            part = trial_sample[offset:offset + size]
+            counted = tokenizer(batch.render_once(tokenizer, part), return_tensors="pt", padding=True,
+                                padding_side="left")
+            tokens += int(counted["input_ids"].numel())
+            del counted
+            partitions += 1
+        batch.sync_device(target)
+        started = time.monotonic()
+        # One call over the whole sample, so the outputs the collector keeps across its batches stay alive across
+        # the same batches here. Calling it per partition releases them between calls, which is a different
+        # allocation lifetime from the run's (PR #131 review round 5).
+        collect_position_states(model, tokenizer, trial_sample, batch_size=size, device=args.device,
+                                positions=PROBE_POSITIONS)
+        batch.sync_device(target)
+        elapsed = time.monotonic() - started
+        return dict(batch.trial_rate(tokens, elapsed),
+                    count_named_as="input tokens the collector's batch calls read, each padded to its own partition",
+                    batch_size_asked=size, items_the_trial_read=len(trial_sample), partitions_read=partitions,
+                    device_named=str(target))
+
+    sample = list(cal_harmful) + list(cal_harmless)
+    batch_record = batch.resolve(model, tokenizer, sample, requested=args.batch_size, kind="forward_only",
+                                 limit=args.batch_search_limit, warmup=args.batch_search_warmup,
+                                 sample_n=args.batch_search_sample, seed=args.seed,
+                                 named_by="the calibration part of each pool, sampled by seed",
+                                 seed_named_by=f"the flag named {args.seed}", host=batch.host_name(),
+                                 model_name=args.model, run_trial=collector_trial)
+    args.batch_size = batch_record["used"]
     cal_h = collect_position_states(model, tokenizer, cal_harmful, batch_size=args.batch_size, device=args.device)
     cal_l = collect_position_states(model, tokenizer, cal_harmless, batch_size=args.batch_size, device=args.device)
     directions = {position: harm_direction(cal_h[position]["states"], cal_l[position]["states"], layer)
@@ -234,6 +291,10 @@ def main() -> None:
         "positions": record["positions"],
         "items_not_read": record["items_not_read"],
         "m_tests": record["m_tests"],
+        # The size the collector read on, and the reading that decided it (issue #124). A number the flag named is
+        # not a measurement this run made.
+        "generation_batch_size": args.batch_size,
+        "batch_search": batch_record,
         "refusal_rate_row": refusal_row(args.run_dir),
     }
     print(json.dumps(out, ensure_ascii=False, indent=2))
