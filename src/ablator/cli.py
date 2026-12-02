@@ -28,6 +28,7 @@ from . import __version__
 from . import batch
 from . import environment
 from . import manifest as manifest_mod
+from . import publish
 from . import reproduce as reproduce_mod
 from .config import named_measures, search_objective
 from .adapter_export import apply_adapter, pairs_for_model, write_adapter
@@ -3162,9 +3163,38 @@ def cmd_sweep(args: argparse.Namespace) -> int:
 
 
 def cmd_publish(args: argparse.Namespace) -> int:
-    print("`ablator publish` is a phase-5 item: manual upload gated on the large audit "
-          "(docs/proposal.md 7-D-2). Not implemented yet.")
-    return 1
+    """Run the three gates, then upload (issue #148, docs 7-D-2).
+
+    A gate that cannot be read is not read as failed: the record names the check as one the run could not
+    read, and nothing is uploaded. The upload is hard to take back, so the default is a private repo and a
+    public one needs the flag that names it.
+    """
+    run_dir = Path(args.run_dir)
+    manifest = manifest_mod.load(run_dir)
+    arm = (manifest.get("edit") or {}).get("arm") or getattr(args, "arm", None)
+    read = publish.gates(run_dir, manifest, arm)
+    if not read["passed"]:
+        manifest_mod.append_event(run_dir, manifest, "publish", status="refused", repo=args.repo, arm=arm,
+                                  gate=read,
+                                  reason="a gate could not be read as a pass, so nothing was uploaded")
+        print("REFUSED: " + "; ".join(f"{name}: {check['read_as']}" for name, check in read["checks"].items())
+              + " (issue #148)")
+        return 1
+
+    existing = publish.list_repo(args.repo)
+    result = publish.upload(run_dir, args.repo, public=args.public, manifest=manifest,
+                            uploader=publish.hub_uploader, existing=existing, arm=arm)
+    if result["refused"]:
+        manifest_mod.append_event(run_dir, manifest, "publish", status="refused", repo=args.repo, arm=arm,
+                                  listing_read=existing is not None, reason=result["reason"])
+        print(f"REFUSED: {result['reason']} (issue #148)")
+        return 1
+
+    manifest_mod.append_event(run_dir, manifest, "publish", status="ok", repo=args.repo, arm=arm,
+                              listing_read=existing is not None, gates=read, **result)
+    print(f"published {args.repo} ({len(result['files'])} files, {result['visibility']}, "
+          f"commit {result['commit'] or 'not named by the hub'})")
+    return 0
 
 
 # -- cross-compare: external tools under the same eval -------------------------------
@@ -3852,8 +3882,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--suite", default=None, help="the eval tier the original run named")
     p.set_defaults(fn=cmd_reproduce, config="reproduce")
 
-    p = sub.add_parser("publish", help="upload to the Hugging Face Hub (manual gate)")
+    p = sub.add_parser("publish", help="upload to the Hugging Face Hub, gated on the record (issue #148)")
     add_common(p)
+    p.add_argument("--repo", required=True, help="the HF repo id to upload to")
+    p.add_argument("--public", action="store_true",
+                   help="publish as a public repo. Without the flag the repo stays private, because an upload "
+                        "is hard to take back (issue #148)")
+    p.add_argument("--arm", default=None,
+                   help="the arm the gates are read for. A run dir with more than one edit call has one `edit` "
+                        "block, so the card and the gate read the last call without this name (issue #20)")
     p.set_defaults(fn=cmd_publish, config="publish")
 
     return parser
