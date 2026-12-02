@@ -360,3 +360,20 @@ def test_the_fused_path_writes_the_numbers_the_module_path_writes():
     per_row = [sum(module_stats["mlp"][n]["removed_energy_by_row"][j] for n in module_names)
                for j in range(len(fused_stats["by_row"]["mlp"]))]
     assert fused_stats["by_row"]["mlp"] == [pytest.approx(v, abs=1e-5) for v in per_row]
+
+
+def test_a_write_that_could_not_read_the_expert_axis_is_not_read_as_the_recorded_edit():
+    """The edit left a parameter whose shape named no expert axis, so an artifact written without it is not the
+    edit the record describes for that parameter. A write that read the axis is read as the edit (issue #132,
+    PR #167 review round 5)."""
+    from ablator import cli
+
+    base = {"model": "test/fixture-base", "resolved_revision": "abc"}
+    loaded = {"model": "test/fixture-base", "resolved_revision": "abc"}
+    undecidable = {"layers.0.mlp.experts.down_proj": "no dim matches the expert count the record put"}
+    assert cli.reproduced_recorded_edit(base, {}, 1, loaded, [], path="export",
+                                        fused_not_written=undecidable) is False
+    assert cli.reproduced_recorded_edit(base, {}, 1, loaded, [], path="reconstruction",
+                                        fused_not_written=undecidable) is False
+    assert cli.reproduced_recorded_edit(base, {}, 1, loaded, [], path="export",
+                                        fused_not_written={}) is True

@@ -1503,21 +1503,28 @@ def cmd_eval(args: argparse.Namespace) -> int:
             # The reconstruction is the edit's weights only when it applied what the edit applied — the rank the
             # record names, or the stages it names — from the base the record it is attributed to was made from
             # (issue #70, PR #95 review rounds 16, 18 and 20).
+            # The reconstruction applies the edit on the tensors the scope reaches. A fused parameter whose
+            # shape names no expert axis is left unchanged, so the weights this call measured are not the edit
+            # the record describes for that parameter (issue #132, PR #167 review round 5).
+            modules_e = find_edit_modules(edited_model, edit_cfg.get("moe_experts", "shared"))
+            fused_not_read_e = {e["parameter"]: e["named"]["read_as"] for e in modules_e["fused"]
+                                if e["axis"] is None}
             reconstructed = reproduced_recorded_edit(edit_cfg, manifest.get("provenance", {}),
                                                      direction.shape[0] if direction.dim() == 2 else 1,
-                                                     loaded, manifest.get("events", []), path="reconstruction")
+                                                     loaded, manifest.get("events", []), path="reconstruction",
+                                                     fused_not_written=fused_not_read_e)
             stages = edit_cfg.get("taxonomy_stages")
             if stages:
                 # Two-stage removal (案B): apply each stage's role rows in order.
                 for st in stages:
                     seg = direction[st["rows"][0]: st["rows"][1]]
                     _afe(edited_model, seg, st["alpha_attn"], st["alpha_mlp"], kernel,
-                         find_edit_modules(edited_model, edit_cfg.get("moe_experts", "shared")), norm_mode=edit_cfg.get("norm_mode", "none"))
+                         modules_e, norm_mode=edit_cfg.get("norm_mode", "none"))
             else:
                 if direction.dim() == 2:
                     direction = direction[: edit_cfg.get("rank", direction.shape[0])]
                 _afe(edited_model, direction, edit_cfg["alpha_attn"], edit_cfg["alpha_mlp"], kernel,
-                     find_edit_modules(edited_model, edit_cfg.get("moe_experts", "shared")), norm_mode=edit_cfg.get("norm_mode", "none"))
+                     modules_e, norm_mode=edit_cfg.get("norm_mode", "none"))
             del tokenizer_e
     else:
         base_model = edited_model = tokenizer = None
@@ -2272,6 +2279,11 @@ def reproduced_recorded_edit(edit_cfg: dict, provenance: dict, stored_rows: int,
     """
     if not same_base_as_recorded(loaded, edit_cfg, provenance):
         return False
+    # A fused parameter that the shape could not name was not edited, and the pair form cannot hold one tensor
+    # per expert. Either way the write carries fewer targets than the scope the record named, so it is not read
+    # as the edit the record describes (issue #132, PR #167 review round 5).
+    if fused_not_written:
+        return False
     edit_index = max((n for n, event in enumerate(events) if event.get("event") == "edit"), default=None)
     if edit_index is not None and any(n > edit_index and event.get("event") == "extract"
                                       for n, event in enumerate(events)):
@@ -2283,11 +2295,6 @@ def reproduced_recorded_edit(edit_cfg: dict, provenance: dict, stored_rows: int,
         # The reconstruction and the adapter export take the rows and the alphas from the record, so the set they
         # touch is what the edit chose. The choice's energy rows belong to the stage that measured them, so they
         # cannot be read as the whole set either path applies.
-        # An adapter that left out the fused parameters the run edited is not the edit the record describes: the
-        # pair form cannot hold one tensor per expert, so the write carries fewer targets than the scope reached
-        # (issue #132, PR #167 review round 1).
-        if path == "adapter" and fused_not_written:
-            return False
         if stages:
             return True
         applied = list(range(min(edit_cfg.get("rank") or stored_rows, stored_rows)))
@@ -2463,8 +2470,13 @@ def cmd_export(args: argparse.Namespace) -> int:
         edit_cfg = manifest.get("edit", {})
         num_layers = model.config.num_hidden_layers
         kernel = torch.tensor(kernel_weights(num_layers, edit_cfg.get("kernel", {})), dtype=torch.float32)
+        modules = find_edit_modules(model, edit_cfg.get("moe_experts", "shared"))
+        # A fused parameter the shape could not name is not edited by this path, so the artifact does not carry
+        # the edit the record describes for it. The record names those parameters before the write (issue #132,
+        # PR #167 review round 5).
+        fused_not_read = {e["parameter"]: e["named"]["read_as"] for e in modules["fused"] if e["axis"] is None}
         _afe(model, direction, edit_cfg["alpha_attn"], edit_cfg["alpha_mlp"], kernel,
-             find_edit_modules(model, edit_cfg.get("moe_experts", "shared")), norm_mode=edit_cfg.get("norm_mode", "none"))
+             modules, norm_mode=edit_cfg.get("norm_mode", "none"))
         # The export applies the whole stored direction in one pass, so it does not reproduce an edit that ran on
         # a narrower rank or on a slice of the basis. An artifact written that way is not the weights the report's
         # edit describes (issue #70, PR #95 review round 4).
@@ -2472,7 +2484,7 @@ def cmd_export(args: argparse.Namespace) -> int:
         # rows, so a rank-one edit is reproduced by applying it (issue #70, PR #95 review round 5).
         stored_rows = direction.shape[0] if direction.dim() == 2 else 1
         reproduced = reproduced_recorded_edit(edit_cfg, provenance, stored_rows, loaded,
-                                              manifest.get("events", []))
+                                              manifest.get("events", []), fused_not_written=fused_not_read)
         # The export reconstructs the edit block, so the artifact's producer is the arm that block records, not
         # the label this command was given (issue #70, PR #95 review round 7). The event names the base this call
         # loaded, so a later evaluation reads the artifact against this call's base instead of the block a later
