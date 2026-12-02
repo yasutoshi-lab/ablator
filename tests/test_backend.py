@@ -550,4 +550,6 @@ def test_the_trial_entry_point_is_the_one_an_installed_run_can_launch(tmp_path, 
     assert record["held_bytes"] == 8 * GIB
     assert record["free_before_child_bytes"] == 48 * GIB and record["free_after_exit_bytes"] == 47 * GIB
     assert record["put_back_bytes"] == 47 * GIB - 48 * GIB
-    assert "-I" in seen["cmd"]
+    # Isolated mode hides the environment's own package locations, so the trial is not run with it: the prompts
+    # file is one the parent wrote, and the model the trial loads has to be found in the run's environment.
+    assert "-I" not in seen["cmd"] and str(backend.TRIAL_SCRIPT) in seen["cmd"]

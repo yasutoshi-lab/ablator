@@ -292,7 +292,9 @@ def run_trial_child(model: str, settings: dict[str, Any], prompts: list[str], bu
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as handle:
         json.dump(list(prompts), handle)
         prompts_file = handle.name
-    cmd = [sys.executable, "-I", str(TRIAL_SCRIPT), "--model", str(model),
+    # `-I` is not used for the trial: the prompts file is one the parent wrote, and isolated mode hides the
+    # environment's own package locations, so a trial could not load the model the run was measuring.
+    cmd = [sys.executable, str(TRIAL_SCRIPT), "--model", str(model),
            "--settings-json", json.dumps(settings, ensure_ascii=False),
            "--prompts-file", prompts_file, "--budget", str(budget), "--warmup", str(warmup)]
     if device_index is not None:
