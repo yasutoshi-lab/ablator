@@ -112,8 +112,10 @@ def lora_pair(W: torch.Tensor, segments: list[dict], gamma: torch.Tensor | None,
     delta = b_side @ a_side
 
     stored = PRECISION.get(str(W.dtype).split(".")[-1], 1e-6)
-    error = float((current - (W + delta)).abs().max())
-    exact = error <= stored * max(1.0, float(W.abs().max()))
+    # The weight arrives as a registered Parameter, so the read has to detach before it becomes a number: a
+    # reduction on a tensor that still carries grad is not the value the record names (issue #132).
+    error = float((current - (W + delta)).abs().max().detach())
+    exact = error <= stored * max(1.0, float(W.abs().max().detach()))
 
     out: dict[str, Any] = {"module_dtype": str(W.dtype), "rank": len(a_rows), "exact": exact,
                             "error": round(error, 8), "error_read_at": f"the storage precision ({stored})",
@@ -147,14 +149,16 @@ def pairs_for_model(model, segments: list[dict], modules: dict[str, list[str]], 
     """The pair for each module the edit reaches, on the rows and strengths this run chose (issue #149).
 
     A module the edit does not reach is not written. Routed experts stay out, as the shard path leaves them
-    (issue #151): a pair for a module the run did not edit would be read as an edit on that module. The rows are
+    (issue #151): a pair for a module the run did not edit would be read as an edit on that module. A fused
+    expert parameter is not a module, and a LoRA pair is one tensor per target, so the adapter path cannot write
+    one pair per expert for it; the record names those parameters as not exported (issue #132). The rows are
     the ones the record names — the rank the search chose, or the rows each stage ran on — not the whole stored
     basis, so an adapter for a capped run is not read as an edit that used the rows past the cap.
     """
     gammas = resolve_gammas(model, modules)
     pairs = {}
-    for kind, names in modules.items():
-        for name in names:
+    for kind in ("attn", "mlp"):
+        for name in modules[kind]:
             W = edit_tensor(model, name)
             if W is None:
                 continue
@@ -169,6 +173,30 @@ def pairs_for_model(model, segments: list[dict], modules: dict[str, list[str]], 
                 continue
             pairs[name] = lora_pair(W, segs, (gammas.get(kind) or {}).get(layer), norm_mode)
     return pairs
+
+
+def fused_omitted(model, segments: list[dict], modules: dict, kernel) -> dict[str, str]:
+    """The fused parameters the scope reached but the pair form cannot hold (issue #132, PR #167 review round 1).
+
+    A pair is one tensor per target, so a parameter that holds several experts' projections has no pair to write.
+    Naming them is not writing them: the record has to say the adapter lacks them, and a caller cannot read the
+    write as a reproduction of an edit that acted on those experts. A parameter the alphas did not reach is not
+    an omission — nothing was edited there, so the adapter is read as the whole edit for that layer. A parameter
+    whose shape did not name the expert axis is not an omission either: the edit itself left it unchanged, so the
+    adapter that writes nothing there reproduces what the run did (issue #132, PR #167 review round 2).
+    """
+    omitted = {}
+    for entry in (modules.get("fused") or []):
+        name = entry["parameter"]
+        if entry["axis"] is None:
+            continue
+        layer = layer_index(name)
+        strengths = [float(seg["alpha_mlp"]) * float(kernel[layer]) for seg in segments]
+        if all(s == 0.0 for s in strengths):
+            continue
+        omitted[name] = ("the pair form holds one tensor per target, so a fused parameter has no pair. The write "
+                         "does not carry the edit this run applied to its experts")
+    return omitted
 
 
 def write_adapter(pairs: dict[str, dict[str, Any]], out: Path, base: dict, config: dict) -> dict:

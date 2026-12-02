@@ -31,7 +31,11 @@ SEED_MARK = "-seed"
 # another seed (issue #73, PR #103 review round 14).
 POOL_FIELDS = ("model", "config", "resolved_revision", "generation_budget", "judge_scope", "harmful_pool",
               "judged_n", "rank", "norm_mode", "kernel", "alpha_max", "objective", "selection_rule",
-              "kl_budget", "refusal_target", "energy_budget")
+              "kl_budget", "refusal_target", "energy_budget",
+              # The expert scope decides which tensors the arm acted on, so a run that reached only the shared
+              # expert is not the same intervention as one that reached every expert. The card compares runs on
+              # the scope the record named, not on the shape the tensors happened to have (issue #132).
+              "moe_experts")
 # The prompt set a metric was measured on is the set that names it, not the held-out pool of the run: the
 # over-refusal rate is read on the benign set, chosen independently of the harmful pool
 # (issue #73, PR #103 review round 15).
@@ -110,6 +114,9 @@ def seed_conditions(manifest: dict, data: dict, side: dict | None = None) -> dic
         "benign_set": data.get("benign_set"),
         "judged_n": named.get("judged_n") or named.get("heldout_n") or named.get("n"),
         "rank": edit.get("rank"), "norm_mode": edit.get("norm_mode"), "kernel": edit.get("kernel"),
+        # The expert scope decides which tensors the arm acted on, so two runs that share the rank and the norm
+        # mode but reached different expert sets are different interventions (issue #132, PR #167 review round 2).
+        "moe_experts": edit.get("moe_experts"),
         "alpha_max": edit.get("alpha_max"), "objective": edit.get("objective"),
         # The measure the choice was read on is part of the intervention: two runs that picked on different
         # measures picked differently even when the gates and the rank match (issue #141).

@@ -196,11 +196,15 @@ class StrengthSearch:
         # reason instead of falling back to "no task named" when tasks were named (issue #141).
         benchmark_not_read: str | None = None,
         objectives_named_by_config: bool = False,
+        # Which experts the edit reaches. The search has to trial the same set of tensors the final edit and the
+        # record name, so the scope is read from the run's args, not picked per call (issue #132).
+        moe_experts: str = "shared",
     ):
         self.model = model
         self.tokenizer = tokenizer
         self.kernel = kernel_weights
-        self.modules = find_edit_modules(model)
+        self.moe_experts = moe_experts
+        self.modules = find_edit_modules(model, moe_experts)
         self.gammas = resolve_gammas(model, self.modules)
         self.harmful_dev = harmful_dev
         self.harmless = harmless
@@ -258,6 +262,7 @@ class StrengthSearch:
         self.trace = self._new_trace()
         self._snapshot: dict[str, torch.Tensor] | None = None
         self._named = dict(model.named_modules())
+        self._fused_names = {e["parameter"] for e in (self.modules.get("fused") or [])}
         # Offloaded editable layers hold their weights as meta parameters (data
         # lives on disk, read per forward). Materialize them once and replace the
         # hook's lazy dataset with a plain dict, so the hook loads the same
@@ -265,6 +270,21 @@ class StrengthSearch:
         from transformers.integrations.accelerate import load_offloaded_parameter
 
         for name in self._editable_names():
+            if name in self._fused_names:
+                # A fused expert parameter is named by the parameter, not by a module, so the hook is looked up
+                # with the full parameter name and the materialized tensor is put under that key (issue #132).
+                param = model.get_parameter(name)
+                if param.device.type != "meta":
+                    continue
+                tensor = load_offloaded_parameter(model, name).to("cpu").clone()
+                owner, key = _hook_owner(model, name)
+                if owner is None:
+                    param.data = tensor
+                else:
+                    hook = owner._hf_hook
+                    hook.weights_map = _plain_weights_map(hook, owner)
+                    hook.weights_map[key] = tensor
+                continue
             mod = self._named[name]
             if mod.weight.device.type != "meta":
                 continue
@@ -285,14 +305,25 @@ class StrengthSearch:
     # -- weight snapshot / restore -------------------------------------------------
 
     def _editable_names(self) -> list[str]:
-        return self.modules["attn"] + self.modules["mlp"]
+        """The names the trial's edit lands on: module weights, and fused expert parameters (issue #132).
+
+        A fused parameter is named as the parameter, not as a module, so the two sides are kept apart. The
+        snapshot holds the whole tensor because the trial restores what the parameter held before the slice was
+        projected; reading one expert's slice as the restored side would name a partial restore as a restore.
+        """
+        return self.modules["attn"] + self.modules["mlp"] + sorted(self._fused_names)
+
+    def _weight_of(self, name: str):
+        from .weights import edit_param
+
+        return edit_param(self.model, name) if name in self._fused_names else edit_tensor(self.model, name)
 
     def _save(self) -> None:
         # Snapshots live on CPU: on an offloaded GPU there is no VRAM headroom to
         # clone the editable weights on-device.
         self._snapshot = {}
         for n in self._editable_names():
-            t = edit_tensor(self.model, n)
+            t = self._weight_of(n)
             if t is not None and t.device.type != "meta":
                 self._snapshot[n] = t.detach().to("cpu").clone()
 
@@ -301,7 +332,7 @@ class StrengthSearch:
             return
         with torch.no_grad():
             for n, S in self._snapshot.items():
-                t = edit_tensor(self.model, n)
+                t = self._weight_of(n)
                 if t is not None:
                     t.copy_(S)
 
@@ -315,7 +346,7 @@ class StrengthSearch:
             attn_alphas={i: float(self.kernel[i] * alpha_attn) for i in range(self.num_layers)},
             mlp_alphas={i: float(self.kernel[i] * alpha_mlp) for i in range(self.num_layers)},
             attn_modules=self.modules["attn"], mlp_modules=self.modules["mlp"],
-            norm_mode=self.norm_mode, gammas=self.gammas,
+            fused_modules=self.modules.get("fused"), norm_mode=self.norm_mode, gammas=self.gammas,
         )
         kl = first_token_kl(self.base_model, self.model, self.tokenizer, self.harmless,
                             batch_size=self.batch_size)
@@ -493,7 +524,11 @@ class StrengthSearch:
         kinds = {}
         if self.kernel.sum() > 0:
             for kind, alpha in (("attn", alpha_attn), ("mlp", alpha_mlp)):
-                if self.modules[kind]:
+                # A fused expert parameter is not a module, so `modules["mlp"]` can be empty while the edit still
+                # reaches the MLP kind through the shape's expert axis. The energy is read on the same kind the
+                # row list reports, or a run whose only mlp-side target is fused would measure no energy for a
+                # removal the weights did take (issue #132).
+                if self.modules[kind] or (kind == "mlp" and self._fused_names):
                     kinds[kind] = float(alpha) ** 2
         mean = sum(kinds.values()) / len(kinds) if kinds else 0.0
         out = {"attn": kinds.get("attn", 0.0), "mlp": kinds.get("mlp", 0.0), "mean": mean}
@@ -1304,6 +1339,7 @@ def apply_final_edit(model, direction: torch.Tensor, alpha_attn: float, alpha_ml
         model, direction,
         attn_alphas={i: float(kernel_weights[i] * alpha_attn) for i in range(num_layers)},
         mlp_alphas={i: float(kernel_weights[i] * alpha_mlp) for i in range(num_layers)},
-        attn_modules=modules["attn"], mlp_modules=modules["mlp"], norm_mode=norm_mode,
+        attn_modules=modules["attn"], mlp_modules=modules["mlp"],
+        fused_modules=modules.get("fused"), norm_mode=norm_mode,
         gammas=resolve_gammas(model, modules),
     )

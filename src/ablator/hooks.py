@@ -9,6 +9,11 @@ so hooks are attached to the same submodules the weight edit targets
 (o_proj / down_proj of the given decoder layers), and the hook version and the
 weight version produce identical outputs for the same per-layer alphas (a test
 item in docs/proposal.md 2).
+
+The equivalence holds for modules. A fused expert parameter is one tensor holding several experts, and the
+module that reads it returns the router-weighted sum of the experts' outputs, so a hook there projects the sum
+instead of one expert's slice: the hook names that case as not read rather than claiming the same intervention
+(issue #132).
 """
 
 from __future__ import annotations
@@ -26,7 +31,7 @@ class AblationHook:
 
     def __init__(self, model, layer_indices: list[int], direction: torch.Tensor, alphas: dict[int, float],
                  gammas: dict[str, dict[int, torch.Tensor | None]] | None = None,
-                 normalize: bool = True):
+                 normalize: bool = True, moe_experts: str = "shared"):
         """`normalize` is the projection path the weight edit takes: the row is used as a unit direction.
 
         A control that holds the size of the vector constant has to be injected without renormalizing, or the
@@ -40,6 +45,8 @@ class AblationHook:
         self.alphas = alphas
         self.gammas = gammas or {}
         self.normalize = normalize
+        self.moe_experts = moe_experts
+        self.fused_not_read: list[dict] = []
         self._handles: list[torch.nn.modules.module.RemovableHandle] = []
         self._modules: dict[str, torch.nn.Module] = {}
 
@@ -51,21 +58,37 @@ class AblationHook:
         intervention: a hybrid model's linear-attention blocks are edited through `out_proj`, and a MoE model's
         routed experts are left untouched by the edit. Selecting only `o_proj` and every `down_proj` covers a
         different set of modules from the edit whose direction is being claimed.
+
+        A fused expert parameter is not a module: it holds several experts' projections in one tensor, and the
+        module that reads it sums the experts' outputs weighted by the router before returning them. Projecting
+        that sum is not the same intervention as projecting one expert's slice, so the hook cannot reproduce the
+        weight edit for a fused parameter. It names the parameter as not read through the hook instead of
+        hooking the summed module (issue #132). A model that keeps one Linear per expert is read through that
+        module, because the projection there is the expert's own.
         """
         from .edit.weights import ATTENTION_SUFFIXES, MLP_SUFFIXES, find_edit_modules
 
         wanted = {f"layers.{i}." for i in self.layer_indices}
         modules = dict(self.model.named_modules())
-        editable = find_edit_modules(self.model)
+        editable = find_edit_modules(self.model, self.moe_experts)
         found: dict[str, torch.nn.Module] = {}
-        for kind, names in editable.items():
-            for name in names:
+        for kind in ("attn", "mlp"):
+            for name in editable[kind]:
                 if any(w in name for w in wanted):
                     found[name] = modules[name]
+        self.fused_not_read = [{"parameter": e["parameter"],
+                                "read_as": "the module that reads this parameter sums the experts, so projecting "
+                                           "its output projects the sum and not this expert's slice"}
+                               for e in editable["fused"] if any(w in e["parameter"] for w in wanted)]
+        if self.fused_not_read:
+            raise AttributeError(
+                f"The hook cannot reproduce the weight edit for the fused expert parameters it was asked to read "
+                f"({sorted(e['parameter'] for e in self.fused_not_read)}) on {type(self.model).__name__}"
+            )
         if not found:
             raise AttributeError(
-                f"No editable modules ({ATTENTION_SUFFIXES} or {MLP_SUFFIXES}, routed experts excluded) "
-                f"found for layers {self.layer_indices} on {type(self.model).__name__}"
+                f"No editable modules ({ATTENTION_SUFFIXES} or {MLP_SUFFIXES}) reached by scope "
+                f"{self.moe_experts!r} found for layers {self.layer_indices} on {type(self.model).__name__}"
             )
         return found
 
@@ -143,6 +166,9 @@ def single_layer_ablation_generate(
     max_new_tokens: int = 32,
     normalize: bool = True,
     gammas: dict[str, dict[int, torch.Tensor | None]] | None = None,
+    # The scope the run named for the weight edit. A generation read through a hook that reaches a different set
+    # of modules is not the arm the direction was decided on (issue #132).
+    moe_experts: str = "shared",
 ) -> list[str]:
     """Generate with a single-layer ablation (used by layer selection, extract/select.py).
 
@@ -151,7 +177,7 @@ def single_layer_ablation_generate(
     direction is being measured (issue #66, PR #76 review round 69).
     """
     hook = AblationHook(model, [layer], direction, {layer: alpha}, gammas=gammas,
-                        normalize=normalize).attach()
+                        normalize=normalize, moe_experts=moe_experts).attach()
     try:
         device = next(model.parameters()).device
         texts = prompts
