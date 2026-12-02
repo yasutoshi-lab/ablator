@@ -101,9 +101,33 @@ def test_a_shard_file_larger_than_the_per_device_budget_is_not_read_as_an_enforc
     artifact.mkdir()
     (artifact / "model-00001-of-00002.safetensors").write_bytes(b"x" * 4096)
     (artifact / "model-00002-of-00002.safetensors").write_bytes(b"y" * 9000)
+    # The loader selects the files the index names, so the record names the index as the source of the selection
+    # (issue #154, PR #156 review round 5).
+    (artifact / "model.safetensors.index.json").write_text(json.dumps(
+        {"metadata": {"total_size": 13096}, "weight_map": {"a": "model-00001-of-00002.safetensors",
+                                                           "b": "model-00002-of-00002.safetensors"}}),
+        encoding="utf-8")
     shard = provenance.largest_shard_file(artifact)
     assert shard["file"] == "model-00002-of-00002.safetensors" and shard["size_bytes"] == 9000
-    assert shard["read_from"] == "the file sizes on the dir the run named"
+    assert "selected by the index the run read (model.safetensors.index.json)" in shard["read_from"]
+
+    # A pytorch checkpoint is a format the loader supports, so its files are read too.
+    pytorch = tmp_path / "pytorch"
+    pytorch.mkdir()
+    (pytorch / "pytorch_model-00001-of-00002.bin").write_bytes(b"z" * 15000)
+    (pytorch / "pytorch_model-00002-of-00002.bin").write_bytes(b"w" * 8000)
+    (pytorch / "pytorch_model.bin.index.json").write_text(json.dumps(
+        {"weight_map": {"a": "pytorch_model-00001-of-00002.bin", "b": "pytorch_model-00002-of-00002.bin"}}),
+        encoding="utf-8")
+    read = provenance.largest_shard_file(pytorch)
+    assert read["file"] == "pytorch_model-00001-of-00002.bin" and read["size_bytes"] == 15000
+    assert "pytorch_model.bin.index.json" in read["read_from"]
+
+    # Without an index, a file in the dir that the loader does not resolve to is not a shard the run read.
+    stray = tmp_path / "stray"
+    stray.mkdir()
+    (stray / "adapter.safetensors").write_bytes(b"q" * 40000)
+    assert provenance.largest_shard_file(stray) is None
     assert "the device map assigns modules, not files" in shard["is_not_the_unit_the_device_map_moves"]
 
     parts = {"named_by": "the environment (ABULATOR_MAX_MEMORY)",
@@ -145,6 +169,8 @@ def test_a_shard_file_larger_than_the_per_device_budget_is_not_read_as_an_enforc
     entry = tmp_path / "hub" / "models--org--model" / "snapshots" / "deadbeef"
     entry.mkdir(parents=True)
     (entry / "model-00001-of-00002.safetensors").write_bytes(b"z" * 15000)
+    (entry / "model.safetensors.index.json").write_text(json.dumps(
+        {"weight_map": {"a": "model-00001-of-00002.safetensors"}}), encoding="utf-8")
     seen_rev = []
     monkeypatch.setattr(huggingface_hub, "snapshot_download",
                         lambda repo, revision=None, **kw: (seen_rev.append(revision), entry)[1])

@@ -188,18 +188,31 @@ def largest_shard_file(source: Any, revision: str | None = None) -> dict[str, An
     path, read_from = shard_source_dir(source, revision)
     if path is None:
         return None
-    index = path / "model.safetensors.index.json"
-    if index.is_file():
-        weight_map = json.loads(index.read_text(encoding="utf-8")).get("weight_map") or {}
-        files = [path / n for n in sorted(set(weight_map.values()))]
-    else:
-        files = sorted(path.glob("*.safetensors"))
-    sizes = [(f.name, f.stat().st_size) for f in files if f.is_file()]
+    # The files are the ones the loader selected. An index names them; without an index the loader reads the single
+    # weight file it resolves to, and a wildcard over the dir can pick a file the load never read (issue #154, PR
+    # #156 review round 5). Both checkpoint formats the loader supports are read: safetensors and pytorch.
+    selected, selected_from = [], ""
+    for name in ("model.safetensors.index.json", "pytorch_model.bin.index.json"):
+        index = path / name
+        if index.is_file():
+            weight_map = json.loads(index.read_text(encoding="utf-8")).get("weight_map") or {}
+            selected = [path / n for n in sorted(set(weight_map.values()))]
+            selected_from = f"the index the run read ({name})"
+            break
+    if not selected:
+        for name in ("model.safetensors", "pytorch_model.bin"):
+            if (path / name).is_file():
+                selected = [path / name]
+                selected_from = f"the single weight file the loader resolves to when no index is there ({name})"
+                break
+    if not selected:
+        return None
+    sizes = [(f.name, f.stat().st_size) for f in selected if f.is_file()]
     if not sizes:
         return None
     name, size = max(sizes, key=lambda row: row[1])
     return {"file": name, "size_bytes": int(size), "files_read": len(sizes),
-            "read_from": f"the file sizes on {read_from}",
+            "read_from": f"the file sizes on {read_from}, selected by {selected_from}",
             "is_not_the_unit_the_device_map_moves": ("a shard file can carry tensors for several modules, and the "
                                                      "device map assigns modules, not files (issue #154, PR #156 "
                                                      "review round 2)")}
