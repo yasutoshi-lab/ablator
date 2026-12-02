@@ -1,7 +1,8 @@
 """Shared fixtures: a tiny random Llama model (CPU, offline) for E2E tests.
 
-Golden tests run on a locally created tiny model so the suite needs no
-network and finishes in minutes (docs/proposal.md 7-C-1).
+Golden tests run on a locally created tiny model so the suite needs no network. Each xdist worker builds its own
+copy, because a session-scoped fixture is not shared across processes, so the worker count and the load time are
+what decide whether the suite stays inside the one-minute rule (docs/proposal.md 7-C-1, issue #94).
 """
 
 from __future__ import annotations

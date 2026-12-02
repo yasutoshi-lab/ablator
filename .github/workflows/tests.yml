@@ -1,0 +1,50 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v3
+        with:
+          enable-cache: true
+
+      # The suite needs the dev extra (pytest, pytest-xdist) and the report extra (the tests that assert plots).
+      - name: install the extras the suite needs
+        run: uv sync --extra dev --extra report
+
+      # The one-minute rule is read on the suite as a whole, so the job names the worker count it ran with and the cores it
+      # ran on. When the default count exceeds the runner's cores, the measured wall time is what the rule is decided
+      # on, not the number in the config (issue #94).
+      - name: Run the suite inside the one-minute rule
+        run: |
+          python - <<'PY'
+          import os
+          import tomllib
+          from pathlib import Path
+
+          addopts = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          addopts = addopts["tool"]["pytest"]["ini_options"]["addopts"]
+          print(f"worker count read from pyproject addopts: {addopts}; cores on this runner: {os.cpu_count()}")
+          PY
+
+          start=$(date +%s)
+          status=0
+          uv run --no-sync python -m pytest tests -q || status=$?
+          elapsed=$(( $(date +%s) - start ))
+          echo "the suite took ${elapsed} s against the 60 s rule (docs/proposal.md 7-C-1, issue #94)"
+          if [ "${status}" -ne 0 ]; then
+            exit "${status}"
+          fi
+          if [ "${elapsed}" -gt 60 ]; then
+            echo "the suite passed but went past the 60 s rule, so the worker count or the model load time needs a decision"
+            exit 1
+          fi

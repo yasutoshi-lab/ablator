@@ -1,0 +1,71 @@
+"""The CI gate for the 1 分 rule (issue #94).
+
+The rule is read on the suite as a whole, so what CI decides is the wall time the documented entry point takes under
+the parallel default read from pytest's config. A job that runs only the fast tests, or that carries its own worker
+count, decides the rule on a different run than the one a developer follows (docs/proposal.md 7-C-1).
+
+The workflow is read as text: what is checked is that CI follows the documented entry point, not that GitHub ran it.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+import tomllib
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW = PROJECT_ROOT / ".github" / "workflows" / "tests.yml"
+RULE_SECONDS = 60
+
+
+def _text() -> str:
+    return WORKFLOW.read_text(encoding="utf-8")
+
+
+def test_ci_runs_the_documented_entry_point_without_its_own_worker_count():
+    text = _text()
+    assert "python -m pytest tests -q" in text
+    # A count written into the job makes CI the place that decides the default, and a run that follows the docs then
+    # measures under a different count than the job that enforces the rule (issue #94).
+    assert not re.search(r"pytest[^\n]*-n[ ]+\d", text), "the job carries a worker count of its own"
+
+
+def test_ci_gates_the_suite_as_a_whole_and_keeps_the_two_decisions_apart():
+    text = _text()
+    assert str(RULE_SECONDS) in text
+    # The suite's own result and the timing are separate decisions: a run that failed for a real reason is not read
+    # as a rule breach, and a run that passed past the rule is (issue #94, issue #50).
+    assert re.search(r"\|\|\s*status=\$\?", text), "the pytest exit code is not kept apart from the timing"
+    assert re.search(r"if \[ \"\$\{status\}\" -ne 0 \]", text)
+    assert re.search(r"if \[ \"\$\{elapsed\}\" -gt 60 \]", text)
+
+
+def test_ci_names_what_decided_the_run_it_measured():
+    text = _text()
+    # The gate reads the count from pyproject rather than assuming it, and names the cores the workers ran on, so a
+    # run that went past the rule shows whether the count or the load time decided it (issue #94).
+    assert "worker count read from pyproject addopts" in text
+    assert "cores on this runner" in text
+
+
+def test_ci_installs_the_extras_the_suite_needs():
+    text = _text()
+    assert "--extra dev" in text and "--extra report" in text
+    addopts = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert "-n" in addopts["tool"]["pytest"]["ini_options"]["addopts"]
+
+
+def test_the_fixture_names_the_rule_the_workers_run_under():
+    # The fixture is where the suite's time is spent, so the doc has to say what decides it: each worker builds its
+    # own model, and a shared session fixture is not shared across processes (issue #94).
+    conftest = (PROJECT_ROOT / "tests" / "conftest.py").read_text(encoding="utf-8")
+    assert "one-minute rule" in conftest and "worker" in conftest
+
+
+def test_the_gate_and_the_docs_name_the_same_rule():
+    docs = (PROJECT_ROOT / "docs" / "development-workflow.md").read_text(encoding="utf-8")
+    # A developer reads the rule from the docs, so the number the job decides on has to be the number the docs name.
+    # A gate that reads a different threshold decides a rule the docs never wrote (issue #94).
+    assert str(RULE_SECONDS) in docs
+    assert "CI の test job" in docs
