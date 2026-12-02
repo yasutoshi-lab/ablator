@@ -50,7 +50,10 @@ def section_producer(events: list[dict], section: str) -> dict | None:
     gate names that instead of accepting a measurement from another arm.
     """
     for event in reversed(events):
-        if section not in ((event.get("details") or {}).get("resumed_sections") or []):
+        # A call that did not run the section at all — a run with no held-out prompts does not activate the
+        # harmfulness section — cannot be read as its producer, so the event has to name the section as one it
+        # computed (issue #47, #119, PR #166 review round 5).
+        if section in ((event.get("details") or {}).get("sections") or []):
             return event
     return None
 
@@ -175,7 +178,11 @@ def eval_decision(run_dir: Path, manifest: dict, arm: str | None = None) -> dict
     holds = all(s.get("read_as", "").startswith(("the pass holds", "the value the record put is under"))
                 for s in in_gate)
     attributed = all(s.get("attributed_to", {}).get("matched") for s in in_gate)
-    passed = bool(in_gate) and not missing and holds and attributed
+    # A section whose metric the record put as null cannot be turned into a decision, so the gate names the
+    # summary as a check it could not read rather than as a decision that failed (PR #166 review round 5).
+    unreadable = sorted(name for name, sec in sections.items()
+                        if sec.get("in_the_gate") and "no number the gate can read" in sec.get("read_as", ""))
+    passed = bool(in_gate) and not missing and not unreadable and holds and attributed
     return {"read_as": ("every criterion the run named has a section that the gate read as holding" if passed
                         else "a criterion did not"),
             "criteria_named": dict(crit), "criteria_with_no_section_written": missing,
@@ -184,7 +191,8 @@ def eval_decision(run_dir: Path, manifest: dict, arm: str | None = None) -> dict
                                       if attributed else "a section on disk was written by another arm, or no event "
                                                          "wrote it")},
             "sections": sections, "passed": passed,
-            "could_not_read": bool(missing) or not in_gate or not attributed}
+            "could_not_read": bool(missing) or not in_gate or not attributed or bool(unreadable),
+            "sections_that_could_not_be_read": unreadable}
 
 
 def large_audit(run_dir: Path, manifest: dict) -> dict[str, Any]:

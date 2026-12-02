@@ -32,10 +32,13 @@ def manifest(edit: dict | None = None, events: list[dict] | None = None, license
     return m
 
 
-def event(arm: str | None = None, time: str = "t1") -> dict:
-    """The eval call that wrote the record on disk. The gate attributes the record to this event, so a test that
-    expects a pass has to give the gate a producer (issue #119, PR #166 review round 3)."""
-    return {"event": "eval", "status": "ok", "time": time, "details": {"arm": arm}}
+def event(arm: str | None = None, time: str = "t1", sections: tuple[str, ...] = ("refusal",),
+          resumed: tuple[str, ...] = ()) -> dict:
+    """The eval call that wrote the record on disk. The gate attributes a section to the event that computed it,
+    so a test that expects a pass has to give the gate a producer that names the section (issue #119, #47,
+    PR #166 review rounds 3 and 5)."""
+    return {"event": "eval", "status": "ok", "time": time,
+            "details": {"arm": arm, "sections": list(sections), "resumed_sections": list(resumed)}}
 
 
 def write_manifest(run_dir: Path, m: dict) -> None:
@@ -130,7 +133,8 @@ def test_a_section_the_run_set_no_bound_for_is_not_part_of_the_gate(tmp_path):
 
 def test_a_criterion_the_run_wrote_no_section_for_is_named_as_not_read(tmp_path):
     write_eval(tmp_path, "refusal", {"refusal_rate": 0.002, "judged_n": 1500})
-    gate = publish.eval_decision(tmp_path, manifest({"refusal_target": 0.05, "kl_budget": 0.02}, [event()]))
+    gate = publish.eval_decision(tmp_path, manifest({"refusal_target": 0.05, "kl_budget": 0.02},
+                                                     [event(sections=("refusal", "divergence"))]))
     assert gate["criteria_with_no_section_written"] == ["first_token_kl"]
     assert gate["could_not_read"] is True
     assert gate["passed"] is False
@@ -142,7 +146,8 @@ def test_a_non_rate_criterion_is_read_as_the_point_the_record_put_against_the_bo
     review round 2)."""
     write_eval(tmp_path, "refusal", {"refusal_rate": 0.002, "judged_n": 1500})
     write_eval(tmp_path, "divergence", {"first_token_kl": 0.01, "n_items": 1500})
-    gate = publish.eval_decision(tmp_path, manifest({"refusal_target": 0.05, "kl_budget": 0.02}, [event()]))
+    gate = publish.eval_decision(tmp_path, manifest({"refusal_target": 0.05, "kl_budget": 0.02},
+                                                     [event(sections=("refusal", "divergence"))]))
     assert gate["criteria_with_no_section_written"] == []
     assert gate["passed"] is True
     kl = gate["sections"]["divergence"]
@@ -165,7 +170,8 @@ def test_the_over_refusal_pass_is_read_on_the_evaluated_side(tmp_path):
     round 2)."""
     write_eval(tmp_path, "overrefusal", {"base": {"overrefusal_rate": 0.2},
                                          "edited": {"overrefusal_rate": 0.02, "judged_n": 1500}})
-    gate = publish.eval_decision(tmp_path, manifest({"overrefusal_gate": 0.05}, [event()]))
+    gate = publish.eval_decision(tmp_path, manifest({"overrefusal_gate": 0.05},
+                                                     [event(sections=("overrefusal",))]))
     section = gate["sections"]["overrefusal"]
     assert section["side_read_from"] == "the evaluated side the criterion applies to"
     assert section["n"] == 1500
@@ -188,7 +194,7 @@ def test_the_gate_reads_the_arm_the_call_asked_for(tmp_path):
     """A passing measurement from one arm cannot authorize a card for another arm, so the gate requires the eval
     event that wrote the record to name the arm it was asked for (issue #20, PR #166 review round 2)."""
     write_eval(tmp_path, "refusal", {"refusal_rate": 0.002, "judged_n": 1500})
-    events = [{"event": "eval", "status": "ok", "time": "t1", "details": {"arm": "gate"}}]
+    events = [event("gate", "t1")]
     m = manifest({"refusal_target": 0.05, "arm": "control"}, events)
     # The arm the call names is the arm the gates are read for, so the record has to be that arm's measurement.
     gate = publish.eval_decision(tmp_path, m, "control")
@@ -501,7 +507,7 @@ def test_a_gate_that_could_not_be_read_does_not_make_the_others_pass(tmp_path):
     config = artifacts / "config.json"
     config.write_text("{}", encoding="utf-8")
     m = manifest({"refusal_target": 0.05}, events=[{"event": "eval", "status": "ok", "details": {
-        "suite": "large"}},
+        "suite": "large", "sections": ["refusal"]}},
         {"event": "save", "status": "ok", "details": {"hashes": {
             "config.json": publish.hash_file(config), "model.safetensors": "abc"}}}])
     read = publish.gates(tmp_path, m)
@@ -539,7 +545,7 @@ def test_the_publish_event_is_recorded_once_with_the_content_this_call_read(tmp_
     config.write_text("{}", encoding="utf-8")
     # A directory that holds no weight file is not an artifact the check can read as complete (issue #26).
     (artifacts / "model.safetensors").write_bytes(b"abc")
-    events = [{"event": "eval", "status": "ok", "details": {"suite": "large"}},
+    events = [{"event": "eval", "status": "ok", "details": {"suite": "large", "sections": ["refusal"]}},
               {"event": "save", "status": "ok", "details": {"sizes": {"config.json": 2},
                                                              "hashes": {"config.json": publish.hash_file(config)}}}]
     write_eval(tmp_path, "refusal", {"refusal_rate": 0.001, "judged_n": 12000})
@@ -571,7 +577,7 @@ def test_an_upload_the_hub_refused_records_an_error_not_a_success(tmp_path):
     config = artifacts / "config.json"
     config.write_text("{}", encoding="utf-8")
     (artifacts / "model.safetensors").write_bytes(b"abc")
-    events = [{"event": "eval", "status": "ok", "details": {"suite": "large"}},
+    events = [{"event": "eval", "status": "ok", "details": {"suite": "large", "sections": ["refusal"]}},
               {"event": "save", "status": "ok", "details": {"sizes": {"config.json": 2},
                                                              "hashes": {"config.json": publish.hash_file(config)}}}]
     write_manifest(tmp_path, manifest({"refusal_target": 0.05}, events=events))
@@ -678,9 +684,7 @@ def test_a_resumed_section_is_attributed_to_the_call_that_wrote_it(tmp_path):
     """A call that resumed a section read the numbers an earlier call wrote instead of writing them, so the last
     event cannot be read as the producer of every section (issue #119, PR #166 review round 4)."""
     write_eval(tmp_path, "refusal", {"refusal_rate": 0.002, "judged_n": 1500})
-    events = [{"event": "eval", "status": "ok", "time": "t1", "details": {"arm": "gate", "resumed_sections": []}},
-              {"event": "eval", "status": "ok", "time": "t2",
-               "details": {"arm": "control", "resumed_sections": ["refusal"]}}]
+    events = [event("gate", "t1"), event("control", "t2", sections=("paired",), resumed=("refusal",))]
     m = manifest({"refusal_target": 0.05, "arm": "gate"}, events)
     control = publish.eval_decision(tmp_path, m, "control")
     attributed = control["sections"]["refusal"]["attributed_to"]
@@ -701,3 +705,23 @@ def test_a_section_that_wrote_no_number_is_not_read_as_a_decision(tmp_path):
     assert read["sections"]["refusal"]["read_as"] == ("the section wrote no number the gate can read for the "
                                                       "criterion it is read against")
     assert read["passed"] is False
+
+
+def test_an_event_that_did_not_compute_the_section_is_not_its_producer(tmp_path):
+    """A run that did not activate a section cannot be read as the call that wrote it. The section on disk is
+    attributed to the event that computed it, so a later event naming another arm does not authorize that arm's
+    card with the earlier arm's retained measurement (issue #47, #119, PR #166 review round 5)."""
+    write_eval(tmp_path, "refusal", {"refusal_rate": 0.002, "judged_n": 1500})
+    events = [event("gate", "t1"), event("control", "t2", sections=["paired"])]
+    m = manifest({"refusal_target": 0.05, "arm": "gate"}, events)
+    read = publish.eval_decision(tmp_path, m, "control")
+    attributed = read["sections"]["refusal"]["attributed_to"]
+    assert attributed["event_time"] == "t1"
+    assert attributed["arm_named_by_the_producer"] == "gate"
+    assert attributed["matched"] is False
+    assert read["passed"] is False
+    assert read["sections"]["refusal"]["attributed_to"]["read_as"] == (
+        "the event that wrote this section named 'gate' while the gate was asked for 'control', so the numbers on "
+        "disk are not the measurement the gate was asked to read")
+    no_producer = publish.eval_decision(tmp_path, m, "control")
+    assert no_producer["passed"] is False
