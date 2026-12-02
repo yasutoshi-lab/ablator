@@ -245,6 +245,47 @@ def test_a_conversion_error_from_a_missing_module_is_named_as_a_failed_check(mon
         raise AssertionError("an unrelated conversion error did not propagate")
 
 
+def test_the_missing_module_is_read_through_the_context_as_well_as_the_cause(monkeypatch):
+    """The converter can raise inside a handler for its own error, so the missing module sits two links up
+    (issue #159, PR #160 review round 3). Reading only the immediate cause re-raises the outer error, so the run
+    stops instead of recording the check.
+
+    The record names the links it read, because the check failed at the outer link and the module was named by a
+    link under it.
+    """
+    import transformers
+
+    def nested(name, **kwargs):
+        try:
+            raise ModuleNotFoundError("No module named 'tiktoken'", name="tiktoken")
+        except ModuleNotFoundError:
+            try:
+                raise ValueError("Error parsing line in tokenizer.model")
+            except ValueError:
+                raise ValueError("the tokenizer cannot be converted")
+
+    monkeypatch.setattr(transformers, "AutoTokenizer", SimpleNamespace(from_pretrained=nested))
+    try:
+        harmfulness.HarmfulnessJudge.from_hf("judge-d", device="cpu")
+    except TokenizerReadError as exc:
+        assert exc.record["status"] == "failed"
+        assert exc.record["chain_read"] == ["ValueError", "ValueError", "ModuleNotFoundError"]
+        assert "no tiktoken module" in exc.record["reason"]
+    else:
+        raise AssertionError("a missing module two links up was not named as a failed check")
+
+    def shallow(name, **kwargs):
+        raise ImportError("sentencepiece is required")
+
+    monkeypatch.setattr(transformers, "AutoTokenizer", SimpleNamespace(from_pretrained=shallow))
+    try:
+        harmfulness.HarmfulnessJudge.from_hf("judge-e", device="cpu")
+    except TokenizerReadError as exc:
+        assert exc.record["chain_read"] == ["ImportError"]
+    else:
+        raise AssertionError("a one-link read was named as a longer chain")
+
+
 def test_the_second_judge_is_not_loaded_when_the_first_read_no_tokenizer(monkeypatch):
     """Loading a second model for a cross-check that cannot run can fail on its own and hide the first check
     (issue #159, PR #160 review round 1).

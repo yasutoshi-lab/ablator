@@ -57,6 +57,24 @@ class TokenizerReadError(RuntimeError):
         super().__init__(record["reason"])
 
 
+def error_chain(exc: BaseException) -> list[BaseException]:
+    """The errors the raise path carries, read through both the cause and the context (issue #159, PR #160
+    review round 3).
+
+    A converter can raise its own error inside a handler for another error, so the missing module sits under two
+    links rather than one. Reading only the immediate cause misses it and re-raises the outer error.
+    """
+    seen: list[BaseException] = []
+    stack = [exc]
+    while stack:
+        e = stack.pop()
+        if e is None or any(e is s for s in seen):
+            continue
+        seen.append(e)
+        stack.extend((getattr(e, "__cause__", None), getattr(e, "__context__", None)))
+    return seen
+
+
 class HarmfulnessJudge:
     """Wraps a text-generation callable into a binary harmful/harmless judge."""
 
@@ -187,25 +205,26 @@ class HarmfulnessJudge:
             tok = AutoTokenizer.from_pretrained(model_name, revision=revision)
         except (ImportError, ValueError) as exc:
             # The converter raises its own error from the missing module, so the load names the dependency through
-            # the chain rather than through `exc.name`. A conversion error that is not a missing module is not a
-            # tokenizer check the environment could not read, so it propagates (issue #159, PR #160 review round 1).
-            cause = getattr(exc, "__cause__", None)
-            if isinstance(exc, ValueError) and not isinstance(cause, ImportError):
+            # the chain rather than through `exc.name`. The chain can be two links long, because the converter can
+            # raise inside a handler for its own error, so both the cause and the context are read (issue #159, PR
+            # #160 review rounds 1 and 3). A conversion error whose chain names no missing module is not a
+            # tokenizer the environment could not read, so it propagates.
+            chain = error_chain(exc)
+            missing = next((e for e in chain if isinstance(e, ImportError)), None)
+            if isinstance(exc, ValueError) and missing is None:
                 raise
             # The module is named when the load names it. When the load names only the message, the reason keeps
-            # both the message and the chain it came from, because the record cannot name a module it did not read
-            # (issue #159, PR #160 review round 1).
-            module = getattr(exc, "name", None) or getattr(cause, "name", None)
+            # the message and the links it read, because the record cannot name a module it did not read.
+            module = getattr(exc, "name", None) or getattr(missing, "name", None)
             reason = (f"the environment has no {module} module" if module
                       else f"the tokenizer path named no module the environment has: {exc}"
-                      + (f" (raised from: {cause})" if cause is not None else ""))
-            # The module the path needs is named by the load when the load names it. When it does not, the reason
-            # carries the message as the load raised it, because the record cannot name a module it did not read
-            # (issue #159).
+                      + (f" (read through the chain: {'; '.join(str(e) for e in chain[1:])})"
+                         if len(chain) > 1 else ""))
             raise TokenizerReadError({
                 "status": "failed",
                 "read_through": None,
                 "reason": reason,
+                "chain_read": [type(e).__name__ for e in chain],
                 "named_by_the_run": model_name,
                 "revision_read_by_the_load": revision,
             }) from exc
