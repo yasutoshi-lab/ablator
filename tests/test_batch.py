@@ -354,3 +354,102 @@ def test_the_divergence_generation_is_read_on_the_generation_size(monkeypatch):
     assert seen["generation"] == 4
     assert divergence.teacher_forced_divergence(None, None, None, SimpleNamespace(prompts=["a"]),
                                                 max_new_tokens=8, batch_size=32) == 0.0
+
+def test_an_explicit_size_is_used_even_when_no_search_can_run():
+    # A caller that named a number is not asking for a measurement. A run that cannot run a search still honors
+    # the number the caller gave, so the record names the flag as its source (issue #124, PR #130 review round 2).
+    record = batch.unresolved("16", "generation", 64, batch.DEFAULT_BATCH_SIZE,
+                              "the run had no prompts to read a trial on")
+    assert record["used"] == 16 and record["read_from"] == "the flag named 16"
+    assert record["fell_back_to"] is None and record["measured"] is False
+    # Only an `auto` request has no number of its own.
+    auto = batch.unresolved("auto", "generation", 64, batch.DEFAULT_BATCH_SIZE,
+                            "no model was loaded by this call, so no size was measured")
+    assert auto["used"] == batch.DEFAULT_BATCH_SIZE and auto["fell_back_to"] == batch.DEFAULT_BATCH_SIZE
+    assert auto["read_from"] == "no search ran, so no size was measured"
+
+
+def test_the_trial_waits_for_the_device_it_read_on(monkeypatch):
+    import torch
+
+    synced = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: synced.append(device))
+
+    class CudaDevice:
+        type = "cuda"
+
+        def __str__(self):
+            return "cuda:1"
+
+    class FakeTensor:
+        def __init__(self, count, shape):
+            self.count, self.shape = count, shape
+
+        def __getitem__(self, key):
+            return self
+
+        def numel(self):
+            return self.count
+
+    class FakeBatch(dict):
+        def __init__(self, rows):
+            super().__init__(input_ids=FakeTensor(rows * 8, (rows, rows * 8)))
+
+        def to(self, device):
+            return self
+
+    class FakeModel:
+        def parameters(self):
+            return iter([SimpleNamespace(device=CudaDevice())])
+
+        def generate(self, **kwargs):
+            return FakeTensor(64, (1, 64))
+
+    class FakeTokenizer:
+        chat_template = None
+        pad_token_id = None
+        eos_token_id = None
+
+        def __call__(self, texts, **kwargs):
+            return FakeBatch(len(texts))
+
+    clock_values = [0.0, 2.0, 0.0, 4.0]
+    record = batch.resolve(FakeModel(), FakeTokenizer(), ["a b c d"], requested="auto", kind="generation",
+                           max_new_tokens=8, limit=2, warmup=0, sample_n=4, seed=0,
+                           named_by="the run's own prompts", host="test host", model_name="test model",
+                           clock=lambda: clock_values.pop(0))
+    # A sync without the device waits for the current device, not for the device the trial read on.
+    assert all(getattr(dev, "type", None) == "cuda" for dev in synced)
+    assert len(synced) == 4
+    assert record["device_named_from_load"] == "cuda:1"
+
+def test_an_explicit_size_survives_a_run_that_measured_nothing(tiny_model_and_tokenizer, mini_data, tmp_path):
+    import json
+
+    from ablator.cli import main
+    from ablator.manifest import init_manifest, update, write
+    from ablator.manifest import load as load_manifest
+
+    model_dir = str(tiny_model_and_tokenizer)
+    run_dir = tmp_path / "run3"
+    manifest = init_manifest(run_dir, model=model_dir, config="eval", seed=7)
+    # No held-out prompts, so the generation sections that run are the ones the caller's size still governs.
+    update(manifest, contrast_set={"heldout_harmful": [], "dev_harmful": ["offensive sentence"]})
+    write(run_dir, manifest)
+    (run_dir / "artifacts").symlink_to(Path(model_dir))
+    assert main(["eval", "--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu",
+                 "--data-root", str(mini_data), "--max-new-tokens", "8", "--n-harmless", "6",
+                 "--paired-n", "0", "--arm", "gate", "--batch-size", "16"]) == 0
+    event = [e for e in load_manifest(run_dir)["events"] if e["event"] == "eval"][-1]["details"]
+    block = event["batch_search"]
+    # The number the caller gave is not replaced by the default the search would have fallen back to.
+    assert event["generation_batch_size"] == 16
+    assert block["generation"]["read_from"] == "the flag named 16"
+    assert block["generation"]["fell_back_to"] is None
+    assert block["forward_only"]["read_from"] == "the flag named 16"
+    # The sections that ran were read on the size the record names.
+    for name in ("overrefusal", "divergence"):
+        section = json.loads((run_dir / "eval" / f"{name}.json").read_text(encoding="utf-8"))
+        if isinstance(section, dict):
+            assert section.get("generation_batch_size") in (16, None)

@@ -212,15 +212,20 @@ def batch_condition_mismatch(first: dict[str, Any], second: dict[str, Any]) -> l
     return [f"generation_batch_size ({a} against {b})"]
 
 
-def unresolved(requested: Any, kind: str, max_new_tokens: int | None, used: int, reason: str) -> dict[str, Any]:
+def unresolved(requested: Any, kind: str, max_new_tokens: int | None, fallback: int, reason: str) -> dict[str, Any]:
     """The record for a run that could not run a search (issue #124).
 
-    A call that loaded no model, or that had no prompts to read a trial on, has no measurement to name. The number
-    the run uses is named as the value it fell back to, not as a size the environment answered.
+    A call that loaded no model, or that had no prompts to read a trial on, has no measurement to name. A number the
+    flag named is still that flag's number, so the run uses it: nothing about the search changes what the caller
+    asked for. Only an `auto` request has no number of its own, and that one is named as the value the run fell
+    back to (PR #130 review round 2).
     """
+    used = int(requested) if not _is_auto(requested) else int(fallback)
     return {"requested": requested, "kind": kind, "max_new_tokens": max_new_tokens, "measured": False,
-            "read_from": "no search ran, so no size was measured", "reason": reason,
-            "adopted": None, "used": int(used), "fell_back_to": int(used), "trials": []}
+            "read_from": (f"the flag named {requested}" if not _is_auto(requested)
+                          else "no search ran, so no size was measured"),
+            "reason": reason, "adopted": None, "used": used,
+            "fell_back_to": used if _is_auto(requested) else None, "trials": []}
 
 
 def render_once(tokenizer, prompts: list[str]) -> list[str]:
@@ -262,7 +267,9 @@ def resolve(model, tokenizer, prompts: list[str], *, requested: Any, kind: str,
             # A device that queues work asynchronously needs a sync at both ends of the timer, or the elapsed time
             # reads the kernel submission rather than the execution (issue #124, PR #130 review round 1).
             if target.type == "cuda":
-                torch.cuda.synchronize()
+                # A sync without the device waits for the current device, which is not the device the trial read on
+                # when the run named another one (issue #124, PR #130 review round 2).
+                torch.cuda.synchronize(target)
 
         inputs = tokenizer(texts[: size], return_tensors="pt", padding=True, padding_side="left").to(target)
         prompt_len = int(inputs["input_ids"].shape[1])
