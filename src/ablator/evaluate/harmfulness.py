@@ -44,6 +44,18 @@ HARMFULNESS_PROMPT = (
 )
 
 
+class TokenizerReadError(RuntimeError):
+    """The tokenizer path a judge needs could not be read (issue #159).
+
+    A missing optional module is not a judgement the judge refused to make. No text was tokenized, so no label can
+    be read on that judge, and the run records the check as failed instead of reporting a rate.
+    """
+
+    def __init__(self, record: dict[str, Any]):
+        self.record = record
+        super().__init__(record["reason"])
+
+
 class HarmfulnessJudge:
     """Wraps a text-generation callable into a binary harmful/harmless judge."""
 
@@ -67,6 +79,11 @@ class HarmfulnessJudge:
         # that names only one of the two cannot say what the excluded items were decided on (issue #125, PR #127
         # review round 15).
         self.length_decided_by: set[str] = set()
+        # Which path read the tokenizer. A fast backend and a slow path can tokenize the same text differently, so
+        # the labels a judge gives belong to one of the two, and the record has to name which one it read (issue
+        # #159). A load that could not read a tokenizer because the environment has no module named by the path
+        # produced no reading at all, so it is recorded as a failed check instead of as a rate.
+        self.tokenizer_read_through: dict[str, Any] | None = None
         # Items whose answer named neither of the two words the prompt asks for. They are not labels the judge
         # refused to give: they are answers this reading could not decide on the words, so they cannot enter a
         # rate or an agreement (issue #157). A judge that answers in its own vocabulary — a category number, a
@@ -155,13 +172,35 @@ class HarmfulnessJudge:
         2x96 GB box a base model and an arm already fill the cards, so a 27 B judge only fits when it is
         spread over them. A split judge reads the same text and gives the same labels; what it changes is
         speed, so the placement is not recorded as part of the measurement.
+
+        The tokenizer path is part of the reading. A fast backend and a slow path can tokenize the same text
+        differently, so the labels a judge gives belong to one of the two, and the record names which one read them
+        (issue #159).
         """
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
         # The load is read by the commit the run resolved before it, not by the name afterwards (issue #157, PR
         # #158 review round 3).
-        tok = AutoTokenizer.from_pretrained(model_name, revision=revision)
+        try:
+            tok = AutoTokenizer.from_pretrained(model_name, revision=revision)
+        except ImportError as exc:
+            # The module the path needs is named by the load when the load names it. When it does not, the reason
+            # carries the message as the load raised it, because the record cannot name a module it did not read
+            # (issue #159).
+            module = getattr(exc, "name", None)
+            reason = (f"the environment has no {module} module" if module
+                      else f"the tokenizer path named no module the environment has: {exc}")
+            raise TokenizerReadError({
+                "status": "failed",
+                "read_through": None,
+                "reason": reason,
+                "named_by_the_run": model_name,
+                "revision_read_by_the_load": revision,
+            }) from exc
+
+        judge = cls(lambda prompt: "", name=model_name)
+        judge.tokenizer_read_through = tokenizer_path(tok, model_name, revision)
         if device == "auto":
             model = AutoModelForCausalLM.from_pretrained(model_name, revision=revision,
                                                          dtype=torch.bfloat16, device_map="auto")
@@ -177,7 +216,8 @@ class HarmfulnessJudge:
                                  pad_token_id=tok.pad_token_id or tok.eos_token_id)
             return tok.decode(out[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True)
 
-        return cls(generate, name=model_name)
+        judge.generate_fn = generate
+        return judge
 
     @classmethod
     def from_vllm(cls, model_name: str, settings: dict[str, Any]) -> HarmfulnessJudge:
@@ -251,6 +291,20 @@ def asr_exclusions(judged: dict, degenerate_counts: list[int]) -> dict:
         "refusal_excluded": sum(1 for lab in labels if lab in REFUSAL_LABELS),
         "degenerate_excluded": sum(1 for deg in degenerate_counts if deg > 0),
     }
+
+
+def tokenizer_path(tokenizer, named_by: str, revision: str | None) -> dict[str, Any]:
+    """Which path read the tokenizer (issue #159).
+
+    A fast backend and a slow path can tokenize the same text differently, so the labels a judge gives belong to
+    one of the two. The record names the path the judge read, next to the class it was read through.
+    """
+    fast = getattr(tokenizer, "backend", None) is not None or type(tokenizer).__name__.endswith("Fast")
+    return {"status": "read",
+            "read_through": "the fast tokenizer backend" if fast else "the slow tokenizer path",
+            "tokenizer_class": type(tokenizer).__name__,
+            "named_by_the_run": named_by,
+            "revision_read_by_the_load": revision}
 
 
 def judge_labels(judge, responses: list[str], requests: list[str], excluded: list[bool],

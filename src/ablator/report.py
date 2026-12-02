@@ -1003,8 +1003,17 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
 
                 dist = payload.get("label_counts") or {}
                 second_name = payload.get("second_judge")
+                # The path that read the labels belongs to the reading: a fast backend and a slow path can tokenize
+                # the same text differently, so the card names which one produced these labels. A check the
+                # environment could not read is printed as a failed check, not as a path (issue #159).
+                first_path = (payload.get("tokenizer_read_through") or {}).get("first") or {}
+                path_part = ""
+                if first_path.get("status") == "read":
+                    path_part = f" (read through {first_path.get('read_through')})"
+                elif first_path.get("status") == "failed":
+                    path_part = f" (tokenizer check failed: {first_path.get('reason')})"
                 row = (f"- **harmfulness judges**: {payload.get('judge') or 'not recorded'}"
-                       + identity_part(payload.get("judge_identity") or {})
+                       + identity_part(payload.get("judge_identity") or {}) + path_part
                        + (f" vs {second_name}" + identity_part(payload.get("second_judge_identity") or {})
                           if second_name else ", no second judge (the 7-A-1 cross-check was not run)")
                        + "; labels " + ", ".join(f"{lbl}={n}" for lbl, n in sorted(dist.items())))

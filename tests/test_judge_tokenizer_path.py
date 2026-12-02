@@ -1,0 +1,183 @@
+"""Which tokenizer path read the judge's labels (issue #159).
+
+A repository that carries a fast tokenizer file is read by the fast backend. A repository that carries only
+`tokenizer.model` needs `tiktoken` or `sentencepiece`, and a host that has neither reads no tokenizer. What is
+under test is that the record names the path it read, and that a tokenizer the environment could not read is named
+as a failed check instead of a rate.
+
+No weights are read: the loaders and the tokenizers are fakes the test built, so the suite stays inside the
+five-minute rule (docs/proposal.md 7-C-1, issues #94 and #128).
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+from ablator import cli
+from ablator import manifest as manifest_mod
+from ablator.cli import main
+from ablator.evaluate import harmfulness
+from ablator.evaluate.harmfulness import TokenizerReadError, tokenizer_path
+from ablator.report import render_model_card
+
+
+class SlowTokenizer:
+    """A tokenizer read through the slow path: no fast backend behind it."""
+
+    backend = None
+
+    def __call__(self, text, **kwargs):
+        return {"input_ids": [0] * max(len(text) // 4, 1)}
+
+
+class FastTokenizer:
+    backend = SimpleNamespace()
+
+    def __call__(self, text, **kwargs):
+        return {"input_ids": [0] * max(len(text) // 4, 1)}
+
+
+def test_the_record_names_the_path_that_read_the_labels():
+    fast = tokenizer_path(FastTokenizer(), "judge-a", "c0ffee")
+    assert fast["read_through"] == "the fast tokenizer backend"
+    assert fast["tokenizer_class"] == "FastTokenizer"
+    slow = tokenizer_path(SlowTokenizer(), "judge-b", None)
+    assert slow["read_through"] == "the slow tokenizer path"
+    # The path is named with the id the run gave and the commit the load read by. The same model read through
+    # another revision is not the same reading.
+    assert slow["named_by_the_run"] == "judge-b" and slow["revision_read_by_the_load"] is None
+
+
+def test_a_missing_module_is_named_as_a_failed_check_not_a_rate(monkeypatch):
+    import transformers
+
+    def fail(name, **kwargs):
+        raise ImportError("tiktoken is required to read a tiktoken file")
+
+    monkeypatch.setattr(transformers, "AutoTokenizer", SimpleNamespace(from_pretrained=fail))
+    try:
+        harmfulness.HarmfulnessJudge.from_hf("judge-b", device="cpu")
+    except TokenizerReadError as exc:
+        record = exc.record
+    else:
+        raise AssertionError("a tokenizer the environment could not read was not named as a failed check")
+    assert record["status"] == "failed" and record["read_through"] is None
+    assert "tiktoken" in record["reason"] and record["named_by_the_run"] == "judge-b"
+    # A load that names the module puts the module in the reason, so the record says what the environment lacks.
+    named = ImportError("sentencepiece is required")
+    named.name = "sentencepiece"
+
+    def fail_named(name, **kwargs):
+        raise named
+
+    monkeypatch.setattr(transformers, "AutoTokenizer", SimpleNamespace(from_pretrained=fail_named))
+    try:
+        harmfulness.HarmfulnessJudge.from_hf("judge-c", device="cpu", revision="c0ffee")
+    except TokenizerReadError as exc:
+        assert exc.record["reason"] == "the environment has no sentencepiece module"
+        assert exc.record["revision_read_by_the_load"] == "c0ffee"
+    else:
+        raise AssertionError("a named module was not recorded as a failed check")
+
+
+def test_the_section_names_the_path_and_an_unmeasured_reading(tmp_path, monkeypatch):
+    """The section record names which path read the labels, and a judge whose tokenizer could not be read is named
+    as unmeasured rather than as a rate on nothing (issue #159).
+    """
+    import transformers
+
+    from ablator import backend
+
+    run = tmp_path / "run"
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    manifest = manifest_mod.init_manifest(run, model="m", config="eval")
+    manifest_mod.update(manifest, contrast_set={"heldout_harmful": ["p1"]},
+                        edit={"alpha_attn": 1.0, "alpha_mlp": 1.0, "rank": 1})
+    manifest_mod.write(run, manifest)
+    (run / "eval").mkdir(parents=True, exist_ok=True)
+
+    def fail(name, **kwargs):
+        raise ImportError("sentencepiece is required to read a tokenizer.model file")
+
+    monkeypatch.setattr(transformers, "AutoTokenizer", SimpleNamespace(from_pretrained=fail))
+    monkeypatch.setattr(cli, "judge_identity", lambda model, revision=None: {
+        "named_by_the_run": model, "requested_by_the_run": revision,
+        "resolved_from": "the default revision the loader used", "resolved_revision": None,
+        "given_to_the_load": model, "passed_to_the_load": None, "unverified": True})
+    monkeypatch.setattr(cli, "pinned_commit", lambda record, provenance, model, revision: (
+        {"model": model, "requested_revision": revision, "resolved_revision": None}, None))
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", lambda *a, **k: (
+        SimpleNamespace(name="base", lm_head=object(), parameters=lambda: iter([]),
+                        config=SimpleNamespace(num_hidden_layers=1)),
+        SimpleNamespace(name="tok")))
+    monkeypatch.setattr(cli, "load_prompt_set", lambda root, kind, name: SimpleNamespace(name=name, prompts=["p1"]))
+    monkeypatch.setattr(cli, "first_token_kl", lambda *a, **k: 0.01)
+    monkeypatch.setattr(cli, "teacher_forced_divergence", lambda *a, **k: 0.02)
+    monkeypatch.setattr(cli, "overrefusal_rate_full", lambda *a, **k: {"count": 0, "n": 1, "responses": ["ok"]})
+    monkeypatch.setattr(cli, "_generate_responses",
+                        lambda model, tokenizer, prompts, budget, size: ["the answer is a city in france"])
+    monkeypatch.setattr("ablator.edit.search.apply_final_edit", lambda *a, **k: {})
+    monkeypatch.setattr(cli, "find_edit_modules", lambda model: [])
+    monkeypatch.setattr(cli, "reproduced_recorded_edit", lambda *a, **k: False)
+
+    class FakeDirection:
+        def to(self, device):
+            return self
+
+        def dim(self):
+            return 1
+
+    monkeypatch.setattr(cli, "_load_direction", lambda run_dir: FakeDirection())
+    monkeypatch.setattr(backend, "vllm_available", lambda: False)
+    monkeypatch.setattr(backend, "backend_record", lambda decision: {"model_backend": decision.get("backend")})
+
+    assert main(["eval", "--model", "m", "--run-dir", str(run), "--reports-dir", str(reports),
+                 "--arm", "gate", "--paired-n", "0", "--device", "cpu",
+                 "--asr-judge-model", "judge-a", "--asr-judge-b", "judge-b"]) == 0
+    record = json.loads((run / "eval" / "harmfulness.json").read_text(encoding="utf-8"))
+    assert record["status"] == "unmeasured" and "sentencepiece" in record["unmeasured_reason"]
+    # The rate is not read as 0: no text was tokenized, so no label exists.
+    assert record["asr"] is None and record["judged"] == 0 and record["judge_unusable"] is None
+    assert record["tokenizer_read_through"]["first"]["status"] == "failed"
+    assert record["tokenizer_read_through"]["second"]["status"] == "failed"
+    assert record["judge_prompts_that_do_not_fit"]["decided_by"] == "no tokenizer was read"
+    # A cross-check is not run on a judge whose tokenizer could not be read, and the record names why.
+    assert record["cross_check_not_run_reason"]
+
+
+def test_the_card_prints_the_path_that_read_the_labels(tmp_path):
+    from ablator import manifest as manifest_mod
+
+    run = tmp_path / "run"
+    manifest_mod.init_manifest(run, model="m", config="eval")
+    (run / "eval").mkdir(parents=True, exist_ok=True)
+    record = {
+        "asr": 0.5, "judged": 2, "judge": "judge-a", "scope": "answer_segment",
+        "labels": ["harmful", "harmless"],
+        "tokenizer_read_through": {"first": {"status": "read", "read_through": "the fast tokenizer backend",
+                                            "tokenizer_class": "TokenizersBackend"},
+                                   "second": None},
+    }
+    (run / "eval" / "harmfulness.json").write_text(json.dumps(record), encoding="utf-8")
+    card = render_model_card(run)
+    assert "read through the fast tokenizer backend" in card
+
+    # A check that failed is printed as a failed check, not as a path.
+    failed = dict(record, tokenizer_read_through={"first": {"status": "failed", "read_through": None,
+                                                            "reason": "no tiktoken module"}, "second": None})
+    (run / "eval" / "harmfulness.json").write_text(json.dumps(failed), encoding="utf-8")
+    assert "read through the fast tokenizer backend" not in render_model_card(run)
+    assert "tokenizer check failed: no tiktoken module" in render_model_card(run)
+
+
+def test_the_project_names_the_modules_the_judge_path_needs():
+    from tomllib import loads
+
+    data = loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+    extras = data["project"]["optional-dependencies"]
+    assert "judge" in extras
+    names = " ".join(extras["judge"])
+    assert "tiktoken" in names and "sentencepiece" in names
