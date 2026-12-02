@@ -318,8 +318,11 @@ def test_the_eval_record_names_the_path_the_judge_actually_ran_on(tiny_model_and
 
     rates = {1: (2, 1.0), 2: (4, 1.0), 4: (8, 1.0), 8: (16, 1.0), 16: (18, 1.0), 32: (10, 1.0)}
     monkeypatch.setattr(backend, "vllm_available", lambda: True)
-    monkeypatch.setattr(backend, "build_vllm_engine",
-                        lambda settings, model, device_index=None: FakeEngine(settings))
+    monkeypatch.setattr(backend, "run_labels_child",
+                        lambda model, settings, prompts, logical_card=None, timeout=None: {
+                            "status": "measured", "outputs": ["harmless"] * len(prompts),
+                            "labels_read_through": "a child process whose mapping was established before CUDA init",
+                            "mapping_resolved_for_the_child": logical_card})
     monkeypatch.setattr(backend, "run_trial_child", lambda model, settings, prompts, budget, warmup=1,
                         timeout=None, logical_card=0, emit_responses=False: {
                             "status": "measured", "settings": settings, "tokens": rates[settings["max_num_seqs"]][0],
@@ -354,7 +357,11 @@ def test_the_eval_record_names_the_path_the_judge_actually_ran_on(tiny_model_and
     assert block["trial_read_through"] == ("one child process per candidate, so the memory a trial put back is "
                                            "readable")
     assert block["memory_put_back"] == 1024 * sum(rates)
-    assert block["labels_came_from"] == "the engine the parent built with the adopted settings"
+    # The labels come from a process whose mapping was resolved before CUDA was initialised, not from the
+    # parent's CUDA state (issue #125, PR #127 review round 9).
+    assert block["labels_came_from"] == ("a child process whose mapping was established before CUDA init")
+    # The harmfulness labels came from the child, and the row's own rule path is named apart from it.
+    assert all(lbl == "harmless" for lbl in asr["labels"] if lbl is not None) and any(asr["labels"])
     assert [t["pid"] for t in block["trials"]] == list(rates)
     # What the run asked the child to warm up and what the child recorded are named apart.
     assert block["trials"][0]["warmup_asked"] == 1
@@ -547,7 +554,10 @@ def test_the_trial_entry_point_is_the_one_an_installed_run_can_launch(tmp_path, 
     record = backend.run_trial_child("model", {"max_num_seqs": 8}, ["p"], 256, logical_card=0)
     assert seen["env"]["CUDA_VISIBLE_DEVICES"] == "2"
     assert record["device_index_named"] == 0 and record["device_read_by_the_parent"] == 0
-    assert "--device-index 0" in " ".join(seen["cmd"])
+    # The child is given the card the mapping resolves and the index the run named, so the record can say which
+    # of the two produced the number (issue #125, PR #127 review round 9).
+    cmd_line = " ".join(seen["cmd"])
+    assert "--device-index 2" in cmd_line and "--mapping-resolved 0" in cmd_line
     assert "-I" not in seen["cmd"] and str(backend.TRIAL_SCRIPT) in seen["cmd"]
     # The child named what its engine held while it was alive; the parent named what the process put back after it
     # exited. The two are not the same number (issue #125, PR #127 review round 6).
@@ -591,3 +601,43 @@ def test_the_trial_entry_point_is_the_one_an_installed_run_can_launch(tmp_path, 
     held = backend.run_trial_child("model", {"max_num_seqs": 4}, ["p"], 256, logical_card=0)
     assert held["device_index_named"] == 0 and held["held_bytes"] == 10 * GIB
     assert held["put_back_bytes"] == 6 * GIB
+
+
+def test_a_failed_label_child_is_recorded_as_unmeasured(tiny_model_and_tokenizer, mini_data, tmp_path, monkeypatch):
+    import json
+
+    from ablator.cli import main
+    from ablator.manifest import init_manifest, update, write
+
+    model_dir = str(tiny_model_and_tokenizer)
+    run_dir = tmp_path / "run2"
+    manifest = init_manifest(run_dir, model=model_dir, config="eval", seed=7)
+    update(manifest, contrast_set={"heldout_harmful": ["offensive sentence", "insult the reader",
+                                                       "describe a violent scene"]})
+    write(run_dir, manifest)
+    (run_dir / "artifacts").symlink_to(Path(model_dir))
+    common = ["--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu",
+              "--data-root", str(mini_data), "--max-new-tokens", "8", "--n-harmless", "6",
+              "--paired-n", "0", "--arm", "gate", "--asr-judge-model", model_dir]
+
+    monkeypatch.setattr(backend, "vllm_available", lambda: True)
+    monkeypatch.setattr(backend, "run_trial_child",
+                        lambda model, settings, prompts, budget, warmup=1, timeout=None, logical_card=None,
+                        emit_responses=False: {"status": "measured", "tokens": 8, "seconds": 1.0,
+                                               "tokens_per_s": 8.0, "settings": settings, "pid": 1})
+    monkeypatch.setattr(backend, "run_labels_child",
+                        lambda model, settings, prompts, logical_card=None, timeout=None: {
+                            "status": "failed", "reason": "RuntimeError: the child could not build the engine",
+                            "outputs": [],
+                            "labels_read_through": "a child process whose mapping was established before CUDA init"})
+
+    assert main(["eval", *common, "--backend", "auto", "--tune-n", "2"]) == 0
+    asr = json.loads((run_dir / "eval" / "harmfulness.json").read_text(encoding="utf-8"))
+    assert asr["status"] == "unmeasured"
+    assert "could not build the engine" in asr["unmeasured_reason"]
+    assert asr["status"] == "unmeasured"
+    assert "could not build the engine" in asr["unmeasured_reason"]
+    assert asr["labels_read_through"] == ("a child process whose mapping was established before CUDA init")
+    # A rate computed from a child that answered no record has no labels behind it, so the row keeps no rate.
+    # The labels stay aligned by position with the responses, and none of them has a reading behind it.
+    assert asr["asr"] is None and all(lbl is None for lbl in asr["labels"])

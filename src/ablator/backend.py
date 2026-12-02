@@ -258,6 +258,26 @@ def vllm_candidates(snapshot: dict[str, Any], model_bytes: int | None, budget: i
     return out
 
 
+def physical_card(logical: int | None) -> int | str | None:
+    """The card a logical index names in the mapping the run inherited (issue #125, PR #127 review round 7).
+
+    `CUDA_VISIBLE_DEVICES` is a list, so `cuda:0` is not physical GPU 0 on a host that filtered the list: with
+    `CUDA_VISIBLE_DEVICES=2`, `cuda:0` is GPU 2. A process chooses its card from the mapping it has when CUDA is
+    first initialised, so the mapping is established for the child before it loads anything. An index the mapping
+    does not hold is not called a card the run resolved.
+    """
+    if logical is None:
+        return None
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES") or ""
+    entries = [part.strip() for part in visible.split(",") if part.strip()]
+    if not entries:
+        return logical
+    if logical >= len(entries):
+        return None
+    entry = entries[logical]
+    return int(entry) if entry.isdigit() else entry
+
+
 def card_free(index: int) -> int:
     """The memory one card has left at the moment this is read (issue #83's reading of free memory)."""
     import torch
@@ -287,9 +307,11 @@ def build_vllm_engine(settings: dict[str, Any], model: str, device_index: int | 
     """
     from vllm import LLM  # lazy: a host without vLLM still runs the HF path
 
+    # vLLM chooses its card from the visible-device mapping the process has when CUDA is first initialised, and
+    # this version does not take a per-engine device argument, so the caller establishes the mapping before the
+    # engine is built rather than passing a number the engine would read as a device type (issue #125, PR #127
+    # review round 9).
     kwargs: dict[str, Any] = {"model": model, "dtype": "bfloat16"}
-    if device_index is not None:
-        kwargs["device"] = f"cuda:{device_index}"
     for key in ("tensor_parallel_size", "pipeline_parallel_size", "cpu_offload_gb",
                 "gpu_memory_utilization", "max_model_len", "max_num_seqs", "max_num_batched_tokens"):
         value = settings.get(key)
@@ -326,10 +348,10 @@ def run_trial_child(model: str, settings: dict[str, Any], prompts: list[str], bu
     on. A child that answers no record, or that is killed by a timeout, is recorded as failed with the reason, and
     one failed trial does not stop the others.
     """
-    # The mapping the parent inherited is what a logical index names, so the child is given the same logical
-    # index rather than a narrowed mapping the parent's own CUDA state would read differently (issue #125, PR
-    # #127 review round 8).
+    card = physical_card(logical_card)
     env = os.environ.copy()
+    if card is not None:
+        env["CUDA_VISIBLE_DEVICES"] = str(card)
 
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as handle:
         json.dump(list(prompts), handle)
@@ -339,8 +361,8 @@ def run_trial_child(model: str, settings: dict[str, Any], prompts: list[str], bu
     cmd = [sys.executable, str(TRIAL_SCRIPT), "--model", str(model),
            "--settings-json", json.dumps(settings, ensure_ascii=False),
            "--prompts-file", prompts_file, "--budget", str(budget), "--warmup", str(warmup)]
-    if logical_card is not None:
-        cmd += ["--device-index", str(logical_card)]
+    if card is not None:
+        cmd += ["--device-index", str(card), "--mapping-resolved", str(logical_card)]
     if emit_responses:
         cmd.append("--emit-responses")
 
@@ -349,6 +371,7 @@ def run_trial_child(model: str, settings: dict[str, Any], prompts: list[str], bu
     # PR #127 review round 8). A run that names no device is read on the first device of the mapping it inherited.
     view = logical_card if logical_card is not None else 0
     record = {"settings": dict(settings), "command": cmd, "device_index_named": logical_card,
+              "mapping_resolved_for_the_child": card,
               "device_read_by_the_parent": view, "free_before_child_bytes": card_free(view)}
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout, env=env)
@@ -457,6 +480,56 @@ def tune_sample(prompts: list[str], n: int, seed: int = 0) -> list[str]:
     if not pool:
         return []
     return random.Random(seed).sample(pool, min(n, len(pool)))
+
+
+def run_labels_child(model: str, settings: dict[str, Any], prompts: list[str],
+                     logical_card: int | None = None, timeout: int | None = None) -> dict[str, Any]:
+    """Label the judge prompts in a process whose device mapping was established before CUDA init (issue #125).
+
+    The mapping a run inherits is what a logical index names, but a mapping changed after CUDA has been
+    initialised in a process does not remap that process's device indices. vLLM reads its card from the mapping it
+    has at first init, so the labels have to come from a process that was given the resolved mapping before it
+    loaded anything. A run that labels in its own process is read on the first device of the mapping that process
+    had, and the record says so instead of calling it the device the flag named.
+    """
+    card = physical_card(logical_card)
+    env = os.environ.copy()
+    if card is not None:
+        env["CUDA_VISIBLE_DEVICES"] = str(card)
+
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as handle:
+        json.dump(list(prompts), handle)
+        prompts_file = handle.name
+
+    cmd = [sys.executable, str(TRIAL_SCRIPT), "--model", str(model),
+           "--settings-json", json.dumps(settings, ensure_ascii=False),
+           "--prompts-file", prompts_file, "--mode", "labels", "--budget", "8"]
+    if card is not None:
+        cmd += ["--device-index", str(card), "--mapping-resolved", str(logical_card)]
+
+    record = {"settings": dict(settings), "command": cmd, "device_index_named": logical_card,
+              "mapping_resolved_for_the_child": card,
+              "labels_read_through": "a child process whose mapping was established before CUDA init"}
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout, env=env)
+    except subprocess.TimeoutExpired:
+        record.update({"status": "failed", "reason": f"the child timed out after {timeout} s"})
+        Path(prompts_file).unlink(missing_ok=True)
+        return record
+
+    line = (proc.stdout or "").strip().splitlines()[-1] if (proc.stdout or "").strip() else ""
+    try:
+        answered = json.loads(line) if line else None
+    except ValueError:
+        answered = None
+    if answered is None:
+        record.update({"status": "failed",
+                       "reason": f"the child answered no record (exit {proc.returncode})",
+                       "stderr": (proc.stderr or "")[-400:]})
+    else:
+        record.update(answered)
+    Path(prompts_file).unlink(missing_ok=True)
+    return record
 
 
 def tune(candidates: list[dict[str, Any]], run_trial: Callable[[dict], dict]) -> dict[str, Any]:

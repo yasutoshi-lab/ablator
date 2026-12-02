@@ -1319,11 +1319,22 @@ def cmd_eval(args: argparse.Namespace) -> int:
             # The engine that answered the labels is given the card the trials were resolved to, so a candidate
             # that passed tuning on one card is not read as answering the labels on another (issue #125, PR #127
             # review round 7).
-            asr_judge = HarmfulnessJudge.from_engine(args.asr_judge_model,
-                                                     backend.build_vllm_engine(engine_settings,
-                                                                            args.asr_judge_model,
-                                                                            device_index=device_index_of(args.device)),
-                                                     engine_settings)
+            # A process chooses its card from the mapping it has when CUDA is first initialised. The parent's CUDA
+            # state was already established before the tuner ran, so the labels cannot be read on a card the
+            # parent's mapping would name differently: they come from a child whose mapping was resolved from the
+            # index the run named (issue #125, PR #127 review round 9).
+            labels_record: dict = {}
+
+            def label_many(prompts: list[str]) -> list[str]:
+                answer = backend.run_labels_child(args.asr_judge_model, engine_settings, prompts,
+                                                  logical_card=device_index_of(args.device),
+                                                  timeout=args.tune_timeout)
+                labels_record.clear()
+                labels_record.update(answer)
+                return answer.get("outputs", [])
+
+            asr_judge = HarmfulnessJudge(lambda prompt: "", name=args.asr_judge_model,
+                                         settings=engine_settings, generate_many=label_many)
         else:
             asr_judge = HarmfulnessJudge.from_hf(args.asr_judge_model, device=args.device)
         asr_judge_b = (HarmfulnessJudge.from_hf(args.asr_judge_b, device=args.device)
@@ -1346,8 +1357,15 @@ def cmd_eval(args: argparse.Namespace) -> int:
         asr["backend"] = backend.backend_record(decision)
         asr["backend"]["tune_sample"] = {"prompts": len(tune_prompts), "seed": tune_seed,
                                          "read_on": "the throughput trial, not the set the rate was decided on"}
-        asr["backend"]["labels_came_from"] = ("the engine the parent built with the adopted settings"
-                                              if chosen else "the HF path, after the tuner measured nothing")
+        asr["backend"]["labels_came_from"] = (labels_record.get("labels_read_through") if chosen
+                                              else "the HF path, after the tuner measured nothing")
+        if chosen and labels_record.get("status") == "failed":
+            # A rate computed from a child that answered no record is not a measurement: the labels it printed came
+            # from nothing, so the row says what failed instead of keeping a number (issue #50's reading of an
+            # unmeasured level).
+            asr["status"] = "unmeasured"
+            asr["unmeasured_reason"] = labels_record.get("reason")
+            asr["labels_read_through"] = labels_record.get("labels_read_through")
         results["harmfulness"] = asr
         (eval_dir / "harmfulness.json").write_text(json.dumps(asr, indent=2), "utf-8")
     elif "harmfulness" in skip and "refusal" not in skip and heldout:

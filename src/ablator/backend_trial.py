@@ -43,6 +43,15 @@ def main(argv: list[str] | None = None) -> int:
                         help="put the text this process generated in the record, so a comparison can be read on "
                              "the same text the trial ran on. Off by default: a trial record names the count it "
                              "was measured on, not the text it generated")
+    parser.add_argument("--mode", choices=["generate", "labels"], default="generate",
+                        help="generate answers the run measures throughput on, or label the judge prompts in this "
+                             "process. A process chooses its card from the mapping it has when CUDA is first "
+                             "initialised, so a run that labels in its own process is read on the first device of "
+                             "the mapping that process had, not on the device the flag named (issue #125, PR #127 "
+                             "review round 9)")
+    parser.add_argument("--mapping-resolved", type=int, default=None,
+                        help="the logical index the parent resolved to this process's card. The record names the "
+                             "index the run asked for and the card the mapping gave it (issue #125)")
     parser.add_argument("--device-index", type=int, default=0,
                         help="the device this process reads its free memory from, the same index the engine was "
                              "given. The mapping is not narrowed here, so the parent and this process name the "
@@ -51,8 +60,9 @@ def main(argv: list[str] | None = None) -> int:
 
     settings = json.loads(args.settings_json)
     prompts = json.loads(Path(args.prompts_file).read_text(encoding="utf-8"))
-    record = {"pid": os.getpid(), "settings": settings, "prompts": len(prompts),
-              "device_index_named": args.device_index,
+    record = {"pid": os.getpid(), "settings": settings, "prompts": len(prompts), "mode": args.mode,
+              "device_index_named": args.mapping_resolved if args.mapping_resolved is not None else args.device_index,
+              "card_the_child_reads": args.device_index,
               "free_before_bytes": backend.card_free(args.device_index)}
     try:
         engine = backend.build_vllm_engine(settings, args.model, device_index=args.device_index)
@@ -64,6 +74,8 @@ def main(argv: list[str] | None = None) -> int:
                        "warmup_trials": int(max(args.warmup, 0))})
         if args.emit_responses:
             record["responses"] = texts
+        if args.mode == "labels":
+            record["outputs"] = texts
     except Exception as exc:  # noqa: BLE001 - the process records what it could not make
         record.update({"status": "failed", "reason": f"{type(exc).__name__}: {exc}"})
 

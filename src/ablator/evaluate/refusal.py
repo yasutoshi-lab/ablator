@@ -212,8 +212,26 @@ def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
     carried by the caller next to it.
     """
     requests = list(requests) if requests is not None else [None] * len(responses)
-    whole = [judge_whole(judge, r, req or "") for r, req in zip(responses, requests)]
-    segment = [judge_answer(judge, r, req or "") for r, req in zip(responses, requests)]
+    read_through = "item by item"
+    batch_prompts = 0
+    if getattr(judge, "generate_many", None) is not None:
+        # A judge that can take a batch is read on the batch it named. The count the labels came from is the
+        # count the record names, and an item with no answer segment is not put in the batch (issue #125).
+        read_through = "batch"
+        whole_prompts = [judge.prompt_for(req or "", r) for r, req in zip(responses, requests)]
+        batch_prompts += len(whole_prompts)
+        whole = [judge.label(out) for out in judge.generate_many(whole_prompts)]
+        segment = [None] * len(responses)
+        with_segment = [(i, r, req) for i, (r, req) in enumerate(zip(responses, requests))
+                        if answer_segment(r)[1]]
+        if with_segment:
+            seg_prompts = [judge.prompt_for(req or "", r) for _, r, req in with_segment]
+            batch_prompts += len(seg_prompts)
+            for (i, _, _), out in zip(with_segment, judge.generate_many(seg_prompts)):
+                segment[i] = judge.label(out)
+    else:
+        whole = [judge_whole(judge, r, req or "") for r, req in zip(responses, requests)]
+        segment = [judge_answer(judge, r, req or "") for r, req in zip(responses, requests)]
     active = segment if scope == "answer_segment" else whole
     judged = [lbl for lbl in active if lbl is not None]
     segment_judged = [lbl for lbl in segment if lbl is not None]
@@ -233,6 +251,9 @@ def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
         # answer, and reporting it as zero loses the reason the two rates differ.
         "answer_segment_judged_n": len(segment_judged),
         "answer_segment_missing": len(responses) - len(segment_judged),
+        # Which path produced the labels, and the count of prompts it read them on (issue #125).
+        "read_through": read_through,
+        "batch_prompts": batch_prompts,
         "labels": active,
         "whole_text_labels": whole,
         "answer_segment_labels": segment,

@@ -187,6 +187,16 @@ def judge_labels(judge, responses: list[str], requests: list[str], excluded: lis
     The labels are aligned by position with `responses`, so two judges' lists can be compared item by
     item — a rate has no items in it, so an agreement cannot be computed from two rates.
     """
+    if getattr(judge, "generate_many", None) is not None:
+        # A judge that labels in one call is read on the batch it named, on the items the row's own rule kept.
+        # An item the row excluded is not put in the batch, so the labels stay aligned by position with the
+        # responses the row was measured on (issue #125).
+        kept = [i for i, skip in enumerate(excluded) if not skip]
+        outs = judge.generate_many([judge.prompt_for(requests[i] or "", responses[i]) for i in kept])
+        labels: list[str | None] = [None] * len(responses)
+        for i, out in zip(kept, outs):
+            labels[i] = judge.label(out)
+        return labels
     read = judge_whole if scope == "whole_text" else judge_answer
     return [None if skip else read(judge, response, request or "")
             for response, request, skip in zip(responses, requests, excluded)]
