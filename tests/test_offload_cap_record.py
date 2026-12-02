@@ -372,3 +372,29 @@ def test_heal_names_the_artifact_it_loaded_and_not_a_shard_it_read_nothing_from(
     assert seen == []
     event = [e for e in manifest_mod.load(run)["events"] if e["event"] == "heal"][-1]
     assert event["details"]["read_under"]["loaded_by_this_call"] is False
+
+def test_the_record_names_the_file_the_loader_resolves_to_first(monkeypatch, tmp_path):
+    both = tmp_path / "both"
+    both.mkdir()
+    (both / "model.safetensors").write_bytes(b"a" * 3000)
+    (both / "model.safetensors.index.json").write_text(json.dumps(
+        {"weight_map": {"a": "model-00001-of-00002.safetensors"}}), encoding="utf-8")
+    (both / "model-00001-of-00002.safetensors").write_bytes(b"b" * 9000)
+    # The dir holds a single weight file and an index. The loader takes the single file, so the record cannot name
+    # the index's shard as the file the load read (issue #154, PR #156 review round 6).
+    read = provenance.largest_shard_file(both)
+    assert read["file"] == "model.safetensors" and read["size_bytes"] == 3000
+    assert "resolves to first" in read["read_from"]
+
+    # An index the run cannot read is named as a reading that failed. It does not stop the record, and the loader
+    # would have taken the single weight file before it (issue #154, PR #156 review round 6).
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    (broken / "model.safetensors.index.json").write_text("{ not json", encoding="utf-8")
+    assert provenance.largest_shard_file(broken) is None
+
+    only = tmp_path / "only"
+    only.mkdir()
+    (only / "model.safetensors.index.json").write_text("{ not json", encoding="utf-8")
+    (only / "model.safetensors").write_bytes(b"c" * 4000)
+    assert provenance.largest_shard_file(only)["file"] == "model.safetensors"

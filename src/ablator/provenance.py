@@ -188,23 +188,30 @@ def largest_shard_file(source: Any, revision: str | None = None) -> dict[str, An
     path, read_from = shard_source_dir(source, revision)
     if path is None:
         return None
-    # The files are the ones the loader selected. An index names them; without an index the loader reads the single
-    # weight file it resolves to, and a wildcard over the dir can pick a file the load never read (issue #154, PR
-    # #156 review round 5). Both checkpoint formats the loader supports are read: safetensors and pytorch.
+    # The files are the ones the loader selected, in the order the loader picks them: a single weight file first,
+    # then an index that names shards. A dir can hold both, and the record must name the file the load actually
+    # resolved to, not the one an unused index lists (issue #154, PR #156 review round 6). Both checkpoint formats
+    # the loader supports are read: safetensors and pytorch.
     selected, selected_from = [], ""
-    for name in ("model.safetensors.index.json", "pytorch_model.bin.index.json"):
-        index = path / name
-        if index.is_file():
-            weight_map = json.loads(index.read_text(encoding="utf-8")).get("weight_map") or {}
+    for name, kind in (("model.safetensors", "single"), ("model.safetensors.index.json", "index"),
+                       ("pytorch_model.bin", "single"), ("pytorch_model.bin.index.json", "index")):
+        entry = path / name
+        if not entry.is_file():
+            continue
+        if kind == "single":
+            selected, selected_from = [entry], f"the single weight file the loader resolves to first ({name})"
+            break
+        try:
+            weight_map = json.loads(entry.read_text(encoding="utf-8")).get("weight_map") or {}
+        except (OSError, ValueError):
+            # An index the run cannot read is named as a reading that failed, not as a stop. The loader would have
+            # taken a single weight file before it, so an unreadable unused index must not end the run (issue #154,
+            # PR #156 review round 6).
+            continue
+        if weight_map:
             selected = [path / n for n in sorted(set(weight_map.values()))]
             selected_from = f"the index the run read ({name})"
             break
-    if not selected:
-        for name in ("model.safetensors", "pytorch_model.bin"):
-            if (path / name).is_file():
-                selected = [path / name]
-                selected_from = f"the single weight file the loader resolves to when no index is there ({name})"
-                break
     if not selected:
         return None
     sizes = [(f.name, f.stat().st_size) for f in selected if f.is_file()]
