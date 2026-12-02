@@ -565,10 +565,11 @@ def cmd_extract(args: argparse.Namespace) -> int:
         scored_rows = list(range(1, int(num_layers * MAX_CANDIDATE_FRACTION) + 1))
     else:
         scored_rows = []
-    # The rows the run needs are the rows it scores plus the row it stores. A fixed-layer run needs one row, and an
-    # unanswered reading there cannot be stored as an intervention, so the check reads that row too (issue #143, PR
-    # #170 review round 5).
-    rows_needed = sorted(set(scored_rows) | {stored_row})
+    # The rows the run needs are the rows it scores, or the one row it stores when it does not score rows. A run
+    # that selects a layer stores a row it scored, so a row outside the scored range is not a row the run needs:
+    # an unanswered reading there cannot stop an otherwise valid run, and `--layer` outside the candidate range is
+    # ignored by the selection (issue #143, PR #170 review rounds 4, 5 and 6).
+    rows_needed = scored_rows if scored_rows else [stored_row]
     answers = estimators.per_layer(aligned_h, aligned_l, args.estimator, rows_needed,
                                    winsorize_percentile=args.winsorize_percentile, ridge=args.covariance_ridge,
                                    paired_by=pairing["paired_by"])
@@ -585,13 +586,14 @@ def cmd_extract(args: argparse.Namespace) -> int:
                              f"{not_answered}, which are {which}. The run stops there, because a row the method did "
                              f"not answer on is a no-op intervention and cannot be stored or scored (issue #143, "
                              f"PR #170 review rounds 3 to 5).")
-        # Rows the run does not need keep the baseline reading, so the stack can be indexed by the row number the
-        # selection uses. The record names that those rows came from the baseline and not from the method.
-        chosen = (torch.stack([directions[0]] + [answers[str(row)]["direction"] if str(row) in answers
-                                                  else directions[row] for row in range(1, num_layers + 1)])
+        # The stack keeps row 0 from the baseline reading so the selection can index by the row number it uses. The
+        # adjacent mean below is read on the rows the method answered, not on row 0.
+        chosen = (torch.stack([directions[0]] + [answers[str(row)]["direction"] for row in rows_needed])
                   if scored_rows else answers[str(stored_row)]["direction"])
+        diagnostic_stack = torch.stack([answers[str(row)]["direction"] for row in rows_needed])
     else:
         chosen = directions
+        diagnostic_stack = directions
 
     # Taxonomy split (案B): a second direction for RL-style deflection
     # (non-refusal dodging), estimated from the deflection-classified samples.
@@ -677,13 +679,9 @@ def cmd_extract(args: argparse.Namespace) -> int:
                                                 "scores, and a typical chat template ends every prompt with the same "
                                                 "marker, so row 0 carries the same tokens on both sides and cannot "
                                                 "answer for either. The stack keeps row 0 from the baseline "
-                                                "reading, not from the method (issue #143, PR #170 review round 4).")
-        extra = [row for row in range(1, num_layers + 1) if row not in rows_needed]
-        if extra:
-            estimator_record["rows_kept_from_baseline"] = (
-                f"rows {extra} are not rows the run scores or stores, so the stack keeps them from the baseline "
-                f"reading, not from the method. The run cannot call them readings the method answered (issue "
-                f"#143, PR #170 review round 5)")
+                                                "reading, not from the method, and the adjacent mean is read on the "
+                                                "rows the method answered (issue #143, PR #170 review rounds 4 and "
+                                                "6).")
     geometry_estimates = {"estimator": estimator_record,
                           "split_half": estimators.split_half(aligned_h[layer_index], aligned_l[layer_index],
                                                               args.estimator, args.split_half_seeds,
@@ -769,12 +767,16 @@ def cmd_extract(args: argparse.Namespace) -> int:
         "layer_selection": selection_scores,
         "layer_selection_decision": selection_summary,
         "per_layer_norms": directions.norm(dim=-1).tolist(),
-        # The adjacent mean is read on the layers the run read. A run that read one layer has no adjacent mean, so
-        # the record puts None instead of a value the geometry did not measure (issue #143, PR #170 review round 2).
-        "cosine_adjacent_mean": (float(cosine_similarity_matrix(chosen).diagonal(1).mean())
-                                 if chosen.dim() > 1 else None),
-        "cosine_adjacent_mean_read_on": ("the per-layer directions the run read" if chosen.dim() > 1 else
-                                         "nothing: the run read one layer, so there is no adjacent mean to name"),
+        # The adjacent mean is read on the rows the method answered, not on the whole stack the selection indexes:
+        # row 0 is the embedding row and comes from the baseline reading, and a run that read one row has no
+        # adjacent mean to name (issue #143, PR #170 review rounds 2 and 6).
+        "cosine_adjacent_mean": (float(cosine_similarity_matrix(diagnostic_stack).diagonal(1).mean())
+                                 if diagnostic_stack.shape[0] > 1 else None),
+        "cosine_adjacent_mean_read_on": ((("the rows the method answered, in the order the run read them. Row 0, "
+                                           "the embedding row, is not one of them") if reads_method
+                                          else "the per-layer directions the run read")
+                                         if diagnostic_stack.shape[0] > 1 else
+                                         "nothing: the run read one row, so there is no adjacent mean to name"),
         "b1_filter": filter_stats,
         "orthogonalize": bool(args.orthogonalize),
     }

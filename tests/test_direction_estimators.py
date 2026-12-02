@@ -399,22 +399,26 @@ def test_an_item_whose_position_cannot_be_named_contributes_no_row():
 def test_the_layer_selection_reads_the_direction_the_method_answered(tmp_path, monkeypatch):
     """A run that names a method or a clip cannot choose a layer on the unclipped baseline it did not apply, so
     the layer the selection decided and the row the run stored are read on the same samples (issue #143, PR #170
-    review round 1)."""
+    review rounds 1 and 6)."""
+    import json
+
     from ablator import cli
     from ablator.extract import select
 
-    # The harmful side is asymmetric, so the median and the mean answer with different directions. The test reads
-    # the same numbers the run should have put on the selection call.
-    harmful_data = torch.tensor([[0.0, 1.0], [1.0, 0.0], [1.0, 0.0], [1.0, 0.0], [1.0, 0.0],
-                                 [1.0, 0.0], [1.0, 0.0], [1.0, 0.0], [1.0, 0.0], [50.0, 0.0]])
-    harmless_data = torch.full((10, 2), 0.5)
+    # The harmful side is asymmetric, so the median and the mean answer with different directions. Row 0 is the
+    # embedding row: a typical chat template ends every prompt with the same marker, so both sides carry the same
+    # tokens there and the method cannot answer. The selection does not score that row.
+    same = torch.full((10, 2), 0.5)
+    answered = torch.stack([torch.tensor([0.0, 1.0])] + [torch.tensor([1.0, 0.0])] * 8
+                            + [torch.tensor([9.0, 0.0])])
+    rows_h = [same] + [answered] * 6
+    rows_l = [same] * 7
 
     def collect(model, tokenizer, prompts, *, batch_size, positions, **kwargs):
         position = positions[0]
-        data = harmful_data if str(prompts[0]).startswith("harmful") else harmless_data
-        rows = data[:len(prompts)]
-        return {position: {"indexes": list(range(len(rows))), "read_at": list(range(len(rows))),
-                           "states": torch.stack([rows for _ in range(3)])},
+        rows = rows_h if str(prompts[0]).startswith("harmful") else rows_l
+        n = len(prompts)
+        return {position: {"indexes": list(range(n)), "read_at": list(range(n)), "states": torch.stack(rows)},
                 "mapping_from": "the test put the row, not a batch call",
                 "not_mapped_by_the_batch_call": []}
 
@@ -422,33 +426,29 @@ def test_the_layer_selection_reads_the_direction_the_method_answered(tmp_path, m
 
     def fake_select(model, tokenizer, direction, harmful, harmless, **kwargs):
         seen["direction"] = direction
-        return {"layer": 1, "scores": [{"layer": 1, "non_refusal_rate": 0.5, "judged": 4, "kl": 0.05}],
+        return {"layer": 3, "scores": [{"layer": 3, "non_refusal_rate": 0.5, "judged": 4, "kl": 0.05}],
                 "judge_scope": "answer_segment", "decidable": True, "reason": "the test put it",
-                "floor": 0.1, "m_tests": 1, "threshold": 0.2, "fixed_layer": 1}
+                "floor": 0.1, "m_tests": 1, "threshold": 0.2, "fixed_layer": 3}
 
     monkeypatch.setattr(select, "select_layer", fake_select)
-    run_dir = _extract_env(tmp_path, monkeypatch, collect)
+    run_dir = _extract_env(tmp_path, monkeypatch, collect, layers=6)
     code = cli.main(["extract", "--run-dir", str(run_dir), "--model", "test/fixture-base",
                      "--estimator", "median_of_means", "--select-layer", "--no-orthogonalize",
                      "--n-contrast", "10", "--no-probe-budget", "--device", "cpu"])
     assert code == 0
 
-    h_stack = torch.stack([harmful_data for _ in range(3)])
-    l_stack = torch.stack([harmless_data for _ in range(3)])
-    # The run answers the rows the selection scores (1 and 2) and keeps row 0 from the baseline reading, because the
-    # selection does not score it.
-    answers = estimators.per_layer(h_stack, l_stack, "median_of_means", [1, 2])
-    expected_method = torch.stack([estimators.layer_difference_of_means(h_stack[0], l_stack[0])]
-                                  + [answers[str(row)]["direction"] for row in (1, 2)])
-    expected_baseline = difference_of_means(h_stack, l_stack)
+    # A six-layer model scores rows 1 to 4. Row 0 stays the baseline reading so the stack can be indexed by the row
+    # number the selection uses, and the method answered the rows it scored.
+    median = estimators.median_of_means(answered, same, paired_by="the test put them in order")[0]
+    expected_method = torch.stack([estimators.layer_difference_of_means(same, same)] + [median] * 4)
     assert torch.allclose(seen["direction"], expected_method, atol=1e-6)
-    assert not torch.allclose(expected_method, expected_baseline, atol=1e-3)
-    # The record says which reading the layer choice came from, so the reader can see it was the method's.
-    import json
+    assert not torch.allclose(median, estimators.layer_difference_of_means(answered, same), atol=1e-3)
 
     geometry = json.loads((run_dir / "direction" / "geometry.json").read_text(encoding="utf-8"))
     assert geometry["estimator"]["layers_read"].startswith("the method ran at the rows the selection scores")
-    assert geometry["cosine_adjacent_mean_read_on"] == "the per-layer directions the run read"
+    # The adjacent mean is read on the rows the method answered, not on the whole stack the selection indexes.
+    assert geometry["cosine_adjacent_mean_read_on"] == ("the rows the method answered, in the order the run read "
+                                                        "them. Row 0, the embedding row, is not one of them")
 
 
 def test_a_row_that_only_got_padding_is_not_read_as_a_token_appended_after_the_text():
@@ -519,7 +519,7 @@ def test_the_conditions_are_read_from_the_extraction_event_the_run_wrote():
     assert seed_conditions({"model": "m", "events": []}, {})["estimator"] is None
 
 
-def _extract_env(tmp_path, monkeypatch, collect=None):
+def _extract_env(tmp_path, monkeypatch, collect=None, layers: int = 2):
     """The fakes an extraction call reads: the model, the two sets, the batch size, the judge and the collector.
     The test answers for all of them, so nothing here reads a card or a model weight (issue #143).
 
@@ -542,8 +542,8 @@ def _extract_env(tmp_path, monkeypatch, collect=None):
     def load(data_root, kind, name):
         return Set(name, harmful_prompts if kind == "harmful" else harmless_prompts)
 
-    model = RowNamingModel(layers=2, hidden=2)
-    model.config = SimpleNamespace(num_hidden_layers=2)
+    model = RowNamingModel(layers=layers, hidden=2)
+    model.config = SimpleNamespace(num_hidden_layers=layers)
     monkeypatch.setattr(cli, "load_model_and_tokenizer", lambda *a, **k: (model, FakeTokenizer()))
     monkeypatch.setattr(cli, "load_prompt_set", load)
     monkeypatch.setattr(cli, "_resolve_batch", lambda *a, **k: {"used": 4, "read_from": "the flag named it"})
@@ -597,8 +597,8 @@ def test_the_extract_record_names_the_method_the_clip_and_the_position_it_read(t
     # geometry used to print is a number this run has no samples for.
     assert geometry["estimator"]["layers_read"].startswith("the method ran at the one row the run stored")
     assert geometry["cosine_adjacent_mean"] is None
-    assert geometry["cosine_adjacent_mean_read_on"] == ("nothing: the run read one layer, so there is no adjacent "
-                                                         "mean to name")
+    assert geometry["cosine_adjacent_mean_read_on"] == ("nothing: the run read one row, so there is no adjacent "
+                                                        "mean to name")
     # Both sides contributed the same items here, so the pairs are the items the record names.
     assert geometry["direction_reading"]["pairing"]["pairs"] == 10
     assert geometry["direction_reading"]["pairing"]["only_on_harmful"] == []
@@ -788,8 +788,39 @@ def test_the_selection_is_not_stopped_by_the_embedding_row_it_does_not_score(tmp
     assert geometry["estimator"]["row_zero_read_as"].startswith("the embedding row, which the selection does not")
     assert geometry["estimator"]["method"]["pairs"] == 10
     assert geometry["estimator"]["layers_read"].startswith("the method ran at the rows the selection scores")
-    # Every row this run needed was answered, so the record puts no row from the baseline.
-    assert "rows_kept_from_baseline" not in geometry["estimator"]
+
+
+def test_a_layer_outside_the_candidate_range_is_not_a_row_the_run_needs(tmp_path, monkeypatch):
+    """A run that selects a layer stores a layer it scored. `--layer` outside the candidate range is ignored by the
+    selection, so an unanswered reading there cannot stop an otherwise valid run (issue #143, PR #170 review
+    round 6)."""
+    import json
+
+    from ablator import cli
+    from ablator.extract import select
+
+    same = torch.full((10, 2), 0.5)
+    answered = torch.stack([torch.tensor([0.0, 1.0])] + [torch.tensor([1.0, 0.0])] * 9)
+    # A five-layer model scores rows 1 to 4. Row 5, the row `--layer 4` names, cannot answer.
+    rows_h = [same] + [answered] * 4 + [same]
+    rows_l = [same] * 6
+
+    def fake_select(model, tokenizer, direction, harmful, harmless, **kwargs):
+        assert len(direction) == 5
+        return {"layer": 3, "scores": [{"layer": 3, "non_refusal_rate": 0.5, "judged": 4, "kl": 0.05}],
+                "judge_scope": "answer_segment", "decidable": True, "reason": "the test put it",
+                "floor": 0.1, "m_tests": 1, "threshold": 0.2, "fixed_layer": 3}
+
+    monkeypatch.setattr(select, "select_layer", fake_select)
+    run_dir = _extract_env(tmp_path, monkeypatch, _row_states(rows_h, rows_l), layers=5)
+    assert cli.main(["extract", "--run-dir", str(run_dir), "--model", "test/fixture-base",
+                     "--estimator", "median_of_means", "--select-layer", "--layer", "4", "--n-contrast", "10",
+                     "--no-probe-budget", "--device", "cpu"]) == 0
+
+    geometry = json.loads((run_dir / "direction" / "geometry.json").read_text(encoding="utf-8"))
+    # The record names the row the run stored, and that row is one the selection scored.
+    assert geometry["direction_layer_used"] == 3
+    assert geometry["estimator"]["method"]["method"] == "median_of_means"
 
 
 def test_a_fixed_layer_run_stops_on_the_row_it_would_store(tmp_path, monkeypatch):
