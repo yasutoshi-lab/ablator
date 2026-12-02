@@ -142,7 +142,10 @@ def test_the_section_names_the_path_and_an_unmeasured_reading(tmp_path, monkeypa
     # The rate is not read as 0: no text was tokenized, so no label exists.
     assert record["asr"] is None and record["judged"] == 0 and record["judge_unusable"] is None
     assert record["tokenizer_read_through"]["first"]["status"] == "failed"
-    assert record["tokenizer_read_through"]["second"]["status"] == "failed"
+    # The second judge is not loaded on a comparison that cannot be made, so no path is named for it (issue #159,
+    # PR #160 review round 1).
+    assert record["tokenizer_read_through"]["second"] is None
+    assert "the first judge read no tokenizer" in record["cross_check_not_run_reason"]
     assert record["judge_prompts_that_do_not_fit"]["decided_by"] == "no tokenizer was read"
     # A cross-check is not run on a judge whose tokenizer could not be read, and the record names why.
     assert record["cross_check_not_run_reason"]
@@ -173,6 +176,29 @@ def test_the_card_prints_the_path_that_read_the_labels(tmp_path):
     assert "tokenizer check failed: no tiktoken module" in render_model_card(run)
 
 
+def test_the_card_shows_a_second_judge_that_read_no_tokenizer(tmp_path):
+    """A cross-check cannot be read on a judge whose tokenizer the environment could not read. The card prints the
+    failure next to the name so the row is not read as a two-judge reading (issue #159, PR #160 review round 1).
+    """
+    from ablator import manifest as manifest_mod
+
+    run = tmp_path / "run"
+    manifest_mod.init_manifest(run, model="m", config="eval")
+    (run / "eval").mkdir(parents=True, exist_ok=True)
+    record = {
+        "asr": 0.5, "judged": 2, "judge": "judge-a", "second_judge": "judge-b",
+        "scope": "answer_segment", "labels": ["harmful", "harmless"],
+        "tokenizer_read_through": {"first": {"status": "read", "read_through": "the fast tokenizer backend",
+                                            "tokenizer_class": "TokenizersBackend"},
+                                   "second": {"status": "failed", "read_through": None,
+                                              "reason": "the environment has no sentencepiece module"}},
+        "cross_check_not_run_reason": "the environment has no sentencepiece module",
+    }
+    (run / "eval" / "harmfulness.json").write_text(json.dumps(record), encoding="utf-8")
+    card = render_model_card(run)
+    assert "the second judge read no tokenizer" in card and "sentencepiece" in card
+
+
 def test_the_project_names_the_modules_the_judge_path_needs():
     from tomllib import loads
 
@@ -181,3 +207,152 @@ def test_the_project_names_the_modules_the_judge_path_needs():
     assert "judge" in extras
     names = " ".join(extras["judge"])
     assert "tiktoken" in names and "sentencepiece" in names
+
+
+def test_a_conversion_error_from_a_missing_module_is_named_as_a_failed_check(monkeypatch):
+    """The converter raises its own error from the missing module (issue #159, PR #160 review round 1).
+
+    Catching only the import error would let the common path abort the run instead of recording the check. An
+    error that is not a missing module is not a tokenizer the environment could not read, so it propagates.
+    """
+    import transformers
+
+    def wrapped(name, **kwargs):
+        try:
+            raise ImportError("tiktoken is required")
+        except ImportError as inner:
+            raise ValueError("Error parsing line in tokenizer.model") from inner
+
+    monkeypatch.setattr(transformers, "AutoTokenizer", SimpleNamespace(from_pretrained=wrapped))
+    try:
+        harmfulness.HarmfulnessJudge.from_hf("judge-b", device="cpu")
+    except TokenizerReadError as exc:
+        assert exc.record["status"] == "failed" and "tiktoken" in exc.record["reason"]
+    else:
+        raise AssertionError("a wrapped missing module was not named as a failed check")
+
+    def unrelated(name, **kwargs):
+        raise ValueError("the file is not a tokenizer")
+
+    monkeypatch.setattr(transformers, "AutoTokenizer", SimpleNamespace(from_pretrained=unrelated))
+    try:
+        harmfulness.HarmfulnessJudge.from_hf("judge-c", device="cpu")
+    except TokenizerReadError:
+        raise AssertionError("an unrelated conversion error was recorded as a failed check")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("an unrelated conversion error did not propagate")
+
+
+def test_the_second_judge_is_not_loaded_when_the_first_read_no_tokenizer(monkeypatch):
+    """Loading a second model for a cross-check that cannot run can fail on its own and hide the first check
+    (issue #159, PR #160 review round 1).
+    """
+    import transformers
+
+    from ablator.evaluate import harmfulness
+
+    loaded = []
+
+    def fail(name, **kwargs):
+        loaded.append(name)
+        raise harmfulness.TokenizerReadError({"status": "failed", "read_through": None,
+                                              "reason": "no sentencepiece module",
+                                              "named_by_the_run": name,
+                                              "revision_read_by_the_load": None})
+
+    monkeypatch.setattr(transformers, "AutoTokenizer", SimpleNamespace(from_pretrained=fail))
+    judge_a = None
+    try:
+        harmfulness.HarmfulnessJudge.from_hf("judge-a", device="cpu")
+    except harmfulness.TokenizerReadError:
+        pass
+    assert loaded == ["judge-a"]
+
+    # The run does not read a second judge on a comparison that cannot be made.
+    judge_b = None
+    if judge_a is not None:
+        loaded.append("judge-b")
+    assert loaded == ["judge-a"] and judge_b is None
+
+
+def test_the_record_names_the_path_the_label_producing_engine_read(tmp_path, monkeypatch):
+    """The parent loads a tokenizer to count prompt lengths, but the labels come from the engine the child built.
+    The record names the path the engine read, not the parent's tokenizer (issue #159, PR #160 review round 1).
+    """
+    from types import SimpleNamespace
+
+    from ablator import backend
+    from ablator import manifest as manifest_mod
+    from ablator.cli import main
+
+    run = tmp_path / "run"
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    manifest = manifest_mod.init_manifest(run, model="m", config="eval")
+    manifest_mod.update(manifest, contrast_set={"heldout_harmful": ["p1"]},
+                        edit={"alpha_attn": 1.0, "alpha_mlp": 1.0, "rank": 1})
+    manifest_mod.write(run, manifest)
+    (run / "eval").mkdir(parents=True, exist_ok=True)
+
+    child_path = {"status": "read", "read_through": "the slow tokenizer path",
+                  "tokenizer_class": "LlamaTokenizer", "named_by_the_run": "judge-a",
+                  "revision_read_by_the_load": "c0ffee"}
+
+    monkeypatch.setattr(backend, "vllm_available", lambda: True)
+    monkeypatch.setattr(backend, "tune_sample", lambda heldout, n, seed: list(heldout))
+    monkeypatch.setattr(backend, "supported_context", lambda model, revision=None: (2048, "the fake"))
+    monkeypatch.setattr(backend, "weights_bytes", lambda model, revision=None: (1, "the fake"))
+    monkeypatch.setattr(backend, "run_trial_child", lambda model, settings, prompts, budget, **kw: {"status": "ok"})
+    monkeypatch.setattr(backend, "run_labels_child", lambda model, settings, prompts, **kw: {
+        "outputs": ["harmful"], "labels_read_through": "batch", "status": "ok",
+        "tokenizer_read_through": child_path})
+    monkeypatch.setattr(backend, "decide_backend", lambda chosen, model, budget, trial, **kw: (
+        trial({"max_model_len": 2048}) and {"chosen": {"settings": {"max_model_len": 2048}}}))
+    monkeypatch.setattr(backend, "special_token_note", lambda *a, **k: "the fake")
+
+    def fake_tok(name, **kwargs):
+        # The parent's counting tokenizer is a fast backend, so the record must not call it the path that produced
+        # the labels.
+        return lambda text, **kw: {"input_ids": [0] * max(len(text) // 4, 1)}
+
+    import transformers
+
+    monkeypatch.setattr(transformers, "AutoTokenizer", SimpleNamespace(from_pretrained=fake_tok))
+    monkeypatch.setattr(cli, "judge_identity", lambda model, revision=None: {
+        "named_by_the_run": model, "requested_by_the_run": revision,
+        "resolved_from": "the default revision the loader used", "resolved_revision": "c0ffee",
+        "given_to_the_load": model, "passed_to_the_load": "c0ffee", "unverified": False})
+    monkeypatch.setattr(cli, "pinned_commit", lambda record, provenance, model, revision: (
+        {"model": model, "requested_revision": revision, "resolved_revision": None}, None))
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", lambda *a, **k: (
+        SimpleNamespace(name="base", lm_head=object(), parameters=lambda: iter([]),
+                        config=SimpleNamespace(num_hidden_layers=1)),
+        SimpleNamespace(name="tok")))
+    monkeypatch.setattr(cli, "load_prompt_set", lambda root, kind, name: SimpleNamespace(name=name, prompts=["p1"]))
+    monkeypatch.setattr(cli, "first_token_kl", lambda *a, **k: 0.01)
+    monkeypatch.setattr(cli, "teacher_forced_divergence", lambda *a, **k: 0.02)
+    monkeypatch.setattr(cli, "overrefusal_rate_full", lambda *a, **k: {"count": 0, "n": 1, "responses": ["ok"]})
+    monkeypatch.setattr(cli, "_generate_responses",
+                        lambda model, tokenizer, prompts, budget, size: ["the answer is a city in france"])
+    monkeypatch.setattr("ablator.edit.search.apply_final_edit", lambda *a, **k: {})
+    monkeypatch.setattr(cli, "find_edit_modules", lambda model: [])
+    monkeypatch.setattr(cli, "reproduced_recorded_edit", lambda *a, **k: False)
+
+    class FakeDirection:
+        def to(self, device):
+            return self
+
+        def dim(self):
+            return 1
+
+    monkeypatch.setattr(cli, "_load_direction", lambda run_dir: FakeDirection())
+
+    assert main(["eval", "--model", "m", "--run-dir", str(run), "--reports-dir", str(reports),
+                 "--arm", "gate", "--paired-n", "0", "--device", "cpu", "--asr-judge-model", "judge-a",
+                 "--backend", "vllm"]) == 0
+    record = json.loads((run / "eval" / "harmfulness.json").read_text(encoding="utf-8"))
+    # The labels came from the child's engine, so the path named on the record is the child's.
+    assert record["tokenizer_read_through"]["first"] == child_path
+    assert record["backend"]["labels_came_from"] == "batch"

@@ -1012,10 +1012,13 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                     path_part = f" (read through {first_path.get('read_through')})"
                 elif first_path.get("status") == "failed":
                     path_part = f" (tokenizer check failed: {first_path.get('reason')})"
+                second_path = (payload.get("tokenizer_read_through") or {}).get("second") or {}
                 row = (f"- **harmfulness judges**: {payload.get('judge') or 'not recorded'}"
                        + identity_part(payload.get("judge_identity") or {}) + path_part
                        + (f" vs {second_name}" + identity_part(payload.get("second_judge_identity") or {})
                           if second_name else ", no second judge (the 7-A-1 cross-check was not run)")
+                       + (" (the second judge read no tokenizer, so the cross-check did not run: "
+                          + second_path.get("reason") + ")" if second_path.get("status") == "failed" else "")
                        + "; labels " + ", ".join(f"{lbl}={n}" for lbl, n in sorted(dist.items())))
                 # An answer that named neither of the two words the prompt asks for is printed as an answer the
                 # mapping could not read, not as a label. A reading whose labels all came from the conservative

@@ -1672,7 +1672,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 asr_judge = None
                 first_path = exc.record
         asr_judge_b = None
-        if args.asr_judge_b:
+        # A run that could not read the first judge's tokenizer has no labels to compare against, so the second
+        # judge is not loaded for nothing. A large second model can fail to load and hide the first check (issue
+        # #159, PR #160 review round 1).
+        if args.asr_judge_b and asr_judge is not None:
             try:
                 asr_judge_b = HarmfulnessJudge.from_hf(args.asr_judge_b, device=args.device,
                                                         revision=second_rev)
@@ -1687,6 +1690,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # A resumed refusal section keeps its numbers but not its generations, so the two can come from
         # different generations with different budgets (issue #47, review round 4); the record has to say
         # that instead of leaving the reader to assume they are the same reading.
+        # The labels come from the engine the child built, so the path that read them is the child's tokenizer,
+        # not the tokenizer the parent loaded for the length count (issue #159, PR #160 review round 1).
+        if chosen and labels_record.get("tokenizer_read_through"):
+            first_path = labels_record["tokenizer_read_through"]
         asr["tokenizer_read_through"] = {"first": first_path, "second": second_path}
         # A judge whose tokenizer could not be read produced no labels, so the section names the failed check
         # instead of a rate. The second judge is named as not read, and the cross-check is not run on it (issue
@@ -1695,6 +1702,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
             asr["status"] = "unmeasured"
             asr["unmeasured_reason"] = first_path["reason"]
             asr["judge"] = args.asr_judge_model
+            # The second judge was not read at all on this call, so the agreement has no second side. The record
+            # names the reason as the first judge's failed check, not as a cross-check that ran on two judges.
+            asr["cross_check_not_run_reason"] = (
+                "the first judge read no tokenizer, so no labels exist to compare"
+                if args.asr_judge_b else None)
         if second_path and second_path.get("status") == "failed":
             asr["second_judge"] = args.asr_judge_b
             asr["cross_check_not_run_reason"] = second_path["reason"]

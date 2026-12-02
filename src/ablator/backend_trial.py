@@ -27,7 +27,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if (ROOT / "src").is_dir():
     sys.path.insert(0, str(ROOT / "src"))
 
-from ablator import backend
+from ablator import backend, provenance
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -74,6 +74,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         engine = backend.build_vllm_engine(settings, args.model, device_index=args.device_index,
                                      revision=args.revision)
+        # The tokenizer the engine holds is the path the labels were read through, so the record names it from the
+        # process that produced the labels (issue #159, PR #160 review round 1).
+        record["tokenizer_read_through"] = provenance.tokenizer_path(
+            getattr(engine, "tokenizer", None), args.model, args.revision)
         for _ in range(max(args.warmup, 0)):
             backend.generate_and_measure(engine, prompts[:1], args.budget)
         tokens, seconds, texts = backend.generate_and_measure(

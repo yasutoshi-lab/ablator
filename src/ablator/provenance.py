@@ -85,6 +85,22 @@ def resolved_commit(source: str, revision: str | None) -> str | None:
         return None
 
 
+def tokenizer_path(tokenizer, named_by: str, revision: str | None) -> dict[str, Any]:
+    """Which path read the tokenizer (issue #159).
+
+    A fast backend and a slow path can tokenize the same text differently, so the labels a judge gives belong to
+    one of the two. The record names the path the judge read, next to the class it was read through. A tokenizer
+    read in a parent is not the tokenizer a child process used, so the identity is taken from the path that
+    produced the labels (issue #159, PR #160 review round 1).
+    """
+    fast = getattr(tokenizer, "backend", None) is not None or type(tokenizer).__name__.endswith("Fast")
+    return {"status": "read",
+            "read_through": "the fast tokenizer backend" if fast else "the slow tokenizer path",
+            "tokenizer_class": type(tokenizer).__name__,
+            "named_by_the_run": named_by,
+            "revision_read_by_the_load": revision}
+
+
 def judge_identity(model: str | None, revision: str | None = None) -> dict | None:
     """The judge the run named, and the commit that name resolved to before the judge was read (issue #157).
 
