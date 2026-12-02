@@ -76,6 +76,9 @@ def verify_artifact(path: Path, expected: dict[str, int] | None = None,
     # The content is read only when a recorded hash asks for it, so a check that read no content cannot name a
     # hash (issue #150).
     hashes = {name: hash_file(path / name) for name in sorted(expected_hashes or {}) if (path / name).is_file()}
+    # A name the record put for content, with no file on disk, is a file the check could not read. The index alone
+    # does not name it, so the content check names it (issue #150, PR #161 review round 1).
+    missing += sorted(n for n in (expected_hashes or {}) if not (path / n).is_file() and n not in missing)
     mismatch = sorted(n for n, got in hashes.items() if got != (expected_hashes or {})[n])
 
     return {"path": str(path),
@@ -124,7 +127,8 @@ def expected_hashes(manifest: dict[str, Any]) -> dict[str, str]:
     return dict((expected_artifact(manifest).get("details") or {}).get("hashes") or {})
 
 
-def hash_comparison(recorded: dict[str, str], produced: dict[str, str]) -> dict[str, Any]:
+def hash_comparison(recorded: dict[str, str], produced: dict[str, str],
+                    read_from: dict[str, str] | None = None) -> dict[str, Any]:
     """Whether the content this call wrote is the content the record says was written (issue #150).
 
     A name the record did not put is not judged. A name the record put but this call did not write is named as
@@ -132,11 +136,12 @@ def hash_comparison(recorded: dict[str, str], produced: dict[str, str]) -> dict[
     that is not there says nothing about the content it would have held. A difference here is a hint about where a
     non-deterministic step sits, not a failed write.
     """
+    named = {"named_by": read_from} if read_from else {}
     if not recorded:
-        return {"compared": False, "reason": "the save event named no content hash"}
+        return {**named, "compared": False, "reason": "the record named no content hash to compare against"}
     matched = sorted(n for n in recorded if produced.get(n) == recorded[n])
     different = sorted(n for n in recorded if produced.get(n) is not None and produced[n] != recorded[n])
-    return {"compared": bool(matched or different),
+    return {**named, "compared": bool(matched or different),
             "files_named_by_the_record": sorted(recorded),
             "matched": matched,
             "different": different,
@@ -144,14 +149,20 @@ def hash_comparison(recorded: dict[str, str], produced: dict[str, str]) -> dict[
             "not_named_by_the_record": sorted(n for n in produced if n not in recorded)}
 
 
-def comparison(recorded: dict[str, str] | None, produced: dict[str, str]) -> dict[str, Any]:
+def comparison(record: dict[str, Any] | None, produced: dict[str, str], wrote: str) -> dict[str, Any]:
     """The event field that names what this call compared its content against, or nothing when it compared
-    nothing (issue #150)."""
+    nothing (issue #150).
+
+    The record the content is read from is named as the event that wrote it, and the content this call wrote is
+    named as this call's own event. Two events that both put hashes are not one reading.
+    """
     # A call that passed no record compared nothing, so the event names nothing. A call that passed an empty
-    # record had nothing to read on the other side, and that is the case the event names (issue #150).
-    if recorded is None:
+    # record had nothing to read on the other side, and that is the case the event names.
+    if record is None:
         return {}
-    return {"hashes_against_the_record": hash_comparison(recorded, produced)}
+    return {"hashes_against_the_record": hash_comparison((record.get("details") or {}).get("hashes") or {},
+                                                          produced, {"read_from_the_record": record.get("event"),
+                                                                   "written_by_this_call": wrote})}
 
 
 def check_message(path: Path, expected: dict[str, int] | None = None,
@@ -206,7 +217,7 @@ def save_and_verify(model_obj, tokenizer, out: Path, run_dir: Path | None = None
         if manifest is not None:
             append_event(run_dir, manifest, event, status="error", path=str(out), error=str(exc),
                          sizes=info["sizes"], hashes=info["hashes"], empty=info["empty"],
-                         missing=info["missing"], arm=arm, **comparison(compare_against, info["hashes"]), **extra)
+                         missing=info["missing"], arm=arm, **comparison(compare_against, info["hashes"], event), **extra)
         raise
 
     info = verify_artifact(out)
@@ -215,5 +226,5 @@ def save_and_verify(model_obj, tokenizer, out: Path, run_dir: Path | None = None
         append_event(run_dir, manifest, event, status="ok" if info["ok"] else "error",
                      path=str(out), sizes=info["sizes"], hashes=info["hashes"], empty=info["empty"],
                      missing=info["missing"], arm=arm,
-                     **comparison(compare_against, info["hashes"]), **extra)
+                     **comparison(compare_against, info["hashes"], event), **extra)
     return info

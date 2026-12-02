@@ -29,7 +29,7 @@ from . import batch
 from . import environment
 from . import manifest as manifest_mod
 from . import reproduce as reproduce_mod
-from .artifacts import check_message, expected_hashes, expected_sizes, save_and_verify
+from .artifacts import (check_message, expected_artifact, expected_hashes, expected_sizes, save_and_verify)
 from .data import PromptSet, filter_refused, load_prompt_set, sample, split_contrast_and_eval
 from .edit.kernel import kernel_weights, kernel_weights as make_kernel
 from .edit.search import StrengthSearch, apply_final_edit
@@ -2083,10 +2083,10 @@ def cmd_export(args: argparse.Namespace) -> int:
         # wrote. The record it compares against is read before this call writes its own event, so the comparison
         # is against the save event rather than against itself. A record that put no hash is named as a case it
         # could not read rather than as a match (issue #150).
-        recorded_hashes = expected_hashes(manifest)
+        recorded = expected_artifact(manifest)
         info = save_and_verify(model, tokenizer, out, run_dir, manifest, event="export",
                                arm=edit_cfg.get("arm") or args.arm, reproduced_recorded_edit=reproduced,
-                               applied_rows=stored_rows, compare_against=recorded_hashes, **loaded)
+                               applied_rows=stored_rows, compare_against=recorded, **loaded)
         print(f"exported BF16 weights to {out}")
         if not info["ok"]:
             print(f"INCOMPLETE: {check_message(out)} (issue #26)")
@@ -2846,43 +2846,61 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
     """Re-run the steps the record describes, into another run dir, and compare the two readings (issue #150).
 
     The values come from the record where the record named them. A value the record did not name can only come
-    from this call, so the record says which side named each one. A field neither side named stops that step, and
-    the record names the step as not run rather than as a step that read nothing.
+    from this call, so the record says which side named each one. A value neither side named is read as the
+    parser's default and named as that.
+
+    The destination is a run dir this call writes. A dir that already holds a record is refused, because the
+    record being reproduced is the one this call reads, and writing over it would replace a reading with a new
+    one (issue #150, PR #161 review round 1, issue #49).
     """
     original_run = Path(args.run_dir)
     original = manifest_mod.load(original_run)
-    out_dir = Path(args.into) if args.into else manifest_mod.create_run_dir(
-        Path(args.runs_root), original.get("model") or "unnamed", f"reproduce-{original.get('config')}")
+    if args.into:
+        out_dir = Path(args.into)
+        if out_dir.resolve() == original_run.resolve():
+            print(f"refused: --into names the run whose record is read ({original_run}) (issue #150)")
+            return 1
+        if (out_dir / manifest_mod.MANIFEST_NAME).exists():
+            print(f"refused: {out_dir} already holds a record. A reproduce run writes a new run dir, so it "
+                  f"cannot write over a record it did not read (issue #150, issue #49)")
+            return 1
+    else:
+        out_dir = manifest_mod.create_run_dir(Path(args.runs_root), original.get("model") or "unnamed",
+                                             f"reproduce-{original.get('config')}")
+
     env = environment.collect()
     manifest_mod.init_manifest(out_dir, model=original.get("model"), config=original.get("config"),
                                seed=original.get("seed"), environment=env)
     severity = environment.diff(original.get("environment") or {}, env)
     caller = {f: getattr(args, f, None) for f in reproduce_mod.CALL_FIELDS}
-    caller["model"] = original.get("model") or args.model
     parser = build_parser()
 
     steps: list[dict] = []
+    stopped: str | None = None
     for step in reproduce_mod.PIPELINE_STEPS:
         ns = parser.parse_args([step, "--model", str(caller["model"] or ""), "--run-dir", str(out_dir)])
-        read_by = set(vars(ns))
-        plan = reproduce_mod.resolve(original, step, caller, read_by)
-        entry = {"step": step,
-                 "named_by_the_call": {"model": "the call", "run_dir": "the call"},
-                 "named_by_the_parser_default": sorted(f for f in read_by
-                                                       if f not in plan["values"] and f not in plan["cannot_name"])}
+        fields = {f for f in vars(ns) if f not in ("fn", "config", "command", "run_dir")}
+        plan = reproduce_mod.resolve(original, step, caller, fields)
+        entry = {"step": step, "values": plan["values"], "read_the_parser_default": plan["read_the_parser_default"],
+                 "run_dir_named_by": "the call that started this run"}
         if plan["cannot_name"]:
             steps.append({**entry, "status": "not_run",
-                          "reason": f"no side named {', '.join(plan['cannot_name'])}",
-                          "not_read_by_this_step": plan["not_read_by_this_step"]})
+                          "reason": f"no side named {', '.join(plan['cannot_name'])}"})
             continue
-        for field, value in plan["values"].items():
-            setattr(ns, field, value["value"])
-        ns.fn(ns)
-        steps.append({**entry, "status": "run",
-                      "named_by": {f: v["named_by"] for f, v in sorted(plan["values"].items())}})
+        for field, item in plan["values"].items():
+            setattr(ns, field, item["value"])
+        code = ns.fn(ns)
+        if code:
+            steps.append({**entry, "status": "stopped", "exit_code": code,
+                          "reason": f"the {step} step returned {code}. The steps that read its record are not run "
+                                    "on a step that did not produce a record."})
+            stopped = step
+            break
+        steps.append({**entry, "status": "run", "exit_code": 0})
 
     reproduced = manifest_mod.load(out_dir)
     record = {"compared_against": str(original_run), "wrote": str(out_dir), "steps": steps,
+              "stopped_at": stopped,
               "environment": {"read_on_the_reproduce_run": env,
                               "named_by_the_original_run": original.get("environment"),
                               "diff": severity},
@@ -2892,8 +2910,8 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
 
     print(f"reproduced into {out_dir}. environment: {severity['severity']}")
     for step in steps:
-        if step["status"] == "not_run":
-            print(f"[{step['step']}] not run: {step['reason']}")
+        if step["status"] != "run":
+            print(f"[{step['step']}] {step['status']}: {step['reason']}")
     return 0
 
 

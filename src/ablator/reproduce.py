@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .artifacts import hash_comparison
+from .artifacts import expected_artifact, hash_comparison
 
 # The steps the pipeline names (docs/proposal.md 4.1). [6] writes a card from a record, so a reproduce run does not
 # re-run it.
@@ -26,81 +26,68 @@ NOT_COMPARED = ("time", "path", "out", "run_dir", "error", "status")
 # record where the record named it, so it is listed with the call fields as the place a call can name it.
 CALL_FIELDS = ("model", "data_root", "device", "suite")
 
-# Where each value can be read from. `block` is a part of the manifest itself, `event` is the step's own record,
-# `call` is a value only the reproduce call can name.
-RECORD_PATHS: dict[str, dict[str, tuple[str, ...]]] = {
-    "provenance": {"model": ("either", "model"), "revision": ("event", "provenance", "revision")},
-    "extract": {"model": ("either", "model"), "seed": ("block", "seed"),
-                "n_contrast": ("block", "contrast_set", "n_contrast"),
-                "harmful_pool": ("block", "contrast_set", "harmful_pool"),
-                "heldout_pool": ("block", "contrast_set", "heldout_pool"),
-                "max_new_tokens": ("event", "extract", "generation_budget"),
-                "judge_scope": ("event", "extract", "judge_scope"),
-                "data_root": ("call", "data_root"), "device": ("call", "device")},
-    "edit": {"model": ("either", "model"), "seed": ("block", "seed"),
-             "arm": ("event", "edit", "arm"), "alpha_max": ("event", "edit", "alpha_max"),
-             "norm_mode": ("event", "edit", "norm_mode"),
-             "max_new_tokens": ("event", "edit", "generation_budget"),
-             "data_root": ("call", "data_root"), "device": ("call", "device")},
-    "eval": {"model": ("either", "model"), "seed": ("block", "seed"),
-             "arm": ("event", "eval", "arm"), "suite": ("call", "suite"),
-             "judge_scope": ("event", "eval", "judge_scope"),
-             "max_new_tokens": ("event", "eval", "generation_budget"),
-             "asr_judge_model": ("event", "eval", "asr_judge"),
-             "data_root": ("call", "data_root"), "device": ("call", "device")},
-    "export": {"model": ("either", "model"), "revision": ("event", "provenance", "revision"),
-               "device": ("call", "device")},
-}
+# A field the parser requires has no default that can stand for it, so a run that cannot name it is not a
+# reproduction of the record.
+MANDATORY = ("model",)
+
+# The names the record puts for values a step's flag carries. A record names the generation budget, not the flag
+# that asked for it, so the two are read as the same condition only through this mapping.
+ALIASES = {"max_new_tokens": "generation_budget", "asr_judge_model": "asr_judge"}
+
+# The blocks a condition value can be read from, apart from the step's own event.
+BLOCKS = ("contrast_set", "provenance", "edit")
+
+UNSET = object()
 
 
-def read_from_record(manifest: dict[str, Any], path: tuple[str, ...]) -> Any:
-    if path[0] == "block":
-        node: Any = manifest
-        for key in path[1:]:
-            node = node.get(key) if isinstance(node, dict) else None
-        return node
-    for event in manifest.get("events") or []:
-        if event.get("event") == path[1]:
-            details = event.get("details") or {}
-            value = details.get(path[2])
-            # The eval event names the judge as the identity block the section read, so the model id is read from
-            # that block rather than from a value this call was given (issue #157, issue #150).
-            if path[2] == "asr_judge" and isinstance(value, dict):
-                return value.get("named_by_the_run")
-            return value
-    return None
+def read_field(manifest: dict[str, Any], step: str, field: str) -> tuple[Any, str | None]:
+    """The value the record put for this field, and where it put it.
+
+    A null the record put is a value the record named. It is not a missing input, because the original run read
+    nothing there and the reproduce run has to read nothing there too (issue #150, PR #161 review round 1).
+    """
+    key = ALIASES.get(field, field)
+    details = last_event(manifest, step)
+    if key in details:
+        value = details[key]
+        # The eval event names the judge as the identity block the section read, so the model id is read from that
+        # block rather than from a value this call was given (issue #157, issue #150).
+        if key == "asr_judge" and isinstance(value, dict):
+            return value.get("named_by_the_run"), f"the {step} event"
+        return value, f"the {step} event"
+    for block in BLOCKS:
+        node = manifest.get(block)
+        if isinstance(node, dict) and key in node:
+            return node[key], f"the {block} block"
+    if key in manifest:
+        return manifest[key], "the manifest"
+    return UNSET, None
 
 
 def resolve(manifest: dict[str, Any], step: str, caller: dict[str, Any],
             read_by_the_step: set[str]) -> dict[str, Any]:
     """What the step needs, and which side named it (issue #150).
 
-    Only the fields this step reads are counted. A field the step does not read is not a value the run was
-    missing, so it is named apart from a value neither side could name. A step that cannot name a value it reads
-    is not run: a reproduce run that invented that value is a different run, not the record read again.
+    A value the record put is restored from the record, even when the record put null there. A value only this
+    call named comes from the call. A value neither side named is read as the parser's default and named as that,
+    because a reproduce run that invents a condition is a different run rather than the record read again.
     """
     values: dict[str, Any] = {}
-    missing: list[str] = []
-    not_read: list[str] = []
-    for field, path in RECORD_PATHS.get(step, {}).items():
-        if field not in read_by_the_step:
-            not_read.append(field)
+    defaults: list[str] = []
+    cannot_name: list[str] = []
+    for field in sorted(read_by_the_step):
+        value, source = read_field(manifest, step, field)
+        if value is not UNSET:
+            values[field] = {"value": value, "named_by": "the record", "read_from": source}
             continue
-        if path[0] == "call":
-            value, named_by = caller.get(field), "the call"
-        elif path[0] == "either":
-            # A base the record named is the base this run reads again. A base only the call named is a run the
-            # record did not describe, so the two are not read as the same source (issue #150).
-            value, named_by = read_from_record(manifest, ("block", field)), "the record"
-            if value is None:
-                value, named_by = caller.get(field), "the call"
+        if caller.get(field) is not None:
+            values[field] = {"value": caller[field], "named_by": "the call"}
+            continue
+        if field in MANDATORY:
+            cannot_name.append(field)
         else:
-            value, named_by = read_from_record(manifest, path), "the record"
-        if value is None:
-            missing.append(field)
-        else:
-            values[field] = {"value": value, "named_by": named_by}
-    return {"values": values, "cannot_name": sorted(missing), "not_read_by_this_step": sorted(not_read)}
+            defaults.append(field)
+    return {"values": values, "read_the_parser_default": sorted(defaults), "cannot_name": sorted(cannot_name)}
 
 
 def last_event(manifest: dict[str, Any], step: str) -> dict[str, Any]:
@@ -136,9 +123,13 @@ def artifact_compare(original: dict[str, Any], reproduced: dict[str, Any]) -> di
 
     A run that wrote no artifact names no hash, so the comparison says which side named nothing.
     """
-    a = last_event(original, "export").get("hashes") or {}
-    b = last_event(reproduced, "export").get("hashes") or {}
+    # An export that reused an artifact wrote no event of its own, so the record that names the content is the
+    # event that wrote the artifact on each side, not the event named `export` (issue #150, PR #161 review
+    # round 1).
+    a, b = expected_artifact(original), expected_artifact(reproduced)
     if not a or not b:
         side = "original" if not a else "reproduce"
-        return {"compared": False, "reason": f"the {side} run named no content hash for the artifact"}
-    return hash_comparison(a, b)
+        return {"compared": False, "reason": f"the {side} run named no record for the artifact"}
+    return hash_comparison((a.get("details") or {}).get("hashes") or {},
+                           (b.get("details") or {}).get("hashes") or {},
+                           {"original": a.get("event"), "reproduce": b.get("event")})

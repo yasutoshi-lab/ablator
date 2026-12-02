@@ -166,14 +166,55 @@ def test_env_prints_the_block_the_record_names(tmp_path, monkeypatch, capsys):
     assert manifest["environment"] == named
 
 
-def test_a_reproduce_run_names_which_side_named_each_value(tmp_path, monkeypatch):
+def test_a_null_the_record_named_is_a_value_and_a_default_is_named_as_a_default():
+    """A record that put null read nothing there, so the reproduce run has to read nothing there too. That is not
+    a value the run was missing (issue #150, PR #161 review round 1).
+
+    A condition the record did not name is named as the parser's default, so a reproduce run that filled it in is
+    not read as the record again.
+    """
+    manifest = {"model": "test-model", "seed": 7, "contrast_set": {"heldout_pool": None},
+                "events": [{"event": "edit", "details": {"arm": "test-arm", "generation_budget": 256}}]}
+    fields = {"arm", "seed", "model", "data_root", "device", "heldout_pool", "max_new_tokens", "batch_size"}
+    plan = reproduce_mod.resolve(manifest, "edit", {"data_root": "test-data-root", "device": "test-device"}, fields)
+    assert plan["values"]["heldout_pool"] == {"value": None, "named_by": "the record",
+                                              "read_from": "the contrast_set block"}
+    assert plan["values"]["arm"]["named_by"] == "the record"
+    # The record names the generation budget, which is the value the step's budget flag carried.
+    assert plan["values"]["max_new_tokens"]["value"] == 256
+    assert plan["values"]["device"]["named_by"] == "the call"
+    assert plan["read_the_parser_default"] == ["batch_size"]
+    assert plan["cannot_name"] == []
+
+    # A field the parser requires has no default that can stand for it.
+    plan = reproduce_mod.resolve({"seed": 7}, "edit", {}, {"model"})
+    assert plan["cannot_name"] == ["model"]
+
+
+def test_a_reproduce_run_refuses_a_destination_that_already_holds_a_record(tmp_path, monkeypatch):
+    """The record being reproduced is the one this call reads, so writing over it replaces a reading with a new
+    one (issue #150, PR #161 review round 1, issue #49).
+    """
     run_dir = tmp_path / "original"
-    manifest = manifest_mod.init_manifest(run_dir, model="test-model", config="test-config", seed=7,
+    manifest_mod.init_manifest(run_dir, model="test-model", config="test-config", seed=7)
+    monkeypatch.setattr(environment, "collect", lambda: {"torch": "test-named"})
+    dest = tmp_path / "second"
+    manifest_mod.init_manifest(dest, model="test-model", config="other-run", seed=7)
+    assert main(["reproduce", "--run-dir", str(run_dir), "--into", str(dest)]) == 1
+    # The record that was already there is still the record that was already there.
+    assert manifest_mod.load(dest)["config"] == "other-run"
+    assert main(["reproduce", "--run-dir", str(run_dir), "--into", str(run_dir)]) == 1
+    assert manifest_mod.load(run_dir)["config"] == "test-config"
+
+
+def test_a_reproduce_run_names_which_side_named_each_value(tmp_path, monkeypatch):
+    manifest = manifest_mod.init_manifest(tmp_path / "original", model="test-model", config="test-config", seed=7,
                                           environment={"torch": "test-named"})
     manifest_mod.update(manifest, contrast_set={"n_contrast": 64, "harmful_pool": "test-pool",
                                                 "heldout_pool": "test-heldout"})
-    manifest_mod.append_event(run_dir, manifest, "provenance", revision="test-revision")
-    manifest_mod.append_event(run_dir, manifest, "extract", generation_budget=256, judge_scope="test-scope")
+    manifest_mod.append_event(tmp_path / "original", manifest, "provenance", revision="test-revision")
+    manifest_mod.append_event(tmp_path / "original", manifest, "extract", generation_budget=256,
+                              judge_scope="test-scope")
 
     monkeypatch.setattr(environment, "collect", lambda: {"torch": "test-named"})
     ran: list[str] = []
@@ -181,43 +222,46 @@ def test_a_reproduce_run_names_which_side_named_each_value(tmp_path, monkeypatch
     for step in reproduce_mod.PIPELINE_STEPS:
         monkeypatch.setattr(f"ablator.cli.cmd_{step}", lambda ns, s=step: (ran.append(s), 0)[1])
 
-    main(["reproduce", "--run-dir", str(run_dir), "--into", str(tmp_path / "second"),
+    main(["reproduce", "--run-dir", str(tmp_path / "original"), "--into", str(tmp_path / "second"),
           "--data-root", "test-data-root", "--device", "test-device"])
     event = manifest_mod.load(tmp_path / "second")["events"][-1]
     assert event["event"] == "reproduce"
     steps = {s["step"]: s for s in event["details"]["steps"]}
     # The record named n_contrast, so this run read it from the record. The data root is the call's, because the
     # record named the set name but not the directory the set was read from.
-    assert steps["extract"]["named_by"]["n_contrast"] == "the record"
-    assert steps["extract"]["named_by"]["data_root"] == "the call"
-    # The base is the record's, because the record named it. A call that named a different base would be
-    # a different run, so the record says which side named it.
-    assert steps["extract"]["named_by"]["model"] == "the record"
+    assert steps["extract"]["values"]["n_contrast"]["named_by"] == "the record"
+    assert steps["extract"]["values"]["data_root"]["named_by"] == "the call"
+    assert steps["extract"]["values"]["model"]["read_from"] == "the manifest"
     assert steps["extract"]["status"] == "run"
-    assert ran == ["provenance", "extract", "export"]
-    # No side named the eval tier, so the step was not run. The record names that as the reason it stopped.
-    assert steps["eval"]["status"] == "not_run"
-    assert "suite" in steps["eval"]["reason"]
-    assert steps["export"]["status"] == "run"
-    # A value the step used but neither side named is named as the parser's default, not as the run's choice.
-    assert "batch_size" in steps["extract"]["named_by_the_parser_default"]
+    # A condition neither side named is named as the parser's default, not as a value the run invented.
+    assert "batch_size" in steps["extract"]["read_the_parser_default"]
+    assert ran == ["provenance", "extract", "edit", "eval", "export"]
 
 
-def test_a_field_the_step_does_not_read_is_not_named_as_a_value_the_run_was_missing():
-    manifest = {"model": "test-model", "seed": 7, "events": [{"event": "edit", "details": {"arm": "test-arm"}}]}
-    plan = reproduce_mod.resolve(manifest, "edit", {"data_root": "test-data-root", "device": "test-device"},
-                                 {"arm", "seed", "model", "data_root", "device"})
-    # The test's step reads no alpha field, so the record cannot call it a value the run was missing.
-    assert plan["cannot_name"] == []
-    assert plan["not_read_by_this_step"] == ["alpha_max", "max_new_tokens", "norm_mode"]
-    assert plan["values"]["arm"]["named_by"] == "the record"
-    assert plan["values"]["device"]["named_by"] == "the call"
+def test_a_step_that_returned_a_nonzero_code_is_not_recorded_as_a_successful_step(tmp_path, monkeypatch):
+    """A step that stopped with a code still wrote its own record, so the reproduction cannot be read as a run
+    that produced the readings (issue #150, PR #161 review round 1).
+    """
+    manifest_mod.init_manifest(tmp_path / "original", model="test-model", config="test-config", seed=7,
+                               environment={"torch": "test-named"})
+    monkeypatch.setattr(environment, "collect", lambda: {"torch": "test-named"})
+    for step in reproduce_mod.PIPELINE_STEPS:
+        code = 1 if step == "extract" else 0
+        monkeypatch.setattr(f"ablator.cli.cmd_{step}", lambda ns, c=code: c)
+    main(["reproduce", "--run-dir", str(tmp_path / "original"), "--into", str(tmp_path / "second")])
+    event = manifest_mod.load(tmp_path / "second")["events"][-1]["details"]
+    steps = {s["step"]: s for s in event["steps"]}
+    assert steps["extract"]["status"] == "stopped"
+    assert steps["extract"]["exit_code"] == 1
+    assert event["stopped_at"] == "extract"
+    # The steps that read the extract record are not run on a step that produced no record.
+    assert "export" not in steps
 
 
 def test_the_two_readings_are_kept_apart_when_the_environment_changes_the_reading():
-    original = {"model": "m", "events": [{"event": "eval", "details": {
+    original = {"model": "test-model", "events": [{"event": "eval", "details": {
         "time": "test-time", "arm": "test-arm", "refusal_rate": 0.58, "suite": "test-suite"}}]}
-    moved = {"model": "m", "events": [{"event": "eval", "details": {
+    moved = {"model": "test-model", "events": [{"event": "eval", "details": {
         "time": "test-time", "arm": "test-arm", "refusal_rate": 0.61, "suite": "test-suite"}}]}
     judged = reproduce_mod.compare(original, moved, "changes_the_reading")
     assert judged["eval"]["matched"] == ["arm", "suite"]
@@ -226,21 +270,40 @@ def test_the_two_readings_are_kept_apart_when_the_environment_changes_the_readin
     # The moment a call happened is not a condition, so it is not compared between two runs.
     assert "time" in reproduce_mod.NOT_COMPARED
     assert reproduce_mod.compare(original, moved, "same")["eval"]["judged"] == "judged"
-    assert reproduce_mod.compare(original, {"model": "m"}, "same")["eval"]["compared"] is False
+    assert reproduce_mod.compare(original, {"model": "test-model"}, "same")["eval"]["compared"] is False
 
 
-def test_the_artifact_the_two_runs_wrote_is_compared_by_content():
-    original = {"events": [{"event": "export", "details": {"hashes": {"a.safetensors": sha("x")}}}]}
+def test_the_artifact_is_compared_against_the_record_that_wrote_it_on_each_side():
+    """An export that reused an artifact wrote no event of its own, so the content is read from the record that
+    wrote the artifact (issue #150, PR #161 review round 1).
+    """
+    original = {"events": [{"event": "save", "details": {"sizes": {"a.safetensors": 1},
+                                                          "hashes": {"a.safetensors": sha("x")}}}]}
     same = {"events": [{"event": "export", "details": {"hashes": {"a.safetensors": sha("x")}}}]}
-    moved = {"events": [{"event": "export", "details": {"hashes": {"a.safetensors": sha("y")}}}]}
     assert reproduce_mod.artifact_compare(original, same)["matched"] == ["a.safetensors"]
+    assert reproduce_mod.artifact_compare(original, same)["named_by"] == {"original": "save",
+                                                                          "reproduce": "export"}
+    moved = {"events": [{"event": "export", "details": {"hashes": {"a.safetensors": sha("y")}}}]}
     assert reproduce_mod.artifact_compare(original, moved)["different"] == ["a.safetensors"]
-    # A run that wrote no artifact names no hash, so there is nothing to compare.
+    # A run that wrote no artifact names no record, so there is nothing to compare.
     assert reproduce_mod.artifact_compare(original, {"events": []})["compared"] is False
+
+
+def test_a_record_that_named_content_for_a_file_that_is_not_on_disk_fails_the_check_without_an_index(tmp_path):
+    """The index names the files it declares. A record can name content for a file the index does not declare, so
+    the content check has to name that file itself (issue #150, PR #161 review round 1).
+    """
+    out = write_artifact(tmp_path, {"model-00001-of-00002.safetensors": "x", "config.json": "{}"})
+    info = verify_artifact(out, expected_hashes={"model-00002-of-00002.safetensors": sha("y")})
+    assert info["missing"] == ["model-00002-of-00002.safetensors"]
+    assert not info["ok"]
+    # The record named content for the file that is not there, so the check read no content for the file that is.
+    assert info["hashes"] == {}
+
+
 def test_the_export_event_names_the_record_it_compared_the_content_against(tmp_path, monkeypatch):
     """The reconstruction writes content, so the event has to name which record it compared that content against
-    (issue #150). A save that named no hash is not a match, and a file the record named but this call did not
-    write is named as not read.
+    (issue #150). A save that named no hash is not a match.
 
     The model is a fake the test put, so nothing is loaded and the suite stays inside the five-minute rule.
     """
@@ -270,6 +333,8 @@ def test_the_export_event_names_the_record_it_compared_the_content_against(tmp_p
         return manifest_mod.load(run_dir)["events"][-1]["details"]
 
     same = run_named("x")
+    assert same["hashes_against_the_record"]["named_by"] == {"read_from_the_record": "save",
+                                              "written_by_this_call": "export"}
     assert same["hashes_against_the_record"]["matched"] == ["a.safetensors"]
 
     moved = run_named("y")
