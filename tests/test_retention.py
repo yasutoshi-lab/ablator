@@ -1,10 +1,13 @@
-"""Tests for the retention rule (issue #49).
+"""Tests for the retention rule (issue #49, issue #79).
 
 A report cites run dirs, and `runs/` is gitignored, so a cited record survives only as long as the disk
 holds it. The checks here reconcile what a report cites against what is on disk, so they need no model
 load and no network — the same shape as the artifact check (issue #26). They also name which parts a
 later judgement can be re-derived from, because that is the part a disk has to hold: on a 27B run the
 judgement is the few MB of logs and labels while the artifact is 50 GB.
+
+What the checks read is repo content only where git tracks it, so these tests name the tracked set or a
+repo that cannot be answered, rather than assuming a directory (issue #79).
 """
 
 from __future__ import annotations
@@ -12,6 +15,7 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
@@ -19,8 +23,8 @@ sys.path.insert(0, str(PROJECT_ROOT))
 from ablator import manifest as manifest_mod
 from ablator.retention import (RECORD_PARTS, arm_run_dir, check_cited, check_overwrite,
                                check_readback, cited_by, cited_paths, cites_run, generation_cost,
-                               in_repo, inventory, is_stopped_attempt, record_estimate, record_part,
-                               records_recorded)
+                               in_repo, inventory, is_stopped_attempt, protection_basis, protection_note,
+                               record_estimate, record_part, records_recorded, tracked_paths)
 
 
 def build_run(run_dir: Path, files: dict[str, str]) -> Path:
@@ -67,19 +71,213 @@ def test_the_bytes_a_run_needs_are_counted_apart_from_the_bytes_its_weights_took
     assert "weight_artifact" not in held["surviving_only_on_disk"]
 
 
-def test_a_label_record_under_reports_is_repo_content_and_the_same_kind_in_a_run_dir_is_not(tmp_path):
-    assert in_repo("reports/responses/m/ours__heldout.jsonl")
-    assert not in_repo("eval/capability/samples_gsm8k_0.jsonl")
+
+
+
+def test_the_inventory_reads_the_repo_at_where_the_records_are(tmp_path, monkeypatch):
+    """A run dir inside a checkout can hold a record the repo tracked with a force-add, so the inventory asks git
+    there. A name relative to the run cannot say whether the record is repo content, and a run dir where no repo
+    answers calls nothing tracked and names that it read none (issue #79, PR #123 review round 2)."""
+    from ablator import retention
+
+    checkout = tmp_path / "checkout"
+    outside = tmp_path / "outside"
+    run = build_run(checkout / "runs" / "m" / "gate", {"manifest.yaml": "events: []\n"})
+    build_run(outside, {"manifest.yaml": "events: []\n"})
+
+    def fake_run(cmd, **kwargs):
+        if "--show-toplevel" in cmd:
+            top = str(checkout) if Path(cmd[2]).is_relative_to(checkout) else ""
+            return SimpleNamespace(returncode=0, stdout=(top + "\n").encode("utf-8"))
+        return SimpleNamespace(returncode=0, stdout=b"\0".join(part.encode("utf-8") for part in cmd[6:]))
+
+    monkeypatch.setattr(retention.subprocess, "run", fake_run)
+    held = retention.inventory(run)
+    assert held["tracking_read_from"] == str(checkout)
+    # The record inside the checkout is read as the repo names it, so a force-added record can be repo content.
+    assert held["parts"]["manifest"]["in_repo"] is True
+
+    held = retention.inventory(outside)
+    assert held["tracking_read_from"].startswith("no repo answered")
+    assert held["parts"]["manifest"]["in_repo"] is False
+
+
+def test_the_inventory_asks_git_for_the_name_the_repo_would_answer_for(tmp_path, monkeypatch):
+    """A run below the repo root names its record relative to the run, while git reads its arguments against the
+    repo. Passing the run-relative name asks about a different file (issue #79, PR #123 review round 1)."""
+    from ablator import retention
+
+    repo = tmp_path / "repo"
+    run = repo / "runs" / "m" / "gate"
+    run.mkdir(parents=True)
+    (run / "manifest.yaml").write_text("events: []\n", encoding="utf-8")
+    asked = []
+
+    def fake_tracked(repo_root, relpaths):
+        asked.extend(relpaths)
+        return set(relpaths)
+
+    monkeypatch.setattr(retention, "tracked_paths", fake_tracked)
+    held = retention.inventory(run, repo_root=repo)
+    assert asked == ["runs/m/gate/manifest.yaml"]
+    assert held["parts"]["manifest"]["in_repo"] is True
+    # A path outside the repo cannot be named by it, so the query keeps the path as it was given.
+    assert retention.repo_relative(tmp_path / "elsewhere" / "manifest.yaml", repo) == str(tmp_path / "elsewhere" / "manifest.yaml")
+
+
+def test_git_names_are_read_without_quoting(tmp_path, monkeypatch):
+    """A tracked name with a tab comes back quoted on the default output, and the quoted form is not the file the
+    run recorded, so a tracked report reads as untracked (issue #79, PR #123 review round 1)."""
+    from ablator import retention
+
+    name = "reports/a\tb.md"
+
+    def fake_run(cmd, **kwargs):
+        assert "-z" in cmd, "the names are read from output that git quotes by default"
+        return SimpleNamespace(returncode=0, stdout=(name + "\0").encode("utf-8"))
+
+    monkeypatch.setattr(retention.subprocess, "run", fake_run)
+    assert retention.tracked_paths(tmp_path, [name]) == {name}
+
+
+
+def test_a_record_type_is_preserved_only_when_every_file_of_it_is_tracked(tmp_path, monkeypatch):
+    """One force-added log does not make the other logs of the same type survive a cleanup, so the type is read on
+    the files it holds (issue #79, PR #123 review round 3)."""
+    from ablator import retention
+
+    checkout = tmp_path / "checkout"
+    run = checkout / "runs" / "m" / "gate"
+    logs = run / "eval" / "capability"
+    logs.mkdir(parents=True)
+    for name in ("samples_gsm8k_0.jsonl", "samples_gsm8k_1.jsonl"):
+        (logs / name).write_text('{"doc_id": 0}\n', encoding="utf-8")
+
+    def fake_run(cmd, **kwargs):
+        if "--show-toplevel" in cmd:
+            return SimpleNamespace(returncode=0, stdout=(str(checkout) + "\n").encode("utf-8"))
+        # Only the first log is in the repo.
+        names = [part for part in cmd[6:] if part.endswith("_0.jsonl")]
+        return SimpleNamespace(returncode=0, stdout=b"\0".join(part.encode("utf-8") for part in names))
+
+    monkeypatch.setattr(retention.subprocess, "run", fake_run)
+    held = retention.inventory(run)
+    entry = held["parts"]["per_item_log"]
+    assert entry["untracked_paths"] == ["eval/capability/samples_gsm8k_1.jsonl"]
+    assert entry["in_repo"] is False
+    assert "per_item_log" in held["surviving_only_on_disk"]
+    assert held["partially_tracked"] == ["per_item_log"]
+
+    def fake_all(cmd, **kwargs):
+        if "--show-toplevel" in cmd:
+            return SimpleNamespace(returncode=0, stdout=(str(checkout) + "\n").encode("utf-8"))
+        return SimpleNamespace(returncode=0, stdout=b"\0".join(part.encode("utf-8") for part in cmd[6:]))
+
+    monkeypatch.setattr(retention.subprocess, "run", fake_all)
+    held = retention.inventory(run)
+    assert held["parts"]["per_item_log"]["untracked_paths"] == []
+    assert held["parts"]["per_item_log"]["in_repo"] is True
+    assert held["partially_tracked"] == []
+
+def test_the_repo_is_read_at_the_reports_location_and_not_at_the_package(tmp_path, monkeypatch):
+    """An installed ablator can be pointed at a checkout that is not the package, so answering from `__file__` asks
+    the wrong directory (issue #79, PR #123 review round 1)."""
+    from ablator import retention
+
+    checkout = tmp_path / "checkout"
+    reports = checkout / "reports"
+    reports.mkdir(parents=True)
+
+    def fake_run(cmd, **kwargs):
+        assert cmd[2] == str(reports)
+        return SimpleNamespace(returncode=0, stdout=str(checkout) + "\n")
+
+    monkeypatch.setattr(retention.subprocess, "run", fake_run)
+    assert retention.repo_root_for(reports) == checkout
+
+
+def test_a_relative_reports_dir_is_resolved_before_git_is_asked(tmp_path, monkeypatch):
+    from ablator import retention
+
+    repo = tmp_path / "repo"
+    reports = repo / "reports"
+    reports.mkdir(parents=True)
+    run = repo / "runs" / "m" / "gate"
+    run.mkdir(parents=True)
+    (tmp_path / "cwd").mkdir(parents=True, exist_ok=True)
+    (reports / "compare-arms.md").write_text("記録: `runs/m/gate` の manifest\n", encoding="utf-8")
+    asked = []
+
+    def fake_tracked(repo_root, relpaths):
+        asked.extend(relpaths)
+        return {"reports/compare-arms.md"}
+
+    monkeypatch.setattr(retention, "tracked_paths", fake_tracked)
+    # The call runs from a subdirectory, so the relative `--reports-dir` is read from where the shell was standing,
+    # and the name git is asked about has to be the repo's name for the same file (issue #79, PR #123 review
+    # round 1).
+    monkeypatch.chdir(tmp_path / "cwd")
+    basis = retention.protection_basis(run, Path("../repo/reports"), repo)
+    assert basis["cited_by"] == ["compare-arms.md"]
+    assert asked == ["reports/compare-arms.md"]
+    assert basis["cited_by_tracked"] == ["reports/compare-arms.md"]
+
+
+def test_the_guard_warns_when_no_reports_dir_can_be_read(tmp_path, capsys):
+    
+    from ablator import cli
+
+    run = build_run(tmp_path / "runs" / "m" / "gate", {"manifest.yaml": "events: []\n"})
+    args = SimpleNamespace(reports_dir=str(tmp_path / "clone" / "reports"), overwrite_cited=False, arm="gate")
+    # Nothing cites the run, so the write is not refused. The guard still names the case it could not read, because
+    # a run protected by nothing is a run the next clear can take (issue #79).
+    assert cli._retention_guard(args, run, "eval", writes=["eval/refusal.json"]) is None
+    out = capsys.readouterr().out
+    assert "not there" in out and "nothing protects" in out
+
+
+def test_the_guard_names_a_protection_that_this_machine_holds_alone(tmp_path, capsys):
+    
+    from ablator import cli
+
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    run = build_run(tmp_path / "runs" / "m" / "gate", {"manifest.yaml": "events: []\n"})
+    (reports / "compare-arms.md").write_text("記録: `runs/m/gate` の manifest\n", encoding="utf-8")
+    args = SimpleNamespace(reports_dir=str(reports), overwrite_cited=False, arm="gate")
+    assert cli._retention_guard(args, run, "eval", writes=["eval/refusal.json"]) is None
+    # No repo can be read at the reports location here, so nothing is called tracked. A citation on this machine
+    # protects this machine's disk only, and the warning says so (issue #79, PR #123 review round 1).
+    out = capsys.readouterr().out
+    assert "not repo content" in out
+    assert "no repo could be read" in protection_basis(run, reports, repo_root=None)["tracking_read_from"]
+
+
+def test_a_record_under_reports_is_repo_content_only_when_the_repo_tracks_it(tmp_path):
+    """The directory name no longer stands in for the repo. `reports/*` is in `.gitignore`, so the same kind of
+    record is repo content only when git tracks it, and a force-add is the only way one gets there
+    (issue #79, PR #78)."""
+    label = "reports/responses/m/ours__heldout.jsonl"
+    assert not in_repo(label, tmp_path, tracked=set())
+    assert in_repo(label, tmp_path, tracked={label})
+    assert not in_repo("eval/capability/samples_gsm8k_0.jsonl", tmp_path, tracked={label})
+    # A repo that cannot be asked names nothing as tracked, so the inventory does not call a report a survivor on
+    # the strength of a directory it never read (issue #79).
+    assert tracked_paths(None, [label]) == set()
+
     root = build_run(tmp_path, {
         "runs/m/step4/manifest.yaml": "manifest_version: 2\nevents: []\n",
         "runs/m/step4/eval/capability/samples_gsm8k_0.jsonl": '{"doc_id": 0}\n',
-        "reports/responses/m/ours__heldout.jsonl": '{"prompt": "p", "response": "r"}\n',
+        label: '{"prompt": "p", "response": "r"}\n',
     })
-    held = inventory(root)
-    assert held["parts"]["response_labels"]["in_repo"] is True
+    held = inventory(root, repo_root=tmp_path)
+    assert held["parts"]["response_labels"]["in_repo"] is False
     assert held["parts"]["per_item_log"]["in_repo"] is False
-    # The per-item log is the part that can be lost to the disk; the label record is repo content.
-    assert held["surviving_only_on_disk"] == ["manifest", "per_item_log"]
+    # Both are bytes on this machine now, so both can be lost to the disk.
+    assert held["surviving_only_on_disk"] == ["manifest", "per_item_log", "response_labels"]
+    assert held["tracking_read_from"] == str(tmp_path)
+    # A run recorded where no repo was named cannot be read as a run whose reports survive.
+    assert inventory(root)["tracking_read_from"].startswith("no repo answered")
 
 
 def test_a_cited_record_that_is_no_longer_on_disk_is_named_by_the_path(tmp_path):
@@ -106,6 +304,58 @@ def test_a_cited_record_that_is_no_longer_on_disk_is_named_by_the_path(tmp_path)
 
     other = build_run(tmp_path / "runs" / "m" / "uncited", {"manifest.yaml": "events: []\n"})
     assert check_readback(other, reports) is None
+
+
+
+def test_the_protection_names_the_case_it_could_not_read(tmp_path):
+    """A run in a clone with no reports dir has no reader, and that is not the case of a reports dir that cites
+    nothing. The record has to name which one it read (issue #79)."""
+    run = build_run(tmp_path / "runs" / "m" / "gate", {"manifest.yaml": "events: []\n"})
+    missing = tmp_path / "clone" / "reports"
+    basis = protection_basis(run, missing, repo_root=tmp_path)
+    assert basis["reports_dir_exists"] is False and basis["cited_by"] == []
+    assert "could not be read at all" in basis["reason"]
+    # The write is not refused, because nothing cites the run. The warning names the absence.
+    assert check_overwrite(run, missing, "eval", "gate", writes=["eval/refusal.json"]) is None
+    assert "not there" in protection_note(run, missing, repo_root=tmp_path)
+
+    here = tmp_path / "reports"
+    here.mkdir()
+    basis = protection_basis(run, here, repo_root=tmp_path)
+    assert basis["reports_dir_exists"] and basis["cited_by"] == []
+    assert "no reader" in basis["reason"]
+    assert protection_note(run, here, repo_root=tmp_path) is None
+
+
+def test_a_citation_the_repo_does_not_track_protects_this_disk_only(tmp_path):
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    run = build_run(tmp_path / "runs" / "m" / "gate", {"manifest.yaml": "events: []\n"})
+    report = reports / "compare-arms.md"
+    report.write_text("記録: `runs/m/gate` の manifest\n", encoding="utf-8")
+
+    # The report is on this machine. The repo does not track it, so a clone that takes the repo carries no
+    # protection, and the record says which side the protection was read from (issue #79).
+    basis = protection_basis(run, reports, repo_root=tmp_path, tracked=set())
+    assert basis["cited_by"] == ["compare-arms.md"] and basis["cited_by_tracked"] == []
+    assert "protect this machine's disk only" in basis["reason"]
+    assert "not repo content" in protection_note(run, reports, repo_root=tmp_path, tracked=set())
+
+    # The same citation read as repo content is the protection a reader on another machine can still find.
+    tracked = {"reports/compare-arms.md"}
+    assert protection_basis(run, reports, repo_root=tmp_path, tracked=tracked)["cited_by_tracked"] == [
+        "reports/compare-arms.md"]
+    assert protection_note(run, reports, repo_root=tmp_path, tracked=tracked) is None
+
+
+def test_the_record_block_names_the_protection_case_and_not_only_its_conclusion(tmp_path):
+    run = build_run(tmp_path / "runs" / "m" / "gate", {"manifest.yaml": "events: []\n"})
+    block = record_estimate(run, tmp_path / "clone" / "reports", repo_root=tmp_path)
+    # A run that was never checked is not read as a run that was checked and passed.
+    assert block["protection"]["reports_dir_exists"] is False
+    assert block["readback_check"] is None
+    assert "could not be read at all" in block["protection"]["reason"]
+    assert block["tracking_read_from"] == str(tmp_path)
 
 
 def test_a_citation_to_a_longer_run_name_is_not_a_citation_of_its_prefix(tmp_path):
