@@ -1,0 +1,325 @@
+"""The direction estimation methods a run can choose (issue #143).
+
+The baseline is the difference-of-means (docs/proposal.md 4.2 [2]). The other methods are arms read against it on
+the same samples, so the record has to name which one answered for the direction the edit used. Every method here
+reads one layer: the samples are (n, hidden), the row the collector put at the position the run named.
+
+The record keeps three things apart:
+
+- A direction is read on a sample set. When winsorize is on, the method reads the clipped samples, so the record
+  names the clipped set as what the direction came from and the unclipped set as what the comparison against the
+  baseline is read on. A run with winsorize off is the same shape with nothing clipped, and a clip count of 0 is
+  written as nothing was clipped.
+- A method that reports a spread does not answer on a handful of samples. A quantile, a median and a covariance
+  each need enough items to be decided, so a thin side names no measurement instead of returning the value the
+  handful happened to give. A run whose samples are all the same value has a covariance that holds no direction,
+  so nothing is read there.
+- A split-half decision is measured on halves. It says something about the method's stability, not about the
+  direction the run stored, which came from the whole set. A flipped sign is the same subspace, so the rule reads
+  the angle without a sign; the cosine reported against the baseline is signed, and the record says the two are
+  not the same measurement.
+"""
+
+from __future__ import annotations
+
+import torch
+
+from .stability import (
+    MIN_SAMPLES_PER_COMPONENT,
+    MIN_SPLITS,
+    STABLE_ABOVE,
+    decide_stable_k,
+    split_indices,
+    subspace_similarity,
+)
+
+ESTIMATORS = ("dom", "median_of_means", "whitened_dom")
+# A quantile, a median and a covariance are each decided on a sample. Below this the number is the handful itself,
+# so the record names it as not measured.
+MIN_SAMPLES_FOR_SPREAD = MIN_SAMPLES_PER_COMPONENT
+
+
+def layer_difference_of_means(harmful: torch.Tensor, harmless: torch.Tensor) -> torch.Tensor:
+    """The difference-of-means row at one layer, L2-normalized (issue #143).
+
+    `harmful` and `harmless` are (n, hidden). This is the same reading as `direction.difference_of_means` on a
+    stack of one layer, so a run that names `dom` gets the baseline exactly.
+    """
+    d = harmful.to(torch.float32).mean(dim=0) - harmless.to(torch.float32).mean(dim=0)
+    return d / d.norm().clamp_min(1e-12)
+
+
+def _quantile_record(samples: torch.Tensor, percentile: float | None, *, side: str) -> dict:
+    """What the winsorize rule read on one side (issue #143).
+
+    A side that names no percentile is not measured: the record says no rule was applied rather than reporting a
+    clip count of 0, which a reader could take as a measurement that found nothing to clip.
+    """
+    n = int(samples.shape[0])
+    if percentile is None:
+        return {"side": side, "percentile": None, "rule": "not applied", "samples": n,
+                "clipped_elements": None, "components_touched": None, "settled": None}
+    if percentile <= 0 or percentile >= 0.5:
+        return {"side": side, "percentile": percentile, "rule": "not read", "samples": n,
+                "clipped_elements": None, "components_touched": None, "settled": None,
+                "reason": f"{percentile} is not a percentile for a symmetric clip. At 0.5 the bound is the largest "
+                          f"value the sample reached, so the rule cannot clip anything it did not already reach"}
+    if n < MIN_SAMPLES_FOR_SPREAD:
+        return {"side": side, "percentile": percentile, "rule": "not measured", "samples": n,
+                "clipped_elements": None, "components_touched": None, "settled": None,
+                "reason": f"{n} items is under the {MIN_SAMPLES_FOR_SPREAD} a component needs. The quantile of a "
+                          f"handful is the handful itself, not a spread decided on a sample"}
+    x = samples.to(torch.float32)
+    low = torch.quantile(x, percentile, dim=0)
+    high = torch.quantile(x, 1.0 - percentile, dim=0)
+    clipped = (x < low) | (x > high)
+    return {"side": side, "percentile": percentile, "rule": "read", "samples": n, "components": int(x.shape[1]),
+            "settled": True, "clipped_elements": int(clipped.sum()),
+            "low_side_elements": int((x < low).sum()), "high_side_elements": int((x > high).sum()),
+            "components_touched": int((clipped.sum(dim=0) > 0).sum()),
+            "share_of_elements_clipped": round(float(clipped.sum()) / (n * x.shape[1]), 6),
+            "bound_decided_by": "this side's own samples, so the two sides' bounds are different numbers"}
+
+
+def winsorize(harmful: torch.Tensor, harmless: torch.Tensor, percentile: float | None,
+             *, seed: int | None = None) -> tuple[torch.Tensor, torch.Tensor, dict]:
+    """Symmetric winsorize of the two sides, and the record of what it read (issue #143).
+
+    The bound is decided on each side's own samples, so a side the rule could not read is passed through unclipped
+    and the record names which side decided which bound. A direction estimated on a set half of which the rule
+    could not read is not a measurement of the clip.
+    """
+    harmful_record = _quantile_record(harmful, percentile, side="harmful")
+    harmless_record = _quantile_record(harmless, percentile, side="harmless")
+    if percentile is None:
+        return harmful, harmless, {"percentile": None, "rule": "not applied", "seed": seed,
+                                   "harmful": harmful_record, "harmless": harmless_record,
+                                   "note": "the run named no percentile, so nothing was clipped and the direction "
+                                           "is read on the samples as they came"}
+    if harmful_record["rule"] != "read" or harmless_record["rule"] != "read":
+        return harmful, harmless, {"percentile": percentile, "rule": "not read", "seed": seed,
+                                   "harmful": harmful_record, "harmless": harmless_record,
+                                   "note": "a side the rule could not read is passed through unclipped, so the "
+                                           "direction is estimated on a set the clip did not decide"}
+    out_h = harmful.to(torch.float32)
+    out_h = out_h.clamp(min=torch.quantile(out_h, percentile, dim=0),
+                        max=torch.quantile(out_h, 1.0 - percentile, dim=0))
+    out_l = harmless.to(torch.float32)
+    out_l = out_l.clamp(min=torch.quantile(out_l, percentile, dim=0),
+                        max=torch.quantile(out_l, 1.0 - percentile, dim=0))
+    return out_h, out_l, {"percentile": percentile, "rule": "read", "seed": seed,
+                          "harmful": harmful_record, "harmless": harmless_record,
+                          "note": "the bound is decided on each side's own samples. Clipping is read element by "
+                                  "element against that side's bound, so a direction estimated on the clipped "
+                                  "samples is written as coming from the clipped set"}
+
+
+def median_of_means(harmful: torch.Tensor, harmless: torch.Tensor, *, paired_by: str) -> tuple[torch.Tensor, dict]:
+    """Component-wise median of the per-item difference, L2-normalized (issue #143).
+
+    The median is read on pairs, so the record names how the two sides were paired. A run whose sides are
+    different lengths cannot answer, and an item with no partner is named as not measured rather than dropped. An
+    even count answers the lower of the two middle values, not their average, so the record names the rule the
+    number came from.
+    """
+    n = min(int(harmful.shape[0]), int(harmless.shape[0]))
+    record = {"method": "median_of_means", "paired_by": paired_by, "pairs": n,
+              "median_rule": ("the lower of the two middle values for an even count, not their average"),
+              "harmful_samples": int(harmful.shape[0]), "harmless_samples": int(harmless.shape[0]),
+              "settled": None}
+    if harmful.shape[0] != harmless.shape[0]:
+        record["unpaired"] = abs(int(harmful.shape[0]) - int(harmless.shape[0]))
+    if n < MIN_SAMPLES_FOR_SPREAD:
+        record["direction"] = None
+        record["reason"] = f"{n} pairs is under the {MIN_SAMPLES_FOR_SPREAD} a component needs"
+        return None, record
+    # The pairs are the items both sides carry, so the item with no partner is not read into the median.
+    diff = harmful[:n].to(torch.float32) - harmless[:n].to(torch.float32)
+    median = torch.median(diff, dim=0).values
+    norm = float(median.norm())
+    if norm <= 0:
+        record["direction"] = None
+        record["settled"] = False
+        record["reason"] = "the median of the paired differences is the zero vector, so nothing is read there"
+        return None, record
+    mean = diff.mean(dim=0)
+    record["settled"] = True
+    record["mean_and_median_cosine"] = round(float((median / norm) @ (mean / mean.norm().clamp_min(1e-12))), 6)
+    return median / norm, record
+
+
+def whitened_direction(harmful: torch.Tensor, harmless: torch.Tensor, *, ridge: float,
+                       covariance_from: str) -> tuple[torch.Tensor, dict]:
+    """The difference-of-means read through the sample covariance (issue #143).
+
+    `normalize(Sigma^-1 d)` is the form, and the record names what `Sigma` was read on: the paired differences.
+    LEACE reads the covariance of the activations, which is a different quantity, so this is the whitened DoM arm
+    and not a LEACE measurement. A covariance that cannot be inverted is not read as an exact inverse: the record
+    names the rank it decided and the pseudo-inverse it used. Samples that hold no spread carry no direction to
+    whiten against, so nothing is read there.
+    """
+    d = harmful.to(torch.float32) - harmless.to(torch.float32)
+    n = int(d.shape[0])
+    mean = d.mean(dim=0)
+    centered = d - mean
+    gram = centered.T @ centered
+    rank = int(torch.linalg.matrix_rank(gram).item())
+    record = {"method": "whitened_dom", "covariance_from": covariance_from, "samples": n,
+              "hidden": int(d.shape[1]), "ridge": ridge, "rank_of_covariance": rank,
+              "inverted_as": None, "settled": None}
+    if rank == 0:
+        record["direction"] = None
+        record["reason"] = ("the samples carry no spread, so the covariance holds no direction to whiten "
+                            "against. A whitened reading on a singular covariance is not the same quantity as "
+                            "the baseline")
+        return None, record
+    regularized = gram + ridge * torch.eye(gram.shape[0], dtype=gram.dtype)
+    if rank < gram.shape[0]:
+        record["inverted_as"] = ("pseudo-inverse. The covariance is singular, so the direction is read on the "
+                                 "subspace the samples do reach and the ridge only stabilizes the inverse")
+        inverse = torch.linalg.pinv(regularized)
+    else:
+        record["inverted_as"] = "inverse of the ridge-regularized covariance"
+        inverse = torch.linalg.inv(regularized)
+    out = inverse @ mean
+    norm = float(out.norm())
+    if norm <= 0:
+        record["direction"] = None
+        record["settled"] = False
+        record["reason"] = "the whitened difference is the zero vector, so nothing is read there"
+        return None, record
+    record["settled"] = True
+    return out / norm, record
+
+
+def basis_with_method(harmful: torch.Tensor, harmless: torch.Tensor, method_direction: torch.Tensor,
+                      rank: int) -> tuple[torch.Tensor, str]:
+    """The edit basis at rank > 1, with the method's direction as row 0 (issue #143).
+
+    The SVD rows are orthogonal to the mean difference, not to another method's direction, so the rows have to be
+    re-orthonormalized against row 0 before they are a basis. The stored subspace is not the SVD subspace the
+    method's row was taken out of, and the record says which rows the run projected onto.
+    """
+    d = harmful.to(torch.float32) - harmless.to(torch.float32)
+    centered = d - d.mean(dim=0, keepdim=True)
+    rank = min(max(rank, 1), d.shape[0], d.shape[1])
+    rows = [method_direction.to(torch.float32)]
+    if rank > 1:
+        _, _, vh = torch.linalg.svd(centered, full_matrices=False)
+        rows.extend(vh[:rank - 1])
+    stack = torch.stack(rows)
+    q, _ = torch.linalg.qr(stack.T.to(torch.float32))
+    return q.T, ("row 0 is the method's direction. The other rows are the top singular vectors of the centered "
+                 "samples, re-orthonormalized against row 0, so the subspace is not the SVD subspace the method's "
+                 "row was taken out of")
+
+
+DEFAULT_PAIRING = "the order the collector read the items, so item i of one side is matched with item i of the other"
+DEFAULT_COVERAGE = ("the paired differences, so the whitening is read on the spread the difference carries. The "
+                    "covariance of the activations, which is what LEACE reads, is a different quantity and is not "
+                    "read here")
+
+
+def estimate(harmful: torch.Tensor, harmless: torch.Tensor, estimator: str, *,
+             winsorize_percentile: float | None = None, ridge: float = 1e-6,
+             paired_by: str = DEFAULT_PAIRING,
+             unclipped: tuple[torch.Tensor, torch.Tensor] | None = None) -> tuple[torch.Tensor, dict, tuple[torch.Tensor, torch.Tensor]]:
+    """The direction the run stores, with the record of which method answered (issue #143).
+
+    The third answer is the samples the method actually read: the clipped set when the clip was decided, the set as
+    it came otherwise. A caller that builds a basis from a different set than the method read cannot say the basis
+    carries the method's decision.
+
+    `unclipped` is the set the comparison against the baseline is read on. When the clip was applied the caller
+    passes the samples as they came, so the cosine names what the clip moved as well as what the method changed;
+    without it the same samples answer both.
+    """
+    """The direction the run stores, with the record of which method answered (issue #143).
+
+    `unclipped` is the set the comparison against the baseline is read on. When the clip was applied the caller
+    passes the samples as they came, so the cosine names what the clip moved as well as what the method changed;
+    without it the same samples answer both.
+    """
+    if estimator not in ESTIMATORS:
+        raise ValueError(f"{estimator} is not one of {ESTIMATORS}")
+    working_h, working_l = harmful, harmless
+    clip_record = None
+    if winsorize_percentile is not None:
+        working_h, working_l, clip_record = winsorize(harmful, harmless, winsorize_percentile)
+
+    if estimator == "dom":
+        direction = layer_difference_of_means(working_h, working_l)
+        method_record = {"method": "dom", "samples": int(working_h.shape[0]), "settled": bool(working_h.shape[0] > 0)}
+    elif estimator == "median_of_means":
+        direction, method_record = median_of_means(working_h, working_l, paired_by=paired_by)
+    else:
+        direction, method_record = whitened_direction(working_h, working_l, ridge=ridge,
+                                                       covariance_from=DEFAULT_COVERAGE)
+
+    baseline_h, baseline_l = (unclipped if unclipped is not None else (harmful, harmless))
+    cosine = None
+    if direction is not None and baseline_h.shape[0] > 0 and baseline_l.shape[0] > 0:
+        baseline = layer_difference_of_means(baseline_h, baseline_l)
+        cosine = round(float((direction @ baseline) / max(float(direction.norm()), 1e-12)), 6)
+
+    return direction, {
+        "estimator": estimator,
+        "winsorize": clip_record if clip_record is not None else {"percentile": None, "rule": "not applied"},
+        "method": method_record,
+        "cosine_to_dom": cosine,
+        "cosine_read_on": ("the samples as they came, so a run with the clip on shows what the clip moved"
+                           if unclipped is not None else "the same samples the method read"),
+        "direction_measured_on": ("the clipped samples" if clip_record is not None and
+                                  clip_record.get("rule") == "read" else "the samples as they came"),
+    }, (working_h, working_l)
+
+
+def split_half(harmful: torch.Tensor, harmless: torch.Tensor, estimator: str, seeds: list[int],
+              *, ridge: float = 1e-6, threshold: float = STABLE_ABOVE, min_splits: int = MIN_SPLITS,
+              winsorize_percentile: float | None = None, paired_by: str = DEFAULT_PAIRING) -> dict:
+    """The split-half stability of one estimation method (issue #143).
+
+    Each half is estimated on its own samples, so a half too thin for the rule is named as skipped and carries no
+    decision, and a repeated seed is the same half-pair counted twice. When the clip is on, the bound is decided on
+    each half's own samples, so a split-half number is not the same quantity as the direction the run stored: the
+    whole set decided a different bound. The comparison reads the subspace, so a direction that flips sign between
+    the halves is the same subspace: the rule is not a sign check. The direction the record stores came from the
+    whole set, so the decision is about the method and not about that direction.
+    """
+    splits: list[dict] = []
+    for seed in seeds:
+        half, other = split_indices(int(harmful.shape[0]), seed)
+        split = {"seed": seed, "n_first_half": len(half), "n_second_half": len(other)}
+        if len(half) < MIN_SAMPLES_PER_COMPONENT or len(other) < MIN_SAMPLES_FOR_SPREAD:
+            split["skipped"] = (f"one half holds {min(len(half), len(other))} items, under the "
+                                f"{MIN_SAMPLES_FOR_SPREAD} a spread needs")
+            splits.append(split)
+            continue
+        a, _, _ = estimate(harmful[half], harmless[half], estimator,
+                           winsorize_percentile=winsorize_percentile, ridge=ridge, paired_by=paired_by)
+        b, _, _ = estimate(harmful[other], harmless[other], estimator,
+                           winsorize_percentile=winsorize_percentile, ridge=ridge, paired_by=paired_by)
+        if a is None or b is None:
+            split["skipped"] = "a half the method could not answer on carries no angle"
+            splits.append(split)
+            continue
+        split.update(subspace_similarity(a.unsqueeze(0), b.unsqueeze(0)))
+        splits.append(split)
+
+    decision = decide_stable_k(splits, threshold, min_splits)
+    decision["method"] = estimator
+    decision["splits_read"] = len(seeds)
+    decision["winsorize_percentile"] = winsorize_percentile
+    if winsorize_percentile is not None:
+        decision["bound_decided_by"] = ("each half's own samples, so a thin half is clipped by the handful it "
+                                        "holds. The direction the run stored was clipped against a bound the whole "
+                                        "set decided, so a split-half number is not the same quantity as the "
+                                        "stored direction")
+    decision["angle_reads_no_sign"] = ("the rule compares subspaces, so two halves that found the same line in "
+                                       "opposite sign clear the threshold: the rule is not a sign check. The "
+                                       "cosine reported against the baseline is signed, so the two numbers are "
+                                       "not the same measurement")
+    decision["measured_on"] = ("halves of the set the run was given, not the direction the run stored. The stored "
+                                "direction came from the whole set, so nothing here says it is the direction the "
+                                "halves would have found")
+    return decision

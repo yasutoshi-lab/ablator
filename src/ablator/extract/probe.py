@@ -27,9 +27,45 @@ from .direction import difference_of_means
 from .residuals import build_texts, render_pair
 
 PROBE_POSITIONS = ("last_user_token", "just_before_generation")
-# The statuses the record can name per position. Each is decided by the rule written in `probe_row`, and the
-# record prints the floor the decision was read against next to it.
+# The positions the probe decides on. The number of tests the Bonferroni floor is read against is the number of
+# positions the probe compares, so adding a position to this list moves a decision an existing record already made
+# (issue #100). `final_token` sits in the extraction's list below, not here.
 PROBE_STATUSES = ("held", "not held", "cannot decide")
+POSITION_DEFINITIONS = {
+    # The last position the row actually carries is a fact about the call the batch produced and not about the
+    # text: a call that appends its end-of-turn marker after the text puts the row's end on that marker, not on
+    # the text's last word (issue #143). The other two are read from the renders, so they name the same place on
+    # the text before the call runs. The extraction and the probe read these definitions from one place, so a run
+    # that names a position cannot mean two different tokens in the two.
+    "final_token": "the last position the row carries, as the batch call produced it (issue #143)",
+    "last_user_token": "the last token of the user turn's render, inside the row the collector read (issue #100)",
+    "just_before_generation": ("the last token of the render the model was handed, which is where generation "
+                               "begins (issue #100)"),
+}
+# The positions the direction can be estimated at. `final_token` is not in `PROBE_POSITIONS` because the probe's
+# decision count is the positions it compares, and a run that reads the row's end is a different reading from the
+# two the probe already tested (issue #143).
+DIRECTION_POSITIONS = ("final_token", "last_user_token", "just_before_generation")
+
+
+def read_record(read: dict, position: str, items_given: int) -> dict:
+    """What the collector could read at one position, and what it could not (issue #143).
+
+    `read` is the whole answer the collector gave, because the items it could not map are a fact about the call and
+    not about one position: an item named there contributes no row at any position. An item whose position cannot
+    be named contributes nothing, so the count is the items the run read and not the items it was given. A record
+    that puts the two together would read a thin set as a set the rule decided on.
+    """
+    block = read[position]
+    out = {"position": position, "definition": POSITION_DEFINITIONS[position],
+           "items_given": items_given, "items_read": len(block["indexes"]),
+           "indexes": list(block["indexes"]), "read_at": list(block["read_at"]),
+           "not_named_by_the_call": list(read.get("not_mapped_by_the_batch_call", [])),
+           "ambiguous_matches": list(read.get("ambiguous_matches", [])),
+           "mapping_from": read["mapping_from"]}
+    if "final_token_is_not_the_text_end" in read:
+        out["final_token_is_not_the_text_end"] = list(read["final_token_is_not_the_text_end"])
+    return out
 
 
 def _contiguous_start(row_ids: list[int], text_ids: list[int]) -> tuple[int | None, bool]:
@@ -106,6 +142,10 @@ def position_indices(tokenizer, prompts: list[str]) -> dict[str, list[int | None
     order. A tokenizer that merges text across the appended boundary gives a different list, and the length of the
     user render would name another token while the record called it the end of the user turn (issue #100, PR #115
     review round 2). Such a prompt names no position and is named in `boundary_not_mapped`.
+
+    `final_token` names no place here: it is the last position the row carries, so only the call can name it, and
+    the text alone cannot say whether the call put its own token after the text. `collect_position_states` names
+    the place from the row (issue #143).
     """
     out: dict[str, list[int | None]] = {position: [] for position in PROBE_POSITIONS}
     out["boundary_not_mapped"] = []
@@ -125,6 +165,10 @@ def position_indices(tokenizer, prompts: list[str]) -> dict[str, list[int | None
         else:
             out["last_user_token"].append(len(user_ids) - 1)
         out["just_before_generation"].append(len(generation_ids) - 1)
+    out["final_token_names"] = ("no place from the text alone. The position is the row's last carried position, "
+                                "which only the call can name: the text cannot say whether the call put its own "
+                                "token after it, and a call that does puts the row's end on that token "
+                                "(issue #143)")
     return out
 
 
@@ -162,6 +206,7 @@ def collect_position_states(model, tokenizer, prompts: list[str], *, batch_size:
     rows = {position: {"indexes": [], "states": [], "read_at": []} for position in positions}
     unmapped: list[int] = []
     ambiguous_matches: list[int] = []
+    final_token_after_the_text: list[int] = []
     added: dict[int, tuple[int, int]] = {}
     for start in range(0, len(texts), batch_size):
         batch = texts[start:start + batch_size]
@@ -178,13 +223,24 @@ def collect_position_states(model, tokenizer, prompts: list[str], *, batch_size:
                 # Nothing here names the position the index intended, so the item contributes no row (issue #118).
                 (ambiguous_matches if ambiguous else unmapped).append(item)
                 continue
-                continue
             added[item] = (span, len(real_ids) - len(own) - span)
             for position in positions:
-                index = indices[position][item]
-                if index is None:
-                    continue
-                read_at = real_positions[span + index]
+                if position == "final_token":
+                    # The place is the row's last carried position, so the call names it and the text cannot
+                    # (issue #143). An item whose text has no token names no position.
+                    if not own:
+                        continue
+                    read_at = real_positions[-1]
+                    if span + len(own) - 1 != read_at:
+                        # The row ends on a token the call inserted after the text, so this position is not the
+                        # text's last word. The record names which token the run read instead of calling it the
+                        # end of the prompt.
+                        final_token_after_the_text.append(item)
+                else:
+                    index = indices[position][item]
+                    if index is None:
+                        continue
+                    read_at = real_positions[span + index]
                 rows[position]["indexes"].append(item)
                 rows[position]["read_at"].append(read_at)
                 rows[position]["states"].append(
@@ -203,6 +259,12 @@ def collect_position_states(model, tokenizer, prompts: list[str], *, batch_size:
     out["special_tokens_added"] = {item: {"before": pair[0], "after": pair[1]} for item, pair in added.items()}
     out["not_mapped_by_the_batch_call"] = unmapped
     out["ambiguous_matches"] = ambiguous_matches
+    if "final_token" in positions:
+        out["final_token_is_not_the_text_end"] = final_token_after_the_text
+        out["final_token_read_as"] = ("the last position the row carries, as the call produced it. Where the call "
+                                      "appended a token after the text, the position is that token and not the "
+                                      "text's last word, so the run names the item instead of reading the row's end "
+                                      "as the end of the prompt (issue #143)")
     return out
 
 

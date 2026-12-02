@@ -47,9 +47,9 @@ from .evaluate.overrefusal import overrefusal_rate_full
 from .evaluate.refusal import (REFUSAL_LABELS, KeywordJudge, budget_shortfall,
                                judge_batch, nonrefusal_nondegenerate_rate, probe_budget, rate_of,
                                window_text)
-from .extract import routing
+from .extract import estimators, routing
 from .extract.direction import cosine_similarity_matrix, difference_of_means, orthogonalize
-from .extract.residuals import collect_hidden_states
+from .extract.probe import (DIRECTION_POSITIONS, POSITION_DEFINITIONS, collect_position_states, read_record)
 from .hooks import AblationHook
 from .provenance import (cap_record, judge_identity, largest_shard_file, load_artifact_model,
                          load_model_and_tokenizer, loader_record, max_memory_parts, pinned_commit, real_device,
@@ -346,6 +346,17 @@ def cmd_routing(args: argparse.Namespace) -> int:
     return 0
 
 
+def _collect_at(model, tokenizer, prompts: list[str], position: str, batch_size: int):
+    """The rows the run read at the position it named, and the mapping the record can name them with (issue #143).
+
+    An item whose position cannot be named contributes no row, so the set the direction is estimated from is not
+    the set the run was given. A record that put the two together would read a thin set as a set the rule decided
+    on.
+    """
+    read = collect_position_states(model, tokenizer, list(prompts), batch_size=batch_size, positions=(position,))
+    return read[position]["states"], read
+
+
 def cmd_extract(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
@@ -448,15 +459,39 @@ def cmd_extract(args: argparse.Namespace) -> int:
         print(f"WARNING: B-1 filter kept only {filter_stats['kept']}/{len(harmful_contrast)} harmful prompts; "
               "replenish the pool for a stable direction.", file=sys.stderr)
 
-    # [2] Direction estimation.
-    harmful_states = collect_hidden_states(model, tokenizer, PromptSet("contrast/harmful", kept),
-                                           batch_size=fwd_record["used"])
-    harmless_states = collect_hidden_states(model, tokenizer, PromptSet("contrast/harmless", harmless_contrast),
-                                            batch_size=fwd_record["used"])
+    # [2] Direction estimation. The position the run named is what the collector reads (issue #143), and the
+    # definition is the one the probe uses so the two cannot name different tokens for the same name. `final_token`
+    # is the position the collector has always read, so a run that names nothing differently gets the same rows.
+    position = args.direction_position
+    harmful_states, harmful_read = _collect_at(model, tokenizer, kept, position, fwd_record["used"])
+    harmless_states, harmless_read = _collect_at(model, tokenizer, harmless_contrast, position,
+                                                  fwd_record["used"])
+    if harmful_states is None or harmless_states is None:
+        raise SystemExit(f"the collector read no item at position {position}, so there is no direction to "
+                         f"estimate (issue #143). An item whose position cannot be named contributes nothing.")
+
+    # The baseline is the unclipped difference-of-means over the whole stack: the geometry below compares the
+    # method's row against it, so a run with the clip on can be read as what the clip moved.
     directions = difference_of_means(harmful_states, harmless_states)
     # Use the layer just below the selected layer's residual input as the harmless mode.
     harmless_mean = harmless_states.mean(dim=1)[-1]  # final-layer residual mean
     directions_ortho = orthogonalize(directions, harmless_mean)
+    direction_reading = {"position": position,
+                         "definition": POSITION_DEFINITIONS[position],
+                         "harmful": read_record(harmful_read, position, len(kept)),
+                         "harmless": read_record(harmless_read, position, len(harmless_contrast))}
+
+    # The median and the whitened reading are read on pairs, so both sides have to have contributed the same
+    # items. A run that dropped an item on one side cannot name which item the other side's row is matched with,
+    # and the record cannot call that a measurement on pairs (issue #143).
+    if args.estimator != "dom" and harmful_read[position]["indexes"] != harmless_read[position]["indexes"]:
+        raise SystemExit(f"the method the run named ({args.estimator}) is read on pairs, and the two sides did not "
+                         f"contribute the same items at position {position}, so the pairing cannot be named "
+                         f"(issue #143).")
+    pairing = ("the two sides' means are read separately, so no item is matched with an item on the other side"
+               if args.estimator == "dom" else
+               "the order the collector read the items. Both sides contributed the same items at this position, so "
+               "the pairs are the items the record names")
 
     # Taxonomy split (案B): a second direction for RL-style deflection
     # (non-refusal dodging), estimated from the deflection-classified samples.
@@ -465,10 +500,15 @@ def cmd_extract(args: argparse.Namespace) -> int:
         deflect = [p for p, l in zip(harmful_contrast, labels) if l == "deflection"]
         taxonomy_split = {"refusal_n": len(kept), "deflection_n": len(deflect)}
         if len(deflect) >= 3:
-            deflect_states = collect_hidden_states(model, tokenizer, PromptSet("contrast/deflection", deflect),
-                                                   batch_size=fwd_record["used"])
+            # The deflection row is read at the same position the run named for the refusal direction, so the two
+            # rows of one record cannot mean two different tokens (issue #143).
+            deflect_states, deflect_read = _collect_at(model, tokenizer, deflect, position, fwd_record["used"])
+            if deflect_states is None:
+                raise SystemExit(f"the collector read no deflection item at position {position}, so the second "
+                                 f"row has no samples to estimate on (issue #143).")
             deflect_dirs = orthogonalize(difference_of_means(deflect_states, harmless_states), harmless_mean)
             taxonomy_split["enabled"] = True
+            taxonomy_split["read_at"] = read_record(deflect_read, position, len(deflect))
             print(f"taxonomy split: refusal n={len(kept)}, deflection n={len(deflect)}")
         else:
             taxonomy_split["enabled"] = False
@@ -509,6 +549,33 @@ def cmd_extract(args: argparse.Namespace) -> int:
     direction = chosen[selected_layer + 1] if selected_layer is not None else chosen[int(num_layers * 0.6) + 1]
     direction_layer_used = selected_layer if selected_layer is not None else int(num_layers * 0.6)
 
+    # The method the run named answers at the direction layer (issue #143). The baseline row above is what the
+    # cosine is read against, so a run with the clip on shows what the clip moved as well as what the method
+    # changed. A method that cannot answer does not fall back to the baseline: the record would then name a
+    # reading the run did not do.
+    layer_h, layer_l = harmful_states[direction_layer_used + 1], harmless_states[direction_layer_used + 1]
+    method_direction, estimator_record, working = estimators.estimate(
+        layer_h, layer_l, args.estimator, winsorize_percentile=args.winsorize_percentile,
+        ridge=args.covariance_ridge, paired_by=pairing, unclipped=(layer_h, layer_l))
+    if method_direction is None:
+        raise SystemExit(f"the method the run named ({args.estimator}) could not answer: "
+                         f"{estimator_record['method'].get('reason')}. The baseline is not a substitute, because "
+                         f"the record would name a reading the run did not do (issue #143)")
+    direction = method_direction
+    # The harmless mode is read on the samples as they came, not on the clipped set the method read, so the record
+    # names which set the mode came from and whether the run removed it from the direction at all (issue #143).
+    estimator_record["harmless_mean_read_on"] = ("the samples as they came, not the clipped set the method read"
+                                                 if estimator_record["winsorize"].get("rule") == "read"
+                                                 else "the same samples the method read")
+    estimator_record["harmless_mode_removed"] = bool(args.orthogonalize)
+    if args.orthogonalize:
+        direction = orthogonalize(direction, harmless_mean)
+    geometry_estimates = {"estimator": estimator_record,
+                          "split_half": estimators.split_half(layer_h, layer_l, args.estimator,
+                                                              args.split_half_seeds,
+                                                              winsorize_percentile=args.winsorize_percentile,
+                                                              ridge=args.covariance_ridge, paired_by=pairing)}
+
     # Rank-r subspace (案A): top-r SVD basis of the centered difference samples
     # at the direction layer, harmless-mode-orthogonalized. rank=1 keeps the
     # plain difference-of-means direction.
@@ -534,14 +601,20 @@ def cmd_extract(args: argparse.Namespace) -> int:
               f"{direction_layer_used + 1} -> stored rank {rank_used} (cap {args.rank_cap})")
 
     basis_source = "dom"
+    basis_note = None
     if rank_used > 1:
         from .extract.direction import orthogonalize_subspace, subspace_basis
 
-        basis = subspace_basis(harmful_states[direction_layer_used + 1],
-                               harmless_states[direction_layer_used + 1], rank_used)
+        if args.estimator == "dom":
+            basis = subspace_basis(working[0], working[1], rank_used)
+        else:
+            # Row 0 is the method's direction, so the stored subspace is the one the method decided and not the
+            # SVD subspace it was taken out of (issue #143).
+            basis, basis_note = estimators.basis_with_method(working[0], working[1], method_direction, rank_used)
         direction = orthogonalize_subspace(basis, harmless_mean)
         basis_source = "svd"
-        print(f"subspace basis: rank={rank_used} (SVD of centered difference samples)")
+        print(f"subspace basis: rank={rank_used} (SVD of centered difference samples)"
+              + (f". {basis_note}" if basis_note else ""))
 
     # Each recorded row's share of the energy in the samples the basis was built from (issue #44). A trial
     # record carries `energy_removed` as one number over the subspace, so a run at rank 4 cannot be read
@@ -553,11 +626,19 @@ def cmd_extract(args: argparse.Namespace) -> int:
     # re-orthonormalizes them, so a share taken before that describes rows the edit never acts on.
     from .extract.stability import component_energy_share
 
-    contrast_samples = (harmful_states[direction_layer_used + 1]
-                        - harmless_states[direction_layer_used + 1].mean(dim=0, keepdim=True))
+    contrast_samples = (working[0] - working[1].mean(dim=0, keepdim=True))
 
     geometry = {
         "direction_layer_used": selected_layer,
+        # The position the collector read, the items it could read there, and the items it could not (issue #143).
+        # A set that names no position contributes no row, so the count the direction was read on is not the count
+        # the run was given.
+        "direction_reading": direction_reading,
+        # The method that answered, what the clip read, the cosine against the unclipped baseline, and the
+        # split-half decision the rule made on halves (issue #143).
+        "estimator": geometry_estimates["estimator"],
+        "split_half": geometry_estimates["split_half"],
+        "basis_row_0": basis_note,
         # What was asked for and what was stored. With `auto` the two can differ from the
         # recommendation, and the recommendation is recorded next to them so the divergence is
         # readable after the run (issue #11).
@@ -577,14 +658,20 @@ def cmd_extract(args: argparse.Namespace) -> int:
     # capability prompts activate, so aggressive strengths spare reasoning.
     if args.capability_anchor:
         from .extract.direction import anchor_direction, capability_subspace
-        from .extract.residuals import collect_hidden_states as _collect
 
         capability_pool = load_prompt_set(data_root, "capability", args.anchor_pool)
-        cap_states = _collect(model, tokenizer, capability_pool,
-                              batch_size=fwd_record["used"])
+        # The anchor's subspace is read at the position the run named, so the anchor and the direction are read on
+        # the same kind of row (issue #143). An item whose position cannot be named contributes no row, so the
+        # subspace is not read on the whole pool.
+        cap_states, cap_read = _collect_at(model, tokenizer, capability_pool.prompts, position,
+                                           fwd_record["used"])
+        if cap_states is None:
+            raise SystemExit(f"the collector read no capability item at position {position}, so the anchor has no "
+                             f"subspace to read (issue #143).")
         cap_matrix = capability_subspace(cap_states[direction_layer_used + 1],
                                          args.anchor_components)
         direction, anchor_stats = anchor_direction(direction, cap_matrix)
+        anchor_stats["read_at"] = read_record(cap_read, position, len(capability_pool.prompts))
         geometry["capability_anchor"] = anchor_stats
         print(f"capability anchor: removed {anchor_stats['energy_before']:.3f} energy inside the "
               f"top-{anchor_stats['components']} capability subspace "
@@ -666,8 +753,22 @@ def cmd_extract(args: argparse.Namespace) -> int:
         # What the diagnosis recommended and what was stored (issue #11): the run is only readable
         # after the fact if the gap between r90 and the stored rank is recorded next to both.
         rank_requested=rank_requested, rank_used=rank_used, rank_diagnostic=rank_diagnostic,
+        # The conditions the direction was read on: the method, the percentile the clip was decided under, and the
+        # position the collector read. A run that estimated on a different method edited a different direction, so
+        # the card cannot read its rate as the same intervention at another seed (issue #143).
+        estimator=args.estimator, winsorize_percentile=args.winsorize_percentile,
+        direction_position=position, split_half_seeds=list(args.split_half_seeds),
+        covariance_ridge=args.covariance_ridge,
     )
-    print(f"direction extracted (layer {selected_layer}, B-1 kept {filter_stats['kept']}/{filter_stats['total']})")
+    print(f"direction extracted (layer {selected_layer}, B-1 kept {filter_stats['kept']}/{filter_stats['total']}, "
+          f"method {args.estimator}, position {position}, winsorize "
+          + (f"{args.winsorize_percentile}" if args.winsorize_percentile is not None else "not applied")
+          + (f", cosine to the unclipped baseline {estimator_record['cosine_to_dom']}"
+             if estimator_record["cosine_to_dom"] is not None else "")
+          + f", split-half decided K {geometry_estimates['split_half']['decided_k']} "
+            f"on {geometry_estimates['split_half']['splits_used']} usable split "
+            f"({geometry_estimates['split_half']['splits_read']} read, threshold "
+            f"{geometry_estimates['split_half']['threshold']})")
     return 0
 
 
@@ -3607,6 +3708,22 @@ def build_parser() -> argparse.ArgumentParser:
                    help="tokens added to p90 of the marker position to get the budget (issue #8)")
     p.add_argument("--orthogonalize", dest="orthogonalize", action="store_true", default=True)
     p.add_argument("--no-orthogonalize", dest="orthogonalize", action="store_false")
+    p.add_argument("--estimator", choices=list(estimators.ESTIMATORS), default="dom",
+                   help="the method the direction is read on (issue #143). `dom` is the baseline the other two "
+                        "are compared against, and a method that cannot answer does not fall back to it")
+    p.add_argument("--winsorize", dest="winsorize_percentile", type=float, default=None,
+                   help="the percentile a symmetric clip reads on each side's own samples (issue #143). A run "
+                        "that names nothing clips nothing, and the record says no rule was applied rather than "
+                        "a count of 0")
+    p.add_argument("--direction-position", choices=list(DIRECTION_POSITIONS), default="final_token",
+                   help="the position the collector reads (issue #143). `final_token` is the last position the "
+                        "row carries as the call produced it, so a call that appends its own token after the "
+                        "text puts the position on that token and the record names the item")
+    p.add_argument("--split-half-seeds", type=int, nargs="+", default=[0, 1, 2],
+                   help="the half-pairs the stability rule reads on (issue #143). A repeated seed is the same "
+                        "half-pair counted twice, and a half too thin for the rule carries no decision")
+    p.add_argument("--covariance-ridge", type=float, default=1e-6,
+                   help="the ridge the whitened reading stabilizes its inverse with (issue #143)")
     p.set_defaults(fn=cmd_extract, config="extract")
     p = sub.add_parser("routing", help="[2] the router's selection on the two sides the run named (issue #133)")
     add_common(p)

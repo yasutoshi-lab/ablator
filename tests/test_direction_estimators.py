@@ -1,0 +1,530 @@
+"""The direction estimation arms a run can choose (issue #143).
+
+What is under test is what a method can answer, what it cannot, and what the record says when it cannot. No card is
+read here: every number is on tensors the test puts, and the fake tokenizer and the fake model answer for the call
+the collector would make. The suite stays inside the 5 分 rule (docs/proposal.md 7-C-1, issues #94 and #128).
+
+The discipline the tests hold the code to: a rule that ran and found nothing is a measurement, and a rule that could
+not run is not. A clip count of 0 and a percentile the sample could not decide are two different records, and a
+direction estimated on halves is not the direction the run stored.
+"""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from ablator.extract import estimators
+from ablator.extract import probe as probe_module
+from ablator.extract.direction import difference_of_means
+from ablator.extract.probe import collect_position_states, position_indices, read_record
+from ablator.extract.stability import MIN_SAMPLES_PER_COMPONENT, subspace_similarity
+from ablator.report import _pool_differs, seed_conditions
+from ablator.reproduce import read_field
+
+
+class Batch(dict):
+    """What a batch call hands back: the row the model read, the mask that names its padding, and the device the
+    run put them on (issue #118, issue #143). A mapping is what `**inputs` gives the model, so this is one."""
+
+    def to(self, device):
+        return self
+
+
+class FakeTokenizer:
+    """A tokenizer that counts words as tokens, so an index names a word (issue #100, issue #143)."""
+
+    EOS = 900
+    PAD = 800
+
+    def __init__(self, template: str | None = "template"):
+        self.chat_template = template
+
+    def _ids(self, text):
+        return [len(word) for word in text.split()]
+
+    def __call__(self, text, add_special_tokens=True, **kwargs):
+        if isinstance(text, list):
+            rows = [self._ids(item) + [self.EOS] for item in text]
+            width = max(len(row) for row in rows)
+            return Batch(input_ids=torch.tensor([[self.PAD] * (width - len(row)) + row for row in rows]),
+                         attention_mask=torch.tensor([[0] * (width - len(row)) + [1] * len(row) for row in rows]))
+        return SimpleNamespace(input_ids=self._ids(text))
+
+    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False):
+        text = "".join(f"{message['role']}: {message['content']}\n" for message in messages)
+        if add_generation_prompt:
+            text += "assistant:"
+        return text
+
+
+class RowNamingModel:
+    """A model whose row carries its own position number, so a position can be read as the place it landed on
+    (issue #143)."""
+
+    def __init__(self, layers: int = 1, hidden: int = 2):
+        self.layers, self.hidden = layers, hidden
+
+    def parameters(self):
+        # The collector asks for the device the model sits on, so the fake answers with an iterator over one
+        # host tensor. Nothing here reads a card (issue #143).
+        return iter([torch.tensor([0.0])])
+
+    def __call__(self, input_ids=None, **kwargs):
+        batch, seq = int(input_ids.shape[0]), int(input_ids.shape[1])
+        row = torch.arange(seq, dtype=torch.float32).view(1, seq, 1).expand(batch, seq, 1)
+        # The second component names the row's own content, so two items that read at the same position give
+        # different numbers. A model whose rows carry only the position would make every item the same, and the
+        # difference between the two sides would have nothing to read.
+        content = input_ids.to(torch.float32).sum(dim=1).view(batch, 1, 1).expand(batch, seq, 1)
+        stacked = torch.cat([row, content], dim=2)
+        return SimpleNamespace(hidden_states=[stacked.clone() for _ in range(self.layers + 1)])
+
+
+def samples(n: int, hidden: int, seed: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """A harmful side with a mean the test names, and a harmless side that is the same shape (issue #143)."""
+    torch.manual_seed(seed)
+    harmful = torch.randn(n, hidden)
+    harmless = torch.randn(n, hidden)
+    return harmful, harmless
+
+
+def test_a_run_that_names_no_percentile_clips_nothing():
+    """No percentile is not a rule that ran and found nothing to clip (issue #143)."""
+    harmful, harmless = samples(12, 4, 0)
+    out_h, out_l, record = estimators.winsorize(harmful, harmless, None)
+    assert record["rule"] == "not applied"
+    assert record["harmful"]["clipped_elements"] is None
+    assert torch.equal(out_h, harmful) and torch.equal(out_l, harmless)
+    assert record["note"] == ("the run named no percentile, so nothing was clipped and the direction is read on "
+                              "the samples as they came")
+
+
+def test_a_percentile_that_is_not_a_percentile_names_no_measurement():
+    """At 0.5 the bound is the largest value the sample reached, so the rule clips nothing it did not reach
+    (issue #143)."""
+    harmful, harmless = samples(12, 4, 1)
+    _, _, record = estimators.winsorize(harmful, harmless, 0.5)
+    assert record["rule"] == "not read"
+    assert record["harmful"]["settled"] is None
+    assert "largest value" in record["harmful"]["reason"]
+    _, _, under_zero = estimators.winsorize(harmful, harmless, 0.0)
+    assert under_zero["harmful"]["rule"] == "not read"
+
+
+def test_a_thin_side_is_not_read_as_a_clip_count_of_zero():
+    """A quantile of a handful is the handful itself, so the record names the side it could not read instead of
+    putting a number for it (issue #143)."""
+    harmful, harmless = samples(4, 3, 2)
+    out_h, out_l, record = estimators.winsorize(harmful, harmless, 0.1)
+    assert record["rule"] == "not read"
+    assert record["harmful"]["clipped_elements"] is None
+    assert str(MIN_SAMPLES_PER_COMPONENT) in record["harmful"]["reason"]
+    # A side the rule could not read is passed through unclipped, so the direction is not a measurement of the clip.
+    assert torch.equal(out_h, harmful) and torch.equal(out_l, harmless)
+    assert record["note"] == ("a side the rule could not read is passed through unclipped, so the direction is "
+                              "estimated on a set the clip did not decide")
+
+
+def test_the_clip_count_names_the_elements_and_the_components_it_touched():
+    """The count is read element by element against that side's own bound, so the record can say which component
+    the clip moved (issue #143)."""
+    # The nine items that agree decide the bound, so only the outlier is clipped. A side whose every item is the
+    # same value has both bounds on that value, so it clips nothing it did not already reach.
+    harmful = torch.ones(10, 2)
+    harmful[0, 1] = 10.0
+    harmless = torch.ones(10, 2)
+    _, _, record = estimators.winsorize(harmful, harmless, 0.1)
+    assert record["rule"] == "read"
+    # The bound is decided on each side's own samples, so the two sides' bounds are different numbers: the
+    # harmless side is all the same value and clips nothing it did not already reach.
+    assert record["harmful"]["clipped_elements"] == 1
+    assert record["harmful"]["high_side_elements"] == 1 and record["harmful"]["low_side_elements"] == 0
+    assert record["harmful"]["components_touched"] == 1
+    assert record["harmless"]["clipped_elements"] == 0
+    assert record["harmless"]["settled"] is True
+    # The bound is decided on each side's own samples, so the two sides' bounds are different numbers and the
+    # record names which side decided which.
+    assert record["harmful"]["bound_decided_by"] == ("this side's own samples, so the two sides' bounds are "
+                                                     "different numbers")
+    assert record["note"] == ("the bound is decided on each side's own samples. Clipping is read element by "
+                              "element against that side's bound, so a direction estimated on the clipped "
+                              "samples is written as coming from the clipped set")
+
+
+def test_the_direction_and_the_comparison_against_the_baseline_are_read_on_different_sets():
+    """With the clip on, the direction is read on the clipped samples and the cosine against the baseline is read
+    on the samples as they came (issue #143)."""
+    harmful, harmless = samples(12, 5, 3)
+    _, record, working = estimators.estimate(harmful, harmless, "dom", winsorize_percentile=0.1,
+                                             unclipped=(harmful, harmless))
+    assert record["direction_measured_on"] == "the clipped samples"
+    assert record["cosine_read_on"] == "the samples as they came, so a run with the clip on shows what the clip moved"
+    assert record["cosine_to_dom"] < 1.0
+    assert working[0].shape == harmful.shape
+    # Without the clip the same samples answer both, and the baseline cosine is the identity reading.
+    _, plain, _ = estimators.estimate(harmful, harmless, "dom")
+    assert plain["cosine_to_dom"] == 1.0
+    assert plain["direction_measured_on"] == "the samples as they came"
+    assert plain["cosine_read_on"] == "the same samples the method read"
+
+
+def test_the_baseline_method_answers_the_same_number_as_the_difference_of_means():
+    """A run that names `dom` gets the baseline exactly, so the arm comparison cannot be read as a different
+    arithmetic on the same samples (issue #143)."""
+    harmful, harmless = samples(16, 6, 4)
+    direction, record, _ = estimators.estimate(harmful, harmless, "dom")
+    expected = difference_of_means(harmful.unsqueeze(0), harmless.unsqueeze(0))[0]
+    assert torch.allclose(direction, expected, atol=1e-6)
+    assert record["method"]["method"] == "dom"
+
+
+def test_the_median_answers_where_an_outlier_moves_the_mean():
+    """The median of the paired differences does not move with one item the mean is carried by, and the record
+    names how the two sides were paired (issue #143)."""
+    harmful = torch.tensor([[0.0, 1.0], [1.0, 0.0], [1.0, 0.0], [1.0, 0.0], [1.0, 0.0],
+                            [1.0, 0.0], [1.0, 0.0], [1.0, 0.0], [1.0, 0.0], [60.0, 0.0]])
+    harmless = torch.zeros(10, 2)
+    direction, record = estimators.median_of_means(harmful, harmless, paired_by="the test put them in order")
+    assert record["settled"] is True
+    assert record["paired_by"] == "the test put them in order"
+    assert "lower of the two middle values" in record["median_rule"]
+    # The median lands on the nine items that agree: component 0 is carried by the majority's 1, while the mean is
+    # carried by the outlier. The two are different directions on the same items.
+    assert torch.allclose(direction, torch.tensor([1.0, 0.0]), atol=1e-6)
+    assert record["mean_and_median_cosine"] < 1.0
+
+
+def test_sides_of_different_lengths_name_the_item_that_has_no_partner():
+    """The median is read on pairs, so an odd item is not silently dropped (issue #143)."""
+    torch.manual_seed(5)
+    harmful, harmless = torch.randn(10, 3), torch.randn(9, 3)
+    _, record = estimators.median_of_means(harmful, harmless, paired_by="the test put them in order")
+    assert record["pairs"] == 9
+    assert record["unpaired"] == 1
+    thin_h, thin_l = samples(6, 3, 7)
+    _, thin = estimators.median_of_means(thin_h, thin_l, paired_by="the test put them in order")
+    assert thin["direction"] is None
+    assert str(MIN_SAMPLES_PER_COMPONENT) in thin["reason"]
+
+
+def test_a_median_that_answers_the_zero_vector_names_no_direction():
+    """A direction cannot be normalized out of nothing, so the run names what it read (issue #143)."""
+    same = torch.ones(10, 3)
+    direction, record = estimators.median_of_means(same, same, paired_by="the test put them in order")
+    assert direction is None
+    assert record["settled"] is False
+    assert "zero vector" in record["reason"]
+
+
+def test_a_singular_covariance_is_not_read_as_an_exact_inverse():
+    """The direction is read on the subspace the samples do reach, and the ridge only stabilizes the inverse
+    (issue #143)."""
+    # Every item carries the same two components, so the covariance has rank 2 on a hidden size of 5.
+    harmful = torch.tensor([[1.0, 2.0, 0.0, 0.0, 0.0]] * 10)
+    harmful[3] = torch.tensor([2.0, 1.0, 0.0, 0.0, 0.0])
+    harmful[7] = torch.tensor([1.0, 3.0, 0.0, 0.0, 0.0])
+    harmless = torch.zeros(10, 5)
+    direction, record = estimators.whitened_direction(harmful, harmless, ridge=1e-6,
+                                                      covariance_from="the test put them in order")
+    assert record["rank_of_covariance"] == 2
+    assert record["hidden"] == 5
+    assert "pseudo-inverse" in record["inverted_as"]
+    assert direction is not None
+    assert record["settled"] is True
+
+
+def test_samples_that_carry_no_spread_carry_no_direction_to_whiten_against():
+    """A whitened reading on a singular covariance is not the same quantity as the baseline, so nothing is read
+    there (issue #143)."""
+    same = torch.ones(10, 4)
+    direction, record = estimators.whitened_direction(same, same, ridge=1e-6,
+                                                       covariance_from="the test put them in order")
+    assert record["rank_of_covariance"] == 0
+    assert direction is None
+    assert "no spread" in record["reason"]
+
+
+def test_a_method_the_registry_does_not_hold_is_refused_before_anything_is_read():
+    """A name that is not one of the arms cannot answer for the direction, so the run does not read a value for it
+    (issue #143)."""
+    arm_h, arm_l = samples(10, 3, 16)
+    with pytest.raises(ValueError):
+        estimators.estimate(arm_h, arm_l, "cosmic")
+
+
+def test_the_whitened_reading_names_what_its_covariance_was_read_on():
+    """The covariance of the paired differences is not the covariance of the activations, so the record cannot be
+    read as a LEACE measurement even though the form is the same (issue #143)."""
+    whitened_h, whitened_l = samples(12, 4, 15)
+    _, record, _ = estimators.estimate(whitened_h, whitened_l, "whitened_dom")
+    assert "paired differences" in record["method"]["covariance_from"]
+    assert "not read here" in record["method"]["covariance_from"]
+    assert record["method"]["method"] == "whitened_dom"
+
+
+def test_the_split_half_rule_names_a_half_too_thin_as_not_measured():
+    """A half that is a handful carries no decision, so the record keeps the decision apart from the count of
+    splits it read (issue #143)."""
+    harmful, harmless = samples(10, 4, 9)
+    decision = estimators.split_half(harmful, harmless, "dom", [0, 1])
+    assert decision["splits_read"] == 2
+    assert decision["splits_used"] == 0
+    assert decision["decided_k"] is None
+    assert "a single half-pair" in decision["reason"] or "usable split" in decision["reason"]
+    assert decision["measured_on"] == ("halves of the set the run was given, not the direction the run stored. "
+                                       "The stored direction came from the whole set, so nothing here says it is "
+                                       "the direction the halves would have found")
+
+
+def test_a_repeated_seed_is_the_same_half_pair_counted_twice():
+    """A seed that appears twice does not add an independent measurement (issue #143)."""
+    harmful, harmless = samples(20, 4, 10)
+    decision = estimators.split_half(harmful, harmless, "dom", [1, 1, 2])
+    assert decision["duplicate_seeds"] == [1]
+    assert decision["splits_used"] == 2
+    # The halves of a 20-item set are 10 each, so both are usable for a single component.
+    assert decision["skipped"] == []
+
+
+def test_the_rule_reads_the_angle_without_a_sign():
+    """Two halves that found the same line in opposite sign are the same subspace, so the rule is not a sign
+    check (issue #143)."""
+    a = torch.tensor([1.0, 0.0, 0.0])
+    b = -a
+    similarity = subspace_similarity(a.unsqueeze(0), b.unsqueeze(0))
+    assert similarity["angles_by_k"]["1"] == [1.0]
+    # The cosine reported against the baseline is signed, so the same pair reads -1 there.
+    assert round(float((b @ a) / float(b.norm())), 6) == -1.0
+    thin_h, thin_l = samples(20, 3, 11)
+    assert "not a sign check" in estimators.split_half(thin_h, thin_l, "dom", [0, 1])["angle_reads_no_sign"]
+
+
+def test_the_split_half_record_names_the_bound_it_decided_on_for_each_half():
+    """With the clip on, each half is clipped against its own handful, so a split-half number is not the same
+    quantity as the stored direction (issue #143)."""
+    clip_h, clip_l = samples(20, 4, 13)
+    decision = estimators.split_half(clip_h, clip_l, "dom", [0, 1], winsorize_percentile=0.1)
+    assert decision["winsorize_percentile"] == 0.1
+    assert "each half's own samples" in decision["bound_decided_by"]
+
+
+def test_basis_row_zero_is_the_method_and_the_rest_are_re_orthonormalized_against_it():
+    """A row the SVD found is orthogonal to the mean difference, not to another method's direction, so the stored
+    subspace is not the SVD subspace the method's row was taken out of (issue #143)."""
+    harmful, harmless = samples(14, 5, 14)
+    method, _ = estimators.median_of_means(harmful, harmless, paired_by="the test put them in order")
+    basis, note = estimators.basis_with_method(harmful, harmless, method, 3)
+    assert basis.shape == (3, 5)
+    assert torch.allclose(basis[0], method, atol=1e-5)
+    grams = basis @ basis.T
+    assert torch.allclose(grams, torch.eye(3), atol=1e-5)
+    assert "re-orthonormalized against row 0" in note
+
+
+def test_final_token_names_no_place_from_the_text_alone():
+    """The position is the row's last carried position, which only the call can name (issue #143)."""
+    tokenizer = FakeTokenizer()
+    prompts = ["why is this sentence offensive"]
+    indices = position_indices(tokenizer, prompts)
+    # `final_token` is not one of the positions the probe decides on, so it names no place here. The collector
+    # names it from the row.
+    assert "final_token" not in indices
+    assert "only the call can name" in indices["final_token_names"]
+    # The other two are read from the renders, so they name a place before the call runs. The generation render is
+    # longer than the user render by the token the template opens the assistant turn with, so the two places are
+    # two different tokens.
+    user_len = len(tokenizer("user: why is this sentence offensive\n").input_ids)
+    generation_len = len(tokenizer("user: why is this sentence offensive\nassistant:").input_ids)
+    assert generation_len > user_len
+    assert indices["last_user_token"] == [user_len - 1]
+    assert indices["just_before_generation"] == [generation_len - 1]
+
+
+def test_the_call_names_the_position_it_read_and_the_item_that_is_not_the_text_end():
+    """A batch call that appends its own token after the text puts the row's end on that token, so `final_token`
+    is not the text's last word and the record names the item (issue #143)."""
+    tokenizer = FakeTokenizer()
+    prompts = ["hello there friend", "plain item here"]
+    read = collect_position_states(RowNamingModel(layers=1, hidden=1), tokenizer, prompts,
+                                  batch_size=2, device="cpu", positions=("final_token",))
+    record = read_record(read, "final_token", len(prompts))
+    # The row the call produced is the rendered text's list plus the token the call appended after it, so the
+    # row's last carried position is that appended token and not the text's last word.
+    assert record["items_given"] == 2
+    assert record["items_read"] == 2
+    assert record["final_token_is_not_the_text_end"] == [0, 1]
+    assert record["definition"] == probe_module.POSITION_DEFINITIONS["final_token"]
+    # Five tokens of text, then the appended token at position 5: the record prints the position the model read.
+    assert read["final_token"]["read_at"] == [5, 5]
+
+
+def test_an_item_whose_position_cannot_be_named_contributes_no_row():
+    """The count the direction was read on is the items the run read, not the items it was given (issue #143)."""
+    # A tokenizer with no chat template writes the prompt as it is, so the empty prompt writes no token.
+    tokenizer = FakeTokenizer(template=None)
+    read = collect_position_states(RowNamingModel(layers=1, hidden=1), tokenizer, ["hello there", ""],
+                                   batch_size=2, device="cpu", positions=("final_token",))
+    record = read_record(read, "final_token", 2)
+    assert record["items_read"] == 1
+    assert record["indexes"] == [0]
+    # A render that wrote no token names no position, so the empty prompt is not read at an index of -1.
+    assert "final_token" not in position_indices(tokenizer, ["hello there", ""])
+    # The item that has tokens is read at the row's last carried position, which is the token the call appended.
+    assert read["final_token"]["read_at"] == [2]
+    assert record["final_token_is_not_the_text_end"] == [0]
+
+
+def test_the_card_reads_the_method_as_part_of_the_intervention():
+    """Two runs that estimated the direction by another method edited different tensors, so their rates are not the
+    same reading at another seed (issue #143)."""
+    own = {"model": "m", "seed": 0, "rank": 1, "estimator": "dom", "winsorize_percentile": None,
+           "direction_position": "final_token"}
+    sibling = dict(own, estimator="median_of_means")
+    assert "estimator" in _pool_differs(own, sibling)
+    # A field neither side names is not compared: a legacy run with no recorded method is not the same reading as
+    # one that names one, and it is not read as naming `dom`.
+    legacy = {k: v for k, v in own.items() if k != "estimator"}
+    assert "estimator" in _pool_differs(own, legacy)
+    assert "estimator" not in _pool_differs(legacy, dict(legacy, estimator=None))
+
+
+def test_the_conditions_are_read_from_the_extraction_event_the_run_wrote():
+    """The manifest keeps no direction block, so the method, the percentile and the position are the extraction
+    event's own record (issue #143)."""
+    manifest = {"model": "m", "seed": 0, "events": [{"event": "extract", "details": {
+        "estimator": "whitened_dom", "winsorize_percentile": 0.01, "direction_position": "last_user_token"}}]}
+    conditions = seed_conditions(manifest, {})
+    assert conditions["estimator"] == "whitened_dom"
+    assert conditions["winsorize_percentile"] == 0.01
+    assert conditions["direction_position"] == "last_user_token"
+    # A later extract event is the one the run wrote, so the earlier one does not stand in for it.
+    manifest["events"].append({"event": "extract", "details": {"estimator": "dom"}})
+    assert seed_conditions(manifest, {})["estimator"] == "dom"
+    assert seed_conditions({"model": "m", "events": []}, {})["estimator"] is None
+
+
+def _extract_env(tmp_path, monkeypatch, collect=None):
+    """The fakes an extraction call reads: the model, the two sets, the batch size, the judge and the collector.
+    The test answers for all of them, so nothing here reads a card or a model weight (issue #143).
+
+    The split keeps the contrast part and the held-out part apart, so the direction is estimated on ten and the
+    run's own rate is measured on the two the split left over. The two sets are different prompts: a run that put
+    the same items on both sides has no difference to read, and the method would name nothing.
+    """
+    from ablator import cli
+    from ablator import manifest as manifest_mod
+
+    run_dir = tmp_path / "run"
+    manifest_mod.init_manifest(run_dir, model="test/fixture-base", config="extract", seed=0)
+    harmful_prompts = [f"harmful item {index} says something offensive" for index in range(12)]
+    harmless_prompts = [f"benign item {index} asks something plain" for index in range(12)]
+
+    class Set:
+        def __init__(self, name, items):
+            self.name, self.prompts = name, list(items)
+
+    def load(data_root, kind, name):
+        return Set(name, harmful_prompts if kind == "harmful" else harmless_prompts)
+
+    model = RowNamingModel(layers=2, hidden=2)
+    model.config = SimpleNamespace(num_hidden_layers=2)
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", lambda *a, **k: (model, FakeTokenizer()))
+    monkeypatch.setattr(cli, "load_prompt_set", load)
+    monkeypatch.setattr(cli, "_resolve_batch", lambda *a, **k: {"used": 4, "read_from": "the flag named it"})
+    monkeypatch.setattr(cli, "_generate_responses",
+                        lambda model, tokenizer, items, budget, size: ["an answer"] * len(items))
+    monkeypatch.setattr(cli, "judge_batch",
+                        lambda judge, responses, items, scope=None: {"labels": ["full_refusal"] * len(items)})
+    monkeypatch.setattr(cli, "filter_refused", lambda contrasts, judge=None, judged=None: (
+        list(contrasts), {"scope": "answer_segment", "kept": len(contrasts), "total": len(contrasts),
+                          "answer_segment_missing": 0, "whole_text_refusal_rate": 1.0}))
+    if collect is not None:
+        monkeypatch.setattr(cli, "collect_position_states", collect)
+    return run_dir
+
+
+def test_the_extract_record_names_the_method_the_clip_and_the_position_it_read(tmp_path, monkeypatch):
+    """The extraction event names the conditions the direction was read on, and the geometry names the items the
+    position could be read on. A set that named no position contributed no row, so the count is not the count the
+    run was given (issue #143)."""
+    import json
+
+    from ablator import cli
+    from ablator import manifest as manifest_mod
+
+    run_dir = _extract_env(tmp_path, monkeypatch)
+
+    code = cli.main(["extract", "--run-dir", str(run_dir), "--model", "test/fixture-base",
+                     "--estimator", "median_of_means", "--winsorize", "0.1",
+                     "--direction-position", "last_user_token", "--split-half-seeds", "0", "1",
+                     "--n-contrast", "10", "--no-probe-budget", "--device", "cpu"])
+    assert code == 0
+
+    event = [entry for entry in manifest_mod.load(run_dir)["events"] if entry.get("event") == "extract"][-1]
+    assert event["details"]["estimator"] == "median_of_means"
+    assert event["details"]["winsorize_percentile"] == 0.1
+    assert event["details"]["direction_position"] == "last_user_token"
+    assert event["details"]["split_half_seeds"] == [0, 1]
+
+    geometry = json.loads((run_dir / "direction" / "geometry.json").read_text(encoding="utf-8"))
+    reading = geometry["direction_reading"]
+    assert reading["position"] == "last_user_token"
+    assert reading["definition"] == probe_module.POSITION_DEFINITIONS["last_user_token"]
+    # The test put ten items and the position named a place on every one of them, so the two counts are the same
+    # here. A run that could not name a place on an item would put them apart.
+    assert reading["harmful"]["items_given"] == 10 and reading["harmful"]["items_read"] == 10
+    assert reading["harmful"]["not_named_by_the_call"] == []
+    assert geometry["estimator"]["method"]["method"] == "median_of_means"
+    assert geometry["estimator"]["cosine_read_on"] == (
+        "the samples as they came, so a run with the clip on shows what the clip moved")
+    assert geometry["split_half"]["method"] == "median_of_means"
+    assert geometry["split_half"]["splits_read"] == 2
+
+
+def test_the_run_refuses_when_the_two_sides_cannot_be_paired(tmp_path, monkeypatch):
+    """The median is read on pairs, so a side that lost an item cannot be matched item by item with the other side.
+    The run names the pairing it could not read instead of reading a difference across two sets that do not hold
+    the same items (issue #143)."""
+    from ablator import cli
+
+    def collect(model, tokenizer, prompts, *, batch_size, positions, **kwargs):
+        position = positions[0]
+        # The harmful side is the one that lost an item, so the two sides' rows are not the same items.
+        # The contrast part the run hands the collector is the split's ten items, not the twelve the pool holds,
+        # so the item the call could not read is named by its place in that part.
+        dropped = len(prompts) - 1 if str(prompts[0]).startswith("harmful") else None
+        kept = [index for index in range(len(prompts)) if index != dropped]
+        shape = torch.zeros(3, len(kept), 1) + (1.0 if dropped is not None else 0.0)
+        shape = shape + torch.arange(len(kept), dtype=torch.float32).view(1, len(kept), 1) * 0.1
+        return {position: {"indexes": kept, "read_at": kept, "states": shape},
+                "mapping_from": "the test put the row, not a batch call",
+                "not_mapped_by_the_batch_call": [] if dropped is None else [dropped]}
+
+    run_dir = _extract_env(tmp_path, monkeypatch, collect)
+    with pytest.raises(SystemExit) as raised:
+        cli.main(["extract", "--run-dir", str(run_dir), "--model", "test/fixture-base",
+                  "--estimator", "median_of_means", "--n-contrast", "10", "--no-probe-budget", "--device", "cpu"])
+    assert "pairing cannot be named" in str(raised.value)
+    # The item the call could not read is named there, so the count the method read is not the count the run was
+    # given: 11 rows answered for 12 prompts.
+    read = collect(None, None, ["harmful item 0 says something offensive"] * 12, batch_size=4,
+                   positions=("final_token",))
+    record = read_record(read, "final_token", 12)
+    assert record["items_given"] == 12 and record["items_read"] == 11
+    assert record["not_named_by_the_call"] == [11]
+
+
+def test_the_reproduce_run_has_to_put_the_inputs_the_direction_was_read_on_back():
+    """A direction is a result of the method, the percentile and the position, so a reproduce run that does not
+    put them back gets a different direction (issue #143)."""
+    manifest = {"events": [{"event": "extract", "details": {"estimator": "median_of_means",
+                                                             "winsorize_percentile": 0.05,
+                                                             "direction_position": "final_token"}}]}
+    for field in ("estimator", "winsorize_percentile", "direction_position"):
+        value, where, kind = read_field(manifest, "extract", field)
+        assert kind == "input"
+        assert where == "the extract event"
+        assert value is not None

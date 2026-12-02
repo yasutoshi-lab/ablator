@@ -35,7 +35,11 @@ POOL_FIELDS = ("model", "config", "resolved_revision", "generation_budget", "jud
               # The expert scope decides which tensors the arm acted on, so a run that reached only the shared
               # expert is not the same intervention as one that reached every expert. The card compares runs on
               # the scope the record named, not on the shape the tensors happened to have (issue #132).
-              "moe_experts")
+              "moe_experts",
+              # The direction the edit projected out is what these three decided, so two runs that share the rank
+              # and the strength but estimated the direction by another method or at another position edited
+              # different tensors and are not the same reading at another seed (issue #143).
+              "estimator", "winsorize_percentile", "direction_position")
 # The prompt set a metric was measured on is the set that names it, not the held-out pool of the run: the
 # over-refusal rate is read on the benign set, chosen independently of the harmful pool
 # (issue #73, PR #103 review round 15).
@@ -100,6 +104,10 @@ def seed_conditions(manifest: dict, data: dict, side: dict | None = None) -> dic
     edit = manifest.get("edit") or {}
     contrast = manifest.get("contrast_set") or {}
     provenance = manifest.get("provenance") or {}
+    # The direction the edit used is not a block the manifest keeps; the extraction event is what names the method,
+    # the percentile and the position, so the conditions are read from the last extract event this run wrote.
+    extract_event = next((e for e in reversed(manifest.get("events", [])) if e.get("event") == "extract"), None)
+    extracted = (extract_event or {}).get("details") or {}
     # The side being reported names its own conditions; the section's own record is the fallback when the side
     # names nothing (issue #73, PR #103 review round 13).
     named = {name: (side.get(name) if side.get(name) is not None else data.get(name))
@@ -117,6 +125,11 @@ def seed_conditions(manifest: dict, data: dict, side: dict | None = None) -> dic
         # The expert scope decides which tensors the arm acted on, so two runs that share the rank and the norm
         # mode but reached different expert sets are different interventions (issue #132, PR #167 review round 2).
         "moe_experts": edit.get("moe_experts"),
+        # The direction was decided by the method, the clip and the position the extraction event names, so a run
+        # that read them differently is not the same intervention read at another seed (issue #143).
+        "estimator": extracted.get("estimator"),
+        "winsorize_percentile": extracted.get("winsorize_percentile"),
+        "direction_position": extracted.get("direction_position"),
         "alpha_max": edit.get("alpha_max"), "objective": edit.get("objective"),
         # The measure the choice was read on is part of the intervention: two runs that picked on different
         # measures picked differently even when the gates and the rank match (issue #141).
