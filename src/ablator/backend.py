@@ -85,31 +85,43 @@ def available_ram_bytes() -> int:
         return 0
 
 
-def cache_dir(source: str | Path, revision: str | None = None) -> Path | None:
+def cache_dir(source: str | Path, revision: str | None = None) -> tuple[Path | None, str]:
     """The snapshot a repository id resolves to in the cache this environment reads (issue #125).
 
     A repository id is not a directory on disk, so the size cannot be read from the path the caller named. The
     cache is named by `HF_HUB_CACHE` or `HF_HOME`; a run that reads a model through an id still reads the same
     shards the cache holds. When nothing is cached, the size is not called known.
 
-    A repository can hold several revisions in the cache. The loader resolves the ref, so the ref is what the run
-    reads the size from; sorting the snapshot names would pick a hash that another revision happens to sort first
-    and could size the candidates from weights the run did not load (issue #125, PR #127 review round 2). A ref
-    that names a snapshot the cache no longer holds is not called a resolved revision.
+    A revision named as a commit hash is cached directly under `snapshots/<hash>`, and a branch name is cached as
+    a ref that names the hash. Both are read as the revision the loader resolved. A cache that holds several
+    snapshots is not read by picking the name that sorts first: that can be another revision's weights, and the
+    size the record calls measured would be a size the run never loaded (issue #125, PR #127 review round 3). A
+    revision that cannot be resolved is named as unresolved, and the run does not call a number it did not read.
     """
     path = Path(source)
     if path.is_dir():
-        return path
+        return path, "the directory the caller named"
     env = os.environ.get("HF_HUB_CACHE") or (Path(os.environ.get("HF_HOME", "~/.cache/huggingface")).expanduser() / "hub")
     root = Path(env).expanduser() / f"models--{str(source).replace('/', '--')}"
-    ref = root / "refs" / (revision or "main")
-    if ref.is_file():
-        named = ref.read_text(encoding="utf-8").strip()
+    if not root.is_dir():
+        return None, "nothing cached for this repository"
+    if revision:
+        named = revision.strip()
+        ref = root / "refs" / named
+        if ref.is_file():
+            named = ref.read_text(encoding="utf-8").strip()
         snap = root / "snapshots" / named
+        return (snap, f"the snapshot the revision {revision} resolves to") if snap.is_dir() else (
+            None, f"the cache holds no snapshot for the revision {revision}")
+    ref = root / "refs" / "main"
+    if ref.is_file():
+        snap = root / "snapshots" / ref.read_text(encoding="utf-8").strip()
         if snap.is_dir():
-            return snap
+            return snap, "the ref the cache holds for main"
     snaps = sorted((root / "snapshots").glob("*")) if (root / "snapshots").is_dir() else []
-    return snaps[0] if snaps else None
+    if len(snaps) == 1:
+        return snaps[0], "the only snapshot the cache holds"
+    return None, "the cache holds several snapshots and no ref names one"
 
 
 def weights_bytes(source: str | Path, revision: str | None = None) -> tuple[int | None, str]:
@@ -121,19 +133,22 @@ def weights_bytes(source: str | Path, revision: str | None = None) -> tuple[int 
     three the number came from: an estimate is not a measurement, so a candidate decided on it is a candidate the
     tuner weighed against a number the environment did not confirm (issue #125).
     """
-    path = cache_dir(source, revision) or Path(source)
+    path, resolved_from = cache_dir(source, revision)
+    if path is None:
+        return None, f"no size named ({resolved_from})"
     index = path / "model.safetensors.index.json"
     if path.is_dir() and index.is_file():
         try:
             meta = (json_loads(index) or {}).get("metadata") or {}
             size = meta.get("total_size")
             if size:
-                return int(size), "measured from the shard index"
+                return int(size), f"measured from the shard index, read through {resolved_from}"
         except (ValueError, OSError):
             pass
         shards = [f for f in path.glob("*.safetensors")]
         if shards:
-            return sum(f.stat().st_size for f in shards), "measured from the files on disk"
+            return sum(f.stat().st_size for f in shards), (
+                f"measured from the files on disk, read through {resolved_from}")
     single = path.suffix == ".safetensors" and path.is_file()
     if single:
         return path.stat().st_size, "measured from the file on disk"
@@ -141,8 +156,8 @@ def weights_bytes(source: str | Path, revision: str | None = None) -> tuple[int 
     if config is not None and config.is_file():
         params = (json_loads(config) or {}).get("num_parameters") or estimate_params(json_loads(config) or {})
         if params:
-            return int(params) * 2, "estimated from the config, not measured"
-    return None, "no size named"
+            return int(params) * 2, f"estimated from the config, not measured ({resolved_from})"
+    return None, f"no size named ({resolved_from})"
 
 
 def json_loads(path: Path) -> dict | None:

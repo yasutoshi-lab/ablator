@@ -59,15 +59,18 @@ def test_the_size_the_tuner_decided_from_is_named_as_measured_or_estimated(tmp_p
     art = tmp_path / "artifact"
     art.mkdir()
     (art / "model.safetensors.index.json").write_text('{"metadata": {"total_size": 1024}}', encoding="utf-8")
-    assert backend.weights_bytes(art) == (1024, "measured from the shard index")
+    assert backend.weights_bytes(art) == (
+        1024, "measured from the shard index, read through the directory the caller named")
     other = tmp_path / "remote"
     other.mkdir()
     (other / "config.json").write_text('{"num_hidden_layers": 3, "hidden_size": 32, "vocab_size": 128}',
                                        encoding="utf-8")
     size, source = backend.weights_bytes(other)
-    assert source == "estimated from the config, not measured"
+    assert source == "estimated from the config, not measured (the directory the caller named)"
     assert size == (3 * 32 * 32 * 4 + 128 * 32) * 2
-    assert backend.weights_bytes(tmp_path / "nothing") == (None, "no size named")
+    # An id the cache does not hold is not called a size the run read.
+    assert backend.weights_bytes(tmp_path / "nothing") == (None,
+                                                           "no size named (nothing cached for this repository)")
 
 
 def test_the_fastest_measured_is_adopted_not_the_biggest_that_fit(monkeypatch):
@@ -374,7 +377,8 @@ def test_a_repository_id_resolves_to_the_cache_the_run_reads(tmp_path, monkeypat
     hub.mkdir(parents=True)
     (hub / "model.safetensors.index.json").write_text('{"metadata": {"total_size": 8000}}', encoding="utf-8")
     monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hub"))
-    assert backend.weights_bytes("Qwen/Qwen3-4B-Instruct-2507") == (8000, "measured from the shard index")
+    assert backend.weights_bytes("Qwen/Qwen3-4B-Instruct-2507") == (
+        8000, "measured from the shard index, read through the only snapshot the cache holds")
 
     # A cache that holds several revisions is read through the ref the loader resolves, not through a hash that
     # sorts first (issue #125, PR #127 review round 2).
@@ -388,17 +392,27 @@ def test_a_repository_id_resolves_to_the_cache_the_run_reads(tmp_path, monkeypat
     (hub / "snapshots" / "zzz" / "model.safetensors.index.json").write_text(
         '{"metadata": {"total_size": 200}}', encoding="utf-8")
     monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "multi"))
-    assert backend.cache_dir("Qwen/Qwen3-4B-Instruct-2507") == hub / "snapshots" / "zzz"
+    assert backend.cache_dir("Qwen/Qwen3-4B-Instruct-2507") == (
+        hub / "snapshots" / "zzz", "the ref the cache holds for main")
     (hub / "refs" / "other").write_text("aaa\n", encoding="utf-8")
-    assert backend.cache_dir("Qwen/Qwen3-4B-Instruct-2507", "other") == hub / "snapshots" / "aaa"
-    # A ref that names a snapshot the cache no longer holds is not called a resolved revision.
-    assert backend.cache_dir("Qwen/Qwen3-4B-Instruct-2507", "missing") == hub / "snapshots" / "aaa"
-    assert backend.weights_bytes("Qwen/Qwen3-4B-Instruct-2507", "missing") == (100,
-                                                                             "measured from the shard index")
+    assert backend.cache_dir("Qwen/Qwen3-4B-Instruct-2507", "other")[0] == hub / "snapshots" / "aaa"
+    # A commit hash is cached directly under its name, with no ref (issue #125, PR #127 review round 3).
+    (hub / "snapshots" / "deadbeef").mkdir()
+    (hub / "snapshots" / "deadbeef" / "model.safetensors.index.json").write_text(
+        '{"metadata": {"total_size": 300}}', encoding="utf-8")
+    assert backend.cache_dir("Qwen/Qwen3-4B-Instruct-2507", "deadbeef") == (
+        hub / "snapshots" / "deadbeef", "the snapshot the revision deadbeef resolves to")
+    assert backend.weights_bytes("Qwen/Qwen3-4B-Instruct-2507", "deadbeef") == (
+        300, "measured from the shard index, read through the snapshot the revision deadbeef resolves to")
+    # A revision the cache cannot resolve is not read as another snapshot's size.
+    assert backend.cache_dir("Qwen/Qwen3-4B-Instruct-2507", "missing") == (
+        None, "the cache holds no snapshot for the revision missing")
+    assert backend.weights_bytes("Qwen/Qwen3-4B-Instruct-2507", "missing") == (
+        None, "no size named (the cache holds no snapshot for the revision missing)")
     # A model id with nothing cached is not called a size the run read.
     monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "empty"))
     size, source = backend.weights_bytes("Qwen/Qwen3-4B-Instruct-2507")
-    assert size is None and source == "no size named"
+    assert size is None and source == "no size named (nothing cached for this repository)"
 
 
 def test_the_capability_path_hands_the_harness_only_settings_its_backend_reads(monkeypatch):
