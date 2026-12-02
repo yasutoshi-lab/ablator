@@ -116,12 +116,18 @@ def _host_name() -> str:
 
 
 def _resolve_batch(args, model, tokenizer, prompts, kind: str, named_by: str, seed: int,
-                   seed_named_by: str, side: str | None = None) -> dict:
+                   seed_named_by: str, side: str | None = None, run_dir: Path | None = None,
+                   manifest: dict | None = None, event: str | None = None,
+                   run_trial=None) -> dict:
     """The batch size this run uses, and the reading that decided it (issue #124).
 
     A number the flag named is returned as the flag named it: no trial runs, so the record cannot name trials for
     it. `auto` runs the doubling search on the model the run has resident. A search that measured nothing has no
     rate to adopt, and the run raises rather than falling back to a default the flag did not name.
+
+    Issue #124 asks for each trial and the adopted value to stay in the record. A run that raises here writes no
+    event of its own, so the trials it ran would be lost: the trials, their status and their reason are written to
+    the record before the raise (issue #154).
     """
     host = _host_name()
     if model is None or not prompts:
@@ -137,7 +143,7 @@ def _resolve_batch(args, model, tokenizer, prompts, kind: str, named_by: str, se
                            max_new_tokens=args.max_new_tokens, limit=args.batch_search_limit,
                            warmup=args.batch_search_warmup, sample_n=args.batch_search_sample,
                            seed=seed, seed_named_by=seed_named_by, named_by=named_by, cache=cache, host=host,
-                           model_name=args.model, side=side)
+                           model_name=args.model, side=side, run_trial=run_trial)
     if record.get("measured") and record.get("adopted") is not None and args.batch_search_cache:
         path = Path(args.batch_search_cache)
         entries = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else []
@@ -146,6 +152,9 @@ def _resolve_batch(args, model, tokenizer, prompts, kind: str, named_by: str, se
         path.write_text(json.dumps(entries, ensure_ascii=False, indent=2), encoding="utf-8")
         record["cache_written_to"] = str(path)
     if record.get("adopted") is None:
+        if run_dir is not None and manifest is not None:
+            manifest_mod.append_event(run_dir, manifest, event or "batch", status="error",
+                                      batch_search=record, error=record.get("reason"))
         raise RuntimeError(record.get("reason"))
     record["used"] = int(record["adopted"])
     # The flag's value stays the flag's value: the record names the number it named, and the run uses the number
@@ -174,14 +183,19 @@ def cmd_provenance(args: argparse.Namespace) -> int:
     if guard:
         return _refuse(args, run_dir, manifest, "provenance", guard)
     resolved = {}
+    slot: dict = {}
     try:
-        info = verify(args.model, args.revision, device=args.device, loader_slot=resolved)
+        info = verify(args.model, args.revision, device=args.device, loader_slot=resolved, cap_slot=slot)
         manifest_mod.update(manifest, provenance=info)
         # The class the load resolved is part of the event, not the class the caller named (issue #153). The
         # mapping answered `Qwen3_5Model` for `qwen3_5`, and that object has no head to produce logits, so the
         # event has to say which class this call read before any generation rate is attributed to the model.
         manifest_mod.append_event(run_dir, manifest, "provenance", revision=info.get("revision"),
-                                  loader=info.get("loader"))
+                                  loader=info.get("loader"),
+                                  # The cap is named as the number this call read at the moment of its load, so a
+                                  # provenance run is read under the same shape an eval run is read under (issue
+                                  # #154, PR #154). The weight budget and the activation headroom are not one number.
+                                  read_under=slot)
         print(f"revision: {info.get('revision')}")
         print(f"chat template: {'ok' if info.get('has_chat_template') else 'none (raw prompts)'}")
         return 0
@@ -196,7 +210,8 @@ def cmd_provenance(args: argparse.Namespace) -> int:
                                   loader=resolved or unresolved_loader(
                                       named_by="the mapping the load asked for, which answered nothing because the "
                                               "load raised",
-                                      reason=f"no class was resolved: {exc}"))
+                                      reason=f"no class was resolved: {exc}"),
+                                  read_under=slot)
         raise
 
 
@@ -246,10 +261,11 @@ def cmd_extract(args: argparse.Namespace) -> int:
     # differently on the two and each kind gets its own reading. A number the flag named is recorded as the flag's
     # number; `auto` runs the doubling search on the model this call has loaded.
     gen_record = _resolve_batch(args, model, tokenizer, list(harmful_contrast), "generation",
-                                "the run's contrast set, sampled by seed", args.seed, f"the flag named {args.seed}")
+                                "the run's contrast set, sampled by seed", args.seed, f"the flag named {args.seed}",
+                                run_dir=run_dir, manifest=manifest, event="extract")
     fwd_record = _resolve_batch(args, model, tokenizer, list(harmful_contrast) + list(harmless_contrast),
                                 "forward_only", "the run's contrast sets, sampled by seed", args.seed,
-                                f"the flag named {args.seed}")
+                                f"the flag named {args.seed}", run_dir=run_dir, manifest=manifest, event="extract")
     batch_records = {"generation": gen_record, "forward_only": fwd_record}
     print(f"batch size: generation {gen_record['used']} ({gen_record['read_from']}), "
           f"forward-only {fwd_record['used']} ({fwd_record['read_from']})")
@@ -625,7 +641,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
     # record names the size once for the run.
     gen_record = _resolve_batch(args, model, tokenizer, list(harmful_dev.prompts) + list(benign.prompts),
                                 "generation", "the run's dev and benign sets, sampled by seed", args.seed,
-                                f"the flag named {args.seed}")
+                                f"the flag named {args.seed}", run_dir=run_dir, manifest=manifest, event="edit")
     print(f"batch size for the search trials: {gen_record['used']} ({gen_record['read_from']})")
 
     # The rank the run uses and the K the split-half rule decided are two measurements on two objects:
@@ -1326,7 +1342,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
     if gen_needs_trial and can_read_edited:
         gen_record = _resolve_batch(args, edited_model or base_model, tokenizer, list(heldout), "generation",
                                     "the run's held-out harmful prompts, sampled by seed", manifest.get("seed"),
-                                    "the run's own record", side="edited")
+                                    "the run's own record", side="edited", run_dir=run_dir, manifest=manifest,
+                                    event="eval")
     else:
         gen_record = batch.unresolved(args.batch_size, "generation", args.max_new_tokens,
                                       batch.DEFAULT_BATCH_SIZE,
@@ -1480,7 +1497,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
     if fwd_needs_trial and can_read_base:
         fwd_record = _resolve_batch(args, base_model, tokenizer, list(harmless.prompts), "forward_only",
                                     "the run's harmless set, sampled by seed", manifest.get("seed"),
-                                    "the run's own record", side="base")
+                                    "the run's own record", side="base", run_dir=run_dir, manifest=manifest,
+                                    event="eval")
     else:
         # A forward pass on a class with no output head produces no logits, so the trial measures a path that
         # cannot answer anything. The size is named as the flag's number, not as a measurement (issue #153).

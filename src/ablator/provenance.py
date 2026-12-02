@@ -120,6 +120,64 @@ def same_base_as_recorded(loaded: dict, record: dict, provenance: dict) -> bool:
     return loaded.get("model") == base and loaded.get("resolved_revision") == recorded
 
 
+def max_memory_parts() -> tuple[dict[Any, Any] | None, dict[str, Any]]:
+    """The cap and the numbers it was read from, named apart (issue #154).
+
+    A `max_memory` entry is a weight budget. Activations are held outside it, so the number the record prints as
+    the cap is not the amount the run keeps for one pass. The env's request, the card's free memory read at the
+    moment of the load, and the headroom the request is reduced by are three numbers: a record that prints one of
+    them as `cap` loses which side of the memory it names (issue #154).
+
+    A CPU key is the env's request as it stands. Nothing is read from a card there, so the record names that
+    instead of naming a headroom the run did not measure.
+    """
+    parts: dict[str, Any] = {"named_by": "the environment (ABULATOR_MAX_MEMORY)", "per_device": {}}
+    if not os.environ.get("ABULATOR_MAX_MEMORY"):
+        return None, {"named_by": "the environment, which named no budget", "per_device": {}}
+    parsed: dict[Any, Any] = {}
+    for k, v in json.loads(os.environ["ABULATOR_MAX_MEMORY"]).items():
+        key = int(k) if str(k).isdigit() else k
+        entry: dict[str, Any] = {"requested_by_the_environment": v}
+        if isinstance(key, int) and torch.cuda.is_available():
+            # One reading for the card decides both the number the load passes and the number the record names.
+            # Reading the cap and the parts twice would put two numbers in one record for one card (issue #154).
+            free, total = torch.cuda.mem_get_info(key)
+            headroom = total // 20
+            entry["free_read_on_the_card"] = int(free)
+            entry["activation_headroom_read_from_the_card_total"] = int(headroom)
+            entry["weight_budget_used"] = int(min(_memory_bytes(v), max(free - headroom, 0)))
+        else:
+            entry["weight_budget_used"] = v
+            entry["activation_headroom_read_from_the_card_total"] = None
+        parts["per_device"][str(key)] = entry
+        parsed[key] = entry["weight_budget_used"]
+    return parsed, parts
+
+
+def largest_shard_file(source: Any) -> dict[str, Any] | None:
+    """The largest single file the load reads as one unit (issue #154).
+
+    A shard file is assigned to a device as a unit, so a per-device weight budget smaller than the file cannot be
+    enforced: the load puts the whole file there. The size is read from the files the run names, not from the
+    index's total, because the total is spread over files and a file is the unit the device map moves.
+    """
+    path = Path(source)
+    if not path.is_dir():
+        return None
+    index = path / "model.safetensors.index.json"
+    if index.is_file():
+        weight_map = json.loads(index.read_text(encoding="utf-8")).get("weight_map") or {}
+        files = [path / n for n in sorted(set(weight_map.values()))]
+    else:
+        files = sorted(path.glob("*.safetensors"))
+    sizes = [(f.name, f.stat().st_size) for f in files if f.is_file()]
+    if not sizes:
+        return None
+    name, size = max(sizes, key=lambda row: row[1])
+    return {"file": name, "size_bytes": int(size), "files_read": len(sizes),
+            "read_from": "the file sizes on the disk the run names", "is_the_unit_the_device_map_moves": True}
+
+
 def max_memory_for_load() -> dict[Any, Any] | None:
     """The memory cap this load can be read under, or None when the environment names no budget (issue #83).
 
@@ -138,21 +196,12 @@ def max_memory_for_load() -> dict[Any, Any] | None:
     offloads to CPU or fails for no reason the card explains. A card with nothing left contributes 0, which the
     record reads as "this card holds nothing", not as a budget it was asked to hold.
     """
-    if not os.environ.get("ABULATOR_MAX_MEMORY"):
-        return None
-    parsed = {int(k) if str(k).isdigit() else k: v for k, v in json.loads(os.environ["ABULATOR_MAX_MEMORY"]).items()}
-    if torch.cuda.is_available():
-        # max_memory is not capped by the VRAM actually free: a second model
-        # load on one card over-commits it. Cap each GPU budget on that card,
-        # leaving headroom for activations (issue #83, PR #117 review round 1).
-        for k, v in list(parsed.items()):
-            if isinstance(k, int):
-                free, total = torch.cuda.mem_get_info(k)
-                parsed[k] = min(_memory_bytes(v), max(free - total // 20, 0))
-    return parsed
+    return max_memory_parts()[0]
 
 
-def cap_record(device: Any, cap: dict[Any, Any] | None, *, loaded: bool) -> dict[str, Any]:
+def cap_record(device: Any, cap: dict[Any, Any] | None, *, loaded: bool,
+               parts: dict[str, Any] | None = None,
+               largest_shard: dict[str, Any] | None = None) -> dict[str, Any]:
     """What one side was read under, and whether the cap could constrain that read (issue #83, PR #117 review
     rounds 1 and 2).
 
@@ -186,8 +235,27 @@ def cap_record(device: Any, cap: dict[Any, Any] | None, *, loaded: bool) -> dict
         reason = ("the device was named as it is, so the whole model went to that device. "
                   + ("The number the environment named did not decide where the modules went." if cap else
                      "Nothing was inferred here, so no cap was read for this load."))
-    return {"device": device, "max_memory": cap,
-            "cap_enforced_by_the_device_map": bool(loaded and cap and inferred), "reason": reason}
+    row = {"device": device, "max_memory": cap,
+           "cap_enforced_by_the_device_map": bool(loaded and cap and inferred), "reason": reason}
+    if parts is not None:
+        # The cap is the weight budget. The headroom named apart from it is the amount held outside the budget, so
+        # the number printed as `max_memory` is not the amount the run keeps for one pass (issue #154).
+        row["weight_budget_parts"] = parts
+        row["note"] = ("the number named as `max_memory` is the weight budget. Activations are held outside it, so "
+                       "the headroom named apart is not part of the budget the load was read under (issue #154)")
+    if largest_shard is not None:
+        row["largest_shard_file"] = largest_shard
+        over = [k for k, entry in (parts or {}).get("per_device", {}).items()
+                if isinstance(entry.get("weight_budget_used"), int) and
+                entry["weight_budget_used"] < largest_shard["size_bytes"]]
+        # A shard file is moved as a unit. When the file is bigger than the per-device weight budget, the budget
+        # cannot hold the unit, so the cap did not constrain this load on that device (issue #154).
+        if loaded and inferred and over:
+            row["cap_enforced_by_the_device_map"] = False
+            row["reason"] = (reason + " The largest shard file is bigger than the per-device weight budget, so the "
+                            f"file cannot be split: the device map reads {largest_shard['file']} "
+                            f"({largest_shard['size_bytes']} B) onto {', '.join(sorted(over))} past its budget.")
+    return row
 
 
 def load_artifact_model(source: Path | str, *, device: str, dtype: torch.dtype = BF16,
@@ -353,7 +421,7 @@ def check_tokenizer_and_template(model, tokenizer, probe_prompt: str = "Hello") 
 
 
 def verify(model_source: str, revision: str | None = None, *, device: str | None = None,
-           loader_slot: dict[str, Any] | None = None) -> dict[str, Any]:
+           loader_slot: dict[str, Any] | None = None, cap_slot: dict[str, Any] | None = None) -> dict[str, Any]:
     """Full provenance verification: file hashes + live tokenizer/template probe.
 
     `loader_slot` is the caller's copy of the resolved class, written at the moment the load answers. A failure
@@ -362,9 +430,17 @@ def verify(model_source: str, revision: str | None = None, *, device: str | None
     keeps the class it resolved (issue #153, PR #155 review round 11).
     """
     info = collect(model_source, revision)
-    model, tokenizer = load_model_and_tokenizer(
-        model_source, revision, device=device or ("cuda" if torch.cuda.is_available() else "cpu")
-    )
+    cap, parts = max_memory_parts()
+    device_used = device or ("cuda" if torch.cuda.is_available() else "cpu")
+
+    def side(loaded: bool) -> dict[str, Any]:
+        return cap_record(device_used, cap, loaded=loaded, parts=parts, largest_shard=largest_shard_file(model_source))
+
+    if cap_slot is not None:
+        cap_slot.update({"loaded_by_this_call": False, "read": side(False)})
+    model, tokenizer = load_model_and_tokenizer(model_source, revision, device=device_used, max_memory=cap)
+    if cap_slot is not None:
+        cap_slot.update({"loaded_by_this_call": True, "read": side(True)})
     # The class the load resolved is part of the provenance record, not the class the caller named (issue #153).
     # Here the name is the environment's answer: this call loaded through the mapping, not through a test's fake.
     info["loader"] = loader_record(model, named_by="the mapping the loader read for this model's model_type")
