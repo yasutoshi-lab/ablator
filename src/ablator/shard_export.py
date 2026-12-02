@@ -41,30 +41,32 @@ COPY_NAMES = ("config.json", "tokenizer.json", "tokenizer_config.json", "chat_te
              "generation_config.json", "special_tokens_map.json", "vocab.json", "merges.txt")
 
 
-def shard_map(artifact: Path) -> tuple[dict[str, str] | None, str | None]:
-    """Which shard holds which tensor, in the order the loader picks the file (issue #154).
+def shard_map(artifact: Path) -> tuple[dict[str, str], str | None, list[str]]:
+    """Which shard holds which tensor, in the order the loader picks the file, and which shards are pickled.
 
-    A directory that saves a single shard writes no index, so the index is not what decides the file here. The
-    names inside a single-file checkpoint are read from that file.
+    A directory that saves a single shard writes no index, so the index is not what decides the file here (issue
+    #154). The names inside a single safetensors file are read from that file. A pickled file is named as a shard
+    the path cannot take one at a time, so the caller names that case before it tries to open it (issue #151, PR
+    #162 review round 1).
     """
     artifact = Path(artifact)
     weights = sorted(p.name for p in artifact.iterdir() if p.is_file() and p.name.endswith(WEIGHT_SUFFIXES))
     if not weights:
-        return None, None
+        return {}, None, []
     if len(weights) == 1:
         single = weights[0]
         if single.endswith(".bin"):
-            return None, None
-        return {name: single for name in load_file(artifact / single)}, None
+            return {}, None, [single]
+        return {name: single for name in load_file(artifact / single)}, None, []
     index = next((n for n in INDEX_NAMES if (artifact / n).exists()), None)
     if index is None:
-        return None, None
+        return {}, None, [w for w in weights if w.endswith(".bin")]
     with open(artifact / index, encoding="utf-8") as f:
         try:
             mapping = json.loads(f.read()).get("weight_map") or {}
         except json.JSONDecodeError:
-            return None, index
-    return mapping, index
+            return {}, index, []
+    return mapping, index, sorted({s for s in mapping.values() if s.endswith(".bin")})
 
 
 def kind_of(tensor_name: str) -> str | None:
@@ -84,20 +86,32 @@ def kind_of(tensor_name: str) -> str | None:
     return None
 
 
-def gain_name(tensor_name: str, names: set[str]) -> str | None:
+def gain_name(tensor_name: str, names: set[str], kind: str) -> str | None:
     """The gain vector the update passes through, read from the names the checkpoint holds (issue #151).
 
-    A post-norm layer reads `post_feedforward_layernorm` when it has one, otherwise
-    `post_attention_layernorm`. A name the checkpoint does not hold is not invented: the gain is named as not
-    read for that tensor, and no correction is applied.
+    The order depends on the side of the update. An attention update passes `post_attention_layernorm`, and an
+    MLP update passes `post_feedforward_layernorm` when the layer holds one, otherwise `post_attention_layernorm`.
+    Reading the same norm for both sides writes different weights from the whole-model path (issue #151, PR #162
+    review round 1). A name the checkpoint does not hold is not invented: the gain is named as not read for that
+    tensor, and no correction is applied.
     """
     parts = tensor_name.split(".")
     layer = ".".join(parts[:parts.index("layers") + 2])
-    for attr in ("post_feedforward_layernorm", "post_attention_layernorm"):
+    order = ("post_attention_layernorm",) if kind == "attn" else (
+        "post_feedforward_layernorm", "post_attention_layernorm")
+    for attr in order:
         candidate = f"{layer}.{attr}.weight"
         if candidate in names:
             return candidate
     return None
+
+
+def stored_dtypes(artifact: Path, shard: str) -> dict[str, str]:
+    """The dtypes the header names, read without putting the shard's tensors in memory (issue #151)."""
+    from safetensors import safe_open
+
+    with safe_open(artifact / shard, framework="pt") as f:
+        return {k: str(f.get_slice(k).get_dtype()) for k in sorted(f.keys())}
 
 
 def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
@@ -105,11 +119,17 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                     norm_mode: str, model_type: str) -> dict[str, Any]:
     """Write the edited weights one shard at a time and name what the run read from where (issue #151).
 
-    A shard that holds no tensor the edit lands on is copied. A shard that holds a target with no alpha, or a
-    gain only, is read but writes nothing, and is named that way: reading a shard is not the same as writing it.
+    A shard is read, edited and released one at a time. Only the gain vectors a later shard needs stay held,
+    because keeping every loaded shard would leave nearly the whole model resident and defeat the path. A shard
+    that holds no tensor the edit lands on is copied, and its content is named as a copy the run made, not as a
+    content it read.
     """
     artifact, out = Path(artifact), Path(out)
-    mapping, index_name = shard_map(artifact)
+    mapping, index_name, pickle_shards = shard_map(artifact)
+    if pickle_shards:
+        # A pickled checkpoint is read whole, so there is no shard the path can take one at a time (issue #151).
+        return {"path": str(out), "streamed": False, "pickle_shards": pickle_shards,
+                "reason": "the checkpoint names pickle shards, which are read whole"}
     if not mapping:
         return {"path": str(out), "streamed": False,
                 "reason": "the checkpoint names no shard the path can read one at a time"}
@@ -117,49 +137,62 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
     out.mkdir(parents=True, exist_ok=True)
     rows = normalize_direction(direction)
     targets = {name: kind_of(name) for name in mapping if kind_of(name)}
-    gains = {name: gain_name(name, set(mapping)) for name in targets} if model_type in POSTNORM_ARCHS else {}
+    post_norm = model_type in POSTNORM_ARCHS
+    gains = {name: gain_name(name, set(mapping), targets[name]) for name in targets} if post_norm else {}
 
     by_shard: dict[str, list[str]] = {}
     for name, shard in mapping.items():
         by_shard.setdefault(shard, []).append(name)
 
-    read_for = {name: mapping[g] for name, g in gains.items() if g}
-    read_shards = sorted({mapping[name] for name in targets} | set(read_for.values()))
-    tensors: dict[str, dict[str, torch.Tensor]] = {shard: load_file(artifact / shard) for shard in read_shards}
+    def alpha_of(name: str) -> float:
+        kind = targets.get(name)
+        return ((attn_alphas if kind == "attn" else mlp_alphas).get(_layer_index(name), 0.0)) if kind else 0.0
 
+    gain_shards = sorted({mapping[g] for g in gains.values() if g})
+    retained: dict[str, torch.Tensor] = {}
+    for shard in gain_shards:
+        loaded = load_file(artifact / shard)
+        for name in by_shard[shard]:
+            if name in set(gains.values()):
+                retained[name] = loaded[name]
+
+    read_shards: list[str] = []
+    written: list[str] = []
+    copied: list[str] = []
     changed: dict[str, list[str]] = {}
-    for shard in read_shards:
+    mixed: dict[str, dict] = {}
+    for shard in sorted(set(mapping.values())):
+        held = by_shard[shard]
+        if not any(alpha_of(name) != 0.0 for name in held) and shard not in gain_shards:
+            copied.append(shard)
+            continue
+        read_shards.append(shard)
+        stored = stored_dtypes(artifact, shard)
+        tensors = load_file(artifact / shard)
         wrote = []
-        for name in sorted(by_shard[shard]):
-            kind = targets.get(name)
-            if kind is None:
+        for name in sorted(held):
+            if targets.get(name) is None or alpha_of(name) == 0.0:
                 continue
-            alpha = (attn_alphas if kind == "attn" else mlp_alphas).get(_layer_index(name), 0.0)
-            if alpha == 0.0:
-                continue
-            gain = gains.get(name)
-            gamma = None
-            if gain:
-                source = mapping[gain]
-                gamma = tensors[source if source in tensors else load_file(artifact / source)][gain].to(
-                    dtype=tensors[shard][name].dtype)
-            new, _, _, _ = edit_one_tensor(tensors[shard][name], rows.to(dtype=tensors[shard][name].dtype),
-                                           alpha, gamma, norm_mode)
-            tensors[shard][name] = new
+            gamma = retained.get(gains.get(name))
+            gamma = gamma.to(torch.bfloat16) if gamma is not None else None
+            new, _, _, _ = edit_one_tensor(tensors[name].to(torch.bfloat16), rows.to(torch.bfloat16),
+                                           alpha_of(name), gamma, norm_mode)
+            tensors[name] = new
             wrote.append(name)
+        written.append(shard)
         if wrote:
             changed[shard] = wrote
-            save_file({k: tensors[shard][k].contiguous() for k in sorted(by_shard[shard])}, out / shard)
+        save_file({k: tensors[k].to(torch.bfloat16).contiguous() for k in sorted(held)}, out / shard)
+        if any(d != "bfloat16" for d in stored.values()):
+            mixed[shard] = {"read_as": sorted(set(stored.values())), "written_as": "bfloat16"}
 
-    copied = sorted(shard for shard in sorted(set(mapping.values())) if shard not in changed)
     for shard in copied:
         shutil.copy2(artifact / shard, out / shard)
 
-    copied_files = [n for n in sorted(COPY_NAMES) if (artifact / n).exists()]
+    weights = set(mapping.values())
+    copied_files = sorted(n for n in (p.name for p in artifact.iterdir() if p.is_file()) if n not in weights)
     for name in copied_files:
         shutil.copy2(artifact / name, out / name)
-    if index_name:
-        shutil.copy2(artifact / index_name, out / index_name)
 
     return {"path": str(out), "streamed": True, "method": "shard by shard", "dtype": "bfloat16",
             "norm_mode": norm_mode, "model_type": model_type,
@@ -168,12 +201,13 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
             "tensors_the_edit_lands_on": sorted(targets),
             "tensors_changed": changed,
             "shards_read": read_shards,
-            "shards_read_but_wrote_nothing": sorted(s for s in read_shards if s not in changed),
-            "shards_copied_without_read": sorted(s for s in copied if s not in read_shards),
+            "shards_written": sorted(written),
+            "shards_copied_without_read": sorted(copied),
+            "gains_held_across_shards": sorted(retained),
             "gains_read_from": {name: mapping[g] for name, g in sorted(gains.items()) if g},
-            "gains_not_named_by_the_checkpoint": sorted(n for n in targets if model_type in POSTNORM_ARCHS
-                                                        and not gains.get(n)),
-            "post_norm_correction": bool(model_type in POSTNORM_ARCHS),
+            "gains_not_named_by_the_checkpoint": sorted(n for n in targets if post_norm and not gains.get(n)),
+            "post_norm_correction": post_norm,
+            "source_dtypes_mixed_on_write": mixed,
             "files_copied": copied_files,
             "sizes": {p.name: p.stat().st_size for p in sorted(out.iterdir()) if p.is_file()},
             "hashes": weight_hashes(out)}

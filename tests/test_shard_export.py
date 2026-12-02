@@ -122,20 +122,28 @@ def test_a_shard_that_holds_no_target_is_copied_and_not_read_as_content(tmp_path
                        torch.ones(2, dtype=torch.bfloat16))
 
 
-def test_a_target_with_no_alpha_is_read_and_writes_nothing(tmp_path):
+def test_a_shard_read_only_for_a_gain_writes_nothing_and_is_named_as_read(tmp_path):
+    """A shard that holds a gain the edit needs is read, but it holds no tensor the edit lands on, so it writes
+    nothing there. A shard the run never read is named as a copy (issue #151, PR #162 review round 1).
+    """
     import torch
 
     base = tmp_path / "base"
     base.mkdir()
-    save_file({"model.layers.0.self_attn.o_proj.weight": torch.ones(2, 2, dtype=torch.bfloat16),
-               "model.layers.1.mlp.down_proj.weight": torch.ones(2, 2, dtype=torch.bfloat16)},
-              base / "model.safetensors")
+    save_file({"model.layers.0.mlp.down_proj.weight": torch.ones(2, 2, dtype=torch.bfloat16)},
+              base / "model-00001-of-00002.safetensors")
+    save_file({"model.layers.0.post_feedforward_layernorm.weight": torch.full((2,), 2.0, dtype=torch.bfloat16)},
+              base / "model-00002-of-00002.safetensors")
+    write_artifact(base, {"model.safetensors.index.json": json.dumps({"weight_map": {
+        "model.layers.0.mlp.down_proj.weight": "model-00001-of-00002.safetensors",
+        "model.layers.0.post_feedforward_layernorm.weight": "model-00002-of-00002.safetensors"}}),
+        "config.json": '{"model_type": "gemma2", "num_hidden_layers": 1}'})
     out = tmp_path / "out"
-    info = export_by_shard(base, out, torch.arange(2, dtype=torch.float32), {0: 0.0}, {1: 0.0}, "none", "llama")
-    assert info["shards_read"] == ["model.safetensors"]
-    assert info["shards_read_but_wrote_nothing"] == ["model.safetensors"]
-    assert info["shards_copied_without_read"] == []
-    assert info["tensors_changed"] == {}
+    info = export_by_shard(base, out, torch.arange(2, dtype=torch.float32), {0: 0.0}, {0: 1.0}, "none", "gemma2")
+    assert info["shards_read"] == ["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"]
+    assert info["gains_held_across_shards"] == ["model.layers.0.post_feedforward_layernorm.weight"]
+    assert info["tensors_changed"] == {"model-00001-of-00002.safetensors":
+                                       ["model.layers.0.mlp.down_proj.weight"]}
 
 
 def test_the_post_norm_gain_is_read_from_the_shard_that_holds_it(tmp_path):
@@ -150,15 +158,23 @@ def test_the_post_norm_gain_is_read_from_the_shard_that_holds_it(tmp_path):
         "model.layers.0.post_feedforward_layernorm.weight": "model-00002-of-00002.safetensors"}}),
         "config.json": '{"model_type": "gemma2", "num_hidden_layers": 1}'})
 
-    mapping = shard_map(base)[0]
     out = tmp_path / "out"
     info = export_by_shard(base, out, torch.tensor([1.0, 0.0], dtype=torch.float32), {0: 0.0}, {0: 1.0},
                            "none", "gemma2")
     assert info["post_norm_correction"]
     # The gain is named from the tensors the checkpoint holds, not from a module the run did not load.
-    assert gain_name("model.layers.0.mlp.down_proj.weight", set(mapping)) == (
+    # An attention update passes the attention norm, and an MLP update passes the feedforward norm when the layer
+    # holds both. The two sides cannot read the same norm and write the same weights as the whole-model path.
+    names = {"model.layers.0.self_attn.o_proj.weight", "model.layers.0.mlp.down_proj.weight",
+            "model.layers.0.post_attention_layernorm.weight", "model.layers.0.post_feedforward_layernorm.weight"}
+    assert gain_name("model.layers.0.self_attn.o_proj.weight", names, "attn") == (
+        "model.layers.0.post_attention_layernorm.weight")
+    assert gain_name("model.layers.0.mlp.down_proj.weight", names, "mlp") == (
         "model.layers.0.post_feedforward_layernorm.weight")
     assert info["gains_read_from"] == {"model.layers.0.mlp.down_proj.weight": "model-00002-of-00002.safetensors"}
+    # The gain is read from the shard the index names for it, not from the shard that holds the target.
+    assert shard_map(base)[0]["model.layers.0.post_feedforward_layernorm.weight"] == (
+        "model-00002-of-00002.safetensors")
     # The gain was read before the projection, so the two shards are named apart: one was read for the gain, the
     # other for the weight.
     assert sorted(info["shards_read"]) == ["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"]
@@ -223,16 +239,15 @@ def test_the_single_shard_case_follows_the_loader_and_not_the_index(tmp_path):
     write_artifact(base, {"model.safetensors.index.json": json.dumps({"weight_map": {
         "model.layers.0.self_attn.o_proj.weight": "model-00002-of-00002.safetensors"}}),
         "config.json": "{}"})
-    mapping, index = shard_map(base)
+    mapping, index, pickle = shard_map(base)
     assert mapping == {"model.layers.0.self_attn.o_proj.weight": "model.safetensors"}
-    assert index is None
+    assert index is None and pickle == []
 
     # The pickled checkpoint is read whole, so the shard path names that as the case it could not run.
     bin_base = tmp_path / "bin"
     bin_base.mkdir()
     (bin_base / "pytorch_model.bin").write_text("x", encoding="utf-8")
-    mapping, index = shard_map(bin_base)
-    assert mapping is None and index is None
+    assert shard_map(bin_base) == ({}, None, ["pytorch_model.bin"])
 
 
 def test_the_export_event_names_the_files_it_wrote_and_not_a_load_it_did_not_make(tmp_path, monkeypatch):
@@ -265,8 +280,113 @@ def test_the_export_event_names_the_files_it_wrote_and_not_a_load_it_did_not_mak
     assert details["hashes"] and details["sizes"]
     assert details["shards_read"] == ["model.safetensors"]
 
-    # A base that names a repository instead of files is not streamed, and the record says which it named.
-    assert main(["export", "--run-dir", str(run_dir), "--model", "Qwen/Qwen3.8-27B", "--streaming"]) == 1
+    # A dir that already holds an artifact is not written into, so the second call names the refusal (issue #151,
+    # PR #162 review round 1).
+    assert main(["export", "--run-dir", str(run_dir), "--model", str(base), "--streaming"]) == 1
     refused = manifest_mod.load(run_dir)["events"][-1]["details"]
     assert refused["loaded_by_this_call"] is False
-    assert "not a directory" in refused["reason"]
+    assert "already holds files" in refused["reason"]
+
+    # A base that names a repository instead of files cannot be read one shard at a time.
+    other = tmp_path / "other-run"
+    manifest_mod.init_manifest(other, model=str(base), config="export", seed=0)
+    other_manifest = manifest_mod.load(other)
+    manifest_mod.update(other_manifest, edit={"arm": "test-arm", "alpha_attn": 1.0, "alpha_mlp": 0.0,
+                                              "kernel": {}, "norm_mode": "none", "rank": 1})
+    manifest_mod.write(other, other_manifest)
+    (other / "direction").mkdir()
+    save_file({"direction": torch.tensor([1.0, 0.0], dtype=torch.float32)}, other / "direction" /
+              "direction.safetensors")
+    assert main(["export", "--run-dir", str(other), "--model", "Qwen/Qwen3.8-27B", "--streaming"]) == 1
+    not_streamed = manifest_mod.load(other)["events"][-1]["details"]
+    assert "not a directory" in not_streamed["reason"]
+
+
+def test_a_shard_is_read_one_at_a_time_and_only_the_gains_are_held(tmp_path, monkeypatch):
+    """Keeping every loaded shard would leave nearly the whole model resident, which is what the path exists to
+    avoid (issue #151, PR #162 review round 1).
+
+    The test counts the loads, so it weighs the order the path reads in without measuring memory.
+    """
+    import torch
+
+    from ablator import shard_export
+
+    base = tmp_path / "base"
+    base.mkdir()
+    shards = {"model-00001-of-00003.safetensors": {"model.layers.0.self_attn.o_proj.weight": torch.ones(2, 2)},
+             "model-00002-of-00003.safetensors": {"model.layers.1.mlp.gate_proj.weight": torch.ones(2, 2)},
+             "model-00003-of-00003.safetensors": {"model.layers.1.mlp.down_proj.weight": torch.ones(2, 2)}}
+    for name, tensors in shards.items():
+        save_file({k: v.to(torch.bfloat16) for k, v in tensors.items()}, base / name)
+    write_artifact(base, {"model.safetensors.index.json": json.dumps({"weight_map": {
+        "model.layers.0.self_attn.o_proj.weight": "model-00001-of-00003.safetensors",
+        "model.layers.1.mlp.gate_proj.weight": "model-00002-of-00003.safetensors",
+        "model.layers.1.mlp.down_proj.weight": "model-00003-of-00003.safetensors"}}),
+        "config.json": '{"model_type": "llama", "num_hidden_layers": 2}'})
+
+    loads: list[str] = []
+    monkeypatch.setattr(shard_export, "load_file", lambda path: loads.append(Path(path).name) or shards[Path(path).name])
+    info = export_by_shard(base, tmp_path / "out", torch.arange(2, dtype=torch.float32), {0: 1.0, 1: 0.0},
+                           {0: 0.0, 1: 0.5}, "none", "llama")
+    # The middle shard holds no tensor the edit lands on, so it is copied and never loaded.
+    assert loads == ["model-00001-of-00003.safetensors", "model-00003-of-00003.safetensors"]
+    assert info["shards_copied_without_read"] == ["model-00002-of-00003.safetensors"]
+    assert info["gains_held_across_shards"] == []
+
+
+def test_the_tokenizer_files_the_base_needs_are_copied_even_when_the_fixed_list_misses_them(tmp_path):
+    """A tokenizer that reads `tokenizer.model` has no `tokenizer.json`. A fixed list of names to copy leaves the
+    vocabulary behind, and the artifact still reads as complete because the check only requires weights and config
+    (issue #151, PR #162 review round 1).
+    """
+    import torch
+
+    base = tmp_path / "base"
+    base.mkdir()
+    save_file({"model.layers.0.self_attn.o_proj.weight": torch.ones(2, 2, dtype=torch.bfloat16)},
+              base / "model.safetensors")
+    write_artifact(base, {"config.json": '{"model_type": "llama", "num_hidden_layers": 1}',
+                          "tokenizer.model": "spiece vocabulary named by the test",
+                          "tokenizer_config.json": "{}"})
+    out = tmp_path / "out"
+    info = export_by_shard(base, out, torch.arange(2, dtype=torch.float32), {0: 1.0}, {0: 0.0}, "none", "llama")
+    assert "tokenizer.model" in info["files_copied"]
+    assert (out / "tokenizer.model").read_text(encoding="utf-8") == "spiece vocabulary named by the test"
+
+
+def test_a_pickled_index_is_refused_before_the_first_shard_is_loaded(tmp_path):
+    """The path names the case it could not run instead of raising on the first shard it cannot open
+    (issue #151, PR #162 review round 1).
+    """
+    base = tmp_path / "base"
+    base.mkdir()
+    (base / "model-00001-of-00002.bin").write_text("pickle named by the test", encoding="utf-8")
+    write_artifact(base, {"pytorch_model.bin.index.json": json.dumps({"weight_map": {
+        "model.layers.0.self_attn.o_proj.weight": "model-00001-of-00002.bin"}}), "config.json": "{}"})
+    info = export_by_shard(base, tmp_path / "out", torch.ones(2, dtype=torch.float32), {0: 1.0}, {0: 0.0},
+                           "none", "llama")
+    assert not info["streamed"]
+    assert "pickle shards" in info["reason"]
+    assert info["pickle_shards"] == ["model-00001-of-00002.bin"]
+
+
+def test_a_checkpoint_stored_in_float32_is_written_as_bf16_and_named_as_converted(tmp_path):
+    """The export writes BF16, so a source stored in float32 is named as converted, not left as the source dtype
+    in the copy (issue #151, PR #162 review round 1).
+    """
+    import torch
+
+    base = tmp_path / "base"
+    base.mkdir()
+    save_file({"model.layers.0.self_attn.o_proj.weight": torch.ones(2, 2, dtype=torch.float32),
+               "model.layers.1.mlp.gate_proj.weight": torch.ones(2, 2, dtype=torch.float32)},
+              base / "model.safetensors")
+    write_artifact(base, {"config.json": '{"model_type": "llama", "num_hidden_layers": 2}'})
+    out = tmp_path / "out"
+    info = export_by_shard(base, out, torch.arange(2, dtype=torch.float32), {0: 1.0, 1: 0.0}, {0: 0.0, 1: 0.5},
+                           "none", "llama")
+    wrote = load_file(out / "model.safetensors")
+    assert all(t.dtype == torch.bfloat16 for t in wrote.values())
+    assert info["source_dtypes_mixed_on_write"] == {"model.safetensors": {"read_as": ["F32"],
+                                                                          "written_as": "bfloat16"}}

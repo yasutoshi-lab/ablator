@@ -2050,7 +2050,7 @@ def reproduced_recorded_edit(edit_cfg: dict, provenance: dict, stored_rows: int,
     return edit_cfg.get("rank") in (None, stored_rows) and recorded_rows in (None, list(range(stored_rows)))
 
 
-def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, out: Path) -> int:
+def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, out: Path) -> bool:
     """Apply the recorded edit one shard at a time (issue #151).
 
     No model is loaded here, so the event names the files the run read instead of naming a load. A base that is
@@ -2059,14 +2059,15 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
     """
     edit_cfg = manifest.get("edit", {})
     base = Path(args.model)
-    arm = edit_cfg.get("arm") or args.arm
+    # The export command names the arm the record put, because its parser does not take one (issue #70).
+    arm = edit_cfg.get("arm") or getattr(args, "arm", None)
     if not base.is_dir():
         manifest_mod.append_event(run_dir, manifest, "export", status="error", arm=arm, path=str(out),
                                   method="shard by shard", loaded_by_this_call=False,
                                   reason="the shard path reads files. The base this call named is not a directory of "
                                          "files, so no shard was read.")
         print(f"NOT STREAMED: the base {base} is not a directory of shard files (issue #151)")
-        return 1
+        return False
 
     config = json.loads((base / "config.json").read_text(encoding="utf-8")) if (base / "config.json").exists() else {}
     model_type = str(config.get("model_type") or "").lower()
@@ -2083,7 +2084,7 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
         manifest_mod.append_event(run_dir, manifest, "export", status="error", arm=arm, path=str(out),
                                   method="shard by shard", loaded_by_this_call=False, reason=info["reason"])
         print(f"NOT STREAMED: {info['reason']} (issue #151)")
-        return 1
+        return False
 
     check = verify_artifact(out, expected=info["sizes"])
     manifest_mod.append_event(run_dir, manifest, "export", status="ok" if check["ok"] else "error", arm=arm,
@@ -2098,8 +2099,8 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
     print(f"exported BF16 weights to {out} one shard at a time")
     if not check["ok"]:
         print(f"INCOMPLETE: {check_message(out, info['sizes'], info['hashes'])} (issue #26)")
-        return 1
-    return 0
+        return False
+    return True
 
 
 def cmd_export(args: argparse.Namespace) -> int:
@@ -2107,8 +2108,20 @@ def cmd_export(args: argparse.Namespace) -> int:
     manifest = manifest_mod.load(run_dir)
     out = run_dir / "artifacts"
     if args.streaming:
-        return export_from_shards(args, run_dir, manifest, out)
-    if not (out.exists() and any(out.iterdir())):
+        # A dir that already holds files is not written into. An old checkpoint can be picked up by a loader
+        # instead of the weights this run wrote, and an old tokenizer file can be read as this run's tokenizer
+        # (issue #151, PR #162 review round 1, issue #26).
+        if out.exists() and any(out.iterdir()):
+            manifest_mod.append_event(run_dir, manifest, "export", status="refused",
+                                      arm=manifest.get("edit", {}).get("arm") or args.arm, path=str(out),
+                                      method="shard by shard", loaded_by_this_call=False,
+                                      reason="the artifact dir already holds files. The shard path writes a new "
+                                             "directory, so it does not add to an artifact it did not write.")
+            print(f"REFUSED: {out} already holds an artifact. The shard path writes a clean run dir (issue #151)")
+            return 1
+        if not export_from_shards(args, run_dir, manifest, out):
+            return 1
+    elif not (out.exists() and any(out.iterdir())):
         # The base is pinned before the load so the event names the commit the weights came from, not one the
         # reference moved to while the model was being read (issue #70, PR #95 review round 20).
         provenance = manifest.get("provenance", {})
