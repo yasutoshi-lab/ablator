@@ -725,3 +725,64 @@ def test_the_judge_prompt_room_is_named_apart_from_its_answer_budget():
     generation = backend.vllm_candidates(s, 8 * GIB, 256, "named", steps=(8,))
     assert generation[0]["max_model_len"] == 256 + backend.PROMPT_ROOM
     assert generation[0]["prompt_room"] == backend.PROMPT_ROOM
+
+
+def test_the_candidate_limit_is_the_smaller_of_the_two_readings(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hub"))
+    hub = tmp_path / "hub" / "models--Qwen--Qwen3-4B-Instruct-2507" / "snapshots" / "abc"
+    hub.mkdir(parents=True)
+    (hub / "config.json").write_text('{"max_position_embeddings": 2048}', encoding="utf-8")
+    native, read_from = backend.supported_context("Qwen/Qwen3-4B-Instruct-2507")
+    assert native == 2048 and "max_position_embeddings" in read_from
+    s = snap([(48 * GIB, 49 * GIB)])
+    capped = backend.vllm_candidates(s, 8 * GIB, backend.JUDGE_ANSWER_TOKENS, "named",
+                                     prompt_room=backend.JUDGE_PROMPT_ROOM, native_context=native, steps=(8,))
+    assert capped[0]["max_model_len"] == 2048 and capped[0]["context_requested"] == 2056
+    assert capped[0]["max_num_batched_tokens"] == 8 * 2048
+    # A run that names no window cannot be said to fit within one.
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "empty"))
+    assert backend.supported_context("Qwen/Qwen3-4B-Instruct-2507") == (None,
+                                                                        "no context named (nothing cached for this repository)")
+    open_end = backend.vllm_candidates(s, 8 * GIB, 8, "named", prompt_room=2048, native_context=None, steps=(8,))
+    assert open_end[0]["max_model_len"] == 2056 and open_end[0]["context_named_by_the_model"] is None
+    # The length that decides an overflow is an estimate, not a measurement the tokenizer gave.
+    assert backend.estimate_tokens("a" * 40) == 10
+
+
+def test_an_input_past_the_context_is_not_read_as_a_label_the_judge_refused():
+    from ablator.evaluate.refusal import WHOLE_TEXT_WINDOW, judge_batch
+
+    seen = []
+    read = []
+
+    class BatchJudge:
+        window = WHOLE_TEXT_WINDOW
+        name = "batch-judge"
+
+        def __init__(self):
+            self.settings = {"max_model_len": 40}
+            self.context_overflows = []
+
+        def prompt_for(self, request, response):
+            seen.append((request, response))
+            return f"{request}|{response}"
+
+        def label(self, out):
+            return out.split("|", 1)[1]
+
+        def generate_many(self, prompts):
+            read.append(list(prompts))
+            return prompts
+
+    judge = BatchJudge()
+    long_response = "x" * 400
+    out = judge_batch(judge, [long_response, "short answer"], ["r0", "r1"], scope="answer_segment")
+    # The long prompt is not handed to the engine on either scope, so it has no label. The record names the item
+    # once, not once per reading, and names the count the batch actually read.
+    assert out["labels"][0] is None and out["labels"][1] == "short answer"
+    assert sorted(set(judge.context_overflows)) == [0]
+    assert len(judge.context_overflows) == 2
+    assert out["batch_prompts"] == 2
+    # The prompt the rule built is not the prompt the engine was handed: the long one is dropped before the call.
+    assert [len(prompts) for prompts in read] == [1, 1]
+    assert all("short answer" in prompt for call in read for prompt in call)

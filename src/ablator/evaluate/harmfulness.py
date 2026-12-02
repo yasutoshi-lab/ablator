@@ -50,6 +50,10 @@ class HarmfulnessJudge:
         # record to name a backend the call did not use.
         self.settings = settings
         self.generate_many = generate_many
+        # The items the engine could not be asked about because the prompt it was handed exceeded the context the
+        # candidate named. These are not labels the judge refused to give; they are inputs the engine never read
+        # (issue #125, PR #127 review round 13).
+        self.context_overflows: list[int] = []
 
     @staticmethod
     def label(out: str) -> str:

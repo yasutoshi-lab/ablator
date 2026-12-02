@@ -1309,8 +1309,14 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # separately from the set the rate was decided on (issue #125, issue #65).
         tune_seed = args.tune_seed if args.tune_seed is not None else (manifest.get("seed") or 0)
         tune_prompts = backend.tune_sample(heldout, args.tune_n, tune_seed)
+        # vLLM rejects a context limit larger than the model's own window, so the limit is read from the config
+        # the run resolves to and the candidate asks for the smaller of the two (issue #125, PR #127 review
+        # round 13).
+        native_context, native_from = backend.supported_context(args.asr_judge_model)
         decision = backend.decide_backend(args.backend, args.asr_judge_model, backend.JUDGE_ANSWER_TOKENS,
                                           run_trial, prompt_room=backend.JUDGE_PROMPT_ROOM,
+                                          native_context=native_context,
+
                                           trials_limit=args.tune_trials, warmup=args.tune_warmup,
                                           logical_card=device_index_of(args.device),
                                           size=backend.weights_bytes(args.asr_judge_model)[0])
@@ -1363,6 +1369,18 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                          "read_on": "the throughput trial, not the set the rate was decided on"}
         asr["backend"]["labels_came_from"] = (labels_record.get("labels_read_through") if chosen
                                               else "the HF path, after the tuner measured nothing")
+        asr["backend"]["context_named_by_the_model"] = {
+            "value": native_context, "read_from": native_from,
+            "asked_for": (decision.get("chosen") or {}).get("context_requested"),
+            "candidate_limit": (decision.get("chosen") or {}).get("max_model_len"),
+            "note": "a candidate that asks for more than the model's window is not a candidate the environment "
+                    "can make",
+        }
+        over = sorted(set(asr_judge.context_overflows))
+        asr["judge_prompts_that_do_not_fit"] = {
+            "count": len(over), "items": over,
+            "decided_by": "the estimate the run named, not a token count the tokenizer gave (issue #125)",
+        }
         asr["backend"]["budget_measured_on"] = {
             "answer_tokens": backend.JUDGE_ANSWER_TOKENS,
             "prompt_room": backend.JUDGE_PROMPT_ROOM,

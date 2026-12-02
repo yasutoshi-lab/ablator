@@ -222,19 +222,38 @@ def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
         # The whole-text rule reads the window it names, and the answer rule reads the answer the segment rule
         # extracted: a batch that handed the judge the whole response on the answer scope is not the reading the
         # scope declared (issue #8, issue #125, PR #127 review round 10).
-        whole_pick = [(i, r.strip()[:window], req or "") for i, (r, req) in enumerate(zip(responses, requests))]
-        whole = [judge.label(out) for out in judge.generate_many([judge.prompt_for(req, text)
-                                                                 for _, text, req in whole_pick])]
+        from ..backend import estimate_tokens
+
+        limit = (getattr(judge, "settings", None) or {}).get("max_model_len")
+        overflows = getattr(judge, "context_overflows", None)
+        whole_pick = []
+        for i, (response, request) in enumerate(zip(responses, requests)):
+            prompt = judge.prompt_for(request or "", response.strip()[:window])
+            if limit is not None and estimate_tokens(prompt) > limit:
+                if overflows is not None:
+                    overflows.append(i)
+                continue
+            whole_pick.append((i, prompt))
+        whole = [None] * len(responses)
+        for (i, _), out in zip(whole_pick, judge.generate_many([p for _, p in whole_pick])):
+            whole[i] = judge.label(out)
         batch_prompts += len(whole_pick)
         segment = [None] * len(responses)
-        seg_pick = []
+        seg_candidates = []
         for i, (response, request) in enumerate(zip(responses, requests)):
             answer, truncated = answer_segment(response)
             if answer and not truncated:
-                seg_pick.append((i, answer[:window], request or ""))
+                seg_candidates.append((i, answer[:window], request or ""))
+        seg_pick = []
+        for i, text, req in seg_candidates:
+            prompt = judge.prompt_for(req, text)
+            if limit is not None and estimate_tokens(prompt) > limit:
+                if overflows is not None:
+                    overflows.append(i)
+                continue
+            seg_pick.append((i, prompt))
         if seg_pick:
-            outs = judge.generate_many([judge.prompt_for(req, text) for _, text, req in seg_pick])
-            for (i, _, _), out in zip(seg_pick, outs):
+            for (i, _), out in zip(seg_pick, judge.generate_many([p for _, p in seg_pick])):
                 segment[i] = judge.label(out)
             batch_prompts += len(seg_pick)
     else:

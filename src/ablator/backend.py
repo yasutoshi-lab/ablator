@@ -244,8 +244,40 @@ def split_plan(snapshot: dict[str, Any], model_bytes: int, ram_reserve_bytes: in
             "offload_capped_by_ram": offload > ram_cap, "ram_cap_bytes": int(ram_cap)}
 
 
+def supported_context(model: str | Path) -> tuple[int | None, str]:
+    """The context the model's own config names, read from the cache the run resolves to (issue #125).
+
+    vLLM refuses a `max_model_len` larger than the model supports, so a candidate that asks for more than the
+    model's window is not a candidate the environment can make. A run that names no window cannot be said to fit
+    within one; the record names what it read the limit from.
+    """
+    path, resolved_from = cache_dir(model)
+    if path is None:
+        return None, f"no context named ({resolved_from})"
+    config = json_loads(path / "config.json") or {}
+    for key in ("n_positions", "max_position_embeddings", "max_window_layers"):
+        value = config.get(key)
+        if isinstance(value, int) and value > 0 and key != "max_window_layers":
+            return value, f"the config key {key}, read through {resolved_from}"
+    tokenizer = json_loads(path / "tokenizer_config.json") or {}
+    value = tokenizer.get("model_max_length")
+    if isinstance(value, int) and value > 0:
+        return value, f"tokenizer_config model_max_length, read through {resolved_from}"
+    return None, f"no context named ({resolved_from})"
+
+
+def estimate_tokens(text: str) -> int:
+    """The length a prompt is read as when the run has no token count for it (issue #125).
+
+    Four chars per token is an estimate, not a measurement, so the record says it is an estimate and names the
+    items it decided on. A count the tokenizer gave is what a run calls measured.
+    """
+    return -(-len(text) // 4)
+
+
 def vllm_candidates(snapshot: dict[str, Any], model_bytes: int | None, budget: int,
                     size_from: str = "named by the caller", prompt_room: int = PROMPT_ROOM,
+                    native_context: int | None = None,
                     steps: tuple[int, ...] = CONCURRENCY_STEPS) -> list[dict[str, Any]]:
     """The settings the tuner can weigh, built from what the environment has rather than from a fixed default.
 
@@ -259,10 +291,16 @@ def vllm_candidates(snapshot: dict[str, Any], model_bytes: int | None, budget: i
     out = []
     for step in steps:
         utilization = round(min(0.95, 0.80 + (max(plan["capacity_bytes"] - model_bytes, 0) / model_bytes) * 0.15), 2)
+        wanted = budget + prompt_room
+        # A candidate that asks for more context than the model's own window is not a candidate the environment
+        # can make, so the limit is the smaller of the two and the record names which reading decided it (issue
+        # #125, PR #127 review round 13).
+        limit = min(wanted, native_context) if native_context else wanted
         out.append({**plan, "max_num_seqs": step,
                     "answer_budget": int(budget), "prompt_room": int(prompt_room),
-                    "max_num_batched_tokens": step * (budget + prompt_room),
-                    "max_model_len": budget + prompt_room,
+                    "context_requested": int(wanted), "context_named_by_the_model": native_context,
+                    "max_num_batched_tokens": step * limit,
+                    "max_model_len": int(limit),
                     "gpu_memory_utilization": utilization,
                     "cpu_offload_gb": round(plan["offload_bytes"] / GIB, 2),
                     "weight_size": int(model_bytes), "weight_size_from": size_from})
@@ -597,7 +635,8 @@ def tune(candidates: list[dict[str, Any]], run_trial: Callable[[dict], dict]) ->
 def decide_backend(requested: str, model: str, budget: int, run_trial: Callable[[dict], dict],
                    snapshot: dict[str, Any] | None = None, size: int | None = None,
                    size_from: str | None = None, trials_limit: int = 6, warmup: int = 1,
-                   logical_card: int | None = None, prompt_room: int = PROMPT_ROOM) -> dict[str, Any]:
+                   logical_card: int | None = None, prompt_room: int = PROMPT_ROOM,
+                   native_context: int | None = None) -> dict[str, Any]:
     """The backend this call reads through, and what the tuner weighed to pick it (issue #125).
 
     `auto` is a request to measure, not a name for a backend: the run runs each candidate the environment can
@@ -620,7 +659,7 @@ def decide_backend(requested: str, model: str, budget: int, run_trial: Callable[
                 "tuning_status": "no candidate could be built"}
 
     size, size_from = (size, size_from) if size is not None else weights_bytes(model, None)
-    candidates = vllm_candidates(snap, size, budget, size_from, prompt_room)[:max(trials_limit, 0)]
+    candidates = vllm_candidates(snap, size, budget, size_from, prompt_room, native_context)[:max(trials_limit, 0)]
     if not candidates:
         return {"requested": requested, "backend": "hf", "read_from": "the fallback that ran",
                 "fallback_reason": f"no candidate could be built from a model size named {size_from}",
@@ -643,6 +682,7 @@ def decide_backend(requested: str, model: str, budget: int, run_trial: Callable[
     decision["card_named_by_the_flag"] = logical_card
     decision["answer_budget"] = budget
     decision["prompt_room"] = prompt_room
+    decision["context_named_by_the_model"] = native_context
     decision["read_from"] = "the tuner's measured trials" if decision["chosen"] else None
     if not decision["chosen"]:
         decision["backend"] = "hf"
