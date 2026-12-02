@@ -153,29 +153,31 @@ def main() -> None:
 
     # The size the probe reads at, per kind. The calibration sets are the sample the trial runs on, so the record
     # names them as the sample it read and not as the items the probe's own row is decided on (issue #124).
-    def collector_trial(size: int) -> dict:
+    def collector_trial(trial_sample: list[str], size: int) -> dict:
         """The trial the search reads, on the collector's own call (issue #124, PR #131 review round 1).
 
-        A plain forward call keeps no hidden states and runs with gradients enabled, so it holds a different amount
-        than the collector does. Measuring the bare call would name a size the collector was never read on.
+        A plain forward call keeps no hidden states, so it holds a different amount than the collector does.
+        Measuring the bare call would name a size the collector was never read on. The sample this closure reads is
+        the sample the record names, so the trial and the record describe the same items.
         """
         target = next(model.parameters()).device
-        texts = batch.render_once(tokenizer, sample)
-        inputs = tokenizer(texts[:size], return_tensors="pt", padding=True, padding_side="left").to(target)
-        tokens = int(inputs["input_ids"].numel())
+        texts = batch.render_once(tokenizer, trial_sample)
+        # The count is read on the CPU copy so no device allocation is held while the collector allocates its own.
+        # A retained copy here would measure a memory shape the run does not allocate (PR #131 review round 2).
+        counted = tokenizer(texts, return_tensors="pt", padding=True, padding_side="left")
+        tokens = int(counted["input_ids"].numel())
+        del counted
         batch.sync_device(target)
         start = time.monotonic()
-        with torch.no_grad():
-            # The collector takes the prompts and renders them itself, so the trial hands it the same items the
-            # run hands it. Handing it an already rendered text would measure a second rendering (issue #125's
-            # rule, applied here by PR #131 review round 1).
-            collect_position_states(model, tokenizer, sample[:size], batch_size=size, device=args.device,
-                                    positions=PROBE_POSITIONS)
+        collect_position_states(model, tokenizer, texts, batch_size=size, device=args.device,
+                                positions=PROBE_POSITIONS)
         batch.sync_device(target)
         elapsed = time.monotonic() - start
+        # The collector reads the whole sample in one call when the size reaches it, so the items the trial read
+        # are the sample itself, not the size it was named for.
         return dict(batch.trial_rate(tokens, elapsed),
                     count_named_as="input tokens the collector's batch call read, with hidden states kept",
-                    batch_size_asked=size, items_the_trial_read=min(size, len(texts)),
+                    batch_size_asked=size, items_the_trial_read=min(size, len(trial_sample)),
                     device_named=str(target))
 
     sample = list(cal_harmful) + list(cal_harmless)

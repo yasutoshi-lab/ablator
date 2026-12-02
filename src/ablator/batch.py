@@ -271,7 +271,7 @@ def resolve(model, tokenizer, prompts: list[str], *, requested: Any, kind: str,
             cache: dict[str, Any] | None = None, clock: Callable[[], float] = time.monotonic,
             device: str | None = None, host: str | None = None, model_name: str | None = None,
             side: str | None = None, seed_named_by: str | None = None,
-            run_trial: Callable[[int], dict[str, Any]] | None = None) -> dict[str, Any]:
+            run_trial: Callable[[list[str], int], dict[str, Any]] | None = None) -> dict[str, Any]:
     """The batch size the run uses, and the reading that decided it (issue #124).
 
     A number the flag named is returned as the flag named it. `auto` runs the search on the resident model, so the
@@ -279,9 +279,10 @@ def resolve(model, tokenizer, prompts: list[str], *, requested: Any, kind: str,
     generation trial counts the tokens it generated, a forward-only trial counts the input tokens it read, and the
     two are not the same number.
 
-    `run_trial` replaces the trial for a caller whose workload is not a plain forward call. A collector that runs
-    under `no_grad` and keeps every hidden state holds a different amount, so measuring a bare forward pass would
-    name a size the collector was never read on (issue #124, PR #131 review round 1).
+    `run_trial(sample, size)` replaces the trial for a caller whose workload is not a plain forward call. A
+    collector that keeps every hidden state holds a different amount, so measuring a bare forward pass would name a
+    size the collector was never read on. The sample the runner is handed is the sample the record names, so the
+    trial and the record read the same items (issue #124, PR #131 review round 2).
     """
     from .backend import tune_sample
 
@@ -292,6 +293,10 @@ def resolve(model, tokenizer, prompts: list[str], *, requested: Any, kind: str,
         import torch
 
         target = next(model.parameters()).device
+        # The collector calls the run uses are reads under no_grad, so the trial has to be read in the same mode.
+        # A trial that kept autograd state would measure a memory shape the run never allocates (issue #124, PR
+        # #131 review round 2).
+        no_grad = torch.no_grad()
 
         def sync():
             # A device that queues work asynchronously needs a sync at both ends of the timer, or the elapsed time
@@ -305,22 +310,24 @@ def resolve(model, tokenizer, prompts: list[str], *, requested: Any, kind: str,
         prompt_len = int(inputs["input_ids"].shape[1])
         sync()
         start = clock()
-        if kind == "generation":
-            out = model.generate(**inputs, max_new_tokens=max_new_tokens or 8, do_sample=False,
-                                 pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id)
-            count = int(out[:, prompt_len:].numel())
-            count_named_as = "tokens the trial generated"
-        else:
-            model(**inputs)
-            count = int(inputs["input_ids"].numel())
-            count_named_as = "input tokens the forward pass read; a forward-only trial generates nothing"
+        with no_grad:
+            if kind == "generation":
+                out = model.generate(**inputs, max_new_tokens=max_new_tokens or 8, do_sample=False,
+                                     pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id)
+                count = int(out[:, prompt_len:].numel())
+                count_named_as = "tokens the trial generated"
+            else:
+                model(**inputs)
+                count = int(inputs["input_ids"].numel())
+                count_named_as = "input tokens the forward pass read; a forward-only trial generates nothing"
         sync()
         elapsed = clock() - start
         return dict(trial_rate(count, elapsed), count_named_as=count_named_as,
                     batch_size_asked=size, items_the_trial_read=min(size, len(texts)),
                     device_named=str(target))
 
-    record = search(run_trial or trial, kind=kind, max_new_tokens=max_new_tokens, requested=requested, limit=limit,
+    runner = trial if run_trial is None else lambda size: run_trial(sample, size)
+    record = search(runner, kind=kind, max_new_tokens=max_new_tokens, requested=requested, limit=limit,
                     warmup=warmup, sample=sample, seed=seed, named_by=named_by, cache=cache,
                     seed_named_by=seed_named_by, clear=lambda: clear_cache(device))
     record["trial_read_through"] = ("the model the run has resident, so the trial is read on the same load the "
@@ -328,7 +335,8 @@ def resolve(model, tokenizer, prompts: list[str], *, requested: Any, kind: str,
     record["side_named"] = side or "the run named no side"
     if run_trial is not None:
         record["trial_is_the_callers_workload"] = ("the trial ran the collector the run uses, not a plain forward "
-                                                  "call")
+                                                  "call, on the sample the record names")
+    record["gradient_mode"] = "torch.no_grad(), the mode the collector calls run under"
     # A run that measured nothing read no device: the device it names is the one the flag gave, and a number the
     # run never read cannot be written as a reading (issue #124).
     record["device_named_from_load"] = (str(next(model.parameters()).device) if record.get("measured")

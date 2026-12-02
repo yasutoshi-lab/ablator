@@ -718,5 +718,5 @@ def test_the_probe_records_the_size_the_search_measured(tmp_path, monkeypatch):
     # #124, PR #131 review round 1).
     assert record["batch_search"]["trial_is_the_callers_workload"]
     called.clear()
-    captured["run_trial"](2)
+    captured["run_trial"](["harmful a", "harmful b"], 2)
     assert called == [2]

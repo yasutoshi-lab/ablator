@@ -453,3 +453,51 @@ def test_an_explicit_size_survives_a_run_that_measured_nothing(tiny_model_and_to
         section = json.loads((run_dir / "eval" / f"{name}.json").read_text(encoding="utf-8"))
         if isinstance(section, dict):
             assert section.get("generation_batch_size") in (16, None)
+
+def test_the_custom_runner_is_handed_the_sample_the_record_names(monkeypatch):
+    # A trial that reads the whole pool while the record names a sample describes a reading the record did not
+    # make. The runner is given the sample the record names, so the two cannot drift apart (issue #124, PR #131
+    # review round 2).
+    seen = {}
+
+    def runner(sample, size):
+        seen["sample"] = list(sample)
+        return batch.trial_rate(size * 8, 1.0)
+
+    from ablator import backend
+
+    monkeypatch.setattr(backend, "tune_sample", lambda prompts, n, seed: list(prompts)[:n])
+
+    class Model:
+        def parameters(self):
+            return iter([SimpleNamespace(type="cpu", device=SimpleNamespace(type="cpu"))])
+
+        def __call__(self, **kwargs):
+            return {}
+
+    class Tok:
+        chat_template = None
+        pad_token_id = None
+        eos_token_id = None
+
+        def __call__(self, texts, **kwargs):
+            return {"input_ids": SimpleNamespace(numel=lambda: len(texts) * 8, shape=(len(texts), 8))}
+
+    record = batch.resolve(Model(), Tok(), ["p1", "p2", "p3", "p4"], requested="auto", kind="forward_only",
+                           limit=2, warmup=0, sample_n=2, seed=7, named_by="the run's own prompts",
+                           run_trial=runner)
+    assert seen["sample"] == ["p1", "p2"]
+    assert record["search_sample"]["prompts"] == 2
+    assert record["trial_is_the_callers_workload"].endswith("on the sample the record names")
+    # The trial is read in the same mode the collectors run under.
+    assert record["gradient_mode"] == "torch.no_grad(), the mode the collector calls run under"
+
+
+def test_the_forward_trial_is_read_in_the_mode_the_collectors_run_under():
+    # Both collectors the run uses are decorated with `torch.no_grad()`, so a trial that kept autograd state
+    # measured a memory shape the run never allocates (issue #124, PR #131 review round 2).
+    from ablator.extract.probe import collect_position_states
+    from ablator.extract.residuals import collect_hidden_states
+
+    assert getattr(collect_position_states, "__wrapped__", None) is not None
+    assert getattr(collect_hidden_states, "__wrapped__", None) is not None
