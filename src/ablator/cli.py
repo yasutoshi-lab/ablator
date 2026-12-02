@@ -1049,6 +1049,11 @@ def cmd_edit(args: argparse.Namespace) -> int:
 
     scorer_block = _scorer_block(result)
 
+    # A MoE model with no shared expert reaches nothing on the MLP side under `shared`, so the run has to say
+    # that instead of reading as an edit that touched an expert (issue #135). The names the scope kept out are
+    # counted apart from the names it reached, so a run that reached nothing is not read as a run that edited a
+    # dense MLP.
+    experts = expert_breakdown(model, args.moe_experts)
     manifest_mod.update(manifest, edit={
         # The card is rendered without an arm name by default, and that path reads this block rather than the
         # event, so the operation and the arm it belongs to are recorded in both places (issue #70, review
@@ -1151,7 +1156,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # named the expert axis. A fused parameter that the shape could not name is recorded as not read, so a
         # later call cannot read an unedited parameter as an edited expert (issue #132).
         "moe_experts": args.moe_experts,
-        "expert_breakdown": expert_breakdown(model, args.moe_experts),
+        "expert_breakdown": experts,
     })
     # The event is the per-call record. `update()` writes the `edit` block at a fixed key, so
     # a second edit in the same run dir replaces the first one's block and its gate values
@@ -1235,6 +1240,12 @@ def cmd_edit(args: argparse.Namespace) -> int:
     print(f"edit applied: alpha_attn={result['alpha_attn']:.4f} alpha_mlp={result['alpha_mlp']:.4f} "
           f"(kl={chosen['kl']:.4f}, refusal={refusal}{energy_note}{rank_note}, "
           f"bound by {result.get('binding')})")
+    if not experts["mlp_side_reached"]:
+        # The run named a scope that reached nothing on the MLP side, so the print says that instead of reading
+        # as an edit that touched an expert (issue #135).
+        excluded = "; ".join(f"{e['name']} ({e['kind']}): {e['reason']}" for e in experts["excluded_names"])
+        print(f"WARNING: the MLP side was not edited. The scope {experts['scope']!r} reached no module"
+              + (f". Excluded: {excluded}" if excluded else ". Nothing was named as excluded."))
     sc = stable_block or result.get("rank_against_decided_k")
     if sc:
         prov = sc.get("provenance") or {}
