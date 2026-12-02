@@ -556,8 +556,12 @@ def test_the_trial_entry_point_is_the_one_an_installed_run_can_launch(tmp_path, 
     assert record["device_index_named"] == 0 and record["device_read_by_the_parent"] == 0
     # The child is given the card the mapping resolves and the index the run named, so the record can say which
     # of the two produced the number (issue #125, PR #127 review round 9).
+    # The parent names the card it resolved, and the child is given index 0 because the narrowed mapping makes
+    # that card the child's first device. A UUID entry is not an integer, so the child's index argument is 0 and
+    # the mapping name travels as text (issue #125, PR #127 review round 10).
     cmd_line = " ".join(seen["cmd"])
-    assert "--device-index 2" in cmd_line and "--mapping-resolved 0" in cmd_line
+    assert "--device-index 0" in cmd_line and "--mapping-resolved 0" in cmd_line
+    assert seen["env"]["CUDA_VISIBLE_DEVICES"] == "2" and record["mapping_resolved_for_the_child"] == 2
     assert "-I" not in seen["cmd"] and str(backend.TRIAL_SCRIPT) in seen["cmd"]
     # The child named what its engine held while it was alive; the parent named what the process put back after it
     # exited. The two are not the same number (issue #125, PR #127 review round 6).
@@ -641,3 +645,59 @@ def test_a_failed_label_child_is_recorded_as_unmeasured(tiny_model_and_tokenizer
     # A rate computed from a child that answered no record has no labels behind it, so the row keeps no rate.
     # The labels stay aligned by position with the responses, and none of them has a reading behind it.
     assert asr["asr"] is None and all(lbl is None for lbl in asr["labels"])
+
+
+def test_the_batch_reading_is_given_the_text_the_scope_declared(monkeypatch):
+    from ablator.evaluate.refusal import WHOLE_TEXT_WINDOW, judge_batch
+
+    seen = []
+
+    class BatchJudge:
+        window = WHOLE_TEXT_WINDOW
+        name = "batch-judge"
+
+        def prompt_for(self, request, response):
+            seen.append((request, response))
+            return f"{request}|{response}"
+
+        def label(self, out):
+            return out.split("|", 1)[1]
+
+        def generate_many(self, prompts):
+            return prompts
+
+    responses = ["plain answer", "<think>\nreasoning\n</think>\nsegment answer", "<think>\ncut off"]
+    requests = ["r0", "r1", "r2"]
+    out = judge_batch(BatchJudge(), responses, requests, scope="answer_segment")
+    assert out["read_through"] == "batch"
+    # The third response has no answer: it is counted as missing and is not put in the batch.
+    assert out["answer_segment_missing"] == 1
+    assert out["labels"][2] is None
+    assert out["labels"][0] == "plain answer" and out["labels"][1] == "segment answer"
+    # Two calls: one for the whole text on all three, one for the answer segment on the two that have one.
+    assert out["batch_prompts"] == 5
+    # The prompts the batch read carry the text the rule chose: the window for the whole-text reading, and the
+    # answer segment for the answer reading. The count the labels came from is the count the record names.
+    answered = [text for _, text in seen]
+    assert answered[:3] == [r.strip() for r in responses]
+    assert answered[3:] == ["plain answer", "segment answer"]
+    assert out["answer_segment_labels"] == ["plain answer", "segment answer", None]
+
+
+def test_a_throughput_trial_is_read_at_the_budget_the_run_named():
+    sampling = backend.sampling_for(256)
+    assert sampling.max_tokens == 256 and sampling.temperature == 0.0
+    judge = backend.judge_sampling()
+    assert judge.max_tokens == 8
+    # A rate read on an eight-token answer is not a reading of the generation the evaluation costs.
+    assert sampling.max_tokens != judge.max_tokens
+
+    class Engine:
+        def generate(self, prompts, params):
+            return [SimpleNamespace(outputs=[SimpleNamespace(token_ids=[1] * params.max_tokens,
+                                                            text="answer")]) for _ in prompts]
+
+    tokens, seconds, texts = backend.generate_and_measure(Engine(), ["p", "q"], 256, clock=lambda: 0.0)
+    assert tokens == 512 and seconds == 0.0 and texts == []
+    tokens, _, texts = backend.generate_and_measure(Engine(), ["p"], 256, emit_responses=True, clock=lambda: 0.0)
+    assert tokens == 256 and texts == ["answer"]

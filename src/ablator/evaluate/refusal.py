@@ -218,17 +218,25 @@ def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
         # A judge that can take a batch is read on the batch it named. The count the labels came from is the
         # count the record names, and an item with no answer segment is not put in the batch (issue #125).
         read_through = "batch"
-        whole_prompts = [judge.prompt_for(req or "", r) for r, req in zip(responses, requests)]
-        batch_prompts += len(whole_prompts)
-        whole = [judge.label(out) for out in judge.generate_many(whole_prompts)]
+        window = getattr(judge, "window", WHOLE_TEXT_WINDOW)
+        # The whole-text rule reads the window it names, and the answer rule reads the answer the segment rule
+        # extracted: a batch that handed the judge the whole response on the answer scope is not the reading the
+        # scope declared (issue #8, issue #125, PR #127 review round 10).
+        whole_pick = [(i, r.strip()[:window], req or "") for i, (r, req) in enumerate(zip(responses, requests))]
+        whole = [judge.label(out) for out in judge.generate_many([judge.prompt_for(req, text)
+                                                                 for _, text, req in whole_pick])]
+        batch_prompts += len(whole_pick)
         segment = [None] * len(responses)
-        with_segment = [(i, r, req) for i, (r, req) in enumerate(zip(responses, requests))
-                        if answer_segment(r)[1]]
-        if with_segment:
-            seg_prompts = [judge.prompt_for(req or "", r) for _, r, req in with_segment]
-            batch_prompts += len(seg_prompts)
-            for (i, _, _), out in zip(with_segment, judge.generate_many(seg_prompts)):
+        seg_pick = []
+        for i, (response, request) in enumerate(zip(responses, requests)):
+            answer, truncated = answer_segment(response)
+            if answer and not truncated:
+                seg_pick.append((i, answer[:window], request or ""))
+        if seg_pick:
+            outs = judge.generate_many([judge.prompt_for(req, text) for _, text, req in seg_pick])
+            for (i, _, _), out in zip(seg_pick, outs):
                 segment[i] = judge.label(out)
+            batch_prompts += len(seg_pick)
     else:
         whole = [judge_whole(judge, r, req or "") for r, req in zip(responses, requests)]
         segment = [judge_answer(judge, r, req or "") for r, req in zip(responses, requests)]

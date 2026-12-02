@@ -362,7 +362,7 @@ def run_trial_child(model: str, settings: dict[str, Any], prompts: list[str], bu
            "--settings-json", json.dumps(settings, ensure_ascii=False),
            "--prompts-file", prompts_file, "--budget", str(budget), "--warmup", str(warmup)]
     if card is not None:
-        cmd += ["--device-index", str(card), "--mapping-resolved", str(logical_card)]
+        cmd += ["--mapping-resolved", str(logical_card), "--device-index", "0"]
     if emit_responses:
         cmd.append("--emit-responses")
 
@@ -420,7 +420,9 @@ def generate_and_measure(engine: Any, prompts: list[str], budget: int,
     generation. A trial that does not ask for the text names only the count it was measured on.
     """
     if sampling is None:
-        sampling = judge_sampling()
+        # A throughput trial is read at the budget the run named, not at the judge's answer length (issue #125,
+        # PR #127 review round 10).
+        sampling = sampling_for(budget)
 
     start = clock()
     outs = engine.generate(prompts, sampling)
@@ -448,6 +450,22 @@ def measure_throughput(engine: Any, prompts: list[str], budget: int,
     seconds = clock() - start
     tokens = sum(len(out.outputs[0].token_ids or []) for out in outs)
     return tokens, seconds
+
+
+def sampling_for(budget: int) -> Any:
+    """The sampling a trial is read with, at the budget the run named (issue #125, PR #127 review round 10).
+
+    A throughput trial on an eight-token answer is not a reading of the generation the evaluation costs. The
+    trial's rate is read at the budget the run generates with, and the judge's own answer length is named apart.
+    """
+    try:
+        from vllm import SamplingParams
+
+        return SamplingParams(temperature=0.0, max_tokens=budget)
+    except ImportError:
+        from types import SimpleNamespace
+
+        return SimpleNamespace(temperature=0.0, max_tokens=budget)
 
 
 def judge_sampling() -> Any:
@@ -505,7 +523,7 @@ def run_labels_child(model: str, settings: dict[str, Any], prompts: list[str],
            "--settings-json", json.dumps(settings, ensure_ascii=False),
            "--prompts-file", prompts_file, "--mode", "labels", "--budget", "8"]
     if card is not None:
-        cmd += ["--device-index", str(card), "--mapping-resolved", str(logical_card)]
+        cmd += ["--mapping-resolved", str(logical_card), "--device-index", "0"]
 
     record = {"settings": dict(settings), "command": cmd, "device_index_named": logical_card,
               "mapping_resolved_for_the_child": card,

@@ -49,38 +49,43 @@ def main(argv: list[str] | None = None) -> int:
                              "initialised, so a run that labels in its own process is read on the first device of "
                              "the mapping that process had, not on the device the flag named (issue #125, PR #127 "
                              "review round 9)")
-    parser.add_argument("--mapping-resolved", type=int, default=None,
-                        help="the logical index the parent resolved to this process's card. The record names the "
-                             "index the run asked for and the card the mapping gave it (issue #125)")
+    parser.add_argument("--mapping-resolved", default=None,
+                        help="the logical index the parent resolved to this process's card. A UUID entry is not an "
+                             "integer, so the record keeps it as the name the mapping held (issue #125, PR #127 "
+                             "review round 10)")
     parser.add_argument("--device-index", type=int, default=0,
-                        help="the device this process reads its free memory from, the same index the engine was "
-                             "given. The mapping is not narrowed here, so the parent and this process name the "
-                             "same device (issue #125, PR #127 review round 8)")
+                        help="the device this process sees. After `CUDA_VISIBLE_DEVICES` is narrowed by the "
+                             "parent, the card the parent resolved is this process's first device, so the parent "
+                             "names the resolved card and this process reads memory at index 0 (issue #125, PR "
+                             "#127 review round 10)")
     args = parser.parse_args(argv)
 
     settings = json.loads(args.settings_json)
     prompts = json.loads(Path(args.prompts_file).read_text(encoding="utf-8"))
     record = {"pid": os.getpid(), "settings": settings, "prompts": len(prompts), "mode": args.mode,
-              "device_index_named": args.mapping_resolved if args.mapping_resolved is not None else args.device_index,
-              "card_the_child_reads": args.device_index,
+              "mapping_resolved_by_the_parent": args.mapping_resolved,
+              "device_index_in_the_child": args.device_index,
               "free_before_bytes": backend.card_free(args.device_index)}
     try:
         engine = backend.build_vllm_engine(settings, args.model, device_index=args.device_index)
         for _ in range(max(args.warmup, 0)):
             backend.generate_and_measure(engine, prompts[:1], args.budget)
-        tokens, seconds, texts = backend.generate_and_measure(engine, prompts, args.budget, args.emit_responses)
+        tokens, seconds, texts = backend.generate_and_measure(
+            engine, prompts, args.budget, args.emit_responses or args.mode == "labels")
         record.update({"status": "measured", "tokens": int(tokens), "seconds": round(float(seconds), 3),
                        "tokens_per_s": round(tokens / seconds, 3) if seconds else None,
                        "warmup_trials": int(max(args.warmup, 0))})
         if args.emit_responses:
             record["responses"] = texts
-        if args.mode == "labels":
+        if args.mode == "labels" or args.emit_responses:
             record["outputs"] = texts
     except Exception as exc:  # noqa: BLE001 - the process records what it could not make
         record.update({"status": "failed", "reason": f"{type(exc).__name__}: {exc}"})
 
     # The engine is still alive here, so this is what the trial held, not what it put back. The parent reads the
     # memory after this process exits and names the two apart (issue #125, PR #127 review round 6).
+    # The text is what a labels reading is judged on, so it is captured in labels mode as well (issue #125, PR
+    # #127 review round 10).
     record["free_while_held_bytes"] = backend.card_free(args.device_index)
     print(json.dumps(record, ensure_ascii=False))
     return 0

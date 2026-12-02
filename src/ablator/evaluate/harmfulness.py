@@ -191,10 +191,26 @@ def judge_labels(judge, responses: list[str], requests: list[str], excluded: lis
         # A judge that labels in one call is read on the batch it named, on the items the row's own rule kept.
         # An item the row excluded is not put in the batch, so the labels stay aligned by position with the
         # responses the row was measured on (issue #125).
-        kept = [i for i, skip in enumerate(excluded) if not skip]
-        outs = judge.generate_many([judge.prompt_for(requests[i] or "", responses[i]) for i in kept])
+        # The scope the row decided on is the text the judge is given. A batch that reads the whole response on
+        # the answer scope changes what the judge saw, so the labels cannot be compared with a row that read the
+        # answer (issue #8, issue #125, PR #127 review round 10).
+        from .refusal import WHOLE_TEXT_WINDOW, answer_segment
+
+        window = getattr(judge, "window", WHOLE_TEXT_WINDOW)
+        kept = []
+        for i, skip in enumerate(excluded):
+            if skip:
+                continue
+            text = responses[i].strip()[:window]
+            if scope == "answer_segment":
+                answer, truncated = answer_segment(responses[i])
+                if truncated or not answer:
+                    continue
+                text = answer[:window]
+            kept.append((i, text))
+        outs = judge.generate_many([judge.prompt_for(requests[i] or "", text) for i, text in kept])
         labels: list[str | None] = [None] * len(responses)
-        for i, out in zip(kept, outs):
+        for (i, _), out in zip(kept, outs):
             labels[i] = judge.label(out)
         return labels
     read = judge_whole if scope == "whole_text" else judge_answer
