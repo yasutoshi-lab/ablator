@@ -558,24 +558,32 @@ def cmd_extract(args: argparse.Namespace) -> int:
     # stores (issue #143, PR #170 review rounds 1 and 2). Each layer's quantile, median and covariance are decided
     # on that layer's own samples, so one layer's number cannot be put on another.
     fixed_layer = args.layer if args.layer is not None else int(num_layers * 0.6)
-    layers_needed = list(range(num_layers + 1)) if args.select_layer else [fixed_layer + 1]
-    answers = estimators.per_layer(aligned_h, aligned_l, args.estimator, layers_needed,
+    stored_row = fixed_layer + 1
+    if args.select_layer:
+        from .extract.select import MAX_CANDIDATE_FRACTION
+
+        scored_rows = list(range(1, int(num_layers * MAX_CANDIDATE_FRACTION) + 1))
+        rows_needed = list(range(1, num_layers + 1))
+    else:
+        scored_rows = []
+        rows_needed = [stored_row]
+    answers = estimators.per_layer(aligned_h, aligned_l, args.estimator, rows_needed,
                                    winsorize_percentile=args.winsorize_percentile, ridge=args.covariance_ridge,
                                    paired_by=pairing["paired_by"])
     reads_method = args.estimator != "dom" or args.winsorize_percentile is not None
     if reads_method:
-        # A layer the method could not answer on holds no direction. A zero row is a no-op intervention, so the run
-        # stops before a selection scores it, rather than scoring a row the method did not estimate (issue #143,
-        # PR #170 review round 3).
-        not_answered = sorted(int(key) for key, value in answers.items() if not value["answered"])
+        # A row the method could not answer on holds no direction, so the run stops before a selection scores it as
+        # a candidate. The check is read on the rows the selection scores, not on the embedding row: a typical chat
+        # template ends every prompt with the same marker, so row 0 carries the same token embeddings on both sides
+        # and cannot answer for either (issue #143, PR #170 review rounds 3 and 4).
+        not_answered = sorted(row for row in rows_needed if row in scored_rows and not answers[str(row)]["answered"])
         if not_answered:
-            which = ("the selection compares those layers" if args.select_layer
-                     else "those are the layers the run would store")
-            raise SystemExit(f"the method the run named ({args.estimator}) could not answer at layers "
-                             f"{not_answered}. The run stops there: {which}, so a placeholder row cannot be read "
-                             f"as an intervention the method measured (issue #143, PR #170 review round 3).")
-        chosen = (torch.stack([answers[str(layer)]["direction"] for layer in layers_needed])
-                  if args.select_layer else answers[str(fixed_layer + 1)]["direction"])
+            raise SystemExit(f"the method the run named ({args.estimator}) could not answer at rows {not_answered}, "
+                             f"which the selection scores. The run stops there, because a row the method did not "
+                             f"answer on is a no-op intervention and cannot be read as a candidate the method "
+                             f"measured (issue #143, PR #170 review rounds 3 and 4).")
+        chosen = (torch.stack([directions[0]] + [answers[str(row)]["direction"] for row in rows_needed])
+                  if scored_rows else answers[str(stored_row)]["direction"])
     else:
         chosen = directions
 
@@ -649,14 +657,21 @@ def cmd_extract(args: argparse.Namespace) -> int:
                                                  else "the same samples the method read")
     estimator_record["harmless_mode_removed"] = bool(args.orthogonalize)
     estimator_record["pairing"] = pairing
-    estimator_record["layers_read"] = (("the method ran at every layer the run compares, so the layer the selection "
-                                        "chose and the row the run stores are read on the same samples"
-                                        if args.select_layer else
-                                        "the method ran at the one layer the run stored, because the run did not "
-                                        "compare layers. A whitened reading at every layer would cost a "
-                                        "decomposition the run does not need")
-                                       + ". Each layer's quantile, median and covariance are decided on that "
-                                       "layer's own samples, so another layer's record is not the same measurement.")
+    estimator_record["layers_read"] = ((f"the method ran at the rows the selection scores, rows 1 to "
+                                       f"{int(num_layers * 0.8)}, so the layer the selection chose and the row the "
+                                       f"run stores are read on the same samples" if args.select_layer else
+                                       "the method ran at the one row the run stored, because the run did not "
+                                       "compare layers. A whitened reading at every row would cost a decomposition "
+                                       "the run does not need")
+                                       + ". Each row's quantile, median and covariance are decided on that row's "
+                                       "own samples, so another row's record is not the same measurement.")
+    if args.select_layer:
+        estimator_record["row_zero_read_as"] = ("the embedding row, which the selection does not score. A run that "
+                                                "compares rows cannot be stopped by a row outside the range it "
+                                                "scores, and a typical chat template ends every prompt with the same "
+                                                "marker, so row 0 carries the same tokens on both sides and cannot "
+                                                "answer for either. The stack keeps row 0 from the baseline "
+                                                "reading, not from the method (issue #143, PR #170 review round 4).")
     geometry_estimates = {"estimator": estimator_record,
                           "split_half": estimators.split_half(aligned_h[layer_index], aligned_l[layer_index],
                                                               args.estimator, args.split_half_seeds,

@@ -433,19 +433,21 @@ def test_the_layer_selection_reads_the_direction_the_method_answered(tmp_path, m
                      "--n-contrast", "10", "--no-probe-budget", "--device", "cpu"])
     assert code == 0
 
-    answers = estimators.per_layer(torch.stack([harmful_data for _ in range(3)]),
-                                   torch.stack([harmless_data for _ in range(3)]),
-                                   "median_of_means", list(range(3)))
-    expected_method = torch.stack([answers[str(layer)]["direction"] for layer in range(3)])
-    expected_baseline = difference_of_means(torch.stack([harmful_data for _ in range(3)]),
-                                            torch.stack([harmless_data for _ in range(3)]))
+    h_stack = torch.stack([harmful_data for _ in range(3)])
+    l_stack = torch.stack([harmless_data for _ in range(3)])
+    # The run answers the rows the selection scores (1 and 2) and keeps row 0 from the baseline reading, because the
+    # selection does not score it.
+    answers = estimators.per_layer(h_stack, l_stack, "median_of_means", [1, 2])
+    expected_method = torch.stack([estimators.layer_difference_of_means(h_stack[0], l_stack[0])]
+                                  + [answers[str(row)]["direction"] for row in (1, 2)])
+    expected_baseline = difference_of_means(h_stack, l_stack)
     assert torch.allclose(seen["direction"], expected_method, atol=1e-6)
     assert not torch.allclose(expected_method, expected_baseline, atol=1e-3)
     # The record says which reading the layer choice came from, so the reader can see it was the method's.
     import json
 
     geometry = json.loads((run_dir / "direction" / "geometry.json").read_text(encoding="utf-8"))
-    assert geometry["estimator"]["layers_read"].startswith("the method ran at every layer the run compares")
+    assert geometry["estimator"]["layers_read"].startswith("the method ran at the rows the selection scores")
     assert geometry["cosine_adjacent_mean_read_on"] == "the per-layer directions the run read"
 
 
@@ -591,9 +593,9 @@ def test_the_extract_record_names_the_method_the_clip_and_the_position_it_read(t
     assert geometry["estimator"]["method"]["method"] == "median_of_means"
     assert geometry["estimator"]["cosine_read_on"] == (
         "the samples as they came, so a run with the clip on shows what the clip moved")
-    # The run did not compare layers, so the method answered at the one layer the run stored, and the adjacent
-    # mean the geometry used to print is a number this run has no samples for.
-    assert geometry["estimator"]["layers_read"].startswith("the method ran at the one layer the run stored")
+    # The run did not compare rows, so the method answered at the one row the run stored, and the adjacent mean the
+    # geometry used to print is a number this run has no samples for.
+    assert geometry["estimator"]["layers_read"].startswith("the method ran at the one row the run stored")
     assert geometry["cosine_adjacent_mean"] is None
     assert geometry["cosine_adjacent_mean_read_on"] == ("nothing: the run read one layer, so there is no adjacent "
                                                          "mean to name")
@@ -724,31 +726,68 @@ def test_a_layer_the_method_cannot_answer_on_is_named_as_not_answered():
                                              "samples")
 
 
-def test_the_run_stops_before_a_selection_scores_a_layer_the_method_could_not_answer_on(tmp_path, monkeypatch):
-    """Scoring a placeholder row reads an intervention the method did not measure, so the run names the layers it
-    could not answer on and stops before the selection (issue #143, PR #170 review round 3)."""
-    from ablator import cli
-
-    base = torch.full((10, 2), 0.5)
-    answered = torch.stack([torch.tensor([0.0, 1.0])] + [torch.tensor([1.0, 0.0])] * 9)
-    harmful_states = torch.stack([base, answered, answered])
-    harmless_states = torch.stack([base, base, base])
+def _row_states(harmful_rows, harmless_rows):
+    """A collector that answers the same rows for every prompt, so the test knows which row the run read (issue
+    #143, PR #170 review round 4)."""
 
     def collect(model, tokenizer, prompts, *, batch_size, positions, **kwargs):
         position = positions[0]
-        states = harmful_states if str(prompts[0]).startswith("harmful") else harmless_states
+        states = torch.stack(harmful_rows if str(prompts[0]).startswith("harmful") else harmless_rows)
         n = len(prompts)
         return {position: {"indexes": list(range(n)), "read_at": list(range(n)), "states": states},
                 "mapping_from": "the test put the row, not a batch call", "not_mapped_by_the_batch_call": []}
 
-    run_dir = _extract_env(tmp_path, monkeypatch, collect)
+    return collect
+
+
+def test_the_run_stops_before_a_selection_scores_a_row_the_method_could_not_answer_on(tmp_path, monkeypatch):
+    """Scoring a row the method did not answer on reads a no-op intervention as a candidate, so the run names the
+    rows it could not answer on and stops before the selection (issue #143, PR #170 review rounds 3 and 4)."""
+    from ablator import cli
+
+    same = torch.full((10, 2), 0.5)
+    answered = torch.stack([torch.tensor([0.0, 1.0])] + [torch.tensor([1.0, 0.0])] * 9)
+    # Row 0 is the embedding row and cannot answer. Row 1 is a row the selection scores, and it cannot answer
+    # either, so the run stops on row 1 and not on row 0.
+    run_dir = _extract_env(tmp_path, monkeypatch, _row_states([same, same, answered], [same, same, same]))
     with pytest.raises(SystemExit) as raised:
         cli.main(["extract", "--run-dir", str(run_dir), "--model", "test/fixture-base",
                   "--estimator", "median_of_means", "--select-layer", "--n-contrast", "10",
                   "--no-probe-budget", "--device", "cpu"])
     message = str(raised.value)
-    assert "could not answer at layers [0]" in message
-    assert "the selection compares those layers" in message
+    assert "could not answer at rows [1]" in message
+    assert "which the selection scores" in message
+
+
+def test_the_selection_is_not_stopped_by_the_embedding_row_it_does_not_score(tmp_path, monkeypatch):
+    """Every prompt ends with the same marker on a typical chat template, so the embedding row carries the same
+    tokens on both sides and cannot answer. The selection does not score that row, so a run that answers at the
+    rows it scores is not stopped by it (issue #143, PR #170 review round 4)."""
+    import json
+
+    from ablator import cli
+    from ablator.extract import select
+
+    same = torch.full((10, 2), 0.5)
+    answered = torch.stack([torch.tensor([0.0, 1.0])] + [torch.tensor([1.0, 0.0])] * 9)
+
+    def fake_select(model, tokenizer, direction, harmful, harmless, **kwargs):
+        # Row 1 is the only candidate with two layers, and the test put an answer there.
+        assert direction[0] is not None
+        return {"layer": 0, "scores": [{"layer": 0, "non_refusal_rate": 0.5, "judged": 4, "kl": 0.05}],
+                "judge_scope": "answer_segment", "decidable": True, "reason": "the test put it",
+                "floor": 0.1, "m_tests": 1, "threshold": 0.2, "fixed_layer": 0}
+
+    monkeypatch.setattr(select, "select_layer", fake_select)
+    run_dir = _extract_env(tmp_path, monkeypatch, _row_states([same, answered, answered], [same, same, same]))
+    assert cli.main(["extract", "--run-dir", str(run_dir), "--model", "test/fixture-base",
+                     "--estimator", "median_of_means", "--select-layer", "--n-contrast", "10",
+                     "--no-probe-budget", "--device", "cpu"]) == 0
+
+    geometry = json.loads((run_dir / "direction" / "geometry.json").read_text(encoding="utf-8"))
+    assert geometry["estimator"]["row_zero_read_as"].startswith("the embedding row, which the selection does not")
+    assert geometry["estimator"]["method"]["pairs"] == 10
+    assert geometry["estimator"]["layers_read"].startswith("the method ran at the rows the selection scores")
 
 
 def test_the_record_names_the_occurrence_the_judge_answered_on():
