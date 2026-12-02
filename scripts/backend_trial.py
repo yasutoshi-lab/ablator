@@ -37,6 +37,10 @@ def main() -> None:
     parser.add_argument("--warmup", type=int, default=1,
                         help="trials run before the rate is read. A first call pays the compile and the cache, "
                              "so a rate that counted it would name a measurement the run did not make")
+    parser.add_argument("--emit-responses", action="store_true",
+                        help="put the text the trial generated in the record, so a comparison can be read on the "
+                             "same text the trial ran on. Off by default: a trial record names the count it was "
+                             "measured on, not the text it generated")
     parser.add_argument("--device-index", type=int, default=0,
                         help="the card the child reads its free memory from. Free is read per card, so the number "
                              "named for one card is not the number another card had (issue #83)")
@@ -50,10 +54,12 @@ def main() -> None:
         engine = backend.build_vllm_engine(settings, args.model)
         for _ in range(max(args.warmup, 0)):
             backend.measure_throughput(engine, prompts[:1], args.budget)
-        tokens, seconds = backend.measure_throughput(engine, prompts, args.budget)
+        tokens, seconds, texts = backend.generate_and_measure(engine, prompts, args.budget, args.emit_responses)
         record.update({"status": "measured", "tokens": int(tokens), "seconds": round(float(seconds), 3),
                        "tokens_per_s": round(tokens / seconds, 3) if seconds else None,
                        "warmup_trials": int(max(args.warmup, 0))})
+        if args.emit_responses:
+            record["responses"] = texts
     except Exception as exc:  # noqa: BLE001 - the child records what it could not make
         record.update({"status": "failed", "reason": f"{type(exc).__name__}: {exc}"})
 

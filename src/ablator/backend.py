@@ -268,7 +268,8 @@ TRIAL_SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "backend_trial.
 
 
 def run_trial_child(model: str, settings: dict[str, Any], prompts: list[str], budget: int,
-                    warmup: int = 1, timeout: int | None = None, device_index: int = 0) -> dict[str, Any]:
+                    warmup: int = 1, timeout: int | None = None, device_index: int = 0,
+                    emit_responses: bool = False) -> dict[str, Any]:
     """Run one candidate in a child process and record what that process answered (issue #125, PR #127 round 1).
 
     A candidate is decided on the memory its own process had. The child writes its record and exits with its
@@ -441,6 +442,26 @@ def model_args_for(settings: dict[str, Any], model: str) -> str:
         if value is not None:
             parts.append(f"{key}={value}")
     return ",".join(parts)
+
+
+def generate_and_measure(engine: Any, prompts: list[str], budget: int,
+                         emit_responses: bool = False,
+                         sampling: Any | None = None,
+                         clock: Callable[[], float] = time.monotonic) -> tuple[int, float, list[str]]:
+    """Tokens, seconds and the text the engine answered (issue #125).
+
+    The rate and the text come from one call, so a comparison read on the trial's text is a reading of the same
+    generation. A trial that does not ask for the text names only the count it was measured on.
+    """
+    if sampling is None:
+        sampling = judge_sampling()
+
+    start = clock()
+    outs = engine.generate(prompts, sampling)
+    seconds = clock() - start
+    tokens = sum(len(out.outputs[0].token_ids or []) for out in outs)
+    texts = [out.outputs[0].text for out in outs] if emit_responses else []
+    return tokens, seconds, texts
 
 
 def measure_throughput(engine: Any, prompts: list[str], budget: int,
