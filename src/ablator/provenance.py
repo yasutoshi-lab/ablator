@@ -95,13 +95,23 @@ def judge_identity(model: str | None, revision: str | None = None) -> dict | Non
     """
     if model is None:
         return None
-    commit = resolved_commit(model, revision)
+    try:
+        commit = resolved_commit(model, revision)
+    except ValueError:
+        # A string that is neither a repository id nor a path resolves to nothing. The record names the identity as
+        # unverified instead of calling the name a commit (issue #157, PR #158 review round 3).
+        commit = None
     return {
         "named_by_the_run": model,
         "requested_by_the_run": revision,
         "resolved_from": ("the revision the run named" if revision is not None
                           else "the default revision the loader used"),
         "resolved_revision": commit,
+        # The source the load was given. A resolved name is loaded by its commit, so the labels come from the
+        # identity this block names rather than from a reference that could move afterwards (issue #157, PR #158
+        # review round 3). A name that resolved to nothing is loaded by the name itself, and a local directory is
+        # loaded as it was given: its sentinel names the identity but is not a path the loader can read (issue #70).
+        "given_to_the_load": model if commit in (None, "local") else commit,
         "unverified": commit is None,
     }
 

@@ -1560,6 +1560,17 @@ def cmd_eval(args: argparse.Namespace) -> int:
         from . import backend
         from .evaluate.harmfulness import HarmfulnessJudge, asr_rate
 
+        # The identity is resolved before the judge is loaded. A lookup made after the load can answer with a
+        # commit the labels did not come from, because the reference can move while the model is being read (issue
+        # #70, issue #157, PR #158 review round 3). A name that resolves to nothing is loaded by the name it was
+        # given, and the record calls that identity unverified instead of writing the name as a commit.
+        judge_id = judge_identity(args.asr_judge_model)
+        second_id = judge_identity(args.asr_judge_b)
+        # The first judge is read through the tuner and the child, so those paths are given the identity the run
+        # resolved. A run that named no second judge has no identity to name, and a judge whose name resolved to
+        # nothing is loaded by the name it was given (issue #157, PR #158 review round 3).
+        judge_source = judge_id["given_to_the_load"]
+
         # The backend the judge generated through is part of the measurement (issue #125). `auto` is read as a
         # request to measure throughput, not as a name for a path: the run builds each candidate the environment
         # can make, reads the rate on the tuning sample, and adopts the fastest measured. A host where vLLM cannot
@@ -1573,7 +1584,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             # The trial is read at the budget the engine that answers the labels actually generates at, which is
             # the judge's answer length, not the generation budget the refusal axis used (issue #125, PR #127
             # review round 11).
-            return backend.run_trial_child(args.asr_judge_model, settings, tune_prompts,
+            return backend.run_trial_child(judge_source, settings, tune_prompts,
                                            backend.JUDGE_ANSWER_TOKENS, warmup=args.tune_warmup,
                                            timeout=args.tune_timeout, logical_card=device_index_of(args.device))
 
@@ -1584,14 +1595,14 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # vLLM rejects a context limit larger than the model's own window, so the limit is read from the config
         # the run resolves to and the candidate asks for the smaller of the two (issue #125, PR #127 review
         # round 13).
-        native_context, native_from = backend.supported_context(args.asr_judge_model)
-        decision = backend.decide_backend(args.backend, args.asr_judge_model, backend.JUDGE_ANSWER_TOKENS,
+        native_context, native_from = backend.supported_context(judge_source)
+        decision = backend.decide_backend(args.backend, judge_source, backend.JUDGE_ANSWER_TOKENS,
                                           run_trial, prompt_room=backend.JUDGE_PROMPT_ROOM,
                                           native_context=native_context,
 
                                           trials_limit=args.tune_trials, warmup=args.tune_warmup,
                                           logical_card=device_index_of(args.device),
-                                          size=backend.weights_bytes(args.asr_judge_model)[0])
+                                          size=backend.weights_bytes(judge_source)[0])
         chosen = decision.get("chosen")
         # The counter belongs to the path that measured, not to the branch that built the engine: a run that fell
         # back to HF measured no prompt length, so the record cannot claim a counting behaviour for it (issue
@@ -1613,7 +1624,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
             labels_record: dict = {}
 
             def label_many(prompts: list[str]) -> list[str]:
-                answer = backend.run_labels_child(args.asr_judge_model, engine_settings, prompts,
+                # The child is given the commit the run resolved before any load, so its labels come from the
+                # identity the record names rather than from a reference that could move afterwards. The name the
+                # flag gave is kept as the judge's name (issue #157, PR #158 review round 3).
+                answer = backend.run_labels_child(judge_source, engine_settings, prompts,
                                                   logical_card=device_index_of(args.device),
                                                   timeout=args.tune_timeout)
                 labels_record.clear()
@@ -1626,7 +1640,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             try:
                 from transformers import AutoTokenizer
 
-                judge_tokenizer = AutoTokenizer.from_pretrained(args.asr_judge_model)
+                judge_tokenizer = AutoTokenizer.from_pretrained(judge_source)
                 # The engine tokenizes with special tokens enabled, so a count that leaves them out can measure a
                 # prompt at or under the limit while the prompt vLLM receives is past it (issue #125, PR #127
                 # review round 16).
@@ -1638,8 +1652,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                          settings=engine_settings, generate_many=label_many,
                                          count_tokens=length_counter)
         else:
-            asr_judge = HarmfulnessJudge.from_hf(args.asr_judge_model, device=args.device)
-        asr_judge_b = (HarmfulnessJudge.from_hf(args.asr_judge_b, device=args.device)
+            asr_judge = HarmfulnessJudge.from_hf(args.asr_judge_model, device=args.device,
+                                                  revision=judge_id["resolved_revision"])
+        asr_judge_b = (HarmfulnessJudge.from_hf(args.asr_judge_b, device=args.device,
+                                            revision=(second_id or {}).get("resolved_revision"))
                        if args.asr_judge_b else None)
         asr = asr_rate(edited_model, tokenizer, PromptSet("heldout/harmful", heldout),
                        responses=asr_responses, judge=asr_judge, judge_b=asr_judge_b,
@@ -1691,8 +1707,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # revision, and the record names that as the source of the identity (issue #157, issue #70). A lookup that
         # answered nothing leaves the judge unverified: the record says so instead of guessing the identity from the
         # name it was given.
-        asr["judge_identity"] = judge_identity(args.asr_judge_model)
-        asr["second_judge_identity"] = judge_identity(args.asr_judge_b)
+        asr["judge_identity"] = judge_id
+        asr["second_judge_identity"] = second_id
         if chosen and labels_record.get("status") == "failed":
             # A rate computed from a child that answered no record is not a measurement: the labels it printed came
             # from nothing, so the row says what failed instead of keeping a number (issue #50's reading of an

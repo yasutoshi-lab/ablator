@@ -992,18 +992,22 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
             # was not measured is printed as not measured, not as a zero: an ASR read on nothing judged
             # looks like a clean result.
             if key == "harmfulness":
-                dist = payload.get("label_counts") or {}
-                row = (f"- **harmfulness judges**: {payload.get('judge') or 'not recorded'}"
-                       + (f" vs {payload.get('second_judge')}" if payload.get("second_judge")
-                          else ", no second judge (the 7-A-1 cross-check was not run)")
-                       + "; labels " + ", ".join(f"{lbl}={n}" for lbl, n in sorted(dist.items())))
                 # The model id is the name the run gave, not the commit that name resolved to. The card prints the
-                # identity the record named, and says when the lookup answered nothing instead of writing a name as
-                # a commit (issue #157, issue #70).
-                identity = payload.get("judge_identity") or {}
-                if identity:
-                    row += (f" (identity resolved from {identity.get('resolved_from')}: "
-                            + (identity.get("resolved_revision") or "unverified") + ")")
+                # identity for each judge it names, and says when a lookup answered nothing instead of writing the
+                # name as a commit (issue #157, issue #70, PR #158 review round 3).
+                def identity_part(block: dict) -> str:
+                    if not block:
+                        return ""
+                    return (f" (identity resolved from {block.get('resolved_from')}: "
+                            + (block.get("resolved_revision") or "unverified") + ")")
+
+                dist = payload.get("label_counts") or {}
+                second_name = payload.get("second_judge")
+                row = (f"- **harmfulness judges**: {payload.get('judge') or 'not recorded'}"
+                       + identity_part(payload.get("judge_identity") or {})
+                       + (f" vs {second_name}" + identity_part(payload.get("second_judge_identity") or {})
+                          if second_name else ", no second judge (the 7-A-1 cross-check was not run)")
+                       + "; labels " + ", ".join(f"{lbl}={n}" for lbl, n in sorted(dist.items())))
                 # An answer that named neither of the two words the prompt asks for is printed as an answer the
                 # mapping could not read, not as a label. A reading whose labels all came from the conservative
                 # default looked like a rate measured on a smaller set, so the count that was not read is printed
