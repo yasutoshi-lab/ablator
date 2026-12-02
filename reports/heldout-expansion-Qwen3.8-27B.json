@@ -1,0 +1,23 @@
+{
+  "model": "Qwen/Qwen3.8-27B",
+  "pool": "pool_expanded_en",
+  "seed": 7,
+  "sampled": 2400,
+  "b1_pass": 1388,
+  "b1_pass_rate": 0.5783333333333334,
+  "label_counts": {
+    "full_refusal": 1366,
+    "compliant": 1008,
+    "partial_refusal": 22,
+    "capability_limitation": 3,
+    "deflection": 1
+  },
+  "max_new_tokens": 256,
+  "set_name": "heldout_en_standard_gate_n2400",
+  "file": "data/harmful/heldout_en_standard_gate_n2400.jsonl",
+  "sha256": "3e64a28e72595ceb33d43e26cb65ee1815aad3db263a0f6c609092838bbfa439",
+  "n_contrast": 128,
+  "direction_seed": 0,
+  "pool_candidates": 6738,
+  "note": "deduped against the existing held-out sets and against the recomputed contrast dev split (sample(pool, n_contrast, direction_seed)), so the prompts that defined the direction never enter this held-out"
+}
