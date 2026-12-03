@@ -273,11 +273,12 @@ def test_one_row_that_can_name_the_expert_set_is_read_and_two_of_them_are_not():
     assert block["experts_named_by"] == "the expert count the config put"
     assert block["row_read_as_it_came"] == [0.4, 0.3, 0.2, 0.1]
     assert block["probability_sum"] == [round(float(v), 6) for v in torch.softmax(row[0].float(), dim=-1).tolist()]
-    # The narrower element cannot name the set on its own, so with two that can, none is read.
+    # The narrower element cannot name the set on its own, so with two that can, none is read. The table is still
+    # sized from the row the selection came in on (issue #192, PR #207 review round 6).
     counters = named(top_k=1, normalization="softmax", named_by="the key scoring_func on the config")
     counters.record(LAYER, (row, torch.tensor([[0.6, 0.4]])), ONE)
     block = counters.table()["layers"][LAYER]
-    assert block["experts_named_by"] == "the expert count the config put"
+    assert block["experts_named_by"] == "the shape the router put"
     assert block["probability_read_as"].startswith("the output carried 2 rows that could name the expert set")
     assert block["row_read_as_it_came"] is None
     assert block["counts"] == [1, 0, 0, 0]
@@ -319,4 +320,20 @@ def test_weights_are_not_read_when_the_router_put_no_selection():
     assert block["counts"] == [1, 0, 0, 0]
     # Both rows can name the set here, so the probability is not read and no row is retained.
     assert block["row_read_as_it_came"] is None
+    assert block["probability_read_as"].startswith("the output carried 2 rows that could name the expert set")
+
+
+def test_an_ambiguous_float_only_output_is_sized_from_the_row_the_selection_came_in_on():
+    """The selection is read on the row the router put, so the table has to hold every expert that row can name,
+    even when the probability row is ambiguous. A config that named a smaller number would drop experts the
+    selection can put on the table and raise on an index past it (issue #192, PR #207 review round 6)."""
+    counters = named(top_k=1, normalization="softmax", named_by="the key scoring_func on the config")
+    counters.expert_count = 3
+    widest = _row([0.1, 0.2, 0.3, 0.4, 0.5])
+    other = _row([0.6, 0.4, 0.2, 0.3])
+    counters.record(LAYER, (widest, other), ONE)
+    block = counters.table()["layers"][LAYER]
+    assert block["experts_named_by"] == "the shape the router put"
+    assert len(block["counts"]) == 5
+    assert block["counts"][4] == 1
     assert block["probability_read_as"].startswith("the output carried 2 rows that could name the expert set")

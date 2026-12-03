@@ -200,11 +200,15 @@ class RouterCounters:
             experts, named_by = int(prob_row.shape[-1]), ("the expert count the config put" if count is not None
                                                           and int(prob_row.shape[-1]) == int(count)
                                                           else "the shape the router put")
-        elif count is not None:
-            experts, named_by = int(count), "the expert count the config put"
+        elif ints:
+            experts = int(count) if count else (int(picked.max()) + 1 if picked.numel() else 0)
+            named_by = ("the expert count the config put" if count else
+                        "the largest index the router put, not the expert count the config named")
         else:
-            experts = int(picked.max()) + 1 if picked.numel() else 0
-            named_by = "the largest index the router put, not the expert count the config named"
+            # The selection was read on the row the router put, so the table is sized from that row even when the
+            # probability row cannot be named: a count sized from the config would drop experts the selection can
+            # put on the table, and a selected index past it raises (issue #192, PR #207 review round 6).
+            experts, named_by = int(picked_view.shape[-1]), "the shape the router put"
 
         return {"counted": True, "picked": picked,
                 "probability_row": self.rows_view(prob_row, mask) if prob_row is not None else None,
