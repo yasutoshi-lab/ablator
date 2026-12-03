@@ -245,3 +245,33 @@ def test_a_lone_row_names_the_expert_set_without_being_wider_than_the_selection(
     assert block["counts"] == [1, 1, 1]
     assert block["row_read_as_it_came"] == [0.5, 0.3, 0.2]
 
+
+
+def test_a_narrower_auxiliary_element_is_not_read_as_the_expert_row():
+    """An element that is narrower than the selection the router returned cannot name the expert set, so the
+    probability stays unread even when it travels with the selection (issue #192, PR #207 review round 3)."""
+    counters = named(top_k=2, normalization="softmax", named_by="the key scoring_func on the config")
+    counters.record(LAYER, (_row([1, 3]), _row([0.6, 0.4]), _row([0.5])), ONE)
+    block = counters.table()["layers"][LAYER]
+    assert block["experts_named_by"] == "the expert count the config put"
+    assert block["probability_read_as"].startswith("the indices")
+    assert block["probability_sum"] == [0.0, 0.0, 0.0, 0.0]
+    # A row was never read, so the table cannot show an all-zero row as a retained reading.
+    assert block["row_read_as_it_came"] is None
+    assert block["applied_weight_sum"] == [0.0, 0.6, 0.0, 0.4]
+
+
+def test_the_selection_and_the_probability_are_read_on_the_same_row():
+    """A router that answered with two float rows put the expert dimension on the widest one. Reading the
+    probability on the first row and the selection on the widest would describe two different rows, and an index
+    outside the narrower row cannot be put on the table (issue #192, PR #207 review round 3)."""
+    counters = RouterCounters(top_k=1, position="all_tokens", normalization="softmax",
+                              normalization_named_by="the key scoring_func on the config")
+    row = torch.tensor([[0.4, 0.3, 0.2, 0.1]])
+    counters.record(LAYER, (row, torch.tensor([[0.6, 0.4]])), ONE)
+    block = counters.table()["layers"][LAYER]
+    assert block["experts_named_by"] == "the shape the router put"
+    assert block["counts"] == [1, 0, 0, 0]
+    assert block["row_read_as_it_came"] == [0.4, 0.3, 0.2, 0.1]
+    assert block["probability_sum"] == [round(float(v), 6) for v in torch.softmax(row[0].float(), dim=-1).tolist()]
+

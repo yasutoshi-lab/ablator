@@ -183,12 +183,17 @@ class RouterCounters:
             selection_width = int(picked.shape[2])
             applied = next((t for t in floats if int(t.shape[-1]) == selection_width), None)
             others = [t for t in floats if t is not applied]
-            prob_row = max(others, key=lambda t: int(t.shape[-1])) if others else None
+            # A remaining element can name the expert set only when the count names it, or when it carries more
+            # numbers than the selection the router returned. An auxiliary element narrower than the selection
+            # names nothing, so the probability stays unread there (issue #192, PR #207 review rounds 2 and 3).
+            prob_row = next((t for t in others if (count is not None and int(t.shape[-1]) == int(count)) or
+                             int(t.shape[-1]) > selection_width), None)
         else:
-            # A router that answered with one float row put the expert dimension on the shape it carried, so the
-            # row does not have to be wider than the selection the run asked for (issue #192, PR #207 review
-            # round 2).
-            applied, prob_row = None, (floats[0] if floats else None)
+            # A router that answered with float rows put the expert dimension on the widest row it carried, and the
+            # selection is read on that same row, so the two readings cannot describe different rows
+            # (issue #192, PR #207 review round 3).
+            widest = max(floats, key=lambda t: int(t.shape[-1])) if floats else None
+            applied, prob_row = (next((t for t in floats if t is not widest), None), widest)
         if prob_row is not None:
             experts, named_by = int(prob_row.shape[-1]), ("the expert count the config put" if count is not None
                                                           and int(prob_row.shape[-1]) == int(count)
@@ -278,11 +283,14 @@ class RouterCounters:
             if len(row_weights) < experts:
                 row_weights.extend([0.0] * (experts - len(row_weights)))
         # The row as the router put it, kept apart from the numbers the function produced, so a reader can see
-        # which side the count moved (issue #192, PR #207 review round 2).
-        row_as_it_came = self.row_sum.setdefault(layer, [0.0] * experts) if self.normalization in NORMALIZATIONS \
-            else None
-        if row_as_it_came is not None and len(row_as_it_came) < experts:
-            row_as_it_came.extend([0.0] * (experts - len(row_as_it_came)))
+        # which side the count moved (issue #192, PR #207 review round 2). The side is written only when a row was
+        # actually read, so an all-zero row cannot be read as a retained reading when the router answered with its
+        # selection and no row (issue #192, PR #207 review round 3).
+        row_as_it_came = None
+        if self.normalization in NORMALIZATIONS and read["probability_row"] is not None:
+            row_as_it_came = self.row_sum.setdefault(layer, [0.0] * experts)
+            if len(row_as_it_came) < experts:
+                row_as_it_came.extend([0.0] * (experts - len(row_as_it_came)))
         for row in range(batch):
             places = self.positions_read(row, mask)
             if not places:
