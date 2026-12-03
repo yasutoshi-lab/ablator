@@ -275,3 +275,31 @@ def test_the_selection_and_the_probability_are_read_on_the_same_row():
     assert block["row_read_as_it_came"] == [0.4, 0.3, 0.2, 0.1]
     assert block["probability_sum"] == [round(float(v), 6) for v in torch.softmax(row[0].float(), dim=-1).tolist()]
 
+
+
+def test_the_element_that_matches_the_config_s_count_is_the_row_even_when_it_travels_last():
+    """An auxiliary element that is wider than the selection but narrower than the expert count is not the row.
+    The element that matches the count the config put is, and the order the tuple put them in does not decide it
+    (issue #192, PR #207 review round 4)."""
+    counters = named(top_k=2, normalization="softmax", named_by="the key scoring_func on the config")
+    counters.record(LAYER, (_row([1, 3]), _row([0.5, 0.6]), _row([0.3, 0.4, 0.2, 0.1]), _row([0.7, 0.3])), ONE)
+    block = counters.table()["layers"][LAYER]
+    # The element that matches the count the config put is the row, and an intermediate-width element that comes
+    # before it in the tuple is not (issue #192, PR #207 review round 4).
+    assert block["experts_named_by"] == "the expert count the config put"
+    assert block["row_read_as_it_came"] == [0.3, 0.4, 0.2, 0.1]
+    assert block["applied_weight_sum"] == [0.0, 0.5, 0.0, 0.6]
+    assert block["counts"] == [0, 1, 0, 1]
+
+
+def test_weights_are_not_read_when_the_router_put_no_selection():
+    """A tuple of float rows with no integer element gives the count no selection to put weights on, so the
+    weight side names nothing read instead of attributing an auxiliary row to the experts the count inferred
+    (issue #192, PR #207 review round 4)."""
+    counters = named(top_k=1, normalization="softmax", named_by="the key scoring_func on the config")
+    counters.record(LAYER, (_row([0.4, 0.3, 0.2, 0.1]), _row([0.6, 0.4])), ONE)
+    block = counters.table()["layers"][LAYER]
+    assert block["applied_weight_sum"] is None
+    assert block["applied_weight_read_as"] is None
+    assert block["counts"] == [1, 0, 0, 0]
+    assert block["row_read_as_it_came"] == [0.4, 0.3, 0.2, 0.1]

@@ -186,14 +186,22 @@ class RouterCounters:
             # A remaining element can name the expert set only when the count names it, or when it carries more
             # numbers than the selection the router returned. An auxiliary element narrower than the selection
             # names nothing, so the probability stays unread there (issue #192, PR #207 review rounds 2 and 3).
-            prob_row = next((t for t in others if (count is not None and int(t.shape[-1]) == int(count)) or
-                             int(t.shape[-1]) > selection_width), None)
+            # The element that matches the expert count the config put is the row. When the config named nothing,
+            # an element can name the set only by being wider than the selection the router returned, and the
+            # widest of those is read, not the first one that happens to appear (issue #192, PR #207 review
+            # rounds 2 to 4).
+            prob_row = next((t for t in others if count is not None and int(t.shape[-1]) == int(count)), None)
+            if prob_row is None:
+                # An element narrower than the selection cannot name the expert set. One that is wider can, and the
+                # widest of those is read (issue #192, PR #207 review round 4).
+                eligible = [t for t in others if int(t.shape[-1]) > selection_width]
+                prob_row = max(eligible, key=lambda t: int(t.shape[-1])) if eligible else None
         else:
-            # A router that answered with float rows put the expert dimension on the widest row it carried, and the
-            # selection is read on that same row, so the two readings cannot describe different rows
-            # (issue #192, PR #207 review round 3).
+            # A router that answered with float rows and no selection put the expert dimension on the widest row
+            # it carried, and no element can be read as the weights on a selection the router never made
+            # (issue #192, PR #207 review rounds 3 and 4).
             widest = max(floats, key=lambda t: int(t.shape[-1])) if floats else None
-            applied, prob_row = (next((t for t in floats if t is not widest), None), widest)
+            applied, prob_row = None, widest
         if prob_row is not None:
             experts, named_by = int(prob_row.shape[-1]), ("the expert count the config put" if count is not None
                                                           and int(prob_row.shape[-1]) == int(count)
