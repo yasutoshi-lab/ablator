@@ -27,9 +27,13 @@ def test_the_top_k_selection_is_counted_on_every_live_position():
     counters = RouterCounters(top_k=2, position="all_tokens")
     logits = torch.tensor([[[1.0, 0.0, 3.0, 2.0], [0.0, 5.0, 1.0, 0.0]]])
     read = counters.record(LAYER, logits, _mask(1, [2]))
-    # The count is read on the top-k over the logits the router put, and the expert count is named by the shape
-    # the router put, not by a config the test did not give (issue #133, PR #169 review round 1).
-    assert read["counted_from"].startswith("the logits the router put")
+    # The count is read on the top-k over the row the router put, and the expert count is named by the shape
+    # the router put, not by a config the test did not give (issue #133, PR #169 review round 1). The element is
+    # named as the router put it, because the function that produced the number is a separate reading and this
+    # row does not sum to 1 (issue #192).
+    assert read["counted_from"] == "the top-k the count read on the row the router put"
+    assert read["probability_read_as"].startswith("softmax the count applied")
+    assert "config named no scoring function" in read["probability_read_as"]
     assert read["experts_named_by"] == "the shape the router put"
     # pos0 picks experts 2 and 3, pos1 picks experts 2 and 1: the table counts the picks, not the
     # probabilities, so expert 0 is named as a count the router did not put there.

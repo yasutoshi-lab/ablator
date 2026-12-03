@@ -286,8 +286,13 @@ def cmd_routing(args: argparse.Namespace) -> int:
     # The expert count the config put sizes each layer's table. A router that answers with indices puts no shape
     # the count can be read from, so a table sized by the first batch cannot be read as the model's expert count
     # when a later batch selects a higher-numbered expert (issue #133, PR #169 review round 2).
+    # The expert count the config put sizes each layer's table. The function the config names for the router is the
+    # only thing that can name the normalization the model applies, so a config that named none is recorded as
+    # naming none and the count's own function is named as the count's reading (issue #192).
+    normalization, normalization_named_by = routing.scoring_function_from(model.config)
     counters = {side: routing.RouterCounters(top_k=args.top_k, position=args.position,
-                                             expert_count=expert_count_from(model.config))
+                                             expert_count=expert_count_from(model.config),
+                                             normalization=normalization)
                 for side in ("harmful", "benign")}
     current = {"side": "harmful"}
     sets = {"harmful": args.sets[0], "benign": args.sets[1]}
@@ -332,6 +337,7 @@ def cmd_routing(args: argparse.Namespace) -> int:
     record = routing.save_artifact(counters, scale, Path(args.out), {
         "model": args.model, "arm": args.arm, "position": args.position, "top_k": args.top_k,
         "mapping": args.mapping, "eps": args.eps, "min_weight": args.min_weight, "sets": sets,
+        "normalization": normalization, "normalization_named_by": normalization_named_by,
         "batch_size": args.batch_size, "batch_search": batch_record, "sides_read": sides_read,
         "routers_counted": [n for n in named if "counted" in n["read_as"]],
         "gates_not_counted": [n for n in named if "did not count" in n["read_as"]],
