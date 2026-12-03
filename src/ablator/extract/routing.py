@@ -42,7 +42,8 @@ class RouterCounters:
     """
 
     def __init__(self, top_k: int, position: str = "all_tokens", expert_count: int | None = None,
-                 normalization: str | None = None, normalization_named_by: str | None = None):
+                 normalization: str | None = None, normalization_named_by: str | None = None,
+                 keep_selections: bool = False):
         if position not in POSITIONS:
             raise ValueError(f"The position {position!r} is not one of {POSITIONS}, so the count cannot name "
                              "which tokens it read")
@@ -70,11 +71,36 @@ class RouterCounters:
         self.row_sum: dict[int, list[float]] = {}
         self.applied_weight_sum: dict[int, list[float]] = {}
         self.applied_weight_read_as: dict[int, str] = {}
+        # The selection each token the count read put, kept only when the run asked for it. A table of counts
+        # cannot answer which tokens stayed on the same experts, so the agreement the distribution side reads
+        # needs the selections themselves (issue #134).
+        self.selections: dict[int, list[tuple[int, ...]]] = {}
+        self.keep_selections = bool(keep_selections)
         self.experts_named_by: dict[int, str] = {}
         self.grew_from: dict[int, str] = {}
         self.max_index_seen: dict[int, int] = {}
         self.tokens_read: dict[int, int] = {}
         self.rows_read: dict[int, int] = {}
+
+    def reset(self) -> dict:
+        """Clear the counts the count put, keeping the reading that produced them (issue #134).
+
+        A trial's count is read on the tokens that trial forwards, so the table cannot carry over from the trial
+        before it. The position, the top-k and the function the run named stay on the count, because clearing the
+        counts does not change what the count reads on. A count that was never asked to keep selections cannot
+        answer the agreement on tokens after a reset either, so what was kept is named with what was cleared.
+        """
+        cleared = {"counts": {layer: list(rows) for layer, rows in self.counts.items()},
+                   "tokens_read": dict(self.tokens_read),
+                   "selections_kept": bool(self.keep_selections),
+                   "read_as": "the counts this call cleared. The position, the top-k and the function the run "
+                              "named are not cleared with them"}
+        for name in ("counts", "probability_sum", "probability_not_read", "probability_read_from", "row_sum",
+                     "applied_weight_sum", "applied_weight_read_as", "selections", "experts_named_by",
+                     "grew_from", "max_index_seen", "tokens_read", "rows_read"):
+            setattr(self, name, {})
+        self.pending_mask = None
+        return cleared
 
     def rows_view(self, tensor: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor | None:
         """The (batch, seq, last) view the mask names, read from the block the router answered with (issue #133).
@@ -311,6 +337,11 @@ class RouterCounters:
             self.tokens_read[layer] = self.tokens_read.get(layer, 0) + len(places)
             for pos in places:
                 indexes = [int(x) for x in picked[row, pos].tolist()]
+                if self.keep_selections:
+                    # The tuple is the selection this token put, kept in the order the count read the tokens. It is
+                    # not the item identity the judge named, so the agreement side has to say which order it read
+                    # (issue #134).
+                    self.selections.setdefault(layer, []).append(tuple(sorted(int(i) for i in indexes)))
                 for index in indexes:
                     if index >= len(row_counts):
                         row_counts.append(0)

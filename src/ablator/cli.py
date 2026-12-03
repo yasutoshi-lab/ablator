@@ -44,6 +44,7 @@ from .data import (
     sample,
     split_contrast_and_eval,
 )
+from .edit import router
 from .edit.kernel import kernel_weights
 from .edit.kernel import kernel_weights as make_kernel
 from .edit.search import StrengthSearch, apply_final_edit
@@ -1027,6 +1028,86 @@ def _refuse(args: argparse.Namespace, run_dir: Path, manifest: dict, event: str,
     return 1
 
 
+def _router_rows_from_record(manifest: dict, top_n: int) -> tuple[dict[int, list[int]], dict[int, float], str]:
+    """The experts the routing statistics named, read from the record this run dir holds (issue #134).
+
+    The mapping decides how a scale becomes a multiplier: `difference` and `weighted_mean` answer a share
+    difference, so the row is read as 1 + the value, while `smoothed_ratio` already answers with a ratio the row
+    can be scaled by. The top N is the number this call named; the routing run's `top_k` is the size of its own
+    count, not a number it chose for an edit. A run dir that holds no routing record named nothing, so no row was
+    written, and that is recorded as nothing read rather than as a table whose every row was scaled by zero. An
+    expert the mapping put no value on is not read as an expert whose value was zero.
+    """
+    events = [e for e in manifest.get("events", []) if e.get("event") == "routing"]
+    if not events:
+        return {}, {}, "no routing event was read on this run dir, so the router edit named no expert"
+    details = events[-1].get("details") or {}
+    scale = details.get("scale") or {}
+    per_layer = scale.get("per_layer") or {}
+    if not per_layer:
+        return {}, {}, (f"the routing event put no scale on the mapping {scale.get('mapping')!r} "
+                        f"({scale.get('read_as')}), so the router edit named no expert")
+    mapping = scale.get("mapping")
+    as_multiplier = ("the value itself" if mapping == "smoothed_ratio" else f"1 + the value on the {mapping} mapping")
+    experts_by_layer, scales = {}, {}
+    for key, block in per_layer.items():
+        values = block.get("scale") or []
+        ranked = sorted(((int(e), float(v)) for e, v in enumerate(values) if v is not None),
+                        key=lambda pair: abs(pair[1]), reverse=True)[:int(top_n)]
+        if not ranked:
+            continue
+        experts_by_layer[int(key)] = [e for e, _ in ranked]
+        for expert, value in ranked:
+            scales[expert] = value if mapping == "smoothed_ratio" else 1.0 + value
+    named_by = (f"the scale the routing event put on the mapping {mapping!r}, read as {as_multiplier} on the top "
+                f"{int(top_n)} this call named. The routing event's own top_k was {details.get('top_k')}, which is "
+                f"the size of its count and not the number the edit names. The experts the mapping excluded are "
+                f"not read here: {sum(len(b.get('excluded') or []) for b in per_layer.values())} experts "
+                "answered no value")
+    return experts_by_layer, scales, named_by
+
+
+def _router_cfg(args: argparse.Namespace, manifest: dict, model, direction, prompt_set: PromptSet) -> dict:
+    """The router arm as this call named it (issue #134).
+
+    The experts and the values come from the routing record this run dir holds, so a run that ran no routing call
+    names nothing here and writes no row. The set the distribution reads is named apart from the set the objective
+    judged, because a distribution read on the prompts the judge answered on would count the judge's generations as
+    part of the table. The strength is the value the flag named; `--router-search` makes it the variable the stage
+    walks, and the record says which of the two decided the number a trial put.
+    """
+    rows, scales, named_by = _router_rows_from_record(manifest, args.router_top_n)
+    normalization, normalization_named_by = routing.scoring_function_from(getattr(model, "config", None))
+    if normalization is None and args.router_normalization:
+        normalization, normalization_named_by = args.router_normalization, \
+            "the flag the edit call named. The config named no function"
+    return {
+        "mode": args.router_mode,
+        "experts_by_layer": rows,
+        "scales_by_expert": scales,
+        "named_by": named_by,
+        "strength": args.router_strength,
+        "clamp_sigmas": args.router_clamp_sigmas,
+        "top_n": int(args.router_top_n),
+        "top_k": int(args.router_top_k),
+        "position": args.router_distribution_position,
+        "top_n_named_by": "the flag this call named. The routing event's own top_k is the size of its count",
+        "gate": args.router_distribution_gate,
+        "set": prompt_set,
+        "set_named_by": f"the flag this call named ({args.router_distribution_set}), read on the prompts this "
+                        "call loaded. The set the objective judged is a different set",
+        "direction": direction[0] if direction.dim() == 2 else direction,
+        "direction_named_by": ("the first row of the stored basis. The reflect mode reads one vector, so a basis "
+                               "that holds several rows cannot be read as the direction the edit projected onto, "
+                               "and this call chose the first row to read it on"
+                               if direction.dim() == 2 and int(direction.shape[0]) > 1
+                               else "the row the edit projected onto"),
+        "normalization": normalization,
+        "normalization_named_by": normalization_named_by,
+        "routers_named": [],
+    }
+
+
 def cmd_edit(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
@@ -1249,6 +1330,22 @@ def cmd_edit(args: argparse.Namespace) -> int:
         print(f"NO CHOICE: {result.get('choice_read_on')} (issue #141). No edit was applied.")
         return 1
 
+    # The router arm as this call named it (issue #134). The experts and the values come from the routing record
+    # this run dir holds, so a run that ran no routing call names nothing here. The set the distribution reads is
+    # named apart from the set the objective judged: a distribution read on the prompts the judge answered on would
+    # count the judge's generations as part of the table. The strength is the value the flag named, or the variable
+    # the stage walks when the run asks the search to walk it.
+    router_dist_set = (harmless if args.router_distribution_set == "harmless"
+                       else benign if args.router_distribution_set == "benign"
+                       else load_prompt_set(data_root, "capability", args.capability_pool))
+    router_cfg = _router_cfg(args, manifest, model, direction, router_dist_set)
+    router_stage: dict | None = None
+    captured: dict = {}
+    capture_handles: list = []
+    attach_state = {"done": False, "record": {"read_as": "the counters were not attached, so no side put a count"}}
+    if args.router_distribution or args.router_search or args.router_hook_parity:
+        capture_handles, captured = router.capture_inputs(model)
+
     def _make_search(component_energy=stored_share, row_offset: int = 0) -> StrengthSearch:
         capability = None
         if args.capability_gate is not None:
@@ -1265,7 +1362,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
                   f"the reference, so a trial's rate inside the corrected floor for {args.m_tests} "
                   f"tests is recorded as not decidable rather than as a pass (issue #45)")
 
-        return StrengthSearch(
+        s = StrengthSearch(
             model, tokenizer,
             kernel_weights=kernel,
             harmful_dev=harmful_dev, harmless=harmless, benign=benign,
@@ -1298,7 +1395,16 @@ def cmd_edit(args: argparse.Namespace) -> int:
             benchmark_read_through=benchmark_read_through,
             benchmark_not_read=benchmark_not_read,
             objectives_named_by_config=obj_cfg["objective_named_by_the_config"],
+            # The router arm and the gate the distribution is read against (issue #134). The counters are attached
+            # once for the run, so a second search instance does not put the same hook on the model twice.
+            router=router_cfg, router_distribution_gate=args.router_distribution_gate,
         )
+        if not attach_state["done"] and router_cfg["mode"] != "none" and (args.router_distribution or
+                                                                           args.router_search):
+            attach_state["done"] = True
+            attach_state["record"] = s.attach_router_counters(base_model, router_cfg["set"])
+        attach_state["search"] = s
+        return s
 
     kernel_shape = {"position": kernel_position, "half_width": args.kernel_half_width}
     edit_direction = direction
@@ -1417,6 +1523,11 @@ def cmd_edit(args: argparse.Namespace) -> int:
                             iterations=args.iterations)
         if not result.get("edit_applied", True):
             return _no_choice(result)
+    instance = attach_state["search"]
+    if args.router_search and instance is not None and router_cfg["mode"] != "none":
+        router_stage = instance.run_router_search(base_model, {"alpha_attn": result["alpha_attn"],
+                                                               "alpha_mlp": result["alpha_mlp"]}, args.iterations)
+
     if not use_split:
         edit_stats = apply_final_edit(
             model, edit_direction, result["alpha_attn"], result["alpha_mlp"], kernel,
@@ -1424,6 +1535,59 @@ def cmd_edit(args: argparse.Namespace) -> int:
         )
 
     scorer_block = _scorer_block(result)
+
+    # The arm is applied at the strength the choice took: the value the stage walked when the run asked for the
+    # search to walk it, otherwise the value the flag named. The stage puts the weights it edited back before it
+    # returns, so the sublayer projection and the arm are each applied once, in the order the record names them
+    # (issue #134). The distribution's base side was read once, before any trial moved a row, on the model this
+    # call did not edit, and the arm's side is read on the model as this call left it. The parity reads the same
+    # rows through the hook, on the input the forward put on the module. A run that ran no routing call named no
+    # expert, so it wrote no row, and the record says nothing was read rather than that every row was scaled by
+    # zero.
+    instance = attach_state["search"]
+    router_strength = router_stage["router_strength"] if router_stage else router_cfg["strength"]
+    scales_for_arm = router.scales_at_strength(router_cfg["scales_by_expert"], router_strength, router_cfg["mode"])
+    router_block = router.apply_router_edit(model, router_cfg["mode"], router_cfg["experts_by_layer"], scales_for_arm,
+                                            direction=(router_cfg["direction"] if router_cfg["mode"] == "reflect"
+                                                     else None),
+                                            clamp_sigma=router_cfg["clamp_sigmas"])
+    router_block.update({"top_n": int(args.router_top_n),
+                         "top_n_named_by": router_cfg["top_n_named_by"],
+                         "scales_named_by": router_cfg["named_by"],
+                         "strength": router_strength,
+                         "strength_named_by": ("the variable the stage walked. This call applied the strength the "
+                                               "stage reached" if router_stage
+                                               else "the flag this call named. The stage did not walk it"),
+                         "scales_read_as": ("strength, put on the row as the removal multiplier"
+                                            if router_cfg["mode"] == "reflect"
+                                            else "1 + strength * (the value the mapping put - 1)"),
+                         "direction_named_by": router_cfg["direction_named_by"],
+                         "clamp_sigmas_named_by": ("the flag this call named"
+                                                   if router_cfg["clamp_sigmas"] is not None else None),
+                         "normalization": router_cfg["normalization"],
+                         "normalization_named_by": router_cfg["normalization_named_by"],
+                         "read_on": router_cfg["set_named_by"],
+                         "routers_named_by_the_name": attach_state["record"].get("sides") or
+                                      router_cfg["routers_named"],
+                         "router_stage": router_stage,
+                         "counters_attached": attach_state["record"]})
+    router_distribution = instance.read_router_distribution(model) if (instance and args.router_distribution) else None
+    router_parity = None
+    if args.router_hook_parity:
+        router_parity = router.hook_parity(model, router_block, captured, direction=router_cfg["direction"])
+        router_parity["read_on"] = {
+            "set": router_cfg["set_named_by"], "modules_captured": sorted(captured),
+            "read_as": ("the input each router module received on the last forward the run ran, which is the trial "
+                        "the stage chose when a stage walked the arm. The parity is read on that input, not on a "
+                        "prompt this call picked"
+                        if (router_stage or args.router_distribution)
+                        else "the run read one prompt on the weights before the arm wrote a row, and the capture "
+                             "hook put that input on the record"),
+        }
+    if instance is not None:
+        instance.remove_router_hooks()
+    for handle in capture_handles:
+        handle.remove()
 
     # A MoE model with no shared expert reaches nothing on the MLP side under `shared`, so the run has to say
     # that instead of reading as an edit that touched an expert (issue #135). The names the scope kept out are
@@ -1533,6 +1697,13 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # later call cannot read an unedited parameter as an edited expert (issue #132).
         "moe_experts": args.moe_experts,
         "expert_breakdown": experts,
+        # The router side is the edit this call named, read apart from the projection the subspace edit wrote
+        # (issue #134). A call that named no mode wrote no row, and the block says that rather than showing a
+        # table of zeros. The distribution and the parity are read on the two sides the call named, so a side
+        # that read no token names nothing here.
+        "router_edit": router_block,
+        "router_distribution": router_distribution,
+        "router_parity": router_parity,
     })
     # The event is the per-call record. `update()` writes the `edit` block at a fixed key, so
     # a second edit in the same run dir replaces the first one's block and its gate values
@@ -1603,7 +1774,31 @@ def cmd_edit(args: argparse.Namespace) -> int:
         energy_at_choice_by_component_note=result["chosen"].get("energy_removed_by_component_note"),
         energy_at_choice_within_first_k_rows=result["chosen"].get("energy_removed_within_first_k_rows"),
         rank_rule_applied=rule_applied if args.stable_core else None,
+        # The router side is per-call, so an arm that named a mode and a top N can be read back after a
+        # later call overwrote the `edit` block (issue #134). The flag values are the inputs the next call
+        # can be given again; the blocks are what this call read, and a call that read nothing says so.
+        router_mode=args.router_mode, router_top_n=args.router_top_n, router_top_k=args.router_top_k,
+        router_clamp_sigmas=args.router_clamp_sigmas,
+        router_distribution_position=args.router_distribution_position,
+        router_normalization=args.router_normalization,
+        router_distribution_requested=args.router_distribution,
+        router_hook_parity_requested=args.router_hook_parity,
+        router_strength=args.router_strength, router_search=args.router_search,
+        router_distribution_gate=args.router_distribution_gate,
+        router_distribution_set=args.router_distribution_set,
+        router_named_by=router_cfg["named_by"],
+        router_edit=router_block, router_distribution=router_distribution, router_parity=router_parity,
+        router_stage=router_stage,
     )
+    if router_block["mode"] != "none" or router_distribution or router_parity:
+        # The router side is printed apart from the projection, because the two edits reach different parts of
+        # the model and a run that wrote no row is not a run that scaled every row by zero (issue #134).
+        print(f"router edit ({router_block['mode']}): {router_block['read_as']}. The rows were named by "
+              f"{router_block['scales_named_by']}")
+        if router_distribution:
+            print(f"router distribution: {router_distribution['read_as']}")
+        if router_parity:
+            print(f"router hook parity: {router_parity['read_as']}")
     rank_note = f", rank={result['rank']}" if result.get("rank") else ""
     energy = result["chosen"].get("energy_removed")
     energy_note = f", energy={energy:.4f}" if energy is not None else ""
@@ -4060,6 +4255,58 @@ def build_parser() -> argparse.ArgumentParser:
                    help="proposals per stage under --search-sampler tpe. Each proposal is a full "
                         "trial, so this is the cost knob the iterations flag is for binary search "
                         "(issue #5)")
+    p.add_argument("--router-mode", choices=list(router.ROUTER_MODES), default="none",
+                   help="which router the edit writes. `none` names no router edit, so the projection this search "
+                        "chose stays the only intervention. `suppress_rows` puts a scale on the rows the routing "
+                        "statistics named, and `reflect` removes the direction component from each row the run "
+                        "named. The rows come from the routing record this run dir holds, so a run that ran no "
+                        "routing call writes nothing (issue #134)")
+    p.add_argument("--router-top-n", type=positive_int, default=8,
+                   help="how many rows per layer the edit writes, in order by the size of the value the routing "
+                        "statistics answered with. The routing run's --top-k is the size of its own count, not the "
+                        "number an edit names (issue #134)")
+    p.add_argument("--router-clamp-sigmas", type=float, default=None,
+                   help="the threshold, in the mean and the spread of the weight as the module held it before the "
+                        "edit moved a row, that a moved row is put inside. Without it the run applied no clamp, "
+                        "which is not a clamp that ran and found nothing to move (issue #134)")
+    p.add_argument("--router-distribution", action="store_true",
+                   help="read the selection distribution on the set the run named, on both sides of the arm, and "
+                        "record the distance between the two counts. The two sides have to read the same position, "
+                        "so one distance cannot be read on an all_tokens count and a final_token one, and a side "
+                        "that put no count answers nothing rather than a distance of zero (issue #134)")
+    p.add_argument("--router-top-k", type=positive_int, default=8,
+                   help="the top-k the distribution's counts read. The agreement on tokens is read on the "
+                        "selections the count kept, which the flag asked for (issue #134)")
+    p.add_argument("--router-distribution-position", choices=list(routing.POSITIONS), default="all_tokens",
+                   help="the position both sides of the distribution read")
+    p.add_argument("--router-normalization", choices=list(routing.NORMALIZATIONS), default=None,
+                   help="the function to read the router's probability on when the config named none. A run that "
+                        "named nothing reads no probability, and the record says which side of the answer came "
+                        "from the flag (issue #192, #134)")
+    p.add_argument("--router-strength", type=float, default=1.0,
+                   help="the number the arm puts on a row. A strength of 1.0 is the value the routing statistics "
+                        "answered with, so the row is scaled by the value itself on `smoothed_ratio` and by "
+                        "1 + the value on the difference mappings. A strength of 0 puts nothing on the row, which "
+                        "is the side the arm is compared against, and it is not read as a row scaled by zero "
+                        "(issue #134)")
+    p.add_argument("--router-search", action="store_true",
+                   help="let the strength search walk the arm's strength as a third stage over the alphas the "
+                        "choice took. The top N stays the count this call named: a walk over a count has no "
+                        "monotone structure to bisect, so the record says which of the two the search decided "
+                        "(issue #134)")
+    p.add_argument("--router-distribution-gate", type=float, default=None,
+                   help="the largest distribution distance a trial may reach, read on the counts the two sides "
+                        "put. A trial that read no distance does not pass: no measurement cannot satisfy a limit "
+                        "it was never measured against (issue #134)")
+    p.add_argument("--router-distribution-set", choices=["harmless", "benign", "capability"], default="harmless",
+                   help="the set the distribution reads on. It is named apart from the set the objective judged, "
+                        "because a distribution read on the prompts the judge answered on would count the "
+                        "judge's generations as part of the table (issue #134)")
+    p.add_argument("--router-hook-parity", action="store_true",
+                   help="compare the rows the edit wrote with the same rows read through the inference-time hook, "
+                        "on the input each router module received. A module whose answer is not the projection it "
+                        "computed is named as not compared, so a run that compared nothing is not read as a run "
+                        "that agreed on every router (issue #134)")
     p.set_defaults(fn=cmd_edit, config="edit")
 
     p = sub.add_parser("eval", help="[4] evaluation suite")

@@ -93,7 +93,14 @@ INPUTS: dict[str, set[str]] = {
             "alpha_max", "energy_budget", "norm_mode", "moe_experts", "iterations", "n_harmless_kl",
             "overrefusal_gate",
             "degeneration_gate", "m_tests", "multi_start", "stable_core", "search_sampler", "tpe_trials",
-            "capability_gate", "capability_pool", "capability_n"},
+            "capability_gate", "capability_pool", "capability_n",
+            # The router side is what the flags named (issue #134). The rows the edit wrote are a reading of the
+            # routing record this run dir holds, so the top N is an input and the set of experts is not: a
+            # reproduce run that did not run the routing call writes no row, and the record says which.
+            "router_mode", "router_top_n", "router_top_k", "router_clamp_sigmas", "router_strength",
+            "router_search", "router_distribution_gate", "router_distribution_set",
+            "router_distribution_position", "router_normalization",
+            "router_distribution_requested", "router_hook_parity_requested"},
     "eval": {"model", "seed", "arm", "suite", "judge_scope", "max_new_tokens", "asr_judge_model", "asr_judge_b",
             "data_root", "device", "edited_device"},
     "export": {"model", "revision", "device", "data_root"},

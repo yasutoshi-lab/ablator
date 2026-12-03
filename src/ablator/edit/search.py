@@ -65,14 +65,35 @@ from ..data import PromptSet
 from ..evaluate.degenerate import degenerate_stats
 from ..evaluate.divergence import first_token_kl
 from ..evaluate.overrefusal import overrefusal_rate
-from ..evaluate.refusal import REFUSAL_LABELS, KeywordJudge, answer_segment, judge_answer, judge_batch
+from ..evaluate.refusal import (
+    REFUSAL_LABELS,
+    KeywordJudge,
+    answer_segment,
+    judge_answer,
+    judge_batch,
+)
 from ..evaluate.stats import bonferroni_threshold, corrected_floor, two_proportion_floor
+from ..extract import routing
 from . import scorers
-from .scorers import DEFAULT_RULE, RATE_MEASURES
 from .kernel import kernel_weights as make_kernel
+from .router import (
+    apply_router_edit,
+    attach_distribution_counters,
+    distribution_change,
+    router_modules,
+    scales_at_strength,
+)
 from .sampler import TPE
-from .weights import (apply_edit, edit_tensor, find_edit_modules, resolve_gammas, _layer_index,
-                      _hook_owner, _plain_weights_map)
+from .scorers import DEFAULT_RULE, RATE_MEASURES
+from .weights import (
+    _hook_owner,
+    _plain_weights_map,
+    apply_edit,
+    edit_tensor,
+    expert_count_from,
+    find_edit_modules,
+    resolve_gammas,
+)
 
 
 def degeneration_gate_status(rate: float | None, n: int, gate: float, m_tests: int) -> dict:
@@ -199,6 +220,12 @@ class StrengthSearch:
         # Which experts the edit reaches. The search has to trial the same set of tensors the final edit and the
         # record name, so the scope is read from the run's args, not picked per call (issue #132).
         moe_experts: str = "shared",
+        # The router arm (issue #134). The mode, the experts, the clamp, the top N and the set the distribution
+        # reads are what the caller named. The strength is the variable this class can walk: a run that walks it
+        # records the strength each trial reached, and a run that does not applies the value the caller named.
+        # `router_distribution_gate` is the distance a trial may not exceed, read on the counts the two sides put.
+        router: dict | None = None,
+        router_distribution_gate: float | None = None,
     ):
         self.model = model
         self.tokenizer = tokenizer
@@ -261,6 +288,18 @@ class StrengthSearch:
         self._alpha_max = 1.0
         self.trace = self._new_trace()
         self._snapshot: dict[str, torch.Tensor] | None = None
+        # The router arm (issue #134). `_restore` puts back the tensors `find_edit_modules` names, and a router is
+        # not one of them, so the arm keeps its own snapshot: the weight as the model held it before a trial moved
+        # a row. The distribution is read through hooks that stay attached for the run, so the trial side's count
+        # is cleared before each read: a table that carried the trial before it is not that trial's distribution.
+        self.router = dict(router or {})
+        self.router_distribution_gate = router_distribution_gate
+        self._router_snapshot: dict[str, torch.Tensor] = {}
+        self._router_counters: dict[str, routing.RouterCounters] = {}
+        self._router_hooks: list = []
+        self._router_set: PromptSet | None = None
+        self._router_read_on: dict[str, dict] = {}
+        self._router_base_read: dict | None = None
         self._named = dict(model.named_modules())
         self._fused_names = {e["parameter"] for e in (self.modules.get("fused") or [])}
         # Offloaded editable layers hold their weights as meta parameters (data
@@ -336,9 +375,149 @@ class StrengthSearch:
                 if t is not None:
                     t.copy_(S)
 
+    # -- router arm (issue #134) ---------------------------------------------------
+
+    def attach_router_counters(self, base_model, prompt_set: PromptSet) -> dict:
+        """The hooks the router arm reads its two sides through (issue #134).
+
+        The base side is read once, on the model as it was before any trial moved a row, because the search never
+        edits that model. The trial side is read on the model this search edits in place, on the same set and the
+        same position, so the distance is between two counts the same hook path put. A run that named no mode
+        attaches nothing, so the record cannot be read as a stage that measured nothing and passed a gate.
+        """
+        mode = self.router.get("mode")
+        if mode in (None, "none"):
+            return {"read_as": "the run named no router mode, so the distribution read nothing on either side"}
+        self._router_set = prompt_set
+        for side, model in (("base", base_model), ("trial", self.model)):
+            counters = routing.RouterCounters(top_k=int(self.router.get("top_k", 8)),
+                                              position=str(self.router.get("position", "all_tokens")),
+                                              expert_count=expert_count_from(getattr(model, "config", None)),
+                                              normalization=self.router.get("normalization"),
+                                              normalization_named_by=self.router.get("normalization_named_by"),
+                                              keep_selections=True)
+            self._router_counters[side] = counters
+            handles, named = attach_distribution_counters(model, {side: counters}, {"side": side})
+            self._router_hooks.extend(handles)
+            self._router_read_on[side] = {"attached": bool(handles), "routers_named": named,
+                                          "read_as": ("the hook put the selection on the count the distribution "
+                                                      "reads" if handles else
+                                                      "the name says no module is a router, so no selection was "
+                                                      "read on this side")}
+        if self._router_read_on["base"]["attached"]:
+            self._router_read_on["base_side"] = self._read_router_side("base", base_model)
+        else:
+            self._router_read_on["base_side"] = {"read_as": "the name says no module is a router, so the base side "
+                                                            "put no count. The distance cannot be read between two "
+                                                            "counts when one side put none"}
+        return {"read_as": "the two sides read the same set and the same position through the same hook. The base "
+                           "side was read once, before any trial moved a row, and kept, because the search does "
+                           "not edit the model it was read on",
+                "sides": self._router_read_on, "base_side_read_on": self._router_read_on["base_side"]}
+
+    def _read_router_side(self, side: str, model, clear_first: bool = True) -> dict:
+        prompt_set = self._router_set
+        counters = self._router_counters.get(side)
+        if counters is None:
+            return {"read_as": "no count was attached for this side, so nothing was read"}
+        if prompt_set is None or not prompt_set.prompts:
+            return {"set": getattr(prompt_set, "name", None), "prompts": 0,
+                    "read_as": f"the set the run named for the distribution put no prompt, so no token was read "
+                               f"on the {side} side"}
+        if clear_first:
+            counters.reset()
+        device = next(model.parameters()).device
+        size = int(self.batch_size)
+        for start in range(0, len(prompt_set.prompts), size):
+            texts = prompt_set.prompts[start:start + size]
+            inputs = self.tokenizer(texts, return_tensors="pt", padding=True, padding_side="left").to(device)
+            counters.pending_mask = inputs["attention_mask"]
+            with torch.no_grad():
+                model(**inputs)
+        return {"set": getattr(prompt_set, "name", None), "prompts": len(prompt_set.prompts),
+                "read_as": f"the hook put the selection the router answered with on the {side} side's count"}
+
+    def _router_scales_for_trial(self, strength: float) -> dict[int, float]:
+        """The number a trial's strength puts on a row (issue #134).
+
+        The mapping decided each expert's value; the strength is the variable the stage walks. On
+        `suppress_rows` the multiplier is `1 + strength * (value - 1)`, so a trial at strength 0 puts nothing on
+        the row, which is the side the arm is compared against. On `reflect` the strength is the multiplier of the
+        removal, so a trial at 0 removes nothing. An expert the mapping answered nothing on is not read as an
+        expert whose value was zero, so it does not enter the trial's table.
+        """
+        return scales_at_strength(self.router.get("scales_by_expert") or {}, strength, self.router.get("mode"))
+
+    def run_router_search(self, base_model, alphas: dict, iterations: int) -> dict:
+        """Walk the router arm's strength over the alphas the first two stages chose (issue #134).
+
+        The strength is the variable this stage walks. The top N is the count the caller named, so the record says
+        which of the two the search decided: a walk over a count has no monotone structure to bisect, and a trial
+        that read no distribution cannot pass a gate it could not measure.
+        """
+        mode = self.router.get("mode")
+        if mode in (None, "none"):
+            return {"stage": "router", "chosen": None, "trials": [],
+                    "read_as": "the run named no router mode, so this stage searched nothing"}
+        base_read_on = dict(self._router_read_on.get("base_side") or
+                            {"read_as": "the base side was not read, so the distance has nothing to compare against"})
+        best = self._stage_search(lambda s: self._evaluate_trial(alphas["alpha_attn"], alphas["alpha_mlp"],
+                                                                 router_strength=s), self._alpha_max, iterations,
+                                  stage=3)
+        chosen = self._evaluate_trial(alphas["alpha_attn"], alphas["alpha_mlp"], router_strength=best)
+        # The stage puts its trials on the model in place, so the weights it edited are put back before the
+        # caller applies the choice. Without this the arm would be applied twice: once by the trial the stage
+        # chose, and once by the call that records the choice (issue #134).
+        self._restore()
+        self._restore_router_rows()
+        return {"stage": "router", "router_strength": best, "chosen": chosen,
+                "top_n_named_by": self.router.get("top_n_named_by"),
+                "base_side_read_on": base_read_on,
+                "distribution_gate": self.router_distribution_gate,
+                "read_as": (f"the stage walked the router strength over {len(self.trace.trials)} trials. The top N "
+                            "is the count the caller named, not a variable this stage walked")}
+
+    def _restore_router_rows(self) -> None:
+        """Put the router rows back as the model held them before a trial moved one (issue #134).
+
+        `_restore` puts back the tensors `find_edit_modules` names, and a router is not one of them, so the arm's
+        rows are kept in their own snapshot. A run that wrote no row has nothing to put back, and putting nothing
+        back is not the same as putting a row back to zero.
+        """
+        with torch.no_grad():
+            for name, tensor in self._router_snapshot.items():
+                module = self.model.get_submodule(name)
+                weight = getattr(module, "weight", None)
+                if weight is not None:
+                    weight.data.copy_(tensor.to(weight.device))
+
+    def read_router_distribution(self, model) -> dict:
+        """The distance between the base side and the model as this call left it (issue #134).
+
+        The trial side is cleared before it is read: the generations the judge read put selections on the same
+        count, and a table that carried them would not be the distribution the arm is read on. The base side is not
+        cleared, because it was read once before the trials ran. A side that put no count answers nothing, so the
+        distance is not a distance of zeros and a gate cannot be read as passed on a side that read nothing.
+        """
+        if not self._router_counters:
+            return {"read_as": "no counters were attached, so neither side put a count and the distance read "
+                               "nothing"}
+        trial_read = self._read_router_side("trial", model)
+        out = distribution_change(self._router_counters["base"], self._router_counters["trial"])
+        out["sides_read"] = {"base": self._router_read_on.get("base_side"), "trial": trial_read}
+        out["read_as"] = out["read_as"] + ". The base side was read before any trial moved a row, and the trial " \
+                                           "side was read on the model as this call left it"
+        return out
+
+    def remove_router_hooks(self) -> None:
+        for handle in self._router_hooks:
+            handle.remove()
+        self._router_hooks.clear()
+
     # -- trial ---------------------------------------------------------------------
 
-    def _evaluate_trial(self, alpha_attn: float, alpha_mlp: float, from_grid: bool = False) -> dict:
+    def _evaluate_trial(self, alpha_attn: float, alpha_mlp: float, from_grid: bool = False,
+                        router_strength: float | None = None) -> dict:
         self._restore()
         self._save()
         stats = apply_edit(
@@ -348,6 +527,43 @@ class StrengthSearch:
             attn_modules=self.modules["attn"], mlp_modules=self.modules["mlp"],
             fused_modules=self.modules.get("fused"), norm_mode=self.norm_mode, gammas=self.gammas,
         )
+        # The router arm (issue #134). A run that named no mode wrote no row here, so the trial is not read as a
+        # trial whose rows were scaled by zero. The arm's rows are not among the tensors `_restore` puts back, so
+        # the arm's own snapshot is the weight as the model held it before a trial moved a row.
+        router_mode = self.router.get("mode")
+        applied_strength = (float(router_strength) if router_strength is not None
+                            else float(self.router.get("strength", 0.0)))
+        router_block = None
+        if router_mode not in (None, "none"):
+            with torch.no_grad():
+                for name, tensor in self._router_snapshot.items():
+                    module = self.model.get_submodule(name)
+                    weight = getattr(module, "weight", None)
+                    if weight is not None:
+                        weight.data.copy_(tensor.to(weight.device))
+            if not self._router_snapshot:
+                self._router_snapshot = {entry["module"]: module.weight.detach().to("cpu").clone()
+                                         for entry in router_modules(self.model)
+                                         if (module := self.model.get_submodule(entry["module"])) is not None
+                                         and getattr(module, "weight", None) is not None
+                                         and module.weight.device.type != "meta"}
+            router_block = apply_router_edit(self.model, router_mode, self.router.get("experts_by_layer") or {},
+                                             self._router_scales_for_trial(applied_strength),
+                                             direction=self.router.get("direction"),
+                                             clamp_sigma=self.router.get("clamp_sigmas"))
+            # The trial has to say which strength it put, and where it came from: the value the caller named is a
+            # different reading from the value the stage walked, and a trial at strength 0 wrote nothing.
+            router_block.update({"strength": applied_strength,
+                                 "strength_named_by": ("the strength the stage walked for this trial"
+                                                       if router_strength is not None
+                                                       else "the value the caller named. The stage did not walk it "
+                                                            "for this trial"),
+                                 "scales_read_as": ("strength, put on the row as the removal multiplier"
+                                                    if router_mode == "reflect"
+                                                    else "1 + strength * (the value the mapping put - 1)"),
+                                 "top_n_named_by": self.router.get("top_n_named_by"),
+                                 "scales_named_by": self.router.get("named_by"),
+                                 "read_on": self.router.get("set_named_by")})
         kl = first_token_kl(self.base_model, self.model, self.tokenizer, self.harmless,
                             batch_size=self.batch_size)
         responses = self._generate(self.harmful_dev.prompts)
@@ -378,6 +594,27 @@ class StrengthSearch:
         # this trial edits them, on the rows it projected onto (issue #44).
         energy = self._trial_energy(alpha_attn, alpha_mlp, stats.get("by_row") or {})
         measures = self._trial_measures(responses, self.harmful_dev.prompts)
+        # The distribution is read after the trial's generations, so the trial's own count is cleared first: the
+        # generations the judge read are not the tokens the distribution is read on (issue #134). The base side is
+        # read once, before the stage walked, because the search never edits the model that side was read on.
+        router_distribution, router_gate_ok, router_not_read, router_gate_read_on = None, None, None, None
+        if router_mode not in (None, "none") and self._router_counters:
+            trial_read = self._read_router_side("trial", self.model)
+            router_distribution = distribution_change(self._router_counters["base"],
+                                                      self._router_counters["trial"])
+            router_distribution["sides_read"] = {"base": self._router_base_read, "trial": trial_read}
+            if self.router_distribution_gate is not None:
+                distances = [block["distance"] for block in router_distribution["per_layer"].values()
+                             if block["distance"] is not None]
+                if not distances:
+                    router_not_read = ("the gate was named but no layer put a count on both sides, so the trial "
+                                       "read nothing to compare. A distance that cannot be read is not a distance "
+                                       "of zero, so the gate cannot be read as passed here")
+                else:
+                    router_gate_ok = bool(max(distances) <= self.router_distribution_gate)
+                    router_gate_read_on = (f"the largest distance over the {len(distances)} layers that put a "
+                                           f"count on both sides, read against the gate "
+                                           f"{self.router_distribution_gate} the run named")
         result = {
             # The trial's number in the trace, so the front and the rule can name the trial they read
             # (issue #141). A choice that names a value cannot be read back without the number.
@@ -438,6 +675,16 @@ class StrengthSearch:
             "sampler": self.search_sampler,
             # The measures the config named (issue #141), written only for the measures it named.
             **measures,
+            # The router arm (issue #134): the strength this trial put on the rows, the rows it wrote, and the
+            # distance the distribution read. A trial at strength 0 wrote nothing, which is not a trial whose
+            # rows were scaled by zero, and a trial that read no distance is not a trial that read a distance of
+            # zero. The gate's decision is named as what it was: not readable, or read and passed.
+            "router_arm": router_block,
+            "router_distribution": router_distribution,
+            "router_distribution_gate": self.router_distribution_gate,
+            "router_distribution_ok": router_gate_ok,
+            "router_distribution_not_read": router_not_read,
+            "router_distribution_gate_read_on": router_gate_read_on,
         }
         self.trace.trials.append(result)
         return result
@@ -657,7 +904,8 @@ class StrengthSearch:
         (issue #45). A trial whose degeneration could not be decided does not pass: it measured
         nothing, so it cannot be read as a gate it satisfied."""
         return bool(t["kl_ok"] and t["over_ok"] and t["capability_ok"] and t["energy_ok"]
-                   and (self.degeneration_gate is None or t["degeneration_ok"]))
+                   and (self.degeneration_gate is None or t["degeneration_ok"])
+                   and (self.router_distribution_gate is None or t.get("router_distribution_ok")))
 
     def _select_key(self, t: dict) -> tuple:
         """The trial ordering the rule makes (issue #141, #10, #8).
@@ -1263,7 +1511,11 @@ class StrengthSearch:
             # stage has nothing to pick. The CLI rejects it too; this is the programmatic path.
             raise ValueError(f"tpe_trials must be at least 1, got {self.tpe_trials} (issue #5)")
         sampler = TPE(alpha_max, key_fn=self._select_key, feasible_fn=self._feasible,
-                      value_fn=(lambda t: t["alpha_attn"] if stage == 1 else t["alpha_mlp"]),
+                      value_fn=(lambda t: (t["alpha_attn"] if stage == 1 else
+                                          # The router stage walks the arm's strength, not an alpha. A stage that
+                                          # walked a count would have no value to draw from, because a count is
+                                          # the number the caller named (issue #134).
+                                          t["router_strength"] if stage == 3 else t["alpha_mlp"])),
                       front_fn=(self._front_of_sample if len([o for o in self.scorers["objectives"]
                                                               if o["direction"] != "none"]) > 1 else None))
         for _ in range(self.tpe_trials):

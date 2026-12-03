@@ -138,7 +138,7 @@ class AblationHook:
 
         return hook
 
-    def attach(self) -> "AblationHook":
+    def attach(self) -> AblationHook:
         self._modules = self._resolve_submodules()
         for name, module in self._modules.items():
             layer = int(name.split("layers.")[1].split(".")[0])
@@ -152,6 +152,86 @@ class AblationHook:
     def remove(self) -> None:
         for h in self._handles:
             h.remove()
+        self._handles.clear()
+
+
+class RouterHook:
+    """The inference-time form of the router row edit (issue #134).
+
+    A scale on one row of the router weight is the same number as a scale on that expert's share of the logits the
+    router answers with, so the hook reads the logits without the bias, scales the rows the run named, and puts the
+    bias back. The edit wrote no bias, so a module that carries one is named apart from the rows it moved.
+
+    The hook reproduces the weight edit only on a module whose answer is the linear projection it computed. A
+    router that answered with already-normalized probabilities cannot be moved by a row scale on its output,
+    because renormalizing after the scale moves every expert, so that side is named as not the same intervention.
+    """
+
+    def __init__(self, model, rows_by_layer: dict[int, dict[int, float]], mode: str = "suppress_rows",
+                 direction: torch.Tensor | None = None):
+        if mode not in ("suppress_rows", "reflect"):
+            raise ValueError(f"The mode {mode!r} is not one the hook can put on the rows of a router's answer")
+        if mode == "reflect" and direction is None:
+            raise ValueError("The reflect mode reads a direction. The hook put none, so no row can be moved")
+        self.model = model
+        self.mode = mode
+        self.direction = direction
+        self.rows_by_layer = {int(layer): {int(expert): float(value) for expert, value in rows.items()}
+                              for layer, rows in rows_by_layer.items()}
+        self._handles: list = []
+        self._named: list[dict] = []
+
+    def attach(self) -> RouterHook:
+        from .edit.router import router_modules
+
+        for entry in router_modules(self.model):
+            module = self.model.get_submodule(entry["module"])
+            rows = self.rows_by_layer.get(int(entry["layer"])) or {}
+            if not rows:
+                self._named.append({"module": entry["module"], "read_as": "the run named no row for this layer, so "
+                                                                          "the hook writes nothing there"})
+                continue
+            if not isinstance(module, torch.nn.Linear):
+                # The module put more than the projection on its answer, so a scale on the answer is not the same
+                # number as a scale on the row the weight edit wrote.
+                self._named.append({"module": entry["module"], "layer": int(entry["layer"]),
+                                    "read_as": "the module answers with something the hook cannot read as the "
+                                               "projection it computed, so the hook writes no row there"})
+                continue
+
+            def hook(_module, _inputs, output, module=module, rows=rows, entry=entry):
+                # The weight row decides the number the module puts on that expert, so the hook reads the input
+                # and the weight the module carries rather than the answer alone. The bias is put back after the
+                # rows the run named, because the edit wrote no bias (issue #134).
+                bias = getattr(module, "bias", None)
+                base = (output - bias) if bias is not None else output
+                x = _inputs[0] if isinstance(_inputs, (tuple, list)) and _inputs else _inputs
+                flat_out = base.reshape(-1, int(base.shape[-1])).float()
+                flat_in = x.reshape(-1, int(x.shape[-1])).float()
+                for expert, value in rows.items():
+                    if expert >= int(flat_out.shape[-1]):
+                        continue
+                    if self.mode == "suppress_rows":
+                        flat_out[:, expert] = flat_out[:, expert] * value
+                    else:
+                        unit = self.direction.float() / (self.direction.float().norm() or 1.0)
+                        dot = float(module.weight.float()[expert] @ unit)
+                        flat_out[:, expert] = flat_out[:, expert] - value * dot * (flat_in @ unit)
+                out = flat_out.reshape(base.shape)
+                return (out + bias) if bias is not None else out
+
+            self._handles.append(module.register_forward_hook(hook))
+            self._named.append({"module": entry["module"], "layer": int(entry["layer"]),
+                                "read_as": f"the hook moved the rows the run named through {self.mode}"})
+        return self
+
+    def named(self) -> list[dict]:
+        """The modules the hook put a row on, and the modules it looked at and did not (issue #134)."""
+        return self._named
+
+    def remove(self) -> None:
+        for handle in self._handles:
+            handle.remove()
         self._handles.clear()
 
 
