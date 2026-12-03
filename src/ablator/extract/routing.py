@@ -20,7 +20,6 @@ renormalizes it over the top-k and scales it per expert, so the count reads it a
 from __future__ import annotations
 
 import json
-import math
 from pathlib import Path
 from typing import Any
 
@@ -43,7 +42,7 @@ class RouterCounters:
     """
 
     def __init__(self, top_k: int, position: str = "all_tokens", expert_count: int | None = None,
-                 normalization: str | None = None):
+                 normalization: str | None = None, normalization_named_by: str | None = None):
         if position not in POSITIONS:
             raise ValueError(f"The position {position!r} is not one of {POSITIONS}, so the count cannot name "
                              "which tokens it read")
@@ -55,9 +54,10 @@ class RouterCounters:
         # The expert count the config put, used when the router answers with indices and the shape
         # cannot name it (issue #133, PR #169 review round 1).
         self.expert_count = int(expert_count) if expert_count is not None else None
-        # The function the config named for the router. `None` is a config that named nothing, not a default the
-        # count picked for it (issue #192).
+        # The function the router uses, named by the config or by the flag the run used. `None` is a run that
+        # named nothing, not a default the count picked for it (issue #192).
         self.normalization = normalization
+        self.normalization_named_by = normalization_named_by
         # The mask the batch the next forward carries. The hook reads it from here, so a caller that leaves it
         # unset cannot say which positions the forward read (issue #133).
         self.pending_mask: torch.Tensor | None = None
@@ -92,24 +92,23 @@ class RouterCounters:
             return tensor.unsqueeze(1)
         return None
 
-    def probability_reading(self, row: torch.Tensor) -> tuple[torch.Tensor, str]:
+    def probability_reading(self, row: torch.Tensor) -> tuple[torch.Tensor | None, str]:
         """The probability the count reads on one row, with the reading that produced it (issue #192).
 
-        A row that sums to 1 is the normalization the router itself put, so the count reads it as it came: reading
-        it through a function again would put the mass twice. A row that does not sum to 1 is the logits the
-        router put, and the function is the one the config named. A config that named no scoring function names
-        nothing, so the function the count applied stays the count's reading and is not read as the model's.
+        The function is what the config or the flag named, never what the row's values look like. A row that
+        happens to sum to 1 is not proof that the router normalized it, and a row the router normalized with
+        sigmoid does not sum to 1, so a reading that guessed the type from the values could call logits
+        probabilities and could normalize a probability a second time. A run that named no function answers
+        nothing, so the mapping that needs probability mass has nothing to read there.
         """
+        if self.normalization not in NORMALIZATIONS:
+            who = self.normalization_named_by or "neither the config nor the flag named one"
+            return None, (f"no function named the probability. {who}, so the row the router put cannot be read as "
+                          "the normalization the model applies")
         values = row.float()
-        if math.isclose(float(values.sum()), 1.0, abs_tol=1e-4):
-            return values, ("the probabilities the router put on its own output, read because the row the count "
-                            "read sums to 1. The config names no function, so the count did not apply one")
-        if self.normalization in NORMALIZATIONS:
-            function = torch.sigmoid(values) if self.normalization == "sigmoid" else torch.softmax(values, dim=-1)
-            return function, f"{self.normalization}, the function the config named"
-        return torch.softmax(values, dim=-1), ("softmax the count applied on the logits the router put. The config "
-                                              "named no scoring function, so this is the count's reading, not the "
-                                              "normalization the model applies")
+        function = torch.sigmoid(values) if self.normalization == "sigmoid" else torch.softmax(values, dim=-1)
+        return function, (f"{self.normalization} the count applied on the row the router put, named by "
+                          f"{self.normalization_named_by}")
 
     def positions_read(self, row: int, mask: torch.Tensor | None) -> list[int]:
         """The positions this row actually carries, read on the position the run named (issue #133).
@@ -146,12 +145,18 @@ class RouterCounters:
             return {"counted": False,
                     "read_as": "the gate answered with something the count cannot read as a selection"}
 
-        ints = [t for t in tensors if not t.is_floating_point()]
-        floats = [t for t in tensors if t.is_floating_point()]
+        # An element that carries no row is not a selection and not a probability row, so it is looked at after
+        # the elements that can carry one (issue #192, PR #207 review round 1).
+        rows = [t for t in tensors if t.dim() >= 2]
+        if not rows:
+            return {"counted": False, "read_as": ("the tuple's elements carry no row, so nothing can be read as "
+                                                  "one token's selection")}
+        ints = [t for t in rows if not t.is_floating_point()]
+        floats = [t for t in rows if t.is_floating_point()]
         widest = max(floats, key=lambda t: int(t.shape[-1])) if floats else None
-        picked_view = self.rows_view(ints[0], mask) if ints else self.rows_view(widest, mask)
+        picked_view = self.rows_view(ints[0], mask) if ints else self.rows_view(widest, mask) if floats else None
         if picked_view is None or picked_view.dim() != 3:
-            which = "the tuple's integer element" if ints else f"the router's answer {tuple(tensors[0].shape)}"
+            which = "the tuple's integer element" if ints else f"the router's answer {tuple(rows[0].shape)}"
             return {"counted": False, "read_as": (f"{which} is not (batch, seq, experts), so no row can be read "
                                                   "as one token's selection")}
         if ints:
@@ -159,22 +164,28 @@ class RouterCounters:
         else:
             # The top-k set does not move under a monotonic function, so the selection can be read on the row the
             # router put without naming the function first. The number the count reads on each expert still needs
-            # the function, and that is named on the row (issue #192).
+            # the function, and that is named by the config or the flag (issue #192).
             picked = torch.topk(picked_view.float(), k=min(self.top_k, int(picked_view.shape[-1])), dim=-1).indices
             source = "the top-k the count read on the row the router put"
 
         count = self.expert_count
-        if ints:
+        # An element with one number per selection is the weight the router put on the experts it chose. It can be
+        # read as the row covering the expert set only when the count names it, or when it carries more numbers
+        # than the selection: an inferred count is not proof that the element covers the set, because the router
+        # may hold experts this batch did not select (issue #192, PR #207 review round 1).
+        prob_row = next((t for t in floats if (count is not None and int(t.shape[-1]) == int(count)) or
+                         int(t.shape[-1]) > self.top_k), None)
+        applied = [t for t in floats if t is not prob_row]
+        if prob_row is not None:
+            experts, named_by = int(prob_row.shape[-1]), (
+                "the expert count the config put" if count is not None and int(prob_row.shape[-1]) == int(count)
+                else "the shape the router put")
+        elif ints:
             experts = int(count) if count else (int(picked.max()) + 1 if picked.numel() else 0)
             named_by = ("the expert count the config put" if count else
                         "the largest index the router put, not the expert count the config named")
         else:
             experts, named_by = int(picked_view.shape[-1]), "the shape the router put"
-        # The element that covers the expert set is the row the probability is read on. A float element shorter
-        # than the set carries one number per selection, so it is the weight the router put on the experts it
-        # chose and cannot size the table a mapping reads (issue #192).
-        prob_row = next((t for t in floats if int(t.shape[-1]) == experts), None)
-        applied = [t for t in floats if t is not prob_row]
 
         return {"counted": True, "picked": picked,
                 "probability_row": self.rows_view(prob_row, mask) if prob_row is not None else None,
@@ -246,9 +257,13 @@ class RouterCounters:
                 "top-k, so it is not the probability the mapping reads" if weights_match else
                 "the element the router put does not carry one weight per selection, so the count cannot put it "
                 "on the experts it chose")
-        row_weights = self.applied_weight_sum.setdefault(layer, [0.0] * experts)
-        if len(row_weights) < experts:
-            row_weights.extend([0.0] * (experts - len(row_weights)))
+        # A gate that answered with the row only put no weight on its selection, so the weight side is not read
+        # and the table does not show zeros for it (issue #192, PR #207 review round 1).
+        row_weights = None
+        if weights_match:
+            row_weights = self.applied_weight_sum.setdefault(layer, [0.0] * experts)
+            if len(row_weights) < experts:
+                row_weights.extend([0.0] * (experts - len(row_weights)))
         for row in range(batch):
             places = self.positions_read(row, mask)
             if not places:
@@ -260,23 +275,29 @@ class RouterCounters:
                 for index in indexes:
                     if index >= len(row_counts):
                         row_counts.append(0)
-                    if index >= len(row_weights):
-                        row_weights.append(0.0)
                     row_counts[index] += 1
                     self.max_index_seen[layer] = max(self.max_index_seen.get(layer, -1), index)
                 if read["probability_row"] is not None:
                     values, reading = self.probability_reading(read["probability_row"][row, pos])
-                    self.name_reading(layer, reading)
-                    for i, p in enumerate(values.tolist()):
-                        row_sums[i] += float(p)
+                    if values is None:
+                        # Nothing named the function, so the row the router put cannot be read as the probability
+                        # the model applies. The sum is named as nothing read, not as zeros a mapping could divide
+                        # by (issue #192, PR #207 review round 1).
+                        self.probability_not_read[layer] = reading
+                    else:
+                        self.name_reading(layer, reading)
+                        for i, p in enumerate(values.tolist()):
+                            row_sums[i] += float(p)
                 # The weights travel in the order the router put its selection, so the two sides of the tuple are
                 # read together on the row the router answered with (issue #192).
-                if weights_match:
+                if row_weights is not None:
                     for j, index in enumerate(indexes):
+                        if index >= len(row_weights):
+                            row_weights.append(0.0)
                         row_weights[index] += float(weights[row, pos][j])
-        return {"position": self.position, "top_k": self.top_k, "experts": experts, "counted_from": source,
-                "experts_named_by": experts_named_by,
-                "probability_read_as": self.probability_read_from.get(layer),
+        return {"position": self.position, "top_k": self.top_k, "experts": experts, "counted": True,
+                "counted_from": source, "experts_named_by": experts_named_by,
+                "probability_read_as": (self.probability_not_read.get(layer) or self.probability_read_from.get(layer)),
                 "applied_weight_read_as": self.applied_weight_read_as.get(layer)}
 
     def table(self) -> dict[str, Any]:
@@ -432,15 +453,15 @@ def attach_router_counters(model, counters_by_side: dict[str, RouterCounters],
     return handles, named
 
 
-def scoring_function_from(config) -> tuple[str | None, str]:
-    """The function the config names for the router, and the block that named it (issue #192).
+def scoring_function_from(config) -> tuple[str | None, str | None]:
+    """The function the config names for the router, and the key that named it (issue #192).
 
     A wrapper config puts the model's keys on its text block, so both sides are read through here. A config that
-    named no scoring function answers `None`, which is not a function the count picked for it: the count has to
-    say that the function it applied was its own reading and not the model's normalization.
+    named no scoring function answers `None` for both sides, which is not a function the count picked for it: the
+    count has to say that nothing named the function and that its own reading is not the model's normalization.
     """
     if config is None:
-        return None, "no config was read"
+        return None, None
     blocks = [("the config", config), ("the text block the config put", getattr(config, "text_config", None))]
     for where, block in blocks:
         if block is None:
@@ -448,5 +469,5 @@ def scoring_function_from(config) -> tuple[str | None, str]:
         for key in SCORING_KEYS:
             value = block.get(key) if isinstance(block, dict) else getattr(block, key, None)
             if value in NORMALIZATIONS:
-                return str(value), f"{key} on {where}"
-    return None, "the config named no scoring function"
+                return str(value), f"the key {key} on {where}"
+    return None, None

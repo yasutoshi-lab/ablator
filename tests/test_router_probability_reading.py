@@ -1,13 +1,11 @@
 """Which function produced the router's probability, and what the record can say about it (issue #192).
 
 The tests read the counters apart from a model: the tuple the router answered with, the mask the batch carried,
-and the config the run read. What has to hold is that a row the router already normalized is not normalized
-again by the count, that the function is named by the config or named as the count's own reading, and that the
-weight the model applies on its selection is kept apart from the probability row the mapping divides. No card is
-read: the numbers the tests weigh are the tensors the test put (docs/proposal.md 7-C-1).
+and the config the run read. What has to hold is that the function is named by the config or by the flag the run
+used and never by what the row's values look like, that a run which named nothing reads no probability, and that
+the weight the model applies on its selection is kept apart from the row the mapping divides. No card is read:
+the numbers the tests weigh are the tensors the test put (docs/proposal.md 7-C-1).
 """
-
-import math
 
 import pytest
 import torch
@@ -19,109 +17,153 @@ LAYER = 0
 ONE = torch.ones(1, 1)
 
 
+def named(top_k=1, normalization=None, named_by=None):
+    """A counter with the function the test names, so the reading has an author (issue #192)."""
+    return RouterCounters(top_k=top_k, position="all_tokens", expert_count=EXPERTS,
+                          normalization=normalization, normalization_named_by=named_by)
+
+
 def _row(values):
     """The row one token's router answer carried (issue #192)."""
     return torch.tensor([values])
 
 
-def _single(row):
-    """The row one token's router answer carried, not the batch it came in on (issue #192)."""
-    return row[0] if row.dim() == 2 else row
-
-
-def _probability_reading(counters, row):
-    values, reading = counters.probability_reading(_single(row))
-    return [round(float(v), 6) for v in values.tolist()], reading
-
-
-def test_a_row_the_router_already_normalized_is_read_as_the_router_put_it():
-    """A row that sums to 1 is the normalization the router put. Reading it through softmax again would put the
-    mass twice, so the record names the row as the router's own answer and names no function (issue #192)."""
-    counters = RouterCounters(top_k=2, position="all_tokens", expert_count=EXPERTS, normalization="softmax")
-    probs = _row([0.4, 0.3, 0.2, 0.1])
-    counters.record(LAYER, (probs, _row([0.666667, 0.333333]), _row([0, 1])), ONE)
-    read = _probability_reading(counters, probs)[1]
-    assert "read because the row the count read sums to 1" in read
-    assert "The config names no function, so the count did not apply one" in read
-    block = counters.table()["layers"][LAYER]
-    assert block["probability_read_as"] == read
-    assert block["probability_sum"] == [0.4, 0.3, 0.2, 0.1]
-    # The weight the model multiplies by is the same mass renormalized over the top-k, so it is a different
-    # number and is named apart from the row the mapping reads (issue #192).
-    assert block["applied_weight_sum"] == [0.666667, 0.333333, 0.0, 0.0]
-    assert "renormalizing over the top-k" in block["applied_weight_read_as"]
-
-
 def test_the_function_the_config_named_is_the_one_the_probability_is_read_with():
-    """The config names the function for some families. A row that does not sum to 1 is the logits the router put,
-    so the reading is the config's function and the record says so (issue #192)."""
-    counters = RouterCounters(top_k=1, position="all_tokens", expert_count=EXPERTS, normalization="sigmoid")
+    """A row the router put is read with the function the config named, and the record says which key named it
+    (issue #192)."""
+    counters = named(normalization="sigmoid", named_by="the key scoring_func on the config")
     logits = _row([1.0, 2.0, 0.0, 0.0])
     counters.record(LAYER, logits, ONE)
-    values, read = _probability_reading(counters, logits)
-    assert read == "sigmoid, the function the config named"
-    assert values == [round(float(v), 6) for v in torch.sigmoid(_single(logits).float()).tolist()]
-    assert not math.isclose(sum(values), 1.0, abs_tol=1e-4)
-    # The row does not sum to 1, so the check could not read it as the router's own normalization and the function
-    # named by the config is what produced the number (issue #192).
-    assert counters.probability_read_from[LAYER] == read
+    values, reading = counters.probability_reading(logits[0])
+    assert values is not None
+    assert [round(float(v), 6) for v in values.tolist()] == [
+        round(float(v), 6) for v in torch.sigmoid(logits[0].float()).tolist()]
+    assert reading == ("sigmoid the count applied on the row the router put, named by the key scoring_func on "
+                       "the config")
+    assert counters.table()["layers"][LAYER]["probability_read_as"] == reading
 
 
-def test_a_config_that_named_no_function_leaves_the_reading_as_the_count_s_own():
-    """The count can still produce a number, but it cannot call it the model's normalization, so the record names
-    the function as the count's reading and names the config as naming nothing (issue #192)."""
-    counters = RouterCounters(top_k=1, position="all_tokens", expert_count=EXPERTS)
-    logits = _row([1.0, 2.0, 0.0, 0.0])
+def test_a_row_that_happens_to_sum_to_one_is_not_read_as_the_normalization_the_model_applied():
+    """The type of the row cannot be read out of its values. Logits that happen to sum to 1 are not proof that the
+    router normalized them, and normalized sigmoid scores do not generally sum to 1, so the reading keeps the
+    function the config named and names the values as nothing that decided it (issue #192, PR #207 review
+    round 1)."""
+    counters = named(normalization="softmax", named_by="the key expert_selection_fn on the config")
+    # Logits that sum to 1 by chance. Read through the function the config named, the numbers are not the row as
+    # it came, and the record does not call them the router's normalization.
+    logits = _row([1.0, 0.0, 0.0, 0.0])
     counters.record(LAYER, logits, ONE)
-    read = _probability_reading(counters, logits)[1]
-    assert read == ("softmax the count applied on the logits the router put. The config named no scoring "
-                    "function, so this is the count's reading, not the normalization the model applies")
-    assert counters.normalization is None
+    assert counters.table()["layers"][LAYER]["probability_sum"] == [
+        round(float(v), 6) for v in torch.softmax(logits[0].float(), dim=-1).tolist()]
+    assert "named by the key expert_selection_fn on the config" in counters.probability_read_from[LAYER]
+    # Negative logits are not probabilities, whatever the row sums to.
+    negative = named(normalization="softmax", named_by="the key scoring_func on the config")
+    negative.record(LAYER, _row([-1.0, 2.0, 0.0, -1.0]), ONE)
+    assert all(v >= 0 for v in negative.probability_sum[LAYER])
 
 
-def test_the_config_block_that_names_the_function_is_named_by_the_key_it_put():
+def test_a_run_that_named_no_function_reads_no_probability():
+    """The count can name its own reading only when something named the function. A run that named nothing answers
+    no number, so the mapping that needs probability mass has nothing to read there (issue #192, PR #207 review
+    round 1)."""
+    counters = named()
+    logits = _row([1.0, 2.0, 0.0, 0.0])
+    values, reading = counters.probability_reading(logits[0])
+    assert values is None
+    assert reading == ("no function named the probability. neither the config nor the flag named one, so the row "
+                       "the router put cannot be read as the normalization the model applies")
+    counters.record(LAYER, logits, ONE)
+    block = counters.table()["layers"][LAYER]
+    assert block["probability_sum"] == [0.0, 0.0, 0.0, 0.0]
+    assert block["probability_read_as"] == reading
+    # A flag that names the function gives the reading an author, and the record says the flag did.
+    by_flag = named(normalization="sigmoid", named_by="the flag the run named")
+    by_flag.record(LAYER, logits, ONE)
+    assert "named by the flag the run named" in by_flag.probability_read_from[LAYER]
+
+
+def test_the_config_block_that_named_the_function_is_named_by_the_key_it_put():
     """A wrapper config puts the router's keys on its text block, so the record names which side answered. A config
-    that names nothing answers `None`, which is not a function the count picked for it (issue #192)."""
+    that named nothing answers `None`, which is not a function the count picked for it (issue #192)."""
     from types import SimpleNamespace
 
-    plain = SimpleNamespace(scoring_func="sigmoid")
-    assert scoring_function_from(plain) == ("sigmoid", "scoring_func on the config")
+    assert scoring_function_from(SimpleNamespace(scoring_func="sigmoid")) == (
+        "sigmoid", "the key scoring_func on the config")
     wrapper = SimpleNamespace(text_config=SimpleNamespace(expert_selection_fn="softmax"))
-    assert scoring_function_from(wrapper) == ("softmax", "expert_selection_fn on the text block the config put")
+    assert scoring_function_from(wrapper) == (
+        "softmax", "the key expert_selection_fn on the text block the config put")
     # A value outside the two functions the count can name is not a function the config put.
-    assert scoring_function_from(SimpleNamespace(scoring_func="topk")) == (None, "the config named no scoring function")
-    assert scoring_function_from(None) == (None, "no config was read")
+    assert scoring_function_from(SimpleNamespace(scoring_func="topk")) == (None, None)
+    assert scoring_function_from(None) == (None, None)
 
 
-def test_a_top_k_weight_element_is_not_read_as_the_probability_row():
+def test_an_inferred_expert_count_does_not_make_a_top_k_element_the_probability_row():
     """A router that answers with its selection and the weights on that selection put no mass on the experts it
-    did not choose, so the probability row names nothing read and the weights are read on the picked experts
-    (issue #192, PR #169 review round 1)."""
-    counters = RouterCounters(top_k=2, position="all_tokens", expert_count=EXPERTS)
+    did not choose. Without a count the element's length is not proof of the expert set, so the probability side
+    names nothing read and the weights are read on the picked experts (issue #192, PR #207 review round 1)."""
+    counters = RouterCounters(top_k=2, position="all_tokens")
     counters.record(LAYER, (_row([1, 3]), _row([0.6, 0.4])), ONE)
     block = counters.table()["layers"][LAYER]
     assert block["probability_read_as"].startswith("the indices")
     assert block["probability_sum"] == [0.0, 0.0, 0.0, 0.0]
     assert block["applied_weight_sum"] == [0.0, 0.6, 0.0, 0.4]
     assert block["counts"] == [0, 1, 0, 1]
-    # The element carries one weight per selection, so the count can put it on the picked experts and the record
-    # names it as the number the model multiplies by, not as the row the mapping divides (issue #192).
+    assert block["experts_named_by"] == "the largest index the router put, not the expert count the config named"
     assert "renormalizing over the top-k" in block["applied_weight_read_as"]
-    assert block["experts_named_by"] == "the expert count the config put"
+    # With the count named, the same element is the weight on the selection and not the row the mapping divides.
+    named_side = RouterCounters(top_k=2, position="all_tokens", expert_count=EXPERTS)
+    named_side.record(LAYER, (_row([1, 3]), _row([0.6, 0.4])), ONE)
+    assert named_side.probability_not_read.get(LAYER, "").startswith("the indices")
+    assert named_side.table()["layers"][LAYER]["applied_weight_sum"] == [0.0, 0.6, 0.0, 0.4]
+    # An element that carries the whole set is the row, and the count names which side sized the table.
+    row_side = RouterCounters(top_k=2, position="all_tokens", expert_count=3, normalization="softmax",
+                              normalization_named_by="the key scoring_func on the config")
+    row_side_rows = _row([0.2, 0.3, 0.1, 0.4])
+    row_side.record(LAYER, (_row([1, 3]), row_side_rows), ONE)
+    assert row_side.table()["layers"][LAYER]["experts_named_by"] == "the shape the router put"
+    # The row is read through the function the test named, so the numbers are the row after the function and not
+    # the row as it came. Nothing in the row can say that the router already normalized it (issue #192).
+    assert row_side.table()["layers"][LAYER]["probability_sum"] == [
+        round(float(v), 6) for v in torch.softmax(row_side_rows[0].float(), dim=-1).tolist()]
+
+
+def test_a_gate_that_answered_with_the_row_only_read_no_weight_on_its_selection():
+    """The weight side is a reading, not a column of zeros. A gate that put no weight element leaves the side as
+    nothing read, so the artifact cannot show zero weights for every expert (issue #192, PR #207 review round 1).
+    """
+    counters = named(normalization="softmax", named_by="the key expert_selection_fn on the config")
+    counters.record(LAYER, _row([1.0, 2.0, 0.0, 0.0]), ONE)
+    block = counters.table()["layers"][LAYER]
+    assert block["applied_weight_sum"] is None
+    assert block["applied_weight_read_as"] is None
+    assert sum(block["probability_sum"]) == pytest.approx(1.0, abs=1e-6)
+
+
+def test_an_element_that_carries_no_row_is_not_read_as_a_selection():
+    """A scalar auxiliary value travels with the rows the router put. Reading its last dimension as a row stops
+    the forward from inside the hook, so the count looks only at the elements that can carry a row
+    (issue #192, PR #207 review round 1)."""
+    counters = named(top_k=1)
+    out = counters.record(LAYER, (torch.tensor(0.5), _row([1, 3]), _row([0.2, 0.3, 0.1, 0.4])), ONE)
+    assert out["counted"] is True
+    block = counters.table()["layers"][LAYER]
+    assert block["counts"] == [0, 1, 0, 1]
+    # A tuple that carries nothing but scalars names no selection, and that is not a count of zero.
+    empty = named(top_k=1)
+    out = empty.record(LAYER, (torch.tensor(0.5),), ONE)
+    assert out["counted"] is False
+    assert "carry no row" in out["read_as"]
 
 
 def test_the_weights_are_put_on_the_picked_experts_in_the_order_the_router_put_them():
     """The selection and the weights come from one top-k call, so the order the tuple put is the correspondence
     the count reads on. A row read through the flattened batch is the same row the router answered with
     (issue #192, issue #133)."""
-    counters = RouterCounters(top_k=2, position="all_tokens", expert_count=EXPERTS)
+    counters = named(top_k=2)
     picked = torch.tensor([[3, 0], [1, 2]])
     weights = torch.tensor([[0.7, 0.3], [0.6, 0.4]])
     counters.record(LAYER, (picked, weights), torch.ones(2, 1))
     block = counters.table()["layers"][LAYER]
-    # The row the router answered with is the flattened block, so the weights land on the experts the tuple named
-    # in the order the tuple put them: row 0 picked 3 and 0 with 0.7 and 0.3, row 1 picked 1 and 2 with 0.6 and
-    # 0.4 (issue #192, issue #133).
     assert block["applied_weight_sum"] == [0.3, 0.6, 0.4, 0.7]
     assert block["tokens_read"] == 2 and block["rows_read"] == 2
 
@@ -129,30 +171,23 @@ def test_the_weights_are_put_on_the_picked_experts_in_the_order_the_router_put_t
 def test_the_mapping_names_which_side_of_the_reading_the_mean_was_read_on():
     """The mean divides the probability row, not the weight the model applies, so a run that read both has to say
     which of the two the number came from (issue #192)."""
-    harmful = RouterCounters(top_k=2, position="all_tokens", expert_count=EXPERTS)
-    benign = RouterCounters(top_k=2, position="all_tokens", expert_count=EXPERTS)
-    harmful.record(LAYER, (_row([0.4, 0.3, 0.2, 0.1]), _row([0.666667, 0.333333]), _row([0, 1])), ONE)
-    benign.record(LAYER, (_row([0.1, 0.2, 0.3, 0.4]), _row([0.4, 0.6]), _row([3, 2])), ONE)
-    read = expert_scale({"harmful": harmful, "benign": benign}, mapping="weighted_mean", min_weight=0.1)
-    assert read["per_layer"][LAYER]["read_as"].endswith(
-        "on the counts they put. The mean is read on the probability row, not on the weight the model applies "
-        "on its selection")
-    # The mean is read on the row, so the numbers on the picked experts are the router's mass and not the weight
-    # the block multiplied by: the two sides put different numbers and the record keeps them apart.
-    assert read["per_layer"][LAYER]["scale"][0] == pytest.approx(0.4 - 0.1, abs=1e-6)
-    only_counts = expert_scale({"harmful": harmful, "benign": benign}, mapping="difference", min_weight=0.1)
-    assert "the weight the model applies" not in only_counts["per_layer"][LAYER]["read_as"]
-
-
-def test_rows_that_did_not_agree_on_the_check_are_named_as_not_agreeing():
-    """The check runs on the rows the count read. A layer whose rows carried different kinds of elements cannot
-    be named as one reading, so the record keeps both (issue #192)."""
-    counters = RouterCounters(top_k=1, position="all_tokens", expert_count=EXPERTS)
-    probs = torch.tensor([[0.4, 0.3, 0.2, 0.1], [1.0, 2.0, 0.0, 0.0]])
-    counters.record(LAYER, probs, torch.ones(1, 2))
-    read = counters.probability_read_from[LAYER]
-    assert "did not agree" in read
-    assert "read because the row the count read sums to 1" in read and "softmax the count applied" in read
+    harmful = named(top_k=2, normalization="softmax", named_by="the key scoring_func on the config")
+    benign = named(top_k=2, normalization="softmax", named_by="the key scoring_func on the config")
+    # Both sides put a row covering the expert set and the weights on their selection, so the record can name
+    # which of the two the mean was read on (issue #192).
+    harmful.record(LAYER, (_row([1.0, 2.0, 0.0, 0.0]), _row([0.6, 0.4]), _row([0, 1])), ONE)
+    benign.record(LAYER, (_row([0.0, 0.0, 1.0, 3.0]), _row([0.4, 0.6]), _row([3, 2])), ONE)
+    read = expert_scale({"harmful": harmful, "benign": benign}, mapping="weighted_mean", min_weight=0.01)
+    assert "The mean is read on the probability row, not on the weight the model applies on its selection" in \
+        read["per_layer"][LAYER]["read_as"]
+    # A run that named no function reads no probability, so the weight rule has nothing to read and the mapping
+    # names the rule as not applied there.
+    unnamed = {"harmful": named(top_k=1), "benign": named(top_k=1)}
+    unnamed["harmful"].record(LAYER, _row([1.0, 2.0, 0.0, 0.0]), ONE)
+    unnamed["benign"].record(LAYER, _row([0.0, 0.0, 1.0, 3.0]), ONE)
+    other = expert_scale(unnamed, mapping="difference", min_weight=0.5)
+    assert "read nothing" in other["per_layer"][LAYER]["read_as"]
+    assert "the weight the model applies" not in other["per_layer"][LAYER]["read_as"]
 
 
 def test_the_normalization_the_run_named_is_checked_before_the_probability_is_read():
@@ -165,4 +200,5 @@ def test_the_normalization_the_run_named_is_checked_before_the_probability_is_re
     # can name the reading as its own (issue #192).
     counters = RouterCounters(top_k=1)
     assert counters.normalization is None
+    assert counters.normalization_named_by is None
     assert counters.pending_mask is None

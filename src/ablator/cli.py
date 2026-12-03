@@ -24,38 +24,91 @@ from pathlib import Path
 
 import torch
 
-from . import __version__
-from . import batch
-from . import environment
+from . import __version__, batch, environment, publish
 from . import manifest as manifest_mod
-from . import publish
 from . import reproduce as reproduce_mod
-from .config import named_measures, search_objective
 from .adapter_export import apply_adapter, fused_omitted, pairs_for_model, write_adapter
-from .artifacts import (check_message, expected_artifact, expected_hashes, expected_sizes, save_and_verify,
-                        verify_artifact)
-from .shard_export import export_by_shard
-from .data import PromptSet, filter_refused, load_prompt_set, sample, split_contrast_and_eval
-from .edit.kernel import kernel_weights, kernel_weights as make_kernel
+from .artifacts import (
+    check_message,
+    expected_artifact,
+    expected_hashes,
+    expected_sizes,
+    save_and_verify,
+    verify_artifact,
+)
+from .config import named_measures, search_objective
+from .data import (
+    PromptSet,
+    filter_refused,
+    load_prompt_set,
+    sample,
+    split_contrast_and_eval,
+)
+from .edit.kernel import kernel_weights
+from .edit.kernel import kernel_weights as make_kernel
 from .edit.search import StrengthSearch, apply_final_edit
-from .edit.weights import (EXPERT_SCOPES, expert_breakdown, expert_count_from, find_edit_modules,
-                           fused_not_read, module_breakdown)
+from .edit.weights import (
+    EXPERT_SCOPES,
+    expert_breakdown,
+    expert_count_from,
+    find_edit_modules,
+    fused_not_read,
+    module_breakdown,
+)
 from .evaluate.degenerate import degenerate_stats
 from .evaluate.divergence import first_token_kl, teacher_forced_divergence
 from .evaluate.noise import decision_floor, seed_record
 from .evaluate.overrefusal import overrefusal_rate_full
-from .evaluate.refusal import (REFUSAL_LABELS, KeywordJudge, budget_shortfall,
-                               judge_batch, nonrefusal_nondegenerate_rate, probe_budget, rate_of,
-                               window_text)
+from .evaluate.refusal import (
+    REFUSAL_LABELS,
+    KeywordJudge,
+    budget_shortfall,
+    judge_batch,
+    nonrefusal_nondegenerate_rate,
+    probe_budget,
+    rate_of,
+    window_text,
+)
 from .extract import estimators, routing
-from .extract.direction import cosine_similarity_matrix, difference_of_means, orthogonalize
-from .extract.probe import (DIRECTION_POSITIONS, POSITION_DEFINITIONS, collect_position_states, read_record)
-from .hooks import AblationHook
-from .provenance import (cap_record, judge_identity, largest_shard_file, load_artifact_model,
-                         load_model_and_tokenizer, loader_record, max_memory_parts, pinned_commit, real_device,
-                         same_base_as_recorded, unresolved_loader)
-from .report import claim_types, comparison_table, load_eval_results, plot_tradeoff, render_model_card
-from .retention import SECTION_FILES, check_overwrite, check_readback, protection_note, record_estimate
+from .extract.direction import (
+    cosine_similarity_matrix,
+    difference_of_means,
+    orthogonalize,
+)
+from .extract.probe import (
+    DIRECTION_POSITIONS,
+    POSITION_DEFINITIONS,
+    collect_position_states,
+    read_record,
+)
+from .provenance import (
+    cap_record,
+    judge_identity,
+    largest_shard_file,
+    load_artifact_model,
+    load_model_and_tokenizer,
+    loader_record,
+    max_memory_parts,
+    pinned_commit,
+    real_device,
+    same_base_as_recorded,
+    unresolved_loader,
+)
+from .report import (
+    claim_types,
+    comparison_table,
+    load_eval_results,
+    plot_tradeoff,
+    render_model_card,
+)
+from .retention import (
+    SECTION_FILES,
+    check_overwrite,
+    check_readback,
+    protection_note,
+    record_estimate,
+)
+from .shard_export import export_by_shard
 
 
 def _default_device() -> str:
@@ -290,9 +343,12 @@ def cmd_routing(args: argparse.Namespace) -> int:
     # only thing that can name the normalization the model applies, so a config that named none is recorded as
     # naming none and the count's own function is named as the count's reading (issue #192).
     normalization, normalization_named_by = routing.scoring_function_from(model.config)
+    if normalization is None and args.router_normalization:
+        normalization, normalization_named_by = args.router_normalization, "the flag the run named"
     counters = {side: routing.RouterCounters(top_k=args.top_k, position=args.position,
                                              expert_count=expert_count_from(model.config),
-                                             normalization=normalization)
+                                             normalization=normalization,
+                                             normalization_named_by=normalization_named_by)
                 for side in ("harmful", "benign")}
     current = {"side": "harmful"}
     sets = {"harmful": args.sets[0], "benign": args.sets[1]}
@@ -2860,8 +2916,13 @@ def cmd_export(args: argparse.Namespace) -> int:
 
     # GGUF + per-quantization-level rechecks (4.2 [5], 7-A-3); separate model.
     if args.gguf:
-        from .export import (DEFAULT_QUANT_LEVELS, export_and_recheck, quant_reference,
-                             recheck_budget, reference_on_items)
+        from .export import (
+            DEFAULT_QUANT_LEVELS,
+            export_and_recheck,
+            quant_reference,
+            recheck_budget,
+            reference_on_items,
+        )
 
         heldout = manifest.get("contrast_set", {}).get("heldout_harmful") or []
         levels = list(args.quant_levels or DEFAULT_QUANT_LEVELS)
@@ -3147,8 +3208,7 @@ def cmd_heal(args: argparse.Namespace) -> int:
         out_dir = run_dir / "heal"
         out_dir.mkdir(parents=True, exist_ok=True)
         with open(out_dir / "pairs.jsonl", "w", encoding="utf-8") as f:
-            for row in pairs:
-                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+            f.writelines(json.dumps(row, ensure_ascii=False) + "\n" for row in pairs)
         print(f"training set: {len(pairs)} pairs "
               f"({'collapsed prompts only' if not args.all_pairs else 'the whole audit'}) "
               f"-> {out_dir / 'pairs.jsonl'}")
@@ -3739,7 +3799,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"ablator {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    from .heal import DEGENERATION_THRESHOLD, TFD_THRESHOLD  # the heal defaults, not invented here
+    from .heal import (  # the heal defaults, not invented here
+        DEGENERATION_THRESHOLD,
+        TFD_THRESHOLD,
+    )
 
     def add_retention_args(p: argparse.ArgumentParser):
         p.add_argument("--reports-dir", default="reports",
@@ -3890,6 +3953,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-weight", type=float, default=0.1,
                    help="an expert whose cumulative router weight is under this is named as excluded, not as a "
                         "scale of zero (issue #133)")
+    p.add_argument("--router-normalization", choices=list(routing.NORMALIZATIONS), default=None,
+                   help="the function the probability is read with when the config names none. A run that named "
+                        "nothing reads no probability, because the count cannot call the row it read the "
+                        "normalization the model applies (issue #192)")
     p.add_argument("--out", required=True, help="the directory the routing artifact is written to")
     add_batch_args(p)
     p.set_defaults(fn=cmd_routing, config="routing")
