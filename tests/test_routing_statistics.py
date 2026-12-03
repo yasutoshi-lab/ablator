@@ -10,6 +10,7 @@ from typing import ClassVar
 
 import pytest
 import torch
+
 from ablator.extract.routing import RouterCounters, expert_scale, save_artifact
 
 EXPERTS = 4
@@ -27,9 +28,13 @@ def test_the_top_k_selection_is_counted_on_every_live_position():
     counters = RouterCounters(top_k=2, position="all_tokens")
     logits = torch.tensor([[[1.0, 0.0, 3.0, 2.0], [0.0, 5.0, 1.0, 0.0]]])
     read = counters.record(LAYER, logits, _mask(1, [2]))
-    # The count is read on the top-k over the logits the router put, and the expert count is named by the shape
-    # the router put, not by a config the test did not give (issue #133, PR #169 review round 1).
-    assert read["counted_from"].startswith("the logits the router put")
+    # The count is read on the top-k over the row the router put, and the expert count is named by the shape
+    # the router put, not by a config the test did not give (issue #133, PR #169 review round 1). The function that
+    # produced the probability is a separate reading, and the test named nothing, so the probability side names
+    # nothing read instead of guessing the function from the row's values (issue #192, PR #207 review round 1).
+    assert read["counted_from"] == "the top-k the count read on the row the router put"
+    assert read["probability_read_as"].startswith("no function named the probability")
+    assert "neither the config nor the flag" in read["probability_read_as"]
     assert read["experts_named_by"] == "the shape the router put"
     # pos0 picks experts 2 and 3, pos1 picks experts 2 and 1: the table counts the picks, not the
     # probabilities, so expert 0 is named as a count the router did not put there.
@@ -71,8 +76,12 @@ def test_the_mask_that_names_no_row_is_named_as_not_read():
 def test_an_expert_under_the_weight_the_run_named_is_excluded_not_scaled_to_zero():
     """The sample that side read cannot answer for the scale, so the record names the expert as excluded with the
     number that decided it (issue #133)."""
-    harmful = RouterCounters(top_k=1)
-    benign = RouterCounters(top_k=1)
+    # The test names the function the probability is read with, because a row's values cannot name it (issue
+    # #192, PR #207 review round 1).
+    harmful = RouterCounters(top_k=1, normalization="softmax",
+                             normalization_named_by="the key scoring_func on the config")
+    benign = RouterCounters(top_k=1, normalization="softmax",
+                            normalization_named_by="the key scoring_func on the config")
     # The probability mass is what the threshold reads, not the pick: an expert that was picked once but
     # carried a small share of the router's mass cannot answer for a scale.
     harmful.record(LAYER, torch.tensor([[[0.0, 2.0, 0.0, 0.0]]]))
@@ -136,8 +145,9 @@ def test_the_hook_counts_the_router_and_names_the_gate_it_did_not_count(tmp_path
     """A gate that names the shared side scales an expert, it does not choose one, so the hook cannot read its
     output as a selection. The test names both sides: the module it counted, and the module it looked at and did
     not attach to (issue #133, #135)."""
-    from ablator.extract.routing import attach_router_counters
     from torch import nn
+
+    from ablator.extract.routing import attach_router_counters
 
     model = nn.Module()
     model.layers = nn.ModuleList([nn.Module()])
@@ -330,9 +340,12 @@ def test_the_smoothed_ratio_is_read_per_expert_across_both_sides():
 
 def test_the_weighted_mean_is_read_on_the_tokens_not_on_the_selections():
     """Two counters that read the same probabilities on the same tokens put different numbers of selections when
-    top_k differs, so a mean divided by the selections moves with k alone (issue #133, PR #169 review round 1)."""
-    k1 = RouterCounters(top_k=1)
-    k3 = RouterCounters(top_k=3)
+    top_k differs, so a mean divided by the selections moves with k alone (issue #133, PR #169 review round 1). The
+    test names the function the probabilities are read with, because the values of a row cannot name it (issue
+    #192, PR #207 review round 1)."""
+    named_by = "the key scoring_func on the config"
+    k1 = RouterCounters(top_k=1, normalization="softmax", normalization_named_by=named_by)
+    k3 = RouterCounters(top_k=3, normalization="softmax", normalization_named_by=named_by)
     logits = torch.tensor([[[2.0, 1.0, 0.0, 0.0]]])
     k1.record(LAYER, logits, torch.ones(1, 1))
     k3.record(LAYER, logits, torch.ones(1, 1))
@@ -425,7 +438,8 @@ def test_logits_that_carry_more_experts_than_the_config_named_are_sized_from_the
     """A router that answers with logits puts the expert number on the shape it carried. A config that named a
     smaller number cannot size the table for the probability sum this forward accumulated, so the shape decides
     and the naming says so (issue #133, PR #169 review round 3)."""
-    counters = RouterCounters(top_k=1, position="all_tokens", expert_count=3)
+    counters = RouterCounters(top_k=1, position="all_tokens", expert_count=3, normalization="softmax",
+                              normalization_named_by="the key scoring_func on the config")
     logits = torch.zeros(1, 1, 5)
     logits[0, 0, 4] = 3.0
     counters.record(LAYER, logits, torch.ones(1, 1))

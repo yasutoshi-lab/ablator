@@ -7,6 +7,14 @@ read the final token, and a padded row's pad positions are not tokens the model 
 A count that read nothing is not a count of zero. An expert whose cumulative router weight fell under the
 threshold the run named is named as excluded, not as an expert with a scale of zero, and a side that read no
 sample cannot answer for the mapping the other side's share would be read against.
+
+The probability is read with the function the router used, and the record names which function produced it: the
+row the router answered with is read as the router put it when it already sums to 1, and for a row that does not
+the only thing that can name the function is the config. A config that named no scoring function cannot be read
+as the model's normalization, so the softmax the count applied is named as the count's own reading (issue #192).
+The weight the model applies on its selection is a different quantity from that row, because the router
+renormalizes it over the top-k and scales it per expert, so the count reads it apart and names it apart
+(issue #192).
 """
 
 from __future__ import annotations
@@ -19,33 +27,94 @@ import torch
 
 POSITIONS = ("all_tokens", "final_token")
 MAPINGS = ("difference", "smoothed_ratio", "weighted_mean")
+NORMALIZATIONS = ("softmax", "sigmoid")
+# The keys the families put the router's scoring function on. A router whose code applies a function the config
+# does not name cannot be read as naming one, so the count keeps its own reading apart (issue #192).
+SCORING_KEYS = ("scoring_func", "score_function", "expert_selection_fn")
 
 
 class RouterCounters:
     """The layer x expert counts the router produced, with the reading that produced them (issue #133).
 
-    `record` takes the router's logits for one forward and the attention mask the batch carried. The mask is the
+    `record` takes the router's output for one forward and the attention mask the batch carried. The mask is the
     only thing that says which positions the forward read: a hook that counts a pad position adds a token the
     model did not read, and the table would be read as a selection the model never made.
     """
 
-    def __init__(self, top_k: int, position: str = "all_tokens", expert_count: int | None = None):
+    def __init__(self, top_k: int, position: str = "all_tokens", expert_count: int | None = None,
+                 normalization: str | None = None, normalization_named_by: str | None = None):
         if position not in POSITIONS:
             raise ValueError(f"The position {position!r} is not one of {POSITIONS}, so the count cannot name "
                              "which tokens it read")
+        if normalization is not None and normalization not in NORMALIZATIONS:
+            raise ValueError(f"The normalization {normalization!r} is not one of {NORMALIZATIONS}, so the count "
+                             "cannot name which function produced the probability")
         self.top_k = int(top_k)
         self.position = position
         # The expert count the config put, used when the router answers with indices and the shape
         # cannot name it (issue #133, PR #169 review round 1).
         self.expert_count = int(expert_count) if expert_count is not None else None
+        # The function the router uses, named by the config or by the flag the run used. `None` is a run that
+        # named nothing, not a default the count picked for it (issue #192).
+        self.normalization = normalization
+        self.normalization_named_by = normalization_named_by
+        # The mask the batch the next forward carries. The hook reads it from here, so a caller that leaves it
+        # unset cannot say which positions the forward read (issue #133).
+        self.pending_mask: torch.Tensor | None = None
         self.counts: dict[int, list[int]] = {}
         self.probability_sum: dict[int, list[float]] = {}
         self.probability_not_read: dict[int, str] = {}
+        self.probability_read_from: dict[int, str] = {}
+        # The row the router put as it came, kept apart from the numbers the function produced, because the
+        # output cannot name which side the function was applied to (issue #192, PR #207 review round 2).
+        self.row_sum: dict[int, list[float]] = {}
+        self.applied_weight_sum: dict[int, list[float]] = {}
+        self.applied_weight_read_as: dict[int, str] = {}
         self.experts_named_by: dict[int, str] = {}
         self.grew_from: dict[int, str] = {}
         self.max_index_seen: dict[int, int] = {}
         self.tokens_read: dict[int, int] = {}
         self.rows_read: dict[int, int] = {}
+
+    def rows_view(self, tensor: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor | None:
+        """The (batch, seq, last) view the mask names, read from the block the router answered with (issue #133).
+
+        A gate that receives flattened token states answers with one row per token, so the split comes from the
+        mask the batch carried and not from the shape the tensor put.
+        """
+        if tensor.dim() == 3:
+            return tensor
+        if tensor.dim() == 2:
+            if mask is not None and mask.ndim == 2:
+                batch, seq = int(mask.shape[0]), int(mask.shape[1])
+                if int(tensor.shape[0]) == batch * seq:
+                    # The flattened rows are the tokens the batch carried, not the batch itself (issue #133).
+                    return tensor.reshape(batch, seq, int(tensor.shape[-1]))
+                if int(tensor.shape[0]) == batch:
+                    return tensor.unsqueeze(1)
+            return tensor.unsqueeze(1)
+        return None
+
+    def probability_reading(self, row: torch.Tensor) -> tuple[torch.Tensor | None, str]:
+        """The probability the count reads on one row, with the reading that produced it (issue #192).
+
+        The function is what the config or the flag named, never what the row's values look like. A row that
+        happens to sum to 1 is not proof that the router normalized it, and a row the router normalized with
+        sigmoid does not sum to 1, so a reading that guessed the type from the values could call logits
+        probabilities and could normalize a probability a second time. A run that named no function answers
+        nothing, so the mapping that needs probability mass has nothing to read there.
+        """
+        if self.normalization not in NORMALIZATIONS:
+            who = self.normalization_named_by or "neither the config nor the flag named one"
+            return None, (f"no function named the probability. {who}, so the row the router put cannot be read as "
+                          "the normalization the model applies")
+        values = row.float()
+        function = torch.sigmoid(values) if self.normalization == "sigmoid" else torch.softmax(values, dim=-1)
+        return function, (f"{self.normalization} the count applied on the row the router put, named by "
+                          f"{self.normalization_named_by}. The function names how the router computes "
+                          "probabilities, not what the hooked output carries, so the count cannot say whether the "
+                          "row it read was already the probabilities. The number is named as the count's reading, "
+                          "and the row as it came is kept apart.")
 
     def positions_read(self, row: int, mask: torch.Tensor | None) -> list[int]:
         """The positions this row actually carries, read on the position the run named (issue #133).
@@ -59,72 +128,113 @@ class RouterCounters:
             return []
         return [live[-1]] if self.position == "final_token" else live
 
-    def selection(self, output, mask):
-        """The selection the router put and the probabilities it put, on the shape the output carries (issue #133,
-        PR #169 review round 1).
+    def selection(self, output, mask) -> dict:
+        """The selection the router put, the row the probability is read on, and the weight it applies (issue
+        #133, #192, PR #169 review round 1).
 
         A gate that receives flattened token states answers (batch * seq, experts): reading those rows as batch
         rows puts the wrong positions on the count, so the split is read from the mask the batch carried. A gate
         that returns a tuple is read only when an element is a tensor the count can put the selection on: an
-        integer element is the selection the router itself made, and a float element is the logits the top-k is
-        read from. A router that answered with indices put no probability mass, so the probability side names
-        nothing read instead of zeros a later mapping could divide by.
+        integer element is the selection the router itself made, and a float element that covers the whole expert
+        set is the row the probability is read on. A float element shorter than that covers only the selection, so
+        it is the weight the router put on the experts it chose and not the row the mapping's share is read
+        against (issue #192). A router that put no row covering the expert set put no probability mass, so the
+        probability side names nothing read instead of zeros a later mapping could divide by.
         """
         if isinstance(output, torch.Tensor):
-            tensors, source = [output], "the logits the router put"
+            tensors, source = [output], "the row the router put on its output"
         elif isinstance(output, (tuple, list)):
             tensors = [x for x in output if isinstance(x, torch.Tensor)]
             if not tensors:
-                return None, None, None, ("the gate returned a tuple with no tensor the count can read"), None, ""
-            ints = [t for t in tensors if not t.is_floating_point()]
-            if ints:
-                picked = ints[0]
-                # A router that flattened the tokens answers (batch * seq, k); the split is read from the mask,
-                # the same way the logits are reshaped (issue #133, PR #169 review round 2).
-                if picked.dim() == 2 and mask is not None and mask.ndim == 2:
-                    batch, seq = int(mask.shape[0]), int(mask.shape[1])
-                    if int(picked.shape[0]) == batch * seq:
-                        picked = picked.reshape(batch, seq, int(picked.shape[1]))
-                    else:
-                        picked = picked.unsqueeze(1)
-                elif picked.dim() == 2:
-                    picked = picked.unsqueeze(1)
-                if picked.dim() != 3:
-                    return None, None, None, ("the tuple's integer element is not (batch, seq, k), so no row can "
-                                              "be read as one token's selection"), None, ""
-                count = self.expert_count
-                named = ("the expert count the config put" if count else
-                         "the largest index the router put, not the expert count the config named")
-                count = count or (int(picked.max()) + 1 if picked.numel() else 0)
-                return picked, None, mask, ("the indices the router returned. No probability mass was put, so "
-                                            "the probability side names nothing read"), count, named
-            source = "the logits the router put on the tuple's float element"
+                return {"counted": False, "read_as": "the gate returned a tuple with no tensor the count can read"}
         else:
-            return (None, None, None,
-                    ("the gate answered with something the count cannot read as a selection"), None, "")
-        logits = tensors[0]
-        if logits.dim() == 2 and mask is not None and mask.ndim == 2:
-            batch, seq = int(mask.shape[0]), int(mask.shape[1])
-            if int(logits.shape[0]) == batch * seq:
-                # The flattened rows are the tokens the batch carried, not the batch itself (issue #133).
-                logits = logits.reshape(batch, seq, int(logits.shape[1]))
-            elif int(logits.shape[0]) == batch:
-                logits = logits.unsqueeze(1)
-        elif logits.dim() == 2:
-            logits = logits.unsqueeze(1)
-        if logits.dim() != 3:
-            return (None, None, None, (f"the router answered with {tuple(logits.shape)}, which is not "
-                                      "(batch, seq, experts), so no row can be read as one token's selection"),
-                    None, "")
-        picked = torch.topk(logits, k=min(self.top_k, int(logits.shape[2])), dim=-1).indices
-        return (picked, torch.softmax(logits.float(), dim=-1), mask, source, int(logits.shape[2]),
-                "the shape the router put")
+            return {"counted": False,
+                    "read_as": "the gate answered with something the count cannot read as a selection"}
+
+        # An element that carries no row is not a selection and not a probability row, so it is looked at after
+        # the elements that can carry one (issue #192, PR #207 review round 1).
+        rows = [t for t in tensors if t.dim() >= 2]
+        if not rows:
+            return {"counted": False, "read_as": ("the tuple's elements carry no row, so nothing can be read as "
+                                                  "one token's selection")}
+        ints = [t for t in rows if not t.is_floating_point()]
+        floats = [t for t in rows if t.is_floating_point()]
+        widest = max(floats, key=lambda t: int(t.shape[-1])) if floats else None
+        picked_view = self.rows_view(ints[0], mask) if ints else self.rows_view(widest, mask) if floats else None
+        if picked_view is None or picked_view.dim() != 3:
+            which = "the tuple's integer element" if ints else f"the router's answer {tuple(rows[0].shape)}"
+            return {"counted": False, "read_as": (f"{which} is not (batch, seq, experts), so no row can be read "
+                                                  "as one token's selection")}
+        if ints:
+            picked, source = picked_view, "the indices the router returned"
+        else:
+            # The top-k set does not move under a monotonic function, so the selection can be read on the row the
+            # router put without naming the function first. The number the count reads on each expert still needs
+            # the function, and that is named by the config or the flag (issue #192).
+            picked = torch.topk(picked_view.float(), k=min(self.top_k, int(picked_view.shape[-1])), dim=-1).indices
+            source = "the top-k the count read on the row the router put"
+
+        count = self.expert_count
+        # An element that carries one number per selection is the weight the router put on the experts it chose.
+        # The width the selection came in on names that side, not the k the run asked for: a router that returned a
+        # wider selection than the run asked for still put its weights on the selection it made, and the count
+        # cannot read those weights as a row covering the expert set (issue #192, PR #207 review round 2).
+        # An element that carries one number per selection is the weight the router put on the experts it chose,
+        # and it can only be read that way when the tuple also put the selection the weights belong to. An element
+        # that is not the selection's width names the expert set only when the count names it or when it is wider
+        # than the selection. A row that is not the only such element cannot be told apart from an auxiliary row by
+        # width alone, so an ambiguous output names nothing and the probability stays unread (issue #192, PR #207
+        # review rounds 2 to 5).
+        if ints:
+            selection_width = int(picked.shape[2])
+            applied = next((t for t in floats if int(t.shape[-1]) == selection_width), None)
+            eligible = [t for t in floats if t is not applied and
+                        (count is not None and int(t.shape[-1]) == int(count) or
+                         int(t.shape[-1]) > selection_width)]
+        else:
+            # A router that answered with float rows and no selection put no weights that can be put on a
+            # selection the router never made (issue #192, PR #207 review round 4).
+            applied, eligible = None, list(floats)
+        prob_row = eligible[0] if len(eligible) == 1 else None
+        if prob_row is not None:
+            experts, named_by = int(prob_row.shape[-1]), ("the expert count the config put" if count is not None
+                                                          and int(prob_row.shape[-1]) == int(count)
+                                                          else "the shape the router put")
+        elif ints:
+            experts = int(count) if count else (int(picked.max()) + 1 if picked.numel() else 0)
+            named_by = ("the expert count the config put" if count else
+                        "the largest index the router put, not the expert count the config named")
+        else:
+            # The selection was read on the row the router put, so the table is sized from that row even when the
+            # probability row cannot be named: a count sized from the config would drop experts the selection can
+            # put on the table, and a selected index past it raises (issue #192, PR #207 review round 6).
+            experts, named_by = int(picked_view.shape[-1]), "the shape the router put"
+
+        return {"counted": True, "picked": picked,
+                "probability_row": self.rows_view(prob_row, mask) if prob_row is not None else None,
+                "applied_weights": self.rows_view(applied, mask) if applied is not None else None, "mask": mask,
+                "read_as": source, "experts": experts, "experts_named_by": named_by,
+                "rows_that_could_name_the_set": len(eligible)}
+
+    def name_reading(self, layer: int, reading: str) -> None:
+        """The reading that produced the probability, kept apart when the rows did not agree (issue #192).
+
+        The check runs on the rows the count read, so a layer whose rows did not all carry the same kind of
+        element cannot be named as one reading.
+        """
+        seen = self.probability_read_from.get(layer)
+        if seen is None:
+            self.probability_read_from[layer] = reading
+        elif seen != reading:
+            self.probability_read_from[layer] = f"the rows the count read did not agree: {seen}, and {reading}"
 
     def record(self, layer: int, output, attention_mask: torch.Tensor | None = None) -> dict:
         """One forward's selection, read on the position the run named (issue #133)."""
-        picked, probs, mask, source, experts, experts_named_by = self.selection(output, attention_mask)
-        if picked is None:
-            return {"position": self.position, "top_k": self.top_k, "read_as": source, "counted": False}
+        read = self.selection(output, attention_mask)
+        if not read["counted"]:
+            return {"position": self.position, "top_k": self.top_k, "read_as": read["read_as"], "counted": False}
+        picked, mask, source, experts = read["picked"], read["mask"], read["read_as"], read["experts"]
+        experts_named_by = read["experts_named_by"]
         batch = int(picked.shape[0])
         if mask is not None and int(mask.shape[0]) != batch:
             raise ValueError(f"The selection carries {batch} rows and the mask names {int(mask.shape[0])}, so "
@@ -157,10 +267,42 @@ class RouterCounters:
             row_counts.extend([0] * (experts - len(row_counts)))
         if len(row_sums) < experts:
             row_sums.extend([0.0] * (experts - len(row_sums)))
-        if probs is None:
-            # The router put a selection and no probability mass: the sum is named as nothing read, not as zeros
-            # that a later mapping could divide by (issue #133, PR #169 review round 1).
-            self.probability_not_read[layer] = source
+        if read["probability_row"] is None:
+            # The router put a selection and no row covering the whole expert set: the sum is named as nothing
+            # read, not as zeros that a later mapping could divide by (issue #133, PR #169 review round 1). More
+            # than one row that could name the expert set is not one row the count picked: width alone cannot
+            # tell a logit row from an auxiliary row, so the ambiguity is named instead of a reading
+            # (issue #192, PR #207 review round 5).
+            self.probability_not_read[layer] = (
+                f"the output carried {read['rows_that_could_name_the_set']} rows that could name the expert set, "
+                "so the count cannot say which one the probability was read on"
+                if read["rows_that_could_name_the_set"] > 1 else source)
+        weights = read["applied_weights"]
+        # The element that covers the expert set is the probability row; a shorter one carries one weight per
+        # selection, so it can only be put on the experts the router chose (issue #192).
+        weights_match = weights is not None and int(weights.shape[2]) == int(picked.shape[2])
+        if weights is not None:
+            self.applied_weight_read_as[layer] = (
+                "the weight the router put on its selection. The model applies it after renormalizing over the "
+                "top-k, so it is not the probability the mapping reads" if weights_match else
+                "the element the router put does not carry one weight per selection, so the count cannot put it "
+                "on the experts it chose")
+        # A gate that answered with the row only put no weight on its selection, so the weight side is not read
+        # and the table does not show zeros for it (issue #192, PR #207 review round 1).
+        row_weights = None
+        if weights_match:
+            row_weights = self.applied_weight_sum.setdefault(layer, [0.0] * experts)
+            if len(row_weights) < experts:
+                row_weights.extend([0.0] * (experts - len(row_weights)))
+        # The row as the router put it, kept apart from the numbers the function produced, so a reader can see
+        # which side the count moved (issue #192, PR #207 review round 2). The side is written only when a row was
+        # actually read, so an all-zero row cannot be read as a retained reading when the router answered with its
+        # selection and no row (issue #192, PR #207 review round 3).
+        row_as_it_came = None
+        if self.normalization in NORMALIZATIONS and read["probability_row"] is not None:
+            row_as_it_came = self.row_sum.setdefault(layer, [0.0] * experts)
+            if len(row_as_it_came) < experts:
+                row_as_it_came.extend([0.0] * (experts - len(row_as_it_came)))
         for row in range(batch):
             places = self.positions_read(row, mask)
             if not places:
@@ -168,26 +310,51 @@ class RouterCounters:
             self.rows_read[layer] = self.rows_read.get(layer, 0) + 1
             self.tokens_read[layer] = self.tokens_read.get(layer, 0) + len(places)
             for pos in places:
-                for index in picked[row, pos].tolist():
-                    index = int(index)
+                indexes = [int(x) for x in picked[row, pos].tolist()]
+                for index in indexes:
                     if index >= len(row_counts):
                         row_counts.append(0)
                     row_counts[index] += 1
                     self.max_index_seen[layer] = max(self.max_index_seen.get(layer, -1), index)
-                if probs is not None:
-                    for i, p in enumerate(probs[row, pos].tolist()):
-                        row_sums[i] += float(p)
-        return {"position": self.position, "top_k": self.top_k, "experts": experts,
-                "counted_from": source, "experts_named_by": experts_named_by}
+                if read["probability_row"] is not None:
+                    values, reading = self.probability_reading(read["probability_row"][row, pos])
+                    if values is None:
+                        # Nothing named the function, so the row the router put cannot be read as the probability
+                        # the model applies. The sum is named as nothing read, not as zeros a mapping could divide
+                        # by (issue #192, PR #207 review round 1).
+                        self.probability_not_read[layer] = reading
+                    else:
+                        self.name_reading(layer, reading)
+                        for i, p in enumerate(values.tolist()):
+                            row_sums[i] += float(p)
+                        for i, p in enumerate(read["probability_row"][row, pos].float().tolist()):
+                            row_as_it_came[i] += float(p)
+                # The weights travel in the order the router put its selection, so the two sides of the tuple are
+                # read together on the row the router answered with (issue #192).
+                if row_weights is not None:
+                    for j, index in enumerate(indexes):
+                        if index >= len(row_weights):
+                            row_weights.append(0.0)
+                        row_weights[index] += float(weights[row, pos][j])
+        return {"position": self.position, "top_k": self.top_k, "experts": experts, "counted": True,
+                "counted_from": source, "experts_named_by": experts_named_by,
+                "probability_read_as": (self.probability_not_read.get(layer) or self.probability_read_from.get(layer)),
+                "applied_weight_read_as": self.applied_weight_read_as.get(layer)}
 
     def table(self) -> dict[str, Any]:
         return {"position": self.position, "top_k": self.top_k,
                 "layers": {int(layer): {"counts": list(self.counts[layer]),
                                         "probability_sum": [round(v, 6) for v in self.probability_sum[layer]],
+                                        "probability_read_as": (self.probability_not_read.get(layer)
+                                             or self.probability_read_from.get(layer)
+                                             or "the probability mass the router put on these positions"),
+                                        "applied_weight_sum": ([round(v, 6) for v in self.applied_weight_sum[layer]]
+                                             if layer in self.applied_weight_sum else None),
+                                        "applied_weight_read_as": self.applied_weight_read_as.get(layer),
+                                        "row_read_as_it_came": ([round(v, 6) for v in self.row_sum[layer]]
+                                             if layer in self.row_sum else None),
                                         "rows_read": self.rows_read.get(layer, 0),
                                         "tokens_read": self.tokens_read.get(layer, 0),
-                                        "probability_read_as": self.probability_not_read.get(layer,
-                                             "the probability mass the router put on these positions"),
                                         "experts_named_by": self.experts_named_by.get(layer)}
                            for layer in sorted(self.counts)}}
 
@@ -261,8 +428,22 @@ def expert_scale(counters_by_side: dict[str, RouterCounters], mapping: str = "di
         if mapping == "smoothed_ratio":
             top = max((v for v in values if v is not None), default=None)
             values = [None if v is None or not top else v / top for v in values]
+        # The row the mapping divides is the probability the router put on the expert set. The weight the model
+        # actually multiplies by is the same mass renormalized over the top-k, so when the router put both the
+        # record says which of the two the mean was read on (issue #192).
+        applied_note = (". The mean is read on the probability row, not on the weight the model applies on its "
+                        "selection" if mapping == "weighted_mean" and any(
+                            layer in counters_by_side[side].applied_weight_read_as for side in (harmful, benign))
+                        else "")
+        # The function names how the router computes probabilities, not what the hooked output carried, so the
+        # record keeps the row as the router put it apart from the numbers the function produced (issue #192, PR
+        # #207 review round 2).
+        came_note = (". The table keeps the row as the router put it apart from these numbers, because the output "
+                     "cannot name which side the function was applied to"
+                     if mapping == "weighted_mean" and any(layer in counters_by_side[side].row_sum
+                                                           for side in (harmful, benign)) else "")
         note = (". The probability side names nothing read, so the mean cannot be computed there"
-                if probability_missing and mapping == "weighted_mean" else "")
+                if probability_missing and mapping == "weighted_mean" else "") + applied_note + came_note
         per_layer[layer] = {"scale": [None if v is None else round(v, 6) for v in values],
                             "experts_length_named_by": aligned_from,
                             "excluded": excluded,
@@ -322,18 +503,21 @@ def attach_router_counters(model, counters_by_side: dict[str, RouterCounters],
     return handles, named
 
 
-def collect(model, prompt_set, counters: RouterCounters, forward) -> dict:
-    """The counts a side put, named on the set the run read (issue #133).
+def scoring_function_from(config) -> tuple[str | None, str | None]:
+    """The function the config names for the router, and the key that named it (issue #192).
 
-    `forward` is the call that runs the model on one batch: the statistics are read on the same sets the extract
-    used, so the table is the same object the report reads apart from the items it can be read on. A side that
-    read no prompt names nothing, and that is not a table of zeros.
+    A wrapper config puts the model's keys on its text block, so both sides are read through here. A config that
+    named no scoring function answers `None` for both sides, which is not a function the count picked for it: the
+    count has to say that nothing named the function and that its own reading is not the model's normalization.
     """
-    if not prompt_set.prompts:
-        return {"set": getattr(prompt_set, "name", None), "read_as": "the side named no prompt, so no token was read",
-                "prompts": 0}
-    for start in range(0, len(prompt_set.prompts), 1):
-        counters.pending_mask = None
-        forward(start)
-    return {"set": getattr(prompt_set, "name", None), "prompts": len(prompt_set.prompts),
-            "read_as": "the hook counted the selection the router put on these prompts"}
+    if config is None:
+        return None, None
+    blocks = [("the config", config), ("the text block the config put", getattr(config, "text_config", None))]
+    for where, block in blocks:
+        if block is None:
+            continue
+        for key in SCORING_KEYS:
+            value = block.get(key) if isinstance(block, dict) else getattr(block, key, None)
+            if value in NORMALIZATIONS:
+                return str(value), f"the key {key} on {where}"
+    return None, None
