@@ -179,44 +179,38 @@ class RouterCounters:
         # The width the selection came in on names that side, not the k the run asked for: a router that returned a
         # wider selection than the run asked for still put its weights on the selection it made, and the count
         # cannot read those weights as a row covering the expert set (issue #192, PR #207 review round 2).
+        # An element that carries one number per selection is the weight the router put on the experts it chose,
+        # and it can only be read that way when the tuple also put the selection the weights belong to. An element
+        # that is not the selection's width names the expert set only when the count names it or when it is wider
+        # than the selection. A row that is not the only such element cannot be told apart from an auxiliary row by
+        # width alone, so an ambiguous output names nothing and the probability stays unread (issue #192, PR #207
+        # review rounds 2 to 5).
         if ints:
             selection_width = int(picked.shape[2])
             applied = next((t for t in floats if int(t.shape[-1]) == selection_width), None)
-            others = [t for t in floats if t is not applied]
-            # A remaining element can name the expert set only when the count names it, or when it carries more
-            # numbers than the selection the router returned. An auxiliary element narrower than the selection
-            # names nothing, so the probability stays unread there (issue #192, PR #207 review rounds 2 and 3).
-            # The element that matches the expert count the config put is the row. When the config named nothing,
-            # an element can name the set only by being wider than the selection the router returned, and the
-            # widest of those is read, not the first one that happens to appear (issue #192, PR #207 review
-            # rounds 2 to 4).
-            prob_row = next((t for t in others if count is not None and int(t.shape[-1]) == int(count)), None)
-            if prob_row is None:
-                # An element narrower than the selection cannot name the expert set. One that is wider can, and the
-                # widest of those is read (issue #192, PR #207 review round 4).
-                eligible = [t for t in others if int(t.shape[-1]) > selection_width]
-                prob_row = max(eligible, key=lambda t: int(t.shape[-1])) if eligible else None
+            eligible = [t for t in floats if t is not applied and
+                        (count is not None and int(t.shape[-1]) == int(count) or
+                         int(t.shape[-1]) > selection_width)]
         else:
-            # A router that answered with float rows and no selection put the expert dimension on the widest row
-            # it carried, and no element can be read as the weights on a selection the router never made
-            # (issue #192, PR #207 review rounds 3 and 4).
-            widest = max(floats, key=lambda t: int(t.shape[-1])) if floats else None
-            applied, prob_row = None, widest
+            # A router that answered with float rows and no selection put no weights that can be put on a
+            # selection the router never made (issue #192, PR #207 review round 4).
+            applied, eligible = None, list(floats)
+        prob_row = eligible[0] if len(eligible) == 1 else None
         if prob_row is not None:
             experts, named_by = int(prob_row.shape[-1]), ("the expert count the config put" if count is not None
                                                           and int(prob_row.shape[-1]) == int(count)
                                                           else "the shape the router put")
-        elif ints:
-            experts = int(count) if count else (int(picked.max()) + 1 if picked.numel() else 0)
-            named_by = ("the expert count the config put" if count else
-                        "the largest index the router put, not the expert count the config named")
+        elif count is not None:
+            experts, named_by = int(count), "the expert count the config put"
         else:
-            experts, named_by = int(picked_view.shape[-1]), "the shape the router put"
+            experts = int(picked.max()) + 1 if picked.numel() else 0
+            named_by = "the largest index the router put, not the expert count the config named"
 
         return {"counted": True, "picked": picked,
                 "probability_row": self.rows_view(prob_row, mask) if prob_row is not None else None,
                 "applied_weights": self.rows_view(applied, mask) if applied is not None else None, "mask": mask,
-                "read_as": source, "experts": experts, "experts_named_by": named_by}
+                "read_as": source, "experts": experts, "experts_named_by": named_by,
+                "rows_that_could_name_the_set": len(eligible)}
 
     def name_reading(self, layer: int, reading: str) -> None:
         """The reading that produced the probability, kept apart when the rows did not agree (issue #192).
@@ -271,8 +265,14 @@ class RouterCounters:
             row_sums.extend([0.0] * (experts - len(row_sums)))
         if read["probability_row"] is None:
             # The router put a selection and no row covering the whole expert set: the sum is named as nothing
-            # read, not as zeros that a later mapping could divide by (issue #133, PR #169 review round 1).
-            self.probability_not_read[layer] = source
+            # read, not as zeros that a later mapping could divide by (issue #133, PR #169 review round 1). More
+            # than one row that could name the expert set is not one row the count picked: width alone cannot
+            # tell a logit row from an auxiliary row, so the ambiguity is named instead of a reading
+            # (issue #192, PR #207 review round 5).
+            self.probability_not_read[layer] = (
+                f"the output carried {read['rows_that_could_name_the_set']} rows that could name the expert set, "
+                "so the count cannot say which one the probability was read on"
+                if read["rows_that_could_name_the_set"] > 1 else source)
         weights = read["applied_weights"]
         # The element that covers the expert set is the probability row; a shorter one carries one weight per
         # selection, so it can only be put on the experts the router chose (issue #192).

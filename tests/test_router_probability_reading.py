@@ -261,35 +261,50 @@ def test_a_narrower_auxiliary_element_is_not_read_as_the_expert_row():
     assert block["applied_weight_sum"] == [0.0, 0.6, 0.0, 0.4]
 
 
-def test_the_selection_and_the_probability_are_read_on_the_same_row():
-    """A router that answered with two float rows put the expert dimension on the widest one. Reading the
-    probability on the first row and the selection on the widest would describe two different rows, and an index
-    outside the narrower row cannot be put on the table (issue #192, PR #207 review round 3)."""
-    counters = RouterCounters(top_k=1, position="all_tokens", normalization="softmax",
-                              normalization_named_by="the key scoring_func on the config")
+def test_one_row_that_can_name_the_expert_set_is_read_and_two_of_them_are_not():
+    """A router that answered with one float row put the expert dimension on the shape it carried. A second row
+    that can also name the set is not a reading the count picked, so the record names the ambiguity instead of
+    choosing the wider one (issue #192, PR #207 review rounds 3 and 5)."""
     row = torch.tensor([[0.4, 0.3, 0.2, 0.1]])
-    counters.record(LAYER, (row, torch.tensor([[0.6, 0.4]])), ONE)
-    block = counters.table()["layers"][LAYER]
-    assert block["experts_named_by"] == "the shape the router put"
-    assert block["counts"] == [1, 0, 0, 0]
+    only = named(top_k=1, normalization="softmax", named_by="the key scoring_func on the config")
+    only.record(LAYER, row, ONE)
+    block = only.table()["layers"][LAYER]
+    # The row matches the count the test named for the config, so the count names the reading it produced.
+    assert block["experts_named_by"] == "the expert count the config put"
     assert block["row_read_as_it_came"] == [0.4, 0.3, 0.2, 0.1]
     assert block["probability_sum"] == [round(float(v), 6) for v in torch.softmax(row[0].float(), dim=-1).tolist()]
-
-
-
-def test_the_element_that_matches_the_config_s_count_is_the_row_even_when_it_travels_last():
-    """An auxiliary element that is wider than the selection but narrower than the expert count is not the row.
-    The element that matches the count the config put is, and the order the tuple put them in does not decide it
-    (issue #192, PR #207 review round 4)."""
-    counters = named(top_k=2, normalization="softmax", named_by="the key scoring_func on the config")
-    counters.record(LAYER, (_row([1, 3]), _row([0.5, 0.6]), _row([0.3, 0.4, 0.2, 0.1]), _row([0.7, 0.3])), ONE)
+    # The narrower element cannot name the set on its own, so with two that can, none is read.
+    counters = named(top_k=1, normalization="softmax", named_by="the key scoring_func on the config")
+    counters.record(LAYER, (row, torch.tensor([[0.6, 0.4]])), ONE)
     block = counters.table()["layers"][LAYER]
-    # The element that matches the count the config put is the row, and an intermediate-width element that comes
-    # before it in the tuple is not (issue #192, PR #207 review round 4).
     assert block["experts_named_by"] == "the expert count the config put"
-    assert block["row_read_as_it_came"] == [0.3, 0.4, 0.2, 0.1]
+    assert block["probability_read_as"].startswith("the output carried 2 rows that could name the expert set")
+    assert block["row_read_as_it_came"] is None
+    assert block["counts"] == [1, 0, 0, 0]
+
+
+def test_two_rows_that_can_name_the_expert_set_are_not_read_as_one_reading():
+    """An element that matches the count the config put and an element wider than the selection can both name the
+    set, so the count names the ambiguity rather than the order the tuple put them in (issue #192, PR #207 review
+    rounds 4 and 5)."""
+    counters = named(top_k=2, normalization="softmax", named_by="the key scoring_func on the config")
+    counters.record(LAYER, (_row([1, 3]), _row([0.5, 0.6]), _row([0.3, 0.4, 0.2, 0.1]), _row([0.7, 0.3, 0.9])), ONE)
+    block = counters.table()["layers"][LAYER]
+    # Two rows can carry the expert set here: one matches the count the config put and the other is wider than the
+    # selection. Width alone cannot tell them apart, so the count names the ambiguity and reads no probability
+    # (issue #192, PR #207 review round 5).
+    assert block["experts_named_by"] == "the expert count the config put"
+    assert block["probability_read_as"].startswith("the output carried 2 rows that could name the expert set")
+    assert block["row_read_as_it_came"] is None
     assert block["applied_weight_sum"] == [0.0, 0.5, 0.0, 0.6]
     assert block["counts"] == [0, 1, 0, 1]
+    # With a single row that can name the set, the count reads the probability on it.
+    single = named(top_k=2, normalization="softmax", named_by="the key scoring_func on the config")
+    single.record(LAYER, (_row([1, 3]), _row([0.5, 0.6]), _row([0.3, 0.4, 0.2, 0.1])), ONE)
+    only = single.table()["layers"][LAYER]
+    assert only["row_read_as_it_came"] == [0.3, 0.4, 0.2, 0.1]
+    assert only["probability_sum"] == [round(float(v), 6) for v in
+                                       torch.softmax(torch.tensor([0.3, 0.4, 0.2, 0.1]).float(), dim=-1).tolist()]
 
 
 def test_weights_are_not_read_when_the_router_put_no_selection():
@@ -302,4 +317,6 @@ def test_weights_are_not_read_when_the_router_put_no_selection():
     assert block["applied_weight_sum"] is None
     assert block["applied_weight_read_as"] is None
     assert block["counts"] == [1, 0, 0, 0]
-    assert block["row_read_as_it_came"] == [0.4, 0.3, 0.2, 0.1]
+    # Both rows can name the set here, so the probability is not read and no row is retained.
+    assert block["row_read_as_it_came"] is None
+    assert block["probability_read_as"].startswith("the output carried 2 rows that could name the expert set")
