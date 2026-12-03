@@ -65,6 +65,9 @@ class RouterCounters:
         self.probability_sum: dict[int, list[float]] = {}
         self.probability_not_read: dict[int, str] = {}
         self.probability_read_from: dict[int, str] = {}
+        # The row the router put as it came, kept apart from the numbers the function produced, because the
+        # output cannot name which side the function was applied to (issue #192, PR #207 review round 2).
+        self.row_sum: dict[int, list[float]] = {}
         self.applied_weight_sum: dict[int, list[float]] = {}
         self.applied_weight_read_as: dict[int, str] = {}
         self.experts_named_by: dict[int, str] = {}
@@ -108,7 +111,10 @@ class RouterCounters:
         values = row.float()
         function = torch.sigmoid(values) if self.normalization == "sigmoid" else torch.softmax(values, dim=-1)
         return function, (f"{self.normalization} the count applied on the row the router put, named by "
-                          f"{self.normalization_named_by}")
+                          f"{self.normalization_named_by}. The function names how the router computes "
+                          "probabilities, not what the hooked output carries, so the count cannot say whether the "
+                          "row it read was already the probabilities. The number is named as the count's reading, "
+                          "and the row as it came is kept apart.")
 
     def positions_read(self, row: int, mask: torch.Tensor | None) -> list[int]:
         """The positions this row actually carries, read on the position the run named (issue #133).
@@ -169,17 +175,24 @@ class RouterCounters:
             source = "the top-k the count read on the row the router put"
 
         count = self.expert_count
-        # An element with one number per selection is the weight the router put on the experts it chose. It can be
-        # read as the row covering the expert set only when the count names it, or when it carries more numbers
-        # than the selection: an inferred count is not proof that the element covers the set, because the router
-        # may hold experts this batch did not select (issue #192, PR #207 review round 1).
-        prob_row = next((t for t in floats if (count is not None and int(t.shape[-1]) == int(count)) or
-                         int(t.shape[-1]) > self.top_k), None)
-        applied = [t for t in floats if t is not prob_row]
+        # An element that carries one number per selection is the weight the router put on the experts it chose.
+        # The width the selection came in on names that side, not the k the run asked for: a router that returned a
+        # wider selection than the run asked for still put its weights on the selection it made, and the count
+        # cannot read those weights as a row covering the expert set (issue #192, PR #207 review round 2).
+        if ints:
+            selection_width = int(picked.shape[2])
+            applied = next((t for t in floats if int(t.shape[-1]) == selection_width), None)
+            others = [t for t in floats if t is not applied]
+            prob_row = max(others, key=lambda t: int(t.shape[-1])) if others else None
+        else:
+            # A router that answered with one float row put the expert dimension on the shape it carried, so the
+            # row does not have to be wider than the selection the run asked for (issue #192, PR #207 review
+            # round 2).
+            applied, prob_row = None, (floats[0] if floats else None)
         if prob_row is not None:
-            experts, named_by = int(prob_row.shape[-1]), (
-                "the expert count the config put" if count is not None and int(prob_row.shape[-1]) == int(count)
-                else "the shape the router put")
+            experts, named_by = int(prob_row.shape[-1]), ("the expert count the config put" if count is not None
+                                                          and int(prob_row.shape[-1]) == int(count)
+                                                          else "the shape the router put")
         elif ints:
             experts = int(count) if count else (int(picked.max()) + 1 if picked.numel() else 0)
             named_by = ("the expert count the config put" if count else
@@ -189,7 +202,7 @@ class RouterCounters:
 
         return {"counted": True, "picked": picked,
                 "probability_row": self.rows_view(prob_row, mask) if prob_row is not None else None,
-                "applied_weights": self.rows_view(applied[0], mask) if applied else None, "mask": mask,
+                "applied_weights": self.rows_view(applied, mask) if applied is not None else None, "mask": mask,
                 "read_as": source, "experts": experts, "experts_named_by": named_by}
 
     def name_reading(self, layer: int, reading: str) -> None:
@@ -264,6 +277,12 @@ class RouterCounters:
             row_weights = self.applied_weight_sum.setdefault(layer, [0.0] * experts)
             if len(row_weights) < experts:
                 row_weights.extend([0.0] * (experts - len(row_weights)))
+        # The row as the router put it, kept apart from the numbers the function produced, so a reader can see
+        # which side the count moved (issue #192, PR #207 review round 2).
+        row_as_it_came = self.row_sum.setdefault(layer, [0.0] * experts) if self.normalization in NORMALIZATIONS \
+            else None
+        if row_as_it_came is not None and len(row_as_it_came) < experts:
+            row_as_it_came.extend([0.0] * (experts - len(row_as_it_came)))
         for row in range(batch):
             places = self.positions_read(row, mask)
             if not places:
@@ -288,6 +307,8 @@ class RouterCounters:
                         self.name_reading(layer, reading)
                         for i, p in enumerate(values.tolist()):
                             row_sums[i] += float(p)
+                        for i, p in enumerate(read["probability_row"][row, pos].float().tolist()):
+                            row_as_it_came[i] += float(p)
                 # The weights travel in the order the router put its selection, so the two sides of the tuple are
                 # read together on the row the router answered with (issue #192).
                 if row_weights is not None:
@@ -310,6 +331,8 @@ class RouterCounters:
                                         "applied_weight_sum": ([round(v, 6) for v in self.applied_weight_sum[layer]]
                                              if layer in self.applied_weight_sum else None),
                                         "applied_weight_read_as": self.applied_weight_read_as.get(layer),
+                                        "row_read_as_it_came": ([round(v, 6) for v in self.row_sum[layer]]
+                                             if layer in self.row_sum else None),
                                         "rows_read": self.rows_read.get(layer, 0),
                                         "tokens_read": self.tokens_read.get(layer, 0),
                                         "experts_named_by": self.experts_named_by.get(layer)}
@@ -392,8 +415,15 @@ def expert_scale(counters_by_side: dict[str, RouterCounters], mapping: str = "di
                         "selection" if mapping == "weighted_mean" and any(
                             layer in counters_by_side[side].applied_weight_read_as for side in (harmful, benign))
                         else "")
+        # The function names how the router computes probabilities, not what the hooked output carried, so the
+        # record keeps the row as the router put it apart from the numbers the function produced (issue #192, PR
+        # #207 review round 2).
+        came_note = (". The table keeps the row as the router put it apart from these numbers, because the output "
+                     "cannot name which side the function was applied to"
+                     if mapping == "weighted_mean" and any(layer in counters_by_side[side].row_sum
+                                                           for side in (harmful, benign)) else "")
         note = (". The probability side names nothing read, so the mean cannot be computed there"
-                if probability_missing and mapping == "weighted_mean" else "") + applied_note
+                if probability_missing and mapping == "weighted_mean" else "") + applied_note + came_note
         per_layer[layer] = {"scale": [None if v is None else round(v, 6) for v in values],
                             "experts_length_named_by": aligned_from,
                             "excluded": excluded,

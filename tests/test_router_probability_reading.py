@@ -38,8 +38,11 @@ def test_the_function_the_config_named_is_the_one_the_probability_is_read_with()
     assert values is not None
     assert [round(float(v), 6) for v in values.tolist()] == [
         round(float(v), 6) for v in torch.sigmoid(logits[0].float()).tolist()]
-    assert reading == ("sigmoid the count applied on the row the router put, named by the key scoring_func on "
-                       "the config")
+    assert reading.startswith("sigmoid the count applied on the row the router put, named by the key scoring_func "
+                             "on the config")
+    # The record cannot say whether the element the router put was the logits or the probabilities, so the number
+    # is named as the count's reading (issue #192, PR #207 review round 2).
+    assert "cannot say whether the row it read was already the probabilities" in reading
     assert counters.table()["layers"][LAYER]["probability_read_as"] == reading
 
 
@@ -56,10 +59,19 @@ def test_a_row_that_happens_to_sum_to_one_is_not_read_as_the_normalization_the_m
     assert counters.table()["layers"][LAYER]["probability_sum"] == [
         round(float(v), 6) for v in torch.softmax(logits[0].float(), dim=-1).tolist()]
     assert "named by the key expert_selection_fn on the config" in counters.probability_read_from[LAYER]
+    # The record cannot say that the function was applied to logits rather than to the row as the router put it,
+    # so the table keeps the row as it came apart from the numbers the function produced (issue #192, PR #207
+    # review round 2).
+    assert counters.table()["layers"][LAYER]["row_read_as_it_came"] == [1.0, 0.0, 0.0, 0.0]
+    assert "the row as it came is kept apart" in counters.probability_read_from[LAYER]
     # Negative logits are not probabilities, whatever the row sums to.
     negative = named(normalization="softmax", named_by="the key scoring_func on the config")
     negative.record(LAYER, _row([-1.0, 2.0, 0.0, -1.0]), ONE)
     assert all(v >= 0 for v in negative.probability_sum[LAYER])
+    # A run that named no function reads no probability, so it has no row as it came either.
+    unnamed = named()
+    unnamed.record(LAYER, _row([-1.0, 2.0, 0.0, -1.0]), ONE)
+    assert unnamed.table()["layers"][LAYER]["row_read_as_it_came"] is None
 
 
 def test_a_run_that_named_no_function_reads_no_probability():
@@ -202,3 +214,34 @@ def test_the_normalization_the_run_named_is_checked_before_the_probability_is_re
     assert counters.normalization is None
     assert counters.normalization_named_by is None
     assert counters.pending_mask is None
+
+
+def test_the_selection_width_the_router_returned_names_the_weight_side():
+    """A router that returned a wider selection than the run asked for still put its weights on the selection it
+    made, so the count cannot read that element as a row covering the expert set (issue #192, PR #207 review
+    round 2)."""
+    counters = RouterCounters(top_k=2, position="all_tokens", expert_count=EXPERTS)
+    picked = torch.tensor([[1, 3, 0, 2]])
+    weights = torch.tensor([[0.4, 0.3, 0.2, 0.1]])
+    counters.record(LAYER, (picked, weights), ONE)
+    block = counters.table()["layers"][LAYER]
+    assert block["applied_weight_sum"] == [0.2, 0.4, 0.1, 0.3]
+    assert block["probability_sum"] == [0.0, 0.0, 0.0, 0.0]
+    assert block["probability_read_as"].startswith("the indices")
+    assert "renormalizing over the top-k" in block["applied_weight_read_as"]
+    assert block["experts_named_by"] == "the expert count the config put"
+
+
+def test_a_lone_row_names_the_expert_set_without_being_wider_than_the_selection():
+    """A gate that answered with one float row put the expert dimension on the shape it carried, so a narrow row
+    is still the row the probability is read on when a function names it (issue #192, PR #207 review round 2)."""
+    counters = RouterCounters(top_k=3, position="all_tokens", normalization="softmax",
+                              normalization_named_by="the key scoring_func on the config")
+    row = torch.tensor([[0.5, 0.3, 0.2]])
+    counters.record(LAYER, row, ONE)
+    block = counters.table()["layers"][LAYER]
+    assert block["experts_named_by"] == "the shape the router put"
+    assert block["probability_sum"] == [round(float(v), 6) for v in torch.softmax(row[0].float(), dim=-1).tolist()]
+    assert block["counts"] == [1, 1, 1]
+    assert block["row_read_as_it_came"] == [0.5, 0.3, 0.2]
+
