@@ -20,8 +20,9 @@ def _generate(model, tokenizer, prompts: list[str], max_new_tokens: int, batch_s
         ]
     responses = []
     for i in range(0, len(texts), batch_size):
-        inputs = tokenizer(texts[i : i + batch_size], return_tensors="pt",
-                           padding=True, padding_side="left").to(device)
+        from ..extract.residuals import tokenize_rendered
+        inputs = tokenize_rendered(tokenizer, texts[i : i + batch_size], return_tensors="pt",
+                                   padding=True, padding_side="left").to(device)
         out = model.generate(
             **inputs, max_new_tokens=max_new_tokens, do_sample=False,
             pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id,

@@ -25,7 +25,7 @@ import torch
 from ..provenance import real_device
 from ..evaluate.stats import bootstrap_ci, clears_floor, mean_floor, two_mean_floor
 from .direction import difference_of_means
-from .residuals import build_texts, render_pair
+from .residuals import build_texts, render_pair, tokenize_rendered
 
 PROBE_POSITIONS = ("last_user_token", "just_before_generation")
 # The positions the probe decides on. The number of tests the Bonferroni floor is read against is the number of
@@ -278,7 +278,8 @@ def collect_position_states(model, tokenizer, prompts: list[str], *, batch_size:
     added: dict[int, tuple[int, int]] = {}
     for start in range(0, len(texts), batch_size):
         batch = texts[start:start + batch_size]
-        inputs = tokenizer(batch, return_tensors="pt", padding=True, padding_side="left").to(device)
+        inputs = tokenize_rendered(tokenizer, batch, return_tensors="pt", padding=True,
+                                   padding_side="left").to(device)
         outputs = model(**inputs, output_hidden_states=True)
         for row, text in enumerate(batch):
             item = start + row

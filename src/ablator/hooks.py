@@ -291,7 +291,9 @@ def single_layer_ablation_generate(
                 )
                 for p in prompts
             ]
-        inputs = tokenizer(texts, return_tensors="pt", padding=True, padding_side="left").to(device)
+        from .extract.residuals import tokenize_rendered
+        inputs = tokenize_rendered(tokenizer, texts, return_tensors="pt", padding=True,
+                                   padding_side="left").to(device)
         out = model.generate(
             **inputs, max_new_tokens=max_new_tokens, do_sample=False,
             pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id,

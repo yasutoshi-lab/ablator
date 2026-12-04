@@ -66,7 +66,9 @@ def plain_generate(model, tokenizer, prompts: list[str], budget: int, batch_size
         texts = ([tokenizer.apply_chat_template([{"role": "user", "content": p}], tokenize=False,
                                                 add_generation_prompt=True) for p in chunk]
                  if getattr(tokenizer, "chat_template", None) else list(chunk))
-        inputs = tokenizer(texts, return_tensors="pt", padding=True, padding_side="left").to(device)
+        from .extract.residuals import tokenize_rendered
+        inputs = tokenize_rendered(tokenizer, texts, return_tensors="pt", padding=True,
+                                   padding_side="left").to(device)
         out = model.generate(**inputs, max_new_tokens=budget, do_sample=False,
                              pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id)
         # The think tags are kept and an open think block the prompt left is put back (issue #251).
