@@ -759,12 +759,12 @@ def judge_items(arm_dir: Path, benchmark: str = "aa_lcr", field: str | None = No
         record["subset_named_by"] = "the file name the harness wrote the subset under"
         # The subsets the id appeared in, in the order the files were read. Two files that put the same name on
         # different items are two items, and the record names both files rather than the one that overwrote.
-        record["same_id_in_more_than_one_subset"] = {k: v for k, v in sorted(ids_seen.items())
-                                                      if len(set(v)) > 1}
         record["same_pair_written_twice"] = {k: v for k, v in sorted(repeated_in_one_file.items())}
+        separated = {k: v for k, v in sorted(ids_seen.items()) if len(set(v)) > 1}
+        record["same_id_in_more_than_one_subset"] = separated
         record["read_as"] = ("the pair separates the items the harness named with the same id, so a later file "
                              "does not overwrite an earlier item"
-                             if across_subsets else "no id appeared in more than one subset file")
+                             if separated else "no id appeared in more than one subset file")
     return out
 
 
