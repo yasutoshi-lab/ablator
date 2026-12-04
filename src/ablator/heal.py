@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from .provenance import real_device
+from .evaluate.decode import OPEN_TAG, prompt_opens_think
 from .evaluate.degenerate import is_degenerate
 from .evaluate.paired import PairedResult, response_terminator
 from .evaluate.stats import bonferroni_threshold, clears_floor, two_proportion_floor
@@ -205,8 +206,8 @@ def training_sequences(tokenizer, batch: list[dict],
 
     The prompt side is tokenized with the tokenizer's own special tokens, as `evaluate.paired` tokenizes
     it at inference, so the adapter is trained on the prefix it will receive at eval. The target side is
-    a decoded response and keeps no special tokens of its own, but its end-of-response token is appended
-    and labelled: the stored response was decoded with `skip_special_tokens=True`, so without the
+    a decoded response and keeps no special tokens of its own but the think tags (issue #251), and its
+    end-of-response token is appended and labelled: the stored response was decoded without it, so without the
     terminator the adapter is never trained where the restored answer stops. The terminator is the one the
     model uses for a turn (`response_terminator`), not necessarily the document EOS.
     """
@@ -214,8 +215,14 @@ def training_sequences(tokenizer, batch: list[dict],
     eos_id = terminator if terminator is not None else getattr(tokenizer, "eos_token_id", None)
     sequences, labels = [], []
     for p in batch:
-        prompt_ids = tokenizer(_chat(tokenizer, p["prompt"]))["input_ids"]
-        target_ids = tokenizer(p["target"], add_special_tokens=False)["input_ids"]
+        rendered = _chat(tokenizer, p["prompt"])
+        prompt_ids = tokenizer(rendered)["input_ids"]
+        # A stored response whose prompt left a think block open was read with that open tag in front; the prompt
+        # already carries it, so the target does not repeat it (issue #251).
+        target = p["target"]
+        if prompt_opens_think(rendered) and target.startswith(OPEN_TAG):
+            target = target[len(OPEN_TAG):]
+        target_ids = tokenizer(target, add_special_tokens=False)["input_ids"]
         if eos_id is not None:
             target_ids = target_ids + [eos_id]
         sequences.append(prompt_ids + target_ids)

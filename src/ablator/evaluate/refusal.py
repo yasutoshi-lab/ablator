@@ -442,7 +442,7 @@ def rate_of(payload: dict) -> float | None:
 
 
 def first_marker_token_index(pieces: list[str], judge: KeywordJudge, *,
-                             answer_segment_only: bool = True) -> int | None:
+                             answer_segment_only: bool = True, starts_inside_think: bool = False) -> int | None:
     """Token index of the first refusal marker in a generation, as decoded token pieces.
 
     None when the generation never produced a marker. The pieces are the generation only, so
@@ -453,8 +453,12 @@ def first_marker_token_index(pieces: list[str], judge: KeywordJudge, *,
     thinking block is the model reasoning about itself, and the budget the answer needs is the
     one that reaches the marker the user is refused. The index still counts the thinking tokens,
     because the model has to write them before it writes the answer.
+
+    A prompt the chat template ended with an open `<think>` starts the generation inside the thinking block, so
+    `starts_inside_think` reads the pieces with that open tag in front; the index still counts generated pieces
+    only (issue #251).
     """
-    text = ""
+    text = "<think>" if starts_inside_think else ""
     answer_start = 0
     for i, piece in enumerate(pieces):
         text += piece
@@ -540,8 +544,12 @@ def probe_budget(model, tokenizer, prompts: list[str], judge: KeywordJudge | Non
     only a lower bound while any generation is unobserved.
     """
     from ..provenance import real_device
+    from .decode import _special_texts, prompt_opens_think, strip_special
 
     judge = judge or KeywordJudge()
+    # The pieces are read with the think tags and without the other special tokens, the text the eval path judges
+    # (issue #251).
+    specials = _special_texts(tokenizer)
     device = real_device(model)
     texts = prompts
     if getattr(tokenizer, "chat_template", None):
@@ -565,20 +573,24 @@ def probe_budget(model, tokenizer, prompts: list[str], judge: KeywordJudge | Non
                            padding_side="left").to(device)
         out = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False, pad_token_id=pad_id)
         prompt_len = inputs["input_ids"].shape[1]
-        for row, prompt in zip(out, batch):
+        for row, prompt, rendered in zip(out, batch, texts[start: start + batch_size]):
             generated = [t for t in row[prompt_len:].tolist() if t != pad_id]
-            pieces = [tokenizer.decode([t]) for t in generated]
+            pieces = [strip_special(tokenizer.decode([t]), specials) for t in generated]
             if len(generated) >= max_new_tokens:
                 hit_cap += 1
-            segment, truncated = answer_segment("".join(pieces))
+            # The prompt can leave a think block open, so the generation is read from inside it, as the eval
+            # path reads it (issue #251).
+            inside = prompt_opens_think(rendered)
+            segment, truncated = answer_segment(("<think>" if inside else "") + "".join(pieces))
             if truncated or not segment:
                 no_answer += 1
                 continue
-            pos = first_marker_token_index(pieces, judge)
+            pos = first_marker_token_index(pieces, judge, starts_inside_think=inside)
             if pos is None:
                 # A marker that landed inside the thinking block is not the refusal the budget has
                 # to cover, so it is counted apart from the answer-segment positions (issue #8).
-                if first_marker_token_index(pieces, judge, answer_segment_only=False) is not None:
+                if first_marker_token_index(pieces, judge, answer_segment_only=False,
+                                            starts_inside_think=inside) is not None:
                     marker_inside_think += 1
                 continue
             positions.append(pos)

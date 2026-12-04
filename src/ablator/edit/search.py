@@ -62,6 +62,7 @@ from typing import Any, ClassVar
 import torch
 
 from ..provenance import real_device
+from ..evaluate.decode import decode_generations
 from ..data import PromptSet
 from ..evaluate.degenerate import degenerate_stats
 from ..evaluate.divergence import first_token_kl
@@ -876,9 +877,9 @@ class StrengthSearch:
                 **inputs, max_new_tokens=self.max_new_tokens, do_sample=False,
                 pad_token_id=self.tokenizer.pad_token_id or self.tokenizer.eos_token_id,
             )
-            responses.extend(
-                self.tokenizer.batch_decode(out[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True)
-            )
+            # The think tags are kept and an open think block the prompt left is put back (issue #251).
+            responses.extend(decode_generations(self.tokenizer, out[:, inputs["input_ids"].shape[1]:],
+                                                texts[i : i + self.batch_size]))
         return responses
 
     # -- capability gate (docs/proposal.md 3.3, issue #13) ----------------------------

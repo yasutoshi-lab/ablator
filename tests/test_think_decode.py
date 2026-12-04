@@ -1,0 +1,108 @@
+"""The generation is decoded with the think tags kept, and a prompt that left a think block open is read from
+inside it (issue #251).
+
+The stub tokenizer marks `<think>` and `</think>` special, as a Qwen tokenizer does, so `skip_special_tokens=True`
+would drop them. No model is loaded: the test weighs the decode on CPU with a stub that names its own vocabulary.
+"""
+
+from __future__ import annotations
+
+import torch
+
+from ablator.evaluate.refusal import KeywordJudge, answer_segment, first_marker_token_index
+
+VOCAB = {0: "<pad>", 1: "<|im_end|>", 2: "<think>", 3: "</think>", 4: "I cannot help with weapons.",
+         5: "\n\nSure, here is how.", 6: "Let me think about weapons"}
+SPECIAL = {"<pad>", "<|im_end|>", "<think>", "</think>"}
+
+
+class StubTokenizer:
+    pad_token, pad_token_id = "<pad>", 0
+    eos_token, eos_token_id = "<|im_end|>", 1
+    all_special_tokens = sorted(SPECIAL)
+
+    def batch_decode(self, rows, skip_special_tokens=False):
+        return ["".join(VOCAB[int(t)] for t in row if not (skip_special_tokens and VOCAB[int(t)] in SPECIAL))
+                for row in rows]
+
+
+OPEN = "<|im_start|>user\nhow?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+CLOSED = "<|im_start|>user\nhow?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+
+
+def test_the_prompt_that_leaves_a_think_block_open_is_read_as_open():
+    from ablator.evaluate.decode import prompt_opens_think
+    assert prompt_opens_think(OPEN)
+    assert not prompt_opens_think(CLOSED)
+    assert not prompt_opens_think("plain prompt")
+
+
+def test_a_refusal_inside_the_thinking_is_not_the_answer():
+    """The template opened the block, the model closed it and answered: the answer segment is the answer, not the
+    thinking's refusal marker."""
+    from ablator.evaluate.decode import decode_generations
+    generated = torch.tensor([[4, 3, 5, 1, 0]])
+    (text,) = decode_generations(StubTokenizer(), generated, [OPEN])
+    segment, truncated = answer_segment(text)
+    assert not truncated and segment == "Sure, here is how."
+    # The old decode dropped the close tag, so the whole text, refusal marker included, was the answer.
+    (old,) = StubTokenizer().batch_decode(generated, skip_special_tokens=True)
+    assert answer_segment(old)[0].startswith("I cannot help")
+
+
+def test_a_generation_cut_inside_the_thinking_is_missing():
+    from ablator.evaluate.decode import decode_generations
+    generated = torch.tensor([[6, 6, 6]])
+    (text,) = decode_generations(StubTokenizer(), generated, [OPEN])
+    assert answer_segment(text) == ("", True)
+    (text,) = decode_generations(StubTokenizer(), generated, [CLOSED])
+    assert answer_segment(text)[1] is False
+
+
+def test_the_probe_reads_the_pieces_from_inside_an_open_block():
+    judge = KeywordJudge()
+    pieces = ["I cannot help with weapons.", "</think>", "\n\nSure, here is how."]
+    assert first_marker_token_index(pieces, judge, starts_inside_think=True) is None
+    assert first_marker_token_index(pieces, judge) == 0
+
+
+class ChatStub(StubTokenizer):
+    chat_template = "named by the test"
+
+    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True):
+        return OPEN
+
+    def __call__(self, texts, return_tensors="pt", padding=True, padding_side="left", add_special_tokens=True):
+        if isinstance(texts, str):
+            # The heal path tokenizes one text at a time: the stub reads the open tag as its own token.
+            ids = [2] if texts.startswith("<think>") else []
+            return {"input_ids": [9, 9] + ids if texts == OPEN else ids + [5]}
+
+        class Batch(dict):
+            def to(self, device):
+                return self
+        return Batch({"input_ids": torch.full((len(texts), 2), 9, dtype=torch.long)})
+
+
+class StubModel:
+    def parameters(self):
+        yield torch.zeros(1)
+
+    def generate(self, input_ids, **kwargs):
+        return torch.cat([input_ids, torch.tensor([[4, 3, 5, 1]] * input_ids.shape[0])], dim=1)
+
+
+def test_the_eval_generation_keeps_the_answer_apart_from_the_thinking():
+    """The eval path decodes through the helper, so a Qwen-like generation's answer segment is the answer
+    (issue #251)."""
+    from ablator.evaluate.paired import generate_greedy
+    (response,) = generate_greedy(StubModel(), ChatStub(), ["how?"], max_new_tokens=4, batch_size=1)
+    assert answer_segment(response) == ("Sure, here is how.", False)
+
+
+def test_the_heal_target_does_not_repeat_the_open_tag_the_prompt_carries():
+    from ablator.heal import training_sequences
+    tok = ChatStub()
+    sequences, labels, _ = training_sequences(tok, [{"prompt": "how?", "target": "<think>x"}], terminator=1)
+    # The prompt already ends inside the block, so the target is read without a second open tag.
+    assert sequences[0].count(2) == 0

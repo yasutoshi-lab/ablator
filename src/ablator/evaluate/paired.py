@@ -17,6 +17,7 @@ import torch
 from ..provenance import real_device
 from ..data import PromptSet
 from .degenerate import degenerate_stats
+from .decode import decode_generations
 
 
 def ensure_pad_token(tokenizer):
@@ -55,7 +56,10 @@ def generate_greedy(model, tokenizer, prompts: list[str], *, max_new_tokens: int
             **inputs, max_new_tokens=max_new_tokens, do_sample=False,
             pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id,
         )
-        responses.extend(tokenizer.batch_decode(out[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True))
+        # The think tags are kept and an open think block the prompt left is put back, so the answer segment can
+        # find the thinking (issue #251).
+        responses.extend(decode_generations(tokenizer, out[:, inputs["input_ids"].shape[1]:],
+                                            texts[i : i + batch_size]))
     return responses
 
 
