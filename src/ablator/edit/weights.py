@@ -34,6 +34,8 @@ UNIT_OFFSET_NORM_ARCHS = {"gemma", "gemma2", "gemma3", "gemma3_text"}
 # The smallest gain magnitude a division by the gain reads. The sign is kept: a negative gain flips the update, and
 # flooring it at a positive number would divide that entry by the floor instead (issue #243).
 GAIN_FLOOR = 1e-12
+# The columns a gain-corrected edit widens at a time (PR #304 review round 4).
+GAIN_BLOCK = 4096
 
 
 EXPERT_SCOPES = ("none", "shared", "all")
@@ -475,7 +477,7 @@ def norm_gain(weight: torch.Tensor, model_type: str | None) -> torch.Tensor:
     return weight
 
 
-def gain_projection(rows32: torch.Tensor, gain32: torch.Tensor, W: torch.Tensor, block: int = 4096) -> torch.Tensor:
+def gain_projection(rows32: torch.Tensor, gain32: torch.Tensor, W: torch.Tensor, block: int = GAIN_BLOCK) -> torch.Tensor:
     """`(D r_j)^T W` for every row, read in float32 with the gain the edit applied (PR #304 review round 3).
 
     A bf16 weight would round a Gemma gain of 1 + 2^-8 to 1 if the product were read in the weight's dtype, so the
@@ -533,14 +535,21 @@ def project_out_rows(W: torch.Tensor, r: torch.Tensor, alpha: float,
         return W - alpha * (r.T @ (r @ W))
     # The gain is read at the wider of its own precision and the weight's, so a float32 gain is not rounded to the
     # weight's dtype before it multiplies; the result is handed back in the weight's dtype (PR #304 review round 1).
+    # The rows act on the output side only, so the columns are independent: the weight is widened one block of
+    # columns at a time, and an edit holds a widened block rather than a widened copy of the whole weight (PR #304
+    # review round 4).
     dtype = torch.promote_types(W.dtype, gamma.dtype)
-    Wc, rc, gc = W.to(dtype), r.to(dtype), gamma.to(dtype)
-    DgW = gc.unsqueeze(-1) * Wc          # D W  (gamma is over output dims = rows of W)
-    if rc.dim() == 1:
-        projected = DgW - alpha * torch.outer(rc, rc @ DgW)
-    else:
-        projected = DgW - alpha * (rc.T @ (rc @ DgW))
-    return (projected / safe_gain(gc).unsqueeze(-1)).to(W.dtype)
+    rc, gc = r.to(dtype), gamma.to(dtype)
+    divisor = safe_gain(gc).unsqueeze(-1)
+    out = torch.empty_like(W)
+    for start in range(0, W.shape[1], GAIN_BLOCK):
+        DgW = gc.unsqueeze(-1) * W[:, start:start + GAIN_BLOCK].to(dtype)   # D W (gamma is over the rows of W)
+        if rc.dim() == 1:
+            projected = DgW - alpha * torch.outer(rc, rc @ DgW)
+        else:
+            projected = DgW - alpha * (rc.T @ (rc @ DgW))
+        out[:, start:start + GAIN_BLOCK] = (projected / divisor).to(W.dtype)
+    return out
 
 
 def edit_one_tensor(W: torch.Tensor, r: torch.Tensor, alpha: float, gamma: torch.Tensor | None,
@@ -677,7 +686,9 @@ def apply_edit(
                 # module path reads it. `left_j` and `proj[j]` here are rows of the matrix, not scalars: the
                 # slice is a matrix, so squaring the elementwise product would sum a different object and
                 # raise when the row is a vector (issue #132, PR #167 review round 1).
-                proj_all = (gain_projection(r32, gain32, W_base) if gain32 is not None
+                # The rows the edit projected on, rounded to the weight's dtype as the edit rounds them (PR #304
+                # review round 4).
+                proj_all = (gain_projection(r_cast.to(torch.float32), gain32, W_base) if gain32 is not None
                             else r_cast @ W_base)
                 factor32 = factor.to(torch.float32).reshape(-1) if factor is not None else None
                 left_i = left_all * factor32 if factor32 is not None else left_all
@@ -745,7 +756,10 @@ def apply_edit(
             left_all = r32 / safe_gain(gain32) if gain32 is not None else r32
             if factor32 is not None:
                 left_all = factor32 * left_all
-            proj_all = gain_projection(r32, gain32, W_base) if gain32 is not None else r_cast @ W_base
+            # The rows the edit projected on, rounded to the weight's dtype as the edit rounds them (PR #304 review
+            # round 4).
+            proj_all = (gain_projection(r_cast.to(torch.float32), gain32, W_base) if gain32 is not None
+                        else r_cast @ W_base)
             # The products are read in the weight's dtype, but the reductions run in float32: squaring and
             # summing in float16 underflows small entries and overflows a large sum, so a row can read as
             # zero or infinite, and an infinite value turns into a NaN once the trial normalizes the shares

@@ -208,3 +208,53 @@ def test_the_recorded_energy_is_read_with_the_gain_the_edit_applied():
     measured = gain_projection(rows, gain, W)
     assert measured.dtype == torch.float32
     assert abs(float(measured[0, 0]) - 2.0 ** -8 / 2 ** 0.5) < 1e-6
+
+
+def test_a_gain_corrected_edit_widens_the_weight_one_block_of_columns_at_a_time(monkeypatch):
+    """The edit holds a float32 block, not a float32 copy of the whole weight, and writes the same numbers as a
+    whole-matrix read (PR #304 review round 4)."""
+    import ablator.edit.weights as weights
+
+    torch.manual_seed(5)
+    W = torch.randn(6, 10).to(torch.bfloat16)
+    rows = torch.nn.functional.normalize(torch.randn(2, 6), dim=1).to(torch.bfloat16)
+    gain = norm_gain(torch.linspace(-0.3, 0.3, 6).to(torch.bfloat16), "gemma2")
+    whole = project_out_rows(W, rows, 0.7, gain)
+    monkeypatch.setattr(weights, "GAIN_BLOCK", 3)
+    widened = []
+    original_to = torch.Tensor.to
+
+    def spy(self, *args, **kwargs):
+        out = original_to(self, *args, **kwargs)
+        if out.dtype == torch.float32 and self.dtype == torch.bfloat16 and self.dim() == 2 and self.shape[0] == 6:
+            widened.append(tuple(self.shape))
+        return out
+
+    monkeypatch.setattr(torch.Tensor, "to", spy)
+    blocked = weights.project_out_rows(W, rows, 0.7, gain)
+    monkeypatch.setattr(torch.Tensor, "to", original_to)
+    assert torch.equal(blocked, whole)
+    assert widened and all(shape[1] <= 3 for shape in widened)
+
+
+def test_the_recorded_energy_reads_the_rows_the_edit_rounded():
+    """The record reads the rows rounded to the weight's dtype, as the edit projects on them (PR #304 review
+    round 4)."""
+    from transformers import Gemma2Config, Gemma2ForCausalLM
+
+    cfg = Gemma2Config(vocab_size=32, hidden_size=8, intermediate_size=16, num_hidden_layers=1,
+                       num_attention_heads=2, num_key_value_heads=1, head_dim=4)
+    torch.manual_seed(6)
+    model = Gemma2ForCausalLM(cfg).to(torch.bfloat16).eval()
+    modules = find_edit_modules(model)
+    gammas = resolve_gammas(model, modules)
+    name = modules["mlp"][0]
+    W = model.get_submodule(name).weight.detach().clone()
+    r = torch.nn.functional.normalize(torch.randn(8), dim=0)
+    stats = apply_edit(model, r, attn_alphas={}, mlp_alphas={0: 1.0}, attn_modules=modules["attn"],
+                       mlp_modules=modules["mlp"], gammas=gammas)
+    g = gammas["mlp"][0]
+    left = r / g
+    proj = (g * r.to(torch.bfloat16).to(torch.float32)) @ W.to(torch.float32)
+    expected = float((left ** 2).sum()) * float((proj ** 2).sum())
+    assert abs(stats["by_row"]["mlp"][0] - expected) <= 1e-6 * max(expected, 1.0)

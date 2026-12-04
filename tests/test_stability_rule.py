@@ -831,7 +831,8 @@ def test_the_per_row_measure_is_read_in_the_weight_dtype_but_reduced_in_float32(
                     left = basis[j].to(torch.float32) / g.to(torch.float32).clamp_min(1e-12)
                     # A Gemma gain is float32 (issue #243), so the projection is read with that gain in float32,
                     # the weight widened to meet it (PR #304 review round 3); the reduction stays in float32.
-                    proj = (g.to(torch.float32) * basis[j].to(torch.float32)) @ W.to(torch.float32)
+                    # The row is the one the edit projected on, rounded to the weight's dtype (round 4).
+                    proj = (g.to(torch.float32) * basis[j].to(dtype).to(torch.float32)) @ W.to(torch.float32)
                     expected += float((left ** 2).sum()) * float((proj ** 2).sum())
                 assert expected > 0.0 and math.isfinite(expected)
                 assert abs(stats["by_row"][kind][j] - round(expected, 6)) <= 1e-3 * expected
