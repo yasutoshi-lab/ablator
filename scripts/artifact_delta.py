@@ -103,13 +103,31 @@ class Checkpoint:
         matched on (issue #97, PR #110 review round 3)."""
         if self.gguf is not None:
             return self._gguf_tensor(key)
-        file = self.map.get(key) if self.map is not None else self.path.name
-        if self.map is not None and file is None:
+        found = self.resolved_key(key)
+        if found is None:
             return None
+        file = self.map[found] if self.map is not None else self.path.name
         with safe_open(self.dir / file, framework="pt") as f:
-            if key not in f.keys():  # noqa: SIM118
-                return None
-            return f.get_tensor(key)
+            return f.get_tensor(found)
+
+    def resolved_key(self, key: str) -> str | None:
+        """The key a safetensors checkpoint carries a mapped key under, or None when it carries none of them.
+
+        A checkpoint whose decoder sits inside a multimodal model carries the mapped key under its decoder prefix,
+        so a base and a safetensors control are both read there (issue #277, PR #344 review round 2). A gguf is
+        read by its own names, so the key is its own.
+        """
+        if self.gguf is not None:
+            return key
+        for candidate in delta.decoder_key_candidates(key):
+            if self.map is not None:
+                if candidate in self.map:
+                    return candidate
+                continue
+            with safe_open(self.path, framework="pt") as f:
+                if candidate in f.keys():  # noqa: SIM118
+                    return candidate
+        return None
 
     def get(self, key: str) -> torch.Tensor | None:
         """One tensor as float64, read for a comparison (issue #97, PR #110 review round 2)."""

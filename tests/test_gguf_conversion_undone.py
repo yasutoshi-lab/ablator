@@ -16,8 +16,12 @@ import torch
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
+sys.path.insert(0, str(PROJECT_ROOT))
+
+from safetensors.torch import save_file
 
 from ablator.extract import delta
+from scripts.artifact_delta import build_record
 
 HIDDEN = 4
 BASIS = torch.tensor([[0.0, 0.0, 1.0, 0.0]]).double()
@@ -117,3 +121,28 @@ def test_a_multimodal_base_is_read_under_its_decoder_prefix(tmp_path):
         row = delta.gguf_rows(path, base, BASIS, HIDDEN)[0]
         assert row["rms"] == 0.0 and row["base_key"] == f"{prefix}.0.pre_feedforward_layernorm.weight"
         assert row["checkpoint_key"] == "model.layers.0.pre_feedforward_layernorm.weight"
+
+
+def test_a_prefixed_safetensors_control_is_read_beside_the_level(tmp_path):
+    """A safetensors control of a multimodal model carries the text layers under the same decoder prefix as the
+    base, so the format check and the read both look there before calling the control unreadable (PR #344 review
+    round 2)."""
+    import argparse
+
+    norm = np.array([0.5, -0.25, 0.0, 1.5], dtype=np.float32)
+    key = "model.language_model.layers.0.pre_feedforward_layernorm.weight"
+    base_dir = tmp_path / "base"
+    base_dir.mkdir()
+    save_file({key: torch.tensor(norm)}, base_dir / "model.safetensors")
+    control_dir = tmp_path / "control"
+    control_dir.mkdir()
+    save_file({key: torch.tensor(norm + 0.5)}, control_dir / "model.safetensors")
+    basis = tmp_path / "basis.safetensors"
+    save_file({"direction": BASIS}, basis)
+    level = write_gguf(tmp_path / "gemma3.gguf", [("blk.0.ffn_norm.weight", norm + 1)],
+                       {"general.architecture": "gemma3"})
+    args = argparse.Namespace(model="m", base=str(base_dir), basis=str(basis), artifact=None, gguf=[str(level)],
+                              control=[f"F32={control_dir / 'model.safetensors'}"], top_k=2)
+    row = build_record(args)["rows"][0]
+    assert row["rms"] == 0.0 and row["base_key"] == key
+    assert row["control"]["kind"] == "control" and row["control"]["rms"] == 0.5

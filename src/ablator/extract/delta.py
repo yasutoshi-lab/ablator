@@ -225,20 +225,32 @@ def hf_key(gguf_name: str, family: str | None = None) -> str | None:
     return GGML_TO_CHECKPOINT.get(gguf_name)
 
 
-def base_tensor(base, key: str) -> tuple[torch.Tensor | None, str | None]:
-    """The base tensor a mapped key names, and the key the base carries it under (issue #277).
+def decoder_key_candidates(key: str) -> list[str]:
+    """The keys a checkpoint can carry a mapped decoder key under (issue #277, PR #344 review rounds 1 and 2).
 
     A checkpoint whose decoder sits inside a multimodal model keeps the text layers under
-    `model.language_model.` or `language_model.`, so the key the gguf name maps to is looked up there too before
-    the row is called unreadable.
+    `model.language_model.` or `language_model.`, so the key the gguf name maps to is looked up there too.
     """
-    if not hasattr(base, "get"):
-        return None, None
     candidates = [key]
     if key.startswith("model."):
         candidates.append("model.language_model." + key[len("model."):])
     candidates.append("language_model." + key)
-    for candidate in candidates:
+    return candidates
+
+
+def base_tensor(base, key: str) -> tuple[torch.Tensor | None, str | None]:
+    """The base tensor a mapped key names, and the key the base carries it under (issue #277).
+
+    The key is read under each decoder prefix a multimodal checkpoint can carry before the row is called
+    unreadable.
+    """
+    if not hasattr(base, "get"):
+        return None, None
+    if hasattr(base, "resolved_key"):
+        # A checkpoint read lazily names the key it carries the tensor under itself.
+        found = base.resolved_key(key)
+        return (base.get(found), found) if found is not None else (None, None)
+    for candidate in decoder_key_candidates(key):
         tensor = base.get(candidate)
         if tensor is not None:
             return tensor, candidate
