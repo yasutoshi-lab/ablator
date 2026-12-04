@@ -299,9 +299,12 @@ def test_the_default_card_labels_each_side_with_the_arm_its_own_record_names(tmp
     (issue #70, #206, PR #216 review round 2)."""
     run_dir = tmp_path / "run"
     manifest = init_manifest(run_dir, model="tiny", config="default")
-    update(manifest, edit={"arm": "a", "op": "removal"})
+    # The block is arm `a`'s last call: it names no operation but carries the alphas `a` applied, and arm `b`
+    # ran only its sufficiency event. Reading `b` through the block's alphas would call `b` an arm that
+    # performed a removal it never performed (issue #70, review round 8; issue #206, PR #216 review round 3).
+    update(manifest, edit={"arm": "a", "alpha_attn": 1.0, "alpha_mlp": 1.0})
     manifest["events"].append({"time": "2026-12-04T00:00:00+00:00", "event": "edit", "status": "ok",
-                               "details": {"arm": "a", "op": "removal"}})
+                               "details": {"arm": "a", "alpha_attn": 1.0, "alpha_mlp": 1.0}})
     manifest["events"].append({"time": "2026-12-04T00:01:00+00:00", "event": "sufficiency", "status": "ok",
                                "details": {"arm": "b", "op": "addition",
                                            "sides": {"base": {"rate": 0.70, "judged_n": 100},
@@ -314,11 +317,13 @@ def test_the_default_card_labels_each_side_with_the_arm_its_own_record_names(tmp
     assert kinds["sufficiency"]["arm"] == "b"
     assert kinds["sufficiency"]["read_from"] == "the sufficiency event this run wrote"
     assert kinds["sufficiency"]["measurement"]["arm"] == "b"
-    # The necessity side is arm `a`'s edit, and the card names it unmeasured because `a` evaluated nothing.
-    assert kinds["necessity"]["arm"] == "a"
+    # The necessity side is read as `a`'s removal because the block and its event name `a`; `a` evaluated
+    # nothing, so the side stays unmeasured with `a`'s arm.
+    assert kinds["necessity"]["arm"] == "a" and kinds["necessity"]["op"] == "removal"
     assert kinds["necessity"]["status"] == "unmeasured"
 
-    # A report asked for `b`, which has only its sufficiency event, cannot borrow `a`'s edit as `b`'s operation.
+    # A report asked for `b`, which has only its sufficiency event, cannot borrow `a`'s edit or `a`'s alphas as
+    # `b`'s operation.
     kinds = claim_types(load(run_dir), arm="b")
     assert kinds["sufficiency"]["arm"] == "b" and kinds["sufficiency"]["status"] == "measured"
     assert kinds["necessity"]["status"] == "unmeasured"

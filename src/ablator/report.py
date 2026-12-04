@@ -353,10 +353,14 @@ def _recorded_operation(manifest: dict, edit: dict, arm: str | None) -> tuple[st
         details = event.get("details") or {}
         if details.get("op") in MEASURES:
             return details["op"], "the edit event that recorded this arm", details.get("arm")
-    if applied(edit) or (events and applied(events[-1].get("details") or {})):
+    if applied(edit) and (arm is None or edit.get("arm") == arm):
         # A record written before issue #70 carries the alphas in the block but names no arm there, so the arm is
-        # read from the edit event that produced them (issue #70, review round 8).
+        # read from the edit event that produced them (issue #70, review round 8). An arm that performed no edit
+        # is not read as having applied another arm's alphas (issue #206, PR #216 review round 3).
         recovered = named or ((events[-1].get("details") or {}).get("arm") if events else None)
+        return "removal", "the alphas the record shows applied", recovered
+    if events and applied(events[-1].get("details") or {}):
+        recovered = (events[-1].get("details") or {}).get("arm")
         return "removal", "the alphas the record shows applied", recovered
     return None, "", None
 
