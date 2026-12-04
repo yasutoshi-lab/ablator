@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .artifacts import expected_artifact, hash_comparison
+from .artifacts import expected_artifact, failed_write_after_record, hash_comparison
 
 # The steps the pipeline names (docs/proposal.md 4.1). [6] writes a card from a record, so a reproduce run does not
 # re-run it.
@@ -245,6 +245,15 @@ def artifact_compare(original: dict[str, Any], reproduced: dict[str, Any]) -> di
     # An export that reused an artifact wrote no event of its own, so the record that names the content is the
     # event that wrote the artifact on each side, not the event named `export` (issue #150, PR #161 review
     # round 1).
+    # A write that failed after the recorded one changed the directory, so the record no longer names what is on
+    # disk on that side, and comparing its hashes would call a changed artifact the same (issue #254, PR #321
+    # review round 2).
+    for side, manifest in (("original", original), ("reproduce", reproduced)):
+        failed = failed_write_after_record(manifest)
+        if failed:
+            return {"compared": False,
+                    "reason": f"the {side} run's last {failed.get('event')} into the artifact failed after the "
+                              "recorded one, so the record does not name what is on disk"}
     a, b = expected_artifact(original), expected_artifact(reproduced)
     if not a or not b:
         side = "original" if not a else "reproduce"

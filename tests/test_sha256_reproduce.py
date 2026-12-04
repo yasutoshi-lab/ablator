@@ -544,3 +544,15 @@ def test_an_export_does_not_reuse_the_directory_a_failed_save_left(tmp_path, cap
     assert main(["export", "--run-dir", str(run), "--model", "test-model"]) == 1
     out = capsys.readouterr().out
     assert "skipping BF16 export" not in out and "failed" in out
+
+
+def test_the_reproduce_comparison_does_not_read_a_record_a_later_failed_write_overtook():
+    """A failed write after the recorded save changed the directory, so the comparison names that side as not
+    readable instead of matching its stale hashes (issue #254, PR #321 review round 2)."""
+    ok = {"event": "save", "status": "ok", "details": {"hashes": {"a.safetensors": sha("x")}}}
+    failed = {"event": "save", "status": "error", "details": {"sizes": {"a.safetensors": 3},
+                                                             "hashes": {"a.safetensors": sha("cut")}}}
+    same = {"events": [dict(ok, event="export")]}
+    result = reproduce_mod.artifact_compare({"events": [ok, failed]}, same)
+    assert result["compared"] is False and "original" in result["reason"]
+    assert reproduce_mod.artifact_compare({"events": [ok]}, same)["matched"] == ["a.safetensors"]
