@@ -158,15 +158,21 @@ def whitened_direction(harmful: torch.Tensor, harmless: torch.Tensor, *, ridge: 
     names the rank it decided and the pseudo-inverse it used. Samples that hold no spread carry no direction to
     whiten against, so nothing is read there.
     """
-    d = harmful.to(torch.float32) - harmless.to(torch.float32)
-    n = int(d.shape[0])
+    # The covariance is read on paired differences, so the pairs are the items both sides carry, the rule
+    # `median_of_means` reads. Sides of different lengths are truncated to the shorter one and the item with no
+    # partner is named, instead of the subtraction failing on a broadcast (issue #187).
+    n = min(int(harmful.shape[0]), int(harmless.shape[0]))
+    d = harmful[:n].to(torch.float32) - harmless[:n].to(torch.float32)
     mean = d.mean(dim=0)
     centered = d - mean
     gram = centered.T @ centered
     rank = int(torch.linalg.matrix_rank(gram).item())
     record = {"method": "whitened_dom", "covariance_from": covariance_from, "samples": n,
+              "harmful_samples": int(harmful.shape[0]), "harmless_samples": int(harmless.shape[0]),
               "hidden": int(d.shape[1]), "ridge": ridge, "rank_of_covariance": rank,
               "inverted_as": None, "settled": None}
+    if harmful.shape[0] != harmless.shape[0]:
+        record["unpaired"] = abs(int(harmful.shape[0]) - int(harmless.shape[0]))
     if rank == 0:
         record["direction"] = None
         record["reason"] = ("the samples carry no spread, so the covariance holds no direction to whiten "

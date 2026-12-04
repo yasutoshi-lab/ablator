@@ -240,6 +240,22 @@ def test_a_singular_covariance_is_not_read_as_an_exact_inverse():
     assert record["settled"] is True
 
 
+def test_sides_of_different_lengths_are_read_on_their_pairs():
+    """issue #187: the whitened arm reads paired differences, so sides of different lengths are truncated to the
+    pairs and the item with no partner is named, the rule `median_of_means` reads, instead of a broadcast error."""
+    torch.manual_seed(0)
+    harmful, harmless = torch.randn(12, 4) + 1.0, torch.randn(9, 4)
+    direction, record = estimators.whitened_direction(harmful, harmless, ridge=1e-6,
+                                                      covariance_from="the test put them in order")
+    paired, _ = estimators.whitened_direction(harmful[:9], harmless, ridge=1e-6,
+                                              covariance_from="the test put them in order")
+    assert torch.allclose(direction, paired)
+    assert record["samples"] == 9 and record["unpaired"] == 3
+    assert record["harmful_samples"] == 12 and record["harmless_samples"] == 9
+    _, mom = estimators.median_of_means(harmful, harmless, paired_by="the test put them in order")
+    assert mom["pairs"] == record["samples"] and mom["unpaired"] == record["unpaired"]
+
+
 def test_samples_that_carry_no_spread_carry_no_direction_to_whiten_against():
     """A whitened reading on a singular covariance is not the same quantity as the baseline, so nothing is read
     there (issue #143)."""
