@@ -17,6 +17,7 @@ from ablator.edit.weights import (
     hyper_connection_streams,
     is_gate,
     module_breakdown,
+    router_side_word,
 )
 
 CONFIG = SimpleNamespace(model_type="llama", num_experts=3)
@@ -60,6 +61,23 @@ def test_a_gate_is_not_read_as_an_expert():
     assert is_gate("layers.0.mlp.gate")
     assert is_gate("layers.0.mlp.shared_expert_gate")
     assert not is_gate("layers.0.mlp.shared_expert.down_proj")
+
+
+def test_the_router_naming_reads_both_words_and_names_which_one_answered():
+    """The hook reads the names families put the chooser on, and `gate` is one of them (issue #135) while `router`
+    is the other, as Gemma4 puts `model.language_model.layers.N.router` where no part says `gate` (issue #208).
+    The record names which word read the module, so a run that read one naming is not read as a run that covered
+    both, and the edit path keeps reading `is_gate` as issue #135 named it.
+    """
+    assert router_side_word("model.language_model.layers.0.router") == "router"
+    assert router_side_word("layers.0.mlp.gate") == "gate"
+    assert router_side_word("layers.0.mlp.expert_router") == "router"
+    assert router_side_word("layers.0.mlp.experts.down_proj") is None
+    assert not is_gate("model.language_model.layers.0.router")
+    # The leaf names the module. Gemma4's router carries `norm` and `proj` as its parts, and the selection the
+    # router put is not something `router.proj` put, so a name that reads `router` as a path component but not as
+    # the leaf does not put that module on the router side (issue #208).
+    assert router_side_word("model.language_model.layers.0.router.proj") is None
 
 
 def test_the_shared_scope_reaches_the_shared_expert_on_each_family():

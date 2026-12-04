@@ -180,6 +180,70 @@ def test_the_hook_counts_the_router_and_names_the_gate_it_did_not_count(tmp_path
     assert [n["module"] for n in skipped] == ["layers.0.mlp.shared_expert_gate"]
 
 
+def test_the_hook_reads_the_router_naming_and_records_which_word_read_it():
+    """Gemma4 puts its chooser on `layers.N.router`, where no part says `gate`, so the hook read nothing before
+    the naming covered `router` too. The record names which word read the module, so the two namings are not read
+    as one rule, and a `shared_expert_gate` stays on the shared side: the naming does not move it to the router
+    side because it scales an expert instead of choosing one. The hook reads the leaf, so `router.proj` is named
+    as a module the router contains, not as a router that put a selection (issue #208)."""
+    from torch import nn
+
+    from ablator.extract.routing import attach_router_counters
+
+    class Router(nn.Module):
+        def __init__(self, out):
+            super().__init__()
+            self.out = out
+
+        def forward(self, hidden):
+            return self.out
+
+    model = nn.Module()
+    model.layers = nn.ModuleList([nn.Module()])
+    model.layers[0].router = Router(torch.tensor([[[1.0, 3.0, 0.0, 2.0]]]))
+    model.layers[0].router.proj = Router(torch.tensor([[[0.0, 1.0, 2.0, 3.0]]]))
+    model.layers[0].mlp = nn.Module()
+    model.layers[0].mlp.gate = Router(torch.tensor([[[2.0, 1.0, 3.0, 0.0]]]))
+    model.layers[0].mlp.shared_expert_gate = Router(torch.zeros(1, 1, EXPERTS))
+
+    counters = RouterCounters(top_k=1, position="all_tokens")
+    counters.pending_mask = torch.ones(1, 1)
+    handles, named = attach_router_counters(model, {"harmful": counters}, {"side": "harmful"})
+    model.layers[0].router(torch.zeros(1, 1))
+    model.layers[0].router.proj(torch.zeros(1, 1))
+    model.layers[0].mlp.gate(torch.zeros(1, 1))
+    model.layers[0].mlp.shared_expert_gate(torch.zeros(1, 1))
+    for handle in handles:
+        handle.remove()
+
+    # The router put expert 1 and the gate put expert 2 on the same layer. The `router.proj` put expert 3 on its
+    # output, but the hook reads the module the leaf names, not the module the router contains, so the count kept
+    # nothing from `router.proj` (issue #208).
+    assert counters.counts[0] == [0, 1, 1, 0]
+    assert len(handles) == 2
+    counted = {n["module"]: n for n in named if "counted" in n["read_as"]}
+    assert sorted(counted) == ["layers.0.mlp.gate", "layers.0.router"]
+    assert counted["layers.0.router"]["attached_by"] == "router"
+    assert counted["layers.0.mlp.gate"]["attached_by"] == "gate"
+    skipped = [n for n in named if "did not count" in n["read_as"]]
+    assert [n["module"] for n in skipped] == ["layers.0.router.proj", "layers.0.mlp.shared_expert_gate"]
+    assert "`router` contains" in skipped[0]["read_as"]
+    assert "shared side" in skipped[1]["read_as"]
+
+
+def test_the_error_names_which_side_read_no_router():
+    """A config that put an expert count names a model that chooses experts, so a hook that attached nothing is
+    the side the hook read no name on, not a model with no routers. A config that put no count names nothing as a
+    router, and the run can only say that no name put one on the side the hook reads (issue #208)."""
+    from ablator.extract.routing import no_router_reason
+
+    gemma = SimpleNamespace(model_type="gemma4", num_experts=EXPERTS)
+    assert "the hook read no module by the names it knows for routers" in no_router_reason(gemma)
+    assert f"{EXPERTS} experts" in no_router_reason(gemma)
+    assert "the model names no router" in no_router_reason(SimpleNamespace(model_type="llama"))
+    assert "the model names no router" in no_router_reason(None)
+
+
 class FakeTokenizer:
     """The call the run hands prompts to; the mask the batch carries is what the count reads on (issue #133)."""
 

@@ -363,10 +363,13 @@ def cmd_routing(args: argparse.Namespace) -> int:
     size = int(batch_record["used"])
     handles, named = routing.attach_router_counters(model, counters, current)
     if not handles:
+        # The hook reading no name that puts a router is not the same as the model naming no router, so the error
+        # names which side it is (issue #208).
+        reason = routing.no_router_reason(model.config)
         manifest_mod.append_event(run_dir, manifest, "routing", status="error", model=args.model, arm=args.arm,
-                                  reason="the model names no router the hook can count on, so no selection was read",
-                                  gates_named=named, batch_search=batch_record, batch_size=args.batch_size)
-        print("NO ROUTER: the model names no gate module the hook can count (issue #133)")
+                                  reason=reason, gates_named=named, batch_search=batch_record,
+                                  batch_size=args.batch_size)
+        print(f"NO ROUTER: {reason} (issue #133, #208)")
         return 1
 
     device = next(model.parameters()).device
