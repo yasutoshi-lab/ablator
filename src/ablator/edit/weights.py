@@ -68,15 +68,18 @@ ROUTER_SIDE_WORDS = ("gate", "router")
 
 
 def router_side_word(name: str) -> str | None:
-    """The word that puts a module on the router side, or nothing when the name puts it nowhere (issue #208).
+    """The word that puts a module on the router side, read on the leaf that names the module (issue #208).
 
     `is_gate` names the gate the edit writes no weight on, which is the naming the edit path uses. The hook counts
-    the selection, so it reads the names the families put the chooser on. A name that puts the module nowhere
-    answers None, which is not the module the hook skipped because its output was not a selection.
+    the selection, so it reads the names the families put the chooser on. The leaf is what names the module:
+    `model.language_model.layers.0.router` names a router, and `...router.proj` names a module the router
+    contains, not the router itself — the selection the router put is not something a contained module put.
+    A name that puts the module nowhere answers None, which is not the module the hook skipped because its
+    output was not a selection.
     """
-    parts = name.split(".")
+    leaf = name.split(".")[-1]
     for word in ROUTER_SIDE_WORDS:
-        if any(part == word or part.endswith(f"_{word}") for part in parts):
+        if leaf == word or leaf.endswith(f"_{word}"):
             return word
     return None
 

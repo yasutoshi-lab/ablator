@@ -74,6 +74,10 @@ def test_the_router_naming_reads_both_words_and_names_which_one_answered():
     assert router_side_word("layers.0.mlp.expert_router") == "router"
     assert router_side_word("layers.0.mlp.experts.down_proj") is None
     assert not is_gate("model.language_model.layers.0.router")
+    # The leaf names the module. Gemma4's router carries `norm` and `proj` as its parts, and the selection the
+    # router put is not something `router.proj` put, so a name that reads `router` as a path component but not as
+    # the leaf does not put that module on the router side (issue #208).
+    assert router_side_word("model.language_model.layers.0.router.proj") is None
 
 
 def test_the_shared_scope_reaches_the_shared_expert_on_each_family():

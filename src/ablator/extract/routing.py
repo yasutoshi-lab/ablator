@@ -478,16 +478,28 @@ def attach_router_counters(model, counters_by_side: dict[str, RouterCounters],
 
     A gate is read as a router only when the name puts it on the router side; a module that outputs logits and is
     named `shared_expert_gate` scales an expert, it does not choose one. The hook reads the names that put the
-    chooser on the router side — `gate` as issue #135 read it, and `router` as Gemma4 puts its chooser — and the
-    record names which word read the module, so the two namings are not read as one rule. The names the hook did
-    not attach to are named apart so a caller cannot read a skipped module as a module that selected nothing.
+    chooser on the router side — `gate` as issue #135 read it, and `router` as Gemma4 puts its chooser — on the
+    leaf that names the module, so a module the router contains (`...router.proj`) is not read as the router that
+    put the selection. The record names which word read the module, so the two namings are not read as one rule.
+    The names the hook did not attach to are named apart so a caller cannot read a skipped module as a module that
+    selected nothing.
     """
-    from ..edit.weights import _layer_index, classify_expert, router_side_word
+    from ..edit.weights import ROUTER_SIDE_WORDS, _layer_index, classify_expert, router_side_word
 
     handles, named = [], []
     for name, module in model.named_modules():
         word = router_side_word(name)
         if word is None:
+            # A name that carries a router side word as a path component, not as the leaf, names a module the
+            # word's module contains. The record names the contained module as not the router itself, so a caller
+            # cannot read it as a module that put the selection (issue #208).
+            parts = name.split(".")
+            parent = next((p for p in parts[:-1] if any(p == w or p.endswith(f"_{w}") for w in ROUTER_SIDE_WORDS)),
+                           None)
+            if parent:
+                named.append({"module": name, "read_as": f"the module the name `{parent}` puts, read as what "
+                                                         f"`{parent}` contains, not `{parent}` itself. The hook did "
+                                                         "not count it"})
             continue
         if classify_expert(name) == "shared":
             named.append({"module": name, "read_as": f"the name puts this {word} on the shared side, so it scales "
