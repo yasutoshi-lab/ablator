@@ -134,3 +134,12 @@ def test_an_empty_prompt_set_reads_an_empty_stack(tiny_model_and_tokenizer):
     tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
     states = collect_hidden_states(model, tokenizer, PromptSet("empty", []), device="cpu")
     assert tuple(states.shape) == (4, 0, 32)
+
+
+def test_a_tie_entry_set_to_none_does_not_order_the_trials():
+    """PR #240 review round 1: a `none` tie is recorded, not minimized."""
+    rule = scorers.resolve_rule({"name": "keyword_refusal", "then": [{"name": "first_token_kl", "direction": "none"}]},
+                                [], energy_budget=None)
+    low = scorers.rule_key({"refusal_rate": 0.1, "kl": 0.01, "trial_id": "b"}, rule)
+    high = scorers.rule_key({"refusal_rate": 0.1, "kl": 0.9, "trial_id": "a"}, rule)
+    assert low[1] == high[1] == (1, 0.0) and high < low

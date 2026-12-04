@@ -154,6 +154,11 @@ def rule_key(trial: dict[str, Any], rule: dict[str, Any],
         # A rule the registry does not hold has no field to read, so it reads no value: the trial is not put
         # ahead of a trial the rule could read (issue #141).
         field = entry.get("reads")
+        if entry.get("direction") == "none":
+            # A measure the config set to `none` is recorded but not optimized, so it puts every trial in the same
+            # place rather than being minimized (issue #193, PR #240 review round 1).
+            key.append((1, 0.0))
+            continue
         value = read(trial, field) if field else None
         if value is None:
             key.append((1, 0.0))
