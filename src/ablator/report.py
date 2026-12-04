@@ -285,7 +285,10 @@ def edit_record(manifest: dict, arm: str | None = None) -> dict:
     its own event; without an arm name the last call's block is all that is left.
     """
     if arm is not None:
-        for event in manifest.get("events", []):
+        # The latest edit of the arm: a second edit of the same arm replaces the weights the first one wrote, so
+        # the gate and the card read the criteria and the settings the current weights were made under, not the
+        # first call's (issue #247). It is the same choice the block makes for a run without an arm name.
+        for event in reversed(manifest.get("events", [])):
             if event.get("event") == "edit" and (event.get("details") or {}).get("arm") == arm:
                 return event["details"]
     return manifest.get("edit") or {}
@@ -448,15 +451,14 @@ def _refusal_producer(manifest: dict) -> dict | None:
 def _edit_event(manifest: dict, arm: str | None, named: bool) -> dict | None:
     """The edit event the report reads for this arm (issue #70, review rounds 6, 11 and 12).
 
-    `edit_record()` reads the first event that names the arm, so the attribution has to use the same event: the
-    card reports that edit's settings and operation, and a rate measured by another edit of the same arm cannot
-    be attributed to the one being reported. A report requested without an arm name reads the block, which is
-    the last call's record, so its matching event is the last edit — recovering the arm name from it does not
-    move the selection back to that arm's first edit.
+    `edit_record()` reads the latest event that names the arm (issue #247), so the attribution has to use the same
+    event: the card reports that edit's settings and operation, and a rate measured by another edit of the same arm
+    cannot be attributed to the one being reported. A report requested without an arm name reads the block, which
+    is the last call's record, so its matching event is the last edit.
     """
     events = [event for event in manifest.get("events", []) if event.get("event") == "edit"]
     if named and arm is not None:
-        for event in events:
+        for event in reversed(events):
             if (event.get("details") or {}).get("arm") == arm:
                 return event
         return None

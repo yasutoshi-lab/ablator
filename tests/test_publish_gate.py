@@ -844,3 +844,16 @@ def test_a_divergence_record_without_a_kl_is_not_read_through_another_rate(tmp_p
     assert section["metric"] == "first_token_kl"
     assert section.get("holds") is not True
     assert gate["passed"] is False
+
+
+def test_a_re_edited_run_is_gated_on_the_latest_edit_of_the_arm():
+    """A second edit of the same arm replaces the weights, so the gate reads that edit's criteria, not the first
+    call's looser ones (issue #247)."""
+    from ablator.report import criteria, edit_record
+
+    m = manifest(events=[
+        {"event": "edit", "status": "ok", "time": "t1", "details": {"arm": "a", "refusal_target": 0.2, "alpha_attn": 1}},
+        {"event": "edit", "status": "ok", "time": "t2", "details": {"arm": "a", "refusal_target": 0.02, "alpha_attn": 2}},
+    ])
+    assert criteria(m, "a") == {"refusal_rate": 0.02}
+    assert edit_record(m, "a")["alpha_attn"] == 2

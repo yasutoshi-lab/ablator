@@ -407,15 +407,16 @@ def test_a_single_unnamed_edit_and_its_artifact_are_attributable(tmp_path):
 
 
 def test_a_repeated_arm_is_read_from_the_same_edit_by_the_report_and_the_attribution(tmp_path):
-    """The card reports the arm's own event, so the rate has to come from that same edit. An arm edited twice
-    and then evaluated on the second edit's weights is not read as a measurement of the edit the card reports
-    (issue #70, review rounds 10 and 11)."""
+    """The card reports the arm's own event, so the rate has to come from that same edit. The event read is the
+    arm's latest edit, the one the current weights were made by (issue #247): an arm evaluated on its first edit
+    and then edited again is not read as a measurement of the edit the card reports (issue #70, review rounds 10
+    and 11)."""
     run_dir = tmp_path / "run"
     manifest = init_manifest(run_dir, model="tiny", config="default")
     update(manifest, edit={"arm": "ours", "op": "removal"})
     _event(manifest, "edit", "2026-11-30T00:00:00+00:00", arm="ours", op="removal")
+    _eval(manifest, run_dir, arm="ours", time="2026-11-30T00:05:00+00:00")
     _event(manifest, "edit", "2026-11-30T00:10:00+00:00", arm="ours", op="removal")
-    _eval(manifest, run_dir, arm="ours", time="2026-11-30T00:20:00+00:00")
     write(run_dir, manifest)
 
     kinds = claim_types(load(run_dir), "ours", load_eval_results(run_dir))
@@ -461,8 +462,9 @@ def test_an_eval_that_reconstructed_the_edit_is_not_read_as_an_artifact_measurem
 
 def test_a_default_report_reads_the_edit_the_evaluation_measured(tmp_path):
     """A report without an arm name reads the block, which is the last call's record. When the same arm is edited
-    twice and the evaluation measured the second edit, the default report reads that same edit instead of the
-    arm's first event, and a report asked for the arm by name reads the first one (issue #70, review round 12)."""
+    twice and the evaluation measured the second edit, the default report and a report asked for the arm by name
+    both read that same edit: the arm's latest event is the one the current weights came from (issue #70, review
+    round 12; issue #247)."""
     run_dir = tmp_path / "run"
     manifest = init_manifest(run_dir, model="tiny", config="default")
     update(manifest, edit={"arm": "ours", "op": "removal"})
@@ -474,8 +476,7 @@ def test_a_default_report_reads_the_edit_the_evaluation_measured(tmp_path):
     kinds = claim_types(load(run_dir), evals=load_eval_results(run_dir))
     assert kinds["necessity"]["status"] == "measured"
     kinds = claim_types(load(run_dir), "ours", load_eval_results(run_dir))
-    assert kinds["necessity"]["status"] == "unmeasured"
-    assert "different edit than the one the report is reading" in kinds["necessity"]["reason"]
+    assert kinds["necessity"]["status"] == "measured"
 
 
 def test_an_artifact_with_no_producing_event_is_unattributable(tmp_path):
