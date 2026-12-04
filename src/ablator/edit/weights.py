@@ -430,7 +430,7 @@ def _held_entry(weights_map, key):
     return weights_map[key]
 
 
-def edit_tensor(model, module_name: str):
+def edit_tensor(model, module_name: str, hold: bool = True):
     """The tensor edits must land on: the module's param, or the hook's weights_map
     entry when the module was offloaded (its param is meta without data)."""
     mod = model.get_submodule(module_name)
@@ -440,10 +440,10 @@ def edit_tensor(model, module_name: str):
     # The same read `edit_param` makes: a lazy reader (a safetensors-indexed offload) answers a new tensor per
     # lookup, so the hook's map is rekeyed to a plain dict first. Returning the lookup without it handed the edit a
     # tensor the hook does not hold, and the next forward read the weight as it was (issue #248).
-    return edit_param(model, f"{module_name}.weight")
+    return edit_param(model, f"{module_name}.weight", hold=hold)
 
 
-def edit_param(model, param_name: str):
+def edit_param(model, param_name: str, hold: bool = True):
     """The tensor an edit has to land on for a parameter name, not a module name (issue #132).
 
     `edit_tensor` reads a module's `weight`. A fused expert parameter is named by the parameter itself, so the
@@ -452,6 +452,9 @@ def edit_param(model, param_name: str):
     does not hold would be recorded as an edit while the next forward reads the original weight (issue #132,
     PR #167 review round 1, following the rule issue #149 set for the adapter path). The caller writes through
     whatever this returns and records which side it wrote into.
+
+    `hold=False` is a read that writes nothing: the map is not rekeyed and the tensor is not kept, so a caller that
+    only reads (an adapter export) does not load a disk-offloaded module into RAM (PR #315 review round 2).
     """
     param = model.get_parameter(param_name)
     if param is None or param.device.type != "meta":
@@ -460,6 +463,14 @@ def edit_param(model, param_name: str):
     if owner is None:
         return param
     hook = owner._hf_hook
+    if not hold:
+        # A read that writes nothing does not have to keep the tensor: the value is read from the map as it stands,
+        # so a disk-offloaded weight read only to export an adapter goes back to disk afterwards (PR #315 review
+        # round 2).
+        try:
+            return hook.weights_map[key]
+        except (KeyError, TypeError):
+            return param
     plain = _plain_weights_map(hook, owner)
     hook.weights_map = plain
     try:

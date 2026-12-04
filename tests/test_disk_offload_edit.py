@@ -65,3 +65,17 @@ def test_the_edit_holds_only_the_entries_it_wrote(tmp_path):
         assert set(dict.keys(held)) == {"weight"}
     untouched = model.get_submodule("model.layers.0.self_attn.q_proj")._hf_hook.weights_map
     assert not isinstance(untouched, dict)
+
+
+def test_a_read_that_writes_nothing_keeps_no_offloaded_weight(tmp_path):
+    """An adapter export reads the weights and writes none, so the read leaves the lazy map as it was and holds no
+    tensor (PR #315 review round 2)."""
+    from accelerate import disk_offload
+
+    model = _tiny_llama()
+    disk_offload(model, tmp_path / "offload", execution_device=torch.device("cpu"))
+    name = find_edit_modules(model)["attn"][0]
+    lazy = model.get_submodule(name)._hf_hook.weights_map
+    W = edit_tensor(model, name, hold=False)
+    assert W.device.type == "cpu" and W.shape == (8, 8)
+    assert model.get_submodule(name)._hf_hook.weights_map is lazy

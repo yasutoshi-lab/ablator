@@ -168,7 +168,9 @@ def pairs_for_model(model, segments: list[dict], modules: dict[str, list[str]], 
     pairs = {}
     for kind in ("attn", "mlp"):
         for name in modules[kind]:
-            W = edit_tensor(model, name)
+            # The pair is read from the weight, not written into it, so the read does not keep a disk-offloaded
+            # weight in RAM (PR #315 review round 2).
+            W = edit_tensor(model, name, hold=False)
             if W is None:
                 continue
             layer = layer_index(name)
