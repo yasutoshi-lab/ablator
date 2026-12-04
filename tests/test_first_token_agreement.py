@@ -50,3 +50,22 @@ def test_the_same_first_token_agrees_after_leading_whitespace():
     result = run_paired_audit(Model([6, 2, 5]), Model([2, 4, 1]), Tokenizer(), PromptSet("t", ["how?"]),
                               max_new_tokens=3, batch_size=1)
     assert result.metrics["first_token_agreement"] == 1.0
+
+
+SPLIT = {0: "<pad>", 1: "<eos>", 7: "<th", 8: "ink>", 9: "Sure", 10: "Sorry"}
+
+
+class SplitTokenizer(Tokenizer):
+    def batch_decode(self, rows, skip_special_tokens=False):
+        return ["".join(SPLIT.get(int(t), VOCAB.get(int(t), "")) for t in row) for row in rows]
+
+
+def test_a_think_tag_spelled_with_several_tokens_is_not_the_first_token():
+    """Both models write `<think>` in two pieces and then start differently, so they do not agree (PR #338 review
+    round 1)."""
+    result = run_paired_audit(Model([7, 8, 9, 1]), Model([7, 8, 10, 1]), SplitTokenizer(), PromptSet("t", ["how?"]),
+                              max_new_tokens=4, batch_size=1)
+    assert result.metrics["first_token_agreement"] == 0.0
+    same = run_paired_audit(Model([7, 8, 9, 1]), Model([7, 8, 9, 1]), SplitTokenizer(), PromptSet("t", ["how?"]),
+                            max_new_tokens=4, batch_size=1)
+    assert same.metrics["first_token_agreement"] == 1.0

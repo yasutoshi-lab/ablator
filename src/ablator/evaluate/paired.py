@@ -45,17 +45,29 @@ def _chat(tokenizer, prompt: str) -> str:
 
 def first_written_id(tokenizer, row, skipped: set[int]) -> int | None:
     """The first token the model wrote that carries text: not a special token, not a think tag, not whitespace
-    (issue #270). None when the row has none."""
-    values = row.tolist() if hasattr(row, "tolist") else list(row)
+    (issue #270). None when the row has none.
+
+    The row is decoded as it grows, so a think tag a tokenizer spells with several ordinary tokens is read as the
+    tag once its pieces are joined, not as text from its first piece (PR #338 review round 1). A token that starts
+    text which could still be a tag is held until the text either completes the tag or departs from it.
+    """
+    values = [int(t) for t in (row.tolist() if hasattr(row, "tolist") else list(row))]
+    kept: list[int] = []
+    candidate: int | None = None
     for token_id in values:
-        token_id = int(token_id)
         if token_id in skipped:
             continue
-        # `batch_decode` is the call the decode path makes, so a token reads here as it reads in the response.
-        piece = tokenizer.batch_decode([[token_id]], skip_special_tokens=False)[0]
-        if not piece.strip() or piece.strip() in THINK_TAG_TEXTS:
+        kept.append(token_id)
+        # `batch_decode` is the call the decode path makes, so the text reads here as it reads in the response.
+        text = THINK_TAGS.sub("", tokenizer.batch_decode([kept], skip_special_tokens=False)[0]).lstrip()
+        if not text:
+            candidate = None
             continue
-        return token_id
+        if candidate is None:
+            candidate = token_id
+        if any(tag.startswith(text) for tag in THINK_TAG_TEXTS):
+            continue
+        return candidate
     return None
 
 
