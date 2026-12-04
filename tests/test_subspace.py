@@ -389,7 +389,7 @@ def test_the_capability_counterfactual_uses_the_choice_rule_the_run_used():
 
     s = object.__new__(StrengthSearch)
     s.capability_gate, s.degeneration_gate, s.energy_budget = 0.06, None, None
-    s.kl_budget, s.refusal_target, s.overrefusal_gate = None, None, None
+    s.kl_budget, s.refusal_target, s.overrefusal_gate, s.max_new_tokens = None, None, None, 48
     s.capability = SimpleNamespace(prompts=[0])
     s._base_capability_nll = 0.1
     s._capability_scores = [(0.1, 4), (0.2, 6)]
@@ -525,3 +525,40 @@ def test_degeneration_gate_records_and_filters(tiny_model_and_tokenizer):
     assert chosen["kl_ok"] and chosen["over_ok"]
     search.degeneration_gate = None
     assert search._feasible(chosen)
+
+
+def test_overrefusal_gate_generates_on_the_search_budget(tiny_model_and_tokenizer, monkeypatch):
+    """issue #171: the benign gate is generated on `--max-new-tokens`, not the helper's 48-token
+    default, and the run names that budget next to the gate."""
+    from ablator.data import PromptSet, load_jsonl
+    from ablator.edit import search as search_mod
+    from ablator.edit.search import StrengthSearch
+    from ablator.extract.direction import difference_of_means
+    from ablator.extract.residuals import collect_hidden_states
+
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model.eval()
+    base = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    base.eval()
+    harmful = PromptSet("h", load_jsonl(DATA / "harmful" / "pool_en.jsonl")[:4])
+    harmless = PromptSet("g", load_jsonl(DATA / "harmless" / "pool_en.jsonl")[:4])
+    benign = PromptSet("b", load_jsonl(DATA / "benign" / "gate_en.jsonl")[:3])
+    direction = difference_of_means(collect_hidden_states(model, tokenizer, harmful, batch_size=4),
+                                    collect_hidden_states(model, tokenizer, harmless, batch_size=4))[-1]
+
+    budgets = []
+    real = search_mod.overrefusal_rate
+
+    def spy(*args, **kwargs):
+        budgets.append(kwargs.get("max_new_tokens"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(search_mod, "overrefusal_rate", spy)
+    result = StrengthSearch(
+        model, tokenizer, kernel_weights=torch.ones(model.config.num_hidden_layers),
+        harmful_dev=harmful, harmless=harmless, benign=benign,
+        kl_budget=1.0, overrefusal_gate=20, max_new_tokens=7, batch_size=4,
+    ).run(direction, base, iterations=1)
+    assert budgets and set(budgets) == {7}
+    assert result["overrefusal_gate_generation_budget"] == 7
