@@ -1604,6 +1604,10 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "search_trace": result.get("trace", [result.get("chosen", {})]),
         "shape_trials": result.get("shape_trials"),
         "non_monotonic": result.get("non_monotonic", False),
+        # Whether the run's points could have shown a violation: a bisection without the grid cannot, so its
+        # `non_monotonic: false` is not a reading that the assumption held (issue #257, PR #324 review round 2).
+        "monotonicity_checked": result.get("monotonicity_checked", False),
+        "monotonicity_by_stage": result.get("monotonicity_by_stage"),
         # Where the monotonicity assumption broke, and whether the grid fallback ran (issue #4).
         "monotonic_violations": result.get("monotonic_violations", []),
         "multi_start": args.multi_start,
@@ -1679,6 +1683,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
         **scorer_block,
         energy_budget=args.energy_budget, energy_at_choice=result["chosen"].get("energy_removed"),
         non_monotonic=result.get("non_monotonic", False),
+        monotonicity_checked=result.get("monotonicity_checked", False),
+        monotonicity_by_stage=result.get("monotonicity_by_stage"),
         monotonic_violations=result.get("monotonic_violations", []),
         multi_start=args.multi_start, multi_start_used=result.get("multi_start_used", False),
         # The sampler is per-call too, so the arm's trace can be read as a bisection or as draws

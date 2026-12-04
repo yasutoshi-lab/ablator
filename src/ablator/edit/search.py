@@ -54,6 +54,7 @@ for the evaluation (issue #141).
 
 from __future__ import annotations
 
+import math
 import random
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -982,10 +983,16 @@ class StrengthSearch:
         # the other two belong to a subspace it never touched.
         self._rank_in_use = self.direction.shape[0] if self.direction.dim() == 2 else 1
 
-        # Stage 1: attention only (search alpha_attn with alpha_mlp = 0).
+        # The alphas each stage read, with their feasibility, so the grid can be read against them after the fact,
+        # and what each stage's points could say about the monotonicity (issue #257).
+        self._bisection_points: dict[int, list[tuple[float, bool, bool]]] = {}
+        self._monotonicity_by_stage: dict[int, str] = {}
+        # Stage 1: attention only (search alpha_attn with alpha_mlp = 0). Its grid runs before stage 2, so a
+        # strength the grid recovers is the one stage 2 is searched at (PR #324 review round 2).
         best_attn = self._stage_search(
             lambda a: self._evaluate_trial(a, 0.0), alpha_max, iterations, stage=1
         )
+        best_attn = self._grid_check(1, alpha_max, best_attn, lambda a: self._evaluate_trial(a, 0.0, from_grid=True))
         best = self._evaluate_trial(best_attn, 0.0)
 
         # Stage 2: add MLP only if the refusal target is not met. A trial with nothing judged has no
@@ -996,22 +1003,9 @@ class StrengthSearch:
             best_mlp = self._stage_search(
                 lambda m: self._evaluate_trial(best_attn, m), alpha_max, iterations, stage=2
             )
+            best_mlp = self._grid_check(2, alpha_max, best_mlp,
+                                        lambda m: self._evaluate_trial(best_attn, m, from_grid=True))
             best = self._evaluate_trial(best_attn, best_mlp)
-
-        # Multi-start fallback (issue #4): a recorded violation says the maximum the binary search
-        # returned may be local, so re-evaluate the range on a grid and let the selection rule
-        # choose over every recorded trial. Off by default: the grid costs one generation pass per
-        # point, which is what the search budget is normally spent on. The violation itself is
-        # always recorded, with or without the fallback.
-        if self.multi_start > 0 and self.trace.violations:
-            self.trace.multi_start_used = True
-            for stage in sorted({v["stage"] for v in self.trace.violations}):
-                for k in range(1, self.multi_start + 1):
-                    grid_alpha = alpha_max * k / self.multi_start
-                    if stage == 1:
-                        self._evaluate_trial(grid_alpha, 0.0, from_grid=True)
-                    else:
-                        self._evaluate_trial(best_attn, grid_alpha, from_grid=True)
 
         # Selection rule over recorded feasible trials: min refusal, then min KL, or the removal
         # energy itself when an energy budget was set (issue #10), or the measure the config named (#141).
@@ -1035,6 +1029,12 @@ class StrengthSearch:
             "monotonic_violations": [dict(v) for v in self.trace.violations],
             "multi_start": self.multi_start,
             "multi_start_used": self.trace.multi_start_used,
+            # Whether the run's points could have shown a violation, per stage and over the run: a bisection alone
+            # cannot, so a binary run without the grid names the assumption as not checked (issue #257, PR #324
+            # review rounds 1 and 2).
+            "monotonicity_by_stage": dict(self._monotonicity_by_stage),
+            "monotonicity_checked": all(not v.startswith("not checked")
+                                        for v in self._monotonicity_by_stage.values()),
             # Which sampler picked these alphas (issue #5): a trace cannot be read as "the maximum the
             # search reached" when the sampler was TPE.
             "search_sampler": self.search_sampler,
@@ -1088,6 +1088,9 @@ class StrengthSearch:
                 "non_monotonic": result["non_monotonic"],
                 "monotonic_violations": result.get("monotonic_violations", []),
                 "multi_start_used": result.get("multi_start_used", False),
+                # Whether this trial's points could have shown a violation (issue #257, PR #324 review round 2).
+                "monotonicity_checked": result.get("monotonicity_checked", False),
+                "monotonicity_by_stage": result.get("monotonicity_by_stage", {}),
                 "search_sampler": result.get("search_sampler", self.search_sampler),
                 "good_part_read_on": result.get("good_part_read_on"),
                 "choice_read_on": result.get("choice_read_on"),
@@ -1108,6 +1111,10 @@ class StrengthSearch:
                 "chosen": None, "edit_applied": False,
                 "choice_read_on": "nothing: no rank's rule reached a point",
                 "trace": [], "non_monotonic": any(t["non_monotonic"] for t in rank_trials),
+            "monotonicity_checked": all(t["monotonicity_checked"] for t in rank_trials),
+            # Each rank's own per-stage reading, so the record can say which stage of which rank was not checked
+            # (PR #324 review round 4).
+            "monotonicity_by_stage": {f"rank {t['rank']}": t["monotonicity_by_stage"] for t in rank_trials},
                 "monotonic_violations": [v for t in rank_trials for v in t["monotonic_violations"]],
                 "multi_start": self.multi_start,
                 "multi_start_used": any(t["multi_start_used"] for t in rank_trials),
@@ -1134,6 +1141,10 @@ class StrengthSearch:
             "choice_read_on": best.get("choice_read_on"),
             "trace": best["trials"],
             "non_monotonic": any(t["non_monotonic"] for t in rank_trials),
+            "monotonicity_checked": all(t["monotonicity_checked"] for t in rank_trials),
+            # Each rank's own per-stage reading, so the record can say which stage of which rank was not checked
+            # (PR #324 review round 4).
+            "monotonicity_by_stage": {f"rank {t['rank']}": t["monotonicity_by_stage"] for t in rank_trials},
             "monotonic_violations": [v for t in rank_trials for v in t["monotonic_violations"]],
             "multi_start": self.multi_start,
             "multi_start_used": any(t["multi_start_used"] for t in rank_trials),
@@ -1194,6 +1205,9 @@ class StrengthSearch:
                 "non_monotonic": result["non_monotonic"],
                 "monotonic_violations": result.get("monotonic_violations", []),
                 "multi_start_used": result.get("multi_start_used", False),
+                # Whether this trial's points could have shown a violation (issue #257, PR #324 review round 2).
+                "monotonicity_checked": result.get("monotonicity_checked", False),
+                "monotonicity_by_stage": result.get("monotonicity_by_stage", {}),
                 "search_sampler": result.get("search_sampler", self.search_sampler),
                 "good_part_read_on": result.get("good_part_read_on"),
                 "choice_read_on": result.get("choice_read_on"),
@@ -1212,6 +1226,9 @@ class StrengthSearch:
                 "chosen": None, "edit_applied": False,
                 "choice_read_on": "nothing: no shape trial's rule reached a point",
                 "trace": [], "non_monotonic": any(t["non_monotonic"] for t in shape_trials),
+            "monotonicity_checked": all(t["monotonicity_checked"] for t in shape_trials),
+            "monotonicity_by_stage": {f"position {t['position']}, half width {t['half_width']}":
+                                      t["monotonicity_by_stage"] for t in shape_trials},
                 "monotonic_violations": [v for t in shape_trials for v in t["monotonic_violations"]],
                 "multi_start": self.multi_start,
                 "multi_start_used": any(t["multi_start_used"] for t in shape_trials),
@@ -1238,6 +1255,9 @@ class StrengthSearch:
             "shape_decision": {k: v for k, v in decision.items() if k != "picked"},
             "trace": best["trials"],
             "non_monotonic": any(t["non_monotonic"] for t in shape_trials),
+            "monotonicity_checked": all(t["monotonicity_checked"] for t in shape_trials),
+            "monotonicity_by_stage": {f"position {t['position']}, half width {t['half_width']}":
+                                      t["monotonicity_by_stage"] for t in shape_trials},
             "monotonic_violations": [v for t in shape_trials for v in t["monotonic_violations"]],
             "multi_start": self.multi_start,
             "multi_start_used": any(t["multi_start_used"] for t in shape_trials),
@@ -1262,6 +1282,65 @@ class StrengthSearch:
                                     for t in pool],
             },
         }
+
+    def _grid_check(self, stage: int, alpha_max: float, best: float, grid_fn) -> float:
+        """The multi-start grid for one stage, and what the stage's points can say about the monotonicity.
+
+        Multi-start (issue #4): a recorded violation says the maximum the search returned may be local, so the
+        range is re-evaluated on a grid and the selection rule chooses over every recorded trial. Off by default:
+        the grid costs one generation pass per point.
+
+        A bisection cannot observe a violation: every infeasible midpoint becomes the upper bound, so every later
+        midpoint is below it. With the binary sampler the grid is the check itself, and a violation is read after
+        the fact over the bisection's points and the grid's: a feasible alpha above one that failed. The maximum
+        the stage hands on is then the largest feasible alpha the points read, so a strength the grid recovered is
+        the one the next stage is searched at (issue #257, PR #324 review rounds 1 and 2).
+
+        The stage is named as checked only when its points could show a violation: an alpha that failed and an
+        alpha placed independently of the outcomes above it. A stage where nothing failed, or where nothing was read
+        above the failure, is named as not checked rather than as holding (PR #324 review rounds 2 and 3).
+        """
+        binary = self.search_sampler != "tpe"
+        # (alpha, feasible, read independently of the outcomes). A bisection's points are not: every point above
+        # the lowest failed alpha was an upper bound, so it failed by construction and cannot show a violation.
+        # The grid's points and the sampler's draws are placed without that rule, so they can.
+        points = self._bisection_points.setdefault(stage, [])
+        stage_violated = any(v["stage"] == stage for v in self.trace.violations)
+        if self.multi_start > 0 and (binary or stage_violated):
+            self.trace.multi_start_used = True
+            for k in range(1, self.multi_start + 1):
+                grid_alpha = alpha_max * k / self.multi_start
+                points.append((grid_alpha, bool(self._feasible(grid_fn(grid_alpha))), True))
+        failed = [alpha for alpha, ok, _ in points if not ok]
+        if binary and failed and not stage_violated:
+            above = [alpha for alpha, ok, _ in points if ok and alpha > min(failed)]
+            if above:
+                self.trace.non_monotonic = True
+                self.trace.violations.append({"stage": stage, "alpha": max(above),
+                                              "below_infeasible_at": min(failed), "post_hoc": True})
+        if any(v["stage"] == stage for v in self.trace.violations):
+            # A violation the points showed is the check's answer, whichever point showed it.
+            self._monotonicity_by_stage[stage] = "checked: a violation was read"
+        elif not failed:
+            # Nothing failed, so no point can show a feasible alpha above a failed one, and a sampler need not have
+            # read the top of the range: the stage is not called checked (PR #324 review round 3).
+            self._monotonicity_by_stage[stage] = ("not checked: no alpha failed, so a violation could not have "
+                                                  "been seen")
+        # A grid point the bisection already read repeats a reading, so on a deterministic evaluation it cannot
+        # show anything new (PR #324 review round 5).
+        elif any(independent and alpha > min(failed)
+                 and not any(math.isclose(alpha, seen) for seen, _, placed in points if not placed)
+                 for alpha, _, independent in points):
+            self._monotonicity_by_stage[stage] = ("checked: an alpha placed independently of the outcomes was read "
+                                                  "above the lowest failed one")
+        else:
+            self._monotonicity_by_stage[stage] = ("not checked: no alpha placed independently of the outcomes was "
+                                                  "read above the lowest failed one, so a violation could not have "
+                                                  "been seen")
+        if binary:
+            feasible = [alpha for alpha, ok, _ in points if ok]
+            return max(feasible) if feasible else best
+        return best
 
     def _stage_search(self, eval_fn, alpha_max: float, iterations: int, stage: int = 1) -> float:
         """Pick the stage's alpha with the configured sampler (issue #5)."""
@@ -1302,6 +1381,12 @@ class StrengthSearch:
 
         pool = [t for t in sampler.observed if self._feasible(t)] or list(sampler.observed)
         chosen = min(pool, key=self._select_key)
+        # The points the sample read, so the stage can say whether they could show a violation (issue #257).
+        if getattr(self, "_bisection_points", None) is None:
+            self._bisection_points = {}
+        self._bisection_points.setdefault(stage, []).extend(
+            (float(t["alpha_attn"] if stage == 1 else t["alpha_mlp"]), bool(self._feasible(t)), True)
+            for t in sampler.observed)
         # The assumption the binary search needs cannot be watched while sampling, so it is checked
         # over the sample afterwards (issue #4): feasibility came back at a larger alpha than an alpha
         # that failed. A TPE run that shows this is a run where the assumption did not hold either.
@@ -1328,23 +1413,32 @@ class StrengthSearch:
 
         # Probe the top of the range first: if even alpha_max is feasible, it is the max.
         top = eval_fn(alpha_max)
+        if getattr(self, "_bisection_points", None) is None:
+            self._bisection_points = {}
+        observed = self._bisection_points.setdefault(stage, [])
+        observed.append((alpha_max, bool(self._feasible(top)), False))
         if self._feasible(top):
             return alpha_max
         lo, hi = 0.0, alpha_max
         best_feasible = 0.0
-        prev_feasible: bool | None = None
+        lowest_infeasible = alpha_max
         for _ in range(iterations):
             mid = (lo + hi) / 2
             result = eval_fn(mid)
             feasible = self._feasible(result)
-            if prev_feasible is False and feasible:
-                # The assumption broke at this alpha: feasibility came back after a violation, so
-                # the maximum this search returns may be a local one. Recorded with the stage, so
-                # a re-run that picked a different alpha can be explained (issue #4).
+            observed.append((mid, bool(feasible), False))
+            if feasible and mid > lowest_infeasible:
+                # The assumption broke at this alpha: feasibility came back above an alpha that failed, so
+                # the maximum this search returns may be a local one. Recorded with the stage, so a re-run that
+                # picked a different alpha can be explained (issue #4). A feasible midpoint below the infeasible
+                # one is the next step of a bisection on a monotone curve, not a violation: reading it as one
+                # marked almost every search non-monotonic and ran the grid every time (issue #257).
                 self.trace.non_monotonic = True
                 result["monotonic_violation_at"] = mid
-                self.trace.violations.append({"stage": stage, "alpha": mid})
-            prev_feasible = feasible
+                self.trace.violations.append({"stage": stage, "alpha": mid,
+                                              "below_infeasible_at": lowest_infeasible})
+            if not feasible:
+                lowest_infeasible = min(lowest_infeasible, mid)
             if feasible:
                 best_feasible = mid
                 lo = mid
