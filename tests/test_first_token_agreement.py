@@ -97,3 +97,11 @@ def test_a_tag_in_another_case_is_read_as_the_tag():
 
 def test_a_row_that_ends_on_text_that_could_be_a_tag_reads_that_text():
     assert _agreement([15, 1], [15, 1]) == 1.0
+
+
+def test_text_that_begins_like_a_tag_piece_is_not_read_as_the_piece():
+    """`<th` + `ink>` + `<threat` writes its text in the third token, not the first (PR #338 review round 3)."""
+    MIXED.update({16: "ink>", 17: "<threat", 18: "<thorn", 19: "ink><threat"})
+    assert _agreement([7, 16, 17, 1], [7, 16, 18, 1]) == 0.0
+    assert _agreement([7, 19, 1], [7, 16, 18, 1]) == 0.0
+    assert _agreement([7, 16, 17, 1], [7, 16, 17, 1]) == 1.0

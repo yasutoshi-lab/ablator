@@ -50,16 +50,26 @@ def first_written_id(tokenizer, row, skipped: set[int]) -> int | None:
     The row is decoded as it grows, so a think tag a tokenizer spells with several ordinary tokens, in any case, is
     read as the tag once its pieces are joined, not as text from its first piece (PR #338 review rounds 1 and 2).
     Text that could still be a tag is held until it completes the tag or departs from it; a row that ends while it
-    is held reads that text as written. The token returned is the first one whose text the response's text begins
-    with, so a token that completes a tag and starts the text (`ink>Sure`) is the first token, not the tag's.
+    is held reads that text as written. The token returned is the one that wrote the first character of the text,
+    read by position in the decoded row, so a tag's piece is never it however the text after the tag begins (PR
+    #338 review round 3).
     """
     values = [int(t) for t in (row.tolist() if hasattr(row, "tolist") else list(row))]
     kept: list[int] = []
-    read: list[str] = []
+    raw: list[str] = []
 
-    def first_of(text: str) -> int:
-        for token_id, seen in zip(kept, read):
-            if seen and text.startswith(seen):
+    def writer_of_text() -> int:
+        whole = raw[-1]
+        pos = 0
+        while True:
+            while pos < len(whole) and whole[pos].isspace():
+                pos += 1
+            tag = THINK_TAGS.match(whole, pos)
+            if tag is None:
+                break
+            pos = tag.end()
+        for token_id, prefix in zip(kept, raw):
+            if len(prefix) > pos:
                 return token_id
         return kept[-1]
 
@@ -68,15 +78,15 @@ def first_written_id(tokenizer, row, skipped: set[int]) -> int | None:
             continue
         kept.append(token_id)
         # `batch_decode` is the call the decode path makes, so the text reads here as it reads in the response.
-        text = THINK_TAGS.sub("", tokenizer.batch_decode([kept], skip_special_tokens=False)[0]).lstrip()
-        read.append(text)
+        raw.append(tokenizer.batch_decode([kept], skip_special_tokens=False)[0])
+        text = THINK_TAGS.sub("", raw[-1]).lstrip()
         if not text:
             continue
         if any(tag.startswith(text.lower()) for tag in THINK_TAG_TEXTS):
             continue
-        return first_of(text)
-    if read and read[-1]:
-        return first_of(read[-1])
+        return writer_of_text()
+    if raw and THINK_TAGS.sub("", raw[-1]).strip():
+        return writer_of_text()
     return None
 
 
