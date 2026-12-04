@@ -26,7 +26,12 @@ from ablator.evaluate.divergence import _scored_continuation, per_prompt_nll, sc
 from ablator.evaluate.paired import response_terminator
 
 
-class Inputs(dict):
+class Encoded:
+    """The shape a tokenizer call returns, and the device move the reader asks for."""
+
+    def __init__(self, ids):
+        self.input_ids = ids
+
     def to(self, device):
         return self
 
@@ -39,7 +44,7 @@ class FakeTokenizer:
         self.eos_token_id = eos
 
     def __call__(self, texts, return_tensors="pt", add_special_tokens=False, **kwargs):
-        return SimpleNamespace(input_ids=torch.tensor([[7, 8]], dtype=torch.long))
+        return Encoded(torch.tensor([[7, 8]], dtype=torch.long))
 
     def decode(self, tokens):
         return "text"
