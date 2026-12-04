@@ -738,6 +738,8 @@ def decision_fields(payload: dict, criterion: float | None = None,
     sampling_pp = 100.0 * two_se_floor(payload[rate_key], n)
     seed = None
     d = {"n": n,
+         # Which rate the interval was read on, so the card names the number it bounds (issue #179).
+         "rate_read": rate_key,
          "interval_95": [round(interval[0], 4), round(interval[1], 4)],
          "two_se_floor": round(sampling_pp / 100.0, 4)}
     if seed_values is not None:
@@ -801,11 +803,29 @@ def _unclosed_think_count(shape: dict) -> int | None:
     return value if value is not None else shape.get("cut_inside_think")
 
 
+# The rates a refusal section writes next to its own, read on another scope. Their count is not `judged_n`, so
+# they are never the section's rate (issue #179).
+SCOPE_VARIANT_PREFIXES = ("whole_text_", "answer_segment_")
+
+
 def _rate_key(payload: dict) -> str | None:
-    # `rate` is the key the recorded runs stored the same number under, so an interval has to be
-    # computable from a recorded payload as well as from one the shared rule wrote (issue #8).
+    """The rate the section's interval is read on, so the rate and its count come from one judged set.
+
+    `rate` is the key the recorded runs stored the same number under, so an interval has to be
+    computable from a recorded payload as well as from one the shared rule wrote (issue #8).
+
+    A section that writes `refusal_rate` names that as its rate even when it is null (nothing judged on the
+    answer segment): the whole-text rate next to it is read on another population, and reading it against
+    `judged_n` would put the numerator on one set and the denominator on another (issue #179). The scope-variant
+    rates are never the section's rate for the same reason.
+    """
+    if "refusal_rate" in payload:
+        # A rate written as an integer (0 on a counted set) is still a measurement (PR #224 review round 2).
+        value = payload["refusal_rate"]
+        return "refusal_rate" if isinstance(value, (int, float)) and not isinstance(value, bool) else None
     return next((k for k, v in payload.items()
-                 if isinstance(v, float) and (k.endswith("_rate") or k.endswith("_acc") or k == "rate")), None)
+                 if isinstance(v, float) and not k.startswith(SCOPE_VARIANT_PREFIXES)
+                 and (k.endswith("_rate") or k.endswith("_acc") or k == "rate")), None)
 
 
 def load_eval_results(run_dir: Path) -> dict[str, Any]:
@@ -845,7 +865,14 @@ def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
             if isinstance(payload.get("deltas"), dict):
                 flat["deltas"] = payload["deltas"]
             if flat:
-                summary["metrics"][key] = {**flat, **decision_fields(payload, crit.get(_rate_key(payload)))}
+                d = decision_fields(payload, crit.get(_rate_key(payload)))
+                summary["metrics"][key] = {**flat, **d}
+                if not d and "refusal_rate" in payload and payload["refusal_rate"] is None:
+                    # The section's rate is null, so no interval is drawn. A rate read on another scope is not
+                    # put in its place (issue #179).
+                    summary["metrics"][key]["interval_read_as"] = (
+                        "no interval: the section's refusal rate is null on the judged set, and a rate read on "
+                        "another scope is not read against that set's count")
     return summary
 
 
@@ -1200,10 +1227,27 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                 if not isinstance(sub, dict):
                     continue
                 sub_rate = _rate_key(sub)
+                if "refusal_rate" in sub and sub["refusal_rate"] is None:
+                    # The arm judged nothing on its scope, so it has no rate and no interval. It is still named,
+                    # with the count that was missing, so a reader does not take the card as having measured one
+                    # arm only; a rate read on another scope is not printed in its place (issue #179, PR #224
+                    # review round 1).
+                    parts = [f"- **{key} {arm_name}**: no rate: nothing could be judged on "
+                             f"{sub.get('scope') or 'the scope the rate is read on'}, so no interval"]
+                    if sub.get("answer_segment_missing"):
+                        parts.append(f"answer_segment_missing {sub['answer_segment_missing']}")
+                    if isinstance(sub.get("whole_text_refusal_rate"), float):
+                        parts.append(f"whole-text rate {sub['whole_text_refusal_rate']:.4g} is read on another "
+                                     "scope and is not this arm's rate")
+                    lines.append(", ".join(parts))
+                    continue
                 if sub_rate is None:
                     continue
+                # Only count fields are counts: a rate written as the integer 1 is not a denominator (issue #179,
+                # PR #224 review round 3). The same rule `decision_fields` reads.
                 counts = {k: v for k, v in sub.items()
-                          if isinstance(v, int) and not isinstance(v, bool) and v > 0}
+                          if isinstance(v, int) and not isinstance(v, bool) and v > 0
+                          and (k.endswith("_n") or k == "n")}
                 n = counts.get("judged_n") or next(iter(counts.values()), 0)
                 # A nested arm is the same kind of measurement as a flat section, so the seed side is read
                 # against it the same way: the card names the side that decided the floor and the runs the pool
