@@ -614,3 +614,16 @@ def test_every_search_path_names_the_size_it_uses():
     assert "used" in nothing and nothing["used"] is None
     with pytest.raises(RuntimeError, match="measured nothing"):
         batch.used_size(nothing)
+
+
+def test_a_symlinked_cache_is_written_at_the_file_it_points_to(tmp_path):
+    """PR #232 review round 1: the rename replaces the file the link names, not the link, so every path that names
+    the shared cache reads the new entry."""
+    shared = tmp_path / "shared" / "cache.json"
+    shared.parent.mkdir()
+    shared.write_text("[]", encoding="utf-8")
+    link = tmp_path / "cache.json"
+    link.symlink_to(shared)
+    assert batch.write_cache_entries(link, [{"model": "m"}]) == "through a temporary file and a rename"
+    assert link.is_symlink()
+    assert batch.read_cache_entries(shared)[0] == [{"model": "m"}]

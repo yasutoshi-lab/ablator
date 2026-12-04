@@ -275,8 +275,13 @@ def _resolve_batch(args, model, tokenizer, prompts, kind: str, named_by: str, se
         # not entries a later run can read (issue #176).
         entries = batch.read_cache_entries(path)[0] if path.is_file() else []
         entries.append(batch.cache_record(record, args.model, host))
-        batch.write_cache_entries(path, entries)
-        record["cache_written_to"] = str(path)
+        try:
+            record["cache_written_as"] = batch.write_cache_entries(path, entries)
+            record["cache_written_to"] = str(path)
+        except OSError as exc:
+            # The size was measured, so a cache the run cannot write does not take the measurement away: the run
+            # uses it and names the cache as not written (PR #232 review round 1).
+            record["cache_not_written"] = {"path": str(path), "reason": f"{type(exc).__name__}: {exc}"}
     if record.get("adopted") is None:
         if run_dir is not None and manifest is not None:
             # The trials are recorded, but not as a completed eval: readers pick the latest `eval` event without

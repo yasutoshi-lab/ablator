@@ -237,20 +237,32 @@ def read_cache_entries(path: Path) -> tuple[list[Any], str | None]:
     return entries, None
 
 
-def write_cache_entries(path: Path, entries: list[Any]) -> None:
-    """Write the cache through a temporary file and a rename, so an interrupted write leaves the old file whole."""
+def write_cache_entries(path: Path, entries: list[Any]) -> str:
+    """Write the cache through a temporary file and a rename, so an interrupted write leaves the old file whole.
+
+    A symlinked cache is written at the file it points to, so every path that names the shared cache reads the new
+    entry. A directory the run cannot create a file in, beside a cache file it can write, is written in place as
+    before; the answer names which of the two the write was (issue #176, PR #232 review round 1).
+    """
     import os
     import tempfile
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    target = path.resolve() if path.is_symlink() else path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(entries, ensure_ascii=False, indent=2)
+    try:
+        fd, tmp = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+    except OSError:
+        target.write_text(text, encoding="utf-8")
+        return "in place: the directory takes no temporary file"
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(json.dumps(entries, ensure_ascii=False, indent=2))
-        os.replace(tmp, path)
+            f.write(text)
+        os.replace(tmp, target)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
+    return "through a temporary file and a rename"
 
 
 def read_cache(path: Path | None, model: str, host: str, kind: str, max_new_tokens: int | None) -> dict[str, Any] | None:
