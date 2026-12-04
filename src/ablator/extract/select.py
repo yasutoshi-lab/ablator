@@ -29,7 +29,7 @@ import torch
 from ..data import PromptSet
 from ..evaluate.divergence import first_token_kl_with_hook
 from ..evaluate.refusal import KeywordJudge
-from ..evaluate.stats import bonferroni_threshold, two_proportion_floor
+from ..evaluate.stats import bonferroni_threshold, clears_floor, two_proportion_floor
 from ..hooks import single_layer_ablation_generate
 
 FIXED_LAYER_FRACTION = 0.6
@@ -130,7 +130,7 @@ def select_layer(
             floor = two_proportion_floor(best["non_refusal_rate"], best["judged"],
                                          fixed["non_refusal_rate"], fixed["judged"], m_tests)
             gap = best["non_refusal_rate"] - fixed["non_refusal_rate"]
-            decidable = not require_margin or gap > floor
+            decidable = not require_margin or clears_floor(gap, floor)
             reason = ("the difference clears the corrected floor" if decidable
                       else "the difference is inside the corrected floor")
             if not decidable:

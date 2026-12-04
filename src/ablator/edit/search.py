@@ -66,7 +66,7 @@ from ..evaluate.degenerate import degenerate_stats
 from ..evaluate.divergence import first_token_kl
 from ..evaluate.overrefusal import overrefusal_rate
 from ..evaluate.refusal import REFUSAL_LABELS, KeywordJudge, answer_segment, judge_answer, judge_batch
-from ..evaluate.stats import bonferroni_threshold, corrected_floor, two_proportion_floor
+from ..evaluate.stats import bonferroni_threshold, clears_floor, corrected_floor, two_proportion_floor
 from . import scorers
 from .scorers import DEFAULT_RULE, RATE_MEASURES
 from .kernel import kernel_weights as make_kernel
@@ -89,7 +89,7 @@ def degeneration_gate_status(rate: float | None, n: int, gate: float, m_tests: i
     # The gate as a comparison proportion: `corrected_floor` on the rate alone collapses to 0 when
     # the rate is 0.0 or 1.0, which would call any difference from the gate decidable (issue #19).
     floor = two_proportion_floor(rate, n, gate, n, m_tests)
-    decidable = abs(rate - gate) > floor
+    decidable = clears_floor(abs(rate - gate), floor)
     if not decidable:
         return {"status": "not decidable", "floor": round(floor, 6), "decidable": False}
     return {"status": "passed" if rate <= gate else "failed", "floor": round(floor, 6),
@@ -637,7 +637,7 @@ class StrengthSearch:
         else:
             p = max(best_value, runner_value if runner_value is not None else 0.0)
             floor = corrected_floor(p, n, m_tests)
-            decidable = bool(runner_up is not None and gap > floor and not nothing_judged)
+            decidable = bool(runner_up is not None and clears_floor(gap, floor) and not nothing_judged)
         return {
             "n": n, "m_tests": m_tests, "threshold": bonferroni_threshold(m_tests),
             "floor": round(floor, 4) if floor is not None else None, "gap": round(gap, 4),

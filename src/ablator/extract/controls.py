@@ -39,7 +39,7 @@ import torch
 from ..evaluate.noise import (EQUALITY_TOLERANCE_PP, conditions_mismatch, decision_floor, sample_mismatch,
                               seed_record)
 from ..evaluate.refusal import REFUSAL_LABELS
-from ..evaluate.stats import two_proportion_floor, wilson
+from ..evaluate.stats import clears_floor, two_proportion_floor, wilson
 
 CONTROL_SIDES = ("arm", "random", "wrong_layer", "matched_dense")
 # What each control holds constant against the arm. The matched dense control is read at the same removal budget
@@ -531,13 +531,13 @@ def _compare(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: f
         entry["reason"] = (f"the comparison reads {n1} items, below the minimum of {MIN_DECIDABLE_N} the "
                            "record can decide on, so the movement is not called a difference")
         return entry
-    # The sampling side decides at its boundary; the noise side has to be exceeded, since a movement equal to
-    # the difference the harness produced on its own is that difference and not a measurement (issue #68,
-    # PR #80 review round 2).
+    # Both sides have to be exceeded. On the noise side a movement equal to the difference the harness produced
+    # on its own is that difference and not a measurement (issue #68, PR #80 review round 2); the sampling side
+    # reads the same boundary rule as every other floor decision (issue #183).
     clears_seed = (not seed_comparable) or (
         abs(movement) > (entry["seed_spread"].get("seed_sd_full_pp") or entry["seed_spread"].get("seed_sd_pp"))
         + EQUALITY_TOLERANCE_PP)
-    entry["decidable"] = bool(movement) and abs(movement) >= floor and (
+    entry["decidable"] = bool(movement) and clears_floor(abs(movement), floor) and (
             noise.get("status") != "measured" or abs(movement) > noise_floor + EQUALITY_TOLERANCE_PP) and (
             clears_seed)
     entry["clears_floor"] = entry["decidable"]

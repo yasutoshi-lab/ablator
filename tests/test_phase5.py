@@ -163,6 +163,30 @@ def test_quant_decision_names_which_side_of_the_floor_the_level_falls_on(tmp_pat
     assert out3["decidable"] is None and "nothing judged" in out3["reason"]
 
 
+def test_a_gap_equal_to_the_floor_reads_the_same_on_every_path(monkeypatch):
+    """issue #183: the search and the quant recheck read the floor's boundary with one rule. A gap equal to
+    the floor is not beyond it, on either path, and a gap of 0 against a floor of 0 is not a difference."""
+    from ablator.edit import search as search_mod
+    from ablator.evaluate.stats import clears_floor
+
+    assert clears_floor(0.05, 0.05) is False
+    assert clears_floor(0.0, 0.0) is False
+    assert clears_floor(0.0500001, 0.05) is True
+
+    # The quant recheck: the floor the sample resolves to is set to exactly the movement.
+    monkeypatch.setattr(export_mod, "two_proportion_floor", lambda p1, n1, p2, n2, m, a=0.05: abs(p2 - p1))
+    level = {"status": "measured", "refusal_rate": 0.10, "judged_n": 1000}
+    reference = {"arm": "bf16", "rate": 0.02, "judged_n": 1000, "scope": "answer_segment"}
+    out = export_mod.quant_decision(level, reference, m_tests=2)
+    assert out["movement_pp"] == out["floor_pp"] and out["decidable"] is False
+    assert "inside the corrected floor" in out["reason"]
+
+    # The search's gate decision against the same boundary.
+    monkeypatch.setattr(search_mod, "two_proportion_floor", lambda r, n, g, n2, m: abs(r - g))
+    gate = search_mod.degeneration_gate_status(0.10, 40, 0.02, 2)
+    assert gate["decidable"] is False and gate["status"] == "not decidable"
+
+
 def test_shape_search_runs(tiny_model_and_tokenizer):
     """run_shape_search returns a kernel shape and per-shape trials in the trace format."""
     model_dir = tiny_model_and_tokenizer
