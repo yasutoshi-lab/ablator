@@ -106,7 +106,8 @@ def test_a_recorded_hash_for_a_file_that_is_not_on_disk_is_not_read_as_a_mismatc
 
 def test_the_comparison_reads_the_event_that_wrote_the_artifact():
     manifest = {"events": [
-        {"event": "save", "details": {"sizes": {"a.safetensors": 10}, "hashes": {"a.safetensors": sha("x")}}},
+        {"event": "save", "status": "ok",
+         "details": {"sizes": {"a.safetensors": 10}, "hashes": {"a.safetensors": sha("x")}}},
         {"event": "export", "details": {"status": "skipped"}},
     ]}
     # An export that wrote nothing is not a record of the artifact. Sizes and content are one call's record, so
@@ -283,13 +284,13 @@ def test_the_artifact_is_compared_against_the_record_that_wrote_it_on_each_side(
     """An export that reused an artifact wrote no event of its own, so the content is read from the record that
     wrote the artifact (issue #150, PR #161 review round 1).
     """
-    original = {"events": [{"event": "save", "details": {"sizes": {"a.safetensors": 1},
-                                                          "hashes": {"a.safetensors": sha("x")}}}]}
-    same = {"events": [{"event": "export", "details": {"hashes": {"a.safetensors": sha("x")}}}]}
+    original = {"events": [{"event": "save", "status": "ok", "details": {"sizes": {"a.safetensors": 1},
+                                                                          "hashes": {"a.safetensors": sha("x")}}}]}
+    same = {"events": [{"event": "export", "status": "ok", "details": {"hashes": {"a.safetensors": sha("x")}}}]}
     assert reproduce_mod.artifact_compare(original, same)["matched"] == ["a.safetensors"]
     assert reproduce_mod.artifact_compare(original, same)["named_by"] == {"original": "save",
                                                                           "reproduce": "export"}
-    moved = {"events": [{"event": "export", "details": {"hashes": {"a.safetensors": sha("y")}}}]}
+    moved = {"events": [{"event": "export", "status": "ok", "details": {"hashes": {"a.safetensors": sha("y")}}}]}
     assert reproduce_mod.artifact_compare(original, moved)["different"] == ["a.safetensors"]
     # A run that wrote no artifact names no record, so there is nothing to compare.
     assert reproduce_mod.artifact_compare(original, {"events": []})["compared"] is False
@@ -501,3 +502,57 @@ def test_a_whitened_extraction_under_the_earlier_rule_stops_the_reproduce_run(tm
     assert steps["extract"]["status"] == "stopped" and "pseudo-inverse" in steps["extract"]["reason"]
     assert event["details"]["stopped_at"] == "extract"
     assert ran == ["provenance"]
+
+
+def test_a_failed_write_is_not_the_record_the_artifact_is_compared_against():
+    """A save that failed names the sizes and hashes of the partial directory it left, so it is not the record a
+    later read compares against, and a failed write after a recorded one is named as such (issue #254)."""
+    from ablator.artifacts import failed_write_after_record
+    failed = {"event": "save", "status": "error",
+              "details": {"sizes": {"model.safetensors": 10}, "hashes": {"model.safetensors": sha("cut")}}}
+    only_failed = {"events": [failed]}
+    assert expected_artifact(only_failed) == {}
+    assert expected_sizes(only_failed) == {} and expected_hashes(only_failed) == {}
+    assert failed_write_after_record(only_failed) == failed
+    ok = {"event": "save", "status": "ok",
+          "details": {"sizes": {"model.safetensors": 99}, "hashes": {"model.safetensors": sha("full")}}}
+    assert expected_artifact({"events": [ok, failed]}) == ok
+    assert failed_write_after_record({"events": [ok, failed]}) == failed
+    assert failed_write_after_record({"events": [failed, ok]}) == {}
+    # An adapter export writes another artifact, so it is neither the record nor a failure of this one.
+    adapter = {"event": "export", "status": "error", "details": {"format": "adapter", "sizes": {"a": 1}}}
+    assert failed_write_after_record({"events": [ok, adapter]}) == {}
+    assert expected_artifact({"events": [ok, dict(adapter, status="ok")]}) == ok
+    # A call that stopped before it wrote left the directory as it was, so it is not a failed write
+    # (PR #321 review round 1).
+    refused = {"event": "export", "status": "refused", "details": {"reason": "the directory already holds files"}}
+    before = {"event": "export", "status": "error", "details": {"reason": "no edit block"}}
+    assert failed_write_after_record({"events": [ok, refused, before]}) == {}
+    assert failed_write_after_record({"events": [ok, failed, refused]}) == failed
+
+
+def test_an_export_does_not_reuse_the_directory_a_failed_save_left(tmp_path, capsys):
+    """The save ran out of space and left a config and a 10-byte shard. The export finds the directory and does not
+    read it as the artifact: the only write the record names failed (issue #254)."""
+    run = tmp_path / "run"
+    manifest = manifest_mod.init_manifest(run, model="test-model", config="c", seed=0)
+    (run / "artifacts").mkdir()
+    (run / "artifacts" / "config.json").write_text("{}")
+    (run / "artifacts" / "model.safetensors").write_bytes(b"0123456789")
+    manifest_mod.append_event(run, manifest, "save", status="error",
+                              sizes={"config.json": 2, "model.safetensors": 10})
+    assert main(["export", "--run-dir", str(run), "--model", "test-model"]) == 1
+    out = capsys.readouterr().out
+    assert "skipping BF16 export" not in out and "failed" in out
+
+
+def test_the_reproduce_comparison_does_not_read_a_record_a_later_failed_write_overtook():
+    """A failed write after the recorded save changed the directory, so the comparison names that side as not
+    readable instead of matching its stale hashes (issue #254, PR #321 review round 2)."""
+    ok = {"event": "save", "status": "ok", "details": {"hashes": {"a.safetensors": sha("x")}}}
+    failed = {"event": "save", "status": "error", "details": {"sizes": {"a.safetensors": 3},
+                                                             "hashes": {"a.safetensors": sha("cut")}}}
+    same = {"events": [dict(ok, event="export")]}
+    result = reproduce_mod.artifact_compare({"events": [ok, failed]}, same)
+    assert result["compared"] is False and "original" in result["reason"]
+    assert reproduce_mod.artifact_compare({"events": [ok]}, same)["matched"] == ["a.safetensors"]

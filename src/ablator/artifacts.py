@@ -107,10 +107,34 @@ def expected_artifact(manifest: dict[str, Any]) -> dict[str, Any]:
 
     Sizes and content hash are one call's record, so the check reads both from the same event. An event that
     named neither is not a record of the artifact (issue #150, issue #26).
+
+    Only a write that succeeded is a record of the artifact: a save that failed names the sizes and hashes of the
+    partial directory it left, so comparing against it passes the truncated weights it was written to catch. An
+    adapter export writes another artifact. The condition is the one `publish.artifact_check` reads (issue #254).
     """
     for event in reversed(manifest.get("events") or []):
         details = event.get("details") or {}
-        if event.get("event") in ("save", "export") and (details.get("sizes") or details.get("hashes")):
+        if (event.get("event") in ("save", "export") and event.get("status") == "ok"
+                and details.get("format") != "adapter" and (details.get("sizes") or details.get("hashes"))):
+            return event
+    return {}
+
+
+def failed_write_after_record(manifest: dict[str, Any]) -> dict[str, Any]:
+    """The failed save or export that came after the last successful one, or {} (issue #254).
+
+    A write that failed after the artifact was recorded left the directory in the state the failure did, so the
+    directory on disk is not the one the record names, and a run that finds it is not reading a finished artifact.
+    A call that stopped before it wrote (a refusal, a record it could not read) left the directory as it was, so
+    only a failed event that measured what it left, sizes or hashes, is a failed write (PR #321 review round 1).
+    """
+    for event in reversed(manifest.get("events") or []):
+        details = event.get("details") or {}
+        if event.get("event") not in ("save", "export") or details.get("format") == "adapter":
+            continue
+        if event.get("status") == "ok":
+            return {}
+        if details.get("sizes") or details.get("hashes"):
             return event
     return {}
 
