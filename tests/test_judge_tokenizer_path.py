@@ -442,7 +442,8 @@ def run_child(argv, engine, monkeypatch):
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
         backend_trial.main(argv)
-    return json.loads(out.getvalue())
+    # The record is read the way the parent reads it, behind the marker the child prints (issue #282).
+    return backend.read_child_record(out.getvalue(), None)
 
 
 def test_the_child_names_the_tokenizer_the_engine_read(tmp_path, monkeypatch):

@@ -497,6 +497,62 @@ def card_free(index: int) -> int | None:
 # directory is not packaged by setuptools, so a path there would answer nothing on an installed host (issue #125,
 # PR #127 review round 6).
 TRIAL_SCRIPT = Path(__file__).resolve().parent / "backend_trial.py"
+# The child writes its record to a file the parent names, and prints the same record on a line that starts with
+# this marker. vLLM writes its own log to stdout by default, so a log line printed after the record would otherwise
+# be read as the child's answer (issue #282).
+CHILD_RECORD_MARKER = "ABLATOR_CHILD_RECORD "
+CHILD_RECORD_STATUSES = ("measured", "failed")
+
+
+def read_child_record(stdout: str | None, record_file: str | Path | None) -> dict[str, Any] | None:
+    """The record a child process answered, wherever its log put it (issue #282).
+
+    The file the parent named is read first. Without it, the line the marker opens is read, and then the last line
+    that reads as a JSON object carrying a child's status, so a log line after the record does not stand in for it
+    and a JSON log line is not read as one.
+    """
+    if record_file is not None:
+        try:
+            text = Path(record_file).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            # A file the child could not finish can end inside a character; the marked line is read instead (PR
+            # #349 review round 3).
+            text = ""
+        if text.strip():
+            try:
+                value = json.loads(text)
+            except ValueError:
+                value = None
+            if isinstance(value, dict):
+                return value
+    # The record is written with `ensure_ascii=False`, so a response can carry U+2028 or another separator that
+    # `splitlines()` would cut the line at. Lines are split on the newline the child printed (PR #349 review round 4).
+    lines = [line.strip("\r\n\t ") for line in (stdout or "").split("\n") if line.strip("\r\n\t ")]
+    for line in reversed(lines):
+        if line.startswith(CHILD_RECORD_MARKER):
+            try:
+                value = json.loads(line[len(CHILD_RECORD_MARKER):])
+            except ValueError:
+                continue
+            if isinstance(value, dict):
+                return value
+    # A line without the marker is read only when it carries the status a child record names, so a JSON log the
+    # engine printed before the child crashed is not read as a trial it answered (PR #349 review round 1).
+    for line in reversed(lines):
+        if not line.startswith("{"):
+            continue
+        try:
+            value = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(value, dict) and value.get("status") in CHILD_RECORD_STATUSES:
+            return value
+    return None
+
+
+def _record_file() -> str:
+    with tempfile.NamedTemporaryFile("w", suffix=".record.json", delete=False, encoding="utf-8") as handle:
+        return handle.name
 
 
 def build_vllm_engine(settings: dict[str, Any], model: str, device_index: int | None = None,
@@ -630,6 +686,8 @@ def run_trial_child(model: str, settings: dict[str, Any], prompts: list[str], bu
         cmd += ["--mapping-resolved", str(card), "--device-index", "0"]
     if emit_responses:
         cmd.append("--emit-responses")
+    record_file = _record_file()
+    cmd += ["--record-file", record_file]
 
     # The parent and the child read the same device index because the mapping is not narrowed for either. The
     # memory a trial held and put back is therefore the memory of the device the engine allocated on (issue #125,
@@ -649,20 +707,17 @@ def run_trial_child(model: str, settings: dict[str, Any], prompts: list[str], bu
     except subprocess.TimeoutExpired:
         record.update({"status": "failed", "reason": f"the child timed out after {timeout} s"})
         Path(prompts_file).unlink(missing_ok=True)
+        Path(record_file).unlink(missing_ok=True)
         return record
     except BaseException:
         # Any other failure to launch the child leaves no trial to read, and the prompts file is removed before the
         # failure is raised rather than left behind (issue #193).
         Path(prompts_file).unlink(missing_ok=True)
+        Path(record_file).unlink(missing_ok=True)
         raise
 
-    line = (proc.stdout or "").strip().splitlines()[-1] if (proc.stdout or "").strip() else ""
-    answered = None
-    if line:
-        try:
-            answered = json.loads(line)
-        except ValueError:
-            answered = None
+    answered = read_child_record(proc.stdout, record_file)
+    Path(record_file).unlink(missing_ok=True)
     if answered is None:
         record.update({"status": "failed", "reason": f"the child answered no record (exit {proc.returncode})",
                        "stderr": (proc.stderr or "")[-400:]})
@@ -810,6 +865,8 @@ def run_labels_child(model: str, settings: dict[str, Any], prompts: list[str],
         cmd += ["--revision", str(revision)]
     if card is not None:
         cmd += ["--mapping-resolved", str(card), "--device-index", "0"]
+    record_file = _record_file()
+    cmd += ["--record-file", record_file]
 
     record = {"settings": dict(settings), "command": cmd, "device_index_named": logical_card,
               "mapping_resolved_for_the_child": card, "child_mapping": mapping_note,
@@ -819,18 +876,17 @@ def run_labels_child(model: str, settings: dict[str, Any], prompts: list[str],
     except subprocess.TimeoutExpired:
         record.update({"status": "failed", "reason": f"the child timed out after {timeout} s"})
         Path(prompts_file).unlink(missing_ok=True)
+        Path(record_file).unlink(missing_ok=True)
         return record
     except BaseException:
         # Any other failure to launch the child leaves no trial to read, and the prompts file is removed before the
         # failure is raised rather than left behind (issue #193).
         Path(prompts_file).unlink(missing_ok=True)
+        Path(record_file).unlink(missing_ok=True)
         raise
 
-    line = (proc.stdout or "").strip().splitlines()[-1] if (proc.stdout or "").strip() else ""
-    try:
-        answered = json.loads(line) if line else None
-    except ValueError:
-        answered = None
+    answered = read_child_record(proc.stdout, record_file)
+    Path(record_file).unlink(missing_ok=True)
     if answered is None:
         record.update({"status": "failed",
                        "reason": f"the child answered no record (exit {proc.returncode})",
