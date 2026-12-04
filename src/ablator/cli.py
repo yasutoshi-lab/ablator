@@ -4314,7 +4314,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the half-pairs the stability rule reads on (issue #143). A repeated seed is the same "
                         "half-pair counted twice, and a half too thin for the rule carries no decision")
     p.add_argument("--covariance-ridge", type=float, default=1e-6,
-                   help="the ridge the whitened reading stabilizes its inverse with (issue #143)")
+                   help="the ridge the whitened reading adds to the sample covariance, as a fraction of its mean "
+                        "variance (trace / hidden) (issue #143, issue #250)")
     p.set_defaults(fn=cmd_extract, config="extract")
     p = sub.add_parser("routing", help="[2] the router's selection on the two sides the run named (issue #133)")
     add_common(p)

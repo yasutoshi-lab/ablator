@@ -224,8 +224,8 @@ def test_a_median_that_answers_the_zero_vector_names_no_direction():
 
 
 def test_a_singular_covariance_is_not_read_as_an_exact_inverse():
-    """The direction is read on the subspace the samples do reach, and the ridge only stabilizes the inverse
-    (issue #143)."""
+    """A singular covariance is solved with the ridge, and the record says the ridge decides the weighing of the
+    part of the mean outside the samples' span (issue #143, issue #250)."""
     # Every item carries the same two components, so the covariance has rank 2 on a hidden size of 5.
     harmful = torch.tensor([[1.0, 2.0, 0.0, 0.0, 0.0]] * 10)
     harmful[3] = torch.tensor([2.0, 1.0, 0.0, 0.0, 0.0])
@@ -235,7 +235,8 @@ def test_a_singular_covariance_is_not_read_as_an_exact_inverse():
                                                       covariance_from="the test put them in order")
     assert record["rank_of_covariance"] == 2
     assert record["hidden"] == 5
-    assert "pseudo-inverse" in record["inverted_as"]
+    assert "singular" in record["inverted_as"] and "solve" in record["inverted_as"]
+    assert record["ridge_applied"] > 0
     assert direction is not None
     assert record["settled"] is True
 
@@ -960,3 +961,25 @@ def test_the_reproduce_run_has_to_put_the_inputs_the_direction_was_read_on_back(
         assert kind == "input"
         assert where == "the extract event"
         assert value is not None
+
+
+def test_the_whitened_direction_does_not_jump_with_the_ridge():
+    """With fewer samples than the hidden size, `pinv`'s cutoff made the default ridge a no-op and a large one jumped
+    the answer to a nearly orthogonal direction. The ridge is relative to the mean variance and the covariance is
+    solved, so small ridges agree with each other (issue #250)."""
+    torch.manual_seed(0)
+    hidden, n = 64, 16
+    shift = torch.randn(hidden)
+    harmful, harmless = torch.randn(n, hidden) + shift, torch.randn(n, hidden)
+    read = {ridge: estimators.whitened_direction(harmful, harmless, ridge=ridge,
+                                                 covariance_from="the test put them in order")
+            for ridge in (1e-6, 1e-4, 1e-2)}
+    directions = [direction for direction, _ in read.values()]
+    for other in directions[1:]:
+        assert float(directions[0] @ other) > 0.99
+    record = read[1e-6][1]
+    assert 0.0 < record["mean_share_outside_the_samples_span"] < 1.0
+    # The same samples scaled by a constant read the same direction: the ridge follows the scale.
+    scaled, _ = estimators.whitened_direction(harmful * 100, harmless * 100, ridge=1e-6,
+                                              covariance_from="the test put them in order")
+    assert float(scaled @ directions[0]) > 0.999
