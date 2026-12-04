@@ -235,7 +235,7 @@ def test_a_singular_covariance_is_not_read_as_an_exact_inverse():
                                                       covariance_from="the test put them in order")
     assert record["rank_of_covariance"] == 2
     assert record["hidden"] == 5
-    assert "singular" in record["inverted_as"] and "solve" in record["inverted_as"]
+    assert "singular" in record["inverted_as"] and "eigenbasis" in record["inverted_as"]
     assert record["ridge_applied"] > 0
     assert direction is not None
     assert record["settled"] is True
@@ -1023,3 +1023,22 @@ def test_reproduce_stops_on_a_whitened_extraction_under_the_earlier_rule():
     dom = {"events": [{"event": "extract", "details": {"estimator": "dom"}}]}
     assert reproduce.rule_this_code_cannot_read(dom, "extract") is None
     assert reproduce.rule_this_code_cannot_read(legacy, "edit") is None
+
+
+def test_a_tiny_ridge_reads_the_limit_and_a_negative_one_is_refused():
+    """A ridge far below the floating-point resolution of the covariance reads the direction the small-ridge limit
+    tends to instead of rounding noise, and a negative ridge is refused at the estimator and at the parser
+    (issue #250, PR #317 review round 5)."""
+    import pytest
+    from ablator.cli import nonnegative_ridge
+    torch.manual_seed(0)
+    harmful, harmless = torch.randn(4, 8) + torch.randn(8), torch.randn(4, 8)
+    small, _ = estimators.whitened_direction(harmful, harmless, ridge=1e-6, covariance_from="the test")
+    tiny, _ = estimators.whitened_direction(harmful, harmless, ridge=1e-20, covariance_from="the test")
+    assert float(small @ tiny) > 0.999
+    with pytest.raises(ValueError):
+        estimators.whitened_direction(harmful, harmless, ridge=-1e-6, covariance_from="the test")
+    import argparse
+    with pytest.raises(argparse.ArgumentTypeError):
+        nonnegative_ridge("-1e-6")
+    assert nonnegative_ridge("0") == 0.0

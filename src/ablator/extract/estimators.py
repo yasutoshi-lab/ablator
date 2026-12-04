@@ -151,7 +151,7 @@ def median_of_means(harmful: torch.Tensor, harmless: torch.Tensor, *, paired_by:
 # The rule `whitened_direction` reads the ridge under. A whitened run records it, so the pool does not read a run
 # made under the earlier absolute ridge and pseudo-inverse as the same intervention at another seed (issue #250,
 # PR #317 review round 2).
-WHITENING_RULE = "sample covariance, ridge relative to trace / hidden, solved (issue #250)"
+WHITENING_RULE = "sample covariance, ridge relative to trace / hidden, inverted on the eigenbasis (issue #250)"
 
 
 def whitened_direction(harmful: torch.Tensor, harmless: torch.Tensor, *, ridge: float,
@@ -161,24 +161,38 @@ def whitened_direction(harmful: torch.Tensor, harmless: torch.Tensor, *, ridge: 
     `normalize(Sigma^-1 d)` is the form, and the record names what `Sigma` was read on: the paired differences.
     LEACE reads the covariance of the activations, which is a different quantity, so this is the whitened DoM arm
     and not a LEACE measurement. A covariance that cannot be inverted is not read as an exact inverse: the record
-    names the rank it decided and that the ridge-regularized covariance was solved, or the pseudo-inverse a zero
-    ridge leaves. Samples that hold no spread carry no direction to
+    names the rank it decided and that the ridge-regularized covariance was inverted on its eigenbasis, or the
+    pseudo-inverse a zero ridge leaves. Samples that hold no spread carry no direction to
     whiten against, so nothing is read there. The ridge is relative to the covariance's mean variance, and the
     record names the ridge it applied and how much of the mean lies outside the samples' span (issue #250).
     """
     # The covariance is read on paired differences, so the pairs are the items both sides carry, the rule
     # `median_of_means` reads. Sides of different lengths are truncated to the shorter one and the item with no
     # partner is named, instead of the subtraction failing on a broadcast (issue #187).
+    if not ridge >= 0:
+        # A negative ridge is not a regularization the solve can apply, so it is refused instead of read as zero
+        # while the record names it (issue #250, PR #317 review round 5).
+        raise ValueError(f"the covariance ridge {ridge} is negative; it is a fraction of the mean variance (issue #250)")
     n = min(int(harmful.shape[0]), int(harmless.shape[0]))
     d = harmful[:n].to(torch.float64) - harmless[:n].to(torch.float64)
     mean = d.mean(dim=0)
     centered = d - mean
-    gram = centered.T @ centered
-    rank = int(torch.linalg.matrix_rank(gram).item())
+    hidden = int(d.shape[1])
+    # The covariance's eigenbasis is read on the smaller of the two Gram matrices, so a run with fewer samples than
+    # the hidden size decomposes an n x n matrix instead of a hidden x hidden one (issue #250, PR #317 review
+    # round 5). The rank uses `matrix_rank`'s tolerance on the hidden x hidden Gram.
+    if n <= hidden:
+        eigvals, small = torch.linalg.eigh(centered @ centered.T)
+    else:
+        eigvals, basis = torch.linalg.eigh(centered.T @ centered)
+    eigvals = eigvals.clamp(min=0)
+    top = float(eigvals.max()) if eigvals.numel() else 0.0
+    kept = eigvals > top * hidden * torch.finfo(torch.float64).eps if top > 0 else eigvals > 0
+    rank = int(kept.sum())
     record = {"method": "whitened_dom", "whitening_rule": WHITENING_RULE,
               "covariance_from": covariance_from, "samples": n,
               "harmful_samples": int(harmful.shape[0]), "harmless_samples": int(harmless.shape[0]),
-              "hidden": int(d.shape[1]), "ridge": ridge, "rank_of_covariance": rank,
+              "hidden": hidden, "ridge": ridge, "rank_of_covariance": rank,
               "inverted_as": None, "settled": None}
     if harmful.shape[0] != harmless.shape[0]:
         record["unpaired"] = abs(int(harmful.shape[0]) - int(harmless.shape[0]))
@@ -189,41 +203,42 @@ def whitened_direction(harmful: torch.Tensor, harmless: torch.Tensor, *, ridge: 
                             "the baseline")
         return None, record
     # The covariance is the sample covariance (divided by n - 1), and the ridge is read against its mean variance,
-    # so the same ridge means the same thing at every layer and every scale. The regularized covariance is full
-    # rank for any positive ridge, so it is solved rather than pseudo-inverted: `pinv`'s own cutoff sat far above a
+    # so the same ridge means the same thing at every layer and every scale. `pinv`'s own cutoff sat far above a
     # small absolute ridge, dropped the part of the mean outside the samples' span, and let a large ridge jump the
     # answer to a nearly orthogonal direction (issue #250).
-    # A small relative ridge leaves the system ill-conditioned, so the differences are read in float64; float32
-    # moved the direction with the scale of the samples (issue #250).
-    hidden = int(gram.shape[0])
-    covariance = gram / max(n - 1, 1)
-    mean_variance = float(torch.trace(covariance)) / hidden
-    applied = ridge * mean_variance if mean_variance > 0 else ridge
-    # A ridge of zero leaves a singular covariance with no inverse, so that run reads the pseudo-inverse on the
-    # samples' span and the record says so; a positive ridge is solved (issue #250, PR #317 review round 1).
-    pseudo = ridge <= 0 and rank < hidden
-    if pseudo:
-        out = torch.linalg.pinv(covariance, hermitian=True) @ mean
+    scale = max(n - 1, 1)
+    if n <= hidden:
+        vectors = centered.T @ small[:, kept] / eigvals[kept].sqrt()
     else:
-        out = torch.linalg.solve(covariance + applied * torch.eye(hidden, dtype=covariance.dtype), mean)
-    # The share of the mean the samples' spread does not reach: a small ridge puts the answer mostly there, so the
-    # record names how much of the mean that is (issue #250).
-    eigvals, eigvecs = torch.linalg.eigh(covariance)
-    reached = eigvecs[:, eigvals > eigvals.max() * hidden * torch.finfo(eigvals.dtype).eps]
-    in_span = reached @ (reached.T @ mean)
+        vectors = basis[:, kept]
+    variances = eigvals[kept] / scale
+    mean_variance = float(eigvals.sum()) / scale / hidden
+    applied = ridge * mean_variance
+    # `(Sigma + lambda I)^-1 m` is written on the eigenbasis: the part of the mean the samples reach is divided by
+    # each variance plus the ridge, and the part they do not reach by the ridge alone. No ill-conditioned system
+    # is solved, so a tiny ridge reads the limit it tends to instead of rounding noise (issue #250, PR #317
+    # review round 5). A ridge of zero leaves a singular covariance with no inverse, so that run reads the
+    # pseudo-inverse on the samples' span and the record says so (PR #317 review round 1).
+    coefficients = vectors.T @ mean
+    in_span = vectors @ coefficients
+    outside = mean - in_span
+    pseudo = applied <= 0 and rank < hidden
+    out = vectors @ (coefficients / (variances + applied))
+    if rank < hidden and not pseudo:
+        out = out + outside / applied
     mean_sq = float(mean @ mean)
     record["ridge_read_against"] = "the mean variance of the paired differences (trace / hidden)"
     record["ridge_applied"] = applied
-    record["mean_share_outside_the_samples_span"] = (round(1.0 - float(in_span @ in_span) / mean_sq, 6)
+    record["mean_share_outside_the_samples_span"] = (round(float(outside @ outside) / mean_sq, 6)
                                                      if mean_sq > 0 else None)
     record["inverted_as"] = (
         "pseudo-inverse of the singular sample covariance, with no ridge, so the part of the mean outside the "
         "samples' span is dropped" if pseudo else
-        "solve of the ridge-regularized sample covariance"
+        "inverse of the ridge-regularized sample covariance on its eigenbasis"
         + (". The covariance is singular, so the ridge decides how the part of the mean outside the samples' span "
            "is weighed against the part inside it" if rank < hidden else ""))
     norm = float(out.norm())
-    if norm <= 0:
+    if not norm > 0:
         record["direction"] = None
         record["settled"] = False
         record["reason"] = "the whitened difference is the zero vector, so nothing is read there"

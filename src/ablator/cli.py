@@ -4175,6 +4175,15 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
 # -- parser -----------------------------------------------------------------------
 
 
+def nonnegative_ridge(value: str) -> float:
+    """A covariance ridge, as a fraction of the mean variance. A negative one is no regularization the whitened
+    reading can apply, so it is refused at the parser (issue #250, PR #317 review round 5)."""
+    ridge = float(value)
+    if not ridge >= 0:
+        raise argparse.ArgumentTypeError(f"{value} is not a nonnegative covariance ridge (issue #250)")
+    return ridge
+
+
 def positive_int(value: str) -> int:
     """A trial count that has to be at least 1. TPE needs a sample before it can put density on the
     range, so 0 or a negative value is not a smaller budget — it is no sampler (issue #5)."""
@@ -4324,7 +4333,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--split-half-seeds", type=int, nargs="+", default=[0, 1, 2],
                    help="the half-pairs the stability rule reads on (issue #143). A repeated seed is the same "
                         "half-pair counted twice, and a half too thin for the rule carries no decision")
-    p.add_argument("--covariance-ridge", type=float, default=1e-6,
+    p.add_argument("--covariance-ridge", type=nonnegative_ridge, default=1e-6,
                    help="the ridge the whitened reading adds to the sample covariance, as a fraction of its mean "
                         "variance (trace / hidden) (issue #143, issue #250)")
     p.set_defaults(fn=cmd_extract, config="extract")
