@@ -806,7 +806,9 @@ def test_the_per_row_measure_is_read_in_the_weight_dtype_but_reduced_in_float32(
                     for name in modules["attn"] + modules["mlp"]}
         gammas = resolve_gammas(model, modules)
         assert gammas, "the fixture has to be a post-norm architecture for this check"
-        assert all(g.dim() == 1 and g.dtype == dtype
+        # Gemma's gain is `1 + weight`, kept in float32 so the offset the forward applies is not rounded away
+        # (issue #243, PR #304 review round 1); the measured projection reads it in the weight's dtype.
+        assert all(g.dim() == 1 and g.dtype == torch.float32
                    for layer_gains in gammas.values() for g in layer_gains.values())
 
         first = modules["attn"][0]
@@ -828,6 +830,7 @@ def test_the_per_row_measure_is_read_in_the_weight_dtype_but_reduced_in_float32(
                     g = gammas[kind][_layer_index(name)]
                     left = basis[j].to(torch.float32) / g.to(torch.float32).clamp_min(1e-12)
                     # The matmul in the weight's dtype, the reduction in float32 — what the record reads.
+                    g = g.to(dtype)
                     proj = ((g * basis[j].to(g.dtype)) @ W).to(torch.float32)
                     expected += float((left ** 2).sum()) * float((proj ** 2).sum())
                 assert expected > 0.0 and math.isfinite(expected)
@@ -859,7 +862,7 @@ def test_a_row_the_float16_reduction_underflows_is_not_recorded_as_taking_nothin
     gammas = resolve_gammas(model, modules)
 
     name = modules["mlp"][0]
-    gain = gammas["mlp"][_layer_index(name)]
+    gain = gammas["mlp"][_layer_index(name)].to(torch.float16)
     proj16 = (gain * basis[0].to(torch.float16)) @ crafted[name]
     assert float((proj16 ** 2).sum()) == 0.0, "the fixture has to underflow in float16"
 

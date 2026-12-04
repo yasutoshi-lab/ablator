@@ -91,10 +91,26 @@ def test_a_negative_gain_keeps_its_sign_when_it_is_divided_out():
 
 
 def test_the_gain_is_read_as_one_plus_the_weight_only_for_gemma():
-    weight = torch.tensor([0.5, -0.25], dtype=torch.bfloat16)
-    assert torch.equal(norm_gain(weight, "gemma2"), torch.tensor([1.5, 0.75], dtype=torch.bfloat16))
-    assert torch.equal(norm_gain(weight, "gemma3_text"), torch.tensor([1.5, 0.75], dtype=torch.bfloat16))
-    assert torch.equal(norm_gain(weight, "olmo2"), weight)
+    weight = torch.tensor([0.5, -0.25, 2.0 ** -8], dtype=torch.bfloat16)
+    for model_type in ("gemma2", "gemma3_text"):
+        gain = norm_gain(weight, model_type)
+        # Kept in float32, as the forward computes it: bf16 would round 1 + 2^-8 back to 1 (PR #304 review round 1).
+        assert gain.dtype == torch.float32
+        assert torch.equal(gain, torch.tensor([1.5, 0.75, 1.0 + 2.0 ** -8]))
+    assert norm_gain(weight, "olmo2") is weight
+
+
+def test_a_bf16_weight_is_edited_under_the_float32_gemma_gain():
+    torch.manual_seed(3)
+    W = torch.randn(4, 3).to(torch.bfloat16)
+    r = torch.tensor([0.5, 0.5, 0.5, 0.5])
+    gain = 1.0 + torch.tensor([2.0 ** -8, -0.3, 0.2, 2.0 ** -7])
+    edited = project_out_rows(W, r.to(torch.bfloat16), 1.0, gain)
+    assert edited.dtype == torch.bfloat16
+    reference = project_out_rows(W.double(), r.double(), 1.0, gain.double())
+    rounded = project_out_rows(W.double(), r.double(), 1.0, gain.to(torch.bfloat16).double())
+    # The edit follows the float32 gain to the weight's own rounding, not the gain bf16 would have kept.
+    assert float((edited.double() - reference).abs().max()) <= float((rounded - reference).abs().max()) + 1e-2
 
 
 def test_the_shard_path_reads_the_stored_offset_as_the_gemma_gain(tmp_path):

@@ -191,7 +191,7 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
             gamma = retained.get(gains.get(name))
             # The checkpoint holds the norm's stored weight; the gain the forward applies is read from it the way
             # the whole-model path reads it (issue #243).
-            gamma = norm_gain(gamma, model_type).to(torch.bfloat16) if gamma is not None else None
+            gamma = norm_gain(gamma, model_type) if gamma is not None else None
             tensor = tensors[name].to(torch.bfloat16)
             if tensor.dim() == 3:
                 # A fused tensor holds several experts in one tensor, so it is edited one slice per expert only

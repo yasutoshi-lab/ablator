@@ -58,21 +58,25 @@ def lora_pair(W: torch.Tensor, segments: list[dict], gamma: torch.Tensor | None,
     for `A`. A strength is a python number, so it does not widen the storage dtype: the pair is read at the
     precision the weight is stored at, the same way the merged path multiplies a row by its alpha (issue #97).
     """
-    gamma_cast = gamma.to(W.dtype) if gamma is not None else None
+    # The gain is read at the wider of its own precision and the weight's, as the merged path reads it: a float32
+    # Gemma gain rounded to bf16 drops the offset the forward applies (PR #304 review round 1). Without a gain the
+    # pair is read at the weight's own precision, as before.
+    compute = torch.promote_types(W.dtype, gamma.dtype) if gamma is not None else W.dtype
+    gamma_cast = gamma.to(compute) if gamma is not None else None
     a_rows, b_cols, per_row, factors = [], [], [], []
     current = W
 
     for n, seg in enumerate(segments):
         rows = seg["rows"]
         rows = rows if rows.dim() == 2 else rows.unsqueeze(0)
-        rows = normalize_direction(rows).to(W.dtype)
+        rows = normalize_direction(rows).to(compute)
         alpha = float(seg["alpha"])
         if alpha == 0.0:
             # The merged path skips a module whose layer alpha is zero, so this pass ran no term on it. The rows
             # keep their place in the basis, so every module the adapter writes carries the same number of
             # columns, and the record names this row as carrying nothing (issue #149, PR #165 review round 2).
-            a_rows.extend([torch.zeros(W.shape[1], dtype=W.dtype) for _ in range(rows.shape[0])])
-            b_cols.extend([torch.zeros(W.shape[0], dtype=W.dtype) for _ in range(rows.shape[0])])
+            a_rows.extend([torch.zeros(W.shape[1], dtype=compute) for _ in range(rows.shape[0])])
+            b_cols.extend([torch.zeros(W.shape[0], dtype=compute) for _ in range(rows.shape[0])])
             per_row.append({"label": seg.get("label"), "rows": int(rows.shape[0]), "strength": 0.0,
                             "applied": False, "reason": "the strength this kind ran at was zero, so no term was "
                                                          "taken from the weight. The row is written so the rank the "
@@ -81,14 +85,15 @@ def lora_pair(W: torch.Tensor, segments: list[dict], gamma: torch.Tensor | None,
         # The base this pass read. `pre` normalizes the rows first, so a second pass reads the normalized weight
         # the first pass left, not the stored tensor (issue #149).
         W_base = current / current.norm(dim=1, keepdim=True).clamp_min(1e-12) if norm_mode == "pre" else current
-        read_on = gamma_cast.unsqueeze(-1) * W_base if gamma_cast is not None else W_base
+        read_on = gamma_cast.unsqueeze(-1) * W_base.to(compute) if gamma_cast is not None else W_base
         projected = read_on.clone()
         for row in rows:
             a_rows.append(row @ read_on)
             b_cols.append(-alpha * row)
             projected = projected - alpha * torch.outer(row, row @ read_on)
         if gamma_cast is not None:
-            projected = projected / safe_gain(gamma_cast).unsqueeze(-1)
+            # Handed back in the weight's dtype, as the merged path writes each pass (PR #304 review round 1).
+            projected = (projected / safe_gain(gamma_cast).unsqueeze(-1)).to(W.dtype)
         if norm_mode == "full":
             # The norms are reduced in float32, as the merged path does: a float16 row can round a small norm to
             # zero or overflow a large one, and the next pass would then build its pair on a weight the run did
@@ -109,6 +114,7 @@ def lora_pair(W: torch.Tensor, segments: list[dict], gamma: torch.Tensor | None,
     b_side = torch.stack(b_cols, dim=0).T.contiguous()           # (rows of the weight, rank)
     if gamma_cast is not None:
         b_side = b_side / safe_gain(gamma_cast).reshape(-1, 1)
+    a_side, b_side = a_side.to(W.dtype), b_side.to(W.dtype)
     delta = b_side @ a_side
 
     stored = PRECISION.get(str(W.dtype).split(".")[-1], 1e-6)
