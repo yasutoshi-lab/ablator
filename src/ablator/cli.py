@@ -1033,6 +1033,8 @@ def cmd_extract(args: argparse.Namespace) -> int:
         estimator=args.estimator, winsorize_percentile=args.winsorize_percentile,
         direction_position=position, split_half_seeds=list(args.split_half_seeds),
         covariance_ridge=args.covariance_ridge,
+        # Only the whitened reading has a rule to name, so the other methods pool as before (issue #250).
+        whitening_rule=estimators.WHITENING_RULE if args.estimator == "whitened_dom" else None,
     )
     print(f"direction extracted (layer {selected_layer}, B-1 kept {filter_stats['kept']}/{filter_stats['total']}, "
           f"method {args.estimator}, position {position}, winsorize "

@@ -993,3 +993,19 @@ def test_a_zero_ridge_on_a_singular_covariance_reads_the_pseudo_inverse():
                                                       covariance_from="the test put them in order")
     assert direction is not None and torch.isfinite(direction).all()
     assert "pseudo-inverse" in record["inverted_as"]
+
+
+def test_a_whitened_run_under_the_earlier_rule_is_not_pooled_with_one_under_the_relative_ridge():
+    """The same ridge reads another direction under the relative-ridge rule, so a whitened run that names no rule is
+    not the same intervention as one that names it (issue #250, PR #317 review round 2)."""
+    own = {"model": "m", "seed": 0, "estimator": "whitened_dom", "covariance_ridge": 1e-6,
+           "whitening_rule": estimators.WHITENING_RULE}
+    legacy = {k: v for k, v in own.items() if k != "whitening_rule"}
+    assert "whitening_rule" in _pool_differs(own, legacy)
+    assert "whitening_rule" not in _pool_differs(own, dict(own))
+    manifest = {"model": "m", "events": [{"event": "extract", "details": {
+        "estimator": "whitened_dom", "whitening_rule": estimators.WHITENING_RULE}}]}
+    assert seed_conditions(manifest, {})["whitening_rule"] == estimators.WHITENING_RULE
+    # The other methods name no rule, so they pool as before.
+    dom = {"model": "m", "seed": 0, "estimator": "dom"}
+    assert "whitening_rule" not in _pool_differs(dom, dict(dom, seed=1))

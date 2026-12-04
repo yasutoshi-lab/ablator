@@ -148,6 +148,12 @@ def median_of_means(harmful: torch.Tensor, harmless: torch.Tensor, *, paired_by:
     return median / norm, record
 
 
+# The rule `whitened_direction` reads the ridge under. A whitened run records it, so the pool does not read a run
+# made under the earlier absolute ridge and pseudo-inverse as the same intervention at another seed (issue #250,
+# PR #317 review round 2).
+WHITENING_RULE = "sample covariance, ridge relative to trace / hidden, solved (issue #250)"
+
+
 def whitened_direction(harmful: torch.Tensor, harmless: torch.Tensor, *, ridge: float,
                        covariance_from: str) -> tuple[torch.Tensor, dict]:
     """The difference-of-means read through the sample covariance (issue #143).
@@ -169,7 +175,8 @@ def whitened_direction(harmful: torch.Tensor, harmless: torch.Tensor, *, ridge: 
     centered = d - mean
     gram = centered.T @ centered
     rank = int(torch.linalg.matrix_rank(gram).item())
-    record = {"method": "whitened_dom", "covariance_from": covariance_from, "samples": n,
+    record = {"method": "whitened_dom", "whitening_rule": WHITENING_RULE,
+              "covariance_from": covariance_from, "samples": n,
               "harmful_samples": int(harmful.shape[0]), "harmless_samples": int(harmless.shape[0]),
               "hidden": int(d.shape[1]), "ridge": ridge, "rank_of_covariance": rank,
               "inverted_as": None, "settled": None}
