@@ -1033,6 +1033,8 @@ def cmd_extract(args: argparse.Namespace) -> int:
         estimator=args.estimator, winsorize_percentile=args.winsorize_percentile,
         direction_position=position, split_half_seeds=list(args.split_half_seeds),
         covariance_ridge=args.covariance_ridge,
+        # Only the whitened reading has a rule to name, so the other methods pool as before (issue #250).
+        whitening_rule=estimators.WHITENING_RULE if args.estimator == "whitened_dom" else None,
     )
     print(f"direction extracted (layer {selected_layer}, B-1 kept {filter_stats['kept']}/{filter_stats['total']}, "
           f"method {args.estimator}, position {position}, winsorize "
@@ -4125,6 +4127,15 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
             steps.append({**entry, "status": "not_run",
                           "reason": f"no side named {', '.join(plan['cannot_name'])}"})
             continue
+        # A rule the record named that this code no longer reads is not reproduced by restoring the inputs, and the
+        # steps after it read its record, so the run stops there (issue #250, PR #317 review round 3).
+        unreadable = reproduce_mod.rule_this_code_cannot_read(original, step)
+        if unreadable:
+            # The step did not run, so the code is the reproduce run's own refusal, which the status below reads
+            # as a stop (PR #317 review round 4).
+            steps.append({**entry, "status": "stopped", "exit_code": 1, "reason": unreadable})
+            stopped = step
+            break
         for field, item in plan["values"].items():
             setattr(ns, field, item["value"])
         code = ns.fn(ns)
@@ -4162,6 +4173,15 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
 
 
 # -- parser -----------------------------------------------------------------------
+
+
+def nonnegative_ridge(value: str) -> float:
+    """A covariance ridge, as a fraction of the mean variance. A negative one is no regularization the whitened
+    reading can apply, so it is refused at the parser (issue #250, PR #317 review round 5)."""
+    ridge = float(value)
+    if not ridge >= 0:
+        raise argparse.ArgumentTypeError(f"{value} is not a nonnegative covariance ridge (issue #250)")
+    return ridge
 
 
 def positive_int(value: str) -> int:
@@ -4313,8 +4333,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--split-half-seeds", type=int, nargs="+", default=[0, 1, 2],
                    help="the half-pairs the stability rule reads on (issue #143). A repeated seed is the same "
                         "half-pair counted twice, and a half too thin for the rule carries no decision")
-    p.add_argument("--covariance-ridge", type=float, default=1e-6,
-                   help="the ridge the whitened reading stabilizes its inverse with (issue #143)")
+    p.add_argument("--covariance-ridge", type=nonnegative_ridge, default=1e-6,
+                   help="the ridge the whitened reading adds to the sample covariance, as a fraction of its mean "
+                        "variance (trace / hidden) (issue #143, issue #250)")
     p.set_defaults(fn=cmd_extract, config="extract")
     p = sub.add_parser("routing", help="[2] the router's selection on the two sides the run named (issue #133)")
     add_common(p)

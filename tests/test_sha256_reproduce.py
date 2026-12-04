@@ -480,3 +480,24 @@ def test_a_number_the_record_put_as_text_is_read_as_the_number_the_step_reads():
     plan = reproduce_mod.resolve(manifest, "extract", {}, {"rank": "auto"})
     assert plan["values"]["rank"]["value"] == "auto"
     assert "read_as" not in plan["values"]["rank"]
+
+
+def test_a_whitened_extraction_under_the_earlier_rule_stops_the_reproduce_run(tmp_path, monkeypatch):
+    """The ridge of a whitened run made before the relative ridge reads another direction under the current rule,
+    so the reproduce run stops at the extraction with a nonzero code and runs nothing after it (issue #250,
+    PR #317 review rounds 3 and 4)."""
+    manifest = manifest_mod.init_manifest(tmp_path / "original", model="test-model", config="test-config", seed=7,
+                                          environment={"torch": "test-named"})
+    manifest_mod.append_event(tmp_path / "original", manifest, "extract", estimator="whitened_dom",
+                              covariance_ridge=1e-6)
+    monkeypatch.setattr(environment, "collect", lambda: {"torch": "test-named"})
+    ran: list[str] = []
+    for step in reproduce_mod.PIPELINE_STEPS:
+        monkeypatch.setattr(f"ablator.cli.cmd_{step}", lambda ns, s=step: (ran.append(s), 0)[1])
+    assert main(["reproduce", "--run-dir", str(tmp_path / "original"), "--into", str(tmp_path / "second")]) == 1
+    event = manifest_mod.load(tmp_path / "second")["events"][-1]
+    assert event["status"] == "stopped"
+    steps = {s["step"]: s for s in event["details"]["steps"]}
+    assert steps["extract"]["status"] == "stopped" and "pseudo-inverse" in steps["extract"]["reason"]
+    assert event["details"]["stopped_at"] == "extract"
+    assert ran == ["provenance"]

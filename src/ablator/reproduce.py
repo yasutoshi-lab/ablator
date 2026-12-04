@@ -100,6 +100,27 @@ INPUTS: dict[str, set[str]] = {
 }
 
 
+def rule_this_code_cannot_read(manifest: dict[str, Any], step: str) -> str | None:
+    """Why this code cannot read the step under the rule the record named, or None (issue #250).
+
+    A whitened extraction made before the relative ridge named no rule; the same ridge read under the current rule
+    is another direction, so restoring the ridge does not reproduce that run and the step is stopped instead of
+    named as a reproduction (PR #317 review round 3).
+    """
+    if step != "extract":
+        return None
+    details = last_event(manifest, step)
+    if details.get("estimator") != "whitened_dom":
+        return None
+    from .extract.estimators import WHITENING_RULE
+    named = details.get("whitening_rule")
+    if named == WHITENING_RULE:
+        return None
+    return ("the record's whitened extraction was read under "
+            + (f"the rule {named!r}" if named else "the absolute ridge and pseudo-inverse used before issue #250")
+            + f", and this code reads the ridge under {WHITENING_RULE!r}, so the same ridge is another direction")
+
+
 def read_field(manifest: dict[str, Any], step: str, field: str) -> tuple[Any, str, str]:
     """The value the record put for this field, where it put it, and what the record put it as.
 

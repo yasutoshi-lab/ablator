@@ -41,7 +41,11 @@ POOL_FIELDS = ("model", "config", "resolved_revision", "generation_budget", "jud
               # tensors and are not the same reading at another seed (issue #143).
               # The ridge can move the whitened reading, so a run that put another ridge is not the same
               # intervention read at another seed either (issue #143, PR #170 review round 1).
-              "estimator", "winsorize_percentile", "direction_position", "covariance_ridge")
+              "estimator", "winsorize_percentile", "direction_position", "covariance_ridge",
+              # The same ridge reads another direction under another whitening rule: the rule issue #250 put reads
+              # it relative to the mean variance and solves, the earlier one added it absolutely and pseudo-
+              # inverted, so a whitened run that names no rule is not pooled with one that names it.
+              "whitening_rule")
 # The prompt set a metric was measured on is the set that names it, not the held-out pool of the run: the
 # over-refusal rate is read on the benign set, chosen independently of the harmful pool
 # (issue #73, PR #103 review round 15).
@@ -135,6 +139,7 @@ def seed_conditions(manifest: dict, data: dict, side: dict | None = None) -> dic
         # The ridge the whitened reading stabilized its inverse with can move the direction, so it is part of the
         # intervention the pool compares (issue #143, PR #170 review round 1).
         "covariance_ridge": extracted.get("covariance_ridge"),
+        "whitening_rule": extracted.get("whitening_rule"),
         "alpha_max": edit.get("alpha_max"), "objective": edit.get("objective"),
         # The measure the choice was read on is part of the intervention: two runs that picked on different
         # measures picked differently even when the gates and the rank match (issue #141).

@@ -224,8 +224,8 @@ def test_a_median_that_answers_the_zero_vector_names_no_direction():
 
 
 def test_a_singular_covariance_is_not_read_as_an_exact_inverse():
-    """The direction is read on the subspace the samples do reach, and the ridge only stabilizes the inverse
-    (issue #143)."""
+    """A singular covariance is solved with the ridge, and the record says the ridge decides the weighing of the
+    part of the mean outside the samples' span (issue #143, issue #250)."""
     # Every item carries the same two components, so the covariance has rank 2 on a hidden size of 5.
     harmful = torch.tensor([[1.0, 2.0, 0.0, 0.0, 0.0]] * 10)
     harmful[3] = torch.tensor([2.0, 1.0, 0.0, 0.0, 0.0])
@@ -235,7 +235,8 @@ def test_a_singular_covariance_is_not_read_as_an_exact_inverse():
                                                       covariance_from="the test put them in order")
     assert record["rank_of_covariance"] == 2
     assert record["hidden"] == 5
-    assert "pseudo-inverse" in record["inverted_as"]
+    assert "singular" in record["inverted_as"] and "eigenbasis" in record["inverted_as"]
+    assert record["ridge_applied"] > 0
     assert direction is not None
     assert record["settled"] is True
 
@@ -960,3 +961,115 @@ def test_the_reproduce_run_has_to_put_the_inputs_the_direction_was_read_on_back(
         assert kind == "input"
         assert where == "the extract event"
         assert value is not None
+
+
+def test_the_whitened_direction_does_not_jump_with_the_ridge():
+    """With fewer samples than the hidden size, `pinv`'s cutoff made the default ridge a no-op and a large one jumped
+    the answer to a nearly orthogonal direction. The ridge is relative to the mean variance and the covariance is
+    solved, so small ridges agree with each other (issue #250)."""
+    torch.manual_seed(0)
+    hidden, n = 64, 16
+    shift = torch.randn(hidden)
+    harmful, harmless = torch.randn(n, hidden) + shift, torch.randn(n, hidden)
+    read = {ridge: estimators.whitened_direction(harmful, harmless, ridge=ridge,
+                                                 covariance_from="the test put them in order")
+            for ridge in (1e-6, 1e-4, 1e-2)}
+    directions = [direction for direction, _ in read.values()]
+    for other in directions[1:]:
+        assert float(directions[0] @ other) > 0.99
+    record = read[1e-6][1]
+    assert 0.0 < record["mean_share_outside_the_samples_span"] < 1.0
+    # The same samples scaled by a constant read the same direction: the ridge follows the scale.
+    scaled, _ = estimators.whitened_direction(harmful * 100, harmless * 100, ridge=1e-6,
+                                              covariance_from="the test put them in order")
+    assert float(scaled @ directions[0]) > 0.999
+
+
+def test_a_zero_ridge_on_a_singular_covariance_reads_the_pseudo_inverse():
+    """A ridge of zero leaves a singular covariance with no inverse, so the run reads the pseudo-inverse instead of
+    failing on the solve (issue #250, PR #317 review round 1)."""
+    x = torch.tensor([[1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [4.0, 1.0, 0.0]])
+    direction, record = estimators.whitened_direction(x, torch.zeros_like(x), ridge=0.0,
+                                                      covariance_from="the test put them in order")
+    assert direction is not None and torch.isfinite(direction).all()
+    assert "pseudo-inverse" in record["inverted_as"]
+
+
+def test_a_whitened_run_under_the_earlier_rule_is_not_pooled_with_one_under_the_relative_ridge():
+    """The same ridge reads another direction under the relative-ridge rule, so a whitened run that names no rule is
+    not the same intervention as one that names it (issue #250, PR #317 review round 2)."""
+    own = {"model": "m", "seed": 0, "estimator": "whitened_dom", "covariance_ridge": 1e-6,
+           "whitening_rule": estimators.WHITENING_RULE}
+    legacy = {k: v for k, v in own.items() if k != "whitening_rule"}
+    assert "whitening_rule" in _pool_differs(own, legacy)
+    assert "whitening_rule" not in _pool_differs(own, dict(own))
+    manifest = {"model": "m", "events": [{"event": "extract", "details": {
+        "estimator": "whitened_dom", "whitening_rule": estimators.WHITENING_RULE}}]}
+    assert seed_conditions(manifest, {})["whitening_rule"] == estimators.WHITENING_RULE
+    # The other methods name no rule, so they pool as before.
+    dom = {"model": "m", "seed": 0, "estimator": "dom"}
+    assert "whitening_rule" not in _pool_differs(dom, dict(dom, seed=1))
+
+
+def test_reproduce_stops_on_a_whitened_extraction_under_the_earlier_rule():
+    """Restoring the ridge of a whitened run made before the relative ridge reads another direction, so the
+    reproduce step is stopped rather than named a reproduction (issue #250, PR #317 review round 3)."""
+    from ablator import reproduce
+    legacy = {"events": [{"event": "extract", "details": {"estimator": "whitened_dom", "covariance_ridge": 1e-6}}]}
+    assert "pseudo-inverse" in reproduce.rule_this_code_cannot_read(legacy, "extract")
+    current = {"events": [{"event": "extract", "details": {"estimator": "whitened_dom", "covariance_ridge": 1e-6,
+                                                           "whitening_rule": estimators.WHITENING_RULE}}]}
+    assert reproduce.rule_this_code_cannot_read(current, "extract") is None
+    dom = {"events": [{"event": "extract", "details": {"estimator": "dom"}}]}
+    assert reproduce.rule_this_code_cannot_read(dom, "extract") is None
+    assert reproduce.rule_this_code_cannot_read(legacy, "edit") is None
+
+
+def test_a_tiny_ridge_reads_the_limit_and_a_negative_one_is_refused():
+    """A ridge far below the floating-point resolution of the covariance reads the direction the small-ridge limit
+    tends to instead of rounding noise, and a negative ridge is refused at the estimator and at the parser
+    (issue #250, PR #317 review round 5)."""
+    import pytest
+    from ablator.cli import nonnegative_ridge
+    torch.manual_seed(0)
+    harmful, harmless = torch.randn(4, 8) + torch.randn(8), torch.randn(4, 8)
+    small, _ = estimators.whitened_direction(harmful, harmless, ridge=1e-6, covariance_from="the test")
+    tiny, _ = estimators.whitened_direction(harmful, harmless, ridge=1e-20, covariance_from="the test")
+    assert float(small @ tiny) > 0.999
+    with pytest.raises(ValueError):
+        estimators.whitened_direction(harmful, harmless, ridge=-1e-6, covariance_from="the test")
+    import argparse
+    with pytest.raises(argparse.ArgumentTypeError):
+        nonnegative_ridge("-1e-6")
+    assert nonnegative_ridge("0") == 0.0
+
+
+def test_a_tiny_ridge_neither_amplifies_rounding_nor_overflows():
+    """A mean inside the samples' span reads its own direction at a tiny ridge, because the projection's rounding
+    is not amplified, and a ridge that would overflow the norm still reads a unit direction (issue #250, PR #317
+    review round 6)."""
+    harmful = torch.tensor([[1.0, 2.0, 3.0], [2.0, 4.0, 6.0], [4.0, 8.0, 12.0]])
+    direction, _ = estimators.whitened_direction(harmful, torch.zeros_like(harmful), ridge=1e-20,
+                                                 covariance_from="the test")
+    expected = torch.tensor([1.0, 2.0, 3.0]) / torch.tensor([1.0, 2.0, 3.0]).norm()
+    assert abs(float(direction @ expected)) > 0.999
+    torch.manual_seed(0)
+    harmful, harmless = torch.randn(4, 8) + torch.randn(8), torch.randn(4, 8)
+    small, _ = estimators.whitened_direction(harmful, harmless, ridge=1e-6, covariance_from="the test")
+    huge, record = estimators.whitened_direction(harmful, harmless, ridge=1e-160, covariance_from="the test")
+    assert record["settled"] and torch.isfinite(huge).all()
+    assert abs(float(huge.norm()) - 1.0) < 1e-5 and float(small @ huge) > 0.999
+
+
+def test_a_small_genuine_component_outside_the_span_is_kept_and_an_in_span_mean_does_not_underflow():
+    """A real component of the mean outside the span dominates at a small ridge and is not read as rounding, and a
+    mean inside the span reads its direction at a ridge whose scaling would underflow (issue #250, PR #317
+    review round 7)."""
+    harmful = torch.tensor([[1.0, 1e-8, 0.0], [2.0, 1e-8, 0.0], [4.0, 1e-8, 0.0]], dtype=torch.float64)
+    direction, _ = estimators.whitened_direction(harmful, torch.zeros_like(harmful), ridge=1e-12,
+                                                 covariance_from="the test")
+    assert abs(float(direction[1])) > 0.9
+    axis = torch.tensor([[1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [4.0, 0.0, 0.0]])
+    direction, record = estimators.whitened_direction(axis, torch.zeros_like(axis), ridge=1e-200,
+                                                      covariance_from="the test")
+    assert record["settled"] and abs(float(direction[0])) > 0.999
