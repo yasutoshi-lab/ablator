@@ -685,6 +685,9 @@ class ClassifierJudge:
         `id2label[n]` when the model has one. A name the run's taxonomy holds, in any case or spacing, is read as
         that label; any other name is kept as it is.
         """
+        if isinstance(label, int) and not isinstance(label, bool):
+            # A pipeline that put the class index is read through `id2label` (PR #336 review round 1).
+            label = self._labels.get(label, label)
         text = str(label)
         if text.upper().startswith("LABEL_") and text[6:].isdigit():
             text = str(self._labels.get(int(text[6:]), text))
