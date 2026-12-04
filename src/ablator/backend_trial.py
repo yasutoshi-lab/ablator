@@ -115,11 +115,15 @@ def main(argv: list[str] | None = None) -> int:
     # #127 review round 10).
     record["free_while_held_bytes"] = backend.card_free(args.device_index)
     text = json.dumps(record, ensure_ascii=False)
-    if args.record_file:
-        Path(args.record_file).write_text(text, encoding="utf-8")
-    # The same record is printed behind a marker, so a parent that reads stdout finds it among the engine's log
-    # lines (issue #282).
+    # The same record is printed behind a marker first, so a parent that reads stdout finds it among the engine's
+    # log lines even when the file below cannot be written (issue #282, PR #349 review round 2).
     print(backend.CHILD_RECORD_MARKER + text, flush=True)
+    if args.record_file:
+        try:
+            Path(args.record_file).write_text(text, encoding="utf-8")
+        except OSError as exc:
+            print(f"the record file {args.record_file} could not be written ({exc}); the marked line carries the "
+                  "record", file=sys.stderr)
     return 0
 
 

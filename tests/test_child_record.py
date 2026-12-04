@@ -82,3 +82,26 @@ def test_a_json_log_line_is_not_read_as_a_record():
     """A child that crashed before its record can still have printed JSON logs (PR #349 review round 1)."""
     stdout = '{"level": "info", "msg": "loading weights"}\nTraceback (most recent call last):\n'
     assert backend.read_child_record(stdout, None) is None
+
+
+def test_a_record_file_that_cannot_be_written_still_leaves_the_marked_line(tmp_path, monkeypatch):
+    """The marked line is printed before the file is written, so a full disk does not lose a measured trial (PR
+    #349 review round 2)."""
+    import contextlib
+    import io
+    from types import SimpleNamespace
+
+    from ablator import backend_trial
+
+    monkeypatch.setattr(backend, "build_vllm_engine", lambda settings, model, **kw: SimpleNamespace())
+    monkeypatch.setattr(backend, "generate_and_measure",
+                        lambda eng, prompts, budget, capture=False: (2, 1.0, ["x"] * len(prompts)))
+    monkeypatch.setattr(backend, "card_free", lambda idx: 0)
+    prompts = tmp_path / "prompts.json"
+    prompts.write_text(json.dumps(["p"]), encoding="utf-8")
+    unwritable = tmp_path / "missing-dir" / "record.json"
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        assert backend_trial.main(["--model", "m", "--settings-json", "{}", "--prompts-file", str(prompts),
+                                   "--budget", "8", "--record-file", str(unwritable)]) == 0
+    assert backend.read_child_record(out.getvalue(), unwritable)["status"] == "measured"
