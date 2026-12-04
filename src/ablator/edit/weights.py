@@ -809,15 +809,17 @@ def projection_compute_dtype(W: torch.Tensor, gamma: torch.Tensor | None = None)
 
 
 def project_out_rows(W: torch.Tensor, r: torch.Tensor, alpha: float,
-                     gamma: torch.Tensor | None = None) -> torch.Tensor:
+                     gamma: torch.Tensor | None = None, cast: bool = True) -> torch.Tensor:
     """(I - alpha r r^T) W, optionally sandwiched by the post-norm gain:
     W' = D^-1 (I - alpha r r^T) D W with D = diag(gamma).
 
     r is a (hidden,) unit vector (rank-1) or an (rank, hidden) stack of
     orthonormal unit vectors (subspace projection, sum of outer products).
 
-    The arithmetic runs in the precision `projection_compute_dtype` names and is cast to the weight's dtype once,
-    when the result is handed out (issue #299). The gain is read at the wider of its own precision and the
+    The arithmetic runs in the precision `projection_compute_dtype` names. `cast` puts the result back into the
+    weight's dtype, which is what a write does; a caller that keeps the projection for a further reading — the
+    rescale factor, which has to be computed on the projection the edit made rather than on the rounded copy —
+    reads it with `cast=False` and casts once at the end (issue #299). The gain is read at the wider of its own precision and the
     weight's, so a float32 gain is not rounded to the weight's dtype before it multiplies (PR #304 review round
     1). The rows act on the output side only, so the columns are independent: the weight is widened one block of
     columns at a time, and an edit holds a widened block rather than a widened copy of the whole weight (PR #304
@@ -833,7 +835,7 @@ def project_out_rows(W: torch.Tensor, r: torch.Tensor, alpha: float,
                 projected = block - alpha * torch.outer(rc, rc @ block)
             else:
                 projected = block - alpha * (rc.T @ (rc @ block))
-            out[:, start:start + GAIN_BLOCK] = projected.to(W.dtype)
+            out[:, start:start + GAIN_BLOCK] = (projected.to(W.dtype) if cast else projected)
         return out
 
     gc = gamma.to(dtype)
@@ -844,7 +846,8 @@ def project_out_rows(W: torch.Tensor, r: torch.Tensor, alpha: float,
             projected = DgW - alpha * torch.outer(rc, rc @ DgW)
         else:
             projected = DgW - alpha * (rc.T @ (rc @ DgW))
-        out[:, start:start + GAIN_BLOCK] = (projected / divisor).to(W.dtype)
+        block_out = (projected / divisor)
+        out[:, start:start + GAIN_BLOCK] = block_out.to(W.dtype) if cast else block_out
     return out
 
 
@@ -880,7 +883,9 @@ def edit_one_tensor(W: torch.Tensor, r: torch.Tensor, alpha: float, gamma: torch
     dtype = projection_compute_dtype(W, gamma)
     W_orig = W.detach()
     W_base = W_orig.to(dtype)
-    W_new = project_out_rows(W_base, r, alpha, gamma)
+    # The factor is read on the projection as the edit computed it, before the storage rounding, so
+    # the rescale is not decided on a copy the write would have rounded (issue #299).
+    W_new = project_out_rows(W_base, r, alpha, gamma, cast=False)
     col_norms = _col_norms(W_orig)
     factor = None
     if norm_mode == "full":
