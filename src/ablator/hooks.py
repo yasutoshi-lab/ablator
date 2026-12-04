@@ -31,7 +31,11 @@ class AblationHook:
 
     def __init__(self, model, layer_indices: list[int], direction: torch.Tensor, alphas: dict[int, float],
                  gammas: dict[str, dict[int, torch.Tensor | None]] | None = None,
-                 normalize: bool = True, moe_experts: str = "shared"):
+                 normalize: bool = True, moe_experts: str = "shared",
+                 # Frozen EGA (issue #203): the projection runs on the expert outputs and writes no weight. The
+                 # summed side of a fused parameter is read as what the module that holds it returns, not as the
+                 # hook failing to reproduce a weight edit it was not asked to reproduce.
+                 frozen_ega: bool = False):
         """`normalize` is the projection path the weight edit takes: the row is used as a unit direction.
 
         A control that holds the size of the vector constant has to be injected without renormalizing, or the
@@ -46,7 +50,9 @@ class AblationHook:
         self.gammas = gammas or {}
         self.normalize = normalize
         self.moe_experts = moe_experts
+        self.frozen_ega = frozen_ega
         self.fused_not_read: list[dict] = []
+        self.summed_modules: dict[str, str] = {}
         self._handles: list[torch.nn.modules.module.RemovableHandle] = []
         self._modules: dict[str, torch.nn.Module] = {}
 
@@ -73,6 +79,12 @@ class AblationHook:
         editable = find_edit_modules(self.model, self.moe_experts)
         found: dict[str, torch.nn.Module] = {}
         for kind in ("attn", "mlp"):
+            # Frozen EGA is the projection on the expert side, so a hook in this mode reads no attention
+            # output. The arm it compares against edits only the MLP side, and a hook that also projected the
+            # attention output would be a different intervention than the one the record is about (issue #203,
+            # PR #214 review round 2).
+            if self.frozen_ega and kind == "attn":
+                continue
             for name in editable[kind]:
                 if any(w in name for w in wanted):
                     found[name] = modules[name]
@@ -81,10 +93,21 @@ class AblationHook:
                                            "its output projects the sum and not this expert's slice"}
                                for e in editable["fused"] if any(w in e["parameter"] for w in wanted)]
         if self.fused_not_read:
-            raise AttributeError(
-                f"The hook cannot reproduce the weight edit for the fused expert parameters it was asked to read "
-                f"({sorted(e['parameter'] for e in self.fused_not_read)}) on {type(self.model).__name__}"
-            )
+            if self.frozen_ega:
+                # The fused side is not read through the module that holds it for a weight edit, but a hook that
+                # writes no weight can project on the output that module returns. The record names that as the
+                # sum, not as this expert's slice (issue #132, #203).
+                modules = dict(self.model.named_modules())
+                for e in self.fused_not_read:
+                    parent = e["parameter"].rsplit(".", 1)[0]
+                    if any(w in parent for w in wanted) and parent in modules:
+                        found[parent] = modules[parent]
+                        self.summed_modules[parent] = e["parameter"]
+            else:
+                raise AttributeError(
+                    f"The hook cannot reproduce the weight edit for the fused expert parameters it was asked to read "
+                    f"({sorted(e['parameter'] for e in self.fused_not_read)}) on {type(self.model).__name__}"
+                )
         if not found:
             raise AttributeError(
                 f"No editable modules ({ATTENTION_SUFFIXES} or {MLP_SUFFIXES}) reached by scope "
@@ -138,6 +161,29 @@ class AblationHook:
 
         return hook
 
+    def frozen_ega_record(self) -> dict:
+        """The side the projection ran on, as the record names it (issue #203).
+
+        The hook writes no weight, so the run is not an export side: a shard path would read a tensor the hook
+        did not change. The experts the scope reaches are named by kind, and the fused side is named as the
+        output the module that holds the parameter returns, not as one expert's slice.
+        """
+        from .edit.weights import classify_expert
+
+        projected: dict[str, list[str]] = {}
+        for name in sorted(self._modules):
+            kind = "summed" if name in self.summed_modules else classify_expert(name)
+            projected.setdefault(kind, []).append(name)
+        return {"read_as": "the hook projects the outputs the experts put and writes no weight, so the export is "
+                           "out of this run (issue #203)",
+                "scope": self.moe_experts, "weights_written": False,
+                "experts_projected_on": projected,
+                "read_on_summed_output": [{"module": name, "parameter": self.summed_modules[name],
+                                           "read_as": "the module that holds the fused parameter sums the experts, "
+                                                      "so the projection ran on the sum the module returned, not on "
+                                                      "that expert's slice"}
+                                          for name in sorted(self.summed_modules)]}
+
     def attach(self) -> "AblationHook":
         self._modules = self._resolve_submodules()
         for name, module in self._modules.items():
@@ -169,6 +215,9 @@ def single_layer_ablation_generate(
     # The scope the run named for the weight edit. A generation read through a hook that reaches a different set
     # of modules is not the arm the direction was decided on (issue #132).
     moe_experts: str = "shared",
+    # Frozen EGA names the generation as read through the projection on the expert outputs, with no weight
+    # written (issue #203).
+    frozen_ega: bool = False,
 ) -> list[str]:
     """Generate with a single-layer ablation (used by layer selection, extract/select.py).
 
@@ -177,7 +226,7 @@ def single_layer_ablation_generate(
     direction is being measured (issue #66, PR #76 review round 69).
     """
     hook = AblationHook(model, [layer], direction, {layer: alpha}, gammas=gammas,
-                        normalize=normalize, moe_experts=moe_experts).attach()
+                        normalize=normalize, moe_experts=moe_experts, frozen_ega=frozen_ega).attach()
     try:
         device = next(model.parameters()).device
         texts = prompts
