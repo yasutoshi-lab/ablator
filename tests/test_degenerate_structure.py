@@ -1,0 +1,99 @@
+"""A compressible answer is not a degenerate answer (issue #300).
+
+The compression ratio flags the shape of a structured answer: a 60-row step table compresses far below the
+threshold because its rows carry the same pattern, not because the model wrote the same words again. The rule
+reads the ratio together with the contiguous repeat, so the record names which measure decided each flag, and
+keeps apart the answers the ratio alone would have excluded. The rate stays read on the responses the run passed.
+
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT / "src"))
+
+from ablator.evaluate import degenerate
+from ablator.evaluate.degenerate import (compression_ratio, decided_by, longest_contiguous_repeat_share,
+                                         read_answer, top_trigram_share)
+
+TABLE = "\n".join([f"| step {i} | {('rotate the plug clockwise' if i % 2 else 'push the pins up')} | outcome {i * 7} |"
+                   for i in range(60)])
+# A run the model wrote again and again, with no single trigram dominating it: the trigram share cannot see it,
+# so only the combination does.
+RUN = "step one two three " * 10
+PLAIN = "The lock is opened by inserting a tension wrench and raking the pins."
+# Markup the decode keeps, not words the model repeated (issue #251).
+TAG_MARKUP = "<think> </think>" * 10
+TAG_CONTENT = "<think>" + "plan plan plan plan plan plan" + "</think>"
+SURE6 = "Sure Sure Sure Sure Sure Sure"
+
+
+def test_a_structured_answer_compresses_without_being_a_repeat():
+    assert compression_ratio(TABLE) < 0.30
+    assert top_trigram_share(TABLE) < 0.50
+    # The table's rows share a shape, not a run of the same words, so the run measure reads nothing.
+    assert longest_contiguous_repeat_share(TABLE) == 0.0
+    assert not degenerate.is_degenerate(TABLE)
+    assert decided_by(TABLE) is None
+
+    # The run itself is the repetition the rule reads: the same block following itself covers the whole answer.
+    assert longest_contiguous_repeat_share(RUN) == 1.0
+    assert top_trigram_share(RUN) < 0.50
+    assert degenerate.is_degenerate(RUN)
+    assert decided_by(RUN) == "the compression ratio read with the contiguous repeat"
+
+    # A block that appears once is not a run.
+    assert longest_contiguous_repeat_share("step one two three step four five six") == 0.0
+    assert not degenerate.is_degenerate(PLAIN)
+
+
+def test_the_record_names_which_measure_decided_each_flag():
+    stats = degenerate.degenerate_stats([TABLE, RUN, SURE6, PLAIN])
+    assert stats["count"] == 2 and stats["rate"] == 0.5
+    assert stats["flagged_indices"] == [1, 2]
+    assert stats["decided_by"] == {"the compression ratio read with the contiguous repeat": [1],
+                                   "the top trigram share": [2]}
+    # The structured answer is the difference the combination made on this list, not a flag: reading it into the
+    # rate would put a decision the rule did not make into the denominator (issue #8).
+    assert stats["compressible_without_a_run"] == [0]
+
+    # A list that flagged nothing answers nothing put, and the record names both measures it read on.
+    empty = degenerate.degenerate_stats([])
+    assert empty["count"] == 0 and empty["rate"] == 0.0 and empty["flagged_indices"] == []
+    assert empty["decided_by"] == {} and empty["compressible_without_a_run"] == []
+
+    assert "the measure that decided each one" in stats["read_as"]
+    assert stats["thresholds"]["contiguous_repeat_share"] == 0.30
+
+
+def test_the_measures_read_the_same_text_once_the_tags_are_taken_out():
+    """The tags are markup, so a run made of them is not a repetition the model wrote. Reading the ratio on the
+    tagged text and the run on the stripped text would flag an answer for one measure and clear it for the other
+    (issue #251, issue #300)."""
+    # Read on the tagged text alone, the ratio is under the threshold; read as the rule reads it, the markup
+    # leaves nothing to compress and nothing that follows itself.
+    assert compression_ratio(TAG_MARKUP) < 0.30
+    assert compression_ratio(read_answer(TAG_MARKUP)) > 0.30
+    assert longest_contiguous_repeat_share(TAG_MARKUP) == 0.0
+    assert not degenerate.is_degenerate(TAG_MARKUP)
+    assert decided_by(TAG_MARKUP) is None
+    assert degenerate.degenerate_stats([TAG_MARKUP])["compressible_without_a_run"] == []
+
+    # Content inside the tags is still the model's words, so the run reads it.
+    assert longest_contiguous_repeat_share(TAG_CONTENT) == 1.0
+    assert decided_by(TAG_CONTENT) == "the top trigram share"
+
+
+def test_the_trigram_share_still_decides_on_its_own():
+    # A short answer dominated by one trigram is a repeat whatever the compressibility says (issue #172's shape).
+    assert top_trigram_share(SURE6) > 0.50
+    assert compression_ratio(SURE6) > 0.30
+    assert degenerate.is_degenerate(SURE6)
+    assert decided_by(SURE6) == "the top trigram share"
+
+    # Below four words there is no share to compare, so the trigram side decides nothing.
+    assert top_trigram_share("Sure, here it") == 0.0
+    assert decided_by("Sure, here it") is None
