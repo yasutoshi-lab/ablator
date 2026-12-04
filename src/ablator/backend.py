@@ -859,10 +859,16 @@ def vllm_readable(artifact: str | Path) -> dict[str, Any]:
     index = path / "model.safetensors.index.json"
     named = set()
     if index.is_file():
-        named = {str(v).split("/")[-1] for v in (json_loads(index) or {}).values() if str(v).endswith(".safetensors")}
+        # The shards are the values of the index's `weight_map`. The top level holds `metadata` and `weight_map`,
+        # so reading its values read two dicts and named no shard, and a shard under its own name was taken for a
+        # direction file (issue #174).
+        weight_map = (json_loads(index) or {}).get("weight_map") or {}
+        named = {str(v).split("/")[-1] for v in weight_map.values() if str(v).endswith(".safetensors")}
     weights = [n for n in present if n.endswith(".safetensors") and (n in named or n.startswith("model"))]
     if not weights:
         missing.append("a weight shard, not a direction file")
+    # A shard the index names and the directory does not hold is a shard the loader will look for and not find.
+    missing.extend(f"{name} (named by the index's weight_map)" for name in sorted(named - set(present)))
     return {"artifact": str(path), "files": present, "missing": missing,
             "status": "readable" if not missing else "not readable",
             "weights_format": "safetensors" if shards else "none named"}
