@@ -31,6 +31,7 @@ import json
 import math
 import os
 import subprocess
+import signal
 import sys
 import tempfile
 import time
@@ -550,6 +551,41 @@ def read_child_record(stdout: str | None, record_file: str | Path | None) -> dic
     return None
 
 
+def _kill_group(proc: subprocess.Popen) -> None:
+    """End the child's whole process group: the engine's core and its tp/pp workers are the child's children, and
+    a kill sent to the child alone leaves them holding the card (issue #283)."""
+    if hasattr(os, "killpg"):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    else:  # pragma: no cover - a host without process groups ends the child alone
+        proc.kill()
+
+
+def run_child_command(cmd: list[str], *, timeout: int | None = None,
+                      env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    """Run a child in its own session, and end the session when the child is done or times out (issue #283).
+
+    `subprocess.run(timeout=)` kills the direct child only. A vLLM engine starts its core and its workers as the
+    child's own children, and those can outlive it while still holding memory, so a later candidate fails for a
+    reason the record would read as that candidate's shape. The child is started as the leader of a new session,
+    and the whole group is ended after it exits or when its time is up; a timeout is raised as `subprocess.run`
+    raises it.
+    """
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+                            start_new_session=hasattr(os, "killpg"))
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except BaseException:
+        _kill_group(proc)
+        proc.communicate()
+        raise
+    # A worker the child left behind has no one to wait for it; it is ended with the group (issue #283).
+    _kill_group(proc)
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+
+
 def _record_file() -> str:
     with tempfile.NamedTemporaryFile("w", suffix=".record.json", delete=False, encoding="utf-8") as handle:
         return handle.name
@@ -703,7 +739,7 @@ def run_trial_child(model: str, settings: dict[str, Any], prompts: list[str], bu
         record["memory_read_on"] = ("device 0 of the inherited mapping only: the candidate spans "
                                     f"{cards_spanned(settings)} cards, and the other cards' memory is not read")
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout, env=env)
+        proc = run_child_command(cmd, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
         record.update({"status": "failed", "reason": f"the child timed out after {timeout} s"})
         Path(prompts_file).unlink(missing_ok=True)
@@ -872,7 +908,7 @@ def run_labels_child(model: str, settings: dict[str, Any], prompts: list[str],
               "mapping_resolved_for_the_child": card, "child_mapping": mapping_note,
               "labels_read_through": "a child process whose mapping was established before CUDA init"}
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout, env=env)
+        proc = run_child_command(cmd, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
         record.update({"status": "failed", "reason": f"the child timed out after {timeout} s"})
         Path(prompts_file).unlink(missing_ok=True)
