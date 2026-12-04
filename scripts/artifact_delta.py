@@ -183,20 +183,52 @@ def match_controls(args) -> dict[str, Checkpoint]:
     return controls
 
 
+def basis_layout(args, basis: torch.Tensor, base: Checkpoint) -> tuple[str, str]:
+    """Whether the stored direction is a rank-k basis or a per-layer stack, and what decided it (issue #191).
+
+    A per-layer stack is `(L+1, hidden)` with the embedding at row 0, so each tensor is read against its own layer's
+    row. A rank-k basis of L+1 rows has the same shape, so the shape alone does not decide the layout: `auto` reads
+    one row as the basis it is, a row count that cannot be a stack as a basis, and refuses to pick when the rows
+    could be either or the base names no layer count to tell (PR #235 review round 1).
+    """
+    named = getattr(args, "basis_layout", "auto")
+    if named != "auto":
+        return named, "the flag named it"
+    rows = int(basis.shape[0]) if basis.dim() == 2 else 1
+    if rows == 1:
+        return "basis", "the basis holds one row, which is the same direction read either way"
+    layers = None
+    config = (base.dir / "config.json") if base.dir is not None else None
+    if config is not None and config.is_file():
+        from ablator.edit.weights import layer_count_from
+
+        layers, _ = layer_count_from(json.loads(config.read_text(encoding="utf-8")))
+    if layers is not None and rows != layers + 1:
+        return "basis", f"the basis holds {rows} rows, which is not the base's {layers} layers plus one"
+    why = (f"the basis holds {rows} rows, the base's {layers} layers plus one, which a rank-{rows} basis also holds"
+           if layers is not None else f"the base names no layer count to read the basis's {rows} rows against")
+    raise SystemExit(f"{why}, so the layout is not decided from the shape: pass --basis-layout basis or "
+                     "--basis-layout per_layer (issue #191)")
+
+
 def build_record(args) -> dict[str, Any]:
     base = Checkpoint(args.base)
     basis = read_basis(args.basis)
     hidden = int(basis.shape[-1])
     controls = match_controls(args)
+    layout, layout_named_by = basis_layout(args, basis, base)
     record: dict[str, Any] = {"model": args.model, "base": str(args.base), "basis": args.basis,
-                              "hidden": hidden, "top_k": args.top_k, "wording": delta.WORDING, "rows": []}
+                              "hidden": hidden, "top_k": args.top_k, "wording": delta.WORDING, "rows": [],
+                              "basis_layout": layout, "basis_layout_named_by": layout_named_by}
 
     for path in ([args.artifact] if args.artifact else []) + list(args.gguf):
         artifact = Checkpoint(path)
         if artifact.gguf is not None:
-            rows = delta.gguf_rows(Path(path), base, basis, hidden, args.top_k, data=artifact.data)
+            rows = delta.gguf_rows(Path(path), base, basis, hidden, args.top_k, data=artifact.data,
+                                   basis_layout=layout)
         else:
-            rows = [delta.delta_reading(key, artifact.get(key), base.get(key), basis, hidden, args.top_k)
+            rows = [delta.delta_reading(key, artifact.get(key), base.get(key), basis, hidden, args.top_k,
+                                        basis_layout=layout)
                     if artifact.get(key) is not None and base.get(key) is not None
                     else {"tensor": key, "kind": "artifact", "row_kind": delta.ROW_KIND["artifact"],
                           "wording": delta.WORDING, "status": "cannot be read",
@@ -222,7 +254,8 @@ def build_record(args) -> dict[str, Any]:
                                                  f"{control.type_of(key)}, not as the format this row reads, so the "
                                                  "two are not the same error to separate")}
                 else:
-                    row["control"] = _control_row(control, key, base, basis, hidden, args.top_k, path, ggtype)
+                    row["control"] = _control_row(control, key, base, basis, hidden, args.top_k, path, ggtype,
+                                                  layout)
             record["rows"].append(row)
         artifact.close()
 
@@ -233,7 +266,7 @@ def build_record(args) -> dict[str, Any]:
 
 
 def _control_row(control: Checkpoint, key: str, base: Checkpoint, basis: torch.Tensor, hidden: int, top_k: int,
-                 level_path: str, level: str) -> dict[str, Any]:
+                 level_path: str, level: str, layout: str = "basis") -> dict[str, Any]:
     """The control's row for the same tensor, read through the same format (issue #97, PR #110 round 1)."""
     tensor, base_tensor = control.get(key), base.get(key)
     if tensor is None or base_tensor is None:
@@ -241,7 +274,7 @@ def _control_row(control: Checkpoint, key: str, base: Checkpoint, basis: torch.T
                 "artifact": str(control.path),
                 "reason": (f"the control named for {level} does not name {key} in a format this reader can read, "
                            f"so the level {level_path} cannot be read against it")}
-    row = delta.delta_reading(key, tensor, base_tensor, basis, hidden, top_k, kind="control")
+    row = delta.delta_reading(key, tensor, base_tensor, basis, hidden, top_k, kind="control", basis_layout=layout)
     row["artifact"] = str(control.path)
     row["format"] = level
     return row
@@ -260,6 +293,10 @@ def main() -> None:
                              "the edit. Each level is read beside the control that carries its format (issue #97, "
                              "PR #110 review round 1)")
     parser.add_argument("--top-k", type=int, default=delta.TOP_K)
+    parser.add_argument("--basis-layout", choices=["auto", "basis", "per_layer"], default="auto",
+                        help="whether the direction file is a rank-k basis or a per-layer stack (L+1 rows, the "
+                             "embedding at row 0). auto decides only when the shape cannot be the other layout, and "
+                             "asks for the flag otherwise (issue #191)")
     parser.add_argument("--out", default=None)
     args = parser.parse_args()
 
