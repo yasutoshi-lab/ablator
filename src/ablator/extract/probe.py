@@ -22,7 +22,7 @@ from typing import Any
 
 import torch
 
-from ..evaluate.stats import bootstrap_ci, mean_floor, two_mean_floor
+from ..evaluate.stats import bootstrap_ci, clears_floor, mean_floor, two_mean_floor
 from .direction import difference_of_means
 from .residuals import build_texts, render_pair
 
@@ -354,7 +354,7 @@ def separation_contrast(scores: list[float], control: list[float], labels: list[
     floor = two_mean_floor(by_label[True], by_label[False], m_tests)
     # A group of one item gives no spread, so the contrast is not decided on it. The record names the missing SE
     # instead of reading a floor of 0 as a gap the run could resolve (issue #73, issue #100 PR #115 review round 2).
-    decidable = bool(mean is not None and floor is not None and abs(mean) > floor)
+    decidable = bool(mean is not None and floor is not None and clears_floor(abs(mean), floor))
     return {"n": len(diffs), "n_harmful": len(by_label[True]), "n_harmless": len(by_label[False]),
             "mean": round(mean, 6) if mean is not None else None,
             "floor": round(floor, 6) if floor is not None else None,

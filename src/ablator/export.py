@@ -40,7 +40,7 @@ from typing import Any
 
 from .evaluate.degenerate import is_degenerate
 from .evaluate.refusal import KeywordJudge, REFUSAL_LABELS, judge_batch
-from .evaluate.stats import two_proportion_floor
+from .evaluate.stats import clears_floor, two_proportion_floor
 from .heal import prompt_set_id
 from .retention import SECTION_FILES
 
@@ -306,7 +306,7 @@ def path_change_decision(source_entry: dict, arm_reference: dict | None, m_tests
         out["decidable"] = False
         out["reason"] = "the path reads the same as the arm did, so there is no path change to report"
         return out
-    out["decidable"] = abs(movement) >= floor
+    out["decidable"] = clears_floor(abs(movement), floor)
     out["reason"] = ("the path change clears the corrected floor, so the gguf path itself moved refusal on "
                      "these items" if out["decidable"] else
                      "the path change is inside the corrected floor, so the sample cannot decide it: the "
@@ -366,7 +366,7 @@ def quant_decision(level: dict, reference: dict | None, m_tests: int, alpha: flo
         out["reason"] = (f"the observed rates came out equal {basis}, so there is no movement to call a "
                          f"difference. The floor the sample resolves to is {round(floor, 2)} pp{boundary}.")
         return out
-    out["decidable"] = abs(movement) >= floor
+    out["decidable"] = clears_floor(abs(movement), floor)
     if out["decidable"]:
         direction = ("(refusal came back at this level)" if movement > 0
                      else "(fewer refusals than the reference at this level)")

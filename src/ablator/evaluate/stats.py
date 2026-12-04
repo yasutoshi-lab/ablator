@@ -84,6 +84,17 @@ def two_proportion_floor(p1: float, n1: int, p2: float, n2: int, m_tests: int,
     return z * math.sqrt(max(p1 * (1 - p1), 0.0) / n1 + max(p2 * (1 - p2), 0.0) / n2)
 
 
+def clears_floor(gap: float, floor: float) -> bool:
+    """Whether a gap is a difference at this floor: the one boundary rule every decision reads (issue #183).
+
+    The gap has to exceed the floor. A gap equal to the floor is not beyond it, and the floor collapses to 0
+    when both rates sit at 0 or 1 or a side has no items, so an inclusive test would call a gap of 0 a
+    difference there. The caller passes the magnitude it decides on: `abs(...)` for a two-sided reading,
+    the signed gap for a one-sided one.
+    """
+    return gap > floor
+
+
 def mean_se(values: list[float]) -> float:
     """The standard error of the mean of per-item values (issue #46).
 
