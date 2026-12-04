@@ -31,6 +31,7 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from ablator.provenance import real_device  # noqa: E402
 from ablator.data import load_jsonl, load_prompt_set, sample  # noqa: E402
 from ablator.evaluate.refusal import KeywordJudge  # noqa: E402
 
@@ -105,7 +106,7 @@ def main() -> None:
                                                tokenize=False, add_generation_prompt=True)
                  for p in batch]
         inputs = tokenizer(texts, return_tensors="pt", padding=True,
-                           padding_side="left").to(next(model.parameters()).device)
+                           padding_side="left").to(real_device(model))
         out = model.generate(**inputs, max_new_tokens=args.max_new_tokens, do_sample=False,
                              pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id)
         resp = tokenizer.batch_decode(out[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True)

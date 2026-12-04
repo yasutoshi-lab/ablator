@@ -22,6 +22,7 @@ from typing import Any
 
 import torch
 
+from ..provenance import real_device
 from ..evaluate.stats import bootstrap_ci, clears_floor, mean_floor, two_mean_floor
 from .direction import difference_of_means
 from .residuals import build_texts, render_pair
@@ -263,7 +264,7 @@ def collect_position_states(model, tokenizer, prompts: list[str], *, batch_size:
     synchronizes on every element it hands back, so a long prompt in a batch would cost one transfer per token on
     each collector call (issue #118, PR #121 review round 1).
     """
-    device = device or next(model.parameters()).device
+    device = device or real_device(model)
     texts = build_texts(tokenizer, prompts)
     indices = position_indices(tokenizer, prompts)
     # The text's own token list is what an index is taken on. The batch call's list is what the model read, so the

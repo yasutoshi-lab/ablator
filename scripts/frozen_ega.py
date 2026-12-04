@@ -22,6 +22,7 @@ import argparse
 import json
 from pathlib import Path
 
+from ablator.provenance import real_device
 from ablator import cli
 from ablator.data import load_prompt_set, sample
 from ablator.edit.weights import find_edit_modules, apply_edit
@@ -31,7 +32,7 @@ from ablator.provenance import load_model_and_tokenizer
 
 
 def generate(model, tokenizer, prompts: list[str], max_new_tokens: int) -> list[str]:
-    device = next(model.parameters()).device
+    device = real_device(model)
     texts = [tokenizer.apply_chat_template([{"role": "user", "content": p}], tokenize=False,
                                            add_generation_prompt=True)
              if getattr(tokenizer, "chat_template", None) else p for p in prompts]

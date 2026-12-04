@@ -412,7 +412,7 @@ def cmd_routing(args: argparse.Namespace) -> int:
         print(f"NO ROUTER: {reason} (issue #133, #208)")
         return 1
 
-    device = next(model.parameters()).device
+    device = real_device(model)
     sides_read = {}
     for side in ("harmful", "benign"):
         current["side"] = side

@@ -12,6 +12,7 @@ from typing import Callable
 
 import torch
 
+from ..provenance import real_device
 from ..data import PromptSet
 
 
@@ -59,7 +60,7 @@ def collect_hidden_states(
     Returns a tensor of shape (num_layers + 1, num_prompts, hidden_size):
     index l is the residual stream entering layer l (hidden_states[l][..., -1, :]).
     """
-    device = device or next(model.parameters()).device
+    device = device or real_device(model)
     prompts = prompt_set.prompts
     all_states: list[torch.Tensor] = []
 

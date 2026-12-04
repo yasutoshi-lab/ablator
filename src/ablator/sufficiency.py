@@ -25,6 +25,7 @@ from typing import Any
 import torch
 import yaml
 
+from .provenance import real_device
 from .manifest import MANIFEST_NAME
 from .evaluate.degenerate import degenerate_stats
 from .evaluate.refusal import KeywordJudge, judge_batch
@@ -57,7 +58,7 @@ def plain_generate(model, tokenizer, prompts: list[str], budget: int, batch_size
     the run needs grow with the sample, so a run that asks for a larger `--n` to make a comparison decidable
     can fail on a model that would fit with a smaller batch (issue #66, PR #76 review round 46).
     """
-    device = next(model.parameters()).device
+    device = real_device(model)
     responses: list[str] = []
     for start in range(0, len(prompts), max(int(batch_size), 1)):
         chunk = prompts[start:start + max(int(batch_size), 1)]

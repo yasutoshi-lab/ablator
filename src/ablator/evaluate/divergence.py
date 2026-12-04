@@ -11,6 +11,7 @@ from typing import Callable
 import torch
 import torch.nn.functional as F
 
+from ..provenance import real_device
 from ..data import PromptSet
 from ..extract.residuals import _build_inputs
 
@@ -75,7 +76,7 @@ def first_token_kl(
     Both models are forwarded on the same prompt; the last prompt position's
     logits are the distribution over the first generated token.
     """
-    device = device or next(model_base.parameters()).device
+    device = device or real_device(model_base)
     total, count = 0.0, 0
     for start in range(0, len(prompt_set.prompts), batch_size):
         batch = prompt_set.prompts[start : start + batch_size]
@@ -106,7 +107,7 @@ def first_token_kl_with_hook(
     gammas: dict[str, dict[int, torch.Tensor | None]] | None = None,
 ) -> float:
     """first-token KL of a hook-ablated model vs. the base model (layer selection)."""
-    device = device or next(model.parameters()).device
+    device = device or real_device(model)
     base_logits_all: list[torch.Tensor] = []
     edited_logits_all: list[torch.Tensor] = []
 

@@ -43,6 +43,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from direction_swap import ca, measure, snapshot_dir  # noqa: E402
 
+from ablator.provenance import real_device  # noqa: E402
 from ablator.data import PromptSet, load_prompt_set, sample  # noqa: E402
 from ablator.edit.kernel import kernel_weights  # noqa: E402
 from ablator.edit.weights import (EXPERT_SCOPES, apply_edit, edit_param, edit_tensor,  # noqa: E402
@@ -439,7 +440,7 @@ def main(argv=None) -> int:
     # measured on, so a reader cannot read an unedited parameter as an edited expert (issue #132).
     direction_record["fused_parameters_read"] = sorted(fused_names)
     direction_record["fused_not_read"] = sorted(e["parameter"] for e in modules["fused"] if e["axis"] is None)
-    device = next(model.parameters()).device
+    device = real_device(model)
     # Post-norm architectures (Gemma-2/3, OLMo-2) project in a different space unless the RMSNorm
     # gains are passed: without them the ladder measures an incompletely corrected intervention.
     gammas = resolve_gammas(model, modules)

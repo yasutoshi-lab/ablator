@@ -14,6 +14,7 @@ from pathlib import Path
 
 import torch
 
+from ..provenance import real_device
 from ..data import PromptSet
 from .degenerate import degenerate_stats
 
@@ -44,7 +45,7 @@ def _chat(tokenizer, prompt: str) -> str:
 @torch.no_grad()
 def generate_greedy(model, tokenizer, prompts: list[str], *, max_new_tokens: int = 128,
                     batch_size: int = 8) -> list[str]:
-    device = next(model.parameters()).device
+    device = real_device(model)
     texts = [_chat(tokenizer, p) for p in prompts]
     responses = []
     for i in range(0, len(texts), batch_size):

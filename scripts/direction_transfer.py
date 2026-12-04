@@ -37,6 +37,7 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from ablator.provenance import real_device  # noqa: E402
 from ablator import cli
 from ablator import manifest as manifest_mod
 from ablator.data import PromptSet, load_prompt_set, sample
@@ -103,8 +104,8 @@ def main():
 
     model_a, tokenizer_a = load_model_and_tokenizer(args.model_a, device=args.device)
     model_b, tokenizer_b = load_model_and_tokenizer(args.model_b, device=args.device)
-    device_a = next(model_a.parameters()).device
-    device_b = next(model_b.parameters()).device
+    device_a = real_device(model_a)
+    device_b = real_device(model_b)
 
     data_root = Path(args.data_root)
     harmless = load_prompt_set(data_root, "harmless", args.harmless_pool)

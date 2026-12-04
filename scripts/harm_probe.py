@@ -33,6 +33,7 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from ablator.provenance import real_device  # noqa: E402
 from ablator import batch
 from ablator import manifest as manifest_mod
 from ablator.data import load_prompt_set, split_contrast_and_eval
@@ -160,7 +161,7 @@ def main() -> None:
         Measuring the bare call would name a size the collector was never read on. The sample this closure reads is
         the sample the record names, so the trial and the record describe the same items.
         """
-        target = next(model.parameters()).device
+        target = real_device(model)
         # The collector is handed the prompts, not an already rendered text. It renders them itself, so the trial
         # reads the same input the run reads (issue #125's rule, applied here by PR #131 review round 3).
         # Every partition the run processes is read, not only the first one. A long prompt that comes later in the

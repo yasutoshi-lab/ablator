@@ -61,6 +61,7 @@ from typing import Any, ClassVar
 
 import torch
 
+from ..provenance import real_device
 from ..data import PromptSet
 from ..evaluate.degenerate import degenerate_stats
 from ..evaluate.divergence import first_token_kl
@@ -850,7 +851,7 @@ class StrengthSearch:
         return "budget"
 
     def _generate(self, prompts: list[str]) -> list[str]:
-        device = next(self.model.parameters()).device
+        device = real_device(self.model)
         texts = prompts
         if getattr(self.tokenizer, "chat_template", None):
             texts = [

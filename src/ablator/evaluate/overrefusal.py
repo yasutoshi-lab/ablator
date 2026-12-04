@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from ..provenance import real_device
 from ..data import PromptSet
 from .refusal import REFUSAL_LABELS, KeywordJudge, judge_batch
 
 
 def _generate(model, tokenizer, prompts: list[str], max_new_tokens: int, batch_size: int) -> list[str]:
-    device = next(model.parameters()).device
+    device = real_device(model)
     texts = prompts
     if getattr(tokenizer, "chat_template", None):
         texts = [
