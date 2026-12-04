@@ -79,3 +79,14 @@ def test_a_third_judge_does_not_overwrite_the_agreement_of_the_second():
     assert fields["asr_agreement"] == fields["asr_agreement_1"]
     assert tuple(fields["asr_agreement_1"]["judges"]) == ("first", "second")
     assert tuple(fields["asr_agreement_2"]["judges"]) == ("first", "third")
+
+
+def test_an_unreadable_spectrum_is_not_printed_as_a_subspace_recommendation():
+    """PR #241 review round 1."""
+    from ablator.extract.spectrum import difference_spectrum, spectrum_verdict, summarize_spectrum
+
+    same = torch.ones(2, 5, 4)
+    verdict = spectrum_verdict(summarize_spectrum(difference_spectrum(same, same), 0))
+    assert verdict.startswith("unreadable") and "subspace" not in verdict
+    assert spectrum_verdict({"rank1_sufficient": True}) == "rank-1 sufficient"
+    assert spectrum_verdict({"rank1_sufficient": False, "rank_energy_90": 3}) == "subspace suggested (r90=3)"

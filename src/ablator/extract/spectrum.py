@@ -84,6 +84,16 @@ def summarize_spectrum(spectrum: list[dict], layer: int) -> dict:
     return out
 
 
+def spectrum_verdict(summary: dict) -> str:
+    """The line the run prints for the spectrum. An unreadable layer answers neither way, so it is not printed as a
+    subspace recommendation (issue #193, PR #241 review round 1)."""
+    if summary.get("rank1_sufficient") is None:
+        return f"unreadable ({summary.get('unreadable')})"
+    if summary["rank1_sufficient"]:
+        return "rank-1 sufficient"
+    return f"subspace suggested (r90={summary['rank_energy_90']})"
+
+
 def plot_spectrum(spectrum: list[dict], out_path: Path, *, layer: int | None = None) -> Path | None:
     """Singular-value decay curves per layer (log y). The chosen direction
     layer is highlighted; returns None when matplotlib is missing."""

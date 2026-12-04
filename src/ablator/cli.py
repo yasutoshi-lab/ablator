@@ -965,8 +965,11 @@ def cmd_extract(args: argparse.Namespace) -> int:
                       layer=direction_layer_used + 1)
         save_spectrum(spectrum, summary, run_dir)
         geometry["spectrum"] = summary
-        verdict = "rank-1 sufficient" if summary["rank1_sufficient"] else \
-                  f"subspace suggested (r90={summary['rank_energy_90']})"
+        # An unreadable layer answers neither way, so it is not printed as a subspace recommendation (issue #193,
+        # PR #241 review round 1).
+        from .extract.spectrum import spectrum_verdict
+
+        verdict = spectrum_verdict(summary)
         print(f"spectrum: effective_rank={summary['effective_rank']}, "
               f"sigma2/sigma1={summary['sigma2_over_sigma1']} -> {verdict}")
 
