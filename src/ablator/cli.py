@@ -3870,8 +3870,15 @@ def cmd_capability(args: argparse.Namespace) -> int:
     # path and a fallback are not sent arguments they cannot use (issue #125, PR #127 review round 1).
     # The base is scored at the commit the edited weights were made from, pinned before the harness loads it as the
     # eval path pins it: a run that named a revision is not scored against the head of the branch (issue #280).
-    producer = _artifact_producer(manifest.get("events", [])) if Path(edited_path) == run_dir / "artifacts" else {}
-    read_record, provenance_block = producer or manifest.get("edit", {}), manifest.get("provenance", {})
+    # The run's record describes the weights it wrote under its own artifacts. A checkpoint named from elsewhere is
+    # not known to come from that record, so no commit is read from it and the base is left as the call named it
+    # (PR #347 review round 2).
+    own_artifacts = Path(edited_path).resolve() == (run_dir / "artifacts").resolve()
+    if own_artifacts:
+        read_record = _artifact_producer(manifest.get("events", [])) or manifest.get("edit", {})
+        provenance_block = manifest.get("provenance", {})
+    else:
+        read_record, provenance_block = {}, {}
     recorded = (read_record.get("resolved_revision") if read_record.get("model")
                 else provenance_block.get("revision"))
     if args.revision is None and recorded not in (None, "local"):
@@ -3892,6 +3899,9 @@ def cmd_capability(args: argparse.Namespace) -> int:
         print(f"REFUSED: {reason}", file=sys.stderr)
         manifest_mod.append_event(run_dir, manifest, "capability", status="refused", reason=reason, **loaded)
         return 1
+    if not own_artifacts:
+        loaded["edited_weights_attributed"] = ("not read: the edited weights are outside the run's artifacts, so the "
+                                               "record cannot say which commit they were made from")
     model_args, model_backend = backend.harness_args(decision, args.model, load_revision)
     common = dict(tasks=tasks, limit=args.limit, batch_size=args.batch_size,
                   extra_args=["--gen_kwargs", *gen_kwargs.split()],
@@ -3965,6 +3975,14 @@ def cmd_sweep(args: argparse.Namespace) -> int:
     ci_seed = args.bootstrap_seed if args.bootstrap_seed is not None else seeds[0]
     n_resamples = args.n_resamples or rules["n_resamples"]
     run_dirs: list[Path] = []
+    sweep_revision = args.revision
+    if args.revision:
+        from .provenance import resolved_commit
+
+        commit = resolved_commit(args.model, args.revision)
+        if commit not in (None, "local"):
+            sweep_revision = commit
+        print(f"revision {args.revision} read as {sweep_revision} for every step (issue #280)")
     for seed in seeds:
         run_dir = Path(args.runs_root) / args.model.replace("/", "--") / f"{args.tag}-seed{seed}"
         run_dir.mkdir(parents=True, exist_ok=True)
@@ -3978,9 +3996,10 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         # own report cites its seed dirs, a rerun in place is refused unless the choice is stated, and the
         # sweep has no way to state it for the steps it runs (issue #49).
         chosen = ["--overwrite-cited"] if args.overwrite_cited else []
-        # Every step reads the commit the sweep was named, so a seed is not read at the head of the branch while
-        # another reads the commit the call asked for (issue #280).
-        revision = ["--revision", args.revision] if args.revision else []
+        # Every step reads the commit the sweep resolved once, so a seed is not read at the head of the branch while
+        # another reads the commit the call asked for, and a branch that moves during the sweep does not move one
+        # step's base (issue #280, PR #347 review round 2).
+        revision = ["--revision", sweep_revision] if sweep_revision else []
         common = ["--model", args.model, "--run-dir", str(run_dir), "--reports-dir", args.reports_dir,
                   "--seed", str(seed), "--device", args.device] + revision + chosen
         eval_common = ["--model", args.model, "--run-dir", str(run_dir),

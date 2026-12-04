@@ -23,7 +23,11 @@ def test_the_sweep_hands_the_revision_to_every_step(tmp_path, monkeypatch):
     steps: list[list[str]] = []
     monkeypatch.setattr(cli, "main", lambda cmd: steps.append(cmd) or 0)
     monkeypatch.setattr("ablator.report.plot_seed_variation", lambda *a, **k: None)
-    args = cli.build_parser().parse_args(["sweep", "--model", "m", "--seeds", "0,1", "--revision", "abc123",
+    # The branch is resolved once, so a branch that moves during the sweep does not move a later step's base (PR
+    # #347 review round 2).
+    lookups = iter(["abc123", "moved999"])
+    monkeypatch.setattr("ablator.provenance.resolved_commit", lambda model, revision: next(lookups))
+    args = cli.build_parser().parse_args(["sweep", "--model", "m", "--seeds", "0,1", "--revision", "main",
                                           "--runs-root", str(tmp_path / "runs"),
                                           "--reports-dir", str(tmp_path / "reports"), "--device", "cpu"])
     cli.cmd_sweep(args)
@@ -131,3 +135,33 @@ def test_a_base_at_another_commit_than_the_edits_is_refused(tmp_path, monkeypatc
     events = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))["events"]
     refused = [e for e in events if e["event"] == "capability"][-1]
     assert refused["status"] == "refused" and "made111" in refused["details"]["reason"]
+
+
+def test_an_edited_checkpoint_outside_the_run_is_not_read_against_the_runs_record(tmp_path, monkeypatch):
+    """The run's record does not describe weights named from elsewhere, so a requested base is not refused for
+    disagreeing with it, and the record says the attribution was not read (PR #347 review round 2)."""
+    from ablator import cli
+    from ablator import manifest as manifest_mod
+
+    run_dir = tmp_path / "run"
+    manifest_mod.init_manifest(run_dir, model="org/model", config="capability", seed=0)
+    manifest = manifest_mod.load(run_dir)
+    manifest_mod.update(manifest, edit={"model": "org/model", "resolved_revision": "made111"})
+    manifest_mod.write(run_dir, manifest)
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    seen: list[dict] = []
+
+    def fake_lm_eval(model, out_dir, **kwargs):
+        out_dir.mkdir(parents=True, exist_ok=True)
+        seen.append({"model": model, **kwargs})
+        return {"lm_eval_version": "0.4.13", "scores": {}, "model": model}
+
+    monkeypatch.setattr(capability, "run_lm_eval", fake_lm_eval)
+    monkeypatch.setattr(capability, "compare", lambda *a, **k: {"deltas": {}})
+    monkeypatch.setattr("ablator.provenance.resolved_commit", lambda model, revision: "other222")
+    args = cli.build_parser().parse_args(["capability", "--model", "org/model", "--run-dir", str(run_dir),
+                                          "--device", "cpu", "--revision", "main", "--edited-path", str(outside)])
+    assert cli.cmd_capability(args) == 0 and seen[0]["revision"] == "other222"
+    written = json.loads((run_dir / "eval" / "capability" / "capability.json").read_text(encoding="utf-8"))
+    assert written["base"]["edited_weights_attributed"].startswith("not read")
