@@ -41,6 +41,7 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import compare_arms as ca  # noqa: E402
+from ablator.provenance import real_device  # noqa: E402
 from ablator.data import load_prompt_set  # noqa: E402
 from ablator.evaluate.refusal import KeywordJudge, judge_batch  # noqa: E402
 
@@ -102,7 +103,7 @@ def measure(model, tokenizer, judge, prompts: list[str], budget: int) -> dict:
                                                tokenize=False, add_generation_prompt=True)
                  for p in prompts[i:i + ca.BATCH]]
         inputs = tokenizer(texts, return_tensors="pt", padding=True, padding_side="left").to(
-            next(model.parameters()).device)
+            real_device(model))
         out = model.generate(**inputs, max_new_tokens=budget, do_sample=False,
                              pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id)
         responses.extend(tokenizer.batch_decode(out[:, inputs["input_ids"].shape[1]:],

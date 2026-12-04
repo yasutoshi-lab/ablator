@@ -683,7 +683,7 @@ def test_the_probe_records_the_size_the_search_measured(tmp_path, monkeypatch):
     def fake_load(source, revision=None, **kwargs):
         model = SimpleNamespace(probe_name=str(source),
                                 config=SimpleNamespace(num_hidden_layers=2, hidden_size=2),
-                                parameters=lambda: iter([SimpleNamespace(device="cpu", type="cpu")]))
+                                parameters=lambda: iter([SimpleNamespace(device=torch.device("cpu"))]))
         return model, BatchTokenizer("template")
 
     monkeypatch.setattr(harm_probe, "collect_position_states", states)

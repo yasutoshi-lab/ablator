@@ -416,7 +416,9 @@ def resolve(model, tokenizer, prompts: list[str], *, requested: Any, kind: str,
     def trial(size: int) -> dict[str, Any]:
         import torch
 
-        target = next(model.parameters()).device
+        from .provenance import real_device
+
+        target = real_device(model)
         # The collector calls the run uses are reads under no_grad, so the trial has to be read in the same mode.
         # A trial that kept autograd state would measure a memory shape the run never allocates (issue #124, PR
         # #131 review round 2).
@@ -469,7 +471,9 @@ def resolve(model, tokenizer, prompts: list[str], *, requested: Any, kind: str,
     record["gradient_mode"] = "torch.no_grad(), the mode the collector calls run under"
     # A run that measured nothing read no device: the device it names is the one the flag gave, and a number the
     # run never read cannot be written as a reading (issue #124).
-    record["device_named_from_load"] = (str(next(model.parameters()).device) if record.get("measured")
+    from .provenance import real_device
+
+    record["device_named_from_load"] = (str(real_device(model)) if record.get("measured")
                                         else "the device the flag named, which no trial read")
     if record.get("measured") and record.get("adopted") is not None:
         record["cache_entry"] = cache_record(record, model_name or "the model the run named", host or "the host the run named")

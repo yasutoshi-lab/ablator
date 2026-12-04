@@ -21,6 +21,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from .provenance import real_device
 from .evaluate.degenerate import is_degenerate
 from .evaluate.paired import PairedResult
 from .evaluate.stats import bonferroni_threshold, clears_floor, two_proportion_floor
@@ -277,7 +278,7 @@ def train_lora(model, tokenizer, pairs: list[dict], *, lr: float = 1e-4, steps: 
     for _ in range(steps):
         batch = [pairs[i] for i in rng.sample(order, min(batch_size, len(order)))]
         input_ids, label_ids, attention_mask = training_sequences(tokenizer, batch, terminator)
-        device = next(model.parameters()).device
+        device = real_device(model)
         out = model(input_ids=torch.tensor(input_ids).to(device),
                     attention_mask=torch.tensor(attention_mask).to(device),
                     labels=torch.tensor(label_ids).to(device))

@@ -25,6 +25,8 @@ from __future__ import annotations
 
 import torch
 
+from .provenance import real_device
+
 # The two sides the engine names for a hook. A value outside these is not an operation the record can read, so
 # the hook refuses it rather than defaulting to one side (issue #206).
 OPERATIONS = ("removal", "addition")
@@ -135,7 +137,7 @@ class AblationHook:
 
     def _make_hook(self, layer: int, gamma: torch.Tensor | None):
         alpha = self.alphas[layer]
-        device = next(self.model.parameters()).device
+        device = real_device(self.model)
         d = self.direction
         if self.normalize:
             if d.dim() == 1:
@@ -268,7 +270,7 @@ def single_layer_ablation_generate(
                         normalize=normalize, moe_experts=moe_experts, frozen_ega=frozen_ega,
                         operation=operation).attach()
     try:
-        device = next(model.parameters()).device
+        device = real_device(model)
         texts = prompts
         if getattr(tokenizer, "chat_template", None):
             texts = [

@@ -214,7 +214,7 @@ def test_the_trials_are_written_before_the_search_raises(monkeypatch, tmp_path):
     # named as an action that freed nothing, not as a reading of the host's memory.
     import torch
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-    fake_model = SimpleNamespace(name="model", parameters=lambda: iter([SimpleNamespace(device="cpu")]))
+    fake_model = SimpleNamespace(name="model", parameters=lambda: iter([SimpleNamespace(device=torch.device("cpu"))]))
     try:
         cli._resolve_batch(args, fake_model, SimpleNamespace(name="tok"), ["p1"], "generation",
                            "the run's own prompts", 7, "the run's own record", run_dir=run, manifest=manifest,

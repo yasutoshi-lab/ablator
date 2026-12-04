@@ -539,8 +539,10 @@ def probe_budget(model, tokenizer, prompts: list[str], judge: KeywordJudge | Non
     unobserved part of the sample is recorded next to the positions, because the recommendation is
     only a lower bound while any generation is unobserved.
     """
+    from ..provenance import real_device
+
     judge = judge or KeywordJudge()
-    device = next(model.parameters()).device
+    device = real_device(model)
     texts = prompts
     if getattr(tokenizer, "chat_template", None):
         texts = [

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import torch
 
+from ..provenance import real_device
 from ..data import PromptSet
 from ..evaluate.divergence import first_token_kl_with_hook
 from ..evaluate.refusal import KeywordJudge
@@ -87,7 +88,7 @@ def select_layer(
     candidate is over the KL budget the choice is made over all of them and the record says so; when the fixed
     layer is not a candidate it could compare against, the record says the comparison was skipped.
     """
-    device = device or next(model.parameters()).device
+    device = device or real_device(model)
     from ..edit.weights import layer_count_from
 
     num_layers, _layers_named_by = layer_count_from(model.config)
