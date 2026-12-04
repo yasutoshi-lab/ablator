@@ -125,11 +125,17 @@ def failed_write_after_record(manifest: dict[str, Any]) -> dict[str, Any]:
 
     A write that failed after the artifact was recorded left the directory in the state the failure did, so the
     directory on disk is not the one the record names, and a run that finds it is not reading a finished artifact.
+    A call that stopped before it wrote (a refusal, a record it could not read) left the directory as it was, so
+    only a failed event that measured what it left, sizes or hashes, is a failed write (PR #321 review round 1).
     """
     for event in reversed(manifest.get("events") or []):
-        if event.get("event") not in ("save", "export") or (event.get("details") or {}).get("format") == "adapter":
+        details = event.get("details") or {}
+        if event.get("event") not in ("save", "export") or details.get("format") == "adapter":
             continue
-        return {} if event.get("status") == "ok" else event
+        if event.get("status") == "ok":
+            return {}
+        if details.get("sizes") or details.get("hashes"):
+            return event
     return {}
 
 

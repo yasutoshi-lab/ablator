@@ -523,6 +523,12 @@ def test_a_failed_write_is_not_the_record_the_artifact_is_compared_against():
     adapter = {"event": "export", "status": "error", "details": {"format": "adapter", "sizes": {"a": 1}}}
     assert failed_write_after_record({"events": [ok, adapter]}) == {}
     assert expected_artifact({"events": [ok, dict(adapter, status="ok")]}) == ok
+    # A call that stopped before it wrote left the directory as it was, so it is not a failed write
+    # (PR #321 review round 1).
+    refused = {"event": "export", "status": "refused", "details": {"reason": "the directory already holds files"}}
+    before = {"event": "export", "status": "error", "details": {"reason": "no edit block"}}
+    assert failed_write_after_record({"events": [ok, refused, before]}) == {}
+    assert failed_write_after_record({"events": [ok, failed, refused]}) == failed
 
 
 def test_an_export_does_not_reuse_the_directory_a_failed_save_left(tmp_path, capsys):
