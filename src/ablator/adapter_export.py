@@ -30,6 +30,7 @@ from safetensors.torch import save_file
 from .artifacts import hash_file
 from .edit.weights import _hook_owner as hook_owner
 from .edit.weights import _layer_index as layer_index
+from .edit.weights import _held_entry as held_entry
 from .edit.weights import _plain_weights_map as plain_weights_map
 from .edit.weights import _row_norms as row_norms
 from .edit.weights import edit_tensor, normalize_direction, resolve_gammas, safe_gain
@@ -343,7 +344,7 @@ def apply_adapter(model, adapter_dir: Path, verified_base: dict | None = None) -
             # PR #165 review round 3).
             rekeyed = not isinstance(hook.weights_map, dict)
             hook.weights_map = plain_weights_map(hook, owner)
-            target = hook.weights_map[map_key]
+            target = held_entry(hook.weights_map, map_key)
             wrote_into = (f"the hook map entry the forward reads ({map_key}), through the rekey"
                           if rekeyed else f"the hook map entry the forward reads ({map_key})")
         else:

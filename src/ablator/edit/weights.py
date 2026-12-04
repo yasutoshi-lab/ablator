@@ -386,16 +386,48 @@ def _hook_owner(model, param_name: str):
     return None, None
 
 
+class _OverlayWeightsMap(dict):
+    """A hook's weights map that holds only the entries a run wrote, over the lazy map it replaced (issue #248,
+    PR #315 review round 1).
+
+    A disk offload reads each value from its file on lookup, so a new tensor comes back every time and a write into
+    it is lost. Rekeying the whole map into a plain dict keeps every tensor of the hook's module in RAM, which a
+    disk-offloaded model is offloaded to avoid. The overlay keeps the entries put into it and reads every other
+    entry from the lazy map, as before.
+    """
+
+    def __init__(self, base):
+        super().__init__()
+        self.base = base
+
+    def __missing__(self, key):
+        return self.base[key]
+
+    def __contains__(self, key):
+        return dict.__contains__(self, key) or key in self.base
+
+    def get(self, key, default=None):
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+
 def _plain_weights_map(hook, module):
-    """Rekey a lazy PrefixedDataset to the plain dict of relative names the hook looks up."""
+    """The hook's map as one a write can land on: a plain dict stays as it is, and a lazy reader is wrapped in an
+    overlay that holds only the entries put into it (issue #248, PR #315 review round 1). `module` is kept for the
+    callers that name the hook's owner."""
     if isinstance(hook.weights_map, dict):
         return hook.weights_map
-    from accelerate.utils import named_module_tensors
+    return _OverlayWeightsMap(hook.weights_map)
 
-    return {name: hook.weights_map[name]
-            for name, _ in named_module_tensors(module, include_buffers=hook.offload_buffers,
-                                                 recurse=hook.place_submodules,
-                                                 remove_non_persistent=True)}
+
+def _held_entry(weights_map, key):
+    """The entry the map holds for `key`, put into an overlay first, so a write into it is what the next lookup
+    returns (issue #248)."""
+    if isinstance(weights_map, _OverlayWeightsMap) and not dict.__contains__(weights_map, key):
+        weights_map[key] = weights_map.base[key]
+    return weights_map[key]
 
 
 def edit_tensor(model, module_name: str):
@@ -431,7 +463,7 @@ def edit_param(model, param_name: str):
     plain = _plain_weights_map(hook, owner)
     hook.weights_map = plain
     try:
-        return plain[key]
+        return _held_entry(plain, key)
     except (KeyError, TypeError):
         return param
 

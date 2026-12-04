@@ -12,7 +12,7 @@ import copy
 
 import torch
 
-from ablator.edit.weights import apply_edit, edit_tensor, find_edit_modules
+from ablator.edit.weights import _OverlayWeightsMap, apply_edit, edit_tensor, find_edit_modules
 
 
 def _tiny_llama():
@@ -45,3 +45,23 @@ def test_an_edit_on_a_disk_offloaded_model_reaches_the_forward(tmp_path):
     ids = torch.randint(0, 64, (1, 6))
     with torch.no_grad():
         assert torch.allclose(offloaded(ids).logits, placed(ids).logits, atol=1e-5)
+
+
+def test_the_edit_holds_only_the_entries_it_wrote(tmp_path):
+    """The rest of a disk-offloaded module stays on disk: the hook's map holds the entries the edit wrote and reads
+    every other one from the offload folder (PR #315 review round 1)."""
+    from accelerate import disk_offload
+
+    model = _tiny_llama()
+    disk_offload(model, tmp_path / "offload", execution_device=torch.device("cpu"))
+    modules = find_edit_modules(model)
+    r = torch.nn.functional.normalize(torch.randn(8), dim=0)
+    apply_edit(model, r, attn_alphas={0: 1.0, 1: 1.0}, mlp_alphas={0: 1.0, 1: 1.0},
+               attn_modules=modules["attn"], mlp_modules=modules["mlp"])
+    for name in modules["attn"] + modules["mlp"]:
+        held = model.get_submodule(name)._hf_hook.weights_map
+        # An overlay over the lazy reader, holding the written entry alone, not a dict of the module's tensors.
+        assert isinstance(held, _OverlayWeightsMap) and not isinstance(held.base, dict)
+        assert set(dict.keys(held)) == {"weight"}
+    untouched = model.get_submodule("model.layers.0.self_attn.q_proj")._hf_hook.weights_map
+    assert not isinstance(untouched, dict)
