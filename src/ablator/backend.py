@@ -488,6 +488,46 @@ def model_args_for(settings: dict[str, Any], model: str) -> str:
     return ",".join(parts)
 
 
+def cards_spanned(settings: dict[str, Any]) -> int:
+    """How many cards a candidate's engine asks for: tensor times pipeline parallel (issue #173)."""
+    def size(key: str) -> int:
+        value = settings.get(key)
+        return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 1
+    return size("tensor_parallel_size") * size("pipeline_parallel_size")
+
+
+def child_mapping(logical_card: int | None, settings: dict[str, Any]) -> tuple[int | str | None, str]:
+    """The card the child's mapping is narrowed to, and a line naming why (issue #173).
+
+    A candidate that spans several cards cannot be built in a child that sees one: vLLM asks for
+    `tensor_parallel_size * pipeline_parallel_size` devices from the mapping it has at first init. Such a child keeps
+    the mapping the run inherited, and the record says the mapping was not narrowed instead of naming one card the
+    engine did not run on alone.
+    """
+    spanned = cards_spanned(settings)
+    if spanned > 1:
+        return None, (f"not narrowed: the candidate spans {spanned} cards, so the child keeps the mapping the run "
+                      f"inherited")
+    card = physical_card(logical_card)
+    if card is None:
+        return None, ("not narrowed: the run named no card" if logical_card is None else
+                      "not narrowed: the inherited mapping does not hold the card the run named")
+    return card, "narrowed to the one card the run named"
+
+
+def plan_snapshot(snapshot: dict[str, Any], logical_card: int | None) -> dict[str, Any]:
+    """The snapshot the candidates are planned on: only the card the run named, when it named one (issue #173).
+
+    A run that names a card runs its child on that card alone, so a split over every card on the host would hand
+    the child a tensor or pipeline size it cannot build. Planning on the named card makes the candidates the ones
+    that card can make: one card, with the part it cannot hold offloaded to RAM.
+    """
+    if logical_card is None:
+        return snapshot
+    return {**snapshot, "gpus": [c for c in snapshot.get("gpus", []) if c.get("index") == logical_card],
+            "cards_planned_on": [logical_card]}
+
+
 def run_trial_child(model: str, settings: dict[str, Any], prompts: list[str], budget: int,
                     warmup: int = 1, timeout: int | None = None, logical_card: int | None = None,
                     emit_responses: bool = False, revision: str | None = None) -> dict[str, Any]:
@@ -500,7 +540,7 @@ def run_trial_child(model: str, settings: dict[str, Any], prompts: list[str], bu
     on. A child that answers no record, or that is killed by a timeout, is recorded as failed with the reason, and
     one failed trial does not stop the others.
     """
-    card = physical_card(logical_card)
+    card, mapping_note = child_mapping(logical_card, settings)
     env = os.environ.copy()
     if card is not None:
         env["CUDA_VISIBLE_DEVICES"] = str(card)
@@ -527,10 +567,16 @@ def run_trial_child(model: str, settings: dict[str, Any], prompts: list[str], bu
     # The parent and the child read the same device index because the mapping is not narrowed for either. The
     # memory a trial held and put back is therefore the memory of the device the engine allocated on (issue #125,
     # PR #127 review round 8). A run that names no device is read on the first device of the mapping it inherited.
-    view = logical_card if logical_card is not None else 0
+    # A child whose mapping was not narrowed reads its memory on device 0 of the mapping it inherited, so the parent
+    # reads the same index; reading the named card there would subtract readings of two different cards (issue
+    # #173, PR #239 review round 1). A candidate that spans cards is read on that one device, and the record says so.
+    view = logical_card if card is not None and logical_card is not None else 0
     record = {"settings": dict(settings), "command": cmd, "device_index_named": logical_card,
-              "mapping_resolved_for_the_child": card,
+              "mapping_resolved_for_the_child": card, "child_mapping": mapping_note,
               "device_read_by_the_parent": view, "free_before_child_bytes": card_free(view)}
+    if cards_spanned(settings) > 1:
+        record["memory_read_on"] = ("device 0 of the inherited mapping only: the candidate spans "
+                                    f"{cards_spanned(settings)} cards, and the other cards' memory is not read")
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
@@ -669,7 +715,7 @@ def run_labels_child(model: str, settings: dict[str, Any], prompts: list[str],
     loaded anything. A run that labels in its own process is read on the first device of the mapping that process
     had, and the record says so instead of calling it the device the flag named.
     """
-    card = physical_card(logical_card)
+    card, mapping_note = child_mapping(logical_card, settings)
     env = os.environ.copy()
     if card is not None:
         env["CUDA_VISIBLE_DEVICES"] = str(card)
@@ -689,7 +735,7 @@ def run_labels_child(model: str, settings: dict[str, Any], prompts: list[str],
         cmd += ["--mapping-resolved", str(card), "--device-index", "0"]
 
     record = {"settings": dict(settings), "command": cmd, "device_index_named": logical_card,
-              "mapping_resolved_for_the_child": card,
+              "mapping_resolved_for_the_child": card, "child_mapping": mapping_note,
               "labels_read_through": "a child process whose mapping was established before CUDA init"}
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout, env=env)
@@ -760,6 +806,7 @@ def decide_backend(requested: str, model: str, budget: int, run_trial: Callable[
     the size it decided from is named on the record with the reading it came from.
     """
     snap = snapshot or hardware_snapshot()
+    planned = plan_snapshot(snap, logical_card)
     if requested == "hf":
         return {"requested": "hf", "backend": "hf", "read_from": "the flag named hf",
                 "hardware_named": hardware_block(snap), "trials": [], "chosen": None,
@@ -775,10 +822,13 @@ def decide_backend(requested: str, model: str, budget: int, run_trial: Callable[
         # another snapshot than the one the run resolved, and the tuner would then pick candidates on a size the
         # record cannot call measured (issue #157, PR #158 review round 5).
         size_from = size_from or "no size named by the caller"
-    candidates = vllm_candidates(snap, size, budget, size_from, prompt_room, native_context)[:max(trials_limit, 0)]
+    candidates = vllm_candidates(planned, size, budget, size_from, prompt_room, native_context)[:max(trials_limit, 0)]
     if not candidates:
+        reason = (f"the card the run named ({logical_card}) is not in the snapshot, so no candidate could be "
+                  f"planned on it" if logical_card is not None and not planned["gpus"] and snap.get("gpus") else
+                  f"no candidate could be built from a model size named {size_from}")
         return {"requested": requested, "backend": "hf", "read_from": "the fallback that ran",
-                "fallback_reason": f"no candidate could be built from a model size named {size_from}",
+                "fallback_reason": reason, "cards_planned_on": planned.get("cards_planned_on"),
                 "hardware_named": hardware_block(snap), "trials": [], "chosen": None,
                 "weight_size": size, "weight_size_from": size_from, "tuning_status": "no candidate"}
 
@@ -796,6 +846,8 @@ def decide_backend(requested: str, model: str, budget: int, run_trial: Callable[
     decision["weight_size_from"] = size_from
     decision["hardware_named"] = hardware_block(snap)
     decision["card_named_by_the_flag"] = logical_card
+    decision["cards_planned_on"] = (planned.get("cards_planned_on") if logical_card is not None else
+                                    [c["index"] for c in snap.get("gpus", [])])
     decision["answer_budget"] = budget
     decision["prompt_room"] = prompt_room
     decision["context_named_by_the_model"] = native_context
