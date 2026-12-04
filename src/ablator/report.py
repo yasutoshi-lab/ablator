@@ -333,7 +333,8 @@ def _recorded_operation(manifest: dict, edit: dict, arm: str | None) -> tuple[st
     is the last call's record. When an arm name is given, the read stays inside that arm's own event: an
     operation recorded by a newer arm cannot be attributed to the arm the report was asked for (issue #70,
     review round 2). A record written before issue #70 names no operation, so the alphas the record shows applied
-    are read as a removal — the engine has no addition path — and a record with nothing applied names nothing.
+    are read as a removal — the addition side was a script measurement then, and the engine names it on its own
+    sufficiency event (issue #206) — and a record with nothing applied names nothing.
     """
     events = [event for event in manifest.get("events", []) if event.get("event") == "edit"]
     if arm is not None:
@@ -343,18 +344,69 @@ def _recorded_operation(manifest: dict, edit: dict, arm: str | None) -> tuple[st
         return details.get("alpha_attn") is not None or details.get("alpha_mlp") is not None
 
     named = arm if arm is not None else edit.get("arm")
-    if edit.get("op") in MEASURES:
+    # The block is the last call's record, so its operation can only name the arm being reported when the block
+    # names that arm itself. An operation recorded by another arm is not attributed to the requested arm
+    # (issue #70, review round 3; issue #206, PR #216 review round 2).
+    if edit.get("op") in MEASURES and (arm is None or edit.get("arm") == arm):
         return edit["op"], "the record names it", named
     for event in reversed(events):
         details = event.get("details") or {}
         if details.get("op") in MEASURES:
             return details["op"], "the edit event that recorded this arm", details.get("arm")
-    if applied(edit) or (events and applied(events[-1].get("details") or {})):
+    if applied(edit) and (arm is None or edit.get("arm") == arm):
         # A record written before issue #70 carries the alphas in the block but names no arm there, so the arm is
-        # read from the edit event that produced them (issue #70, review round 8).
+        # read from the edit event that produced them (issue #70, review round 8). An arm that performed no edit
+        # is not read as having applied another arm's alphas (issue #206, PR #216 review round 3).
         recovered = named or ((events[-1].get("details") or {}).get("arm") if events else None)
         return "removal", "the alphas the record shows applied", recovered
+    if events and applied(events[-1].get("details") or {}):
+        recovered = (events[-1].get("details") or {}).get("arm")
+        return "removal", "the alphas the record shows applied", recovered
     return None, "", None
+
+
+def _sufficiency_event(manifest: dict, arm: str | None, named: bool) -> dict | None:
+    """The sufficiency event the card reads for this arm (issue #206).
+
+    A run that measured the sufficiency side through the engine records its arms and its claim in its own event,
+    not in an edit block: it wrote no weight, so there is no artifact to attribute a rate to. The default path
+    reads the last sufficiency call, the way the default path reads the last edit, and a named arm reads that
+    arm's own event rather than a later sufficiency call's.
+    """
+    events = [event for event in manifest.get("events", []) if event.get("event") == "sufficiency"]
+    if named and arm is not None:
+        for event in reversed(events):
+            if (event.get("details") or {}).get("arm") == arm:
+                return event
+        return None
+    return events[-1] if events else None
+
+
+def _sufficiency_reading(event: dict, arm_name: str | None) -> tuple[dict | None, str]:
+    """The arms the sufficiency event recorded, as the card reads them (issue #206).
+
+    The sufficiency hypothesis is answered by the movement the addition arm produced against the base on the
+    items both sides could label, and the claim the event carries names the comparisons the run made. The card
+    reads the arm's side from that record rather than from an eval section another arm wrote. A sufficiency
+    event that recorded no readable arm leaves the side unmeasured with the reason the record gives, in the
+    shape issue #50 uses.
+    """
+    details = event.get("details") or {}
+    claim = details.get("claim") or {}
+    sides = details.get("sides") or {}
+    entry = (claim.get("against_base") or {}).get("arm") or {}
+    arm_side = sides.get("arm") or {}
+    base_side = sides.get("base") or {}
+    if entry.get("movement_pp") is None or arm_side.get("rate") is None or base_side.get("rate") is None:
+        return None, entry.get("reason") or ("the sufficiency event recorded no comparison the card could read, "
+                                             "so the hypothesis stays unanswered")
+    return ({"arm": details.get("arm") or arm_name or "the arm", "rate": arm_side["rate"],
+            "judged_n": arm_side.get("judged_n"), "base_rate": base_side["rate"],
+            "base_judged_n": base_side.get("judged_n"),
+            "read_on": "the arms the sufficiency event recorded",
+            "note": (f"the claim read {claim.get('claim') or 'undecided'}; the arm's movement against the base is "
+                     f"{entry.get('movement_pp')} pp against the floor {entry.get('floor_pp')}")},
+            "the sufficiency event this run wrote")
 
 
 def _unmeasured(reason: str, hypothesis: str) -> dict[str, Any]:
@@ -584,32 +636,69 @@ def claim_types(manifest: dict, arm: str | None = None, evals: dict | None = Non
     answers the hypothesis on that side. The operation on its own is not an outcome, and an arm the report was
     asked for cannot be read from another arm's edit (issue #70, review round 3). The other side stays
     `unmeasured`: a number there would read as a result (issue #50's shape).
+
+    A sufficiency run that measured through the engine answers the hypothesis from its own event: it wrote no
+    weight, so no eval section can carry its arms, and the card reads the claim the event recorded rather than
+    borrowing an eval reading from an edit the run never made (issue #206).
     """
     edit = edit_record(manifest, arm)
-    if arm is not None and edit.get("arm") != arm:
+    suff_event = _sufficiency_event(manifest, arm, arm is not None)
+    if arm is not None and edit.get("arm") != arm and suff_event is None:
         # `edit_record()` falls back to the top-level block, which is the last call's record. The requested arm
         # has no record of its own here, so borrowing that block would name an arm that never ran (issue #70,
-        # review round 3).
+        # review round 3). A sufficiency event of that arm is its own record, so it does not borrow.
         return {side: _unmeasured(f"the record has no edit event for arm `{arm}`", HYPOTHESES[side])
                 for side in CLAIM_SIDES}
     op, read_from, arm_name = _recorded_operation(manifest, edit, arm)
-    if op not in MEASURES:
+    if suff_event is not None:
+        arm_name = arm_name or (suff_event.get("details") or {}).get("arm")
+    if op not in MEASURES and suff_event is None:
         return {side: _unmeasured("the run recorded no arm's operation, so neither side of the claim can be "
                                   "read from it", HYPOTHESES[side]) for side in CLAIM_SIDES}
 
-    read = MEASURES[op]
-    other = "sufficiency" if read == "necessity" else "necessity"
-    reading, why_not = _behavioural_reading(manifest, evals or {}, arm_name, arm is not None)
-    entry = {"status": "measured" if reading else "unmeasured", "op": op, "arm": arm_name,
-            "read_from": read_from, "hypothesis": HYPOTHESES[read]}
-    if reading:
-        entry["measurement"] = reading
-    else:
-        entry["reason"] = why_not or ("the arm performed the operation but the record carries no behavioural "
+    def side_entry(operation: str, reading: dict | None, why: str, source: str, arm_label: str | None) -> dict:
+        entry = {"status": "measured" if reading else "unmeasured", "op": operation, "arm": arm_label,
+                 "read_from": source, "hypothesis": HYPOTHESES[MEASURES[operation]]}
+        if reading:
+            entry["measurement"] = reading
+        else:
+            entry["reason"] = why or ("the arm performed the operation but the record carries no behavioural "
                                       "reading for it, so the card cannot say what happened to the behaviour")
-    entry_other = _unmeasured(f"the run ran only the {op} arm, so this reading cannot say the direction is "
-                              f"{'sufficient' if read == 'necessity' else 'necessary'}", HYPOTHESES[other])
-    return {read: entry, other: entry_other}
+        return entry
+
+    # The two sides are read on their own records, and each side is labelled with the arm its own record names.
+    # A removal edit under arm A does not swallow a sufficiency event under arm B, and the sufficiency entry is
+    # not labelled with A's arm just because the edit block is the last call's record (issue #70, #206,
+    # PR #216 review round 2).
+    suff_arm = ((suff_event.get("details") or {}).get("arm") if suff_event is not None else None) or arm_name
+    if suff_event is not None:
+        suff_details = suff_event.get("details") or {}
+        suff_entry = side_entry(suff_details.get("op") or "addition", *_sufficiency_reading(suff_event, suff_arm),
+                                "the sufficiency event this run wrote", suff_arm)
+    elif op == "addition":
+        suff_entry = side_entry("addition", *_behavioural_reading(manifest, evals or {}, arm_name,
+                                                                  arm is not None), read_from, arm_name)
+    elif op == "removal":
+        # The sufficiency side can only be answered by a record that names it; the card cannot read it from the
+        # necessity side's edit (issue #70).
+        suff_entry = _unmeasured("the run ran only the removal arm, so this reading cannot say the direction "
+                                 "is sufficient", HYPOTHESES["sufficiency"])
+    else:
+        suff_entry = _unmeasured("the run recorded no arm's operation, so neither side of the claim can be "
+                                 "read from it", HYPOTHESES["sufficiency"])
+
+    if op == "removal":
+        necessity_entry = side_entry("removal", *_behavioural_reading(manifest, evals or {}, arm_name,
+                                                                      arm is not None), read_from, arm_name)
+    else:
+        # The necessity side is answered only by an arm that took the direction out. A sufficiency run read
+        # nothing taken out, so the card names that side unmeasured rather than reading the addition arm's
+        # number as a necessity result, and an edit of another arm is not attributed to the arm being reported
+        # (issue #70, #206, PR #216 review round 2).
+        necessity_entry = _unmeasured("the run ran only the addition arm, so this reading cannot say the "
+                                      "direction is necessary", HYPOTHESES["necessity"])
+
+    return {"necessity": necessity_entry, "sufficiency": suff_entry}
 
 
 def decision_fields(payload: dict, criterion: float | None = None,
