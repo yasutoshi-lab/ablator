@@ -276,7 +276,12 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
             if is_bias(name):
                 # The bias takes `D^-1 (I - alpha r r^T) D b`, the projection the hook applies to the output it is
                 # part of. A fused one holds a bias per expert on the axis the expert count names (issue #262).
-                if tensor.dim() == 1:
+                if name.split(".")[-1] == "bias":
+                    # A module's bias. A fused `*_bias` is read per expert below, as the whole-model path reads it
+                    # only with its weight and only as (experts, hidden) (PR #330 review round 2).
+                    if tensor.dim() != 1:
+                        experts_not_read[name] = f"the bias shape {list(tensor.shape)} is not one vector"
+                        continue
                     tensors[name] = project_out_vector(tensor, rows, alpha_of(name), gamma)
                     wrote.append(name)
                     continue

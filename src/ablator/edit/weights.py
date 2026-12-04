@@ -631,15 +631,25 @@ def fused_bias_projection(model, parameter: str, experts: int, rows: torch.Tenso
 BIAS_RULE = "the bias takes the projection its weight takes (issue #262)"
 
 
-def biases_in_reach(model, modules: dict) -> list[str]:
-    """The biases of the modules and fused parameters the scope reaches, which this code projects (issue #262)."""
+def biases_in_reach(model, modules: dict, attn_strengths: dict | None = None,
+                    mlp_strengths: dict | None = None) -> list[str]:
+    """The biases of the modules and fused parameters the scope reaches, which this code projects (issue #262).
+
+    With the per-layer strengths, a bias on a layer its side runs at zero is not reached: the edit leaves it as
+    stored under either rule (PR #330 review round 2). Without them every bias the scope names is counted.
+    """
+    def reached(kind: str, name: str) -> bool:
+        strengths = attn_strengths if kind == "attn" else mlp_strengths
+        return strengths is None or float(strengths.get(_layer_index(name), 0.0)) != 0.0
+
     names = []
     for kind in ("attn", "mlp"):
         for name in modules.get(kind) or []:
-            if isinstance(getattr(model.get_submodule(name), "bias", None), torch.Tensor):
+            if reached(kind, name) and isinstance(getattr(model.get_submodule(name), "bias", None), torch.Tensor):
                 names.append(f"{name}.bias")
     for entry in modules.get("fused") or []:
-        if entry.get("axis") is not None and fused_bias(model, entry["parameter"], hold=False) is not None:
+        if (entry.get("axis") is not None and reached("mlp", entry["parameter"])
+                and fused_bias(model, entry["parameter"], hold=False) is not None):
             names.append(fused_bias_name(entry["parameter"]))
     return sorted(names)
 

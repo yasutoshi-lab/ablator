@@ -156,3 +156,30 @@ def test_a_record_made_before_the_bias_rule_is_not_reproduced_where_a_bias_is_re
     assert cli.reproduced_recorded_edit(legacy, {}, 1, loaded, [], path="export", biases_reached=[]) is True
     named = {**legacy, "bias_rule": BIAS_RULE}
     assert cli.reproduced_recorded_edit(named, {}, 1, loaded, [], path="export", biases_reached=reached) is True
+
+
+def test_a_bias_on_a_side_the_strengths_do_not_reach_is_not_counted():
+    from ablator.edit.weights import biases_in_reach
+
+    model = Stub()
+    modules = find_edit_modules(model)
+    assert biases_in_reach(model, modules, {0: 0.0}, {0: 1.0}) == ["model.layers.0.mlp.down_proj.bias"]
+    assert biases_in_reach(model, modules, {0: 0.0}, {0: 0.0}) == []
+
+
+def test_a_one_dimensional_fused_bias_is_not_read_as_a_modules_bias(tmp_path):
+    from safetensors.torch import save_file
+    from ablator.shard_export import export_by_shard
+
+    base = tmp_path / "base"
+    base.mkdir()
+    torch.manual_seed(0)
+    source = {"model.layers.0.mlp.experts.down_proj": torch.randn(4, 8, 6),
+              "model.layers.0.mlp.experts.down_proj_bias": torch.randn(8)}
+    save_file({k: v.to(torch.bfloat16) for k, v in source.items()}, base / "model.safetensors")
+    info = export_by_shard(base, tmp_path / "out", torch.randn(8), {0: 1.0}, {0: 1.0}, "none", "qwen3_moe", "all",
+                           4, "the key num_experts on the config")
+    wrote = load_file(tmp_path / "out" / "model.safetensors")
+    name = "model.layers.0.mlp.experts.down_proj_bias"
+    assert torch.equal(wrote[name], source[name].to(torch.bfloat16))
+    assert name in info["fused_tensors_not_read"]

@@ -2257,7 +2257,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                                      direction.shape[0] if direction.dim() == 2 else 1,
                                                      loaded, manifest.get("events", []), path="reconstruction",
                                                      fused_not_written=fused_not_read_e,
-                                                     biases_reached=biases_in_reach(edited_model, modules_e))
+                                                     biases_reached=biases_in_reach(
+                                                         edited_model, modules_e,
+                                                         *_strengths_by_side(edit_cfg, kernel)))
             stages = edit_cfg.get("taxonomy_stages")
             if stages:
                 # Two-stage removal (案B): apply each stage's role rows in order.
@@ -3008,6 +3010,15 @@ def cmd_eval(args: argparse.Namespace) -> int:
 # -- [5] export -------------------------------------------------------------------
 
 
+def _strengths_by_side(edit_cfg: dict, kernel) -> tuple[dict, dict]:
+    """The strength each layer's attention and MLP side ran at, any stage counted (PR #330 review round 2)."""
+    stages = edit_cfg.get("taxonomy_stages") or [{"alpha_attn": edit_cfg.get("alpha_attn") or 0.0,
+                                                  "alpha_mlp": edit_cfg.get("alpha_mlp") or 0.0}]
+    attn = {i: sum(abs(float(st["alpha_attn"]) * float(k)) for st in stages) for i, k in enumerate(kernel)}
+    mlp = {i: sum(abs(float(st["alpha_mlp"]) * float(k)) for st in stages) for i, k in enumerate(kernel)}
+    return attn, mlp
+
+
 def reproduced_recorded_edit(edit_cfg: dict, provenance: dict, stored_rows: int, loaded: dict,
                              events: list[dict], path: str = "export",
                              fused_not_written: dict | None = None, biases_reached=None) -> bool:
@@ -3137,7 +3148,10 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
                                   edit_cfg, manifest.get("provenance", {}), stored_rows,
                                   {"loaded_by_this_call": False, "read_from": str(base)},
                                   manifest.get("events", []), path="export",
-                                  biases_reached=[n for n in info.get("tensors_the_edit_lands_on") or []
+                                  # The biases this call wrote, not every bias it named: a bias on a layer the
+                                  # strengths do not reach is left as stored (PR #330 review round 2).
+                                  biases_reached=[n for names in (info.get("tensors_changed") or {}).values()
+                                                  for n in names
                                                   if n.split(".")[-1] == "bias" or n.endswith("_bias")]),
                               **info, empty=check["empty"], missing=check["missing"],
                               malformed=check["malformed"], short=check["short"])
@@ -3278,6 +3292,7 @@ def cmd_export(args: argparse.Namespace) -> int:
         # reproduction, and on what (issue #132, PR #167 review round 5).
         mlp_alphas_e = {i: float(k) * float(edit_cfg["alpha_mlp"]) for i, k in enumerate(kernel)}
         not_read = fused_not_read(modules, mlp_alphas_e)
+        attn_alphas_e = {i: float(k) * float(edit_cfg["alpha_attn"]) for i, k in enumerate(kernel)}
         _afe(model, direction, edit_cfg["alpha_attn"], edit_cfg["alpha_mlp"], kernel,
              modules, norm_mode=edit_cfg.get("norm_mode", "none"))
         # The export applies the whole stored direction in one pass, so it does not reproduce an edit that ran on
@@ -3288,7 +3303,8 @@ def cmd_export(args: argparse.Namespace) -> int:
         stored_rows = direction.shape[0] if direction.dim() == 2 else 1
         reproduced = reproduced_recorded_edit(edit_cfg, provenance, stored_rows, loaded,
                                               manifest.get("events", []), fused_not_written=not_read,
-                                              biases_reached=biases_in_reach(model, modules))
+                                              biases_reached=biases_in_reach(model, modules, attn_alphas_e,
+                                                                             mlp_alphas_e))
         # The export reconstructs the edit block, so the artifact's producer is the arm that block records, not
         # the label this command was given (issue #70, PR #95 review round 7). The event names the base this call
         # loaded, so a later evaluation reads the artifact against this call's base instead of the block a later
