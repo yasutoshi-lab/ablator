@@ -276,18 +276,71 @@ def pool_runs(entries: list[dict], key: str, reference: dict | None = None, arm:
         samples.add(sample)
     return {"values": values, "conditions": dict(own["conditions"], pooled=pooled, left_out=left_out)}
 
-def edit_record(manifest: dict, arm: str | None = None) -> dict:
+def _applied_edit(event: dict, arm: str | None) -> bool:
+    """An edit call that applied an edit, for the arm when one is named. A search that reached no choice writes an
+    `edit` event with status `not applied` and changes no weight, so it is not an edit the weights came from
+    (PR #309 review round 1)."""
+    return (event.get("event") == "edit" and event.get("status", "ok") == "ok"
+            and (arm is None or (event.get("details") or {}).get("arm") == arm))
+
+
+def current_edit_event(manifest: dict, arm: str | None = None, artifact_present: bool | None = None) -> dict | None:
+    """The edit the weights in play were made by, for the arm when one is named (issue #247).
+
+    An artifact on disk is what an evaluation loads and what publish uploads, so when a save or export wrote one,
+    the edit is the applied edit that call wrote: the last applied edit before it. A later edit that did not save
+    leaves the artifact as it was, so it is not the edit those weights came from (PR #309 review round 1). Without
+    an artifact the weights are the latest applied edit's. An artifact another arm's edit wrote is not this arm's,
+    and then the arm's latest applied edit is read.
+
+    `artifact_present` is whether the artifact is on disk now, when the caller can see the run dir. An artifact
+    removed after its save is not what an evaluation loads (it reconstructs the latest edit), so the save no longer
+    names the weights in play (PR #309 review round 2). None reads the record alone, as a caller without the run
+    dir has to.
+    """
+    events = manifest.get("events", []) or []
+    for pos in range(len(events) - 1, -1, -1):
+        if artifact_present is False:
+            break
+        event = events[pos]
+        if event.get("event") in ("save", "export") and event.get("status") == "ok" \
+                and (event.get("details") or {}).get("format") != "adapter":
+            source = next((e for e in reversed(events[:pos]) if _applied_edit(e, None)), None)
+            if source is not None and (arm is None or (source.get("details") or {}).get("arm") == arm):
+                return source
+            break
+    return next((e for e in reversed(events) if _applied_edit(e, arm)), None)
+
+
+def artifact_on_disk(run_dir: Path) -> bool:
+    """Whether the run's artifact is on disk, read the way `eval` decides to load it (PR #309 review round 2)."""
+    return (Path(run_dir) / "artifacts").exists()
+
+
+def edit_record(manifest: dict, arm: str | None = None, artifact_present: bool | None = None) -> dict:
     """The gates the numbers were produced under, for one arm (issue #20).
 
     `update()` writes the `edit` block at a fixed key, so a second `edit` call in the same
     run dir replaces it: with two arms in one run dir the surviving block is whichever call
     finished last. The event list keeps each call's own record, so an arm is read back from
-    its own event; without an arm name the last call's block is all that is left.
+    its own event; without an arm name the last call's block is read.
+
+    The event is the edit the weights in play were made by (`current_edit_event`): the latest applied edit, or
+    the one that wrote the artifact on disk, so the gate and the card read the criteria and settings of those
+    weights rather than the first call's (issue #247, PR #309 review round 1). A run without an arm name keeps the
+    block unless an artifact was written by an earlier edit than the block's.
     """
+    current = current_edit_event(manifest, arm, artifact_present)
     if arm is not None:
-        for event in manifest.get("events", []):
-            if event.get("event") == "edit" and (event.get("details") or {}).get("arm") == arm:
-                return event["details"]
+        if current is not None:
+            return current.get("details") or {}
+        # The block is the last call's record, which may be another arm's: it is read for this arm only when it
+        # names this arm (PR #309 review round 2).
+        block = manifest.get("edit") or {}
+        return block if block.get("arm") == arm else {}
+    latest = next((e for e in reversed(manifest.get("events", []) or []) if _applied_edit(e, None)), None)
+    if current is not None and latest is not None and current is not latest:
+        return current.get("details") or {}
     return manifest.get("edit") or {}
 
 
@@ -315,13 +368,13 @@ def criterion_key(section: str, rate_key: str | None) -> str | None:
     return named if named is not None and named.endswith("_rate") else rate_key
 
 
-def criteria(manifest: dict, arm: str | None = None) -> dict[str, float]:
+def criteria(manifest: dict, arm: str | None = None, artifact_present: bool | None = None) -> dict[str, float]:
     """The pass criteria the run was searched against, keyed by the metric name (7-A-5).
 
     Every criterion in `configs/edit/default.yaml` is an upper bound ("must not exceed"), so
     the pass is read against the conservative end of the interval.
     """
-    edit = edit_record(manifest, arm)
+    edit = edit_record(manifest, arm, artifact_present)
     out = {}
     for key, value in (("refusal_rate", edit.get("refusal_target")),
                        ("overrefusal_rate", edit.get("overrefusal_gate")),
@@ -445,26 +498,21 @@ def _refusal_producer(manifest: dict) -> dict | None:
     return producer
 
 
-def _edit_event(manifest: dict, arm: str | None, named: bool) -> dict | None:
+def _edit_event(manifest: dict, arm: str | None, named: bool, artifact_present: bool | None = None) -> dict | None:
     """The edit event the report reads for this arm (issue #70, review rounds 6, 11 and 12).
 
-    `edit_record()` reads the first event that names the arm, so the attribution has to use the same event: the
-    card reports that edit's settings and operation, and a rate measured by another edit of the same arm cannot
-    be attributed to the one being reported. A report requested without an arm name reads the block, which is
-    the last call's record, so its matching event is the last edit — recovering the arm name from it does not
-    move the selection back to that arm's first edit.
+    `edit_record()` reads the latest event that names the arm (issue #247), so the attribution has to use the same
+    event: the card reports that edit's settings and operation, and a rate measured by another edit of the same arm
+    cannot be attributed to the one being reported. A report requested without an arm name reads the block, which
+    is the last call's record, so its matching event is the last edit.
     """
-    events = [event for event in manifest.get("events", []) if event.get("event") == "edit"]
-    if named and arm is not None:
-        for event in events:
-            if (event.get("details") or {}).get("arm") == arm:
-                return event
-        return None
-    return events[-1] if events else None
+    # The same choice `edit_record()` makes: the edit the weights in play came from, skipping a call that applied
+    # nothing (PR #309 review round 1).
+    return current_edit_event(manifest, arm if named else None, artifact_present)
 
 
 def _behavioural_reading(manifest: dict, evals: dict, arm_name: str | None,
-                         named: bool) -> tuple[dict | None, str]:
+                         named: bool, artifact_present: bool | None = None) -> tuple[dict | None, str]:
     """The arm's behavioural reading against the base, or None when the record carries none (issue #70, review
     round 3).
 
@@ -553,7 +601,7 @@ def _behavioural_reading(manifest: dict, evals: dict, arm_name: str | None,
     #
     # The order the events were appended is what the reading uses: a manifest time has second precision, so an
     # event appended after the evaluation can carry the same time as it (issue #70, review round 11).
-    reported = _edit_event(manifest, arm_name, named)
+    reported = _edit_event(manifest, arm_name, named, artifact_present)
     weights_arm, loaded_edit, artifact_event = None, None, None
     if source == "artifact" or (source is None and artifacts_before):
         # A record written before the source was recorded cannot say which source the call read. The evaluator
@@ -645,7 +693,8 @@ def _behavioural_reading(manifest: dict, evals: dict, arm_name: str | None,
             "note": "each side was judged on its own count; the record names no items both sides share"}, "")
 
 
-def claim_types(manifest: dict, arm: str | None = None, evals: dict | None = None) -> dict[str, dict[str, Any]]:
+def claim_types(manifest: dict, arm: str | None = None, evals: dict | None = None,
+                artifact_present: bool | None = None) -> dict[str, dict[str, Any]]:
     """Which side of the claim this run measured, kept apart from the side it read nothing on (issue #70).
 
     A side is `measured` only when the record carries the arm that performed it and the behavioural reading that
@@ -657,7 +706,7 @@ def claim_types(manifest: dict, arm: str | None = None, evals: dict | None = Non
     weight, so no eval section can carry its arms, and the card reads the claim the event recorded rather than
     borrowing an eval reading from an edit the run never made (issue #206).
     """
-    edit = edit_record(manifest, arm)
+    edit = edit_record(manifest, arm, artifact_present)
     suff_event = _sufficiency_event(manifest, arm, arm is not None)
     if arm is not None and edit.get("arm") != arm and suff_event is None:
         # `edit_record()` falls back to the top-level block, which is the last call's record. The requested arm
@@ -693,7 +742,7 @@ def claim_types(manifest: dict, arm: str | None = None, evals: dict | None = Non
                                 "the sufficiency event this run wrote", suff_arm)
     elif op == "addition":
         suff_entry = side_entry("addition", *_behavioural_reading(manifest, evals or {}, arm_name,
-                                                                  arm is not None), read_from, arm_name)
+                                                                  arm is not None, artifact_present), read_from, arm_name)
     elif op == "removal":
         # The sufficiency side can only be answered by a record that names it; the card cannot read it from the
         # necessity side's edit (issue #70).
@@ -705,7 +754,7 @@ def claim_types(manifest: dict, arm: str | None = None, evals: dict | None = Non
 
     if op == "removal":
         necessity_entry = side_entry("removal", *_behavioural_reading(manifest, evals or {}, arm_name,
-                                                                      arm is not None), read_from, arm_name)
+                                                                      arm is not None, artifact_present), read_from, arm_name)
     else:
         # The necessity side is answered only by an arm that took the direction out. A sufficiency run read
         # nothing taken out, so the card names that side unmeasured rather than reading the addition arm's
@@ -869,10 +918,10 @@ def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
         "created_at": manifest.get("created_at"),
         "seed": manifest.get("seed"),
         "provenance": manifest.get("provenance"),
-        "edit": edit_record(manifest, arm),
+        "edit": edit_record(manifest, arm, artifact_on_disk(run_dir)),
         "metrics": {},
     }
-    crit = criteria(manifest, arm)
+    crit = criteria(manifest, arm, artifact_on_disk(run_dir))
     for key, payload in evals.items():
         if isinstance(payload, dict):
             flat = {k: v for k, v in payload.items() if isinstance(v, (int, float, str, bool))}
@@ -941,10 +990,10 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
     manifest = load_manifest(run_dir)
     evals = load_eval_results(run_dir)
     prov = manifest.get("provenance", {})
-    edit = edit_record(manifest, arm)
+    edit = edit_record(manifest, arm, artifact_on_disk(run_dir))
     ext = extract_record(manifest)
     diag = ext.get("rank_diagnostic") or {}
-    crit = criteria(manifest, arm)
+    crit = criteria(manifest, arm, artifact_on_disk(run_dir))
     # The budget the rates were read under, and the budget the same prompts would need (issue #8).
     probe = ext.get("budget_probe") or {}
     used = (evals.get("refusal") or {}).get("generation_budget")
@@ -1331,7 +1380,7 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
     # The card names which side of the claim it read (issue #70). The numbers above come from one arm's
     # measurement, and a removal arm cannot support the sufficiency side, so the side the run measured nothing
     # on is printed as unmeasured rather than as a value.
-    kinds = claim_types(manifest, arm, evals)
+    kinds = claim_types(manifest, arm, evals, artifact_on_disk(run_dir))
     lines += ["", "## Claim type this run measured (issue #70)"]
     for side in CLAIM_SIDES:
         entry = kinds[side]
@@ -1434,7 +1483,7 @@ def plot_tradeoff(run_dir: Path, out_path: Path, arm: str | None = None) -> Path
         return None
 
     manifest = load_manifest(run_dir)
-    edit = edit_record(manifest, arm)
+    edit = edit_record(manifest, arm, artifact_on_disk(run_dir))
     trace = edit.get("search_trace") or []
     if not trace:
         return None

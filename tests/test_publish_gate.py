@@ -740,7 +740,9 @@ def test_the_gate_reads_the_event_that_wrote_the_record_on_disk(tmp_path):
     """An earlier arm's event cannot authorize the numbers the later call wrote over them, so the gate attributes
     the record to the last producer (issue #119, PR #166 review round 3)."""
     write_eval(tmp_path, "refusal", {"refusal_rate": 0.002, "judged_n": 1500})
-    events = [event("gate", "t1"), event("control", "t2")]
+    # Each arm carries its own edit: the block is the last call's record and is not read for another arm
+    # (PR #309 review round 2).
+    events = [*both_arms_edited(), event("gate", "t1"), event("control", "t2")]
     m = manifest({"refusal_target": 0.05, "arm": "gate"}, events)
     read = publish.eval_decision(tmp_path, m, "gate")
     assert read["sections"]["refusal"]["attributed_to"]["event_time"] == "t2"
@@ -803,7 +805,8 @@ def test_a_resumed_section_is_attributed_to_the_call_that_wrote_it(tmp_path):
     """A call that resumed a section read the numbers an earlier call wrote instead of writing them, so the last
     event cannot be read as the producer of every section (issue #119, PR #166 review round 4)."""
     write_eval(tmp_path, "refusal", {"refusal_rate": 0.002, "judged_n": 1500})
-    events = [event("gate", "t1"), event("control", "t2", sections=("paired",), resumed=("refusal",))]
+    events = [*both_arms_edited(), event("gate", "t1"),
+              event("control", "t2", sections=("paired",), resumed=("refusal",))]
     m = manifest({"refusal_target": 0.05, "arm": "gate"}, events)
     control = publish.eval_decision(tmp_path, m, "control")
     attributed = control["sections"]["refusal"]["attributed_to"]
@@ -831,7 +834,7 @@ def test_an_event_that_did_not_compute_the_section_is_not_its_producer(tmp_path)
     attributed to the event that computed it, so a later event naming another arm does not authorize that arm's
     card with the earlier arm's retained measurement (issue #47, #119, PR #166 review round 5)."""
     write_eval(tmp_path, "refusal", {"refusal_rate": 0.002, "judged_n": 1500})
-    events = [event("gate", "t1"), event("control", "t2", sections=["paired"])]
+    events = [*both_arms_edited(), event("gate", "t1"), event("control", "t2", sections=["paired"])]
     m = manifest({"refusal_target": 0.05, "arm": "gate"}, events)
     read = publish.eval_decision(tmp_path, m, "control")
     attributed = read["sections"]["refusal"]["attributed_to"]
@@ -963,3 +966,115 @@ def test_a_divergence_record_without_a_kl_is_not_read_through_another_rate(tmp_p
     assert section["metric"] == "first_token_kl"
     assert section.get("holds") is not True
     assert gate["passed"] is False
+
+
+def test_a_re_edited_run_is_gated_on_the_latest_edit_of_the_arm():
+    """A second edit of the same arm replaces the weights, so the gate reads that edit's criteria, not the first
+    call's looser ones (issue #247)."""
+    from ablator.report import criteria, edit_record
+
+    m = manifest(events=[
+        {"event": "edit", "status": "ok", "time": "t1", "details": {"arm": "a", "refusal_target": 0.2, "alpha_attn": 1}},
+        {"event": "edit", "status": "ok", "time": "t2", "details": {"arm": "a", "refusal_target": 0.02, "alpha_attn": 2}},
+    ])
+    assert criteria(m, "a") == {"refusal_rate": 0.02}
+    assert edit_record(m, "a")["alpha_attn"] == 2
+
+
+def _edit(time: str, arm: str, target: float, status: str = "ok") -> dict:
+    return {"event": "edit", "status": status, "time": time, "details": {"arm": arm, "refusal_target": target}}
+
+
+def test_an_edit_that_applied_nothing_is_not_the_edit_the_record_reads():
+    """A search that reached no choice writes `not applied` and changes no weight (PR #309 review round 1)."""
+    from ablator.report import criteria, current_edit_event
+
+    m = manifest(events=[_edit("t1", "a", 0.05), _edit("t2", "a", 0.3, status="not applied")])
+    assert criteria(m, "a") == {"refusal_rate": 0.05}
+    assert current_edit_event(m, "a")["time"] == "t1"
+
+
+def test_the_edit_that_wrote_the_artifact_is_read_when_a_later_edit_did_not_save():
+    """A later edit without `--save` leaves the artifact as the earlier edit wrote it, and evaluation and publish
+    read that artifact (PR #309 review round 1)."""
+    from ablator.report import criteria, current_edit_event
+
+    m = manifest(events=[_edit("t1", "a", 0.05), {"event": "save", "status": "ok", "time": "t2",
+                                                   "details": {"arm": "a"}},
+                         _edit("t3", "a", 0.3)])
+    assert criteria(m, "a") == {"refusal_rate": 0.05}
+    assert current_edit_event(m, "a")["time"] == "t1"
+    # An adapter export writes no merged weights, so it is not the artifact the record reads.
+    m["events"][1]["details"]["format"] = "adapter"
+    assert current_edit_event(m, "a")["time"] == "t3"
+
+
+def test_a_section_written_before_the_edit_the_criteria_come_from_does_not_pass(tmp_path):
+    """Edited, evaluated, then edited again with a looser target and saved: the section measured the first edit,
+    so it cannot pass the second edit's criterion (PR #309 review round 1)."""
+    write_eval(tmp_path, "refusal", {"refusal_rate": 0.0, "judged_n": 1000})
+    m = manifest(events=[_edit("t1", "a", 0.01), event(arm="a", time="t2"), _edit("t3", "a", 0.5),
+                         {"event": "save", "status": "ok", "time": "t4", "details": {"arm": "a"}}])
+    gate = publish.eval_decision(tmp_path, m, "a")
+    section = gate["sections"]["refusal"]
+    assert section["criterion"] == 0.5
+    assert section["attributed_to"]["matched"] is False
+    assert "measured other weights" in section["attributed_to"]["read_as"]
+    assert gate["passed"] is False
+    # Measured after that edit, the same section is attributed.
+    m["events"].append(event(arm="a", time="t5"))
+    assert publish.eval_decision(tmp_path, m, "a")["sections"]["refusal"]["attributed_to"]["matched"] is True
+
+
+def both_arms_edited() -> list[dict]:
+    """An applied edit for each arm, so each arm's criteria come from its own edit (PR #309 review round 2)."""
+    return [_edit("t0", "gate", 0.05), _edit("t0", "control", 0.05)]
+
+
+def test_an_arm_with_no_edit_of_its_own_does_not_borrow_the_block_of_another_arm():
+    """The block is the last call's record. An arm that has no applied edit of its own is not read through another
+    arm's block (PR #309 review round 2)."""
+    from ablator.report import criteria, edit_record
+
+    m = manifest({"refusal_target": 0.05, "arm": "gate"}, [_edit("t0", "gate", 0.05)])
+    assert edit_record(m, "control") == {} and criteria(m, "control") == {}
+    assert criteria(m, "gate") == {"refusal_rate": 0.05}
+
+
+def test_a_removed_artifact_does_not_name_the_edit_in_play(tmp_path):
+    """An artifact removed after its save is not what evaluation loads: it reconstructs the latest edit, so the
+    record reads that edit (PR #309 review round 2)."""
+    from ablator.report import current_edit_event
+
+    m = manifest(events=[_edit("t1", "a", 0.05), {"event": "save", "status": "ok", "time": "t2",
+                                                   "details": {"arm": "a"}},
+                         _edit("t3", "a", 0.3)])
+    assert current_edit_event(m, "a", artifact_present=True)["time"] == "t1"
+    assert current_edit_event(m, "a", artifact_present=False)["time"] == "t3"
+    write_eval(tmp_path, "refusal", {"refusal_rate": 0.0, "judged_n": 1000})
+    m["events"].append(event(arm="a", time="t4"))
+    gate = publish.eval_decision(tmp_path, m, "a")  # no artifacts/ under tmp_path
+    assert gate["criteria_named"] == {"refusal_rate": 0.3}
+    assert gate["sections"]["refusal"]["attributed_to"]["matched"] is True
+
+
+def test_an_evaluation_of_the_saved_artifact_is_not_read_as_a_later_unsaved_edit(tmp_path):
+    """Edited and saved, edited again without saving, evaluated on the artifact, and then the artifact is replaced
+    by an export of the second edit. The evaluation loaded the first edit's weights, so it is not the second
+    edit's measurement, even though it came after that edit (PR #309 review round 3)."""
+    (tmp_path / "artifacts").mkdir()
+    write_eval(tmp_path, "refusal", {"refusal_rate": 0.0, "judged_n": 1000})
+    measured_on_artifact = event(arm="a", time="t4")
+    measured_on_artifact["details"]["weights_source"] = "artifact"
+    m = manifest(events=[_edit("t1", "a", 0.01), {"event": "save", "status": "ok", "time": "t2",
+                                                   "details": {"arm": "a"}},
+                         _edit("t3", "a", 0.5), measured_on_artifact,
+                         {"event": "export", "status": "ok", "time": "t5", "details": {"arm": "a"}}])
+    gate = publish.eval_decision(tmp_path, m, "a")
+    attributed = gate["sections"]["refusal"]["attributed_to"]
+    assert gate["criteria_named"] == {"refusal_rate": 0.5}
+    assert attributed["matched"] is False and attributed["measured_edit_time"] == "t1"
+    assert gate["passed"] is False
+    # Reconstructed instead, the evaluation measured the latest edit, which the export then wrote.
+    measured_on_artifact["details"]["weights_source"] = "reconstruction"
+    assert publish.eval_decision(tmp_path, m, "a")["sections"]["refusal"]["attributed_to"]["matched"] is True
