@@ -32,7 +32,7 @@ from .edit.weights import _hook_owner as hook_owner
 from .edit.weights import _layer_index as layer_index
 from .edit.weights import _held_entry as held_entry
 from .edit.weights import _plain_weights_map as plain_weights_map
-from .edit.weights import _row_norms as row_norms
+from .edit.weights import _col_norms, rescale_columns
 from .edit.weights import edit_tensor, normalize_direction, resolve_gammas, safe_gain
 
 # PEFT names an adapter tensor as `<prefix>.lora_<side>.weight`. The prefix is the module the pair edits, so a
@@ -85,9 +85,9 @@ def lora_pair(W: torch.Tensor, segments: list[dict], gamma: torch.Tensor | None,
                                                          "taken from the weight. The row is written so the rank the "
                                                          "config names matches the tensor the reader finds."})
             continue
-        # The base this pass read. `pre` normalizes the rows first, so a second pass reads the normalized weight
-        # the first pass left, not the stored tensor (issue #149).
-        W_base = current / current.norm(dim=1, keepdim=True).clamp_min(1e-12) if norm_mode == "pre" else current
+        # The base this pass read. `pre` normalizes each column and restores its norm, which commutes with the
+        # row-side projection, so the base is the weight as it is (issue #258).
+        W_base = current
         read_on = gamma_cast.unsqueeze(-1) * W_base.to(compute) if gamma_cast is not None else W_base
         projected = read_on.clone()
         for row in rows:
@@ -104,14 +104,17 @@ def lora_pair(W: torch.Tensor, segments: list[dict], gamma: torch.Tensor | None,
             # A row the projection removes entirely has no norm to divide by, so the guard the merged path puts
             # on the denominator is needed here too: an infinite factor turns the next pass's base into a value
             # the run did not write (issue #97, PR #165 review round 3).
-            factor = (row_norms(current) / row_norms(projected).clamp_min(1e-12)).reshape(-1)
+            # The rescale is per column, the input side, as the merged path rescales it (issue #258).
+            factor = (_col_norms(current) / _col_norms(projected).clamp_min(1e-12)).reshape(-1)
             factors.append([round(float(v), 8) for v in factor])
-            projected = projected * factor.to(W.dtype).reshape(-1, 1)
+            # Multiplied in float32, as the merged path multiplies it: a guarded factor cast to float16 is infinite
+            # (PR #326 review round 1).
+            projected = rescale_columns(projected, factor)
         current = projected
         per_row.append({"label": seg.get("label"), "rows": int(rows.shape[0]), "strength": round(alpha, 8),
                         "applied": True,
                         "read_on": ("the stored weight" if n == 0 else "the weight the previous pass left"),
-                        "base": ("the normalized base" if norm_mode == "pre" else "the weight as it is stored")})
+                        "base": "the weight as it is stored"})
 
     a_side = torch.stack(a_rows)                                 # (rank, cols)
     b_side = torch.stack(b_cols, dim=0).T.contiguous()           # (rows of the weight, rank)
@@ -128,28 +131,22 @@ def lora_pair(W: torch.Tensor, segments: list[dict], gamma: torch.Tensor | None,
 
     out: dict[str, Any] = {"module_dtype": str(W.dtype), "rank": len(a_rows), "exact": exact,
                             "error": round(error, 8), "error_read_at": f"the storage precision ({stored})",
-                            "pair_read_on": ("the base the edit used" if norm_mode == "pre"
-                                             else "the weight as it is stored"),
+                            "pair_read_on": "the weight as it is stored",
                             "lora_A": a_side.contiguous(), "lora_B": b_side,
                             "passes_read_in_order": [p["label"] for p in per_row],
                             "strength_per_row": per_row}
     if norm_mode == "full":
         out["factors_per_pass"] = factors
-        out["factor_read_at"] = "the row norms reduced in float32, as the merged path reduces them"
+        out["factor_read_at"] = "the column norms reduced in float32, as the merged path reduces them"
     if not exact:
-        # Rank k holds the projection. A per-row term — the normalization under `pre`, the rescale under `full`
-        # — needs one term per row, so the record names what the pair cannot hold instead of writing the
-        # projection as the whole weight (issue #149).
-        out["rank_required"] = int(W.shape[0])
-        out["not_representable"] = (
-            "norm_mode=pre reads the pair on the normalized base, so a reader that applies it to the stored "
-            "weight gets a different tensor" if norm_mode == "pre"
-            else f"norm_mode={norm_mode} rescales rows by a factor that rank {len(a_rows)} cannot "
-                 "hold; the pair writes the projection part only")
+        # Rank k holds the projection. The per-column rescale under `full` needs one term per column, so the
+        # record names what the pair cannot hold instead of writing the projection as the whole weight (issue
+        # #149, issue #258).
+        out["rank_required"] = int(min(W.shape))
+        out["not_representable"] = (f"norm_mode={norm_mode} rescales columns by a factor that rank {len(a_rows)} "
+                                    "cannot hold; the pair writes the projection part only")
         if norm_mode == "full":
-            out["factor_read_on"] = "the row norms the edit rescaled back to"
-        if norm_mode == "pre":
-            out["row_norms_read_on"] = "the base the pair was read on, not the stored weight"
+            out["factor_read_on"] = "the column norms the edit rescaled back to"
     return out
 
 

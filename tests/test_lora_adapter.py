@@ -159,20 +159,16 @@ def test_the_pair_reads_the_passes_in_the_order_the_run_ran_them():
     assert not torch.allclose(W + pair_weight(one), merged_passes(W, segments, None, "none"), atol=width(W))
 
 
-def test_a_pair_read_on_the_normalized_base_is_not_the_stored_weight():
+def test_a_pre_pair_is_the_projection_of_the_stored_weight():
+    """`pre` normalizes each input column and restores its norm, which commutes with the row-side projection, so
+    the pair is read on the stored weight and holds the edit exactly, as `none` does (issue #149, issue #258)."""
     W = base_weight()
     r = unit(1)
     pair = lora_pair(W, [seg(r, 1.0)], None, "pre")
-    # A pair built on the stored weight would write a different tensor, so the record names the base it read.
-    assert pair["pair_read_on"] == "the base the edit used"
-    # The rank-k part is read on the normalized base. A reader that applies the pair to the stored weight gets
-    # a different tensor, so the pair is not exact there and the record names what it cannot hold (issue #149).
-    assert pair["exact"] is False
-    assert pair["rank_required"] == H
-    assert "normalized base" in pair["not_representable"]
-    base = W / W.norm(dim=1, keepdim=True).clamp_min(1e-12)
-    assert torch.allclose(base + pair_weight(pair), merged(W, r, 1.0, None, "pre"), atol=width(W))
-    assert not torch.allclose(W + pair_weight(pair), merged(W, r, 1.0, None, "pre"), atol=width(W))
+    assert pair["pair_read_on"] == "the weight as it is stored"
+    assert pair["exact"] is True
+    assert torch.allclose(W + pair_weight(pair), merged(W, r, 1.0, None, "pre"), atol=width(W))
+    assert torch.equal(merged(W, r, 1.0, None, "pre"), merged(W, r, 1.0, None, "none"))
 
 
 def test_the_post_norm_gain_is_folded_into_the_pair():
@@ -185,18 +181,18 @@ def test_the_post_norm_gain_is_folded_into_the_pair():
     assert torch.allclose(W + pair_weight(pair), merged(W, r, 0.7, gamma, "none"), atol=width(W))
 
 
-def test_the_row_rescale_is_not_a_low_rank_term():
+def test_the_column_rescale_is_not_a_low_rank_term():
     W = base_weight()
     r = unit(1)
     pair = lora_pair(W, [seg(r, 1.0)], None, "full")
-    # The rescale is one term per row, so the pair cannot hold it at rank 1. The record names what the pair
-    # cannot represent and the error it leaves, instead of writing the projection as the weight.
+    # The rescale is one term per input column, so the pair cannot hold it at rank 1. The record names what the
+    # pair cannot represent and the error it leaves, instead of writing the projection as the weight (issue #258).
     assert pair["exact"] is False
     assert pair["rank"] == 1
     assert pair["rank_required"] == H
     assert pair["error"] > 0.0
-    assert "rescales rows" in pair["not_representable"]
-    assert pair["factor_read_on"] == "the row norms the edit rescaled back to"
+    assert "rescales columns" in pair["not_representable"]
+    assert pair["factor_read_on"] == "the column norms the edit rescaled back to"
 
 
 def test_the_pair_writes_only_the_rows_the_record_names():
@@ -466,20 +462,21 @@ def test_an_export_that_reaches_no_module_writes_no_pair(tmp_path):
 
 
 def test_the_rescale_is_reduced_in_float32_as_the_merged_path_reduces_it():
-    """The factor is read on the row norms, and a reduced-precision weight rounds that reduction in its own dtype.
+    """The factor is read on the column norms, and a reduced-precision weight rounds that reduction in its own dtype.
     The pair has to take the factor from the same float32 reduction the merged path uses, or a staged pass would
     build its pair on a weight the run did not write (issue #97, PR #165 review round 2)."""
-    from ablator.edit.weights import _row_norms as row_norms
+    from ablator.edit.weights import _col_norms as col_norms
     from ablator.edit.weights import project_out_rows
 
     torch.manual_seed(7)
     W = (torch.randn(H, H, dtype=torch.float32) * 1e3).to(torch.float16)
     r = unit(1).to(torch.float16)
-    # The dtype's own reading of the same rows is a different number, so the test names which reduction is read.
-    assert not torch.equal(W.norm(dim=1).to(torch.float32), row_norms(W))
+    # The dtype's own reading of the same columns is a different number, so the test names which reduction is
+    # read.
+    assert not torch.equal(W.norm(dim=0).to(torch.float32), col_norms(W))
     pair = lora_pair(W, [seg(r, 1.0)], None, "full")
-    expected = row_norms(W) / row_norms(project_out_rows(W, r, 1.0)).clamp_min(1e-12)
-    assert pair["factor_read_at"] == "the row norms reduced in float32, as the merged path reduces them"
+    expected = col_norms(W) / col_norms(project_out_rows(W, r, 1.0)).clamp_min(1e-12)
+    assert pair["factor_read_at"] == "the column norms reduced in float32, as the merged path reduces them"
     assert pair["factors_per_pass"][0] == [round(float(v), 8) for v in expected]
     assert pair["exact"] is False
 
@@ -545,25 +542,29 @@ def test_a_lazy_map_is_installed_before_the_pair_is_written(tmp_path):
     assert not torch.allclose(fresh.entries["weight"], merged(W, r, 1.0, None, "none"), atol=width(W))
 
 
-def test_a_row_the_projection_removes_entirely_keeps_the_guard_on_the_denominator():
-    """A weight row that is already zero, or a row the direction removes, leaves no norm to divide by. The guard
-    the merged path puts on the denominator is what keeps the factor finite, because a non-finite factor corrupts
-    the next pass's base and the error the record reads (issue #97, PR #165 review round 3)."""
-    from ablator.edit.weights import _row_norms as row_norms
+def test_a_column_the_projection_removes_entirely_keeps_the_guard_on_the_denominator():
+    """A weight column the direction removes entirely leaves no norm to divide by. The guard the merged path puts
+    on the denominator is what keeps the factor finite, because a non-finite factor corrupts the next pass's base
+    and the error the record reads (issue #97, PR #165 review round 3, issue #258)."""
+    from ablator.edit.weights import _col_norms as col_norms
     from ablator.edit.weights import project_out_rows
 
     torch.manual_seed(9)
     W = torch.randn(H, H, dtype=torch.float32)
+    # Column 0 lies along the direction and nothing else does, so the projection removes column 0 entirely and
+    # leaves every other column as it was.
+    W[0, :] = 0.0
+    W[:, 0] = 0.0
+    W[0, 0] = 3.0
     r = torch.zeros(H, dtype=torch.float32)
-    r[0] = 1.0  # the strength that removes a row entirely leaves that row with no norm to divide by
+    r[0] = 1.0
     pair = lora_pair(W, [seg(r, 1.0)], None, "full")
     assert all(math.isfinite(v) for v in pair["factors_per_pass"][0])
-    assert pair["factors_per_pass"][0][0] == round(float(row_norms(W)[0] / 1e-12), 8)
-    # Here the factor is one on every row but the removed one, and the removed row is zero on both sides, so the
-    # pair is exact. Without the guard the factor on that row is not a number the record can read.
+    assert pair["factors_per_pass"][0][0] == round(float(col_norms(W)[0] / 1e-12), 8)
+    # Here the factor is one on every column but the removed one, and the removed column is zero on both sides,
+    # so the pair is exact. Without the guard the factor on that column is not a number the record can read.
     assert pair["exact"] is True
     assert pair["error"] <= width(W)
     # The guard is read as the merged path reads it, so the two paths cannot name different factors.
-    expected = row_norms(W) / row_norms(project_out_rows(W, r, 1.0)).clamp_min(1e-12)
-    assert pair["factors_per_pass"][0] == [round(float(v), 8) for v in expected]
+    expected = col_norms(W) / col_norms(project_out_rows(W, r, 1.0)).clamp_min(1e-12)
     assert pair["factors_per_pass"][0] == [round(float(v), 8) for v in expected]

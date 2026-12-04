@@ -45,7 +45,10 @@ POOL_FIELDS = ("model", "config", "resolved_revision", "generation_budget", "jud
               # The same ridge reads another direction under another whitening rule: the rule issue #250 put reads
               # it relative to the mean variance and solves, the earlier one added it absolutely and pseudo-
               # inverted, so a whitened run that names no rule is not pooled with one that names it.
-              "whitening_rule")
+              "whitening_rule",
+              # The same norm mode writes other weights under the per-column rule issue #258 put, so a run that
+              # names no rule is not pooled with one that names it.
+              "norm_rule")
 # The prompt set a metric was measured on is the set that names it, not the held-out pool of the run: the
 # over-refusal rate is read on the benign set, chosen independently of the harmful pool
 # (issue #73, PR #103 review round 15).
@@ -127,7 +130,8 @@ def seed_conditions(manifest: dict, data: dict, side: dict | None = None) -> dic
         "heldout_pool": contrast.get("heldout_pool"), "harmful_pool": contrast.get("harmful_pool"),
         "benign_set": data.get("benign_set"),
         "judged_n": named.get("judged_n") or named.get("heldout_n") or named.get("n"),
-        "rank": edit.get("rank"), "norm_mode": edit.get("norm_mode"), "kernel": edit.get("kernel"),
+        "rank": edit.get("rank"), "norm_mode": edit.get("norm_mode"), "norm_rule": edit.get("norm_rule"),
+        "kernel": edit.get("kernel"),
         # The expert scope decides which tensors the arm acted on, so two runs that share the rank and the norm
         # mode but reached different expert sets are different interventions (issue #132, PR #167 review round 2).
         "moe_experts": edit.get("moe_experts"),
