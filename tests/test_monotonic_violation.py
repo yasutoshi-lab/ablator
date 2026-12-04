@@ -24,3 +24,17 @@ def test_a_monotone_curve_records_no_violation():
     assert search.trace.non_monotonic is False and search.trace.violations == []
 
 
+
+
+def test_a_stage_where_nothing_failed_is_not_called_checked():
+    """No point failed, so no point can show a violation, and the stage is not called checked (PR #324 review
+    round 3)."""
+    search = _search()
+    search.search_sampler = "binary"
+    search.multi_start = 0
+    search._bisection_points = {}
+    search._monotonicity_by_stage = {}
+    best = search._binary_search_max(lambda alpha: {"feasible": True}, 1.0, 4)
+    assert best == 1.0
+    search._grid_check(1, 1.0, best, lambda alpha: {"feasible": True})
+    assert search._monotonicity_by_stage[1].startswith("not checked")

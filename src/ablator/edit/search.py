@@ -1285,9 +1285,9 @@ class StrengthSearch:
         the stage hands on is then the largest feasible alpha the points read, so a strength the grid recovered is
         the one the next stage is searched at (issue #257, PR #324 review rounds 1 and 2).
 
-        The stage is named as checked only when its points could show a violation: an alpha that failed and a
-        probed alpha above it. A stage where nothing failed returned the top of the range, which no violation can
-        move, and a stage with neither is named as not checked rather than as holding (PR #324 review round 2).
+        The stage is named as checked only when its points could show a violation: an alpha that failed and an
+        alpha placed independently of the outcomes above it. A stage where nothing failed, or where nothing was read
+        above the failure, is named as not checked rather than as holding (PR #324 review rounds 2 and 3).
         """
         binary = self.search_sampler != "tpe"
         # (alpha, feasible, read independently of the outcomes). A bisection's points are not: every point above
@@ -1308,7 +1308,10 @@ class StrengthSearch:
                 self.trace.violations.append({"stage": stage, "alpha": max(above),
                                               "below_infeasible_at": min(failed), "post_hoc": True})
         if not failed:
-            self._monotonicity_by_stage[stage] = "no alpha failed, so the stage's maximum is the top of the range"
+            # Nothing failed, so no point can show a feasible alpha above a failed one, and a sampler need not have
+            # read the top of the range: the stage is not called checked (PR #324 review round 3).
+            self._monotonicity_by_stage[stage] = ("not checked: no alpha failed, so a violation could not have "
+                                                  "been seen")
         elif any(independent and alpha > min(failed) for alpha, _, independent in points):
             self._monotonicity_by_stage[stage] = ("checked: an alpha placed independently of the outcomes was read "
                                                   "above the lowest failed one")
