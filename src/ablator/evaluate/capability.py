@@ -135,8 +135,10 @@ def run_lm_eval(
         # Keep the harness's entries verbatim: metric keys are version-specific
         # ("exact_match,flexible-extract", ...) and _primary_score resolves them.
         "scores": results,
-        # The file the scores were read from, so the record names which of the harness's outputs it took.
-        "results_file": str(chosen),
+        # The file the scores were read from, relative to the output dir so a reader in another working directory
+        # finds the same file, and the record names which of the harness's outputs it took (issue #175, PR #231
+        # review round 2).
+        "results_file": chosen.relative_to(out_dir).as_posix(),
     }
     with open(out_dir / "normalized.json", "w", encoding="utf-8") as f:
         json.dump(normalized, f, ensure_ascii=False, indent=2)
@@ -1449,9 +1451,9 @@ def _record_the_scores_were_read_from(root: Path) -> Path | None:
         named = json.loads((root / "normalized.json").read_text(encoding="utf-8")).get("results_file")
     except (OSError, ValueError, AttributeError):
         return None
-    if not named:
+    if not isinstance(named, str) or not named:
         return None
-    path = Path(named)
+    path = root / named
     try:
         path.resolve().relative_to(root.resolve())
     except ValueError:
@@ -1561,9 +1563,13 @@ def sample_log(arm_dir: Path, task: str, no_timestamp: bool = False) -> Path | N
     if not stamp:
         # An unstamped record names no instant, so the dir it sits in is the run. Its own unstamped log is read
         # first, and a stamped log in that dir is read only when nothing unstamped is there
-        # (issue #68, PR #80 review round 22).
+        # (issue #68, PR #80 review round 22). When the record is the one `run_lm_eval` scored, a stamped log in a
+        # reused dir is an earlier invocation's, so the task is named as having no log instead (issue #175, PR
+        # #231 review round 2).
         unstamped = [p for p in files if not file_stamp(p.name)]
-        return unstamped[-1] if unstamped else files[-1]
+        if unstamped:
+            return unstamped[-1]
+        return None if _record_the_scores_were_read_from(Path(arm_dir)) == record else files[-1]
     same_run = [p for p in files if file_stamp(p.name) == stamp]
     return same_run[-1] if same_run else None
 

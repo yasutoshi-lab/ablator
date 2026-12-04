@@ -1037,6 +1037,13 @@ def test_the_harness_results_this_call_wrote_are_the_ones_read(tmp_path, monkeyp
     record = capability.run_lm_eval("model", out)
     assert list(record["scores"]) == ["unstamped"]
     assert capability.harness_run(out) == model_dir / "results.json"
+    # The path is stored relative to the output dir, so a reader in another working directory finds the same file.
+    assert record["results_file"] == "lm_eval_results.json/model/results.json"
+    monkeypatch.chdir(tmp_path)
+    assert capability.harness_run(out) == model_dir / "results.json"
+    # An earlier invocation's stamped log is not read as the log of the unstamped record the scores came from.
+    (model_dir / "samples_gsm8k_2026-12-01T00-00-00.000001.jsonl").write_text("{}\n", encoding="utf-8")
+    assert capability.sample_log(out, "gsm8k") is None
 
     # A call whose harness wrote nothing does not read what the dir already held.
     writes[:] = []
