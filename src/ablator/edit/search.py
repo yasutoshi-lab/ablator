@@ -1160,7 +1160,11 @@ class StrengthSearch:
         with the configured sampler — binary, or TPE when the point is to relax the monotonicity
         assumption (issue #5). The trace format is identical for both samplers, so a shape trial reads
         the same whichever one picked its alpha (docs/proposal.md 1.2, 5)."""
-        self.direction = direction / direction.norm().clamp_min(1e-12)
+        from .weights import normalize_direction
+
+        # Row-wise, the way every other entry point normalizes: a (rank, hidden) basis divided by its Frobenius norm
+        # reads as a scaled basis to whoever reads this line (issue #193).
+        self.direction = normalize_direction(direction)
         self.base_model = base_model
         rng = random.Random(seed)
         shape_trials = []
