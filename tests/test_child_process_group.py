@@ -163,3 +163,30 @@ def test_an_ignored_sigterm_stays_ignored(monkeypatch):
         assert done.returncode == 0 and signal.getsignal(signal.SIGTERM) is signal.SIG_IGN
     finally:
         signal.signal(signal.SIGTERM, previous)
+
+
+def test_from_a_worker_thread_the_child_stays_in_the_parents_group_and_a_timeout_ends_its_tree(tmp_path):
+    """No SIGTERM handler can be installed off the main thread, so the child is not put in a session a signal to
+    the parent's group would miss; a timeout still ends the grandchild (PR #350 review round 5)."""
+    import threading
+
+    pid_file = tmp_path / "pid"
+    outcome: dict = {}
+
+    def run():
+        try:
+            backend.run_child_command([sys.executable, "-c", CHILD, str(pid_file)], timeout=2)
+        except subprocess.TimeoutExpired as exc:
+            outcome["timeout"] = exc
+
+    worker = threading.Thread(target=run)
+    worker.start()
+    end = time.monotonic() + 20
+    while not (pid_file.exists() and pid_file.read_text()) and time.monotonic() < end:
+        time.sleep(0.05)
+    grandchild = int(pid_file.read_text())
+    if Path(f"/proc/{grandchild}/stat").exists():
+        stat = Path(f"/proc/{grandchild}/stat").read_text()
+        assert int(stat[stat.rfind(")") + 2:].split()[2]) == os.getpgrp()
+    worker.join(timeout=60)
+    assert "timeout" in outcome and _wait_gone(grandchild)

@@ -596,6 +596,62 @@ def _live_members(pgid: int) -> int | None:
     return live
 
 
+def _proc_table() -> dict[int, tuple[int, str]] | None:
+    """Every process `/proc` names, as pid -> (parent pid, state); None where the host has no `/proc`."""
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return None
+    table: dict[int, tuple[int, str]] = {}
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        fields = stat[stat.rfind(")") + 2:].split()
+        if len(fields) >= 2 and fields[1].isdigit():
+            table[int(entry.name)] = (int(fields[1]), fields[0])
+    return table
+
+
+def _descendants(pid: int) -> list[int]:
+    """The processes below `pid`, read from `/proc` while they are still its descendants (PR #350 review round 5)."""
+    table = _proc_table() or {}
+    found: list[int] = []
+    frontier = [pid]
+    while frontier:
+        parent = frontier.pop()
+        children = [child for child, (ppid, _state) in table.items() if ppid == parent and child not in found]
+        found.extend(children)
+        frontier.extend(children)
+    return found
+
+
+def _pids_gone(pids: list[int], seconds: float = GROUP_EXIT_WAIT_S) -> bool:
+    """Whether every named process has exited (a zombie holds no memory), waited for up to `seconds`."""
+    end = time.monotonic() + seconds
+    while True:
+        table = _proc_table()
+        if table is None:
+            alive = []
+            for pid in pids:
+                try:
+                    os.kill(pid, 0)
+                    alive.append(pid)
+                except ProcessLookupError:
+                    pass
+                except PermissionError:
+                    alive.append(pid)
+        else:
+            alive = [pid for pid in pids if pid in table and table[pid][1] not in ("Z", "X")]
+        if not alive:
+            return True
+        if time.monotonic() >= end:
+            return False
+        time.sleep(0.05)
+
+
 def _group_gone(pgid: int, seconds: float = GROUP_EXIT_WAIT_S) -> bool:
     """Whether every process of the group has exited, waited for up to `seconds` (PR #350 review rounds 1 and 2).
 
@@ -636,8 +692,25 @@ def run_child_command(cmd: list[str], *, timeout: int | None = None,
     """
     import threading
 
+    # A child is put in its own session only from the main thread, where a SIGTERM the parent is sent can be
+    # handed on to it below. From another thread no handler can be installed, so the child stays in the parent's
+    # group, where a signal sent to that group still reaches it, and its descendants are ended by walking the
+    # process table instead (PR #350 review round 5).
+    separate = hasattr(os, "killpg") and threading.current_thread() is threading.main_thread()
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
-                            start_new_session=hasattr(os, "killpg"))
+                            start_new_session=separate)
+    ended: list[int] = []
+
+    def end_children() -> None:
+        if separate:
+            _kill_group(proc)
+            return
+        for pid in _descendants(proc.pid) + [proc.pid]:
+            try:
+                os.kill(pid, signal.SIGKILL)
+                ended.append(pid)
+            except (ProcessLookupError, PermissionError):
+                pass
     out: list[str] = []
     err: list[str] = []
 
@@ -656,7 +729,7 @@ def run_child_command(cmd: list[str], *, timeout: int | None = None,
     # While the child runs, a SIGTERM to the parent ends the child's group first and then ends the parent as the
     # signal would have, or hands the signal to the handler that was installed (PR #350 review round 3).
     previous = None
-    in_main = threading.current_thread() is threading.main_thread()
+    in_main = separate
     if in_main:
         previous = signal.getsignal(signal.SIGTERM)
         # A run that ignores SIGTERM keeps ignoring it: the parent was set to survive the signal, and so is the child
@@ -665,7 +738,7 @@ def run_child_command(cmd: list[str], *, timeout: int | None = None,
     if in_main:
 
         def on_term(signum, frame):
-            _kill_group(proc)
+            end_children()
             if callable(previous):
                 previous(signum, frame)
             else:
@@ -688,7 +761,7 @@ def run_child_command(cmd: list[str], *, timeout: int | None = None,
     except subprocess.TimeoutExpired:
         timed_out = True
     except BaseException:
-        _kill_group(proc)
+        end_children()
         reap()
         raise
     finally:
@@ -696,9 +769,9 @@ def run_child_command(cmd: list[str], *, timeout: int | None = None,
             signal.signal(signal.SIGTERM, previous if previous is not None else signal.SIG_DFL)
         # The child has exited or its time is up: what is left of its session holds the card, so it is ended and
         # waited for (issue #283, PR #350 review round 1).
-        _kill_group(proc)
+        end_children()
         child_reaped = reap() if timed_out else True
-        group_ended = child_reaped and _group_gone(proc.pid)
+        group_ended = child_reaped and (_group_gone(proc.pid) if separate else _pids_gone(ended))
         for reader in readers:
             reader.join(timeout=5)
     if not group_ended:
