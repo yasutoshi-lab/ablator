@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shlex
 import sys
 from pathlib import Path
@@ -3874,8 +3875,13 @@ def cmd_capability(args: argparse.Namespace) -> int:
     # not known to come from that record, so no commit is read from it and the base is left as the call named it
     # (PR #347 review round 2).
     own_artifacts = Path(edited_path).resolve() == (run_dir / "artifacts").resolve()
-    if own_artifacts:
-        read_record = _artifact_producer(manifest.get("events", [])) or manifest.get("edit", {})
+    producer = _artifact_producer(manifest.get("events", [])) if own_artifacts else {}
+    # An export streamed shard by shard names the directory it read, not a model and a commit, so the record does
+    # not say which commit the artifact was made from and the run's provenance is not read in its place (PR #347
+    # review round 5).
+    streamed_from = producer.get("read_from") if producer and not producer.get("model") else None
+    if own_artifacts and not streamed_from:
+        read_record = producer or manifest.get("edit", {})
         provenance_block = manifest.get("provenance", {})
     else:
         read_record, provenance_block = {}, {}
@@ -3902,6 +3908,9 @@ def cmd_capability(args: argparse.Namespace) -> int:
     if not own_artifacts:
         loaded["edited_weights_attributed"] = ("not read: the edited weights are outside the run's artifacts, so the "
                                                "record cannot say which commit they were made from")
+    elif streamed_from:
+        loaded["edited_weights_attributed"] = (f"not read: the artifact was streamed from {streamed_from}, a record "
+                                               "that names no commit")
     model_args, model_backend = backend.harness_args(decision, args.model, load_revision)
     common = dict(tasks=tasks, limit=args.limit, batch_size=args.batch_size,
                   extra_args=["--gen_kwargs", *gen_kwargs.split()],
@@ -3981,6 +3990,10 @@ def cmd_sweep(args: argparse.Namespace) -> int:
     # it on its own could give the seeds different bases (issue #280, PR #347 review rounds 2 and 4).
     sweep_revision = args.revision
     commit = resolved_commit(args.model, args.revision)
+    if commit is None and args.revision and re.fullmatch(r"[0-9a-f]{40}", args.revision):
+        # A full commit hash does not move, so a lookup that could not answer (offline, with the model cached) does
+        # not stop the sweep: every step reads the same commit by its own name (PR #347 review round 5).
+        commit = args.revision
     if commit is None and args.revision:
         # A name the lookup cannot pin would be resolved by each step on its own. The sweep does not start (PR #347
         # review round 3).
