@@ -233,3 +233,23 @@ worker.join()
     getattr(proc, how)()
     proc.wait(timeout=20)
     assert _wait_gone(grandchild, seconds=10)
+
+
+@pytest.mark.skipif(not hasattr(os, "killpg"), reason="the host has no process groups")
+def test_a_host_without_proc_reaps_the_leader_before_probing_the_group(monkeypatch):
+    """Without `/proc` a probe reads the unreaped leader as a live member, so the leader is reaped first (PR #350
+    review round 9)."""
+    monkeypatch.setattr(backend, "_live_members", lambda pgid: None)
+    real_is_dir = Path.is_dir
+    monkeypatch.setattr(Path, "is_dir", lambda self: False if str(self) == "/proc" else real_is_dir(self))
+    monkeypatch.setattr(backend, "GROUP_EXIT_WAIT_S", 3.0)
+    started = time.monotonic()
+    done = backend.run_child_command([sys.executable, "-c", "print('ok')"], timeout=20)
+    assert done.returncode == 0 and done.group_ended is True and time.monotonic() - started < 3
+
+
+def test_the_leader_reads_the_parent_before_it_leaves():
+    """A parent that died as the command exited is still read, so what the command left is ended (PR #350 review
+    round 9)."""
+    body = backend.SESSION_LEADER
+    assert body.index("os.getppid() != parent") < body.index("sys.exit(")

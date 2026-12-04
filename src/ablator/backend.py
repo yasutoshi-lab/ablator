@@ -631,10 +631,12 @@ parent = int(sys.argv[1])
 child = subprocess.Popen(sys.argv[2:])
 while True:
     code = child.poll()
-    if code is not None:
-        sys.exit(code if code >= 0 else 128 - code)
+    # The parent is read before the leader leaves: a parent that died as the command exited leaves no one else to
+    # end what the command left (PR #350 review round 9).
     if os.getppid() != parent:
         os.killpg(0, signal.SIGKILL)
+    if code is not None:
+        sys.exit(code if code >= 0 else 128 - code)
     time.sleep(0.2)
 """
 
@@ -706,12 +708,18 @@ def run_child_command(cmd: list[str], *, timeout: float | None = None,
         _kill_group(proc)
         if timed_out:
             leader_exited = _wait_unreaped(proc, GROUP_EXIT_WAIT_S) if separate else True
-        group_ended = leader_exited and _group_gone(proc.pid)
+        # With `/proc` the unreaped leader is read as the zombie it is, so the group is checked before the leader is
+        # reaped. Without it a probe cannot tell the zombie leader from a live member, so the leader is reaped first
+        # and the group probed after (PR #350 review round 9).
+        read_by_proc = Path("/proc").is_dir()
+        group_ended = leader_exited and (_group_gone(proc.pid) if read_by_proc else True)
         if leader_exited:
             try:
                 proc.wait(timeout=GROUP_EXIT_WAIT_S)
             except subprocess.TimeoutExpired:
                 group_ended = False
+            if group_ended and not read_by_proc:
+                group_ended = _group_gone(proc.pid)
         for reader in readers:
             reader.join(timeout=5)
     if not group_ended:
