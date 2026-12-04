@@ -871,8 +871,14 @@ def cmd_extract(args: argparse.Namespace) -> int:
             # SVD subspace it was taken out of (issue #143).
             basis, basis_note = estimators.basis_with_method(answer["samples"][0], answer["samples"][1],
                                                              answer["direction"], rank_used)
-        # Against the mean of the layer the basis was read at (issue #249).
-        direction = orthogonalize_subspace(basis, harmless_means[layer_index])
+        # Against the mean of the layer the basis was read at (issue #249). A run that named `--no-orthogonalize`
+        # keeps the harmless-mean component at rank > 1 too, so the stored basis is the one the record names: only
+        # the re-orthonormalization the subspace edit needs is applied (issue #255).
+        if args.orthogonalize:
+            direction = orthogonalize_subspace(basis, harmless_means[layer_index])
+        else:
+            q, _ = torch.linalg.qr(basis.to(torch.float32).T)
+            direction = q.T
         basis_source = "svd"
         print(f"subspace basis: rank={rank_used} (SVD of centered difference samples)"
               + (f". {basis_note}" if basis_note else ""))
