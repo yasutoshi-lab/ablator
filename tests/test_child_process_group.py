@@ -151,3 +151,15 @@ backend.run_child_command([sys.executable, "-c", {CHILD!r}, {str(pid_file)!r}], 
     proc.wait(timeout=20)
     assert proc.returncode != 0
     assert _wait_gone(grandchild)
+
+
+def test_an_ignored_sigterm_stays_ignored(monkeypatch):
+    """A parent set to survive SIGTERM is not turned into one that exits on it (PR #350 review round 4)."""
+    import signal
+
+    previous = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    try:
+        done = backend.run_child_command([sys.executable, "-c", "pass"], timeout=10)
+        assert done.returncode == 0 and signal.getsignal(signal.SIGTERM) is signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGTERM, previous)

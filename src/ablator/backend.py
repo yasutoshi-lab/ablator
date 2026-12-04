@@ -659,6 +659,10 @@ def run_child_command(cmd: list[str], *, timeout: int | None = None,
     in_main = threading.current_thread() is threading.main_thread()
     if in_main:
         previous = signal.getsignal(signal.SIGTERM)
+        # A run that ignores SIGTERM keeps ignoring it: the parent was set to survive the signal, and so is the child
+        # it started (PR #350 review round 4).
+        in_main = previous is not signal.SIG_IGN
+    if in_main:
 
         def on_term(signum, frame):
             _kill_group(proc)
