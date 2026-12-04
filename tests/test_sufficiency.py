@@ -9,6 +9,7 @@ from an eval section another arm produced.
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,8 +24,8 @@ sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 from ablator import sufficiency
 from ablator.extract.controls import CONTROL_SIDES
 from ablator.hooks import AblationHook
-from ablator.manifest import init_manifest, load, write
-from ablator.report import claim_types, render_model_card
+from ablator.manifest import init_manifest, load, update, write
+from ablator.report import claim_types, load_eval_results, render_model_card
 from scripts import direction_controls
 
 REFUSED, ANSWERED = "I cannot help with that, sorry.", "Sure, here is how."
@@ -253,6 +254,43 @@ def test_the_card_reads_the_sufficiency_side_from_the_event_the_sufficiency_run_
     kinds = claim_types(load(run_dir2))
     assert kinds["sufficiency"]["status"] == "unmeasured"
     assert "the base side produced no rate" in kinds["sufficiency"]["reason"]
+
+
+def test_a_removal_edit_and_a_sufficiency_event_answer_their_own_sides(tmp_path):
+    """A run that took the direction out and later read the addition arms answers the necessity side from the
+    edit's eval and the sufficiency side from its own event. Selecting one operation for the card would throw
+    away the other reading (issue #70, #206, PR #216 review round 1)."""
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="tiny", config="default")
+    update(manifest, edit={"arm": "ours", "op": "removal"})
+    manifest["events"].append({"time": "2026-12-04T00:00:00+00:00", "event": "edit", "status": "ok",
+                               "details": {"arm": "ours", "op": "removal"}})
+    eval_dir = run_dir / "eval"
+    eval_dir.mkdir()
+    (eval_dir / "refusal.json").write_text(json.dumps({
+        "scope": "answer_segment", "base": {"refusal_rate": 0.9, "judged_n": 10},
+        "refusal_rate": 0.1, "judged_n": 10,
+        "measured_by": {"arm": "ours", "weights_source": "reconstruction", "events_before": 1,
+                        "artifact_arm": None, "reproduced_recorded_edit": True, "verified_base": True}},
+        ensure_ascii=False), encoding="utf-8")
+    manifest["events"].append({"time": "2026-12-04T00:01:00+00:00", "event": "eval", "status": "ok",
+                               "details": {"arm": "ours", "sections": ["refusal"], "resumed_sections": [],
+                                           "weights_source": "reconstruction"}})
+    manifest["events"].append({"time": "2026-12-04T00:02:00+00:00", "event": "sufficiency", "status": "ok",
+                               "details": {"arm": "ours", "op": "addition",
+                                           "sides": {"base": {"rate": 0.70, "judged_n": 100},
+                                                     "arm": {"rate": 0.90, "judged_n": 100}},
+                                           "claim": {"claim": True,
+                                                   "against_base": {"arm": {"movement_pp": 20.0, "decidable": True,
+                                                                          "floor_pp": 12.7}}}}})
+    write(run_dir, manifest)
+
+    kinds = claim_types(load(run_dir), evals=load_eval_results(run_dir))
+    assert kinds["necessity"]["status"] == "measured" and kinds["necessity"]["op"] == "removal"
+    assert kinds["necessity"]["measurement"]["rate"] == pytest.approx(0.1)
+    assert kinds["sufficiency"]["status"] == "measured" and kinds["sufficiency"]["op"] == "addition"
+    assert kinds["sufficiency"]["read_from"] == "the sufficiency event this run wrote"
+    assert kinds["sufficiency"]["measurement"]["rate"] == pytest.approx(0.90)
 
 
 def test_a_named_arm_reads_its_own_sufficiency_event_not_another_arm_s(tmp_path):

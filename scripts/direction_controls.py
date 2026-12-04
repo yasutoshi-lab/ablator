@@ -49,6 +49,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from ablator.data import load_prompt_set, sample  # noqa: E402
 from ablator.evaluate.noise import null_repeat_record  # noqa: E402
+from ablator.evaluate.refusal import KeywordJudge  # noqa: E402
 from ablator.extract.controls import (EQUIVALENCE_MARGIN_PP, _pair, norm_matched_random, restore_line,  # noqa: E402
                                      stored_shape)
 # The side records, the shape rules and the generation path are the engine's (issue #206): the script measures

@@ -644,32 +644,50 @@ def claim_types(manifest: dict, arm: str | None = None, evals: dict | None = Non
                 for side in CLAIM_SIDES}
     op, read_from, arm_name = _recorded_operation(manifest, edit, arm)
     if suff_event is not None:
-        suff_details = suff_event.get("details") or {}
-        if op is None:
-            op, read_from = suff_details.get("op"), "the sufficiency event this run wrote"
-        if MEASURES.get(op) == "sufficiency":
-            read_from = "the sufficiency event this run wrote"
-        arm_name = arm_name or suff_details.get("arm")
-    if op not in MEASURES:
+        arm_name = arm_name or (suff_event.get("details") or {}).get("arm")
+    if op not in MEASURES and suff_event is None:
         return {side: _unmeasured("the run recorded no arm's operation, so neither side of the claim can be "
                                   "read from it", HYPOTHESES[side]) for side in CLAIM_SIDES}
 
-    read = MEASURES[op]
-    other = "sufficiency" if read == "necessity" else "necessity"
-    if read == "sufficiency" and suff_event is not None:
-        reading, why_not = _sufficiency_reading(suff_event, arm_name)
-    else:
-        reading, why_not = _behavioural_reading(manifest, evals or {}, arm_name, arm is not None)
-    entry = {"status": "measured" if reading else "unmeasured", "op": op, "arm": arm_name,
-            "read_from": read_from, "hypothesis": HYPOTHESES[read]}
-    if reading:
-        entry["measurement"] = reading
-    else:
-        entry["reason"] = why_not or ("the arm performed the operation but the record carries no behavioural "
+    def side_entry(operation: str, reading: dict | None, why: str, source: str) -> dict:
+        entry = {"status": "measured" if reading else "unmeasured", "op": operation, "arm": arm_name,
+                 "read_from": source, "hypothesis": HYPOTHESES[MEASURES[operation]]}
+        if reading:
+            entry["measurement"] = reading
+        else:
+            entry["reason"] = why or ("the arm performed the operation but the record carries no behavioural "
                                       "reading for it, so the card cannot say what happened to the behaviour")
-    entry_other = _unmeasured(f"the run ran only the {op} arm, so this reading cannot say the direction is "
-                              f"{'sufficient' if read == 'necessity' else 'necessary'}", HYPOTHESES[other])
-    return {read: entry, other: entry_other}
+        return entry
+
+    # The two sides are read on their own records: a removal edit does not swallow a later sufficiency event,
+    # and a sufficiency event does not answer the necessity side it never ran (issue #70, #206).
+    if suff_event is not None:
+        suff_details = suff_event.get("details") or {}
+        suff_entry = side_entry(suff_details.get("op") or "addition", *_sufficiency_reading(suff_event, arm_name),
+                                "the sufficiency event this run wrote")
+    elif op == "addition":
+        suff_entry = side_entry("addition", *_behavioural_reading(manifest, evals or {}, arm_name, arm is not None),
+                                read_from)
+    elif op == "removal":
+        # The sufficiency side can only be answered by a record that names it; the card cannot read it from the
+        # necessity side's edit (issue #70).
+        suff_entry = _unmeasured("the run ran only the removal arm, so this reading cannot say the direction "
+                                 "is sufficient", HYPOTHESES["sufficiency"])
+    else:
+        suff_entry = _unmeasured("the run recorded no arm's operation, so neither side of the claim can be "
+                                 "read from it", HYPOTHESES["sufficiency"])
+
+    if op == "removal":
+        necessity_entry = side_entry("removal", *_behavioural_reading(manifest, evals or {}, arm_name,
+                                                                     arm is not None), read_from)
+    else:
+        # The necessity side is answered only by an arm that took the direction out. A sufficiency run read
+        # nothing taken out, so the card names that side unmeasured rather than reading the addition arm's
+        # number as a necessity result (issue #70, #206).
+        necessity_entry = _unmeasured("the run ran only the addition arm, so this reading cannot say the "
+                                      "direction is necessary", HYPOTHESES["necessity"])
+
+    return {"necessity": necessity_entry, "sufficiency": suff_entry}
 
 
 def decision_fields(payload: dict, criterion: float | None = None,
