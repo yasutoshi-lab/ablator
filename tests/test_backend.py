@@ -994,3 +994,43 @@ def test_the_record_claims_special_tokens_only_on_the_path_that_measured_them():
         "not counted: the length was decided by the character estimate, which adds no special tokens")
     assert backend.special_token_note(counter, True) == (
         "counted with the special tokens the engine tokenizes with")
+
+
+def test_the_harness_results_this_call_wrote_are_the_ones_read(tmp_path, monkeypatch):
+    """issue #175: an old-style stamp sorts after a new-style one as text, so the latest file has to be read as an
+    instant, and a result an earlier run left in the dir is not read as this call's."""
+    import json
+
+    import pytest
+
+    from ablator.evaluate import capability
+
+    monkeypatch.setattr(capability, "_lm_eval_version", lambda: "0.4.13")
+    out = tmp_path / "out"
+    model_dir = out / "lm_eval_results.json" / "model"
+    model_dir.mkdir(parents=True)
+    # Left by an earlier run, under the old stamp shape that sorts last as text.
+    (model_dir / "results_20261129_163404.json").write_text(json.dumps({"results": {"old": {}}}), encoding="utf-8")
+    writes = []
+
+    def fake_run(cmd, **kwargs):
+        for name, task in writes:
+            (model_dir / name).write_text(json.dumps({"results": {task: {}}}), encoding="utf-8")
+
+        class Proc:
+            returncode = 0
+            stderr = ""
+
+        return Proc()
+
+    monkeypatch.setattr(capability.subprocess, "run", fake_run)
+    writes[:] = [("results_2026-12-01T00-00-00.000001.json", "first"),
+                 ("results_2026-12-02T09-30-00.000001.json", "new")]
+    record = capability.run_lm_eval("model", out)
+    assert list(record["scores"]) == ["new"]
+    assert record["results_file"].endswith("results_2026-12-02T09-30-00.000001.json")
+
+    # A call whose harness wrote nothing does not read what the dir already held.
+    writes[:] = []
+    with pytest.raises(FileNotFoundError, match="issue #175"):
+        capability.run_lm_eval("model", out)

@@ -104,15 +104,22 @@ def run_lm_eval(
     if limit is not None:
         cmd += ["--limit", str(limit)]
 
+    # The results an earlier run left in the same dir are not this call's reading, so the files are read against
+    # what the dir held before the harness ran (issue #175, issue #119).
+    before = results_files(out_dir)
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         raise RuntimeError(f"lm_eval failed (exit {proc.returncode}):\n{proc.stderr[-4000:]}")
 
     # lm_eval writes <output_path>/<model>/lm_eval_results_<timestamp>.json.
-    candidates = sorted(out_dir.rglob("*results*.json"))
-    if not candidates:
-        raise FileNotFoundError(f"lm_eval produced no results JSON under {out_dir}")
-    with open(candidates[-1], encoding="utf-8") as f:
+    written = [path for path, mtime in results_files(out_dir).items() if before.get(path) != mtime]
+    if not written:
+        raise FileNotFoundError(f"lm_eval wrote no results JSON under {out_dir} on this call; results an earlier "
+                                "run left there are not read as this run's (issue #175)")
+    # Among the files this call wrote, the latest by the stamp read as an instant: as text, an old-style
+    # `20261129_163404` sorts after a new-style `2026-12-01T...` (issue #175, issue #68).
+    chosen = max(written, key=lambda path: (stamp_order(path.name), str(path)))
+    with open(chosen, encoding="utf-8") as f:
         raw = json.load(f)
 
     results = raw.get("results", raw)
@@ -127,6 +134,8 @@ def run_lm_eval(
         # Keep the harness's entries verbatim: metric keys are version-specific
         # ("exact_match,flexible-extract", ...) and _primary_score resolves them.
         "scores": results,
+        # The file the scores were read from, so the record names which of the harness's outputs it took.
+        "results_file": str(chosen),
     }
     with open(out_dir / "normalized.json", "w", encoding="utf-8") as f:
         json.dump(normalized, f, ensure_ascii=False, indent=2)
@@ -1437,6 +1446,11 @@ def file_stamp(name: str) -> str:
         if STAMP_RE.match(part):
             return "_".join(parts[index:])
     return ""
+
+
+def results_files(out_dir: Path) -> dict[Path, int]:
+    """The harness's results files under a dir, with the time each was last written (issue #175)."""
+    return {path: path.stat().st_mtime_ns for path in out_dir.rglob("*results*.json") if path.is_file()}
 
 
 def stamp_order(stamp: str) -> str:
