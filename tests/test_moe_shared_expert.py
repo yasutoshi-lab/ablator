@@ -49,6 +49,21 @@ def _walk(model, parts):
     return node
 
 
+def test_the_named_by_names_the_block_that_put_the_expert_count():
+    """The axis is decided against a count, and the record has to say which block put it. A wrapper config puts
+    `num_experts` on its text block, so a run that read the count there cannot be read as the top config put it
+    (issue #209)."""
+    wrapper = SimpleNamespace(model_type="gemma4", text_config=SimpleNamespace(num_experts=2))
+    read = find_edit_modules(_model([], config=wrapper, fused={"layers.0.mlp.experts.down_proj": (2, 4, 5)}), "all")
+    assert read["fused"][0]["named"]["named_by"] == (
+        "the shape the parameter carries against the expert count the key num_experts on the text block the config put")
+    # A config that put no count on either block is named as nothing put, not as a count of zero.
+    plain = find_edit_modules(_model([], config=SimpleNamespace(model_type="gemma4"),
+                                     fused={"layers.0.mlp.experts.down_proj": (2, 4, 5)}), "all")
+    assert plain["fused"][0]["named"]["named_by"] == (
+        "the shape the parameter carries, with no expert count put by the config or its text block")
+
+
 def test_the_shared_naming_variants_are_read_as_shared():
     assert classify_expert("layers.0.mlp.shared_expert.down_proj") == "shared"
     assert classify_expert("layers.0.mlp.shared_experts.down_proj") == "shared"

@@ -240,8 +240,27 @@ def test_the_error_names_which_side_read_no_router():
     gemma = SimpleNamespace(model_type="gemma4", num_experts=EXPERTS)
     assert "the hook read no module by the names it knows for routers" in no_router_reason(gemma)
     assert f"{EXPERTS} experts" in no_router_reason(gemma)
+    # A wrapper config puts the count on its text block, so the reason names the block that put the key, not the
+    # top config (issue #209).
+    wrapper = SimpleNamespace(model_type="gemma4", text_config=SimpleNamespace(num_experts=EXPERTS))
+    assert "the hook read no module by the names it knows for routers" in no_router_reason(wrapper)
+    assert "the key num_experts on the text block the config put" in no_router_reason(wrapper)
     assert "the model names no router" in no_router_reason(SimpleNamespace(model_type="llama"))
     assert "the model names no router" in no_router_reason(None)
+
+
+def test_the_count_names_the_block_that_put_the_expert_count():
+    """A table sized from the expert count names the key and the block that put it. The phrase keeps the top block
+    when no side was named, so a count the run did not name is not read as a count the config put (issue #209).
+    """
+    assert RouterCounters(top_k=1, position="all_tokens", expert_count=EXPERTS).expert_count_phrase() == \
+        "the expert count the config put"
+    named = RouterCounters(top_k=1, position="all_tokens", expert_count=EXPERTS,
+                           expert_count_named_by="the key num_experts on the text block the config put")
+    assert named.expert_count_phrase() == "the expert count the key num_experts on the text block the config put"
+    logits = torch.tensor([[[1.0, 3.0, 0.0, 2.0]]])
+    read = named.record(0, logits, _mask(1, [1]))
+    assert read["experts_named_by"] == "the expert count the key num_experts on the text block the config put"
 
 
 class FakeTokenizer:

@@ -196,7 +196,9 @@ def json_loads(path: Path) -> dict | None:
 
 def estimate_params(config: dict) -> int | None:
     """A parameter count from the shape the config names, when the config carries no count itself."""
-    layers = config.get("num_hidden_layers")
+    from .edit.weights import layer_count_from
+
+    layers, _layers_named_by = layer_count_from(config)
     hidden = config.get("hidden_size")
     if not layers or not hidden:
         return None
