@@ -4243,6 +4243,52 @@ def build_parser() -> argparse.ArgumentParser:
                         "(issue #5)")
     p.set_defaults(fn=cmd_edit, config="edit")
 
+    p = sub.add_parser("sufficiency", help="the sufficiency arms read through the engine addition hook (issue #206)")
+    add_common(p, model=True)
+    p.add_argument("--data-root", default="data")
+    p.add_argument("--arm", default=None)
+    p.add_argument("--direction", default=None,
+                   help="the direction tensor the run recorded. Without it the run reads the direction the run dir "
+                        "stored, so the sufficiency arms are read on the direction the record names")
+    p.add_argument("--layer", type=int, required=True, help="the transformer layer the rule chose")
+    p.add_argument("--wrong-layer", type=int, default=None,
+                   help="a layer the rule did not choose. Defaults to eight past the arm layer, inside the model's "
+                        "own layer count (issue #66)")
+    p.add_argument("--control-direction", default=None,
+                   help="the direction estimated at the control layer. A stored rank-1 file carries only the "
+                        "selected layer's vector, so without this the wrong-layer side is recorded as unmeasured "
+                        "(issue #66, PR #76 review rounds 5 and 8)")
+    p.add_argument("--rank", type=int, default=None,
+                   help="the rank the edit applied. The manifest records it next to the direction file; this names "
+                        "it explicitly when the run measures a narrower basis than the stored one (issue #66, "
+                        "PR #76 review round 85)")
+    p.add_argument("--alpha", type=float, required=True)
+    p.add_argument("--heldout", default="heldout_en")
+    p.add_argument("--n", type=int, default=32)
+    p.add_argument("--benign-set", default="gate_en",
+                   help="the benign set the same arms are read on for over-refusal (issue #98)")
+    p.add_argument("--n-benign", type=int, default=None,
+                   help="how many benign prompts the run reads. The whole set is read without it (issue #98)")
+    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
+                   help="the scope the refusal rate is judged on (issue #8)")
+    p.add_argument("--budget", type=int, default=256)
+    p.add_argument("--batch-size", type=int, default=8,
+                   help="how many prompts are sent to `model.generate` at a time, in order, so the record can be "
+                        "reproduced on a smaller memory footprint (issue #66, PR #76 review round 46)")
+    p.add_argument("--post-norm-gains", action="store_true", default=True,
+                   help="resolve the per-sublayer RMSNorm gains for post-norm architectures and pass them to the "
+                        "hook, so the measured side reproduces the gamma-corrected weight edit (issue #66, "
+                        "PR #76 review round 69)")
+    p.add_argument("--noise-record", default=None,
+                   help="the null repeat record the run reads the noise floor from (issue #68); without one the "
+                        "decision reads against the sampling floor alone and says the noise side was not measured")
+    p.add_argument("--equivalence-pp", type=float, default=sufficiency.EQUIVALENCE_MARGIN_PP,
+                   help="the margin a control's whole interval has to fit inside for the record to call it a "
+                        "no-effect control (issue #66, PR #76 review round 87)")
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--out", default=None)
+    p.set_defaults(fn=cmd_sufficiency, config="sufficiency")
+
     p = sub.add_parser("eval", help="[4] evaluation suite")
     add_common(p, model=True)
     p.add_argument("--data-root", default="data")

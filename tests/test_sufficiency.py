@@ -153,7 +153,9 @@ def test_the_sufficiency_arms_are_read_on_the_addition_side_and_the_record_names
                                                                     "matched_dense"))
     assert sides["arm"]["vector"] == sufficiency.ADDITION_VECTORS["arm"]
     assert sides["arm"]["rate"] == pytest.approx(0.90)
-    assert record["m_tests"] == 6
+    # Five sides: four comparisons against the base and three between the arm and each control (issue #69,
+    # PR #108 review round 1).
+    assert record["m_tests"] == 7
 
     claim = record["claim"]
     arm_entry = claim["against_base"]["arm"]
@@ -181,7 +183,10 @@ def test_build_arms_names_the_side_the_vector_was_put_in_on():
                                                 0, operation="addition")
     assert hidden == 5
     names = {arm["name"]: arm.get("vector_note") for arm in arms_built}
-    assert "put in" in names["arm"] and "put in" in names["random"] and "put in" in names["matched_dense"]
+    assert names["arm"] == sufficiency.ADDITION_VECTORS["arm"]
+    assert names["random"] == sufficiency.ADDITION_VECTORS["random"]
+    assert names["matched_dense"] == sufficiency.ADDITION_VECTORS["matched_dense"]
+    assert "put in" in names["arm"] and "put in" in names["random"]
 
     removal_arms, _ = sufficiency.build_arms(direction, 3, 11, 1.0, 40, arm_record, None, control_record, 0)
     assert "put in" not in removal_arms[1]["vector_note"]
