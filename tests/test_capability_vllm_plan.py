@@ -27,9 +27,9 @@ def snap(cards, ram_gib=46):
 def test_the_context_is_no_wider_than_the_models_window(monkeypatch):
     monkeypatch.setattr(backend, "vllm_available", lambda: True)
     decision = backend.derive_settings("vllm", "model", 4096, snapshot=snap([(48 * GIB, 49 * GIB)]),
-                                       size=8 * GIB, native_context=4096)
-    assert decision["backend"] == "vllm" and decision["chosen"]["max_model_len"] <= 4096
-    assert decision["native_context"] == 4096
+                                       size=8 * GIB, native_context=4608)
+    assert decision["backend"] == "vllm" and decision["chosen"]["max_model_len"] <= 4608
+    assert decision["native_context"] == 4608
 
 
 def test_the_plan_is_made_on_the_card_the_run_named(monkeypatch):
@@ -157,3 +157,12 @@ def test_auto_without_a_budget_falls_back_to_hf(monkeypatch, tmp_path):
                                           "--gen-kwargs", "temperature=0"])
     assert cli.cmd_capability(args) == 0
     assert seen and seen[0]["model_backend"] is None
+
+
+def test_a_budget_the_window_cannot_hold_beside_a_prompt_is_not_planned(monkeypatch):
+    """Clamping the context to the window would hand vLLM a limit with no room for the prompt (PR #348 review round
+    3)."""
+    monkeypatch.setattr(backend, "vllm_available", lambda: True)
+    decision = backend.derive_settings("auto", "model", 4096, snapshot=snap([(48 * GIB, 49 * GIB)]),
+                                       size=8 * GIB, native_context=4096)
+    assert decision["backend"] == "hf" and "leaves no room for a prompt" in decision["fallback_reason"]

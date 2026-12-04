@@ -964,8 +964,11 @@ def derive_settings(requested: str, model: str, budget: int,
     snap = snapshot or hardware_snapshot()
     planned = plan_snapshot(snap, logical_card)
     size, size_from = (size, size_from) if size is not None else weights_bytes(model, revision)
-    # A budget the call did not name sizes no context, so no candidate is built on it (issue #281).
-    candidates = ([] if budget is None else
+    # A budget the call did not name sizes no context, so no candidate is built on it, and a budget the model's own
+    # window cannot hold beside a prompt leaves the engine nothing to read the prompt into (issue #281, PR #348
+    # review round 3).
+    no_room = budget is not None and native_context is not None and budget >= native_context
+    candidates = ([] if budget is None or no_room else
                   vllm_candidates(planned, size, budget, size_from, native_context=native_context))
     chosen = candidates[0] if candidates else None
     backend_name = "vllm" if chosen and requested in ("vllm", "auto") and vllm_available() else "hf"
@@ -981,6 +984,8 @@ def derive_settings(requested: str, model: str, budget: int,
             "fallback_reason": None if backend_name == "vllm" or requested == "hf" else
             ("vllm is not importable in this environment" if not vllm_available() else
              "the generation kwargs name no max_new_tokens, so no vLLM context could be sized" if budget is None else
+             f"the generation budget ({budget}) leaves no room for a prompt in the model's window ({native_context})"
+             if no_room else
              f"the card the run named ({logical_card}) is not in the snapshot, so no candidate could be planned on "
              "it" if no_card else
              f"no candidate could be built from a model size named {size_from}")}
