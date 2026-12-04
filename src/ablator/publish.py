@@ -385,6 +385,11 @@ def upload(run_dir: Path, repo: str, *, public: bool, manifest: dict,
         return {"refused": True,
                 "reason": "the repo already holds content. The publish path writes a new repo, so it does not "
                           "add to files it did not write.", "files_read_by_the_listing": sorted(existing)}
+    if not (run_dir / "artifacts").is_dir():
+        # A run with no artifacts has nothing to hand the hub. The call is refused before the card is written, with
+        # the reason, instead of a FileNotFoundError traceback after it (issue #193).
+        return {"refused": True, "reason": f"the run has no artifacts dir at {run_dir / 'artifacts'}, so there is "
+                                           "nothing to publish"}
     card, license = build_card(run_dir, manifest, arm)
     out = run_dir / CARD_NAME
     out.write_text(card, encoding="utf-8")
