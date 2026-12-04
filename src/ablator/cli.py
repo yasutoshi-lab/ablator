@@ -35,6 +35,7 @@ from .adapter_export import apply_adapter, fused_omitted, pairs_for_model, write
 from .artifacts import (
     check_message,
     expected_artifact,
+    failed_write_after_record,
     expected_hashes,
     expected_sizes,
     save_and_verify,
@@ -3264,6 +3265,13 @@ def cmd_export(args: argparse.Namespace) -> int:
         # An artifact that is already on disk is read as it stands, so it is checked against the sizes
         # the save event recorded, before the GGUF stage tries to load a 0-byte shard (issue #26). The content is
         # compared only when that record named a hash, because this call wrote nothing to compare (issue #150).
+        # A write that failed after the last recorded one left the directory as the failure did, so the directory is
+        # not read as the artifact the record names (issue #254).
+        failed = failed_write_after_record(manifest)
+        if failed:
+            print(f"the last {failed.get('event')} into the artifacts failed (status {failed.get('status')}), so "
+                  f"{out} is not the artifact the record names; remove it and export again (issue #254)")
+            return 1
         msg = check_message(out, expected_sizes(manifest), expected_hashes(manifest))
         if msg:
             print(msg + " (issue #26)")
