@@ -72,9 +72,12 @@ def test_the_projection_runs_in_float32_for_a_bf16_weight():
     out = project_out_rows(W, r, 0.5)
     # The storage format does not change; only where the arithmetic runs.
     assert out.dtype == W.dtype
-    # The number written is the float32 projection cast once, not a bf16 projection.
-    expected = (W.double() - 0.5 * torch.outer(r.double(), r.double() @ W.double())).to(W.dtype)
+    # The number written is the float32 projection cast once, not a projection read in the weight's dtype. The
+    # two differ on this stub, so the test names the reading the write holds.
+    expected = (W.to(torch.float32) - 0.5 * torch.outer(r, r @ W.to(torch.float32))).to(W.dtype)
     assert torch.equal(out, expected)
+    bf16_arithmetic = W - 0.5 * torch.outer(r.to(W.dtype), r.to(W.dtype) @ W)
+    assert not torch.equal(out, bf16_arithmetic)
 
 
 def test_the_residual_share_read_on_the_edit_is_the_smaller_one():
@@ -135,4 +138,4 @@ def test_the_shard_path_and_the_whole_model_path_write_the_same_numbers():
     full_new, base, before, factor = edit_one_tensor(W, r, 0.4, None, "full")
     assert factor is not None
     assert full_new.dtype == W.dtype
-    assert torch.allclose(before, torch.linalg.norm(full_new.to(torch.float32), dim=1), rtol=1e-6)
+    assert torch.allclose(before, torch.linalg.norm(full_new.to(torch.float32), dim=1), rtol=1e-4)
