@@ -247,19 +247,22 @@ def write_cache_entries(path: Path, entries: list[Any]) -> str:
     import os
     import tempfile
 
+    text = json.dumps(entries, ensure_ascii=False, indent=2)
     target = path
     if path.is_symlink():
         # Resolved strictly, so a symlink loop is an error on every supported Python: before 3.13 it raises
-        # RuntimeError, and from 3.13 a non-strict resolve returns the loop as a path (PR #232 review round 3). A
-        # link to a file not written yet resolves to that file.
+        # RuntimeError, and from 3.13 a non-strict resolve returns the loop as a path (PR #232 review round 3).
         try:
             target = path.resolve(strict=True)
         except FileNotFoundError:
-            target = path.resolve(strict=False)
+            # A link to a file not written yet is written through the link, as the write before this change did.
+            # Opening it follows the link, so a loop met on the way is an OSError on every version (PR #232 review
+            # round 4).
+            path.write_text(text, encoding="utf-8")
+            return "in place: the link names a file not written yet"
         except (RuntimeError, OSError) as exc:
             raise OSError(f"the cache path cannot be resolved: {exc}") from exc
     target.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(entries, ensure_ascii=False, indent=2)
     try:
         fd, tmp = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
     except PermissionError:
