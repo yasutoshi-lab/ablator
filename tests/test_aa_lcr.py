@@ -250,7 +250,7 @@ def test_two_subset_files_that_name_the_same_item_id_keep_both_items(tmp_path):
     items2 = capability.judge_items(only, BENCHMARK, record=record2)
     assert len(items2) == 1
     assert record2["same_id_in_more_than_one_subset"] == {}
-    assert record2["same_pair_written_twice"] == {"7": ["default"]}
+    assert record2["same_pair_written_twice"] == {"7": ["default", "default"]}
     assert record2["read_as"] == "no id appeared in more than one subset file"
 
 

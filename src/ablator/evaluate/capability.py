@@ -714,8 +714,10 @@ def judge_items(arm_dir: Path, benchmark: str = "aa_lcr", field: str | None = No
     """
     field = field or HARNESS_FIELDS.get(benchmark, (None, None))[0]
     out: dict[str, dict] = {}
+    # The subsets each id was read from, in the order the files were read. The list keeps both occurrences, so a
+    # pair written twice shows the original write and the one that would have overwritten it (issue #302,
+    # review round 1).
     ids_seen: dict[str, list[str]] = {}
-    repeated_in_one_file: dict[str, list[str]] = {}
     for path in judge_rows(arm_dir, benchmark, no_timestamp):
         subset = subset_name(path, benchmark)
         for line in path.read_text(encoding="utf-8").splitlines():
@@ -731,7 +733,8 @@ def judge_items(arm_dir: Path, benchmark: str = "aa_lcr", field: str | None = No
             ids_seen.setdefault(named_id, []).append(subset)
             if key in out:
                 # The same pair, twice: the file wrote this item again, so the later row is not a second item.
-                repeated_in_one_file.setdefault(named_id, []).append(subset)
+                # `ids_seen` already carries both writes.
+                pass
             summary = value.get("judge_summary") or {}
             values = value.get("value") or {}
             # A value that a status outside the usable set carries is not a score the harness aggregates, so it
@@ -759,9 +762,10 @@ def judge_items(arm_dir: Path, benchmark: str = "aa_lcr", field: str | None = No
         record["subset_named_by"] = "the file name the harness wrote the subset under"
         # The subsets the id appeared in, in the order the files were read. Two files that put the same name on
         # different items are two items, and the record names both files rather than the one that overwrote.
-        record["same_pair_written_twice"] = {k: v for k, v in sorted(repeated_in_one_file.items())}
         separated = {k: v for k, v in sorted(ids_seen.items()) if len(set(v)) > 1}
+        repeated = {k: v for k, v in sorted(ids_seen.items()) if len(v) > 1 and len(set(v)) == 1}
         record["same_id_in_more_than_one_subset"] = separated
+        record["same_pair_written_twice"] = repeated
         record["read_as"] = ("the pair separates the items the harness named with the same id, so a later file "
                              "does not overwrite an earlier item"
                              if separated else "no id appeared in more than one subset file")
