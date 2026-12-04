@@ -660,3 +660,13 @@ def test_a_cache_write_that_cannot_make_a_temporary_file_keeps_the_old_cache(tmp
     loop.symlink_to(loop)
     with pytest.raises(OSError):
         batch.write_cache_entries(loop, [])
+
+
+def test_a_symlink_to_a_cache_not_written_yet_is_written_at_its_target(tmp_path):
+    """PR #232 review round 3: a link whose target does not exist yet resolves to that target."""
+    target = tmp_path / "shared" / "cache.json"
+    target.parent.mkdir()
+    link = tmp_path / "cache.json"
+    link.symlink_to(target)
+    batch.write_cache_entries(link, [{"model": "m"}])
+    assert link.is_symlink() and batch.read_cache_entries(target)[0] == [{"model": "m"}]
