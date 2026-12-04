@@ -71,6 +71,16 @@ class AblationHook:
                              f"engine names ({', '.join(OPERATIONS)}), so the run cannot say which side of the "
                              "intervention it ran (issue #206)")
         self.operation = operation
+        # A layer the hook is asked to reach with no alpha named for it, or a scalar control asked to be renormalized,
+        # is a call the hook cannot read. Both are named here instead of surfacing as a bare KeyError or a
+        # "Dimension out of range" at attach time (issue #193).
+        missing = [layer for layer in layer_indices if layer not in alphas]
+        if missing:
+            raise ValueError(f"the hook is asked to reach layers {missing} with no alpha named for them, so the "
+                             "strength there is not one the run named (issue #193)")
+        if normalize and torch.is_tensor(direction) and direction.dim() == 0:
+            raise ValueError("a scalar control (the matched dense control) is a scale, not a direction: it cannot "
+                             "be renormalized, so it has to be injected with normalize=False (issue #193)")
         self.fused_not_read: list[dict] = []
         self.summed_modules: dict[str, str] = {}
         self._handles: list[torch.nn.modules.module.RemovableHandle] = []

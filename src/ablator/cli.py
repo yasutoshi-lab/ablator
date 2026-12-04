@@ -3039,7 +3039,7 @@ def export_as_adapter(args: argparse.Namespace, run_dir: Path, manifest: dict) -
     if record["refused"]:
         manifest_mod.append_event(run_dir, manifest, "export", status="refused", arm=arm, path=str(out),
                                   format="adapter", loaded_by_this_call=True, reason=record["reason"])
-        print(f"REFUSED: {out} already holds an adapter. The adapter path writes a clean run dir (issue #149)")
+        print(f"REFUSED: {record['reason']} (issue #149, issue #193)")
         return 1
 
     manifest_mod.append_event(run_dir, manifest, "export", status="ok", arm=arm, path=str(out), format="adapter",

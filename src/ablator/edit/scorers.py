@@ -115,10 +115,24 @@ def resolve_rule(named: dict[str, Any] | None, measures: list[dict[str, Any]], *
         return {"name": name or "(unnamed)", "not_read": True, "named_by_the_config": True,
                 "read_as_the_default": False}
     direction = str(named.get("direction") or BUILT_IN[name]["direction"])
-    then = [dict(t) for t in (named.get("then") or ([] if name == "first_token_kl" else [DEFAULT_TIE]))]
+    then = [resolve_tie(t) for t in (named.get("then") or ([] if name == "first_token_kl" else [DEFAULT_TIE]))]
     return {"name": name, "direction": direction if direction in DIRECTIONS else BUILT_IN[name]["direction"],
             "reads": BUILT_IN[name]["reads"], "then": then, "named_by_the_config": True,
             "read_as_the_default": False}
+
+
+def resolve_tie(named: Any) -> dict[str, Any]:
+    """A `then` entry read the way the rule is: its direction and field come from the registry when the config
+    left them out, and an entry the registry does not hold reads no value instead of raising (issue #193)."""
+    entry = dict(named) if isinstance(named, dict) else {"name": str(named)}
+    name = str(entry.get("name") or "")
+    if name not in BUILT_IN:
+        if entry.get("reads") and entry.get("direction") in DIRECTIONS:
+            return entry
+        return {"name": name or "(unnamed)", "not_read": True}
+    direction = str(entry.get("direction") or BUILT_IN[name]["direction"])
+    return {**entry, "name": name, "reads": entry.get("reads") or BUILT_IN[name]["reads"],
+            "direction": direction if direction in DIRECTIONS else BUILT_IN[name]["direction"]}
 
 
 def value_of(trial: dict[str, Any], reads: str) -> float | None:
@@ -144,7 +158,7 @@ def rule_key(trial: dict[str, Any], rule: dict[str, Any],
         if value is None:
             key.append((1, 0.0))
             continue
-        key.append((0, -value if entry["direction"] == "max" else value))
+        key.append((0, -value if entry.get("direction") == "max" else value))
     key.append((2, str(trial.get("trial_id"))))
     return tuple(key)
 

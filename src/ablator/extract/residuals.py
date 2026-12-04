@@ -77,4 +77,15 @@ def collect_hidden_states(
         if progress is not None:
             progress(min(start + batch_size, len(prompts)), len(prompts))
 
+    if not all_states:
+        # An empty prompt set reads no residual. It is answered as a stack with no prompts in it, the shape a
+        # non-empty set has, instead of `torch.cat([])` raising (issue #193).
+        from ..edit.weights import layer_count_from
+
+        config = model.config.get_text_config() if hasattr(model.config, "get_text_config") else model.config
+        layers, _ = layer_count_from(model.config)
+        if layers is None:
+            raise ValueError("an empty prompt set reads no residual, and the config names no layer count to shape "
+                             "the empty stack with (issue #193)")
+        return torch.empty((layers + 1, 0, int(config.hidden_size)), dtype=torch.float32)
     return torch.cat(all_states, dim=1)  # (L+1, N, hidden)

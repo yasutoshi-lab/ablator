@@ -209,6 +209,10 @@ def write_adapter(pairs: dict[str, dict[str, Any]], out: Path, base: dict, confi
     before the load, not the name it asked for (issue #70). PEFT's `lora_alpha` is written as the rank so the
     scaling comes out as one: the pair already carries the edit strength.
     """
+    if out.exists() and not out.is_dir():
+        # A path that names a file is not a dir the adapter can be written into; the call is refused with the
+        # reason instead of a NotADirectoryError traceback (issue #193).
+        return {"refused": True, "reason": f"the adapter path {out} is a file, not a directory"}
     if out.exists() and any(p.name in (CONFIG_NAME, MODEL_NAME) for p in out.iterdir()):
         return {"refused": True,
                 "reason": "the adapter dir already holds files. The adapter path writes a new directory, so it "

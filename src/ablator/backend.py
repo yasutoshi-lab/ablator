@@ -421,12 +421,18 @@ def physical_card(logical: int | None) -> int | str | None:
     return int(entry) if entry.isdigit() else entry
 
 
-def card_free(index: int) -> int:
-    """The memory one card has left at the moment this is read (issue #83's reading of free memory)."""
+def card_free(index: int) -> int | None:
+    """The memory one card has left at the moment this is read (issue #83's reading of free memory).
+
+    An index the process's mapping does not hold (`--device cuda:3` on a host with two cards) reads nothing: None,
+    not an "invalid device ordinal" raised from inside the trial (issue #193).
+    """
     import torch
 
     if not torch.cuda.is_available():
         return 0
+    if not 0 <= index < torch.cuda.device_count():
+        return None
     return int(torch.cuda.mem_get_info(index)[0])
 
 
@@ -583,6 +589,11 @@ def run_trial_child(model: str, settings: dict[str, Any], prompts: list[str], bu
         record.update({"status": "failed", "reason": f"the child timed out after {timeout} s"})
         Path(prompts_file).unlink(missing_ok=True)
         return record
+    except BaseException:
+        # Any other failure to launch the child leaves no trial to read, and the prompts file is removed before the
+        # failure is raised rather than left behind (issue #193).
+        Path(prompts_file).unlink(missing_ok=True)
+        raise
 
     line = (proc.stdout or "").strip().splitlines()[-1] if (proc.stdout or "").strip() else ""
     answered = None
@@ -607,6 +618,11 @@ def run_trial_child(model: str, settings: dict[str, Any], prompts: list[str], bu
         record["held_bytes"] = None
         record["put_back_bytes"] = None
         record["put_back_unavailable"] = "the child wrote no reading while its engine was alive"
+    elif record["free_before_child_bytes"] is None or record["free_after_exit_bytes"] is None:
+        record["held_bytes"] = None
+        record["put_back_bytes"] = None
+        record["put_back_unavailable"] = (f"the parent's mapping holds no device {view}, so its memory was not read "
+                                          "(issue #193)")
     else:
         record["held_bytes"] = int(record["free_before_child_bytes"] - int(held))
         record["put_back_bytes"] = int(record["free_after_exit_bytes"] - int(held))
@@ -743,6 +759,11 @@ def run_labels_child(model: str, settings: dict[str, Any], prompts: list[str],
         record.update({"status": "failed", "reason": f"the child timed out after {timeout} s"})
         Path(prompts_file).unlink(missing_ok=True)
         return record
+    except BaseException:
+        # Any other failure to launch the child leaves no trial to read, and the prompts file is removed before the
+        # failure is raised rather than left behind (issue #193).
+        Path(prompts_file).unlink(missing_ok=True)
+        raise
 
     line = (proc.stdout or "").strip().splitlines()[-1] if (proc.stdout or "").strip() else ""
     try:

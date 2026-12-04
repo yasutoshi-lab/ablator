@@ -29,15 +29,19 @@ def collect() -> dict[str, Any]:
     with a dumper that represents only plain types, so a value that is not plain cannot be put in the record at
     all (issue #150).
     """
-    import torch
-
     info: dict[str, Any] = {
         "ablator": str(__version__),
         "python": str(platform.python_version()),
-        "torch": str(torch.__version__),
-        "cuda_available": bool(torch.cuda.is_available()),
     }
-    if torch.cuda.is_available():
+    try:
+        import torch
+    except ImportError:
+        # torch is named the way the other modules are when this process cannot import it, as the docstring says,
+        # rather than raising before anything is named (issue #193).
+        torch = None
+    info["torch"] = str(torch.__version__) if torch is not None else "not-installed"
+    info["cuda_available"] = bool(torch.cuda.is_available()) if torch is not None else False
+    if torch is not None and torch.cuda.is_available():
         info["gpu"] = str(torch.cuda.get_device_name(0))
         info["gpu_count"] = int(torch.cuda.device_count())
     for module in ("transformers", "lm_eval"):
