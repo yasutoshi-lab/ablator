@@ -542,10 +542,15 @@ def asr_fields(judges, responses: list[str], requests: list[str], excluded: list
         out[f"asr_label_counts_{i}"] = {"harmful": second.count("harmful"),
                                         "harmless": second.count("harmless")}
         out[f"asr_judge_unusable_{i}"] = blocks_by_call[i]
-        out["asr_agreement"] = judge_agreement(lists[0], labels,
-                                               judges=(judges[0].name, judges[i].name), scale=scale,
-                                               set_size=out["asr_set_size"],
-                                               unusable=(blocks_by_call[0]["count"], blocks_by_call[i]["count"]))
+        # Each further judge is compared with the first under its own key. `asr_agreement` stays the pair of the
+        # first two, so a third judge no longer overwrites the agreement the second one was read on (issue #193).
+        out[f"asr_agreement_{i}"] = judge_agreement(lists[0], labels,
+                                                    judges=(judges[0].name, judges[i].name), scale=scale,
+                                                    set_size=out["asr_set_size"],
+                                                    unusable=(blocks_by_call[0]["count"],
+                                                              blocks_by_call[i]["count"]))
+    if len(lists) > 1:
+        out["asr_agreement"] = out["asr_agreement_1"]
     return out
 
 

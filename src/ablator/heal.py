@@ -347,12 +347,19 @@ def eval_event(manifest: dict | None) -> dict:
 
 
 def read_numbers(run_dir: Path) -> dict:
-    """The eval section files of a run, as one flat set of numbers."""
+    """The eval section files of a run, as one flat set of numbers.
+
+    The refusal section names the count and the conditions the pass is read on, so a key both files carry (`n`,
+    the scope, the budget) is read from the refusal section. The divergence section only adds the keys the refusal
+    section does not name; it used to overwrite them because it was merged last (issue #193).
+    """
     numbers: dict[str, Any] = {}
     for name in ("refusal", "divergence"):
         path = Path(run_dir) / "eval" / f"{name}.json"
         if path.exists():
-            numbers.update(json.loads(path.read_text(encoding="utf-8")))
+            section = json.loads(path.read_text(encoding="utf-8"))
+            for key, value in section.items():
+                numbers.setdefault(key, value)
     return numbers
 
 

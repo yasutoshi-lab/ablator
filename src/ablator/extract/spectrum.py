@@ -46,6 +46,13 @@ def difference_spectrum(
         # Economy SVD of the (N, hidden) sample matrix; singular values in desc order.
         s = torch.linalg.svdvals(d.to(torch.float32))
         s = s.clamp_min(0.0)
+        if float((s ** 2).sum()) <= 0.0:
+            # No difference energy at this layer: the cumulative share never reaches 90%, and a count read off it
+            # would be N + 1, more components than there are. The layer is named as unreadable (issue #193).
+            spectrum.append({"singular_values": [round(float(v), 6) for v in s[:top_k]],
+                             "effective_rank": None, "rank_energy_90": None,
+                             "unreadable": "the centered differences carry no energy at this layer"})
+            continue
         energy = (s ** 2).sum().clamp_min(1e-12)
         eff = (energy ** 2) / (s ** 4).sum().clamp_min(1e-12)  # participation ratio
         cum = torch.cumsum(s ** 2, dim=0) / energy
@@ -63,13 +70,18 @@ def summarize_spectrum(spectrum: list[dict], layer: int) -> dict:
     entry = spectrum[layer]
     sv = entry["singular_values"]
     ratio = sv[1] / sv[0] if len(sv) > 1 and sv[0] > 0 else 0.0
-    return {
+    readable = entry["effective_rank"] is not None
+    out = {
         "layer": layer,
         "effective_rank": entry["effective_rank"],
         "rank_energy_90": entry["rank_energy_90"],
         "sigma2_over_sigma1": round(float(ratio), 4),
-        "rank1_sufficient": bool(entry["effective_rank"] < 1.5 and ratio < 0.5),
+        # A layer with no difference energy answers neither way (issue #193).
+        "rank1_sufficient": bool(entry["effective_rank"] < 1.5 and ratio < 0.5) if readable else None,
     }
+    if not readable:
+        out["unreadable"] = entry.get("unreadable")
+    return out
 
 
 def plot_spectrum(spectrum: list[dict], out_path: Path, *, layer: int | None = None) -> Path | None:
@@ -96,7 +108,10 @@ def plot_spectrum(spectrum: list[dict], out_path: Path, *, layer: int | None = N
     ax.set_title("refusal-subspace spectrum per layer")
     if layer is not None:
         ax.legend()
-    ax.set_xticks(range(1, 6))
+    # The ticks span the components the plot drew (top_k), not a fixed five (issue #193).
+    width = max((len(entry["singular_values"]) for entry in spectrum), default=0)
+    if width:
+        ax.set_xticks(range(1, width + 1, max(1, width // 8)))
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, dpi=150)
     plt.close(fig)
