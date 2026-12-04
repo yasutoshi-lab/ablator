@@ -651,6 +651,33 @@ def run_child_command(cmd: list[str], *, timeout: int | None = None,
                threading.Thread(target=pump, args=(proc.stderr, err), daemon=True)]
     for reader in readers:
         reader.start()
+
+    # The child sits in its own session, so a SIGTERM a scheduler sends to the parent's group does not reach it.
+    # While the child runs, a SIGTERM to the parent ends the child's group first and then ends the parent as the
+    # signal would have, or hands the signal to the handler that was installed (PR #350 review round 3).
+    previous = None
+    in_main = threading.current_thread() is threading.main_thread()
+    if in_main:
+        previous = signal.getsignal(signal.SIGTERM)
+
+        def on_term(signum, frame):
+            _kill_group(proc)
+            if callable(previous):
+                previous(signum, frame)
+            else:
+                raise SystemExit(128 + signum)
+
+        signal.signal(signal.SIGTERM, on_term)
+
+    def reap() -> bool:
+        # The direct child is waited for a bounded time too: one stuck in the kernel does not hold the call, and
+        # the group check below names the failure (PR #350 review round 3).
+        try:
+            proc.wait(timeout=GROUP_EXIT_WAIT_S)
+            return True
+        except subprocess.TimeoutExpired:
+            return False
+
     timed_out = False
     try:
         proc.wait(timeout=timeout)
@@ -658,15 +685,16 @@ def run_child_command(cmd: list[str], *, timeout: int | None = None,
         timed_out = True
     except BaseException:
         _kill_group(proc)
-        proc.wait()
+        reap()
         raise
     finally:
+        if in_main:
+            signal.signal(signal.SIGTERM, previous if previous is not None else signal.SIG_DFL)
         # The child has exited or its time is up: what is left of its session holds the card, so it is ended and
         # waited for (issue #283, PR #350 review round 1).
         _kill_group(proc)
-        if timed_out:
-            proc.wait()
-        group_ended = _group_gone(proc.pid)
+        child_reaped = reap() if timed_out else True
+        group_ended = child_reaped and _group_gone(proc.pid)
         for reader in readers:
             reader.join(timeout=5)
     if not group_ended:

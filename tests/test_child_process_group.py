@@ -121,3 +121,33 @@ def test_the_live_members_are_read_from_proc():
     if not Path("/proc").is_dir():
         pytest.skip("the host has no /proc")
     assert backend._live_members(os.getpgrp()) >= 1
+
+
+def test_a_child_that_does_not_exit_after_the_kill_is_named(monkeypatch):
+    """The wait for the direct child is bounded, so a child stuck in the kernel stops the sequence rather than the
+    call (PR #350 review round 3)."""
+    monkeypatch.setattr(backend, "GROUP_EXIT_WAIT_S", 0.2)
+    monkeypatch.setattr(backend, "_kill_group", lambda proc: None)
+    with pytest.raises(backend.ProcessGroupNotEnded, match="timed out"):
+        backend.run_child_command([sys.executable, "-c", "import time; time.sleep(3)"], timeout=0.3)
+
+
+@pytest.mark.skipif(not hasattr(os, "killpg"), reason="the host has no process groups")
+def test_a_sigterm_to_the_parent_ends_the_childs_group(tmp_path):
+    """A scheduler that cancels the parent reaches the child's session through the parent (PR #350 review round 3)."""
+    pid_file = tmp_path / "pid"
+    parent = f"""
+import sys
+sys.path.insert(0, {str(Path(backend.__file__).resolve().parents[1])!r})
+from ablator import backend
+backend.run_child_command([sys.executable, "-c", {CHILD!r}, {str(pid_file)!r}], timeout=60)
+"""
+    proc = subprocess.Popen([sys.executable, "-c", parent])
+    end = time.monotonic() + 20
+    while not (pid_file.exists() and pid_file.read_text()) and time.monotonic() < end:
+        time.sleep(0.05)
+    grandchild = int(pid_file.read_text())
+    proc.terminate()
+    proc.wait(timeout=20)
+    assert proc.returncode != 0
+    assert _wait_gone(grandchild)
