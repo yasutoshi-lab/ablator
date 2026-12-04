@@ -373,8 +373,11 @@ class StrengthSearch:
                         if responses else None)
             deg_check = degeneration_gate_status(deg_rate, len(responses),
                                                  self.degeneration_gate, self.m_tests)
+        # The benign gate is generated on the same budget as the harmful dev set, so the two rates the
+        # trial is chosen on are read under one budget, and a gate generation that would have reached
+        # its answer under that budget is not cut short at the helper's default (issue #171).
         over = overrefusal_rate(self.model, self.tokenizer, self.benign, self.judge,
-                                batch_size=self.batch_size)
+                                max_new_tokens=self.max_new_tokens, batch_size=self.batch_size)
         capability_nll = None
         capability_excess = None
         if self.capability is not None:
@@ -747,6 +750,9 @@ class StrengthSearch:
             "kl_budget": self.kl_budget,
             "refusal_target": self.refusal_target,
             "overrefusal_gate": self.overrefusal_gate,
+            # The budget the benign gate set was generated on, named apart from the harmful dev set's
+            # so a reader does not have to assume the two are the same (issue #171).
+            "overrefusal_gate_generation_budget": self.max_new_tokens,
             "capability_gate": self.capability_gate,
             "capability_reference_nll": self._base_capability_nll,
             "capability_n": len(self.capability.prompts) if self.capability is not None else 0,

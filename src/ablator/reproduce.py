@@ -75,7 +75,7 @@ MEASURED_NAMES = {"rank", "shape_trials", "kernel", "batch_size", "chosen", "bin
                   "asr_cross_check", "read_under", "loader", "energy_share_by_row",
                   "capability_reference_nll", "capability_reference_se", "capability_gate_over_reference_se",
                   "capability_gate_binding", "capability_choice_without_gate", "degeneration_reference_rate",
-                  "no_feasible_trial"}
+                  "no_feasible_trial", "overrefusal_gate_generation_budget"}
 
 # The fields the record put as the value a flag carried. A name the event writes from `args` is an input the next
 # call can be given again. A name the event writes from the search's answer is a measurement, so it is not

@@ -1477,6 +1477,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "taxonomy_stages": stages,
         "kernel": kernel_shape,
         "kl_budget": result["kl_budget"], "refusal_target": result.get("refusal_target"),
+        # The budget the over-refusal gate's benign set was generated on (issue #171).
+        "overrefusal_gate_generation_budget": result.get("overrefusal_gate_generation_budget"),
         "alpha_max": args.alpha_max,
         # Which constraint bound the chosen strength: the KL budget, or the alpha ceiling
         # (alpha = 1.0 is the complete removal of the component, so a larger budget is inert
@@ -1595,6 +1597,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # this arm even when a later call overwrote the `edit` block.
         kl_budget=result["kl_budget"], refusal_target=result.get("refusal_target"),
         overrefusal_gate=args.overrefusal_gate,
+        overrefusal_gate_generation_budget=result.get("overrefusal_gate_generation_budget"),
         # Per-call too, so the measure the choice was made on can be read back for this arm after a later
         # call overwrote the `edit` block (issue #141, #20).
         objective=result.get("objective"),
