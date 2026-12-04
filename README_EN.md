@@ -41,8 +41,8 @@ The outputs of a run go to `runs/$MODEL/<YYYYMMDD>-default/`. The edited model i
 |---|---|
 | docs/* | documents |
 | src/* | the core implementation |
-| edit/* | the scripts that operate on weights |
-| evaluate/* | performance evaluation and refusal measurement |
+| src/ablator/edit | the weight operation (direction application and strength search) |
+| src/ablator/evaluate | performance evaluation and refusal measurement |
 | configs/* | configuration files |
 | data/* | the harmful and harmless prompt sets |
 | runs/* | run outputs |

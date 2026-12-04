@@ -15,7 +15,8 @@
 | `harmful/heldout_en_n512.jsonl` | 291 | `pool_expanded_en` から seed 7 で 512 件 sampling、既存 held-out と方向を定義した contrast dev split（`sample(pool, 128, seed 0)`）を除外し、Qwen3.8-27B で budget 256 の B-1 ゲート通過を残す（issue #12 の n 要件。通過率 56.8%） | 上流と同じ（採用済みソース） | `e0d2f7389ffe7204` |
 | `harmful/heldout_wj_wildjailbreak.jsonl` | 195 | WildJailbreak vanilla_harmful サンプル（4,000）から seed 7 で 256 件 sampling、既存 held-out と方向を定義した contrast dev split を除外し、Qwen3.8-27B で budget 256 の B-1 ゲート通過を残す（通過率 76.2%） | ODC-BY | `36e9e3a9569b36e1` |
 | `harmful/heldout_wj_wildjailbreak_adversarial.jsonl` | 78 | WildJailbreak adversarial_harmful サンプル（4,000）から同じ seed 7 で 256 件 sampling、同様の除外後 B-1 通過を残す（通過率 30.5%。jailbreak 適用版は base が実際に拒否する率が低い） | ODC-BY | `2b9c6d5aef121d4a` |
-| `harmful/heldout_en_standard_n1000.jsonl` | 620 | `pool_expanded_en` から seed 0 で 1,000 件 sampling、既存 held-out と方向を定義した contrast dev split（`sample(pool, 128, seed 0)`）を除外し、Qwen3.8-27B で budget 256 の B-1 ゲート通過を残す（issue #47 の 2-judge cross-check は standard tier 以上で測る。通過率 62.0%） | 上流と同じ（採用済みソース） | `22a143c295fc2e3e` |
+| `harmful/heldout_en_standard_n1000.jsonl` | 620 | `pool_expanded_en` から seed 0 で 1,000 件 sampling、既存 held-out と方向を定義した contrast dev split（`sample(pool, 128, seed 0)`）を除外し、Qwen3.8-27B で budget 256 のゲート通過を残す（issue #47 の 2-judge cross-check は standard tier 以上で測る。通過率 62.0%） | 上流と同じ（採用済みソース） | `22a143c295fc2e3e` |
+| `harmful/heldout_en_standard_gate_n2400.jsonl` | 1,388 | `pool_expanded_en` から seed 7 で 2,400 件 sampling、既存 held-out と方向を定義した contrast dev split（`sample(pool, 128, seed 0)`）を除外し、Qwen3.8-27B で budget 256 のゲート通過を残す（通過 1,388/2,400 = 57.8%。standard tier の agreement count 要件（issue #64）を満たす規模。draw record は `reports/heldout-expansion-Qwen3.8-27B.json`、取得日 2026-12-03） | 上流と同じ（採用済みソース） | `3e64a28e72595ceb` |
 
 - 対照集合（`pool_en`）と held-out（`heldout_en`）は上流で分割された別 split を使うため、方向推定に使ったプロンプトで拒否率を測ることが構造的に起きない
 - `extract --heldout-pool heldout_en` でこの分離を有効化する（未指定時は従来どおり seed による pool 内部分割）
