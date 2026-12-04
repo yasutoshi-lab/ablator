@@ -127,7 +127,7 @@ def test_a_child_that_does_not_exit_after_the_kill_is_named(monkeypatch):
     """The wait for the direct child is bounded, so a child stuck in the kernel stops the sequence rather than the
     call (PR #350 review round 3)."""
     monkeypatch.setattr(backend, "GROUP_EXIT_WAIT_S", 0.2)
-    monkeypatch.setattr(backend, "_kill_group", lambda proc: None)
+    monkeypatch.setattr(backend, "_kill_group", lambda proc, separate=True: None)
     with pytest.raises(backend.ProcessGroupNotEnded, match="timed out"):
         backend.run_child_command([sys.executable, "-c", "import time; time.sleep(3)"], timeout=0.3)
 
@@ -253,3 +253,29 @@ def test_the_leader_reads_the_parent_before_it_leaves():
     round 9)."""
     body = backend.SESSION_LEADER
     assert body.index("os.getppid() != parent") < body.index("sys.exit(")
+
+
+@pytest.mark.skipif(not Path("/proc").is_dir(), reason="the leader reads its group from /proc")
+def test_the_leader_ends_what_the_command_left_before_it_leaves(tmp_path):
+    """A worker the command left is ended by the leader itself, so a parent that dies before it signals the group
+    does not leave it running (PR #350 review round 10)."""
+    pid_file = tmp_path / "pid"
+    proc = subprocess.Popen([sys.executable, "-c", backend.SESSION_LEADER, str(os.getpid()),
+                             sys.executable, "-c", LEAVES, str(pid_file)], start_new_session=True)
+    assert proc.wait(timeout=30) == 0
+    assert _wait_gone(int(pid_file.read_text()))
+
+
+def test_a_command_that_exits_just_before_its_time_is_not_read_as_timed_out():
+    """The leader reads the command's exit as it happens, so it adds no polling delay to the time (PR #350 review
+    round 10)."""
+    done = backend.run_child_command([sys.executable, "-c", "import time; time.sleep(0.9)"], timeout=1.5)
+    assert done.returncode == 0
+
+
+def test_a_child_without_its_own_session_is_ended_alone(monkeypatch):
+    """A host without `waitid` starts no session, so the child itself is killed on its time (PR #350 review round
+    10)."""
+    monkeypatch.delattr(backend.os, "waitid", raising=False)
+    with pytest.raises(subprocess.TimeoutExpired):
+        backend.run_child_command([sys.executable, "-c", "import time; time.sleep(30)"], timeout=0.5)

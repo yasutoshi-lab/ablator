@@ -554,9 +554,16 @@ def read_child_record(stdout: str | None, record_file: str | Path | None) -> dic
 GROUP_EXIT_WAIT_S = 30.0
 
 
-def _kill_group(proc: subprocess.Popen) -> None:
+def _kill_group(proc: subprocess.Popen, separate: bool = True) -> None:
     """End the child's whole process group: the engine's core and its tp/pp workers are the child's children, and
-    a kill sent to the child alone leaves them holding the card (issue #283)."""
+    a kill sent to the child alone leaves them holding the card (issue #283). A child that was not given its own
+    session shares the parent's group, so it is ended alone (PR #350 review round 10)."""
+    if not separate:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        return
     if hasattr(os, "killpg"):
         try:
             os.killpg(proc.pid, signal.SIGKILL)
@@ -626,18 +633,48 @@ def _group_gone(pgid: int, seconds: float = GROUP_EXIT_WAIT_S) -> bool:
 # 8). It is the session's leader, so a signal sent to the parent's group, which no longer reaches the session, is
 # read through the parent's exit instead.
 SESSION_LEADER = """
-import os, signal, subprocess, sys, time
+import os, signal, subprocess, sys
 parent = int(sys.argv[1])
 child = subprocess.Popen(sys.argv[2:])
+
+
+def end_the_rest():
+    # Every other member of this group is ended before the leader leaves, so what the command left is not kept
+    # alive by a parent that dies before it signals the group (PR #350 review round 10).
+    me, group = os.getpid(), os.getpgrp()
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        entries = []
+    for entry in entries:
+        if not entry.isdigit() or int(entry) == me:
+            continue
+        try:
+            stat = open(f"/proc/{entry}/stat", encoding="utf-8", errors="replace").read()
+        except OSError:
+            continue
+        fields = stat[stat.rfind(")") + 2:].split()
+        if len(fields) >= 3 and fields[2] == str(group):
+            try:
+                os.kill(int(entry), signal.SIGKILL)
+            except OSError:
+                pass
+
+
 while True:
-    code = child.poll()
+    try:
+        # The command's exit is read as it happens, so the time the parent reads is the command's own (PR #350
+        # review round 10).
+        code = child.wait(timeout=0.2)
+    except subprocess.TimeoutExpired:
+        code = None
     # The parent is read before the leader leaves: a parent that died as the command exited leaves no one else to
     # end what the command left (PR #350 review round 9).
     if os.getppid() != parent:
         os.killpg(0, signal.SIGKILL)
     if code is not None:
+        end_the_rest()
         sys.exit(code if code >= 0 else 128 - code)
-    time.sleep(0.2)
 """
 
 
@@ -705,20 +742,20 @@ def run_child_command(cmd: list[str], *, timeout: float | None = None,
         # The leader has exited, or its time is up, or the call was interrupted: what is left of its session holds
         # the card, so it is ended while the leader's pid still names the group (issue #283, PR #350 review rounds
         # 1 and 8), then the leader is reaped within a bound (PR #350 review round 3) and the group waited for.
-        _kill_group(proc)
+        _kill_group(proc, separate)
         if timed_out:
             leader_exited = _wait_unreaped(proc, GROUP_EXIT_WAIT_S) if separate else True
         # With `/proc` the unreaped leader is read as the zombie it is, so the group is checked before the leader is
         # reaped. Without it a probe cannot tell the zombie leader from a live member, so the leader is reaped first
         # and the group probed after (PR #350 review round 9).
         read_by_proc = Path("/proc").is_dir()
-        group_ended = leader_exited and (_group_gone(proc.pid) if read_by_proc else True)
+        group_ended = leader_exited and (_group_gone(proc.pid) if read_by_proc and separate else True)
         if leader_exited:
             try:
                 proc.wait(timeout=GROUP_EXIT_WAIT_S)
             except subprocess.TimeoutExpired:
                 group_ended = False
-            if group_ended and not read_by_proc:
+            if group_ended and separate and not read_by_proc:
                 group_ended = _group_gone(proc.pid)
         for reader in readers:
             reader.join(timeout=5)
