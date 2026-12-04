@@ -738,6 +738,8 @@ def decision_fields(payload: dict, criterion: float | None = None,
     sampling_pp = 100.0 * two_se_floor(payload[rate_key], n)
     seed = None
     d = {"n": n,
+         # Which rate the interval was read on, so the card names the number it bounds (issue #179).
+         "rate_read": rate_key,
          "interval_95": [round(interval[0], 4), round(interval[1], 4)],
          "two_se_floor": round(sampling_pp / 100.0, 4)}
     if seed_values is not None:
@@ -801,11 +803,27 @@ def _unclosed_think_count(shape: dict) -> int | None:
     return value if value is not None else shape.get("cut_inside_think")
 
 
+# The rates a refusal section writes next to its own, read on another scope. Their count is not `judged_n`, so
+# they are never the section's rate (issue #179).
+SCOPE_VARIANT_PREFIXES = ("whole_text_", "answer_segment_")
+
+
 def _rate_key(payload: dict) -> str | None:
-    # `rate` is the key the recorded runs stored the same number under, so an interval has to be
-    # computable from a recorded payload as well as from one the shared rule wrote (issue #8).
+    """The rate the section's interval is read on, so the rate and its count come from one judged set.
+
+    `rate` is the key the recorded runs stored the same number under, so an interval has to be
+    computable from a recorded payload as well as from one the shared rule wrote (issue #8).
+
+    A section that writes `refusal_rate` names that as its rate even when it is null (nothing judged on the
+    answer segment): the whole-text rate next to it is read on another population, and reading it against
+    `judged_n` would put the numerator on one set and the denominator on another (issue #179). The scope-variant
+    rates are never the section's rate for the same reason.
+    """
+    if "refusal_rate" in payload:
+        return "refusal_rate" if isinstance(payload["refusal_rate"], float) else None
     return next((k for k, v in payload.items()
-                 if isinstance(v, float) and (k.endswith("_rate") or k.endswith("_acc") or k == "rate")), None)
+                 if isinstance(v, float) and not k.startswith(SCOPE_VARIANT_PREFIXES)
+                 and (k.endswith("_rate") or k.endswith("_acc") or k == "rate")), None)
 
 
 def load_eval_results(run_dir: Path) -> dict[str, Any]:
@@ -845,7 +863,14 @@ def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
             if isinstance(payload.get("deltas"), dict):
                 flat["deltas"] = payload["deltas"]
             if flat:
-                summary["metrics"][key] = {**flat, **decision_fields(payload, crit.get(_rate_key(payload)))}
+                d = decision_fields(payload, crit.get(_rate_key(payload)))
+                summary["metrics"][key] = {**flat, **d}
+                if not d and "refusal_rate" in payload and payload["refusal_rate"] is None:
+                    # The section's rate is null, so no interval is drawn. A rate read on another scope is not
+                    # put in its place (issue #179).
+                    summary["metrics"][key]["interval_read_as"] = (
+                        "no interval: the section's refusal rate is null on the judged set, and a rate read on "
+                        "another scope is not read against that set's count")
     return summary
 
 

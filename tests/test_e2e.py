@@ -796,3 +796,29 @@ def test_norm_modes_run(tiny_model_and_tokenizer, mode):
                        attn_modules=modules["attn"], mlp_modules=modules["mlp"], norm_mode=mode)
     assert stats["norm_mode"] == mode
     assert stats["attn"], "expected at least one edited attention module"
+
+
+def test_a_null_segment_rate_is_not_replaced_by_the_whole_text_rate(tmp_path):
+    """issue #179: with `refusal_rate: None` the section's rate is null on its judged set. The whole-text rate is
+    read on another population, so it is not bounded with `judged_n`, and the summary says no interval was drawn."""
+    import json
+
+    from ablator import manifest as manifest_mod
+    from ablator.report import _rate_key, decision_fields, summarize
+
+    payload = {"judged_n": 3, "heldout_n": 40, "refusal_rate": None, "whole_text_refusal_rate": 0.4,
+               "answer_segment_refusal_rate": None}
+    assert _rate_key(payload) is None
+    assert decision_fields(payload, 0.05) == {}
+
+    read = decision_fields({"judged_n": 40, "refusal_rate": 0.1, "whole_text_refusal_rate": 0.4})
+    assert read["rate_read"] == "refusal_rate" and read["n"] == 40
+    assert _rate_key({"whole_text_refusal_rate": 0.4, "overrefusal_rate": 0.2}) == "overrefusal_rate"
+
+    run_dir = tmp_path / "run"
+    manifest_mod.init_manifest(run_dir, model="test/base", config="t", seed=0)
+    (run_dir / "eval").mkdir()
+    (run_dir / "eval" / "refusal.json").write_text(json.dumps(payload), encoding="utf-8")
+    metrics = summarize(run_dir)["metrics"]["refusal"]
+    assert "interval_95" not in metrics
+    assert metrics["interval_read_as"].startswith("no interval")
