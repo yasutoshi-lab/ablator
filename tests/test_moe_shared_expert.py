@@ -57,8 +57,9 @@ def test_the_named_by_names_the_block_that_put_the_expert_count():
     read = find_edit_modules(_model([], config=wrapper, fused={"layers.0.mlp.experts.down_proj": (2, 4, 5)}), "all")
     assert read["fused"][0]["named"]["named_by"] == (
         "the shape the parameter carries against the expert count the key num_experts on the text block the config put")
-    # A config that put no count is named as nothing put, not as a count of zero.
-    plain = find_edit_modules(_model([], fused={"layers.0.mlp.experts.down_proj": (2, 4, 5)}), "all")
+    # A config that put no count on either block is named as nothing put, not as a count of zero.
+    plain = find_edit_modules(_model([], config=SimpleNamespace(model_type="gemma4"),
+                                     fused={"layers.0.mlp.experts.down_proj": (2, 4, 5)}), "all")
     assert plain["fused"][0]["named"]["named_by"] == (
         "the shape the parameter carries, with no expert count put by the config or its text block")
 
