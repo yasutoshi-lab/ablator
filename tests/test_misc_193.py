@@ -11,6 +11,7 @@ def test_the_shape_search_normalizes_a_basis_row_by_row():
     search = object.__new__(StrengthSearch)
     search._restore = lambda: None
     search._scorer_record = lambda trials: {}
+    search._scored_stop = {}
     search.multi_start, search.search_sampler, search.tpe_trials = False, "binary", 0
     basis = torch.tensor([[3.0, 4.0, 0.0], [0.0, 0.0, 2.0]])
     search.run_shape_search(basis, None, n_trials=0)

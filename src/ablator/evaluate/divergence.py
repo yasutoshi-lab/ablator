@@ -285,7 +285,8 @@ def per_item_nll(model, tokenizer, prompt_set: PromptSet,
 
 
 def teacher_forced_nll(model, tokenizer, prompt_set: PromptSet,
-                       continuations: list[list[int]], *, device: str | None = None) -> float:
+                       continuations: list[list[int]], *, device: str | None = None,
+                       record: dict | None = None, generated_by: Any = None) -> float:
     """Mean per-token NLL of `model` on continuations produced by another model.
 
     Token-weighted: a prompt that generated more text counts for more. This is the aggregate the

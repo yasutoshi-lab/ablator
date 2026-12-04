@@ -780,7 +780,7 @@ class StrengthSearch:
         # The scored span ends at the token the generating model's own generation config named, and the
         # fill after it is the pad the tokenizer put: the record names both sides instead of reading the
         # document EOS as the end (issue #301). The search scores the base's own continuations, so the two
-        # sides are one model here, and the record says so.
+        # sides are one model here, and the record says so. A search that never scored names nothing.
         out["scored_stop"] = self._scored_stop
         out["capability_reference_se"] = gate_se
         out["capability_gate_over_reference_se"] = (round(self.capability_gate / gate_se, 6)

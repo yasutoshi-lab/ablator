@@ -398,6 +398,9 @@ def test_the_capability_counterfactual_uses_the_choice_rule_the_run_used():
     s.capability = SimpleNamespace(prompts=[0])
     s._base_capability_nll = 0.1
     s._capability_scores = [(0.1, 4), (0.2, 6)]
+    # The record writes the boundary the scoring actually read, so the read that never
+    # ran names nothing (issue #301).
+    s._scored_stop = {}
     s.m_tests = 2
     s.harmful_dev = SimpleNamespace(prompts=[0] * 40)
     tie = lambda t: (t["rank"], t["chosen"]["kl"])
