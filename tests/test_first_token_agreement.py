@@ -69,3 +69,31 @@ def test_a_think_tag_spelled_with_several_tokens_is_not_the_first_token():
     same = run_paired_audit(Model([7, 8, 9, 1]), Model([7, 8, 9, 1]), SplitTokenizer(), PromptSet("t", ["how?"]),
                             max_new_tokens=4, batch_size=1)
     assert same.metrics["first_token_agreement"] == 1.0
+
+
+MIXED = {0: "<pad>", 1: "<eos>", 7: "<th", 11: "ink>Sure", 12: "ink>Sorry", 13: "<TH", 14: "INK>", 9: "Sure",
+         10: "Sorry", 15: "<"}
+
+
+class MixedTokenizer(Tokenizer):
+    def batch_decode(self, rows, skip_special_tokens=False):
+        return ["".join(MIXED.get(int(t), "") for t in row) for row in rows]
+
+
+def _agreement(first, second):
+    return run_paired_audit(Model(first), Model(second), MixedTokenizer(), PromptSet("t", ["how?"]),
+                            max_new_tokens=len(first), batch_size=1).metrics["first_token_agreement"]
+
+
+def test_a_token_that_completes_the_tag_and_starts_the_text_is_the_first_token():
+    """`<th` + `ink>Sure` against `<th` + `ink>Sorry` do not agree on the tag's piece (PR #338 review round 2)."""
+    assert _agreement([7, 11, 1], [7, 12, 1]) == 0.0
+    assert _agreement([7, 11, 1], [7, 11, 1]) == 1.0
+
+
+def test_a_tag_in_another_case_is_read_as_the_tag():
+    assert _agreement([13, 14, 9, 1], [13, 14, 10, 1]) == 0.0
+
+
+def test_a_row_that_ends_on_text_that_could_be_a_tag_reads_that_text():
+    assert _agreement([15, 1], [15, 1]) == 1.0

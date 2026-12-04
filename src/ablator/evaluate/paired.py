@@ -47,27 +47,36 @@ def first_written_id(tokenizer, row, skipped: set[int]) -> int | None:
     """The first token the model wrote that carries text: not a special token, not a think tag, not whitespace
     (issue #270). None when the row has none.
 
-    The row is decoded as it grows, so a think tag a tokenizer spells with several ordinary tokens is read as the
-    tag once its pieces are joined, not as text from its first piece (PR #338 review round 1). A token that starts
-    text which could still be a tag is held until the text either completes the tag or departs from it.
+    The row is decoded as it grows, so a think tag a tokenizer spells with several ordinary tokens, in any case, is
+    read as the tag once its pieces are joined, not as text from its first piece (PR #338 review rounds 1 and 2).
+    Text that could still be a tag is held until it completes the tag or departs from it; a row that ends while it
+    is held reads that text as written. The token returned is the first one whose text the response's text begins
+    with, so a token that completes a tag and starts the text (`ink>Sure`) is the first token, not the tag's.
     """
     values = [int(t) for t in (row.tolist() if hasattr(row, "tolist") else list(row))]
     kept: list[int] = []
-    candidate: int | None = None
+    read: list[str] = []
+
+    def first_of(text: str) -> int:
+        for token_id, seen in zip(kept, read):
+            if seen and text.startswith(seen):
+                return token_id
+        return kept[-1]
+
     for token_id in values:
         if token_id in skipped:
             continue
         kept.append(token_id)
         # `batch_decode` is the call the decode path makes, so the text reads here as it reads in the response.
         text = THINK_TAGS.sub("", tokenizer.batch_decode([kept], skip_special_tokens=False)[0]).lstrip()
+        read.append(text)
         if not text:
-            candidate = None
             continue
-        if candidate is None:
-            candidate = token_id
-        if any(tag.startswith(text) for tag in THINK_TAG_TEXTS):
+        if any(tag.startswith(text.lower()) for tag in THINK_TAG_TEXTS):
             continue
-        return candidate
+        return first_of(text)
+    if read and read[-1]:
+        return first_of(read[-1])
     return None
 
 
