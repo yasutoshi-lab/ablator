@@ -1392,7 +1392,9 @@ def context_check(items: dict[str, dict], max_context: int | None,
         # fitted: the harness can still generate up to the context's own limit (issue #92, issue #8).
         record["status"] = "cannot check; the run named no generation budget for the answer"
         return record
-    over = [item["item_id"] for item in items.values()
+    # The name the check reports is the name the record keyed the item under, so an item a second subset file
+    # could not be told apart from is still named apart here (issue #302).
+    over = [(item.get("key") or item["item_id"]) for item in items.values()
             if item.get("input_tokens") is not None and item["input_tokens"] + budget > max_context]
     record["context_length"] = max_context
     record["status"] = "fits" if not over else "does not fit"
