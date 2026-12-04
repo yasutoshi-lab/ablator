@@ -64,18 +64,20 @@ class Batch(dict):
 
 
 def test_an_offset_names_a_place_back_from_the_rows_end_as_the_call_produced_it():
-    assert offset_value("offset:-5") == 5
+    # The source wrote its places as negative counts from the end, so the number is read as it came.
+    assert offset_value("offset:-5") == -5
     assert offset_value("final_token") is None
-    # `offset:0` would be the row's end under a second name, and `final_token` already names that place.
-    assert offset_value("offset:0") == -1
+    assert offset_value("offset:-3x") is None
+    # `offset:0` would be the row's end read under a second name, and `final_token` already names that place.
+    assert offset_value("offset:0") == 0
     definition = position_definition("offset:-2")
     assert "2 places back from the last position the row carries" in definition
     # The definition says which side the row's end is, so a call that appended its own token cannot read the
     # offset as the text's words counted from its end.
-    assert "not the text read N words before its end" in definition
+    assert "not the text read 2 words before its end" in definition
     assert "names no position" in definition
     assert position_definition("bogus") == ('\'bogus\' is not one of the positions the run can name, '
-                                            "and not an offset back from the row's end, so the record has no "
+                                            "and not a count back from the row's end, so the record has no "
                                             "definition for it (issue #205)")
 
 
@@ -84,9 +86,10 @@ def test_the_record_writes_the_token_it_read_at_the_offset():
     prompts = ["hello there friend", "hi"]
     read = collect_position_states(RowNamingModel(layers=1, hidden=2), tokenizer, prompts,
                                    batch_size=2, device="cpu", positions=("offset:-2",))
-    # The first row carries 3 word tokens plus the token the call appended, so 2 places back from the row's end
-    # is "there"; the second row carries 2 positions, which is not more than the offset, so it names no place.
-    assert read["offset:-2"]["read_at"] == [2]
+    # The first row carries 3 word tokens plus the token the call appended: counting 2 places back from the
+    # row's end lands on "there", the second position of the text. The second row carries 2 positions, which is
+    # not more than the offset, so it names no place.
+    assert read["offset:-2"]["read_at"] == [1]
     assert read["offset:-2"]["tokens"] == ["there"]
     assert read["offset:-2"]["shorter_than_the_offset"] == [1]
     assert read["offsets_read_from"]["offset:-2"] == position_definition("offset:-2")
@@ -110,7 +113,7 @@ def test_the_named_positions_keep_their_definitions_and_gain_their_tokens():
     record = read_record(read, "final_token", len(prompts))
     assert record["definition"] == probe_module.POSITION_DEFINITIONS["final_token"]
     # Without the appended token the row's end is the text's last word, so the record names the word it read.
-    assert read["final_token"]["read_at"] == [3] and record["tokens"] == {0: "here"}
+    assert read["final_token"]["read_at"] == [2] and record["tokens"] == {0: "here"}
 
 
 def test_the_cli_reads_an_offset_position_and_refuses_the_rest():
@@ -127,7 +130,7 @@ def test_the_cli_reads_an_offset_position_and_refuses_the_rest():
 def test_the_offset_is_a_candidate_the_search_can_name():
     """Issue #140 puts layers into the search space; an offset is the same kind of candidate on the position
     side, so a position string is read as a candidate the search can pass to the collector (issue #205)."""
-    assert offset_value("offset:-5") == 5
+    assert offset_value("offset:-5") == -5
     read = {"offset:-5": {"indexes": [], "read_at": [], "tokens": [], "shorter_than_the_offset": [],
                           "states": None},
             "mapping_from": "the token ids and the attention mask the batch call produced"}

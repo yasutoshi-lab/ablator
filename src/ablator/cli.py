@@ -130,7 +130,7 @@ def _direction_position(value: str) -> str:
     if value in DIRECTION_POSITIONS:
         return value
     back = offset_value(value)
-    if back is not None and back >= 1:
+    if back is not None and back < 0:
         return value
     raise argparse.ArgumentTypeError(
         f"{value!r} is not one of the positions the collector names ({', '.join(DIRECTION_POSITIONS)}) and not "

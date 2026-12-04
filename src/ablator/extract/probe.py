@@ -54,18 +54,21 @@ OFFSET_PREFIX = "offset:"
 
 
 def offset_value(position: str) -> int | None:
-    """The count of places back an offset position names, or None when the string is not an offset (issue #205).
+    """The place an offset position names, as the run wrote it, or None when the string is not an offset
+    (issue #205).
 
-    The number has to name at least one place back: `offset:0` would be the row's end read under a second name,
-    and `final_token` already names that place. A string that is not an offset is not a position the collector
-    can read, so the run names that instead of reading an index of its own.
+    The source wrote its places as negative counts from the end, so the number is read as it came: `offset:-5`
+    names 5 places back. A string that is not an offset is not a position the collector can read, so the run
+    names that instead of reading an index of its own. A count that is not a place back is the row's end read
+    under a second name, and `final_token` already names that place.
     """
     if not position.startswith(OFFSET_PREFIX):
         return None
     body = position[len(OFFSET_PREFIX):]
-    if not body.isdigit() or int(body) < 1:
-        return -1
-    return int(body)
+    try:
+        return int(body)
+    except ValueError:
+        return None
 
 
 def position_definition(position: str) -> str:
@@ -76,14 +79,15 @@ def position_definition(position: str) -> str:
     """
     if position in POSITION_DEFINITIONS:
         return POSITION_DEFINITIONS[position]
-    back = offset_value(position)
-    if back is None or back < 1:
-        return f"{position!r} is not one of the positions the run can name, and not an offset back from the row's " \
-               "end, so the record has no definition for it (issue #205)"
+    value = offset_value(position)
+    if value is None or value >= 0:
+        return (f"{position!r} is not one of the positions the run can name, and not a count back from the row's "
+                "end, so the record has no definition for it (issue #205)")
+    back = -value
     return (f"the position {back} places back from the last position the row carries, as the batch call produced "
             "it (issue #205). Where the call appended its own token after the text, the offset counts back from "
-            "that token, so this is not the text read N words before its end; an item whose row carries fewer "
-            "positions than the offset names no position and contributes no row.")
+            "that token, so this is not the text read {back} words before its end; an item whose row carries "
+            "fewer positions than the offset names no position and contributes no row.")
 
 
 def read_record(read: dict, position: str, items_given: int, identity: list[int] | None = None) -> dict:
@@ -303,12 +307,12 @@ def collect_position_states(model, tokenizer, prompts: list[str], *, batch_size:
                         # text's last word. The record names which token the run read instead of calling it the
                         # end of the prompt.
                         final_token_after_the_text.append(item)
-                elif offset_value(position):
+                elif (value := offset_value(position)) is not None and value < 0:
                     # The place is counted back from the row's last carried position, so it is the call's row that
                     # names it, not the text (issue #205). A row that carries fewer positions than the offset
                     # names no place: reading it at the text's start would put the offset on a token the run
                     # never meant.
-                    back = offset_value(position)
+                    back = -value
                     if len(real_positions) <= back:
                         rows[position]["shorter_than_the_offset"].append(item)
                         continue
@@ -321,8 +325,10 @@ def collect_position_states(model, tokenizer, prompts: list[str], *, batch_size:
                 rows[position]["indexes"].append(item)
                 rows[position]["read_at"].append(read_at)
                 # The token at the place the run read, so the record names the token the state was built on, not
-                # only its index (issue #205).
-                rows[position]["tokens"].append(tokenizer.convert_ids_to_tokens(int(ids_row[read_at])))
+                # only its index (issue #205). A tokenizer that cannot name its tokens contributes no name, and
+                # the record keeps the index it read apart from that.
+                name_at = getattr(tokenizer, "convert_ids_to_tokens", None)
+                rows[position]["tokens"].append(name_at(int(ids_row[read_at])) if name_at else None)
                 rows[position]["states"].append(
                     torch.stack([hidden[row, read_at].to(torch.float32).cpu() for hidden in outputs.hidden_states]))
         if progress is not None:
@@ -336,7 +342,8 @@ def collect_position_states(model, tokenizer, prompts: list[str], *, batch_size:
     # An offset is a place the run named by number, so the record says what it counted back from. Without this,
     # a run that names `offset:-5` and a run that names `final_token` could look like the same position read at
     # another call.
-    offsets = {position: position_definition(position) for position in positions if offset_value(position)}
+    offsets = {position: position_definition(position) for position in positions
+               if (value := offset_value(position)) is not None and value < 0}
     if offsets:
         out["offsets_read_from"] = offsets
     out["mapping_from"] = ("the token ids and the attention mask the batch call produced for that row, read once "
