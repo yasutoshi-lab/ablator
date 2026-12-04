@@ -185,9 +185,10 @@ def build_record(args) -> dict:
             gain_key_name = resolve_edit_gain(base_dir, args.edit_gain)
             edit_gain = read_gain(base_dir, gain_key_name)
             delta = lens.removal_delta(base_t, read_basis(args.basis), args.alpha, hidden, edit_gains=edit_gain,
-                                       norm_mode=args.norm_mode)
+                                       norm_mode=args.norm_mode, name=key)
             if delta is None:
-                causes[name] = f"{key} carries no residual axis, so the edit's delta cannot be oriented on it"
+                causes[name] = (f"{key} carries no residual axis, or both its axes are the hidden size and its name "
+                                "says neither, so the edit's delta cannot be oriented on it")
         else:
             delta = lens.delta_between(base_t, other)
             if delta is None:
@@ -197,7 +198,7 @@ def build_record(args) -> dict:
 
     for name, delta in deltas.items():
         entry = lens.lens_side(name, key, layer, delta, hidden, unembedding, vocab, args.num_layers, gains=gains,
-                               k=args.top_k, artifact=str(artifacts[name]))
+                               k=args.top_k, artifact=str(artifacts[name]), already_oriented=name == "own")
         if delta is None:
             entry["status"] = lens.STATUS_UNREADABLE
             entry["reason"] = causes[name]
