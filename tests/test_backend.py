@@ -1222,3 +1222,37 @@ def test_the_utilization_is_a_fraction_of_the_card_the_card_has_free():
         "gpu_memory_utilization"] == 0.95
     two = backend.vllm_candidates(snap([(70 * GIB, 80 * GIB), (30 * GIB, 80 * GIB)]), 16 * GIB, 256, steps=(1,))[0]
     assert two["gpu_memory_utilization"] * 80 * GIB <= 30 * GIB
+
+
+def test_the_offload_is_named_per_card_and_the_ram_cap_reads_every_card():
+    """vLLM reads `cpu_offload_gb` per card, so a two-card split asks each card for its own shortfall and takes that
+    amount on both. The cards and the RAM are named by the test: two cards with 16 GiB free of 24, a 60 GiB model,
+    48 GiB of RAM (issue #253)."""
+    s = snap([(16 * GIB, 24 * GIB), (16 * GIB, 24 * GIB)], ram_gib=48)
+    plan = backend.split_plan(s, 60 * GIB)
+    assert plan["tensor_parallel_size"] * plan["pipeline_parallel_size"] == 2
+    candidate = backend.vllm_candidates(s, 60 * GIB, 256, steps=(1,))[0]
+    # The RAM the run takes is the per-card amount on both cards, and it stays under the cap.
+    taken = candidate["cpu_offload_gb"] * GIB * 2
+    assert taken <= plan["ram_cap_bytes"]
+    assert plan["offload_bytes"] == plan["offload_per_card_bytes"] * 2
+    # With RAM to spare, each card is asked for its own shortfall of the equal share, not the summed one.
+    roomy = snap([(16 * GIB, 24 * GIB), (16 * GIB, 24 * GIB)], ram_gib=200)
+    per_card = backend.vllm_candidates(roomy, 60 * GIB, 256, steps=(1,))[0]["cpu_offload_gb"]
+    share_short = 30 - (16 - 24 / 20)
+    assert abs(per_card - share_short) < 0.02 and not backend.split_plan(roomy, 60 * GIB)["offload_capped_by_ram"]
+
+
+def test_a_need_just_under_the_cap_is_not_rounded_past_it():
+    """The need is rounded up and the cap down before they are compared, so the amount passed stays under the cap.
+    The card and RAM are named by the test: the per-card need sits a hair above the cap's hundredth (PR #320
+    review round 1)."""
+    total = 24 * GIB
+    free = 16 * GIB
+    cap = free - backend.headroom_bytes(total)
+    model = cap + int(10.001 * GIB)
+    s = snap([(free, total)], ram_gib=0)
+    s["ram_available_bytes"] = backend.RAM_RESERVE + int(10.001 * GIB)
+    plan = backend.split_plan(s, model)
+    candidate = backend.vllm_candidates(s, model, 256, steps=(1,))[0]
+    assert candidate["cpu_offload_gb"] * GIB <= plan["ram_cap_bytes"]
