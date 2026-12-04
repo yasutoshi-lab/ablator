@@ -339,17 +339,22 @@ def split_plan(snapshot: dict[str, Any], model_bytes: int, ram_reserve_bytes: in
     world = max(tp * pp, 1)
     share = model_bytes / world
     per_card_needed = max(0, math.ceil(max((share - cap for cap in caps[:world]), default=share)))
-    per_card = min(per_card_needed, ram_cap // world)
+    # The amount is named in hundredths of a GiB, the unit the candidate passes. The need is rounded up and the
+    # cap down before they are compared, so the value passed never exceeds the cap (PR #320 review round 1).
+    needed_gb = math.ceil(round(per_card_needed / GIB * 100, 6)) / 100
+    cap_gb = math.floor(round((ram_cap // world) / GIB * 100, 6)) / 100
+    per_card_gb = min(needed_gb, cap_gb)
+    per_card = int(per_card_gb * GIB)
     ram_taken = world * min(per_card, math.ceil(share))
     return {"tensor_parallel_size": tp, "pipeline_parallel_size": pp,
             "cards_used": [c["index"] for c in cards if card_capacity(c) > 0],
             "cards_that_cannot_hold_the_equal_share": [c["index"] for c in cards if card_capacity(c) < model_bytes / tp],
             "capacity_bytes": int(capacity),
-            "offload_per_card_bytes": int(per_card), "offload_cards": world,
+            "offload_per_card_bytes": int(per_card), "offload_per_card_gb": per_card_gb, "offload_cards": world,
             "offload_bytes": int(ram_taken),
             "offload_rule": "per card, as vLLM reads cpu_offload_gb: the tightest card's shortfall of its equal "
                             "share, taken on every card the engine is given (issue #253)",
-            "offload_capped_by_ram": per_card_needed > per_card, "ram_cap_bytes": int(ram_cap)}
+            "offload_capped_by_ram": needed_gb > cap_gb, "ram_cap_bytes": int(ram_cap)}
 
 
 def supported_context(model: str | Path, revision: str | None = None) -> tuple[int | None, str]:
@@ -447,10 +452,8 @@ def vllm_candidates(snapshot: dict[str, Any], model_bytes: int | None, budget: i
                     "max_model_len": int(limit),
                     "gpu_memory_utilization": utilization,
                     "gpu_memory_utilization_read_on": utilization_read,
-                    # Per card, as vLLM reads it. A capped amount is rounded down so the RAM the run takes stays under
-                    # the cap, and an uncapped one up so every card can put its shortfall there (issue #253).
-                    "cpu_offload_gb": ((math.floor if plan["offload_capped_by_ram"] else math.ceil)(
-                        round(plan["offload_per_card_bytes"] / GIB * 100, 6)) / 100),
+                    # Per card, as vLLM reads it, rounded in the plan against the cap (issue #253).
+                    "cpu_offload_gb": plan["offload_per_card_gb"],
                     "weight_size": int(model_bytes), "weight_size_from": size_from})
     return out
 

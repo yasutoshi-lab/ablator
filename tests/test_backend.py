@@ -1241,3 +1241,18 @@ def test_the_offload_is_named_per_card_and_the_ram_cap_reads_every_card():
     per_card = backend.vllm_candidates(roomy, 60 * GIB, 256, steps=(1,))[0]["cpu_offload_gb"]
     share_short = 30 - (16 - 24 / 20)
     assert abs(per_card - share_short) < 0.02 and not backend.split_plan(roomy, 60 * GIB)["offload_capped_by_ram"]
+
+
+def test_a_need_just_under_the_cap_is_not_rounded_past_it():
+    """The need is rounded up and the cap down before they are compared, so the amount passed stays under the cap.
+    The card and RAM are named by the test: the per-card need sits a hair above the cap's hundredth (PR #320
+    review round 1)."""
+    total = 24 * GIB
+    free = 16 * GIB
+    cap = free - backend.headroom_bytes(total)
+    model = cap + int(10.001 * GIB)
+    s = snap([(free, total)], ram_gib=0)
+    s["ram_available_bytes"] = backend.RAM_RESERVE + int(10.001 * GIB)
+    plan = backend.split_plan(s, model)
+    candidate = backend.vllm_candidates(s, model, 256, steps=(1,))[0]
+    assert candidate["cpu_offload_gb"] * GIB <= plan["ram_cap_bytes"]
