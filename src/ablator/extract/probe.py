@@ -463,11 +463,18 @@ def probe_row(position: str, token_index: list[int], labels: list[bool], base: l
     gap = [edited_score - base_score for base_score, edited_score in zip(base, edited)]
     ci = bootstrap_ci(gap, seed, n_resamples)
     floor = mean_floor(gap, m_tests)
+    mean_gap = sum(gap) / len(gap) if gap else None
+    # The decision reads the Bonferroni-corrected floor the record names, the rule the contrasts against the
+    # control read, and not the uncorrected 95% interval: with m tests in the run, an interval at 95% decides at
+    # the uncorrected level while the record names the corrected floor beside it (issue #275).
     paired = {"method": "bootstrap_ci", "seed": seed, "n_resamples": n_resamples, "n": len(gap),
-             "mean": round(sum(gap) / len(gap), 6) if gap else None,
+             "mean": round(mean_gap, 6) if mean_gap is not None else None,
              "ci_95": [round(ci[0], 6), round(ci[1], 6)] if ci else None,
              "floor": round(floor, 6) if floor is not None else None,
-             "decidable": bool(ci and floor is not None and (ci[0] > 0 or ci[1] < 0))}
+             "m_tests": m_tests,
+             "decided_on": "the mean gap against the Bonferroni-corrected floor (m_tests named here); the 95% "
+                           "interval is the uncorrected reading, kept beside it",
+             "decidable": bool(mean_gap is not None and floor is not None and clears_floor(abs(mean_gap), floor))}
     base_vs_control = separation_contrast(base, control_base, labels, m_tests=m_tests)
     edited_vs_control = separation_contrast(edited, control_edited, labels, m_tests=m_tests)
     # An unresolved contrast is not evidence that the separation was lost, so the record keeps it undecided instead
