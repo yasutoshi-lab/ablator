@@ -53,6 +53,9 @@ UNSET = object()
 # has to be put back into the type the step reads. A numeric rank the record put as "8" would otherwise be read as
 # not a number, and the step would fall back to rank 1 while the record says it reproduced the run (issue #150, PR
 # #161 review round 6). `auto` is a request, not a number, so it stays as the record put it.
+# The names an event puts for a flag's own value, where the alias names a measurement of the same field.
+FLAG_NAMES = {("edit", "rank"): "rank_cap_requested"}
+
 NUMERIC_FIELDS = {"rank", "rank_cap", "n_contrast", "seed", "m_tests", "tpe_trials", "iterations", "shape_trials",
                   "capability_n", "max_new_tokens", "batch_search_limit", "batch_search_warmup",
                   "batch_search_sample"}
@@ -134,8 +137,14 @@ def read_field(manifest: dict[str, Any], step: str, field: str) -> tuple[Any, st
     The value is read from the step's own event, then from the block that belongs to that step. A name another
     step put is not read here, so the extraction record keeps its own rank (issue #150, PR #161 review round 5).
     """
-    key = ALIASES.get((step, field), ALIASES.get(("*", field), field))
     details = last_event(manifest, step)
+    # A name the event put for the flag itself is read before the alias that names a measurement: the edit's
+    # `--rank` is the cap the call named, and an event that put the cap is restored from it, while an event that put
+    # only the rank the search chose still names that as a measurement (issue #256, PR #323 review round 1).
+    flag_name = FLAG_NAMES.get((step, field))
+    if flag_name and flag_name in details:
+        return details[flag_name], f"the {step} event", "input"
+    key = ALIASES.get((step, field), ALIASES.get(("*", field), field))
     if key in details:
         # A name the event put is what the run read. A name the event put that is not a value a call can be given
         # again is a measurement.
