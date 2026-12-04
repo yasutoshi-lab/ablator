@@ -14,6 +14,7 @@ import torch.nn.functional as F
 from ..provenance import real_device
 from ..data import PromptSet
 from ..extract.residuals import _build_inputs
+from .paired import response_terminator
 
 
 def _model_device(model):
