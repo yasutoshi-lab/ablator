@@ -425,6 +425,11 @@ def test_full_cli_pipeline(tiny_model_and_tokenizer, tmp_path):
     sel = event["layer_selection"]
     assert sel and sel["judge_scope"] == "answer_segment" and "decidable" in sel
     assert isinstance(sel["layer"], int)
+    # The layer the selection chose is the layer the manifest names, so `edit` centers its kernel there; the flag
+    # the run did not pass is kept apart as the request (issue #245).
+    extracted = _yaml_load(run_dir / "manifest.yaml")
+    assert extracted["direction_layer"] == sel["layer"]
+    assert extracted["direction_layer_requested"] is None
     # The per-layer scores the decision was read from are in the event too, so a reader can check
     # the floor against them without opening geometry.json (issue #19).
     assert len(event["layer_scores"]) == event["layer_selection"]["m_tests"]
@@ -434,6 +439,10 @@ def test_full_cli_pipeline(tiny_model_and_tokenizer, tmp_path):
                  "--overrefusal-gate", "20", "--iterations", "2", "--multi-start", "3"]) == 0
     manifest = json.loads(json.dumps(_yaml_load(run_dir / "manifest.yaml")))
     assert "edit" in manifest and "alpha_attn" in manifest["edit"]
+    # The kernel is centered on the selected layer, not on the default position (issue #245).
+    layers = 3  # the fixture's layer count (tests/conftest.py)
+    assert manifest["edit"]["direction_layer"] == sel["layer"]
+    assert manifest["edit"]["kernel"]["position"] == sel["layer"] / (layers - 1)
     # issue #70, PR #95 review round 18: the edit names the base it loaded, so a later measurement can be read
     # against that base rather than against a provenance block that names a different model. A local fixture
     # resolves to the sentinel the record uses.

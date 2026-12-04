@@ -980,7 +980,12 @@ def cmd_extract(args: argparse.Namespace) -> int:
     manifest_mod.update(
         manifest,
         seed=args.seed,
-        direction_layer=args.layer,
+        # The layer the direction was read at: the one the selection chose when it ran, otherwise the one the run
+        # named. `edit` centers its kernel on this layer, so writing the flag alone left a selected run's kernel
+        # on the default position (issue #245). A run that named no layer and selected none keeps None, so its
+        # kernel stays on `--kernel-position`. The requested layer is kept apart.
+        direction_layer=selected_layer,
+        direction_layer_requested=args.layer,
         contrast_set={
             "harmful_pool": args.harmful_pool, "harmless_pool": args.harmless_pool,
             "heldout_pool": args.heldout_pool,
