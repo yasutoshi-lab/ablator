@@ -26,10 +26,12 @@ from ablator.evaluate.divergence import _scored_continuation, per_prompt_nll, sc
 from ablator.evaluate.paired import response_terminator
 
 
-class Encoded:
-    """The shape a tokenizer call returns, and the device move the reader asks for."""
+class Encoded(dict):
+    """The shape a tokenizer call returns: a mapping the generator unpacks, an attribute the encoder reads,
+    and the device move both ask for."""
 
     def __init__(self, ids):
+        super().__init__(input_ids=ids)
         self.input_ids = ids
 
     def to(self, device):
