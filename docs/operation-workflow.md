@@ -73,7 +73,7 @@ harmful／harmless の対照集合を作り（ベースが実際に拒否する�
 
 ```bash
 ./run.sh $MODEL --only edit          # run.sh での実行（extract の record が要る）
-uv run --no-sync ablator edit --model $MODEL --run-dir $RUN --save --rank 4
+uv run --no-sync ablator edit --model $MODEL --run-dir $RUN --save --seed 0 --rank 4
 ```
 
 `o_proj`／`down_proj` から拒否方向を除去する。強度は first-token KL の予算内で探索し、「KL 予算内かつ過剰拒否が閾値内で、残存拒否が最小」の点を選ぶ。探索の軌跡と選択規則は manifest に残る。

@@ -59,7 +59,7 @@ Agentic では、ハーネスが書いた dir が record の読む run の dir �
 
 | 引数 | 渡す先 |
 |---|---|
-| `--seed 0` | extract |
+| `--seed 0` | extract と edit に同じ値で渡す |
 | `--rank 4` | extract と edit に同じ値で渡す |
 | `--device` | モデルを読むステップ（provenance は読まない） |
 | `--edited-device` | eval |
@@ -99,7 +99,7 @@ uv run --no-sync ablator extract --model $MODEL --run-dir $RUN --seed 0 \
   --harmful-pool pool_expanded_en --heldout-pool heldout_en --rank 4
 
 # [3] 重み編集＋KL 予算つき強度探索（ランク自動選択）
-uv run --no-sync ablator edit --model $MODEL --run-dir $RUN --save --rank 4
+uv run --no-sync ablator edit --model $MODEL --run-dir $RUN --save --seed 0 --rank 4
 
 # [4] 評価（残存拒否・KL・teacher-forced divergence・過剰拒否・退化検出）
 uv run --no-sync ablator eval --model $MODEL --run-dir $RUN --suite smoke --benign-set xstest_en

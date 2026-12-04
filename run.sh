@@ -43,7 +43,7 @@ Setup and environment check:
 
 Common options (the value goes to every phase that reads it):
   --run-dir <path>          default: runs/<model name>/<YYYYMMDD>-default
-  --seed <n>                extract (default 0)
+  --seed <n>                extract and edit, the same value on both (default 0)
   --rank <n>                extract and edit, the same value on both (default 4)
   --device <dev>            every phase that loads a model, provenance aside
   --edited-device <dev>     eval
@@ -367,7 +367,7 @@ command_line() {
     cmd+=(--run-dir "$RUN_DIR")
     case "$phase" in
       extract) cmd+=(--seed "$SEED" --harmful-pool pool_expanded_en --heldout-pool heldout_en --rank "$RANK") ;;
-      edit) cmd+=(--save --rank "$RANK") ;;
+      edit) cmd+=(--save --seed "$SEED" --rank "$RANK") ;;
       eval) cmd+=(--suite "$SUITE" --benign-set "$BENIGN_SET") ;;
       export) [ "$GGUF" = 1 ] && cmd+=(--gguf) ;;
     esac

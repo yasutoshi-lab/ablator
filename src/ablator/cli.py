@@ -1366,7 +1366,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
         the run's choice would read a tie as a decision the rule did not make.
         """
         manifest_mod.append_event(run_dir, manifest, "edit", status="not applied", arm=args.arm,
-                                  rank_cap_requested=args.rank,
+                                  rank_cap_requested=args.rank, seed=args.seed,
                                   reason=result.get("choice_read_on"), **_scorer_block(result))
         print(f"NO CHOICE: {result.get('choice_read_on')} (issue #141). No edit was applied.")
         return 1
@@ -1560,6 +1560,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # rounds 1 and 2). A block that names the operation but not the arm attributes the measurement to an
         # unnamed arm.
         "op": "removal", "arm": args.arm,
+        # The seed this call drew its KL prompts, its search and its capability sample from, so a reproduce run
+        # puts back the edit's own seed and not the one extraction ran under (issue #278).
+        "seed": args.seed,
         **base_record,
         "alpha_attn": result["alpha_attn"], "alpha_mlp": result["alpha_mlp"],
         "rank": result.get("rank", 1),
@@ -1674,7 +1677,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
     # a second edit in the same run dir replaces the first one's block and its gate values
     # (issue #20). Everything needed to read the decision back is carried here.
     manifest_mod.append_event(
-        run_dir, manifest, "edit", arm=args.arm,
+        run_dir, manifest, "edit", arm=args.arm, seed=args.seed,
         # The cap the call named on the rank search, apart from the rank the search chose: a reproduce run puts the
         # cap back as an input, so `--rank 1` replays as a search at rank 1 (issue #256, PR #323 review round 1).
         rank_cap_requested=args.rank,

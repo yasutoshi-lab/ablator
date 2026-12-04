@@ -61,7 +61,7 @@ def test_run_sh_prints_the_readme_pipeline_for_the_default_call(tmp_path):
     got = commands(proc)
     assert f"ablator extract --model {MODEL} --run-dir {DEFAULT_RUN} --seed 0" in got["extract"]
     assert "--harmful-pool pool_expanded_en --heldout-pool heldout_en --rank 4" in got["extract"]
-    assert "--save --rank 4" in got["edit"]
+    assert "--save --seed 0 --rank 4" in got["edit"]
     assert "--suite smoke --benign-set xstest_en" in got["eval"]
     assert got["report"].endswith(f"ablator report --from-run {DEFAULT_RUN} --out reports")
     assert all("--no-sync" in line for line in phase_lines(proc))
