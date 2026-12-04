@@ -87,6 +87,7 @@ from .extract.probe import (
     position_definition,
     read_record,
 )
+from .extract.residuals import collect_hidden_states
 from .provenance import (
     cap_record,
     judge_identity,
