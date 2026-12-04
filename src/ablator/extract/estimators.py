@@ -226,6 +226,10 @@ DEFAULT_COVERAGE = ("the paired differences, so the whitening is read on the spr
                     "read here")
 
 
+# The methods that read per-item differences, so their two sides are read as pairs (issue #187).
+PAIRED_ESTIMATORS = ("median_of_means", "whitened_dom")
+
+
 def estimate(harmful: torch.Tensor, harmless: torch.Tensor, estimator: str, *,
              winsorize_percentile: float | None = None, ridge: float = 1e-6,
              paired_by: str = DEFAULT_PAIRING,
@@ -242,6 +246,19 @@ def estimate(harmful: torch.Tensor, harmless: torch.Tensor, estimator: str, *,
     """
     if estimator not in ESTIMATORS:
         raise ValueError(f"{estimator} is not one of {ESTIMATORS}")
+    pairing = None
+    if estimator in PAIRED_ESTIMATORS and harmful.shape[0] != harmless.shape[0]:
+        # A method read on pairs reads only the items both sides carry, so the sides are cut to the pairs before
+        # anything is decided on them: an item with no partner would otherwise move the clip's bounds and the
+        # baseline the cosine is read against, while the record says the direction was read on the pairs
+        # (issue #187, PR #228 review round 1).
+        n = min(int(harmful.shape[0]), int(harmless.shape[0]))
+        pairing = {"harmful_samples": int(harmful.shape[0]), "harmless_samples": int(harmless.shape[0]),
+                   "pairs": n, "unpaired": abs(int(harmful.shape[0]) - int(harmless.shape[0])),
+                   "read_as": "the sides were cut to the pairs before the clip, the method and the baseline"}
+        harmful, harmless = harmful[:n], harmless[:n]
+        if unclipped is not None:
+            unclipped = (unclipped[0][:n], unclipped[1][:n])
     working_h, working_l = harmful, harmless
     clip_record = None
     if winsorize_percentile is not None:
@@ -271,6 +288,7 @@ def estimate(harmful: torch.Tensor, harmless: torch.Tensor, estimator: str, *,
                            if unclipped is not None else "the same samples the method read"),
         "direction_measured_on": ("the clipped samples" if clip_record is not None and
                                   clip_record.get("rule") == "read" else "the samples as they came"),
+        "pairing": pairing,
     }, (working_h, working_l)
 
 

@@ -256,6 +256,25 @@ def test_sides_of_different_lengths_are_read_on_their_pairs():
     assert mom["pairs"] == record["samples"] and mom["unpaired"] == record["unpaired"]
 
 
+def test_a_paired_method_cuts_the_sides_before_the_clip_and_the_baseline():
+    """issue #187, PR #228 review round 1: an item with no partner moves neither the clip's bounds nor the baseline
+    the cosine is read against, so the reading through `estimate` is the reading on the pairs alone."""
+    torch.manual_seed(0)
+    harmful, harmless = torch.randn(30, 4) + 1.0, torch.randn(24, 4)
+    harmful[25:] = 100.0  # unpaired outliers that would move the harmful side's clip bound and its mean
+    for name in ("whitened_dom", "median_of_means"):
+        direction, record, working = estimators.estimate(harmful, harmless, name, winsorize_percentile=0.1)
+        alone, alone_record, _ = estimators.estimate(harmful[:24], harmless, name, winsorize_percentile=0.1)
+        assert torch.allclose(direction, alone), name
+        assert record["cosine_to_dom"] == alone_record["cosine_to_dom"], name
+        assert record["pairing"]["pairs"] == 24 and record["pairing"]["unpaired"] == 6
+        assert working[0].shape[0] == working[1].shape[0] == 24
+        assert alone_record["pairing"] is None
+    # The difference of means is not read on pairs, so its sides are read as they came.
+    _, dom_record, dom_working = estimators.estimate(harmful, harmless, "dom")
+    assert dom_record["pairing"] is None and dom_working[0].shape[0] == 30
+
+
 def test_samples_that_carry_no_spread_carry_no_direction_to_whiten_against():
     """A whitened reading on a singular covariance is not the same quantity as the baseline, so nothing is read
     there (issue #143)."""
