@@ -64,10 +64,14 @@ class Checkpoint:
             self.dir = snapshot_dir(self.path)
             self.map = weight_map(self.dir)
 
+    def _key(self, info: dict[str, Any]) -> str | None:
+        """The checkpoint key a gguf record names, read through its family's mapping (issue #277)."""
+        return delta.hf_key(info["name"], delta.family_of(self.gguf["metadata"]))
+
     def named(self) -> list[str]:
         """The checkpoint keys the file names, in the order the record reads them (issue #97)."""
         if self.gguf is not None:
-            return [delta.hf_key(info["name"]) for info in self.gguf["tensors"]]
+            return [self._key(info) for info in self.gguf["tensors"]]
         if self.map is not None:
             return sorted(self.map)
         with safe_open(self.path, framework="pt") as f:
@@ -90,7 +94,7 @@ class Checkpoint:
             tensor = self.get_raw(key)
             return DTYPE_NAMES.get(tensor.dtype) if tensor is not None else None
         for info in self.gguf["tensors"]:
-            if delta.hf_key(info["name"]) == key:
+            if self._key(info) == key:
                 return info["type"]
         return None
 
@@ -115,15 +119,18 @@ class Checkpoint:
     def _gguf_tensor(self, key: str) -> torch.Tensor | None:
         if self.gguf is not None:
             for info in self.gguf["tensors"]:
-                if delta.hf_key(info["name"]) != key:
+                if self._key(info) != key:
                     continue
                 size = delta.block_size(info["type"], info["dims"])
                 if not size or info["type"] not in delta.DEQUANTIZABLE:
                     return None
                 start = self.gguf["data_start"] + info["offset"]
                 block = self.data[start:start + size]
-                return torch.from_numpy(delta.dequantize(block, info["type"], info["dims"])).reshape(
+                tensor = torch.from_numpy(delta.dequantize(block, info["type"], info["dims"])).reshape(
                     delta.hf_shape(info["dims"]))
+                # A control goes through the same conversion as the level, so it is taken back the same way, and a
+                # tensor the run cannot take back is not read against the base (issue #277).
+                return delta.undo_conversion(tensor, info["name"], self.gguf["metadata"])[0]
             return None
         if self.map is not None:
             file = self.map.get(key)
@@ -144,7 +151,7 @@ class Checkpoint:
         if self.gguf is None:
             return None
         for info in self.gguf["tensors"]:
-            if delta.hf_key(info["name"]) == key:
+            if self._key(info) == key:
                 return info
         return None
 

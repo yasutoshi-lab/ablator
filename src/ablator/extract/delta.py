@@ -68,6 +68,23 @@ BLK_TO_CHECKPOINT = {"attn_norm.weight": "model.layers.{n}.input_layernorm.weigh
                      "ffn_up.weight": "model.layers.{n}.mlp.up_proj.weight",
                      "ffn_down.weight": "model.layers.{n}.mlp.down_proj.weight"}
 CONTROL_UNMEASURED = "unmeasured"
+# The conversion maps a few names to other modules on some families: Gemma 2 and 3 carry four norms per layer, and
+# `ffn_norm` there is the norm before the feed-forward block, not the one after attention (issue #277).
+FAMILY_BLK_TO_CHECKPOINT = {
+    family: {"ffn_norm.weight": "model.layers.{n}.pre_feedforward_layernorm.weight",
+             "post_attention_norm.weight": "model.layers.{n}.post_attention_layernorm.weight",
+             "post_ffw_norm.weight": "model.layers.{n}.post_feedforward_layernorm.weight",
+             "attn_q_norm.weight": "model.layers.{n}.self_attn.q_norm.weight",
+             "attn_k_norm.weight": "model.layers.{n}.self_attn.k_norm.weight"}
+    for family in ("gemma2", "gemma3")}
+# The families whose conversion stores every norm weight as `w + 1`: the checkpoint keeps the offset the model adds
+# at run time, and the conversion folds it into the weight (issue #277). Read from llama.cpp's conversion script,
+# not from a gguf the run has compared against.
+NORM_SHIFTED_FAMILIES = ("gemma", "gemma2", "gemma3")
+# The families whose conversion reorders the rows of `q_proj` and `k_proj` for the rotary layout llama.cpp reads
+# (issue #277). Mistral is converted under the `llama` family.
+ROPE_PERMUTED_FAMILIES = ("llama",)
+ROPE_PERMUTED_TENSORS = {"attn_q.weight": "head_count", "attn_k.weight": "head_count_kv"}
 VALUE_WIDTHS = {0: (np.uint8, 1), 1: (np.int8, 1), 2: (np.uint16, 2), 3: (np.int16, 2), 4: (np.uint32, 4),
                 5: (np.int32, 4), 6: (np.float32, 4), 7: (np.bool_, 1), 10: (np.uint64, 8), 11: (np.int64, 8),
                 12: (np.float64, 8)}
@@ -185,19 +202,67 @@ def block_size(ggtype: str, dims: list[int]) -> int:
     return elements // per_block * BLOCK_BYTES[ggtype]
 
 
-def hf_key(gguf_name: str) -> str | None:
-    """The checkpoint key a gguf name came from, or None when the mapping does not carry it (issue #97).
+def family_of(metadata: dict[str, Any] | None) -> str | None:
+    """The model family a gguf names in `general.architecture`, or None when it names none (issue #277)."""
+    value = (metadata or {}).get("general.architecture")
+    return value if isinstance(value, str) and value else None
+
+
+def hf_key(gguf_name: str, family: str | None = None) -> str | None:
+    """The checkpoint key a gguf name came from, or None when the mapping does not carry it (issue #97, #277).
 
     The conversion writes `blk.<layer>.<module>.weight`, so the layer is read out of the name. A name the mapping
-    does not carry is not read as the same tensor.
+    does not carry is not read as the same tensor. A family that maps a name to another module is read through its
+    own mapping first, so a Gemma 2 `ffn_norm` is not compared with the norm after attention (issue #277).
     """
     parts = gguf_name.split(".")
     if parts[0] == "blk":
         if len(parts) < 3 or not parts[1].isdigit():
             return None
-        template = BLK_TO_CHECKPOINT.get(".".join(parts[2:]))
+        suffix = ".".join(parts[2:])
+        template = FAMILY_BLK_TO_CHECKPOINT.get(family or "", {}).get(suffix) or BLK_TO_CHECKPOINT.get(suffix)
         return template.format(n=int(parts[1])) if template else None
     return GGML_TO_CHECKPOINT.get(gguf_name)
+
+
+def _module_of(gguf_name: str) -> str:
+    parts = gguf_name.split(".")
+    return ".".join(parts[2:]) if parts[0] == "blk" else gguf_name
+
+
+def undo_conversion(tensor: torch.Tensor, gguf_name: str, metadata: dict[str, Any] | None
+                    ) -> tuple[torch.Tensor | None, str]:
+    """The tensor with the changes the conversion made taken back out, and what was taken out (issue #277).
+
+    The conversion stores a Gemma norm weight as `w + 1` and reorders the rows of a Llama `q_proj` and `k_proj`, so
+    the difference to the checkpoint is the conversion before it is the artifact. A tensor whose conversion the run
+    cannot take back, because the file names no family or no head count, is None, and the reason is named.
+    """
+    family = family_of(metadata)
+    module = _module_of(gguf_name)
+    is_norm = module.endswith("norm.weight")
+    permuted = module in ROPE_PERMUTED_TENSORS
+    if family is None:
+        if is_norm or permuted:
+            return None, ("the file names no model family, so the run cannot say whether the conversion shifted "
+                          "this norm or reordered these rows")
+        return tensor, "the file names no model family; this tensor is one no known conversion changes"
+    if is_norm and family in NORM_SHIFTED_FAMILIES:
+        return tensor - 1, f"the {family} conversion stores the norm weight as w + 1, so 1 was taken back out"
+    if permuted and family in ROPE_PERMUTED_FAMILIES:
+        heads = (metadata or {}).get(f"{family}.attention.{ROPE_PERMUTED_TENSORS[module]}")
+        if module == "attn_k.weight" and heads is None:
+            heads = (metadata or {}).get(f"{family}.attention.head_count")
+        rows = int(tensor.shape[0]) if tensor.dim() >= 1 else 0
+        # The file writes a count as an unsigned integer the reader returns as a numpy scalar.
+        heads = int(heads) if isinstance(heads, (int, np.integer)) and not isinstance(heads, bool) else None
+        if heads is None or heads <= 0 or rows % (2 * heads):
+            return None, (f"the {family} conversion reorders these rows by head, and the file names no head count "
+                          f"that divides the {rows} rows, so the order cannot be taken back")
+        restored = tensor.reshape(heads, rows // heads // 2, 2, *tensor.shape[1:]).swapaxes(1, 2)
+        return restored.reshape(tensor.shape), (f"the {family} conversion reorders the rows of each of {heads} "
+                                                "heads for its rotary layout, so the order was taken back")
+    return tensor, f"no conversion the run knows of changes this tensor on {family}"
 
 
 def hf_shape(dims: list[int]) -> list[int]:
@@ -356,9 +421,10 @@ def gguf_rows(path: Path, base, basis: torch.Tensor | None, hidden: int, top_k: 
         with open(path, "rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
             return gguf_rows(path, base, basis, hidden, top_k, kind, mapped, basis_layout)
     gguf, raw = parse_gguf(data, path), data
+    family = family_of(gguf["metadata"])
     rows = []
     for info in gguf["tensors"]:
-        key = hf_key(info["name"])
+        key = hf_key(info["name"], family)
         row = {"tensor": info["name"], "checkpoint_key": key, "kind": kind, "row_kind": ROW_KIND[kind],
               "format": info["type"], "shape": info["dims"], "wording": WORDING}
         size = block_size(info["type"], info["dims"])
@@ -378,12 +444,21 @@ def gguf_rows(path: Path, base, basis: torch.Tensor | None, hidden: int, top_k: 
         start = gguf["data_start"] + info["offset"]
         block = raw[start:start + size]
         tensor = torch.from_numpy(dequantize(block, info["type"], info["dims"])).double().reshape(shape)
+        tensor, undone = undo_conversion(tensor, info["name"], gguf["metadata"])
+        row["conversion_undone"] = undone
+        if tensor is None:
+            row["status"] = "cannot be compared"
+            row["reason"] = f"{undone}, so the difference to the checkpoint would be the conversion, not the artifact"
+            rows.append(row)
+            continue
         base_tensor = base.get(key) if hasattr(base, "get") else None
         if base_tensor is None:
             row["status"] = "cannot be read"
             row["reason"] = f"the base the run read does not name {key}, so there is no delta"
             rows.append(row)
             continue
-        rows.append(delta_reading(info["name"], tensor, base_tensor, basis, hidden, top_k=top_k, kind=kind,
-                                  checkpoint_key=key, ggtype=info["type"], basis_layout=basis_layout))
+        reading = delta_reading(info["name"], tensor, base_tensor, basis, hidden, top_k=top_k, kind=kind,
+                                checkpoint_key=key, ggtype=info["type"], basis_layout=basis_layout)
+        reading["conversion_undone"] = undone
+        rows.append(reading)
     return rows
