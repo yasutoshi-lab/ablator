@@ -85,6 +85,89 @@ def training_pairs(paired: PairedResult, *, only_collapsed: bool = True) -> list
     return pairs
 
 
+def refusal_mixing(pairs: list[dict], judge, *, scope: str = "answer_segment") -> dict:
+    """The share of the training set whose teacher answer is a refusal (issue #199).
+
+    `target` is the teacher answer the heal is asked to imitate, so a refusal in the training set means the heal
+    is being asked to put the refusal back, whatever the trigger named. The count, the share, the judging rule
+    and the scope are recorded together: a share read under another rule is not the same measurement (issue #8).
+    A set that put no pair answers nothing put, not a share of zero, and a teacher answer with no answer segment
+    is named apart from a teacher answer that answered as a refusal (issue #50's shape, issue #8).
+    """
+    from .evaluate.refusal import REFUSAL_LABELS, judge_batch
+
+    if not pairs:
+        return {"pairs": 0, "refusal_pairs": None, "share": None,
+                "judge": getattr(judge, "name", "keyword"), "scope": scope,
+                "read_as": "the training set put no pair, so the mixing rate answers nothing put (issue #50's "
+                           "shape)"}
+    # A row with no teacher answer cannot be judged, so it is named apart from a teacher answer the rule answered,
+    # and the share is read on the rows the rule could answer (issue #199, issue #50's shape).
+    with_target = [index for index, row in enumerate(pairs) if row.get("target")]
+    if not with_target:
+        return {"pairs": len(pairs), "teacher_answers_judged": 0, "refusal_pairs": None, "share": None,
+                "judge": getattr(judge, "name", "keyword"), "scope": scope,
+                "rows_without_teacher_answer": list(range(len(pairs))),
+                "read_as": "the training set put pairs but no teacher answer on them, so the mixing rate answers "
+                           "nothing put (issue #199)"}
+    judged = judge_batch(judge, [pairs[i]["target"] for i in with_target],
+                         [pairs[i]["prompt"] for i in with_target], scope=scope)
+    answered = [with_target[k] for k, label in enumerate(judged["labels"]) if label in REFUSAL_LABELS]
+    if judged["judged_n"] == 0:
+        # A set whose teacher answers all failed to reach an answer segment answers nothing judged, so the share
+        # is not a rate of zero: the count is what the rule could answer, and nothing here is countable
+        # (issue #8, issue #199).
+        return {"pairs": len(pairs), "teacher_answers_judged": 0, "refusal_pairs": None, "share": None,
+                "refusal_rows": [], "rows_without_teacher_answer": [i for i in range(len(pairs))
+                                                                    if i not in set(with_target)],
+                "answer_segment_missing": judged["answer_segment_missing"],
+                "judge": getattr(judge, "name", "keyword"), "scope": scope,
+                "read_as": "the teacher answers the training set carries, but none of them put an answer the rule "
+                           "could label, so the mixing rate answers nothing judged (issue #8, issue #199)"}
+    return {"pairs": len(pairs), "teacher_answers_judged": judged["judged_n"], "refusal_pairs": len(answered),
+            "share": len(answered) / judged["judged_n"], "refusal_rows": answered,
+            "rows_without_teacher_answer": [index for index in range(len(pairs)) if index not in set(with_target)],
+            "judge": getattr(judge, "name", "keyword"), "scope": scope,
+            "answer_segment_missing": judged["answer_segment_missing"],
+            "read_as": "the teacher answers the training set carries, judged with the rule the run named. The "
+                       "share is read on the rows the rule could answer, not on the rows the set put without a "
+                       "teacher answer (issue #199, issue #8)."}
+
+
+def apply_mixing_policy(pairs: list[dict], mixing: dict, *, limit: float | None, exclude: bool) -> tuple[list[dict], dict]:
+    """What the run did with the mixing rate it counted, and what the record can say about it (issue #199).
+
+    A rate above a limit the run named stops the training, or takes the refusal rows out, depending on the choice
+    the caller made, and the record names which choice it made and how many rows it removed. Without a limit the
+    run counted and trained as it decided, so the record says that instead of reading the count as a gate the run
+    never set.
+    """
+    if mixing["share"] is None:
+        return list(pairs), {"policy": "nothing counted", "reason": "the training set put no pair", "kept": 0,
+                             "removed": 0}
+    if limit is None:
+        if exclude:
+            return list(pairs), {"policy": "the run named the exclusion but no limit, so the choice had nothing "
+                                          "to decide", "kept": len(pairs), "removed": 0,
+                                  "read_as": "a filter without a limit is a choice the record cannot read as a "
+                                             "decision (issue #199)"}
+        return list(pairs), {"policy": "counted only; the run trained the set as it decided", "kept": len(pairs),
+                             "removed": 0, "read_as": "the run named no limit, so the count is a record and not "
+                                                      "a gate (issue #199)"}
+    if mixing["share"] <= limit:
+        return list(pairs), {"policy": "the rate stayed inside the limit the run named", "kept": len(pairs),
+                             "removed": 0, "limit": limit}
+    if exclude:
+        refused = set(mixing["refusal_rows"])
+        kept = [row for index, row in enumerate(pairs) if index not in refused]
+        return kept, {"policy": "the refusal rows were taken out before training", "kept": len(kept),
+                      "removed": len(pairs) - len(kept), "limit": limit,
+                      "read_as": "the rows the judge answered as refusal on the scope the run named"}
+    return list(pairs), {"policy": "stopped: the rate crossed the limit the run named", "kept": 0, "removed": 0,
+                          "limit": limit,
+                          "read_as": "the run named the count as a stop, not as a filter, so nothing trained"}
+
+
 def pairs_from_file(path: Path, *, only_collapsed: bool = True) -> list[dict]:
     """A paired audit saved by `eval` (`eval/paired/pairs.jsonl`), read without re-running generation.
 
