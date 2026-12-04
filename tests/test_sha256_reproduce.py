@@ -440,7 +440,9 @@ def test_the_step_record_names_both_the_measurement_and_the_default_the_reproduc
     assert sorted(named) == ["rank", "shape_trials"]
     # The test names the defaults the parser carries, so the record can say what this call put in the measurement's
     # place instead of leaving it open.
-    assert named["rank"]["used_by_this_call"] == 1
+    # The edit's rank cap defaults to None, the stored basis, so `--rank 1` can be told from the flag left unset
+    # (issue #256).
+    assert named["rank"]["used_by_this_call"] is None
     # The parser's own default for the shape search is 0, so the reproduce run does not search a shape. The
     # record names both the value the original run read and the value this call used in its place.
     assert named["shape_trials"]["used_by_this_call"] == 0
