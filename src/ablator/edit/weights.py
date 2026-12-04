@@ -644,8 +644,25 @@ def edit_one_tensor(W: torch.Tensor, r: torch.Tensor, alpha: float, gamma: torch
     factor = None
     if norm_mode == "full":
         factor = (col_norms / _col_norms(W_new).clamp_min(1e-12)).reshape(-1)
-        W_new = W_new * factor.to(device=W_new.device, dtype=W_new.dtype).reshape(1, -1)
+        W_new = rescale_columns(W_new, factor)
     return W_new.to(W.dtype), W_base, col_norms, factor
+
+
+def rescale_columns(W: torch.Tensor, factor: torch.Tensor) -> torch.Tensor:
+    """`W * factor` over the columns, multiplied in float32 one block of columns at a time (PR #326 review round 1).
+
+    A column the projection removed entirely has a guarded factor far above float16's range; cast to the weight's
+    dtype first, it turns infinite and the zero column becomes NaN. Multiplied in at least float32, the zero column
+    stays zero, and only a block is widened at a time.
+    """
+    out = torch.empty_like(W)
+    # At least float32, and the weight's own precision when it is wider.
+    wide = torch.promote_types(W.dtype, torch.float32)
+    factor_wide = factor.to(device=W.device, dtype=wide).reshape(-1)
+    for start in range(0, W.shape[1], GAIN_BLOCK):
+        block = W[:, start:start + GAIN_BLOCK].to(wide) * factor_wide[start:start + GAIN_BLOCK]
+        out[:, start:start + GAIN_BLOCK] = block.to(W.dtype)
+    return out
 
 
 def edited_weight(W: torch.Tensor, r: torch.Tensor, alpha: float,

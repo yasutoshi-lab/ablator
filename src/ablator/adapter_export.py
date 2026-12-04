@@ -32,7 +32,7 @@ from .edit.weights import _hook_owner as hook_owner
 from .edit.weights import _layer_index as layer_index
 from .edit.weights import _held_entry as held_entry
 from .edit.weights import _plain_weights_map as plain_weights_map
-from .edit.weights import _col_norms
+from .edit.weights import _col_norms, rescale_columns
 from .edit.weights import edit_tensor, normalize_direction, resolve_gammas, safe_gain
 
 # PEFT names an adapter tensor as `<prefix>.lora_<side>.weight`. The prefix is the module the pair edits, so a
@@ -107,7 +107,9 @@ def lora_pair(W: torch.Tensor, segments: list[dict], gamma: torch.Tensor | None,
             # The rescale is per column, the input side, as the merged path rescales it (issue #258).
             factor = (_col_norms(current) / _col_norms(projected).clamp_min(1e-12)).reshape(-1)
             factors.append([round(float(v), 8) for v in factor])
-            projected = projected * factor.to(W.dtype).reshape(1, -1)
+            # Multiplied in float32, as the merged path multiplies it: a guarded factor cast to float16 is infinite
+            # (PR #326 review round 1).
+            projected = rescale_columns(projected, factor)
         current = projected
         per_row.append({"label": seg.get("label"), "rows": int(rows.shape[0]), "strength": round(alpha, 8),
                         "applied": True,

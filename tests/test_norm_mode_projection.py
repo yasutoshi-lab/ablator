@@ -62,3 +62,18 @@ def test_reproduce_stops_on_an_edit_under_the_per_row_rule():
     from ablator import reproduce
     assert reproduce.rule_this_code_cannot_read({"edit": {"norm_mode": "pre"}, "events": []}, "edit")
     assert reproduce.rule_this_code_cannot_read({"edit": {"norm_mode": "none"}, "events": []}, "edit") is None
+
+
+def test_a_column_removed_entirely_stays_finite_in_float16():
+    """The guarded factor of a removed column is above float16's range, so the rescale is multiplied in float32 and
+    the zero column stays zero instead of turning NaN (PR #326 review round 1)."""
+    from ablator.adapter_export import lora_pair
+
+    W = torch.tensor([[3.0, 1.0], [0.0, 2.0]], dtype=torch.float16)
+    r = torch.tensor([1.0, 0.0], dtype=torch.float16)
+    out = edited_weight(W, r, 1.0, None, "full")
+    assert torch.isfinite(out).all()
+    assert torch.equal(out[:, 0], torch.zeros(2, dtype=torch.float16))
+    pair = lora_pair(W, [{"rows": r, "alpha": 1.0, "label": "test"}], None, "full")
+    assert all(torch.isfinite(t).all() for t in (pair["lora_A"], pair["lora_B"]))
+    assert pair["error"] == pair["error"]  # not NaN
