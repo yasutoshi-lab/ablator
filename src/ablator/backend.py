@@ -501,13 +501,15 @@ TRIAL_SCRIPT = Path(__file__).resolve().parent / "backend_trial.py"
 # this marker. vLLM writes its own log to stdout by default, so a log line printed after the record would otherwise
 # be read as the child's answer (issue #282).
 CHILD_RECORD_MARKER = "ABLATOR_CHILD_RECORD "
+CHILD_RECORD_STATUSES = ("measured", "failed")
 
 
 def read_child_record(stdout: str | None, record_file: str | Path | None) -> dict[str, Any] | None:
     """The record a child process answered, wherever its log put it (issue #282).
 
     The file the parent named is read first. Without it, the line the marker opens is read, and then the last line
-    that reads as a JSON object, so a log line after the record does not stand in for it.
+    that reads as a JSON object carrying a child's status, so a log line after the record does not stand in for it
+    and a JSON log line is not read as one.
     """
     if record_file is not None:
         try:
@@ -530,6 +532,8 @@ def read_child_record(stdout: str | None, record_file: str | Path | None) -> dic
                 continue
             if isinstance(value, dict):
                 return value
+    # A line without the marker is read only when it carries the status a child record names, so a JSON log the
+    # engine printed before the child crashed is not read as a trial it answered (PR #349 review round 1).
     for line in reversed(lines):
         if not line.startswith("{"):
             continue
@@ -537,7 +541,7 @@ def read_child_record(stdout: str | None, record_file: str | Path | None) -> dic
             value = json.loads(line)
         except ValueError:
             continue
-        if isinstance(value, dict):
+        if isinstance(value, dict) and value.get("status") in CHILD_RECORD_STATUSES:
             return value
     return None
 

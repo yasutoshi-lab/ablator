@@ -76,3 +76,9 @@ def test_the_child_writes_the_record_file(tmp_path, monkeypatch):
                             "--budget", "8", "--record-file", str(record_file)])
     assert json.loads(record_file.read_text(encoding="utf-8"))["status"] == "measured"
     assert out.getvalue().startswith(backend.CHILD_RECORD_MARKER)
+
+
+def test_a_json_log_line_is_not_read_as_a_record():
+    """A child that crashed before its record can still have printed JSON logs (PR #349 review round 1)."""
+    stdout = '{"level": "info", "msg": "loading weights"}\nTraceback (most recent call last):\n'
+    assert backend.read_child_record(stdout, None) is None
