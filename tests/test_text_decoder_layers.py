@@ -36,12 +36,14 @@ def test_the_edit_reaches_no_vision_tower_module():
 
     model = _tiny_gemma3_vlm()
     path, layers = text_decoder_layers(model)
-    assert path == "model.language_model.layers"
+    # Transformers 4.x keeps the decoder under `language_model.model.layers`, later releases under
+    # `model.language_model.layers`; either is the text decoder (PR #327 review round 2).
+    assert path in ("model.language_model.layers", "language_model.model.layers")
     assert len(layers) == 2
     modules = find_edit_modules(model)
     names = modules["attn"] + modules["mlp"]
     assert names, "the text decoder's o_proj and down_proj are found"
-    assert all(name.startswith("model.language_model.layers.") for name in names), names
+    assert all(name.startswith(f"{path}.") for name in names), names
     assert not any("vision" in name for name in names)
     assert len(modules["attn"]) == 2 and len(modules["mlp"]) == 2
 
