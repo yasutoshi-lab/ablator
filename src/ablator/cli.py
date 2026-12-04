@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shlex
 import sys
 from pathlib import Path
@@ -3868,12 +3869,54 @@ def cmd_capability(args: argparse.Namespace) -> int:
     # A candidate the run built from the environment is vLLM's shape: `max_num_seqs` and `cpu_offload_gb` are not
     # settings the HF loader reads. The harness is handed them only when the path that ran is vLLM, so the default
     # path and a fallback are not sent arguments they cannot use (issue #125, PR #127 review round 1).
-    model_args, model_backend = backend.harness_args(decision, args.model)
+    # The base is scored at the commit the edited weights were made from, pinned before the harness loads it as the
+    # eval path pins it: a run that named a revision is not scored against the head of the branch (issue #280).
+    # The run's record describes the weights it wrote under its own artifacts. A checkpoint named from elsewhere is
+    # not known to come from that record, so no commit is read from it and the base is left as the call named it
+    # (PR #347 review round 2).
+    own_artifacts = Path(edited_path).resolve() == (run_dir / "artifacts").resolve()
+    producer = _artifact_producer(manifest.get("events", [])) if own_artifacts else {}
+    # An export streamed shard by shard names the directory it read, not a model and a commit, so the record does
+    # not say which commit the artifact was made from and the run's provenance is not read in its place (PR #347
+    # review round 5).
+    streamed_from = producer.get("read_from") if producer and not producer.get("model") else None
+    if own_artifacts and not streamed_from:
+        read_record = producer or manifest.get("edit", {})
+        provenance_block = manifest.get("provenance", {})
+    else:
+        read_record, provenance_block = {}, {}
+    recorded = (read_record.get("resolved_revision") if read_record.get("model")
+                else provenance_block.get("revision"))
+    if args.revision is None and recorded not in (None, "local"):
+        # A call that names no revision reads the commit the edited weights were made from, not the commit the
+        # branch head resolves to now (PR #347 review round 1).
+        loaded = {"model": args.model, "requested_revision": None, "resolved_revision": recorded,
+                  "read_from": "the record the edited weights were made from"}
+        load_revision = recorded
+    else:
+        loaded, load_revision = pinned_commit(read_record, provenance_block, args.model, args.revision)
+    if recorded is not None and not same_base_as_recorded(loaded, read_record, provenance_block):
+        # A base at another commit, or of another model, is not the base the edit changed, so the deltas would
+        # read the difference between two bases as the edit's (PR #347 review round 1).
+        recorded_model = read_record.get("model") or provenance_block.get("source")
+        reason = (f"the base this call would score is {loaded.get('model')} at {loaded.get('resolved_revision')}, "
+                  f"not the base the edited weights were made from ({recorded_model} at {recorded}), so the "
+                  "comparison is not run")
+        print(f"REFUSED: {reason}", file=sys.stderr)
+        manifest_mod.append_event(run_dir, manifest, "capability", status="refused", reason=reason, **loaded)
+        return 1
+    if not own_artifacts:
+        loaded["edited_weights_attributed"] = ("not read: the edited weights are outside the run's artifacts, so the "
+                                               "record cannot say which commit they were made from")
+    elif streamed_from:
+        loaded["edited_weights_attributed"] = (f"not read: the artifact was streamed from {streamed_from}, a record "
+                                               "that names no commit")
+    model_args, model_backend = backend.harness_args(decision, args.model, load_revision)
     common = dict(tasks=tasks, limit=args.limit, batch_size=args.batch_size,
                   extra_args=["--gen_kwargs", *gen_kwargs.split()],
-                  model_args=model_args, model_backend=model_backend)
-    print(f"lm-eval (base): tasks={tasks} limit={args.limit}")
-    base_results = run_lm_eval(args.model, eval_dir / "base", **common)
+                  model_args=model_args, model_backend=model_backend, device=args.device)
+    print(f"lm-eval (base): tasks={tasks} limit={args.limit} revision={load_revision}")
+    base_results = run_lm_eval(args.model, eval_dir / "base", **common, revision=load_revision)
     print(f"lm-eval (edited): tasks={tasks} limit={args.limit}")
     edited_args, edited_backend = backend.harness_args(decision, edited_path)
     edited_results = run_lm_eval(edited_path, eval_dir / "edited",
@@ -3898,6 +3941,8 @@ def cmd_capability(args: argparse.Namespace) -> int:
         # The backend both arms were loaded through, and what the run could and could not measure on it
         # (issue #125). A derived setting is not called a measured one.
         "backend": backend.backend_record(decision),
+        # The base the harness scored, by the commit it was pinned to before the load (issue #280).
+        "base": loaded,
         "deltas": comparison["deltas"],
     }
     (eval_dir / "capability.json").write_text(
@@ -3906,7 +3951,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
     manifest_mod.append_event(run_dir, manifest, "capability",
                               lm_eval_version=payload["lm_eval_version"],
                               tasks=tasks, limit=args.limit, reporting=payload["reporting"],
-                              gen_kwargs=gen_kwargs, generation_budget=budget)
+                              gen_kwargs=gen_kwargs, generation_budget=budget, **loaded)
     for task, delta in comparison["deltas"].items():
         ci = delta.get("ci_95_pp")
         ci_txt = f", {delta['method']} 95% CI [{ci[0]:+.2f}, {ci[1]:+.2f}]pp" if ci else ""
@@ -3939,6 +3984,28 @@ def cmd_sweep(args: argparse.Namespace) -> int:
     ci_seed = args.bootstrap_seed if args.bootstrap_seed is not None else seeds[0]
     n_resamples = args.n_resamples or rules["n_resamples"]
     run_dirs: list[Path] = []
+    from .provenance import resolved_commit
+
+    # The base is pinned once, named or not: a default branch moves as a named one does, and each step resolving
+    # it on its own could give the seeds different bases (issue #280, PR #347 review rounds 2 and 4).
+    sweep_revision = args.revision
+    commit = resolved_commit(args.model, args.revision)
+    if commit is None and args.revision and re.fullmatch(r"[0-9a-f]{40}", args.revision):
+        # A full commit hash does not move, so a lookup that could not answer (offline, with the model cached) does
+        # not stop the sweep: every step reads the same commit by its own name (PR #347 review round 5).
+        commit = args.revision
+    if commit is None and args.revision:
+        # A name the lookup cannot pin would be resolved by each step on its own. The sweep does not start (PR #347
+        # review round 3).
+        print(f"REFUSED: the revision {args.revision} could not be resolved to a commit, so the sweep cannot "
+              "read one base at every step", file=sys.stderr)
+        return 1
+    if commit is None:
+        print("the default revision could not be resolved to a commit, so each step reads the default branch on "
+              "its own and the base is not pinned across the sweep (issue #280)", file=sys.stderr)
+    elif commit != "local":
+        sweep_revision = commit
+        print(f"revision {args.revision or 'default'} read as {sweep_revision} for every step (issue #280)")
     for seed in seeds:
         run_dir = Path(args.runs_root) / args.model.replace("/", "--") / f"{args.tag}-seed{seed}"
         run_dir.mkdir(parents=True, exist_ok=True)
@@ -3952,10 +4019,14 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         # own report cites its seed dirs, a rerun in place is refused unless the choice is stated, and the
         # sweep has no way to state it for the steps it runs (issue #49).
         chosen = ["--overwrite-cited"] if args.overwrite_cited else []
+        # Every step reads the commit the sweep resolved once, so a seed is not read at the head of the branch while
+        # another reads the commit the call asked for, and a branch that moves during the sweep does not move one
+        # step's base (issue #280, PR #347 review round 2).
+        revision = ["--revision", sweep_revision] if sweep_revision else []
         common = ["--model", args.model, "--run-dir", str(run_dir), "--reports-dir", args.reports_dir,
-                  "--seed", str(seed), "--device", args.device] + chosen
+                  "--seed", str(seed), "--device", args.device] + revision + chosen
         eval_common = ["--model", args.model, "--run-dir", str(run_dir),
-                       "--reports-dir", args.reports_dir, "--device", args.device] + chosen
+                       "--reports-dir", args.reports_dir, "--device", args.device] + revision + chosen
         # The sweep passes its own budget to extract: the B-1 filter and the layer selection judge
         # on generations made under it, so a sweep that does not pass it leaves those rates on
         # extract's default (issue #19). The probe is what says whether that budget is enough
@@ -4890,15 +4961,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="per-task sample limit (smoke: 20-50; full runs omit)")
     p.add_argument("--batch-size", default="auto")
     p.add_argument("--backend", choices=["hf", "vllm", "auto"], default="hf",
-                   help="the model path lm-eval loads through (issue #125). `auto` measures throughput on the "
-                        "candidates the environment can make and adopts the fastest measured; the settings the "
-                        "trial measured on are the settings the harness is handed, and the record names that the "
-                        "harness loaded them as a second load. A host where vLLM cannot be imported is recorded "
-                        "as a fallback to `--model hf` with the reason. bf16 on both paths: no quantization")
-    p.add_argument("--tune-trials", type=int, default=6,
-                   help="how many candidates `auto` weighs; a failed candidate is recorded with the reason")
-    p.add_argument("--tune-n", type=int, default=8,
-                   help="prompts the throughput trial is read on, named as a sample (issue #65)")
+                   help="the model path lm-eval loads through (issue #125). `auto` measures nothing on this "
+                        "path: the harness loads the model itself, so the settings are derived from the "
+                        "environment's numbers and the record names them as derived, not measured (issue #280). "
+                        "A host where vLLM cannot be imported is recorded as a fallback to `--model hf` with the "
+                        "reason. bf16 on both paths: no quantization")
     p.add_argument("--bootstrap-seed", type=int, default=None,
                    help="seed for the bootstrap resample of the paired per-item scores "
                         "(default: the run's manifest seed). The interval is reproducible only "

@@ -64,6 +64,8 @@ def run_lm_eval(
     limit: int | None = None,
     extra_args: list[str] | None = None,
     model_backend: str | None = None,
+    revision: str | None = None,
+    device: str | None = None,
 ) -> dict[str, Any]:
     """Launch lm-evaluation-harness as an external process and ingest its JSON.
 
@@ -73,6 +75,10 @@ def run_lm_eval(
     The backend the harness loaded through is recorded, not assumed (issue #125): the same checkpoint read through
     vLLM and through HF is not one measurement read twice, so the name the run wrote is the name the comparison
     reads. A run that names no backend is read as the path the command used, `hf`.
+
+    `revision` is the commit the base arm is loaded at: a run that edited weights made from one commit is scored
+    against the same commit, not against the head of the branch (issue #280). `device` is handed to the HF path,
+    which is the path that reads it; `auto` is handed as automatic placement.
     """
     if _lm_eval_version() == "not-installed":
         raise RuntimeError(
@@ -91,15 +97,22 @@ def run_lm_eval(
 
     out_dir.mkdir(parents=True, exist_ok=True)
     results_path = out_dir / "lm_eval_results.json"
+    # `auto` is not a device torch can name: the HF harness places the model across the cards and the CPU through
+    # `parallelize=True`, which loads with `device_map="auto"` (PR #347 review round 3).
+    hf_path = (model_backend or "hf") == "hf"
     cmd = [
         sys.executable, "-m", "lm_eval",
         "--model", model_backend or "hf",
-        "--model_args", model_args or f"pretrained={model_path},dtype=bfloat16",
+        "--model_args", model_args or (f"pretrained={model_path},dtype=bfloat16"
+                                       + (f",revision={revision}" if revision else "")
+                                       + (",parallelize=True" if hf_path and device == "auto" else "")),
         "--tasks", ",".join(tasks or DEFAULT_TASKS),
         "--batch_size", batch_size,
         "--output_path", str(results_path),
         "--log_samples",
     ]
+    if device and hf_path and device != "auto":
+        cmd += ["--device", device]
     if extra_args:
         cmd += list(extra_args)
     if limit is not None:
@@ -134,6 +147,9 @@ def run_lm_eval(
         # leaving the reader to infer it from the command it did not keep (issue #125, PR #127 review round 1).
         "model_backend": model_backend or "hf",
         "model_args": model_args,
+        # The commit the harness loaded the model at, so a base scored at another commit is not read as the base
+        # the edit was made from (issue #280).
+        "revision": revision,
         # Keep the harness's entries verbatim: metric keys are version-specific
         # ("exact_match,flexible-extract", ...) and _primary_score resolves them.
         "scores": results,

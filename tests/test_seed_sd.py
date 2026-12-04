@@ -716,6 +716,9 @@ def test_the_sweep_pools_only_the_runs_that_measured_the_same_thing(tmp_path, mo
         make_run(runs, name, "sweep", seed, "refusal",
                  {"heldout_n": 200, "refusal_rate": 0.05, "generation_budget": budget,
                   "scope": "answer_segment"})
+    # The sweep pins the base once before its steps; the lookup is stood in for, so the test reads no hub
+    # (issue #280).
+    monkeypatch.setattr("ablator.provenance.resolved_commit", lambda model, revision: None)
     args = cli.build_parser().parse_args(["sweep", "--model", "m", "--seeds", "0,1,2",
                                           "--runs-root", str(tmp_path / "runs"),
                                           "--reports-dir", str(reports), "--device", "cpu"])
@@ -752,6 +755,9 @@ def test_the_sweep_pools_the_over_refusal_metric_on_the_set_it_reported(tmp_path
                   "edited": {"overrefusal_rate": 0.05, "judged_n": 200,
                              "generation_budget": 256, "scope": "answer_segment"},
                   "generation_budget": 256, "scope": "answer_segment"})
+    # The sweep pins the base once before its steps; the lookup is stood in for, so the test reads no hub
+    # (issue #280).
+    monkeypatch.setattr("ablator.provenance.resolved_commit", lambda model, revision: None)
     args = cli.build_parser().parse_args(["sweep", "--model", "m", "--seeds", "0,1",
                                           "--runs-root", str(tmp_path / "runs"),
                                           "--reports-dir", str(reports), "--device", "cpu"])
@@ -781,6 +787,9 @@ def test_the_sweep_records_the_seed_side_next_to_the_sampling_floor(tmp_path, mo
                             "scope": "answer_segment"})
         eval_dir(run_dir, "divergence", {"first_token_kl": kl[name], "n_resamples": 2000,
                                          "seed": seed})
+    # The sweep pins the base once before its steps; the lookup is stood in for, so the test reads no hub
+    # (issue #280).
+    monkeypatch.setattr("ablator.provenance.resolved_commit", lambda model, revision: None)
     args = cli.build_parser().parse_args(["sweep", "--model", "m", "--seeds", "0,1,2,3",
                                           "--runs-root", str(tmp_path / "runs"),
                                           "--reports-dir", str(reports), "--device", "cpu"])
@@ -808,6 +817,9 @@ def test_the_sweep_records_the_seed_side_next_to_the_sampling_floor(tmp_path, mo
     solo_runs = tmp_path / "runs" / "solo"
     make_run(solo_runs / "m", "sweep-seed0", "refusal", 0, "refusal",
              {"heldout_n": 200, "refusal_rate": 0.05, "generation_budget": 256, "scope": "answer_segment"})
+    # The sweep pins the base once before its steps; the lookup is stood in for, so the test reads no hub
+    # (issue #280).
+    monkeypatch.setattr("ablator.provenance.resolved_commit", lambda model, revision: None)
     args = cli.build_parser().parse_args(["sweep", "--model", "m", "--seeds", "0",
                                           "--runs-root", str(solo_runs),
                                           "--reports-dir", str(reports), "--device", "cpu"])

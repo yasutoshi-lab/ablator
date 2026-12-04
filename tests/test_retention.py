@@ -1144,7 +1144,7 @@ def test_the_cli_report_names_a_cited_record_it_cannot_read_back(tmp_path):
     assert check_readback(run, tmp_path / "empty") is None
 
 
-def test_a_sweep_stops_at_a_step_the_guard_refuses(tmp_path, capsys):
+def test_a_sweep_stops_at_a_step_the_guard_refuses(tmp_path, capsys, monkeypatch):
     """A refused step did not run, so what is still in the seed's run dir is what an earlier call wrote.
     Aggregating it would publish stale measurements under this sweep's parameters."""
     from ablator.cli import main
@@ -1156,6 +1156,9 @@ def test_a_sweep_stops_at_a_step_the_guard_refuses(tmp_path, capsys):
     build_run(tmp_path / "runs" / "m" / "sweep-seed1", {"manifest.yaml": "events: []\n",
                                                          "eval/refusal.json": '{"refusal_rate": 0.5}\n'})
     (reports / "sweep.md").write_text("記録: `runs/m/sweep-seed0`\n", encoding="utf-8")
+    # The sweep pins the base once before its steps; the lookup is stood in for, so the test reads no hub
+    # (issue #280).
+    monkeypatch.setattr("ablator.provenance.resolved_commit", lambda model, revision: None)
     assert main(["sweep", "--model", "m", "--seeds", "0,1", "--runs-root", str(tmp_path / "runs"),
                  "--reports-dir", str(reports), "--device", "cpu"]) == 1
     out = capsys.readouterr()
@@ -1212,6 +1215,9 @@ def test_the_sweep_carries_the_cited_overwrite_to_the_steps_it_runs(tmp_path, mo
     build_run(tmp_path / "runs" / "m" / "sweep-seed1", {"manifest.yaml": "seed: 1\nevents: []\n"})
     (reports / "sweep.md").write_text("記録: `runs/m/sweep-seed0`\n", encoding="utf-8")
 
+    # The sweep pins the base once before its steps; the lookup is stood in for, so the test reads no hub
+    # (issue #280).
+    monkeypatch.setattr("ablator.provenance.resolved_commit", lambda model, revision: None)
     args = cli.build_parser().parse_args(["sweep", "--model", "m", "--seeds", "0,1",
                                           "--runs-root", str(tmp_path / "runs"),
                                           "--reports-dir", str(reports), "--device", "cpu",
