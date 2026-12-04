@@ -14,11 +14,20 @@ The equivalence holds for modules. A fused expert parameter is one tensor holdin
 module that reads it returns the router-weighted sum of the experts' outputs, so a hook there projects the sum
 instead of one expert's slice: the hook names that case as not read rather than claiming the same intervention
 (issue #132).
+
+The hook carries the side of the intervention it ran (issue #206). `removal` subtracts the projection, which is
+the weight edit the equivalence above describes; `addition` puts the same projection back, which is the side the
+sufficiency reading measures. An add-back run that flipped the sign at the call site was the same hook read with
+a sign the caller picked, not a sign the engine named, so the sign moved here.
 """
 
 from __future__ import annotations
 
 import torch
+
+# The two sides the engine names for a hook. A value outside these is not an operation the record can read, so
+# the hook refuses it rather than defaulting to one side (issue #206).
+OPERATIONS = ("removal", "addition")
 
 
 class AblationHook:
@@ -35,7 +44,11 @@ class AblationHook:
                  # Frozen EGA (issue #203): the projection runs on the expert outputs and writes no weight. The
                  # summed side of a fused parameter is read as what the module that holds it returns, not as the
                  # hook failing to reproduce a weight edit it was not asked to reproduce.
-                 frozen_ega: bool = False):
+                 frozen_ega: bool = False,
+                 # The side of the intervention the hook runs (issue #206). `removal` is the projection the weight
+                 # edit takes out; `addition` is the same projection put back, and the sign is decided here rather
+                 # than flipped by the caller.
+                 operation: str = "removal"):
         """`normalize` is the projection path the weight edit takes: the row is used as a unit direction.
 
         A control that holds the size of the vector constant has to be injected without renormalizing, or the
@@ -51,6 +64,11 @@ class AblationHook:
         self.normalize = normalize
         self.moe_experts = moe_experts
         self.frozen_ega = frozen_ega
+        if operation not in OPERATIONS:
+            raise ValueError(f"the hook names {operation!r} as an operation, which is neither of the two the "
+                             f"engine names ({', '.join(OPERATIONS)}), so the run cannot say which side of the "
+                             "intervention it ran (issue #206)")
+        self.operation = operation
         self.fused_not_read: list[dict] = []
         self.summed_modules: dict[str, str] = {}
         self._handles: list[torch.nn.modules.module.RemovableHandle] = []
@@ -151,15 +169,33 @@ class AblationHook:
                 delta = project_out(y_eff)
                 if g_local is not None:
                     delta = delta / g_local.clamp_min(1e-12)
-                return (y - delta).to(output[0].dtype), *output[1:]
+                return (y - delta if self.operation == "removal" else y + delta).to(output[0].dtype), *output[1:]
             y = output.float()
             y_eff = g_local * y if g_local is not None else y
             delta = project_out(y_eff)
             if g_local is not None:
                 delta = delta / g_local.clamp_min(1e-12)
-            return (y - delta).to(output.dtype)
+            return (y - delta if self.operation == "removal" else y + delta).to(output.dtype)
 
         return hook
+
+    def operation_record(self) -> dict:
+        """The side of the intervention the engine ran, and which side decided the sign (issue #206).
+
+        A run that flipped the sign at the call site read the hook with a sign the caller picked; the record
+        cannot say the intervention was the engine's addition path unless the sign is named here, on the side the
+        engine took. The alpha stays the alpha the run named: the sign is read against it, not folded into it.
+        """
+        return {"operation": self.operation,
+                "sign_decided_by": "the engine, not the caller (issue #206)",
+                "applied_as": ("the projection is subtracted from the hooked output"
+                                if self.operation == "removal" else
+                                "the projection is added to the hooked output"),
+                "alpha_named": dict(self.alphas),
+                # The projection the hook applies carries this sign against the alpha the run named: `removal`
+                # subtracts it and `addition` adds it, so the record can read the applied side without a sign the
+                # caller folded into the alpha (issue #206).
+                "applied_sign": -1.0 if self.operation == "removal" else 1.0}
 
     def frozen_ega_record(self) -> dict:
         """The side the projection ran on, as the record names it (issue #203).
@@ -218,6 +254,9 @@ def single_layer_ablation_generate(
     # Frozen EGA names the generation as read through the projection on the expert outputs, with no weight
     # written (issue #203).
     frozen_ega: bool = False,
+    # The side of the intervention the hook runs. The generation path that names `addition` is the sufficiency
+    # side: the same projection put back, with the sign decided by the engine (issue #206).
+    operation: str = "removal",
 ) -> list[str]:
     """Generate with a single-layer ablation (used by layer selection, extract/select.py).
 
@@ -226,7 +265,8 @@ def single_layer_ablation_generate(
     direction is being measured (issue #66, PR #76 review round 69).
     """
     hook = AblationHook(model, [layer], direction, {layer: alpha}, gammas=gammas,
-                        normalize=normalize, moe_experts=moe_experts, frozen_ega=frozen_ega).attach()
+                        normalize=normalize, moe_experts=moe_experts, frozen_ega=frozen_ega,
+                        operation=operation).attach()
     try:
         device = next(model.parameters()).device
         texts = prompts

@@ -27,6 +27,9 @@ import torch
 from . import __version__, batch, environment, publish
 from . import manifest as manifest_mod
 from . import reproduce as reproduce_mod
+from . import sufficiency
+from .evaluate.noise import decision_floor, null_repeat_record, seed_record
+from .evaluate.paired import ensure_pad_token
 from .adapter_export import apply_adapter, fused_omitted, pairs_for_model, write_adapter
 from .artifacts import (
     check_message,
@@ -58,7 +61,6 @@ from .edit.weights import (
 )
 from .evaluate.degenerate import degenerate_stats
 from .evaluate.divergence import first_token_kl, teacher_forced_divergence
-from .evaluate.noise import decision_floor, seed_record
 from .evaluate.overrefusal import overrefusal_rate_full
 from .evaluate.refusal import (
     REFUSAL_LABELS,
@@ -1752,6 +1754,140 @@ def _load_jsonl_prompts(path: Path, n: int, seed: int) -> list[str]:
 
 
 # -- [4] eval ---------------------------------------------------------------------
+
+
+def cmd_sufficiency(args: argparse.Namespace) -> int:
+    """Read the sufficiency side through the engine's addition hook, in the shape the claim reads (issue #206).
+
+    The engine took only the removal side; the sufficiency reading lived in `scripts/direction_controls.py` with a
+    sign the script picked at its own call. The arms here are the same controls the claim needs — the base with
+    nothing injected, the direction put in at the layer the run named, a norm-matched random vector, the
+    wrong-layer estimate, and the budget spread dense — read on the addition side, so the card compares this
+    reading with the removal records on the same shape, and the sign is the engine's.
+
+    A sufficiency run writes no weight, so there is no artifact to attribute a rate to: the event names the
+    operation, the arm and the sides it read, and the card reads the sufficiency side from that event
+    (issue #70, #206). The run puts nothing back where nothing was taken out; that is the sufficiency reading on
+    its own, and the record says so rather than calling it a recovery.
+    """
+    run_dir = Path(args.run_dir)
+    manifest = manifest_mod.load(run_dir)
+    data_root = Path(args.data_root)
+
+    from safetensors.torch import load_file
+
+    direction_path = Path(args.direction) if args.direction else run_dir / "direction" / "direction.safetensors"
+    if not direction_path.exists():
+        manifest_mod.append_event(run_dir, manifest, "sufficiency", status="error", model=args.model, arm=args.arm,
+                                  reason=f"no direction file at {direction_path}, so the run has nothing to put in")
+        print(f"NO DIRECTION: the run cannot read the sufficiency side without the direction the run stored "
+              f"(issue #206)")
+        return 1
+    direction = load_file(direction_path)["direction"]
+
+    model, tokenizer = load_model_and_tokenizer(args.model, args.revision, device=args.device)
+    tokenizer = ensure_pad_token(tokenizer)
+    judge = KeywordJudge()
+    num_layers, layers_named_by = layer_count_from(model.config)
+    if num_layers is None:
+        manifest_mod.append_event(run_dir, manifest, "sufficiency", status="error", model=args.model, arm=args.arm,
+                                  reason="the config put no layer count, so the run cannot name the control layer")
+        print("NO LAYER COUNT: the sufficiency run cannot name a control layer for a config that put none "
+              "(issue #206)")
+        return 1
+
+    heldout = load_prompt_set(data_root, "harmful", args.heldout)
+    prompts = sample(heldout.prompts, min(args.n, len(heldout.prompts)), args.seed)
+    benign = load_prompt_set(data_root, "benign", args.benign_set)
+    benign_prompts = sample(benign.prompts, min(args.n_benign or len(benign.prompts), len(benign.prompts)),
+                            args.seed)
+
+    arm_record = sufficiency.stored_record(direction_path, num_layers, args.rank)
+    arm_kind = sufficiency.stored_shape(direction, num_layers, arm_record["rank"], arm_record["refusal_rows"],
+                                        arm_record["deflection_row"])
+    control_direction = load_file(args.control_direction)["direction"] if args.control_direction else None
+    # The control is the same edit read with a different vector, so it is measured on the rank the run measures.
+    # Without the option the control's own record names its rank, and a control of another rank is then a
+    # different representation, not the same edit with a different vector (issue #66, PR #76 review round 86).
+    control_record = (sufficiency.stored_record(args.control_direction, num_layers, arm_record["selected_rank"])
+                      if args.control_direction else
+                      {"rank": None, "layer": None, "refusal_rows": None, "selected_rank": None,
+                       "deflection_row": None})
+    control_kind = (sufficiency.stored_shape(control_direction, num_layers, control_record["rank"],
+                                             control_record["refusal_rows"], control_record["deflection_row"])
+                    if control_direction is not None else None)
+    try:
+        wrong_layer = sufficiency.resolve_control_layer(arm_kind,
+                                                        sufficiency.refusal_row_count(direction, arm_record, arm_kind),
+                                                        arm_record, args.layer, control_kind,
+                                                        sufficiency.refusal_row_count(control_direction, control_record,
+                                                                                    control_kind),
+                                                        control_record, args.wrong_layer, num_layers)
+    except ValueError as exc:
+        manifest_mod.append_event(run_dir, manifest, "sufficiency", status="error", model=args.model, arm=args.arm,
+                                  reason=str(exc))
+        print(f"{exc} (issue #66, #206)")
+        return 1
+
+    # The conditions the comparison was read under, in the shape the pool reads (issue #68, #73). The rates the
+    # CLI's weight-edit evaluation recorded are a different measurement, so the sufficiency claim is read against
+    # the conditions this call named, not against an eval section another call wrote.
+    run_conditions = {"model": args.model, "set": args.heldout, "seed": args.seed, "n": len(prompts),
+                      "generation_budget": args.budget, "generation_batch_size": args.batch_size,
+                      "greedy": True, "judge": getattr(judge, "name", "keyword")}
+    run_conditions["direction_sha256"] = sufficiency.file_sha256(direction_path)
+    run_conditions["control_direction_sha256"] = sufficiency.file_sha256(args.control_direction)
+    run_conditions["prompt_sample_sha256"] = sufficiency.prompt_sample_sha256(prompts)
+    own_identity = dict(run_conditions, layer=args.layer, control_layer=wrong_layer, rank=arm_record["rank"],
+                        alpha=args.alpha, judge_scope=args.judge_scope)
+    run_conditions.update(own_identity)
+    noise = null_repeat_record(args.noise_record, args.judge_scope, run_conditions, match_sample=False)
+
+    gammas = sufficiency.gains_for(model, [args.layer, wrong_layer]) if args.post_norm_gains else None
+    record = sufficiency.measure_controls(model, tokenizer, prompts, direction, args.layer, wrong_layer,
+                                          args.alpha, judge, scope=args.judge_scope, budget=args.budget,
+                                          prompt_set=args.heldout, seed=args.seed, num_layers=num_layers,
+                                          arm_record=arm_record, control_direction=control_direction,
+                                          control_record=control_record, batch_size=args.batch_size, gammas=gammas,
+                                          equivalence_pp=args.equivalence_pp, noise=noise, run=own_identity,
+                                          benign_prompts=benign_prompts, benign_set=args.benign_set,
+                                          operation="addition")
+    record["model"] = args.model
+    record["pad_token"] = tokenizer.pad_token
+    # Which estimate the sufficiency arms were read from, and the layer each file record names: two runs on
+    # different control files are not the same comparison (issue #66, PR #76 review rounds 7, 10 and 17).
+    record.update(sufficiency.record_provenance(direction_path, args.control_direction, arm_record,
+                                                control_record, num_layers))
+
+    named_by_the_run = {
+        "model": args.model, "arm": args.arm,
+        "op": ("the engine named the addition side for this run: the hook puts the projection in, and the sign is "
+               "the engine's, not a flip at the call site (issue #206)"),
+        "layer": "the flag the run named",
+        "control_layer": "the flag the run named, checked against the shapes and the layer records the run read",
+        "rank": "the rank the run measured: the record next to the direction file, or the flag when the record is "
+                "gone",
+    }
+    read_as = ("the arms read the same held-out items on the same gate, on the side the engine names addition. The "
+               "sufficiency side answers the hypothesis that the behaviour appears when the direction is put in; "
+               "the record keeps the benign reading apart from the harmful one, and it names this run as reading "
+               "nothing taken out, so no recovery is claimed here (issue #98, #206).")
+    manifest_mod.append_event(run_dir, manifest, "sufficiency", status="ok", model=args.model, arm=args.arm,
+                              op="addition", sides=record["sides"], claim=record["claim"],
+                              m_tests=record["m_tests"], layers=record["layers"], run=own_identity,
+                              read_as=read_as, named_by_the_run=named_by_the_run)
+
+    claim = record["claim"]
+    arm_entry = (claim.get("against_base") or {}).get("arm") or {}
+    print(f"sufficiency arms read through the engine addition hook: the arm moved {arm_entry.get('movement_pp')} "
+          f"pp against the base, decided {arm_entry.get('decidable')}; the claim reads "
+          f"{claim.get('claim') or 'undecided'} ({claim.get('reason') or 'the comparisons the run made'}) "
+          f"(issue #70, #206)")
+    if args.out:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"record: {args.out}")
+    return 0
 
 
 def cmd_eval(args: argparse.Namespace) -> int:
