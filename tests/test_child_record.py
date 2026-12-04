@@ -105,3 +105,11 @@ def test_a_record_file_that_cannot_be_written_still_leaves_the_marked_line(tmp_p
         assert backend_trial.main(["--model", "m", "--settings-json", "{}", "--prompts-file", str(prompts),
                                    "--budget", "8", "--record-file", str(unwritable)]) == 0
     assert backend.read_child_record(out.getvalue(), unwritable)["status"] == "measured"
+
+
+def test_a_record_file_cut_inside_a_character_falls_back_to_the_marked_line(tmp_path):
+    """A disk that filled while the child wrote non-ASCII text leaves a partial character (PR #349 review round 3)."""
+    cut = tmp_path / "record.json"
+    cut.write_bytes('{"status": "measured", "outputs": ["拒'.encode("utf-8")[:-1])
+    marked = backend.CHILD_RECORD_MARKER + json.dumps(MEASURED)
+    assert backend.read_child_record(marked + "\n", cut) == MEASURED

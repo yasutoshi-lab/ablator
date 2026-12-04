@@ -514,7 +514,9 @@ def read_child_record(stdout: str | None, record_file: str | Path | None) -> dic
     if record_file is not None:
         try:
             text = Path(record_file).read_text(encoding="utf-8")
-        except OSError:
+        except (OSError, UnicodeDecodeError):
+            # A file the child could not finish can end inside a character; the marked line is read instead (PR
+            # #349 review round 3).
             text = ""
         if text.strip():
             try:
