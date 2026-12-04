@@ -208,3 +208,28 @@ time.sleep(0.5)
     worker.join(timeout=60)
     assert outcome["done"].returncode == 0 and outcome["done"].group_ended is True
     assert not _alive(int(pid_file.read_text()))
+
+
+@pytest.mark.skipif(not hasattr(os, "killpg"), reason="the host has no process groups")
+@pytest.mark.parametrize("how", ["terminate", "kill"])
+def test_a_parent_ended_from_any_thread_ends_the_childs_session(tmp_path, how):
+    """The session's leader reads the parent's exit, so a SIGTERM or SIGKILL to a parent that started the child
+    from a worker thread still ends the child's workers (PR #350 review round 8)."""
+    pid_file = tmp_path / "pid"
+    parent = f"""
+import sys, threading
+sys.path.insert(0, {str(Path(backend.__file__).resolve().parents[1])!r})
+from ablator import backend
+worker = threading.Thread(target=lambda: backend.run_child_command(
+    [sys.executable, "-c", {CHILD!r}, {str(pid_file)!r}], timeout=60))
+worker.start()
+worker.join()
+"""
+    proc = subprocess.Popen([sys.executable, "-c", parent])
+    end = time.monotonic() + 20
+    while not (pid_file.exists() and pid_file.read_text()) and time.monotonic() < end:
+        time.sleep(0.05)
+    grandchild = int(pid_file.read_text())
+    getattr(proc, how)()
+    proc.wait(timeout=20)
+    assert _wait_gone(grandchild, seconds=10)

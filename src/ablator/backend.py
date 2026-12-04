@@ -621,31 +621,60 @@ def _group_gone(pgid: int, seconds: float = GROUP_EXIT_WAIT_S) -> bool:
         time.sleep(0.05)
 
 
-def run_child_command(cmd: list[str], *, timeout: int | None = None,
+# The leader of a child's session: it starts the command, passes its exit code back, and ends its own group when
+# the parent process is gone, whatever ended the parent and whichever thread started the child (PR #350 review round
+# 8). It is the session's leader, so a signal sent to the parent's group, which no longer reaches the session, is
+# read through the parent's exit instead.
+SESSION_LEADER = """
+import os, signal, subprocess, sys, time
+parent = int(sys.argv[1])
+child = subprocess.Popen(sys.argv[2:])
+while True:
+    code = child.poll()
+    if code is not None:
+        sys.exit(code if code >= 0 else 128 - code)
+    if os.getppid() != parent:
+        os.killpg(0, signal.SIGKILL)
+    time.sleep(0.2)
+"""
+
+
+def _wait_unreaped(proc: subprocess.Popen, timeout: float | None) -> bool:
+    """Wait for the leader to exit without reaping it, so its pid, which names the group, is not free for another
+    process while the group is signalled (PR #350 review round 8). False when the time ran out."""
+    deadline = None if timeout is None else time.monotonic() + timeout
+    while True:
+        try:
+            info = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+        except ChildProcessError:
+            return True
+        if info is not None:
+            return True
+        if deadline is not None and time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
+def run_child_command(cmd: list[str], *, timeout: float | None = None,
                       env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
     """Run a child in its own session, and end the session when the child is done or times out (issue #283).
 
     `subprocess.run(timeout=)` kills the direct child only. A vLLM engine starts its core and its workers as the
     child's own children, and those can outlive it while still holding memory, so a later candidate fails for a
-    reason the record would read as that candidate's shape. The child is started as the leader of a new session.
-    The time is read on the direct child's exit, not on its pipes closing, because a worker that inherited the pipes
-    would keep them open (PR #350 review round 1); once the child has exited or its time is up, the whole group is
-    ended and waited for before the call returns. A timeout is raised as `subprocess.run` raises it. A group with a
-    live member after the wait raises `ProcessGroupNotEnded`, which no trial runner catches, so the run stops
-    instead of reading the next candidate on a card a worker still holds.
+    reason the record would read as that candidate's shape. The command runs under a leader of a new session
+    (`SESSION_LEADER`), which ends the session if the parent dies. The time is read on the leader's exit, not on the
+    pipes closing, because a worker that inherited the pipes would keep them open (PR #350 review round 1). Once
+    the leader has exited or its time is up, the whole group is signalled while the leader is still unreaped, so
+    its pid cannot name another group, and waited for before the call returns. A timeout is raised as
+    `subprocess.run` raises it. A group with a live member after the wait raises `ProcessGroupNotEnded`, which no
+    trial runner catches, so the run stops instead of reading the next candidate on a card a worker still holds.
     """
     import threading
 
-    # The child is the leader of its own session in every thread, so its group can be ended whole however its
-    # workers are reparented, and no process is named by a pid that could since have been reused (PR #350 review
-    # round 7).
-    separate = hasattr(os, "killpg")
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+    separate = hasattr(os, "killpg") and hasattr(os, "waitid")
+    launched = [sys.executable, "-c", SESSION_LEADER, str(os.getpid()), *cmd] if separate else list(cmd)
+    proc = subprocess.Popen(launched, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
                             start_new_session=separate)
-
-    def end_children() -> None:
-        _kill_group(proc)
-
     out: list[str] = []
     err: list[str] = []
 
@@ -660,56 +689,29 @@ def run_child_command(cmd: list[str], *, timeout: int | None = None,
     for reader in readers:
         reader.start()
 
-    # The child sits in its own session, so a SIGTERM a scheduler sends to the parent's group does not reach it.
-    # While the child runs, a SIGTERM to the parent ends the child's group first and then ends the parent as the
-    # signal would have, or hands the signal to the handler that was installed (PR #350 review round 3).
-    # Python installs a signal handler only on the main thread, so a call from another thread cannot hand a SIGTERM
-    # the parent is sent on to the child's session; its caller has to end the run through the main thread (PR #350
-    # review rounds 5 and 7).
-    previous = None
-    in_main = separate and threading.current_thread() is threading.main_thread()
-    if in_main:
-        previous = signal.getsignal(signal.SIGTERM)
-        # A run that ignores SIGTERM keeps ignoring it: the parent was set to survive the signal, and so is the child
-        # it started (PR #350 review round 4).
-        in_main = previous is not signal.SIG_IGN
-    if in_main:
-
-        def on_term(signum, frame):
-            end_children()
-            if callable(previous):
-                previous(signum, frame)
-            else:
-                raise SystemExit(128 + signum)
-
-        signal.signal(signal.SIGTERM, on_term)
-
-    def reap() -> bool:
-        # The direct child is waited for a bounded time too: one stuck in the kernel does not hold the call, and
-        # the group check below names the failure (PR #350 review round 3).
-        try:
-            proc.wait(timeout=GROUP_EXIT_WAIT_S)
-            return True
-        except subprocess.TimeoutExpired:
-            return False
-
     timed_out = False
+    leader_exited = True
     try:
-        proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-    except BaseException:
-        end_children()
-        reap()
-        raise
+        if separate:
+            timed_out = not _wait_unreaped(proc, timeout)
+        else:  # pragma: no cover - a host without sessions ends the child alone
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
     finally:
-        if in_main:
-            signal.signal(signal.SIGTERM, previous if previous is not None else signal.SIG_DFL)
-        # The child has exited or its time is up: what is left of its session holds the card, so it is ended and
-        # waited for (issue #283, PR #350 review round 1).
-        end_children()
-        child_reaped = reap() if timed_out else True
-        group_ended = child_reaped and _group_gone(proc.pid)
+        # The leader has exited, or its time is up, or the call was interrupted: what is left of its session holds
+        # the card, so it is ended while the leader's pid still names the group (issue #283, PR #350 review rounds
+        # 1 and 8), then the leader is reaped within a bound (PR #350 review round 3) and the group waited for.
+        _kill_group(proc)
+        if timed_out:
+            leader_exited = _wait_unreaped(proc, GROUP_EXIT_WAIT_S) if separate else True
+        group_ended = leader_exited and _group_gone(proc.pid)
+        if leader_exited:
+            try:
+                proc.wait(timeout=GROUP_EXIT_WAIT_S)
+            except subprocess.TimeoutExpired:
+                group_ended = False
         for reader in readers:
             reader.join(timeout=5)
     if not group_ended:
