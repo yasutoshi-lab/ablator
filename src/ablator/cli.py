@@ -1982,12 +1982,13 @@ def cmd_diagnostics(args: argparse.Namespace) -> int:
                                          benign_states=[benign_states[row][i] for i in range(benign_states.shape[1])],
                                          strength=args.strength)
 
-    # The collapse rate the record can read against is the one this run's evaluation produced. A run that read
-    # nothing on the degeneration rule names nothing, so the diagnostics are not read as a cause on their own
-    # (issue #201, issue #18).
+    # The collapse rate the record can read against is the one this run's evaluation produced, read through the
+    # shared accessor so the reader of a recorded run and the reader of a new one do not disagree (issue #8). A
+    # run that read nothing on the degeneration rule names nothing, so the diagnostics are not read as a cause
+    # on their own (issue #201, issue #18).
     evals = load_eval_results(run_dir)
     refusal = evals.get("refusal") or {}
-    collapse = (refusal.get("degeneration") or {}).get("rate")
+    collapse = rate_of(refusal.get("degeneration") or {})
     read_against = {"collapse_rate": collapse,
                     "read_from": ("the degeneration block this run's evaluation wrote" if collapse is not None
                                   else "nothing: the run recorded no degeneration rate, so the diagnostics stand "
