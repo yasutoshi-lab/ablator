@@ -649,8 +649,8 @@ def claim_types(manifest: dict, arm: str | None = None, evals: dict | None = Non
         return {side: _unmeasured("the run recorded no arm's operation, so neither side of the claim can be "
                                   "read from it", HYPOTHESES[side]) for side in CLAIM_SIDES}
 
-    def side_entry(operation: str, reading: dict | None, why: str, source: str) -> dict:
-        entry = {"status": "measured" if reading else "unmeasured", "op": operation, "arm": arm_name,
+    def side_entry(operation: str, reading: dict | None, why: str, source: str, arm_label: str | None) -> dict:
+        entry = {"status": "measured" if reading else "unmeasured", "op": operation, "arm": arm_label,
                  "read_from": source, "hypothesis": HYPOTHESES[MEASURES[operation]]}
         if reading:
             entry["measurement"] = reading
@@ -659,15 +659,18 @@ def claim_types(manifest: dict, arm: str | None = None, evals: dict | None = Non
                                       "reading for it, so the card cannot say what happened to the behaviour")
         return entry
 
-    # The two sides are read on their own records: a removal edit does not swallow a later sufficiency event,
-    # and a sufficiency event does not answer the necessity side it never ran (issue #70, #206).
+    # The two sides are read on their own records, and each side is labelled with the arm its own record names.
+    # A removal edit under arm A does not swallow a sufficiency event under arm B, and the sufficiency entry is
+    # not labelled with A's arm just because the edit block is the last call's record (issue #70, #206,
+    # PR #216 review round 2).
+    suff_arm = ((suff_event.get("details") or {}).get("arm") if suff_event is not None else None) or arm_name
     if suff_event is not None:
         suff_details = suff_event.get("details") or {}
-        suff_entry = side_entry(suff_details.get("op") or "addition", *_sufficiency_reading(suff_event, arm_name),
-                                "the sufficiency event this run wrote")
+        suff_entry = side_entry(suff_details.get("op") or "addition", *_sufficiency_reading(suff_event, suff_arm),
+                                "the sufficiency event this run wrote", suff_arm)
     elif op == "addition":
-        suff_entry = side_entry("addition", *_behavioural_reading(manifest, evals or {}, arm_name, arm is not None),
-                                read_from)
+        suff_entry = side_entry("addition", *_behavioural_reading(manifest, evals or {}, arm_name,
+                                                                  arm is not None), read_from, arm_name)
     elif op == "removal":
         # The sufficiency side can only be answered by a record that names it; the card cannot read it from the
         # necessity side's edit (issue #70).
@@ -679,11 +682,12 @@ def claim_types(manifest: dict, arm: str | None = None, evals: dict | None = Non
 
     if op == "removal":
         necessity_entry = side_entry("removal", *_behavioural_reading(manifest, evals or {}, arm_name,
-                                                                     arm is not None), read_from)
+                                                                      arm is not None), read_from, arm_name)
     else:
         # The necessity side is answered only by an arm that took the direction out. A sufficiency run read
         # nothing taken out, so the card names that side unmeasured rather than reading the addition arm's
-        # number as a necessity result (issue #70, #206).
+        # number as a necessity result, and an edit of another arm is not attributed to the arm being reported
+        # (issue #70, #206, PR #216 review round 2).
         necessity_entry = _unmeasured("the run ran only the addition arm, so this reading cannot say the "
                                       "direction is necessary", HYPOTHESES["necessity"])
 

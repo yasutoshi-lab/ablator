@@ -293,6 +293,38 @@ def test_a_removal_edit_and_a_sufficiency_event_answer_their_own_sides(tmp_path)
     assert kinds["sufficiency"]["measurement"]["rate"] == pytest.approx(0.90)
 
 
+def test_the_default_card_labels_each_side_with_the_arm_its_own_record_names(tmp_path):
+    """A run with arm `a`'s edit and arm `b`'s sufficiency event: the card reads the two sides on their own
+    records and does not label `b`'s measurement with `a`'s arm, the way the last call's edit block would
+    (issue #70, #206, PR #216 review round 2)."""
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model="tiny", config="default")
+    update(manifest, edit={"arm": "a", "op": "removal"})
+    manifest["events"].append({"time": "2026-12-04T00:00:00+00:00", "event": "edit", "status": "ok",
+                               "details": {"arm": "a", "op": "removal"}})
+    manifest["events"].append({"time": "2026-12-04T00:01:00+00:00", "event": "sufficiency", "status": "ok",
+                               "details": {"arm": "b", "op": "addition",
+                                           "sides": {"base": {"rate": 0.70, "judged_n": 100},
+                                                     "arm": {"rate": 0.90, "judged_n": 100}},
+                                           "claim": {"claim": True,
+                                                   "against_base": {"arm": {"movement_pp": 20.0, "decidable": True,
+                                                                          "floor_pp": 12.7}}}}})
+    write(run_dir, manifest)
+    kinds = claim_types(load(run_dir))
+    assert kinds["sufficiency"]["arm"] == "b"
+    assert kinds["sufficiency"]["read_from"] == "the sufficiency event this run wrote"
+    assert kinds["sufficiency"]["measurement"]["arm"] == "b"
+    # The necessity side is arm `a`'s edit, and the card names it unmeasured because `a` evaluated nothing.
+    assert kinds["necessity"]["arm"] == "a"
+    assert kinds["necessity"]["status"] == "unmeasured"
+
+    # A report asked for `b`, which has only its sufficiency event, cannot borrow `a`'s edit as `b`'s operation.
+    kinds = claim_types(load(run_dir), arm="b")
+    assert kinds["sufficiency"]["arm"] == "b" and kinds["sufficiency"]["status"] == "measured"
+    assert kinds["necessity"]["status"] == "unmeasured"
+    assert "cannot say the direction is necessary" in kinds["necessity"]["reason"]
+
+
 def test_a_named_arm_reads_its_own_sufficiency_event_not_another_arm_s(tmp_path):
     """Two sufficiency arms in one run dir are two comparisons; the card asked for one arm cannot answer it
     with the other arm's event (issue #206, following the per-arm rule issue #49 established)."""
