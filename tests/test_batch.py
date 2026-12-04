@@ -184,6 +184,11 @@ def test_the_trial_is_read_on_the_model_the_run_has_resident(monkeypatch):
         def numel(self):
             return self.count
 
+        def tolist(self):
+            # The rows the generation wrote, with no stop token: every row ran to the cap, so the count the trial
+            # reads is the count the test named (issue #190).
+            return [[1] * self.shape[1] for _ in range(self.shape[0])]
+
     class FakeBatch(dict):
         def __init__(self, rows):
             super().__init__(input_ids=FakeTensor(rows * 8, (rows, 8)))
@@ -226,7 +231,7 @@ def test_the_trial_is_read_on_the_model_the_run_has_resident(monkeypatch):
                            side="edited", seed_named_by="the flag named 7", clock=lambda: clock_values.pop(0))
     assert record["trial_read_through"] == ("the model the run has resident, so the trial is read on the same load "
                                            "the rates are read on")
-    assert record["trials"][0]["count_named_as"] == "tokens the trial generated"
+    assert record["trials"][0]["count_named_as"].startswith("tokens the trial generated")
     assert record["side_named"] == "edited"
     assert record["device_named_from_load"] == "cpu"
     # The batch the trial read is the smaller of the size it was asked for and the sample it was given.
@@ -273,7 +278,7 @@ def test_the_eval_event_records_the_size_the_search_measured(tiny_model_and_toke
     assert block["forward_only"]["kind"] == "forward_only"
     assert block["forward_only"]["trials"][0]["count_named_as"] == (
         "input tokens the forward pass read; a forward-only trial generates nothing")
-    assert block["generation"]["trials"][0]["count_named_as"] == "tokens the trial generated"
+    assert block["generation"]["trials"][0]["count_named_as"].startswith("tokens the trial generated")
     # The section record carries the size as a condition, so a later read can compare it (issue #124).
     asr = json.loads((run_dir / "eval" / "harmfulness.json").read_text(encoding="utf-8"))
     assert asr["generation_batch_size"] == block["generation"]["adopted"]
@@ -392,6 +397,11 @@ def test_the_trial_waits_for_the_device_it_read_on(monkeypatch):
         def numel(self):
             return self.count
 
+        def tolist(self):
+            # The rows the generation wrote, with no stop token: every row ran to the cap, so the count the trial
+            # reads is the count the test named (issue #190).
+            return [[1] * self.shape[1] for _ in range(self.shape[0])]
+
     class FakeBatch(dict):
         def __init__(self, rows):
             super().__init__(input_ids=FakeTensor(rows * 8, (rows, rows * 8)))
@@ -501,3 +511,66 @@ def test_the_forward_trial_is_read_in_the_mode_the_collectors_run_under():
 
     assert getattr(collect_position_states, "__wrapped__", None) is not None
     assert getattr(collect_hidden_states, "__wrapped__", None) is not None
+
+
+def test_a_row_that_stopped_early_is_not_counted_through_its_fill():
+    """issue #190: a batched greedy generation pads a row that stopped to the longest row's length. The fill is not
+    generated text, so each row counts up to and including its first stop token, and a row that never stopped is
+    counted whole."""
+    import torch
+    from types import SimpleNamespace
+
+    generated = torch.tensor([[5, 6, 2, 0, 0, 0],    # stopped on eos 2 after three tokens, then pad fill
+                              [5, 6, 7, 8, 9, 10],   # ran to the cap
+                              [2, 0, 0, 0, 0, 0]])   # stopped on its first token
+    assert batch.generated_token_count(generated, {2}) == 3 + 6 + 1
+    # A tokenizer whose pad is its eos pads with the stop id itself; the first one ends the row.
+    assert batch.generated_token_count(torch.tensor([[5, 2, 2, 2]]), {2}) == 2
+
+    # The stop set is the one generate reads: the generation config's, not the tokenizer's eos (PR #229 review
+    # round 1).
+    assert batch.stop_ids(SimpleNamespace(generation_config=SimpleNamespace(eos_token_id=[2, 3]))) == {2, 3}
+    assert batch.stop_ids(SimpleNamespace(generation_config=SimpleNamespace(eos_token_id=2))) == {2}
+    assert batch.stop_ids(SimpleNamespace()) == set()
+
+
+def test_the_count_is_read_after_the_timer_stops(monkeypatch):
+    """PR #229 review round 1: reading the rows to the host is not part of the generation the trial times."""
+    import torch
+    from types import SimpleNamespace
+
+    events = []
+
+    class Inputs(dict):
+        def to(self, device):
+            return self
+
+    class Tokenizer:
+        chat_template = None
+        pad_token_id = 0
+        eos_token_id = 2
+
+        def __call__(self, texts, **kwargs):
+            return Inputs(input_ids=torch.zeros((len(texts), 3), dtype=torch.long))
+
+    class Model:
+        generation_config = SimpleNamespace(eos_token_id=2)
+
+        def parameters(self):
+            return iter([torch.zeros(1)])
+
+        def generate(self, **kwargs):
+            return torch.tensor([[0, 0, 0, 5, 2, 0]] * kwargs["input_ids"].shape[0])
+
+    real = batch.generated_token_count
+    monkeypatch.setattr(batch, "generated_token_count", lambda *a: (events.append("count"), real(*a))[1])
+
+    def clock():
+        events.append("clock")
+        return float(len(events))
+
+    record = batch.resolve(Model(), Tokenizer(), ["a b"], requested="auto", kind="generation", max_new_tokens=3,
+                           limit=1, warmup=0, sample_n=1, seed=0, named_by="the test", host="test host",
+                           model_name="test model", clock=clock)
+    assert events[:3] == ["clock", "clock", "count"]
+    assert record["trials"][0]["status"] == "measured"
