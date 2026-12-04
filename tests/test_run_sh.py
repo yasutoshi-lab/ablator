@@ -97,11 +97,14 @@ def test_run_sh_gives_the_common_options_to_every_phase_that_reads_them(tmp_path
                   "--run-dir", records_dir(tmp_path, missing=("provenance",)))
     got = commands(proc)
     assert "--rank 8" in got["extract"] and "--rank 8" in got["edit"]
-    # provenance reads no model and report reads no device, so the device is not their argument.
-    assert "--device auto" not in got["provenance"] and "--device auto" not in got["report"]
-    for phase in ("extract", "edit", "eval", "export"):
+    # report reads no device. provenance loads the whole model, so it is given the device the run named, and edit
+    # loads a base and an edited copy as eval does, so both are given the edited device (issue #279).
+    assert "--device auto" not in got["report"]
+    for phase in ("provenance", "extract", "edit", "eval", "export"):
         assert "--device auto" in got[phase]
-    assert "--edited-device cpu" in got["eval"] and "--edited-device cpu" not in got["edit"]
+    assert "--edited-device cpu" in got["eval"] and "--edited-device cpu" in got["edit"]
+    for phase in ("provenance", "extract", "export", "report"):
+        assert "--edited-device" not in got[phase]
     assert "--gguf" in got["export"]
     assert "--out reports/x" in got["report"]
     assert "ABULATOR_MAX_MEMORY" in proc.stdout

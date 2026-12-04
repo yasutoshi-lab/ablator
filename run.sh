@@ -45,8 +45,8 @@ Common options (the value goes to every phase that reads it):
   --run-dir <path>          default: runs/<model name>/<YYYYMMDD>-default
   --seed <n>                extract and edit, the same value on both (default 0)
   --rank <n>                extract and edit, the same value on both (default 4)
-  --device <dev>            every phase that loads a model, provenance aside
-  --edited-device <dev>     eval
+  --device <dev>            every phase that loads a model, provenance included
+  --edited-device <dev>     edit and eval (the two phases that load a base and an edited copy)
   --max-memory <json>       exported as ABULATOR_MAX_MEMORY
   --suite <name>            eval (default smoke)
   --benign-set <name>       eval (default xstest_en)
@@ -371,9 +371,13 @@ command_line() {
       eval) cmd+=(--suite "$SUITE" --benign-set "$BENIGN_SET") ;;
       export) [ "$GGUF" = 1 ] && cmd+=(--gguf) ;;
     esac
-    # provenance reads no model, so --device goes to the phases that load one.
-    [ -z "$DEVICE" ] || [ "$phase" = provenance ] || cmd+=(--device "$DEVICE")
-    [ -z "$EDITED_DEVICE" ] || [ "$phase" != eval ] || cmd+=(--edited-device "$EDITED_DEVICE")
+    # Every phase here loads the model: provenance loads it whole to read its weights and its template, so
+    # --device goes to each of them (issue #279). edit and eval load a base and an edited copy, so
+    # --edited-device goes to both.
+    [ -z "$DEVICE" ] || cmd+=(--device "$DEVICE")
+    case "$phase" in
+      edit|eval) [ -z "$EDITED_DEVICE" ] || cmd+=(--edited-device "$EDITED_DEVICE") ;;
+    esac
   fi
   extra="${EXTRA[$phase]:-}"
   if [ -n "$extra" ]; then

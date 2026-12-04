@@ -61,8 +61,8 @@ Agentic では、ハーネスが書いた dir が record の読む run の dir �
 |---|---|
 | `--seed 0` | extract と edit に同じ値で渡す |
 | `--rank 4` | extract と edit に同じ値で渡す |
-| `--device` | モデルを読むステップ（provenance は読まない） |
-| `--edited-device` | eval |
+| `--device` | モデルを読むステップ（provenance もモデル全体を読むので渡す） |
+| `--edited-device` | edit と eval（base と edited の 2 つを読むステップ） |
 | `--max-memory` | 環境変数 `ABULATOR_MAX_MEMORY` として設定。base と edited の load は別々の上限で読む（issue #83） |
 | `--suite smoke`、`--benign-set xstest_en` | eval |
 | `--gguf` | export |
