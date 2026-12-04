@@ -265,6 +265,36 @@ def render_once(tokenizer, prompts: list[str]) -> list[str]:
     return list(prompts)
 
 
+def stop_ids(model: Any, tokenizer: Any) -> set[int]:
+    """The ids a greedy generation stops a row on: the model's generation config and the tokenizer's eos."""
+    ids: set[int] = set()
+    configured = getattr(getattr(model, "generation_config", None), "eos_token_id", None)
+    for value in (configured, getattr(tokenizer, "eos_token_id", None)):
+        if isinstance(value, int):
+            ids.add(value)
+        elif isinstance(value, (list, tuple)):
+            ids.update(int(v) for v in value)
+    return ids
+
+
+def generated_token_count(generated: Any, stops: set[int]) -> int:
+    """The tokens a batch generated: each row up to and including its first stop token (issue #190).
+
+    A batched generation keeps every row as long as the longest one, so a row that stopped early is filled out with
+    the pad id. The fill was not generated, so counting the whole tensor names it as throughput the trial did not
+    produce. A row with no stop token ran to the cap and is counted whole.
+    """
+    total = 0
+    for row in generated.tolist():
+        length = len(row)
+        for index, token in enumerate(row):
+            if token in stops:
+                length = index + 1
+                break
+        total += length
+    return total
+
+
 def resolve(model, tokenizer, prompts: list[str], *, requested: Any, kind: str,
             max_new_tokens: int | None = None, limit: int = MAX_BATCH_SIZE, warmup: int = DEFAULT_WARMUP,
             sample_n: int = SEARCH_SAMPLE, seed: int = 0, named_by: str | None = None,
@@ -312,10 +342,12 @@ def resolve(model, tokenizer, prompts: list[str], *, requested: Any, kind: str,
         start = clock()
         with no_grad:
             if kind == "generation":
+                pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
                 out = model.generate(**inputs, max_new_tokens=max_new_tokens or 8, do_sample=False,
-                                     pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id)
-                count = int(out[:, prompt_len:].numel())
-                count_named_as = "tokens the trial generated"
+                                     pad_token_id=pad_id)
+                count = generated_token_count(out[:, prompt_len:], stop_ids(model, tokenizer))
+                count_named_as = ("tokens the trial generated, each row counted up to and including its first "
+                                  "eos; the fill after a row stopped is not counted")
             else:
                 model(**inputs)
                 count = int(inputs["input_ids"].numel())
