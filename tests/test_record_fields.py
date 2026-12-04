@@ -90,3 +90,15 @@ def test_an_unreadable_spectrum_is_not_printed_as_a_subspace_recommendation():
     assert verdict.startswith("unreadable") and "subspace" not in verdict
     assert spectrum_verdict({"rank1_sufficient": True}) == "rank-1 sufficient"
     assert spectrum_verdict({"rank1_sufficient": False, "rank_energy_90": 3}) == "subspace suggested (r90=3)"
+
+
+def test_a_direct_call_with_the_clip_names_the_unclipped_baseline():
+    """PR #241 review round 2: without `unclipped`, the baseline is still the samples before the clip."""
+    from ablator.extract.estimators import estimate
+
+    torch.manual_seed(0)
+    _, record, _ = estimate(torch.randn(40, 4), torch.randn(40, 4), "dom", winsorize_percentile=0.1)
+    assert record["winsorize"]["rule"] == "read"
+    assert record["cosine_read_on"].startswith("the samples as they came")
+    _, plain, _ = estimate(torch.randn(40, 4), torch.randn(40, 4), "dom")
+    assert plain["cosine_read_on"] == "the same samples the method read"

@@ -285,10 +285,11 @@ def estimate(harmful: torch.Tensor, harmless: torch.Tensor, estimator: str, *,
         "winsorize": clip_record if clip_record is not None else {"percentile": None, "rule": "not applied"},
         "method": method_record,
         "cosine_to_dom": cosine,
-        # The line names what the clip moved only when the clip moved something: a run without the clip reads the
-        # baseline on the samples the method read, whatever set the caller passed (issue #193).
+        # The baseline is always read on the samples before the clip (the caller's `unclipped`, or the sides as
+        # they came), so the line names what the clip moved exactly when the clip moved something: a run without
+        # the clip reads the baseline on the samples the method read (issue #193, PR #241 review round 2).
         "cosine_read_on": ("the samples as they came, so a run with the clip on shows what the clip moved"
-                           if unclipped is not None and clipped else "the same samples the method read"),
+                           if clipped else "the same samples the method read"),
         "direction_measured_on": "the clipped samples" if clipped else "the samples as they came",
         "pairing": pairing,
     }, (working_h, working_l)
