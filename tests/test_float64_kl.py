@@ -35,8 +35,9 @@ def test_the_row_is_read_in_float64_not_in_the_dtype_the_forward_put():
 
 def test_the_float64_computation_keeps_a_row_that_float32_rounds_to_zero():
     x = torch.tensor([[1.0, 2.0, 3.0]], dtype=torch.float64)
-    y = torch.tensor([[1.0, 2.0, 3.0 + 1e-10]], dtype=torch.float64)
-    # float32 rounds the two rows to one row, so a KL computed on the rounded storage answers zero. The float64
-    # computation keeps the difference the storage held.
+    y = torch.tensor([[1.0, 2.0, 3.0 + 1e-8]], dtype=torch.float64)
+    # float32 rounds the two rows to one row, so a KL read on the rounded storage answers zero. The float64
+    # computation keeps the difference the storage held. The difference has to be wider than the cancellation
+    # noise of the sum, so the row is read on 1e-8, not on a difference the computation itself cannot tell.
     assert float(_kl(x.float(), y.float())[0]) == 0.0
     assert float(_kl(x, y)[0]) > 0.0
