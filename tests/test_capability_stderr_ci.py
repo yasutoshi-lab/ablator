@@ -51,3 +51,11 @@ def test_the_bound_holds_for_a_negative_correlation():
     entry = compare(_scores(0.50, 0.05), _scores(0.55, 0.05))["deltas"]["gsm8k"]
     assert entry["ci_95_pp"][0] < 0 < entry["ci_95_pp"][1]
     assert entry["decidable"] is False
+
+
+def test_arms_read_on_different_keys_decide_nothing():
+    """A score read on flexible-extract in one arm and strict-match in the other is not one score's change (PR #332
+    review round 2)."""
+    after = {"scores": {"gsm8k": {"exact_match,strict-match": 0.2, "exact_match_stderr,strict-match": 0.02}}}
+    entry = compare(_scores(0.80, 0.01), after)["deltas"]["gsm8k"]
+    assert entry["ci_95_pp"] is None and entry["decidable"] is False

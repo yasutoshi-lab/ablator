@@ -1757,7 +1757,12 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
             entry["method"] = "harness_stderr"
             entry["stderr_key"] = {"before": key_b, "after": key_a}
             entry["stderr"] = {"before": se_b, "after": se_a}
-            if se_b is None or se_a is None:
+            if key_b != key_a:
+                # The arms read their scores on different metrics or filters, so the difference is not a change in
+                # one score and no interval on it decides anything (PR #332 review round 2).
+                entry["ci_95_pp"] = None
+                entry["ci_read_as"] = "the arms read their scores on different keys, so the difference is not one score's"
+            elif se_b is None or se_a is None:
                 entry["ci_95_pp"] = None
                 entry["ci_read_as"] = "an arm names no stderr on the key its score was read on"
             elif se_b <= 0.0 or se_a <= 0.0:
