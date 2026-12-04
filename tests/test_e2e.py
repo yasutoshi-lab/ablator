@@ -610,29 +610,27 @@ def test_a_bisection_step_is_not_a_violation_and_a_recorded_one_runs_the_grid(ti
         return trial
 
     search._evaluate_trial = stub
+    # Without the grid, the bisection alone records no violation, and the record names the assumption as not
+    # checked rather than as holding (issue #257, PR #324 review round 1).
+    search.multi_start = 0
     result = search.run(direction, base, alpha_max=1.0, iterations=4)
     assert result["non_monotonic"] is False and result["monotonic_violations"] == []
-    assert result["multi_start_used"] is False
+    assert result["multi_start_used"] is False and result["monotonicity_checked"] is False
     assert all(not t["grid"] for t in result["trace"]) and result["chosen"]["alpha_attn"] == 0.625
 
-    # A recorded violation (the TPE sampler's post-hoc check puts one the same way) makes the grid run, and the
-    # choice comes from the grid rather than the local maximum the search returned (issue #4).
+    # With the grid, the grid is the check: it finds 0.75 and 1.0 feasible above alphas the bisection saw fail,
+    # records the violation after the fact, and the choice comes from the grid rather than the local maximum.
     from ablator.edit.search import SearchTrace
 
     search.trace = SearchTrace()
+    search.multi_start = 4
     calls["n"] = 0
-    bisect = search._binary_search_max
-
-    def with_violation(eval_fn, alpha_max, iterations, stage=1):
-        out = bisect(eval_fn, alpha_max, iterations, stage)
-        search.trace.non_monotonic = True
-        search.trace.violations.append({"stage": stage, "alpha": out, "below_infeasible_at": 0.6875})
-        return out
-
-    search._binary_search_max = with_violation
     result2 = search.run(direction, base, alpha_max=1.0, iterations=4)
-    assert result2["non_monotonic"] is True and len(result2["monotonic_violations"]) == 1
     assert result2["multi_start"] == 4 and result2["multi_start_used"] is True
+    assert result2["monotonicity_checked"] is True and result2["non_monotonic"] is True
+    violation = result2["monotonic_violations"][0]
+    assert violation["stage"] == 1 and violation["post_hoc"] is True
+    assert violation["alpha"] > violation["below_infeasible_at"]
     assert result2["chosen"]["grid"] is True and result2["chosen"]["alpha_attn"] > 0.625
 
 

@@ -23,3 +23,4 @@ def test_a_monotone_curve_records_no_violation():
     assert 0.29 < best <= 0.3
     assert search.trace.non_monotonic is False and search.trace.violations == []
 
+

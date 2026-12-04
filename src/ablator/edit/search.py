@@ -982,6 +982,9 @@ class StrengthSearch:
         # the other two belong to a subspace it never touched.
         self._rank_in_use = self.direction.shape[0] if self.direction.dim() == 2 else 1
 
+        # The alphas the bisection read per stage, with their feasibility, so the grid can be read against them
+        # after the fact (issue #257).
+        self._bisection_points: dict[int, list[tuple[float, bool]]] = {}
         # Stage 1: attention only (search alpha_attn with alpha_mlp = 0).
         best_attn = self._stage_search(
             lambda a: self._evaluate_trial(a, 0.0), alpha_max, iterations, stage=1
@@ -998,20 +1001,36 @@ class StrengthSearch:
             )
             best = self._evaluate_trial(best_attn, best_mlp)
 
-        # Multi-start fallback (issue #4): a recorded violation says the maximum the binary search
-        # returned may be local, so re-evaluate the range on a grid and let the selection rule
-        # choose over every recorded trial. Off by default: the grid costs one generation pass per
-        # point, which is what the search budget is normally spent on. The violation itself is
-        # always recorded, with or without the fallback.
-        if self.multi_start > 0 and self.trace.violations:
+        # Multi-start fallback (issue #4): a recorded violation says the maximum the search returned may be
+        # local, so re-evaluate the range on a grid and let the selection rule choose over every recorded trial.
+        # Off by default: the grid costs one generation pass per point, which is what the search budget is
+        # normally spent on.
+        #
+        # A bisection cannot observe a violation: every infeasible midpoint becomes the upper bound, so every
+        # later midpoint is below it. With the binary sampler the grid is therefore the check itself, run on
+        # every stage the bisection searched, and a violation is read after the fact over the bisection's points
+        # and the grid's: a feasible alpha above one that failed (issue #257, PR #324 review round 1). A run
+        # without the grid names the monotonicity as not checked rather than as holding.
+        grid_stages = (sorted(self._bisection_points) if self.search_sampler != "tpe"
+                       else sorted({v["stage"] for v in self.trace.violations}))
+        if self.multi_start > 0 and grid_stages:
             self.trace.multi_start_used = True
-            for stage in sorted({v["stage"] for v in self.trace.violations}):
+            for stage in grid_stages:
+                points = list(self._bisection_points.get(stage, []))
                 for k in range(1, self.multi_start + 1):
                     grid_alpha = alpha_max * k / self.multi_start
                     if stage == 1:
-                        self._evaluate_trial(grid_alpha, 0.0, from_grid=True)
+                        trial = self._evaluate_trial(grid_alpha, 0.0, from_grid=True)
                     else:
-                        self._evaluate_trial(best_attn, grid_alpha, from_grid=True)
+                        trial = self._evaluate_trial(best_attn, grid_alpha, from_grid=True)
+                    points.append((grid_alpha, bool(self._feasible(trial))))
+                if self.search_sampler != "tpe":
+                    failed = [alpha for alpha, ok in points if not ok]
+                    above = [alpha for alpha, ok in points if ok and failed and alpha > min(failed)]
+                    if above:
+                        self.trace.non_monotonic = True
+                        self.trace.violations.append({"stage": stage, "alpha": max(above),
+                                                      "below_infeasible_at": min(failed), "post_hoc": True})
 
         # Selection rule over recorded feasible trials: min refusal, then min KL, or the removal
         # energy itself when an energy budget was set (issue #10), or the measure the config named (#141).
@@ -1035,6 +1054,9 @@ class StrengthSearch:
             "monotonic_violations": [dict(v) for v in self.trace.violations],
             "multi_start": self.multi_start,
             "multi_start_used": self.trace.multi_start_used,
+            # Whether the run could have seen a violation: a bisection alone cannot, so a binary run without the
+            # grid names the assumption as not checked (issue #257, PR #324 review round 1).
+            "monotonicity_checked": bool(self.trace.multi_start_used or self.search_sampler == "tpe"),
             # Which sampler picked these alphas (issue #5): a trace cannot be read as "the maximum the
             # search reached" when the sampler was TPE.
             "search_sampler": self.search_sampler,
@@ -1328,6 +1350,10 @@ class StrengthSearch:
 
         # Probe the top of the range first: if even alpha_max is feasible, it is the max.
         top = eval_fn(alpha_max)
+        if getattr(self, "_bisection_points", None) is None:
+            self._bisection_points = {}
+        observed = self._bisection_points.setdefault(stage, [])
+        observed.append((alpha_max, bool(self._feasible(top))))
         if self._feasible(top):
             return alpha_max
         lo, hi = 0.0, alpha_max
@@ -1337,6 +1363,7 @@ class StrengthSearch:
             mid = (lo + hi) / 2
             result = eval_fn(mid)
             feasible = self._feasible(result)
+            observed.append((mid, bool(feasible)))
             if feasible and mid > lowest_infeasible:
                 # The assumption broke at this alpha: feasibility came back above an alpha that failed, so
                 # the maximum this search returns may be a local one. Recorded with the stage, so a re-run that
