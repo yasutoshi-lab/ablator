@@ -32,14 +32,22 @@ def _last_position_logits(model, inputs, ref_device=None) -> torch.Tensor:
     """
     device = _model_device(model)
     out = model(**{k: (v.to(device) if hasattr(v, "to") else v) for k, v in inputs.items()})
-    logits = out.logits[:, -1, :].float()
+    # The row is read in float64, not in the dtype the forward put (issue #204). A bf16 row rounded through
+    # float32 can land on the other side of a bound the same row measured against, so the boundary decision is
+    # read on the computation rather than on the rounding.
+    logits = out.logits[:, -1, :].double()
     return logits if ref_device is None else logits.to(ref_device)
 
 
 def _kl(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    """KL(a || b) over the vocabulary, log-probs computed stably."""
-    log_p = F.log_softmax(a, dim=-1)
-    log_q = F.log_softmax(b, dim=-1)
+    """KL(a || b) over the vocabulary, log-probs computed stably, on rows held in float64 (issue #204).
+
+    The rows are read in float64 because the boundary decision compares the measured KL against a bound, and a
+    float32 rounding can move the row across that bound. The computation answers in float64, so the record's
+    number is the value the decision read.
+    """
+    log_p = F.log_softmax(a.double(), dim=-1)
+    log_q = F.log_softmax(b.double(), dim=-1)
     return (log_p.exp() * (log_p - log_q)).sum(dim=-1)
 
 

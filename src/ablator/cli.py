@@ -2181,7 +2181,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                          batch_size=fwd_record["used"],
                                          generation_batch_size=gen_record["used"],
                                         max_new_tokens=args.max_new_tokens)
-        results["divergence"] = {"first_token_kl": kl, "teacher_forced_divergence": tfd}
+        results["divergence"] = {"first_token_kl": kl, "teacher_forced_divergence": tfd,
+                                  # The number the boundary decision reads, and the width it was computed on
+                                  # (issue #204): the value is the computation, not the rounding of a float32 row.
+                                  "first_token_kl_computed_in": "float64"}
         (eval_dir / "divergence.json").write_text(json.dumps(results["divergence"], indent=2), "utf-8")
 
     # Over-refusal on benign prompts.
