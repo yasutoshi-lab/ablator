@@ -238,10 +238,16 @@ def cache_conditions(*, limit: int, trial_model=None, resident_models: tuple = (
         except (AttributeError, TypeError):
             return None
 
+    import os
+
     resident = [m for m in resident_models if m is not None]
-    every = sorted({d for m in resident for d in (devices(m) or [])})
+    # Each resident model's cards are kept apart, in the order the caller named the models: a union reads a base on
+    # card 0 and a base on card 1 beside a trial that spans both as the same placement (PR #352 review round 1).
+    # The visibility mapping is named too, because `cuda:0` is a different physical card under another mapping (PR
+    # #352 review round 1).
     return {"limit": int(limit), "trial_devices": devices(trial_model) if trial_model is not None else None,
-            "resident_models": len(resident), "resident_devices": every, "max_memory": max_memory}
+            "resident_models": len(resident), "resident_devices": [devices(m) for m in resident],
+            "visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"), "max_memory": max_memory}
 
 
 def cache_record(result: dict[str, Any], model: str, host: str,

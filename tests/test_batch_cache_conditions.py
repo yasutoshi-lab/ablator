@@ -56,3 +56,14 @@ def test_the_cache_entry_names_its_conditions():
     entry = batch.cache_record({"kind": "generation", "max_new_tokens": 8, "adopted": 4, "trials": []}, "m", "h",
                                conditions)
     assert entry["conditions"] == conditions and entry["conditions"]["limit"] == 16
+
+
+def test_the_placement_and_the_mapping_are_part_of_the_conditions(monkeypatch):
+    """A resident model's own cards and the visibility mapping are named apart (PR #352 review round 1)."""
+    trial, other = OnDevice(), OnDevice()
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    first = batch.cache_conditions(limit=8, trial_model=trial, resident_models=(other, trial))
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
+    second = batch.cache_conditions(limit=8, trial_model=trial, resident_models=(other, trial))
+    assert first != second and first["visible_devices"] == "0"
+    assert first["resident_devices"] == [["cpu"], ["cpu"]]
