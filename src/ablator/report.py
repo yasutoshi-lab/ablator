@@ -344,7 +344,10 @@ def _recorded_operation(manifest: dict, edit: dict, arm: str | None) -> tuple[st
         return details.get("alpha_attn") is not None or details.get("alpha_mlp") is not None
 
     named = arm if arm is not None else edit.get("arm")
-    if edit.get("op") in MEASURES:
+    # The block is the last call's record, so its operation can only name the arm being reported when the block
+    # names that arm itself. An operation recorded by another arm is not attributed to the requested arm
+    # (issue #70, review round 3; issue #206, PR #216 review round 2).
+    if edit.get("op") in MEASURES and (arm is None or edit.get("arm") == arm):
         return edit["op"], "the record names it", named
     for event in reversed(events):
         details = event.get("details") or {}
