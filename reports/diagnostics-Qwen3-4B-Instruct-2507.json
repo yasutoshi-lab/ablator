@@ -1,0 +1,43 @@
+{
+  "read_as": "the diagnostics as the Centered Ablation paper defines them, read on the residual stream the final norm reads. They are recorded as a diagnostic: the intervention itself is not changed by them (issue #201).",
+  "strength": 1,
+  "hidden_size": 2560,
+  "gain_named_by": "the model put no final norm gain, so the footprint is read without a gain (issue #201)",
+  "omega": {
+    "value": 0.06047184152652142,
+    "read_on": "the mean of the 8 benign states the run read, each divided by its own rms",
+    "definition": "ω(u) = |uᵀ μ̂₋|, the size of the direction against the mean centered benign state"
+  },
+  "eta": {
+    "value": 0.0,
+    "definition": "η(u) = the share of behavior states whose argmax token moves between the unsteered logits and the strength-1 steered ones",
+    "read_on": "the 8 behavior states the run read, on the host the collector's rows came from",
+    "moved": 0,
+    "states": 8
+  },
+  "beta": {
+    "definition": "β_s(h) = s·√d·|cos(h, u)|·σ_{f_u} / σ_{ℓ(h)}, f_u = W_U G u",
+    "positive_mean": 0.15337443535657302,
+    "positive_states": 8,
+    "negative_mean": 0.06065765354528393,
+    "negative_states": 8,
+    "states_left_out": "a state whose logits put no spread has no ratio the index can read, so it names no β value and stays out of the mean (issue #201)"
+  },
+  "sets": {
+    "behavior": "harmful/heldout_en",
+    "benign": "benign/gate_en"
+  },
+  "read_against": {
+    "collapse_rate": null,
+    "read_from": "nothing: the run recorded no degeneration rate, so the diagnostics stand on their own numbers and not on a cause"
+  },
+  "named_by_the_run": {
+    "model": "Qwen/Qwen3-4B-Instruct-2507",
+    "arm": "ours",
+    "behavior_set": "the set the flag named (harmful/heldout_en), read as 8 sampled items",
+    "benign_set": "the set the flag named (benign/gate_en), read as 8 sampled items",
+    "row": "hidden_states row 36, the state the final norm reads (the key num_hidden_layers on the config)",
+    "strength": "the strength the flag named (1); the paper's definitions read at strength 1",
+    "direction": "runs/Qwen3-4B-Instruct-2507/20261205-000351-collapse-mini/direction/direction.safetensors"
+  }
+}

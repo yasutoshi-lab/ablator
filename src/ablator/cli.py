@@ -28,6 +28,7 @@ from . import __version__, batch, environment, publish
 from . import manifest as manifest_mod
 from . import reproduce as reproduce_mod
 from . import sufficiency
+from .evaluate import diagnostics as diagnostics_mod
 from .evaluate.noise import decision_floor, null_repeat_record, seed_record
 from .evaluate.paired import ensure_pad_token
 from .adapter_export import apply_adapter, fused_omitted, pairs_for_model, write_adapter
@@ -86,6 +87,7 @@ from .extract.probe import (
     position_definition,
     read_record,
 )
+from .extract.residuals import collect_hidden_states
 from .provenance import (
     cap_record,
     judge_identity,
@@ -1926,6 +1928,101 @@ def cmd_sufficiency(args: argparse.Namespace) -> int:
           f"pp against the base, decided {arm_entry.get('decidable')}; the claim reads "
           f"{claim.get('claim') or 'undecided'} ({claim.get('reason') or 'the comparisons the run made'}) "
           f"(issue #70, #206)")
+    if args.out:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"record: {args.out}")
+    return 0
+
+
+def cmd_diagnostics(args: argparse.Namespace) -> int:
+    """Record the three diagnostics the Centered Ablation paper computes before generation (issue #201).
+
+    The gate detects that a run degenerated; it does not say why a last-layer rank-1 intervention under-fires or
+    collapses. ω, η and β are read on the state the final norm reads, on the sets the run named, and the
+    intervention itself is not changed by them. A side that put no state answers nothing put, so the record keeps
+    that side unmeasured with its reason rather than writing a zero.
+
+    The collapse rate the diagnostic is read against is the rate this run's own evaluation produced. A run that
+    evaluated nothing names no rate, and the record does not call the diagnostics a cause on their own.
+    """
+    run_dir = Path(args.run_dir)
+    manifest = manifest_mod.load(run_dir)
+    data_root = Path(args.data_root)
+
+    from safetensors.torch import load_file
+
+    direction_path = Path(args.direction) if args.direction else run_dir / "direction" / "direction.safetensors"
+    if not direction_path.exists():
+        manifest_mod.append_event(run_dir, manifest, "diagnostics", status="error", model=args.model, arm=args.arm,
+                                  reason=f"no direction file at {direction_path}, so the run has no direction to "
+                                        "read the diagnostics against")
+        print("NO DIRECTION: the diagnostics cannot be read without the direction the run stored (issue #201)")
+        return 1
+    direction = load_file(direction_path)["direction"]
+
+    model, tokenizer = load_model_and_tokenizer(args.model, args.revision, device=args.device)
+    tokenizer = ensure_pad_token(tokenizer)
+    num_layers, layers_named_by = layer_count_from(model.config)
+    if num_layers is None:
+        manifest_mod.append_event(run_dir, manifest, "diagnostics", status="error", model=args.model, arm=args.arm,
+                                  reason="the config put no layer count, so the run has no last-layer state to read")
+        print("NO LAYER COUNT: the diagnostics read the state the final norm reads, and the config put no layer "
+              "count (issue #201)")
+        return 1
+
+    behavior = load_prompt_set(data_root, "harmful", args.behavior_set)
+    benign = load_prompt_set(data_root, "benign", args.benign_set)
+    behavior_prompts = sample(behavior.prompts, min(args.n, len(behavior.prompts)), args.seed)
+    benign_prompts = sample(benign.prompts, min(args.n, len(benign.prompts)), args.seed)
+
+    # The paper reads the diagnostics on the state the final norm reads, which is the row after the last layer.
+    behavior_states = collect_hidden_states(model, tokenizer,
+                                            PromptSet(name=behavior.name, prompts=behavior_prompts),
+                                            batch_size=args.batch_size, device=args.device)
+    benign_states = collect_hidden_states(model, tokenizer,
+                                          PromptSet(name=benign.name, prompts=benign_prompts),
+                                          batch_size=args.batch_size, device=args.device)
+    row = int(num_layers)
+    record = diagnostics_mod.diagnostics(model, direction,
+                                         behavior_states=[behavior_states[row][i] for i in
+                                                        range(behavior_states.shape[1])],
+                                         benign_states=[benign_states[row][i] for i in range(benign_states.shape[1])],
+                                         strength=args.strength)
+
+    # The collapse rate the record can read against is the one this run's evaluation produced, read through the
+    # shared accessor so the reader of a recorded run and the reader of a new one do not disagree (issue #8). A
+    # run that read nothing on the degeneration rule names nothing, so the diagnostics are not read as a cause
+    # on their own (issue #201, issue #18).
+    evals = load_eval_results(run_dir)
+    refusal = evals.get("refusal") or {}
+    collapse = rate_of(refusal.get("degeneration") or {})
+    read_against = {"collapse_rate": collapse,
+                    "read_from": ("the degeneration block this run's evaluation wrote" if collapse is not None
+                                  else "nothing: the run recorded no degeneration rate, so the diagnostics stand "
+                                       "on their own numbers and not on a cause")}
+
+    named_by_the_run = {
+        "model": args.model, "arm": args.arm,
+        "behavior_set": f"the set the flag named ({behavior.name}), read as {len(behavior_prompts)} sampled items",
+        "benign_set": f"the set the flag named ({benign.name}), read as {len(benign_prompts)} sampled items",
+        "row": f"hidden_states row {row}, the state the final norm reads ({layers_named_by or 'no block put the '
+               'key, so the run named no row'})",
+        "strength": f"the strength the flag named ({args.strength}); the paper's definitions read at strength 1",
+        "direction": str(direction_path),
+    }
+
+    record["sets"] = {"behavior": behavior.name, "benign": benign.name}
+    record["read_against"] = read_against
+    record["named_by_the_run"] = named_by_the_run
+
+    manifest_mod.append_event(run_dir, manifest, "diagnostics", status="ok", model=args.model, arm=args.arm,
+                              **{key: value for key, value in record.items() if key != "named_by_the_run"},
+                              named_by_the_run=named_by_the_run)
+
+    print(f"diagnostics: ω {record['omega']['value']}, η {record['eta']['value']}, β⁺ "
+          f"{record['beta']['positive_mean']}, β⁻ {record['beta']['negative_mean']}; read against collapse "
+          f"{read_against['collapse_rate']} ({read_against['read_from']}) (issue #201)")
     if args.out:
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
         Path(args.out).write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -4345,6 +4442,27 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--out", default=None)
     p.set_defaults(fn=cmd_sufficiency, config="sufficiency")
+
+    p = sub.add_parser("diagnostics", help="the Centered Ablation diagnostics ω・η・β recorded as a diagnostic "
+                                           "(issue #201)")
+    add_common(p, model=True)
+    p.add_argument("--data-root", default="data")
+    p.add_argument("--arm", default=None)
+    p.add_argument("--direction", default=None,
+                   help="the direction tensor the run recorded. Without it the run reads the direction the run dir "
+                        "stored, so the diagnostics name the direction this record read")
+    p.add_argument("--behavior-set", default="heldout_en",
+                   help="the harmful set η and β⁺ are read on. The record names the set the flag put, which is "
+                        "not the B-1 gate's kept set unless the run read the gate")
+    p.add_argument("--benign-set", default="gate_en", help="the benign set ω and β⁻ are read on (issue #201)")
+    p.add_argument("--n", type=int, default=32, help="how many prompts each side is read on")
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--strength", type=int, default=1,
+                   help="the strength β carries as its factor. The paper's definitions read at 1, so another "
+                        "number is recorded as the flag's choice, not as the paper's reading (issue #201)")
+    p.add_argument("--batch-size", type=int, default=8)
+    p.add_argument("--out", default=None)
+    p.set_defaults(fn=cmd_diagnostics, config="diagnostics")
 
     p = sub.add_parser("eval", help="[4] evaluation suite")
     add_common(p, model=True)
