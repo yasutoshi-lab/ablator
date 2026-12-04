@@ -231,6 +231,49 @@ def test_an_artifact_vllm_can_read_is_named_by_the_files_it_needs(tmp_path):
     assert "a weight shard, not a direction file" in out["missing"]
 
 
+def test_shards_under_their_own_names_are_read_from_the_index_weight_map(tmp_path):
+    """issue #174: the shards are the values of the index's `weight_map`, so an export that names its shards its
+    own way is readable, and a shard the index names but the directory lacks is named as missing."""
+    import json
+
+    art = tmp_path / "arm"
+    art.mkdir()
+    for name in ("config.json", "tokenizer_config.json", "tokenizer.json", "edited-part-1.safetensors",
+                 "edited-part-2.safetensors"):
+        (art / name).write_text("x", encoding="utf-8")
+    index = {"metadata": {"total_size": 2},
+             "weight_map": {"a.weight": "edited-part-1.safetensors", "b.weight": "edited-part-2.safetensors"}}
+    (art / "model.safetensors.index.json").write_text(json.dumps(index), encoding="utf-8")
+    out = backend.vllm_readable(art)
+    assert out["status"] == "readable" and out["missing"] == []
+
+    (art / "edited-part-2.safetensors").unlink()
+    out = backend.vllm_readable(art)
+    assert out["status"] == "not readable"
+    assert out["missing"] == ["edited-part-2.safetensors (named by the index's weight_map)"]
+
+    # The index's path is read as written: a file with the same basename at the root is not the indexed shard.
+    (art / "edited-part-2.safetensors").write_text("x", encoding="utf-8")
+    index["weight_map"]["b.weight"] = "shards/edited-part-2.safetensors"
+    (art / "model.safetensors.index.json").write_text(json.dumps(index), encoding="utf-8")
+    # vLLM reads the shards at the top of the directory, so a shard the index puts under a subdirectory is not one
+    # it loads, whether or not the file is there (PR #230 review round 2).
+    nested = ["shards/edited-part-2.safetensors (named by the index's weight_map under a subdirectory; vLLM reads "
+              "the shards at the top of the directory)"]
+    assert backend.vllm_readable(art)["missing"] == nested
+    (art / "shards").mkdir()
+    (art / "shards" / "edited-part-2.safetensors").write_text("x", encoding="utf-8")
+    out = backend.vllm_readable(art)
+    assert out["status"] == "not readable" and out["missing"] == nested
+
+    # An index whose weight_map is not a mapping is named, not raised on.
+    for broken in ({"weight_map": ["edited-part-1.safetensors"]}, ["not", "a", "dict"]):
+        (art / "model.safetensors.index.json").write_text(json.dumps(broken), encoding="utf-8")
+        out = backend.vllm_readable(art)
+        assert out["status"] == "not readable"
+        assert "a weight_map the index names as a mapping of tensors to shards" in out["missing"]
+
+
 def test_a_path_the_run_cannot_measure_is_recorded_as_derived(monkeypatch):
     monkeypatch.setattr(backend, "vllm_available", lambda: True)
     s = snap([(48 * GIB, 49 * GIB)])
