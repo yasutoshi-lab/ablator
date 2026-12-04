@@ -256,11 +256,15 @@ def test_shards_under_their_own_names_are_read_from_the_index_weight_map(tmp_pat
     (art / "edited-part-2.safetensors").write_text("x", encoding="utf-8")
     index["weight_map"]["b.weight"] = "shards/edited-part-2.safetensors"
     (art / "model.safetensors.index.json").write_text(json.dumps(index), encoding="utf-8")
-    out = backend.vllm_readable(art)
-    assert out["missing"] == ["shards/edited-part-2.safetensors (named by the index's weight_map)"]
+    # vLLM reads the shards at the top of the directory, so a shard the index puts under a subdirectory is not one
+    # it loads, whether or not the file is there (PR #230 review round 2).
+    nested = ["shards/edited-part-2.safetensors (named by the index's weight_map under a subdirectory; vLLM reads "
+              "the shards at the top of the directory)"]
+    assert backend.vllm_readable(art)["missing"] == nested
     (art / "shards").mkdir()
     (art / "shards" / "edited-part-2.safetensors").write_text("x", encoding="utf-8")
-    assert backend.vllm_readable(art)["status"] == "readable"
+    out = backend.vllm_readable(art)
+    assert out["status"] == "not readable" and out["missing"] == nested
 
     # An index whose weight_map is not a mapping is named, not raised on.
     for broken in ({"weight_map": ["edited-part-1.safetensors"]}, ["not", "a", "dict"]):

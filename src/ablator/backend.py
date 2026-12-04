@@ -869,14 +869,19 @@ def vllm_readable(artifact: str | Path) -> dict[str, Any]:
         else:
             # An index that holds no mapping names no shard a loader can follow (PR #230 review round 1).
             missing.append("a weight_map the index names as a mapping of tensors to shards")
-    held = {name for name in named if (path / name).is_file()}
+    # vLLM finds the shards with a glob at the top of the directory, not below it, so a shard the index puts in a
+    # subdirectory is one the loader does not read even when the file is there (PR #230 review round 2).
+    nested = {name for name in named if "/" in name or "\\" in name}
+    held = {name for name in named - nested if (path / name).is_file()}
     weights = sorted(held) + [n for n in present if n.endswith(".safetensors") and n not in held
                               and n.startswith("model")]
     if not weights:
         missing.append("a weight shard, not a direction file")
     # A shard the index names and the directory does not hold, at the path the index wrote, is a shard the loader
     # will look for and not find (PR #230 review round 1).
-    missing.extend(f"{name} (named by the index's weight_map)" for name in sorted(named - held))
+    missing.extend(f"{name} (named by the index's weight_map)" for name in sorted(named - held - nested))
+    missing.extend(f"{name} (named by the index's weight_map under a subdirectory; vLLM reads the shards at the "
+                   "top of the directory)" for name in sorted(nested))
     return {"artifact": str(path), "files": present, "missing": missing,
             "status": "readable" if not missing else "not readable",
             "weights_format": "safetensors" if shards else "none named"}
