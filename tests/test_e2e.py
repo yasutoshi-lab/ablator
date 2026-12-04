@@ -462,6 +462,10 @@ def test_full_cli_pipeline(tiny_model_and_tokenizer, tmp_path):
     # nothing violated, so a run that did not violate is distinguishable from one that did not say.
     assert manifest["edit"].get("multi_start") == 3
     assert isinstance(manifest["edit"].get("monotonic_violations"), list)
+    # The record says whether the run's points could have shown a violation; with the grid on, they could
+    # (issue #257, PR #324 review round 2).
+    assert manifest["edit"]["monotonicity_checked"] in (True, False)
+    assert manifest["edit"]["monotonicity_by_stage"]
     assert all("monotonic_violation_at" in t and "grid" in t for t in manifest["edit"]["search_trace"])
     assert all("energy_removed" in t and t["energy_ok"] for t in manifest["edit"]["search_trace"])
 
@@ -632,6 +636,29 @@ def test_a_bisection_step_is_not_a_violation_and_a_recorded_one_runs_the_grid(ti
     assert violation["stage"] == 1 and violation["post_hoc"] is True
     assert violation["alpha"] > violation["below_infeasible_at"]
     assert result2["chosen"]["grid"] is True and result2["chosen"]["alpha_attn"] > 0.625
+
+    # The stage-1 grid runs before stage 2, so stage 2 is searched at the attention strength the grid recovered,
+    # not at the bisection's local maximum (PR #324 review round 2). Attention is feasible up to 0.3 and again at
+    # 0.75 to 0.8; the MLP side up to 0.5. The refusal target is put out of reach so stage 2 runs.
+    def stub3(alpha_attn, alpha_mlp, from_grid=False):
+        if alpha_mlp == 0.0:
+            feasible = alpha_attn <= 0.3 or 0.75 <= alpha_attn <= 0.8
+        else:
+            feasible = alpha_mlp <= 0.5
+        trial = {"alpha_attn": alpha_attn, "alpha_mlp": alpha_mlp, "kl": 0.0, "refusal_rate": 0.5,
+                 "overrefusal": 0, "energy_removed": 0.0, "energy_ok": True,
+                 "kl_ok": feasible, "over_ok": True, "capability_ok": True,
+                 "at_ceiling": False, "monotonic_violation_at": None, "grid": bool(from_grid)}
+        search.trace.trials.append(trial)
+        return trial
+
+    search.trace = SearchTrace()
+    search._evaluate_trial = stub3
+    search.refusal_target = -1.0
+    result3 = search.run(direction, base, alpha_max=1.0, iterations=4)
+    stage2 = [t for t in result3["trace"] if t["alpha_mlp"]]
+    assert stage2 and all(t["alpha_attn"] == 0.75 for t in stage2)
+    assert result3["monotonicity_by_stage"][1].startswith("checked")
 
 
 def test_rank_choice_needs_a_decidable_margin(tiny_model_and_tokenizer):
