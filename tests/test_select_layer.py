@@ -149,3 +149,33 @@ def test_three_layers_still_compare_against_the_fixed_layer(monkeypatch):
     sel = select_mod.select_layer(_stub(3), None, torch.zeros(4, 4), PromptSet("h", ["p"] * 8),
                                   PromptSet("g", ["q"] * 8), device="cpu")
     assert sel["fixed_layer"] == 1 and sel["fixed_layer_comparison"] in ("made", "not_needed")
+
+
+def test_offloaded_gains_are_read_from_the_offload_hook():
+    """PR #236 review round 1: an offloaded norm keeps a meta placeholder; the gain is read from the hook's map."""
+    from accelerate import cpu_offload
+
+    from ablator.edit.weights import find_edit_modules, resolve_gammas
+
+    model = _tiny_gemma2(2)
+    modules = find_edit_modules(model)
+    expected = resolve_gammas(model, modules)
+    expected = {side: {k: v.clone() for k, v in gains.items()} for side, gains in expected.items()}
+    cpu_offload(model, execution_device=torch.device("cpu"))
+    assert model.model.layers[0].post_attention_layernorm.weight.device.type == "meta"
+    gammas = resolve_gammas(model, modules)
+    for side in ("attn", "mlp"):
+        for layer, gain in expected[side].items():
+            assert gammas[side][layer].device.type != "meta"
+            assert torch.equal(gammas[side][layer], gain)
+
+
+def test_a_meta_gain_without_a_hook_is_an_error():
+    from ablator.edit.weights import find_edit_modules, resolve_gammas
+
+    model = _tiny_gemma2(1)
+    modules = find_edit_modules(model)
+    norm = model.model.layers[0].post_attention_layernorm
+    norm.weight = torch.nn.Parameter(torch.empty(8, device="meta"))
+    with pytest.raises(ValueError, match="meta device"):
+        resolve_gammas(model, modules)
