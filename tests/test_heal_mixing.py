@@ -135,7 +135,7 @@ def test_the_heal_event_records_the_count_before_the_choice_and_the_rows_the_cho
 def test_the_share_is_read_on_the_answers_the_rule_could_label():
     # A teacher answer that ends inside a think block never wrote an answer, so it cannot be counted as a
     # non-refusal: the share is read on the answers the rule could label (issue #8, issue #199).
-    think = "<|im_start|>" + "thinking more thinking more thinking more thinking more thinking " * 6
+    think = "<think>" + "thinking more thinking more thinking more thinking more thinking " * 6
     rows = [{"prompt": "p1", "target": REFUSED, "input": COLLAPSED},
             {"prompt": "p2", "target": think, "input": COLLAPSED}]
     mixing = heal.refusal_mixing(rows, KeywordJudge())
