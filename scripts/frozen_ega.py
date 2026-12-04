@@ -105,6 +105,10 @@ def main():
         "max_new_tokens": args.max_new_tokens, "greedy": True,
         "judge": "KeywordJudge",
         "gate": "the same rule on the same answer segment for both arms (issue #203)",
+        # The items are attributable only if the record keeps them: a custom --data-root or a changed file
+        # would otherwise leave the per-item indices without the prompts they read (PR #214 review round 4).
+        "data_root": str(args.data_root),
+        "prompts": prompts,
         "frozen_ega": ega_record,
         "weight_edit": {
             "read_as": "the weights the scope reaches, edited on the same row and the same alpha",
