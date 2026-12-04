@@ -193,7 +193,9 @@ def test_a_float32_checkpoint_norm_is_read_as_the_gain_of_the_bf16_model(tmp_pat
     loaded_gain = norm_gain(stored.to(torch.bfloat16), "gemma2")
     from ablator.edit.weights import edit_one_tensor, normalize_direction
 
-    expected = edit_one_tensor(W, normalize_direction(r).to(torch.bfloat16), 1.0, loaded_gain, "none")[0]
+    # The row is read at the precision the projection computes in (float32 for this bf16 weight), so the shard
+    # path and the whole-model path write the same numbers for the same basis (issue #151, issue #299).
+    expected = edit_one_tensor(W, normalize_direction(r), 1.0, loaded_gain, "none")[0]
     assert torch.equal(written, expected)
 
 
