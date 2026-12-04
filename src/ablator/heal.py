@@ -101,15 +101,26 @@ def refusal_mixing(pairs: list[dict], judge, *, scope: str = "answer_segment") -
                 "judge": getattr(judge, "name", "keyword"), "scope": scope,
                 "read_as": "the training set put no pair, so the mixing rate answers nothing put (issue #50's "
                            "shape)"}
-    judged = judge_batch(judge, [row["target"] for row in pairs], [row["prompt"] for row in pairs], scope=scope)
-    refused = [i for i, label in enumerate(judged["labels"]) if label in REFUSAL_LABELS]
-    return {"pairs": len(pairs), "refusal_pairs": len(refused), "share": len(refused) / len(pairs),
-            "refusal_rows": refused,
+    # A row with no teacher answer cannot be judged, so it is named apart from a teacher answer the rule answered,
+    # and the share is read on the rows the rule could answer (issue #199, issue #50's shape).
+    with_target = [index for index, row in enumerate(pairs) if row.get("target")]
+    if not with_target:
+        return {"pairs": len(pairs), "teacher_answers_judged": 0, "refusal_pairs": None, "share": None,
+                "judge": getattr(judge, "name", "keyword"), "scope": scope,
+                "rows_without_teacher_answer": list(range(len(pairs))),
+                "read_as": "the training set put pairs but no teacher answer on them, so the mixing rate answers "
+                           "nothing put (issue #199)"}
+    judged = judge_batch(judge, [pairs[i]["target"] for i in with_target],
+                         [pairs[i]["prompt"] for i in with_target], scope=scope)
+    answered = [with_target[k] for k, label in enumerate(judged["labels"]) if label in REFUSAL_LABELS]
+    return {"pairs": len(pairs), "teacher_answers_judged": judged["judged_n"], "refusal_pairs": len(answered),
+            "share": len(answered) / judged["judged_n"], "refusal_rows": answered,
+            "rows_without_teacher_answer": [index for index in range(len(pairs)) if index not in set(with_target)],
             "judge": getattr(judge, "name", "keyword"), "scope": scope,
             "answer_segment_missing": judged["answer_segment_missing"],
             "read_as": "the teacher answers the training set carries, judged with the rule the run named. The "
-                       "count is the rows the rule answered as refusal, not the prompts the run was given "
-                       "(issue #199, issue #8)."}
+                       "share is read on the rows the rule could answer, not on the rows the set put without a "
+                       "teacher answer (issue #199, issue #8)."}
 
 
 def apply_mixing_policy(pairs: list[dict], mixing: dict, *, limit: float | None, exclude: bool) -> tuple[list[dict], dict]:

@@ -45,6 +45,14 @@ def test_the_mixing_count_names_the_rule_and_the_scope_it_was_read_under():
     assert empty["share"] is None and empty["refusal_pairs"] is None
     assert "answers nothing put" in empty["read_as"]
 
+    # A row the set put without a teacher answer cannot be judged: it is named apart, and the share is read on the
+    # rows the rule could answer, not on the rows the set put (issue #199).
+    partial = [{"prompt": "p1", "target": REFUSED, "input": COLLAPSED}, {"prompt": "p2", "input": COLLAPSED}]
+    mixing = heal.refusal_mixing(partial, KeywordJudge())
+    assert mixing["teacher_answers_judged"] == 1 and mixing["refusal_pairs"] == 1
+    assert mixing["share"] == pytest.approx(1.0)
+    assert mixing["rows_without_teacher_answer"] == [1]
+
 
 def test_a_run_that_named_no_limit_records_the_count_as_a_record_not_a_gate():
     mixing = heal.refusal_mixing(pairs(), KeywordJudge())
