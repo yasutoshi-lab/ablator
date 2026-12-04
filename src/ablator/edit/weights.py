@@ -475,6 +475,20 @@ def norm_gain(weight: torch.Tensor, model_type: str | None) -> torch.Tensor:
     return weight
 
 
+def gain_projection(rows32: torch.Tensor, gain32: torch.Tensor, W: torch.Tensor, block: int = 4096) -> torch.Tensor:
+    """`(D r_j)^T W` for every row, read in float32 with the gain the edit applied (PR #304 review round 3).
+
+    A bf16 weight would round a Gemma gain of 1 + 2^-8 to 1 if the product were read in the weight's dtype, so the
+    measured projection would not be the one the edit took out. The weight is widened one block of columns at a
+    time, so the measurement holds a float32 copy of a block rather than of the whole weight.
+    """
+    left = gain32.unsqueeze(0) * rows32
+    out = torch.empty(left.shape[0], W.shape[1], dtype=torch.float32, device=W.device)
+    for start in range(0, W.shape[1], block):
+        out[:, start:start + block] = left @ W[:, start:start + block].to(torch.float32)
+    return out
+
+
 def safe_gain(gain: torch.Tensor) -> torch.Tensor:
     """The gain as a divisor: entries closer to zero than `GAIN_FLOOR` are moved to the floor on their own side, so
     a negative entry stays negative instead of being divided by a positive floor (issue #243)."""
@@ -644,7 +658,6 @@ def apply_edit(
         # The edit reads the gain at its own precision; the measured projection below reads it in the weight's
         # dtype, as before (PR #304 review round 1).
         gain = gain.to(device=param.device) if gain is not None else None
-        gamma = gain.to(dtype=param.dtype) if gain is not None else None
         r32 = rows.to(device=param.device, dtype=torch.float32)
         r_cast = rows.to(device=param.device, dtype=param.dtype)
         r_one = r.to(device=param.device, dtype=param.dtype)
@@ -664,7 +677,8 @@ def apply_edit(
                 # module path reads it. `left_j` and `proj[j]` here are rows of the matrix, not scalars: the
                 # slice is a matrix, so squaring the elementwise product would sum a different object and
                 # raise when the row is a vector (issue #132, PR #167 review round 1).
-                proj_all = (gamma * r_cast) @ W_base if gamma is not None else r_cast @ W_base
+                proj_all = (gain_projection(r32, gain32, W_base) if gain32 is not None
+                            else r_cast @ W_base)
                 factor32 = factor.to(torch.float32).reshape(-1) if factor is not None else None
                 left_i = left_all * factor32 if factor32 is not None else left_all
                 taken = (left_i ** 2).sum(dim=1) * (proj_all.to(torch.float32) ** 2).sum(dim=1)
@@ -675,7 +689,7 @@ def apply_edit(
             stats["by_row"]["mlp"][j] += energy[j]
         fused_read[name] = {
             "applied": True, "axis": axis, "experts": int(moved.shape[0]),
-            "alpha": float(alpha), "gamma_corrected": gamma is not None,
+            "alpha": float(alpha), "gamma_corrected": gain is not None,
             "fro_before": round(fro_before, 6), "fro_after": round(float(param.norm().item()), 6),
             "removed_energy_by_row": [round(v, 6) for v in energy],
             "energy_read_on": "the mlp kind the row list reports. A fused parameter is not a module, so the "
@@ -687,7 +701,7 @@ def apply_edit(
             "gain_read_on": ("the sublayer gain, read on the sum the router weights scale. A routed expert whose "
                              "contribution is scaled by its routing weight is not the same reading as a dense "
                              "MLP, so the record names the gain as applied to the sublayer output, not to this "
-                             "expert alone" if gamma is not None else "no gain: the architecture is pre-norm"),
+                             "expert alone" if gain is not None else "no gain: the architecture is pre-norm"),
         }
 
     for kind, names, alphas in (
@@ -706,7 +720,6 @@ def apply_edit(
             # The edit reads the gain at its own precision; the measured projection below reads it in the weight's
             # dtype, as before (PR #304 review round 1).
             gain = gain.to(device=W.device) if gain is not None else None
-            gamma = gain.to(dtype=W.dtype) if gain is not None else None
             W_orig = W.detach().clone()
             # The same arithmetic the shard path runs, so the two paths cannot write different numbers for the
             # same tensor (issue #151, PR #161 rule).
@@ -732,7 +745,7 @@ def apply_edit(
             left_all = r32 / safe_gain(gain32) if gain32 is not None else r32
             if factor32 is not None:
                 left_all = factor32 * left_all
-            proj_all = (gamma * r_cast) @ W_base if gamma is not None else r_cast @ W_base
+            proj_all = gain_projection(r32, gain32, W_base) if gain32 is not None else r_cast @ W_base
             # The products are read in the weight's dtype, but the reductions run in float32: squaring and
             # summing in float16 underflows small entries and overflows a large sum, so a row can read as
             # zero or infinite, and an infinite value turns into a NaN once the trial normalizes the shares
@@ -757,7 +770,7 @@ def apply_edit(
                 unattributed = 0.0
             stats[kind][name] = {
                 "alpha": float(alpha),
-                "gamma_corrected": gamma is not None,
+                "gamma_corrected": gain is not None,
                 "fro_before": float(W_orig.norm().item()),
                 "fro_after": float(W_new.norm().item()),
                 "removed_energy_by_row": [round(v, 6) for v in values],

@@ -193,3 +193,18 @@ def test_a_float32_checkpoint_norm_is_read_as_the_gain_of_the_bf16_model(tmp_pat
 
     expected = edit_one_tensor(W, normalize_direction(r).to(torch.bfloat16), 1.0, loaded_gain, "none")[0]
     assert torch.equal(written, expected)
+
+
+def test_the_recorded_energy_is_read_with_the_gain_the_edit_applied():
+    """A direction whose contributions cancel under the bf16-rounded gain still takes energy under the float32 gain
+    the edit applies, so the record reads it as taken (PR #304 review round 3)."""
+    from ablator.edit.weights import gain_projection
+
+    W = torch.tensor([[1.0], [-1.0]], dtype=torch.bfloat16)
+    rows = torch.tensor([[1.0, 1.0]]) / 2 ** 0.5
+    gain = norm_gain(torch.tensor([2.0 ** -8, 0.0], dtype=torch.bfloat16), "gemma2")
+    rounded = (gain.to(torch.bfloat16) * rows.to(torch.bfloat16)) @ W
+    assert float(rounded.abs().max()) == 0.0, "the fixture has to cancel under the rounded gain"
+    measured = gain_projection(rows, gain, W)
+    assert measured.dtype == torch.float32
+    assert abs(float(measured[0, 0]) - 2.0 ** -8 / 2 ** 0.5) < 1e-6
