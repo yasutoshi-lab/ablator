@@ -40,7 +40,12 @@ def _last_position_logits(model, inputs, ref_device=None) -> torch.Tensor:
     if getattr(device, "type", "") == "mps":
         logits = logits.cpu()
     logits = logits.double()
-    return logits if ref_device is None else logits.to(ref_device)
+    # A reference device that cannot hold the width the computation reads cannot be followed back off it:
+    # moving the row to MPS after the conversion would drop the float64 side the boundary decision is read on
+    # (issue #204, PR #212 review round 2).
+    if ref_device is None or getattr(ref_device, "type", "") == "mps":
+        return logits
+    return logits.to(ref_device)
 
 
 def _kl(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:

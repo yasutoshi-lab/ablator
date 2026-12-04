@@ -51,6 +51,23 @@ def test_the_row_is_read_on_a_device_that_can_hold_float64_when_the_model_runs_o
     assert read.dtype == torch.float64
 
 
+def test_a_reference_device_that_cannot_hold_float64_does_not_pull_the_row_back():
+    # The public KL paths pass the model's own device as the reference device, so a row read off MPS would be
+    # asked back to MPS after the conversion (issue #204, PR #212 review round 2). The comparison keeps the side
+    # that can hold the width, so the reference name does not move the row back onto a device that cannot.
+    from ablator.evaluate import divergence
+
+    read = divergence._last_position_logits(FakeModel(torch.zeros(1, 2, 4, dtype=torch.bfloat16)), {},
+                                            ref_device=SimpleNamespace(type="mps"))
+    assert read.device.type == "cpu"
+    assert read.dtype == torch.float64
+    # A reference device that can hold float64 keeps the device the run named.
+    read_back = divergence._last_position_logits(FakeModel(torch.zeros(1, 2, 4, dtype=torch.bfloat16)), {},
+                                                  ref_device=torch.device("cpu"))
+    assert read_back.device.type == "cpu"
+    assert read_back.dtype == torch.float64
+
+
 def test_the_float64_computation_keeps_a_row_that_float32_rounds_to_zero():
     # At 1e8 the spacing a float32 row can keep is 8, so the two rows are one row on float32 storage: a KL read
     # on the rounded storage answers zero. The float64 row keeps the difference, and the sum reads it. A
