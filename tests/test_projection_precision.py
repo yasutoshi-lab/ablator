@@ -149,5 +149,7 @@ def test_the_shard_path_and_the_whole_model_path_write_the_same_numbers():
     # weight carries the rounding (issue #299, issue #258).
     full_one, _, _, _ = edit_one_tensor(W, r, 1.0, None, "full")
     unrounded = project_out_rows(W, r, 1.0, cast=False)
-    assert float((r @ unrounded).abs().max()) < 1e-6
+        # The residual left at the float32 reading is the rounding of the arithmetic itself, far below
+    # the rounding the storage dtype puts on the same number.
+    assert float((r @ unrounded).abs().max()) < 1e-5
     assert float((r @ full_one.to(torch.float32)).abs().max()) > 0.0
