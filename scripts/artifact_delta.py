@@ -64,10 +64,14 @@ class Checkpoint:
             self.dir = snapshot_dir(self.path)
             self.map = weight_map(self.dir)
 
+    def _key(self, info: dict[str, Any]) -> str | None:
+        """The checkpoint key a gguf record names, read through its family's mapping (issue #277)."""
+        return delta.hf_key(info["name"], delta.family_of(self.gguf["metadata"]))
+
     def named(self) -> list[str]:
         """The checkpoint keys the file names, in the order the record reads them (issue #97)."""
         if self.gguf is not None:
-            return [delta.hf_key(info["name"]) for info in self.gguf["tensors"]]
+            return [self._key(info) for info in self.gguf["tensors"]]
         if self.map is not None:
             return sorted(self.map)
         with safe_open(self.path, framework="pt") as f:
@@ -90,7 +94,7 @@ class Checkpoint:
             tensor = self.get_raw(key)
             return DTYPE_NAMES.get(tensor.dtype) if tensor is not None else None
         for info in self.gguf["tensors"]:
-            if delta.hf_key(info["name"]) == key:
+            if self._key(info) == key:
                 return info["type"]
         return None
 
@@ -99,13 +103,31 @@ class Checkpoint:
         matched on (issue #97, PR #110 review round 3)."""
         if self.gguf is not None:
             return self._gguf_tensor(key)
-        file = self.map.get(key) if self.map is not None else self.path.name
-        if self.map is not None and file is None:
+        found = self.resolved_key(key)
+        if found is None:
             return None
+        file = self.map[found] if self.map is not None else self.path.name
         with safe_open(self.dir / file, framework="pt") as f:
-            if key not in f.keys():  # noqa: SIM118
-                return None
-            return f.get_tensor(key)
+            return f.get_tensor(found)
+
+    def resolved_key(self, key: str) -> str | None:
+        """The key a safetensors checkpoint carries a mapped key under, or None when it carries none of them.
+
+        A checkpoint whose decoder sits inside a multimodal model carries the mapped key under its decoder prefix,
+        so a base and a safetensors control are both read there (issue #277, PR #344 review round 2). A gguf is
+        read by its own names, so the key is its own.
+        """
+        if self.gguf is not None:
+            return key
+        for candidate in delta.decoder_key_candidates(key):
+            if self.map is not None:
+                if candidate in self.map:
+                    return candidate
+                continue
+            with safe_open(self.path, framework="pt") as f:
+                if candidate in f.keys():  # noqa: SIM118
+                    return candidate
+        return None
 
     def get(self, key: str) -> torch.Tensor | None:
         """One tensor as float64, read for a comparison (issue #97, PR #110 review round 2)."""
@@ -115,15 +137,19 @@ class Checkpoint:
     def _gguf_tensor(self, key: str) -> torch.Tensor | None:
         if self.gguf is not None:
             for info in self.gguf["tensors"]:
-                if delta.hf_key(info["name"]) != key:
+                if self._key(info) != key:
                     continue
                 size = delta.block_size(info["type"], info["dims"])
                 if not size or info["type"] not in delta.DEQUANTIZABLE:
                     return None
                 start = self.gguf["data_start"] + info["offset"]
                 block = self.data[start:start + size]
-                return torch.from_numpy(delta.dequantize(block, info["type"], info["dims"])).reshape(
+                tensor = torch.from_numpy(delta.dequantize(block, info["type"], info["dims"])).double().reshape(
                     delta.hf_shape(info["dims"]))
+                # A control goes through the same conversion as the level, so it is taken back the same way, at the
+                # same float64 the level is, and a tensor the run cannot take back is not read against the base
+                # (issue #277, PR #344 review round 3).
+                return delta.undo_conversion(tensor, info["name"], self.gguf["metadata"])[0]
             return None
         if self.map is not None:
             file = self.map.get(key)
@@ -144,7 +170,7 @@ class Checkpoint:
         if self.gguf is None:
             return None
         for info in self.gguf["tensors"]:
-            if delta.hf_key(info["name"]) == key:
+            if self._key(info) == key:
                 return info
         return None
 
@@ -268,7 +294,8 @@ def build_record(args) -> dict[str, Any]:
 def _control_row(control: Checkpoint, key: str, base: Checkpoint, basis: torch.Tensor, hidden: int, top_k: int,
                  level_path: str, level: str, layout: str = "basis") -> dict[str, Any]:
     """The control's row for the same tensor, read through the same format (issue #97, PR #110 round 1)."""
-    tensor, base_tensor = control.get(key), base.get(key)
+    # The base is read under the decoder prefix it carries, as the level's row read it (issue #277).
+    tensor, (base_tensor, _base_key) = control.get(key), delta.base_tensor(base, key)
     if tensor is None or base_tensor is None:
         return {"status": "cannot be read", "kind": "control", "row_kind": delta.ROW_KIND["control"],
                 "artifact": str(control.path),
