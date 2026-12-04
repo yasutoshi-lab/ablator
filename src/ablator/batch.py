@@ -265,16 +265,18 @@ def render_once(tokenizer, prompts: list[str]) -> list[str]:
     return list(prompts)
 
 
-def stop_ids(model: Any, tokenizer: Any) -> set[int]:
-    """The ids a greedy generation stops a row on: the model's generation config and the tokenizer's eos."""
-    ids: set[int] = set()
+def stop_ids(model: Any) -> set[int]:
+    """The ids `generate` stops a row on: the model's generation config, the set `generate` reads.
+
+    The tokenizer's eos is not added. When it differs from the configured ids, `generate` does not stop on it, and a
+    row that wrote it as an ordinary token would be cut short in the count (issue #190, PR #229 review round 1).
+    """
     configured = getattr(getattr(model, "generation_config", None), "eos_token_id", None)
-    for value in (configured, getattr(tokenizer, "eos_token_id", None)):
-        if isinstance(value, int):
-            ids.add(value)
-        elif isinstance(value, (list, tuple)):
-            ids.update(int(v) for v in value)
-    return ids
+    if isinstance(configured, int):
+        return {configured}
+    if isinstance(configured, (list, tuple)):
+        return {int(v) for v in configured}
+    return set()
 
 
 def generated_token_count(generated: Any, stops: set[int]) -> int:
@@ -345,15 +347,19 @@ def resolve(model, tokenizer, prompts: list[str], *, requested: Any, kind: str,
                 pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
                 out = model.generate(**inputs, max_new_tokens=max_new_tokens or 8, do_sample=False,
                                      pad_token_id=pad_id)
-                count = generated_token_count(out[:, prompt_len:], stop_ids(model, tokenizer))
+                count = None
                 count_named_as = ("tokens the trial generated, each row counted up to and including its first "
-                                  "eos; the fill after a row stopped is not counted")
+                                  "stop id from the generation config; the fill after a row stopped is not counted")
             else:
                 model(**inputs)
                 count = int(inputs["input_ids"].numel())
                 count_named_as = "input tokens the forward pass read; a forward-only trial generates nothing"
         sync()
         elapsed = clock() - start
+        if count is None:
+            # Counted after the timer stops: reading the rows to the host is not part of the generation the trial
+            # times (issue #190, PR #229 review round 1).
+            count = generated_token_count(out[:, prompt_len:], stop_ids(model))
         return dict(trial_rate(count, elapsed), count_named_as=count_named_as,
                     batch_size_asked=size, items_the_trial_read=min(size, len(texts)),
                     device_named=str(target))

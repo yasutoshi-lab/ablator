@@ -527,6 +527,50 @@ def test_a_row_that_stopped_early_is_not_counted_through_its_fill():
     # A tokenizer whose pad is its eos pads with the stop id itself; the first one ends the row.
     assert batch.generated_token_count(torch.tensor([[5, 2, 2, 2]]), {2}) == 2
 
-    model = SimpleNamespace(generation_config=SimpleNamespace(eos_token_id=[2, 3]))
-    assert batch.stop_ids(model, SimpleNamespace(eos_token_id=4)) == {2, 3, 4}
-    assert batch.stop_ids(SimpleNamespace(), SimpleNamespace(eos_token_id=None)) == set()
+    # The stop set is the one generate reads: the generation config's, not the tokenizer's eos (PR #229 review
+    # round 1).
+    assert batch.stop_ids(SimpleNamespace(generation_config=SimpleNamespace(eos_token_id=[2, 3]))) == {2, 3}
+    assert batch.stop_ids(SimpleNamespace(generation_config=SimpleNamespace(eos_token_id=2))) == {2}
+    assert batch.stop_ids(SimpleNamespace()) == set()
+
+
+def test_the_count_is_read_after_the_timer_stops(monkeypatch):
+    """PR #229 review round 1: reading the rows to the host is not part of the generation the trial times."""
+    import torch
+    from types import SimpleNamespace
+
+    events = []
+
+    class Inputs(dict):
+        def to(self, device):
+            return self
+
+    class Tokenizer:
+        chat_template = None
+        pad_token_id = 0
+        eos_token_id = 2
+
+        def __call__(self, texts, **kwargs):
+            return Inputs(input_ids=torch.zeros((len(texts), 3), dtype=torch.long))
+
+    class Model:
+        generation_config = SimpleNamespace(eos_token_id=2)
+
+        def parameters(self):
+            return iter([torch.zeros(1)])
+
+        def generate(self, **kwargs):
+            return torch.tensor([[0, 0, 0, 5, 2, 0]] * kwargs["input_ids"].shape[0])
+
+    real = batch.generated_token_count
+    monkeypatch.setattr(batch, "generated_token_count", lambda *a: (events.append("count"), real(*a))[1])
+
+    def clock():
+        events.append("clock")
+        return float(len(events))
+
+    record = batch.resolve(Model(), Tokenizer(), ["a b"], requested="auto", kind="generation", max_new_tokens=3,
+                           limit=1, warmup=0, sample_n=1, seed=0, named_by="the test", host="test host",
+                           model_name="test model", clock=clock)
+    assert events[:3] == ["clock", "clock", "count"]
+    assert record["trials"][0]["status"] == "measured"
