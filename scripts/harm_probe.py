@@ -200,7 +200,7 @@ def main() -> None:
                                  named_by="the calibration part of each pool, sampled by seed",
                                  seed_named_by=f"the flag named {args.seed}", host=batch.host_name(),
                                  model_name=args.model, run_trial=collector_trial)
-    args.batch_size = batch_record["used"]
+    args.batch_size = batch.used_size(batch_record)  # raises with the search's reason when nothing was measured
     cal_h = collect_position_states(model, tokenizer, cal_harmful, batch_size=args.batch_size, device=args.device)
     cal_l = collect_position_states(model, tokenizer, cal_harmless, batch_size=args.batch_size, device=args.device)
     directions = {position: harm_direction(cal_h[position]["states"], cal_l[position]["states"], layer)

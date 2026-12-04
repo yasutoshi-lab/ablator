@@ -574,3 +574,99 @@ def test_the_count_is_read_after_the_timer_stops(monkeypatch):
                            model_name="test model", clock=clock)
     assert events[:3] == ["clock", "clock", "count"]
     assert record["trials"][0]["status"] == "measured"
+
+
+def test_a_cache_that_cannot_be_read_is_named_and_measured_again(tmp_path):
+    """issue #176: an interrupted cache write leaves a file the reader cannot parse. The run names it, measures
+    again, and replaces it through a temporary file and a rename."""
+    path = tmp_path / "cache.json"
+    path.write_text('[{"model": "m", "host": "h", "ki', encoding="utf-8")
+    cache = batch.read_cache(path, "m", "h", "generation", 8)
+    assert cache["cache_unreadable"]["path"] == str(path)
+    record = batch.search(lambda size: {"tokens_per_s": float(size), "items_the_trial_read": size},
+                          kind="generation", max_new_tokens=8, requested="auto", limit=2, warmup=0,
+                          sample=["a"] * 2, seed=0, named_by="the test", cache=cache)
+    assert record["measured"] is True and record["used"] == 2
+    assert record["cache_unreadable"]["path"] == str(path)
+
+    entries, unreadable = batch.read_cache_entries(path)
+    assert entries == [] and unreadable
+    batch.write_cache_entries(path, [batch.cache_record(record, "m", "h")])
+    assert batch.read_cache(path, "m", "h", "generation", 8)["adopted"] == 2
+    assert [p.name for p in tmp_path.iterdir()] == ["cache.json"]  # no temporary file is left behind
+
+
+def test_every_search_path_names_the_size_it_uses():
+    """issue #176: the reused path and the path that measured nothing both carry `used`, and `used_size` raises
+    with the search's reason when there is none."""
+    import pytest
+
+    cache = {"adopted": 4, "kind": "generation", "max_new_tokens": 8, "read_from": "an earlier run"}
+    reused = batch.search(lambda size: {}, kind="generation", max_new_tokens=8, requested="auto", limit=2,
+                          sample=["a"], seed=0, named_by="the test", cache=cache)
+    assert reused["used"] == 4 and batch.used_size(reused) == 4
+
+    def fail(size):
+        raise RuntimeError("out of memory")
+
+    nothing = batch.search(fail, kind="generation", max_new_tokens=8, requested="auto", limit=2, warmup=0,
+                           sample=["a"], seed=0, named_by="the test", clear=lambda: True)
+    assert "used" in nothing and nothing["used"] is None
+    with pytest.raises(RuntimeError, match="measured nothing"):
+        batch.used_size(nothing)
+
+
+def test_a_symlinked_cache_is_written_at_the_file_it_points_to(tmp_path):
+    """PR #232 review round 1: the rename replaces the file the link names, not the link, so every path that names
+    the shared cache reads the new entry."""
+    shared = tmp_path / "shared" / "cache.json"
+    shared.parent.mkdir()
+    shared.write_text("[]", encoding="utf-8")
+    link = tmp_path / "cache.json"
+    link.symlink_to(shared)
+    assert batch.write_cache_entries(link, [{"model": "m"}]) == "through a temporary file and a rename"
+    assert link.is_symlink()
+    assert batch.read_cache_entries(shared)[0] == [{"model": "m"}]
+
+
+def test_a_cache_write_that_cannot_make_a_temporary_file_keeps_the_old_cache(tmp_path, monkeypatch):
+    """PR #232 review round 2: only a directory that refuses a new file falls back to the in-place write; another
+    failure keeps the old cache, and a symlink loop is raised as an OSError the caller names."""
+    import errno
+    import tempfile
+
+    import pytest
+
+    path = tmp_path / "cache.json"
+    path.write_text('[{"model": "old"}]', encoding="utf-8")
+
+    def no_space(*args, **kwargs):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(tempfile, "mkstemp", no_space)
+    with pytest.raises(OSError):
+        batch.write_cache_entries(path, [{"model": "new"}])
+    assert batch.read_cache_entries(path)[0] == [{"model": "old"}]
+
+    def refused(*args, **kwargs):
+        raise PermissionError(errno.EACCES, "Permission denied")
+
+    monkeypatch.setattr(tempfile, "mkstemp", refused)
+    assert batch.write_cache_entries(path, [{"model": "new"}]).startswith("in place")
+    assert batch.read_cache_entries(path)[0] == [{"model": "new"}]
+
+    monkeypatch.undo()
+    loop = tmp_path / "loop.json"
+    loop.symlink_to(loop)
+    with pytest.raises(OSError):
+        batch.write_cache_entries(loop, [])
+
+
+def test_a_symlink_to_a_cache_not_written_yet_is_written_at_its_target(tmp_path):
+    """PR #232 review rounds 3 to 5: a link whose target does not exist yet is written at that target, through a
+    temporary file, with the directories it needs."""
+    target = tmp_path / "shared" / "not-yet" / "cache.json"
+    link = tmp_path / "cache.json"
+    link.symlink_to(target)
+    assert batch.write_cache_entries(link, [{"model": "m"}]) == "through a temporary file and a rename"
+    assert link.is_symlink() and batch.read_cache_entries(target)[0] == [{"model": "m"}]
