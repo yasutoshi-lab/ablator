@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -97,3 +98,26 @@ def test_a_worker_holding_the_pipes_does_not_hold_the_call(tmp_path):
     assert time.monotonic() - started < 20
     assert done.returncode == 0 and "record" in done.stdout and done.group_ended is True
     assert not _alive(int(pid_file.read_text()))
+
+
+def test_a_group_that_only_holds_zombies_is_read_as_ended(monkeypatch):
+    """A worker that exited and was not reaped holds no memory (PR #350 review round 2)."""
+    monkeypatch.setattr(backend, "_live_members", lambda pgid: 0)
+    started = time.monotonic()
+    assert backend._group_gone(12345, seconds=5)
+    assert time.monotonic() - started < 1
+
+
+def test_a_live_worker_after_the_wait_stops_the_sequence(monkeypatch):
+    """A group with a live member cannot be read as having put the card back (PR #350 review round 2)."""
+    monkeypatch.setattr(backend, "_group_gone", lambda pgid, seconds=0: False)
+    with pytest.raises(backend.ProcessGroupNotEnded):
+        backend.run_child_command([sys.executable, "-c", "pass"], timeout=10)
+    with pytest.raises(backend.ProcessGroupNotEnded, match="timed out"):
+        backend.run_child_command([sys.executable, "-c", "import time; time.sleep(5)"], timeout=0.5)
+
+
+def test_the_live_members_are_read_from_proc():
+    if not Path("/proc").is_dir():
+        pytest.skip("the host has no /proc")
+    assert backend._live_members(os.getpgrp()) >= 1

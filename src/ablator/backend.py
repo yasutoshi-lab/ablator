@@ -566,22 +566,56 @@ def _kill_group(proc: subprocess.Popen) -> None:
         proc.kill()
 
 
+class ProcessGroupNotEnded(RuntimeError):
+    """A child's process group still had a live member after the wait, so the card it held cannot be read as put
+    back and no later candidate is run on it (PR #350 review round 2)."""
+
+
+def _live_members(pgid: int) -> int | None:
+    """How many processes of the group are alive and not zombies, read from `/proc`; None where the host has no
+    `/proc` (PR #350 review round 2).
+
+    A worker that exited but that no parent has reaped yet still answers a signal, so a container whose first
+    process does not reap orphans would read an ended group as alive. A zombie holds no memory.
+    """
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return None
+    live = 0
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        # `comm` can hold spaces and parentheses, so the fields are read after its closing one.
+        fields = stat[stat.rfind(")") + 2:].split()
+        if len(fields) >= 3 and fields[2] == str(pgid) and fields[0] not in ("Z", "X"):
+            live += 1
+    return live
+
+
 def _group_gone(pgid: int, seconds: float = GROUP_EXIT_WAIT_S) -> bool:
-    """Whether every process of the group has exited, waited for up to `seconds` (PR #350 review round 1).
+    """Whether every process of the group has exited, waited for up to `seconds` (PR #350 review rounds 1 and 2).
 
     A kill is a signal, not an exit: the next candidate reads the card's free memory, so the workers have to be gone
-    before the call returns, not only signalled.
+    before the call returns, not only signalled. A member that exited and was not reaped is read as gone.
     """
     if not hasattr(os, "killpg"):  # pragma: no cover
         return True
     end = time.monotonic() + seconds
     while True:
-        try:
-            os.killpg(pgid, 0)
-        except ProcessLookupError:
+        live = _live_members(pgid)
+        if live is None:
+            try:
+                os.killpg(pgid, 0)
+            except ProcessLookupError:
+                return True
+            except PermissionError:
+                return False
+        elif live == 0:
             return True
-        except PermissionError:
-            return False
         if time.monotonic() >= end:
             return False
         time.sleep(0.05)
@@ -596,8 +630,9 @@ def run_child_command(cmd: list[str], *, timeout: int | None = None,
     reason the record would read as that candidate's shape. The child is started as the leader of a new session.
     The time is read on the direct child's exit, not on its pipes closing, because a worker that inherited the pipes
     would keep them open (PR #350 review round 1); once the child has exited or its time is up, the whole group is
-    ended and waited for before the call returns. A timeout is raised as `subprocess.run` raises it. The result
-    names whether the group was seen to exit as `group_ended`.
+    ended and waited for before the call returns. A timeout is raised as `subprocess.run` raises it. A group with a
+    live member after the wait raises `ProcessGroupNotEnded`, which no trial runner catches, so the run stops
+    instead of reading the next candidate on a card a worker still holds.
     """
     import threading
 
@@ -634,6 +669,14 @@ def run_child_command(cmd: list[str], *, timeout: int | None = None,
         group_ended = _group_gone(proc.pid)
         for reader in readers:
             reader.join(timeout=5)
+    if not group_ended:
+        # A worker still alive holds the card the next candidate would be read on, so the sequence stops here
+        # rather than read memory the trial did not put back (PR #350 review round 2). A timeout is named in the
+        # reason, so the stop does not hide it.
+        raise ProcessGroupNotEnded(
+            f"the child's process group {proc.pid} still had a live process {GROUP_EXIT_WAIT_S:.0f} s after it was "
+            "ended" + (f", after the child timed out at {timeout} s" if timed_out else "")
+            + ", so no later candidate is read on the card it holds")
     if timed_out:
         raise subprocess.TimeoutExpired(cmd, timeout, output="".join(out), stderr="".join(err))
     result = subprocess.CompletedProcess(cmd, proc.returncode, "".join(out), "".join(err))
