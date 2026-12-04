@@ -827,7 +827,9 @@ def project_out_rows(W: torch.Tensor, r: torch.Tensor, alpha: float,
     """
     dtype = projection_compute_dtype(W, gamma)
     rc = r.to(dtype)
-    out = torch.empty_like(W)
+    # The buffer holds the arithmetic until the write casts it, so `cast=False` cannot be handed a tensor in the
+    # storage dtype — assigning into it would round at every block, which is the reading issue #299 removes.
+    out = torch.empty(W.shape, dtype=(dtype if not cast else W.dtype), device=W.device)
     if gamma is None:
         for start in range(0, W.shape[1], GAIN_BLOCK):
             block = W[:, start:start + GAIN_BLOCK].to(dtype)
