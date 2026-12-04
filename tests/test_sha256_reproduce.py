@@ -404,7 +404,9 @@ def test_a_recorded_gate_and_a_recorded_sampler_are_restored_as_inputs():
     for field in ("degeneration_gate", "m_tests", "search_sampler", "tpe_trials", "energy_budget", "iterations"):
         assert plan["values"][field]["named_by"] == "the record"
     assert sorted(plan["named_by_the_record_as_a_measurement"]) == ["rank", "shape_trials"]
-    assert plan["read_the_parser_default"] == ["data_root", "device"]
+    # The event names no edit seed, and the top of the manifest names extraction's, so the edit reads its parser
+    # default and names it as that (issue #278).
+    assert plan["read_the_parser_default"] == ["data_root", "device", "seed"]
 
 
 def test_a_run_that_cannot_name_the_base_is_not_recorded_as_ok(tmp_path, monkeypatch):

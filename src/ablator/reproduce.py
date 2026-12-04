@@ -42,6 +42,11 @@ ALIASES = {("extract", "rank"): "rank_requested",
 # A step reads a name from its own record. A name another step put is not this step's condition, so the extract
 # step does not read the edit search's chosen rank (issue #150, PR #161 review round 5).
 BLOCK_FOR_STEP = {"provenance": "provenance", "extract": "contrast_set", "edit": "edit"}
+# The fields a step records for itself. The top of the manifest names the seed extraction ran under, and the edit
+# draws its KL prompts, its search and its capability sample from its own `--seed`, so a record that does not name
+# the edit's seed is not read as naming extraction's: the step reads its parser default, and the plan names it as
+# that (issue #278).
+OWN_FIELDS = {("edit", "seed")}
 
 UNSET = object()
 
@@ -165,7 +170,7 @@ def read_field(manifest: dict[str, Any], step: str, field: str) -> tuple[Any, st
         node = manifest.get(block)
         if isinstance(node, dict) and key in node:
             return node[key], f"the {block} block", kind
-    if key in manifest:
+    if key in manifest and (step, field) not in OWN_FIELDS:
         return manifest[key], "the manifest", kind
     return UNSET, "", "not_named"
 
