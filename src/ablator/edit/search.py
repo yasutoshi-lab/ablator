@@ -907,8 +907,9 @@ class StrengthSearch:
             ]
         responses = []
         for i in range(0, len(texts), self.batch_size):
-            inputs = self.tokenizer(
-                texts[i : i + self.batch_size], return_tensors="pt",
+            from ..extract.residuals import tokenize_rendered
+            inputs = tokenize_rendered(
+                self.tokenizer, texts[i : i + self.batch_size], return_tensors="pt",
                 padding=True, padding_side="left",
             ).to(device)
             out = self.model.generate(

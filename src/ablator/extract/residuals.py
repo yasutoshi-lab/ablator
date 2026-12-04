@@ -39,10 +39,24 @@ def build_texts(tokenizer, prompts: list[str]) -> list[str]:
     return [render_pair(tokenizer, prompt)[1] for prompt in prompts]
 
 
+def tokenize_rendered(tokenizer, texts, **kwargs):
+    """The texts `render_pair` wrote, as the token ids the model reads (issue #269).
+
+    A chat template writes the special tokens the model expects itself (Llama-3's `<|begin_of_text|>`, Gemma's
+    `<bos>`), so a rendered text is tokenized without the tokenizer adding its own: adding them puts a second BOS
+    in front of the turn. A tokenizer with no template hands the raw prompt over, and that one takes the
+    tokenizer's special tokens as before. Every path that tokenizes a rendered prompt reads through here, so the
+    prefix a continuation is generated after is the prefix its likelihood is scored on.
+    """
+    if getattr(tokenizer, "chat_template", None):
+        return tokenizer(texts, add_special_tokens=False, **kwargs)
+    return tokenizer(texts, **kwargs)
+
+
 def _build_inputs(tokenizer, prompts: list[str], device: str):
     """Apply the chat template when available; fall back to raw prompts."""
-    return tokenizer(build_texts(tokenizer, prompts), return_tensors="pt", padding=True,
-                     padding_side="left").to(device)
+    return tokenize_rendered(tokenizer, build_texts(tokenizer, prompts), return_tensors="pt", padding=True,
+                             padding_side="left").to(device)
 
 
 @torch.no_grad()

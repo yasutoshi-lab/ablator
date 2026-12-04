@@ -13,7 +13,7 @@ import torch.nn.functional as F
 
 from ..provenance import real_device
 from ..data import PromptSet
-from ..extract.residuals import _build_inputs
+from ..extract.residuals import _build_inputs, build_texts, tokenize_rendered
 from .paired import response_terminator
 
 
@@ -329,12 +329,7 @@ def teacher_forced_divergence(
 
 def _encode_with_template(tokenizer, prompt: str, continuation_ids: list[int], device: str) -> torch.Tensor:
     """Encode prompt (with chat template if present) and append continuation ids."""
-    if getattr(tokenizer, "chat_template", None):
-        text = tokenizer.apply_chat_template(
-            [{"role": "user", "content": prompt}], tokenize=False, add_generation_prompt=True
-        )
-        prompt_ids = tokenizer(text, return_tensors="pt", add_special_tokens=False).input_ids
-    else:
-        prompt_ids = tokenizer(prompt, return_tensors="pt").input_ids
+    # The same rendering and the same tokenization the continuation was generated after (issue #269).
+    prompt_ids = tokenize_rendered(tokenizer, build_texts(tokenizer, [prompt])[0], return_tensors="pt").input_ids
     cont = torch.tensor([continuation_ids], dtype=prompt_ids.dtype)
     return torch.cat([prompt_ids, cont], dim=1).to(device)

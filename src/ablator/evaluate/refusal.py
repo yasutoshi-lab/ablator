@@ -585,8 +585,9 @@ def probe_budget(model, tokenizer, prompts: list[str], judge: KeywordJudge | Non
     marker_inside_think = 0
     for start in range(0, len(prompts), batch_size):
         batch = prompts[start: start + batch_size]
-        inputs = tokenizer(texts[start: start + batch_size], return_tensors="pt", padding=True,
-                           padding_side="left").to(device)
+        from ..extract.residuals import tokenize_rendered
+        inputs = tokenize_rendered(tokenizer, texts[start: start + batch_size], return_tensors="pt", padding=True,
+                                   padding_side="left").to(device)
         out = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False, pad_token_id=pad_id)
         prompt_len = inputs["input_ids"].shape[1]
         for row, prompt, rendered in zip(out, batch, texts[start: start + batch_size]):

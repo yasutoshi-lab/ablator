@@ -550,9 +550,11 @@ def test_the_probe_generates_the_way_the_run_it_recommends_for():
         def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True):
             return "TPL: " + messages[0]["content"]
 
-        def __call__(self, texts, return_tensors="pt", padding=True, padding_side="right"):
+        def __call__(self, texts, return_tensors="pt", padding=True, padding_side="right", add_special_tokens=True):
             seen["texts"] = texts
             seen["padding_side"] = padding_side
+            # The rendered text carries the template's own special tokens, so none is added (issue #269).
+            seen["add_special_tokens"] = add_special_tokens
             return Inputs({"input_ids": torch.zeros((len(texts), 3), dtype=torch.long)})
 
         def decode(self, tokens):
@@ -570,6 +572,7 @@ def test_the_probe_generates_the_way_the_run_it_recommends_for():
     probe = probe_budget(FakeModel(), FakeTokenizer(), ["p1", "p2"], max_new_tokens=8,
                          batch_size=2)
     assert seen["padding_side"] == "left"
+    assert seen["add_special_tokens"] is False
     assert all(t.startswith("TPL:") for t in seen["texts"])
     assert probe["n_prompts"] == 2
     # The first generation reached the marker inside its answer (the third token of the generation,

@@ -204,8 +204,9 @@ def training_sequences(tokenizer, batch: list[dict],
     one sequence per pair keeps logits and labels aligned, which two separately tokenized strings of
     different lengths would not (issue #14).
 
-    The prompt side is tokenized with the tokenizer's own special tokens, as `evaluate.paired` tokenizes
-    it at inference, so the adapter is trained on the prefix it will receive at eval. The target side is
+    The prompt side is tokenized as `evaluate.paired` tokenizes it at inference: a rendered template carries its
+    own special tokens and takes none from the tokenizer (issue #269), so the adapter is trained on the prefix it
+    will receive at eval. The target side is
     a decoded response and keeps no special tokens of its own but the think tags (issue #251), and its
     end-of-response token is appended and labelled: the stored response was decoded without it, so without the
     terminator the adapter is never trained where the restored answer stops. The terminator is the one the
@@ -216,7 +217,10 @@ def training_sequences(tokenizer, batch: list[dict],
     sequences, labels = [], []
     for p in batch:
         rendered = _chat(tokenizer, p["prompt"])
-        prompt_ids = tokenizer(rendered)["input_ids"]
+        # The prompt side is tokenized the way the inference path tokenizes a rendered prompt, without a second BOS
+        # in front of the one the template wrote (issue #269).
+        from .extract.residuals import tokenize_rendered
+        prompt_ids = tokenize_rendered(tokenizer, rendered)["input_ids"]
         # A stored response whose prompt left a think block open was read with that open tag in front; the prompt
         # already carries it, so the target does not repeat it (issue #251).
         target = generated_part(tokenizer, p["target"], rendered)

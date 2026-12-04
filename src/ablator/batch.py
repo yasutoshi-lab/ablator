@@ -453,7 +453,9 @@ def resolve(model, tokenizer, prompts: list[str], *, requested: Any, kind: str,
             # is waited for on every card it sits on (issue #193).
             sync_device(target, model)
 
-        inputs = tokenizer(texts[: size], return_tensors="pt", padding=True, padding_side="left").to(target)
+        from .extract.residuals import tokenize_rendered
+        inputs = tokenize_rendered(tokenizer, texts[: size], return_tensors="pt", padding=True,
+                                   padding_side="left").to(target)
         prompt_len = int(inputs["input_ids"].shape[1])
         sync()
         start = clock()
