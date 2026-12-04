@@ -304,7 +304,7 @@ def large_audit(run_dir: Path, manifest: dict, arm: str | None = None,
             "measured_on": measured, "tier_asks_for": LARGE_MIN,
             "shortfall_on_the_measured_count": (None if measured is None or measured >= LARGE_MIN
                                                  else LARGE_MIN - measured),
-            "guarantees": {"count": "the tier the run named, read on the count the cross-check was measured on",
+            "guarantees": {"count": "the tier the run named, read as the count the cross-check certifies",
                            "agreement": (f"the floor this call named ({agreement_floor})"
                                          if agreement_floor is not None
                                          else "nothing: the agreement value is cited, not judged"),

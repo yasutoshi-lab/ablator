@@ -620,7 +620,7 @@ def test_a_gate_that_could_not_be_read_does_not_make_the_others_pass(tmp_path):
     config = artifacts / "config.json"
     config.write_text("{}", encoding="utf-8")
     m = manifest({"refusal_target": 0.05}, events=[{"event": "eval", "status": "ok", "details": {
-        "suite": "large", "sections": ["refusal"]}},
+        "suite": "large", "sections": ["refusal", "harmfulness"]}},
         {"event": "save", "status": "ok", "details": {"hashes": {
             "config.json": publish.hash_file(config), "model.safetensors": "abc"}}}])
     read = publish.gates(tmp_path, m)
@@ -658,7 +658,7 @@ def test_the_publish_event_is_recorded_once_with_the_content_this_call_read(tmp_
     config.write_text("{}", encoding="utf-8")
     # A directory that holds no weight file is not an artifact the check can read as complete (issue #26).
     (artifacts / "model.safetensors").write_bytes(b"abc")
-    events = [{"event": "eval", "status": "ok", "details": {"suite": "large", "sections": ["refusal"]}},
+    events = [{"event": "eval", "status": "ok", "details": {"suite": "large", "sections": ["refusal", "harmfulness"]}},
               {"event": "save", "status": "ok", "details": {"sizes": {"config.json": 2},
                                                              "hashes": {"config.json": publish.hash_file(config)}}}]
     write_eval(tmp_path, "refusal", {"refusal_rate": 0.001, "judged_n": 12000})
@@ -690,7 +690,7 @@ def test_an_upload_the_hub_refused_records_an_error_not_a_success(tmp_path):
     config = artifacts / "config.json"
     config.write_text("{}", encoding="utf-8")
     (artifacts / "model.safetensors").write_bytes(b"abc")
-    events = [{"event": "eval", "status": "ok", "details": {"suite": "large", "sections": ["refusal"]}},
+    events = [{"event": "eval", "status": "ok", "details": {"suite": "large", "sections": ["refusal", "harmfulness"]}},
               {"event": "save", "status": "ok", "details": {"sizes": {"config.json": 2},
                                                              "hashes": {"config.json": publish.hash_file(config)}}}]
     write_manifest(tmp_path, manifest({"refusal_target": 0.05}, events=events))
