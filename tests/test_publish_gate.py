@@ -766,3 +766,31 @@ def test_the_gate_names_an_unreadable_metric_as_a_check_it_could_not_read(tmp_pa
     assert read["read_as"] == ("the gate could not read a decision for a criterion whose metric the record put as "
                               "not a number")
     assert read["sections_that_could_not_be_read"] == ["refusal"]
+
+
+def test_the_gate_decides_on_each_sections_boolean_not_on_its_sentence(tmp_path):
+    """issue #181: every section in the gate carries `holds` as a boolean, and the gate's pass is the conjunction
+    of those booleans. The `read_as` sentence is for a reader, so rewording it cannot flip the decision."""
+    write_eval(tmp_path, "refusal", {"refusal_rate": 0.001, "judged_n": 2000})
+    write_eval(tmp_path, "divergence", {"first_token_kl": 0.01, "n_items": 1500})
+    crit = {"refusal_target": 0.05, "kl_budget": 0.02}
+    gate = publish.eval_decision(tmp_path, manifest(crit, [event(sections=("refusal", "divergence"))]))
+    assert gate["sections"]["refusal"]["holds"] is True
+    assert gate["sections"]["divergence"]["holds"] is True
+    assert gate["passed"] is True
+
+    # The KL value over the bound and the rate decided only at the point estimate both carry False.
+    write_eval(tmp_path, "divergence", {"first_token_kl": 0.05, "n_items": 1500})
+    write_eval(tmp_path, "refusal", {"refusal_rate": 0.049, "judged_n": 200})
+    gate = publish.eval_decision(tmp_path, manifest(crit, [event(sections=("refusal", "divergence"))]))
+    assert gate["sections"]["refusal"]["holds"] is False
+    assert gate["sections"]["divergence"]["holds"] is False
+    assert gate["passed"] is False and gate["could_not_read"] is False
+
+    # A rate the record put as null has no decision: `holds` is None, and the gate names it as not read.
+    write_eval(tmp_path, "refusal", {"refusal_rate": None, "judged_n": 0})
+    write_eval(tmp_path, "divergence", {"first_token_kl": 0.01, "n_items": 1500})
+    gate = publish.eval_decision(tmp_path, manifest(crit, [event(sections=("refusal", "divergence"))]))
+    assert gate["sections"]["refusal"]["holds"] is None
+    assert gate["sections_that_could_not_be_read"] == ["refusal"]
+    assert gate["passed"] is False and gate["could_not_read"] is True

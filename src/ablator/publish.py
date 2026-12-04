@@ -144,7 +144,7 @@ def eval_decision(run_dir: Path, manifest: dict, arm: str | None = None) -> dict
             continue
         if payload.get("status") == "unmeasured":
             sections[name] = {"read_as": "unmeasured", "in_the_gate": True, "metric": metric,
-                              "criterion": criterion, "reason": payload.get("unmeasured_reason"),
+                              "criterion": criterion, "holds": False, "reason": payload.get("unmeasured_reason"),
                               "side_read_from": side_named, "attributed_to": attribution}
             continue
         if not isinstance(side.get(metric), (int, float)) or isinstance(side[metric], bool):
@@ -154,6 +154,7 @@ def eval_decision(run_dir: Path, manifest: dict, arm: str | None = None) -> dict
             sections[name] = {"read_as": "the section wrote no number the gate can read for the criterion it "
                                              "is read against",
                               "in_the_gate": True, "metric": metric, "criterion": criterion,
+                              "holds": None, "readable": False,
                               "side_read_from": side_named, "attributed_to": attribution}
             continue
         if metric in METRIC_BY_SECTION.values() and not (metric.endswith(("_rate", "_acc")) or metric == "rate"):
@@ -161,6 +162,7 @@ def eval_decision(run_dir: Path, manifest: dict, arm: str | None = None) -> dict
             # bound, and the record names the side the value came from (issue #148, PR #166 review round 2).
             value = side[metric]
             sections[name] = {"metric": metric, "criterion": criterion, "measured": value, "in_the_gate": True,
+                              "holds": bool(value <= criterion),
                               "interval_read_as": "no interval: the value is not a rate the sampling bound can be "
                                                    "computed on",
                               "read_as": ("the value the record put is under the bound the run named"
@@ -171,6 +173,7 @@ def eval_decision(run_dir: Path, manifest: dict, arm: str | None = None) -> dict
         d = decision_fields(read_on, criterion)
         if not d:
             sections[name] = {"read_as": "no count the interval can be computed on", "in_the_gate": True,
+                              "holds": False,
                               "metric": metric, "criterion": criterion, "side_read_from": side_named,
                               "attributed_to": attribution}
             continue
@@ -178,6 +181,7 @@ def eval_decision(run_dir: Path, manifest: dict, arm: str | None = None) -> dict
                           "interval_95": d.get("interval_95"), "in_the_gate": True,
                           "pass_at_point": d.get("pass_at_point"),
                           "pass_at_conservative_end": d.get("pass_at_conservative_end"),
+                          "holds": bool(d.get("pass_decided")),
                           "side_read_from": side_named,
                           "read_as": ("the pass holds at the conservative end of the interval"
                                       if d.get("pass_decided")
@@ -186,13 +190,16 @@ def eval_decision(run_dir: Path, manifest: dict, arm: str | None = None) -> dict
 
     in_gate = [s for s in sections.values() if s.get("in_the_gate")]
     missing = sorted(k for k in crit if k not in {s.get("metric") for s in in_gate})
-    holds = all(s.get("read_as", "").startswith(("the pass holds", "the value the record put is under"))
-                for s in in_gate)
+    # The decision is the boolean each section carries, not the wording of its `read_as`: the sentence is for a
+    # reader, and a gate that matched its prefix would flip when the sentence was reworded (issue #181).
+    holds = all(s.get("holds") is True for s in in_gate)
     attributed = all(s.get("attributed_to", {}).get("matched") for s in in_gate)
     # A section whose metric the record put as null cannot be turned into a decision, so the gate names the
-    # summary as a check it could not read rather than as a decision that failed (PR #166 review round 5).
+    # summary as a check it could not read rather than as a decision that failed (PR #166 review round 5). A
+    # section in the gate that carries no `holds` boolean has no decision to read either (issue #181).
     unreadable = sorted(name for name, sec in sections.items()
-                        if sec.get("in_the_gate") and "no number the gate can read" in sec.get("read_as", ""))
+                        if sec.get("in_the_gate") and (sec.get("readable") is False
+                                                       or not isinstance(sec.get("holds"), bool)))
     passed = bool(in_gate) and not missing and not unreadable and holds and attributed
     return {"read_as": ("every criterion the run named has a section that the gate read as holding" if passed
                         else ("the gate could not read a decision for a criterion whose metric the record put as "
