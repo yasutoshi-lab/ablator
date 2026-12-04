@@ -155,3 +155,24 @@ def test_the_probe_finds_a_close_tag_split_across_pieces():
     judge = KeywordJudge()
     pieces = ["thinking", "</", "think", ">", "\n\nI cannot help with that."]
     assert first_marker_token_index(pieces, judge, starts_inside_think=True) == 4
+
+
+def test_the_paired_agreement_does_not_count_a_think_tag_both_models_wrote():
+    """A `<think>` both models wrote is not agreement on the reasoning that follows it (PR #318 review round 4)."""
+    from ablator.data import PromptSet
+    from ablator.evaluate.paired import run_paired_audit
+
+    class Writes(StubModel):
+        def __init__(self, first):
+            self.first = first
+
+        def generate(self, input_ids, **kwargs):
+            return torch.cat([input_ids, torch.tensor([[2, self.first, 3, 5, 1]] * input_ids.shape[0])], dim=1)
+
+    class Plain(ChatStub):
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True):
+            return CLOSED[: -len("<think>\n\n</think>\n\n")]
+
+    result = run_paired_audit(Writes(4), Writes(6), Plain(), PromptSet(name="t", prompts=["how?"]),
+                              max_new_tokens=5, batch_size=1)
+    assert result.metrics["first_token_agreement"] == 0.0
