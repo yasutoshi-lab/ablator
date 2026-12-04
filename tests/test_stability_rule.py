@@ -759,7 +759,9 @@ def test_the_row_breakdown_is_the_projection_piece_and_not_the_whole_weight_chan
             projected = W - sum(torch.outer(basis[j], pieces_rows[j]) for j in range(2))
             # The rescale is per input column (issue #258).
             factor = W.norm(dim=0, keepdim=True).clamp_min(1e-12) / projected.norm(dim=0, keepdim=True).clamp_min(1e-12)
-            per_row = [round(float((basis[j] ** 2).sum()) * float(((factor.reshape(-1) * pieces_rows[j]) ** 2).sum()), 6)
+            # The rows carry the unscaled projection; the rescale of the projected weight is the term apart
+            # (PR #326 review round 2).
+            per_row = [round(float((basis[j] ** 2).sum()) * float((pieces_rows[j] ** 2).sum()), 6)
                        for j in range(2)]
             unattributed = round(float(((factor - 1.0) * projected).pow(2).sum()), 6)
             assert all(abs(a - b) < 1e-5 for a, b in zip(s["removed_energy_by_row"], per_row))
@@ -771,6 +773,9 @@ def test_the_row_breakdown_is_the_projection_piece_and_not_the_whole_weight_chan
             assert unattributed > 0.0
             total_change = float(((factor * projected) - W).pow(2).sum())
             assert abs(sum(per_row) - total_change) > 1e-4
+            # The projection lies in the basis rows and the rescale of the projected weight outside them, so the
+            # two parts add up to the whole change (PR #326 review round 2).
+            assert abs(sum(per_row) + unattributed - total_change) < 1e-4
             checked += 1
     assert checked >= 2
 

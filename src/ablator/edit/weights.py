@@ -706,7 +706,7 @@ def apply_edit(
     call actually takes from the weights: the piece the projection removes is
     `alpha * outer(D^-1 r_j, r_j^T D W_base)`, whose squared Frobenius norm is
     `alpha^2 * ||D^-1 r_j||^2 * ||r_j^T D W_base||^2` (D is the post-norm gain, absent on pre-norm
-    architectures), and under `full` the per-column rescale lands on the right factor (issue #258). The measurement is on the weight
+    architectures). Under `full` the per-column rescale of the projected weight is recorded apart from the rows (issue #258). The measurement is on the weight
     as this module is edited — the same normalized base, the same gain, the same device — so a row that
     carries energy in the samples but none in the weights reads as taking none here (issue #44).
 
@@ -783,11 +783,9 @@ def apply_edit(
                 # review round 4).
                 proj_all = (gain_projection(r_cast.to(torch.float32), gain32, W_base) if gain32 is not None
                             else r_cast @ W_base)
-                factor32 = factor.to(torch.float32).reshape(-1) if factor is not None else None
-                # Under `full` the rescale is per column, so it lands on the projected row's columns (issue #258).
+                # The rows carry the unscaled projection, and the rescale is the term apart (issue #258, PR #326
+                # review round 2).
                 proj32 = proj_all.to(torch.float32)
-                if factor32 is not None:
-                    proj32 = proj32 * factor32
                 taken = (left_all ** 2).sum(dim=1) * (proj32 ** 2).sum(dim=1)
                 for j in range(rows.shape[0]):
                     energy[j] += float(alpha ** 2 * taken[j])
@@ -842,7 +840,6 @@ def apply_edit(
             r32 = rows.to(device=W.device, dtype=torch.float32)
             r_cast = rows.to(device=W.device, dtype=W.dtype)
             gain32 = gain.to(torch.float32) if gain is not None else None
-            factor32 = factor.to(torch.float32).reshape(-1) if factor is not None else None
             # `project_out_rows` clamps the gain only where it divides, so the left factor uses the clamped
             # gain and the projection uses the gain as the edit applies it. The rows are batched: one
             # matrix-vector product per module and one read of the small per-row result, because taking each
@@ -860,8 +857,11 @@ def apply_edit(
             # over the rows. The values stay unrounded while the modules of a kind add into the same row:
             # rounding here would drop a small module's contribution before the total is read, so a trial
             # whose removal is positive could report a breakdown of zeros.
-            # Under `full` the rescale is per column, so it lands on the projected row's columns (issue #258).
-            proj32 = proj_all.to(torch.float32) * factor32 if factor32 is not None else proj_all.to(torch.float32)
+            # The change is read as the unscaled projection plus the rescale of the projected weight, so the rows
+            # carry the projection and the rescale is the term apart: `W - W'` = `alpha * outer(left, proj)` +
+            # `P W (1 - factor)`. A guarded factor on a column the projection removed multiplies a zero column
+            # there, so neither term carries it (issue #258, PR #326 review round 2).
+            proj32 = proj_all.to(torch.float32)
             taken = (left_all ** 2).sum(dim=1) * (proj32 ** 2).sum(dim=1)
             values = (float(alpha) ** 2 * taken).tolist()
             for j, v in enumerate(values):
