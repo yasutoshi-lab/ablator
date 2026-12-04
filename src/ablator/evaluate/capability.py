@@ -66,6 +66,7 @@ def run_lm_eval(
     model_backend: str | None = None,
     revision: str | None = None,
     device: str | None = None,
+    visible_card: int | str | None = None,
 ) -> dict[str, Any]:
     """Launch lm-evaluation-harness as an external process and ingest its JSON.
 
@@ -122,7 +123,13 @@ def run_lm_eval(
     # what the dir held before the harness ran (issue #175, issue #119).
     before = results_files(out_dir)
     logs_before = results_files(out_dir, "samples_*.jsonl")
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    # A plan made on one card is run on that card: the harness sees only the card it was planned on (issue #281).
+    env = None
+    if visible_card is not None:
+        import os
+
+        env = {**os.environ, "CUDA_VISIBLE_DEVICES": str(visible_card)}
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False, env=env)
     if proc.returncode != 0:
         raise RuntimeError(f"lm_eval failed (exit {proc.returncode}):\n{proc.stderr[-4000:]}")
 
@@ -150,6 +157,7 @@ def run_lm_eval(
         # The commit the harness loaded the model at, so a base scored at another commit is not read as the base
         # the edit was made from (issue #280).
         "revision": revision,
+        "visible_card": visible_card,
         # Keep the harness's entries verbatim: metric keys are version-specific
         # ("exact_match,flexible-extract", ...) and _primary_score resolves them.
         "scores": results,

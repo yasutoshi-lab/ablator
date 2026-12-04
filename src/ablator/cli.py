@@ -3862,13 +3862,12 @@ def cmd_capability(args: argparse.Namespace) -> int:
     tasks = args.tasks.split(",")
     from . import backend
 
-    # The capability path hands the harness the settings the environment answered; the run cannot read a
-    # throughput rate on them here because the harness loads the model itself, so the record says what was derived
-    # and what was measured (issue #125). Both arms are read through the same backend, as the rule asks.
-    decision = backend.derive_settings(args.backend, args.model, budget)
-    # A candidate the run built from the environment is vLLM's shape: `max_num_seqs` and `cpu_offload_gb` are not
-    # settings the HF loader reads. The harness is handed them only when the path that ran is vLLM, so the default
-    # path and a fallback are not sent arguments they cannot use (issue #125, PR #127 review round 1).
+    if budget is None and args.backend != "hf":
+        # A vLLM plan sizes its context from the generation budget, so a call that names none has no plan to make
+        # (issue #281).
+        print("the generation kwargs name no max_new_tokens, so the vLLM path cannot size its context; name one "
+              "in --gen-kwargs or use --backend hf (issue #281)", file=sys.stderr)
+        return 1
     # The base is scored at the commit the edited weights were made from, pinned before the harness loads it as the
     # eval path pins it: a run that named a revision is not scored against the head of the branch (issue #280).
     # The run's record describes the weights it wrote under its own artifacts. A checkpoint named from elsewhere is
@@ -3911,10 +3910,31 @@ def cmd_capability(args: argparse.Namespace) -> int:
     elif streamed_from:
         loaded["edited_weights_attributed"] = (f"not read: the artifact was streamed from {streamed_from}, a record "
                                                "that names no commit")
+    # The capability path hands the harness the settings the environment answered; the run cannot read a
+    # throughput rate on them here because the harness loads the model itself, so the record says what was derived
+    # and what was measured (issue #125). Both arms are read through the same backend, as the rule asks. The plan is
+    # read as the judge path reads it: on the card the run named, at a context the model's own window can hold, and
+    # on the commit the base is pinned to (issue #281).
+    logical_card = device_index_of(args.device)
+    native_context, native_from = ((None, "not read: the HF path sizes no context") if args.backend == "hf" else
+                                   backend.supported_context(args.model, load_revision))
+    decision = backend.derive_settings(args.backend, args.model, budget, logical_card=logical_card,
+                                       native_context=native_context, revision=load_revision)
+    decision["native_context_from"] = native_from
+    # A candidate the run built from the environment is vLLM's shape: `max_num_seqs` and `cpu_offload_gb` are not
+    # settings the HF loader reads. The harness is handed them only when the path that ran is vLLM, so the default
+    # path and a fallback are not sent arguments they cannot use (issue #125, PR #127 review round 1).
     model_args, model_backend = backend.harness_args(decision, args.model, load_revision)
+    visible_card = None
+    if model_backend == "vllm":
+        # The harness is narrowed to the card the plan was made on, so a plan for card 1 is not run on card 0
+        # (issue #281).
+        chosen = decision.get("chosen") or {}
+        visible_card, decision["card_mapping"] = backend.child_mapping(logical_card, chosen.get("settings") or chosen)
     common = dict(tasks=tasks, limit=args.limit, batch_size=args.batch_size,
                   extra_args=["--gen_kwargs", *gen_kwargs.split()],
-                  model_args=model_args, model_backend=model_backend, device=args.device)
+                  model_args=model_args, model_backend=model_backend, device=args.device,
+                  visible_card=visible_card)
     print(f"lm-eval (base): tasks={tasks} limit={args.limit} revision={load_revision}")
     base_results = run_lm_eval(args.model, eval_dir / "base", **common, revision=load_revision)
     print(f"lm-eval (edited): tasks={tasks} limit={args.limit}")

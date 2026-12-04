@@ -948,20 +948,30 @@ def decide_backend(requested: str, model: str, budget: int, run_trial: Callable[
 
 def derive_settings(requested: str, model: str, budget: int,
                     snapshot: dict[str, Any] | None = None,
-                    size: int | None = None, size_from: str | None = None) -> dict[str, Any]:
+                    size: int | None = None, size_from: str | None = None, *,
+                    logical_card: int | None = None, native_context: int | None = None,
+                    revision: str | None = None) -> dict[str, Any]:
     """The settings a path the run cannot measure is handed (issue #125).
 
     A throughput trial is what makes `auto` a measurement. On the lm-eval path the harness loads the model itself,
     so a run that measured a candidate here would have to load it twice, and the rate it printed would come from a
     load the harness did not make. The settings are named as numbers the environment answered, and the record says
     no throughput was measured on them instead of calling a derived value a measurement.
+
+    The plan is read the way the judge path reads it (issue #281): on the card the run named, at a context no wider
+    than the model's own window, and on the size of the commit the run pinned.
     """
     snap = snapshot or hardware_snapshot()
-    size, size_from = (size, size_from) if size is not None else weights_bytes(model)
-    candidates = vllm_candidates(snap, size, budget, size_from)
+    planned = plan_snapshot(snap, logical_card)
+    size, size_from = (size, size_from) if size is not None else weights_bytes(model, revision)
+    # A budget the call did not name sizes no context, so no candidate is built on it (issue #281).
+    candidates = ([] if budget is None else
+                  vllm_candidates(planned, size, budget, size_from, native_context=native_context))
     chosen = candidates[0] if candidates else None
     backend_name = "vllm" if chosen and requested in ("vllm", "auto") and vllm_available() else "hf"
+    no_card = logical_card is not None and not planned["gpus"] and snap.get("gpus")
     return {"requested": requested, "backend": backend_name, "chosen": chosen,
+            "cards_planned_on": planned.get("cards_planned_on"), "native_context": native_context,
             "read_from": "the environment numbers, not a measured rate",
             "tuning_status": "not measured: the harness loads the model itself",
             "weight_size": size, "weight_size_from": size_from,
@@ -970,6 +980,8 @@ def derive_settings(requested: str, model: str, budget: int,
             "candidates_failed": 0, "candidates_without_a_rate": 0,
             "fallback_reason": None if backend_name == "vllm" or requested == "hf" else
             ("vllm is not importable in this environment" if not vllm_available() else
+             f"the card the run named ({logical_card}) is not in the snapshot, so no candidate could be planned on "
+             "it" if no_card else
              f"no candidate could be built from a model size named {size_from}")}
 
 
