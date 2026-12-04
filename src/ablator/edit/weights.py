@@ -794,6 +794,20 @@ def _decoder_layer_list(model) -> list:
     return layers
 
 
+def projection_compute_dtype(W: torch.Tensor, gamma: torch.Tensor | None = None) -> torch.dtype:
+    """The precision the projection runs in (issue #299).
+
+    A bf16 weight rounds the remainder of the direction twice: on a 2048x2048 stub the share of `|r^T W|` that
+    survives the projection is 0.0018 read in bf16 against 0.0006 read in float32 and cast back once. The saved
+    weight keeps its own dtype, so the storage format does not change — only where the arithmetic runs. A weight
+    already wider than float32 is read in its own dtype, since casting down would lose the precision the issue
+    asks to keep (issue #204).
+    """
+    if W.dtype == torch.float64 or (gamma is not None and gamma.dtype == torch.float64):
+        return torch.float64
+    return torch.float32
+
+
 def project_out_rows(W: torch.Tensor, r: torch.Tensor, alpha: float,
                      gamma: torch.Tensor | None = None) -> torch.Tensor:
     """(I - alpha r r^T) W, optionally sandwiched by the post-norm gain:
@@ -801,20 +815,29 @@ def project_out_rows(W: torch.Tensor, r: torch.Tensor, alpha: float,
 
     r is a (hidden,) unit vector (rank-1) or an (rank, hidden) stack of
     orthonormal unit vectors (subspace projection, sum of outer products).
+
+    The arithmetic runs in the precision `projection_compute_dtype` names and is cast to the weight's dtype once,
+    when the result is handed out (issue #299). The gain is read at the wider of its own precision and the
+    weight's, so a float32 gain is not rounded to the weight's dtype before it multiplies (PR #304 review round
+    1). The rows act on the output side only, so the columns are independent: the weight is widened one block of
+    columns at a time, and an edit holds a widened block rather than a widened copy of the whole weight (PR #304
+    review round 4) — the dtype change costs one block, not a copy of the tensor.
     """
-    if gamma is None:
-        if r.dim() == 1:
-            return W - alpha * torch.outer(r, r @ W)
-        return W - alpha * (r.T @ (r @ W))
-    # The gain is read at the wider of its own precision and the weight's, so a float32 gain is not rounded to the
-    # weight's dtype before it multiplies; the result is handed back in the weight's dtype (PR #304 review round 1).
-    # The rows act on the output side only, so the columns are independent: the weight is widened one block of
-    # columns at a time, and an edit holds a widened block rather than a widened copy of the whole weight (PR #304
-    # review round 4).
-    dtype = torch.promote_types(W.dtype, gamma.dtype)
-    rc, gc = r.to(dtype), gamma.to(dtype)
-    divisor = safe_gain(gc).unsqueeze(-1)
+    dtype = projection_compute_dtype(W, gamma)
+    rc = r.to(dtype)
     out = torch.empty_like(W)
+    if gamma is None:
+        for start in range(0, W.shape[1], GAIN_BLOCK):
+            block = W[:, start:start + GAIN_BLOCK].to(dtype)
+            if rc.dim() == 1:
+                projected = block - alpha * torch.outer(rc, rc @ block)
+            else:
+                projected = block - alpha * (rc.T @ (rc @ block))
+            out[:, start:start + GAIN_BLOCK] = projected.to(W.dtype)
+        return out
+
+    gc = gamma.to(dtype)
+    divisor = safe_gain(gc).unsqueeze(-1)
     for start in range(0, W.shape[1], GAIN_BLOCK):
         DgW = gc.unsqueeze(-1) * W[:, start:start + GAIN_BLOCK].to(dtype)   # D W (gamma is over the rows of W)
         if rc.dim() == 1:
@@ -825,63 +848,31 @@ def project_out_rows(W: torch.Tensor, r: torch.Tensor, alpha: float,
     return out
 
 
-# The rule `pre` and `full` read the norms under. An edit that rescaled under them records it, so a run made under
-# the earlier per-row rule is not pooled with, reproduced as, or reconstructed into the weights this code writes
-# (issue #258).
-NORM_RULE = "per input column: full rescales each column back to its norm, pre restores it (issue #258)"
-
-
-def norm_rule_cannot_be_read(edit_cfg: dict) -> str | None:
-    """Why this code cannot write the weights an edit record names under its norm mode, or None (issue #258)."""
-    mode = (edit_cfg or {}).get("norm_mode") or "none"
-    if mode == "none" or (edit_cfg or {}).get("norm_rule") == NORM_RULE:
-        return None
-    return (f"the record's norm_mode={mode} was read under the per-row rule used before issue #258, and this code "
-            "reads it per input column, so the weights it writes are not the weights the record names")
-
-
 def edit_one_tensor(W: torch.Tensor, r: torch.Tensor, alpha: float, gamma: torch.Tensor | None,
                     norm_mode: str) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    """The weight one tensor gets, the base the projection read, the column norms, and the rescale factor.
+    """The weight one tensor gets, the base the projection read, the row norms, and the rescale factor.
 
     The whole-model path and the shard path have to write the same numbers, so the arithmetic lives here once
-    (issue #151). The norms are read per column, the input side: the projection acts on the rows (the residual
-    side), so a per-column scale commutes with it and keeps the projected direction out, where a per-row scale
-    put part of it back (issue #258).
+    (issue #151). `pre` normalizes the base rows first, `full` rescales the rows back after the projection, and
+    `none` projects as it is. The factor is None when the path did not rescale, so a caller cannot read a missing
+    factor as a factor of one. The base is returned because the energy a row takes is measured on the base the
+    edit actually used.
 
-    `full` rescales each column back to its base norm after the projection, so at alpha 0 the factor is one and
-    the weight is the base. `pre` normalizes each column before the projection and restores its norm after; a
-    per-column scale commutes with the row-side projection, so that is the projection of the weight as stored,
-    and the base is the stored weight (issue #258). Writing the normalized base, as `pre` did, left a weight that
-    did not return to the base at alpha 0. `none` projects as it is. The factor is None when the path did not
-    rescale, so a caller cannot read a missing factor as a factor of one.
+    The projection, the base normalization and the rescale are computed in the precision
+    `projection_compute_dtype` names, and the weight is cast back to its own dtype once at the end (issue #299).
     """
+    dtype = projection_compute_dtype(W, gamma)
     W_orig = W.detach()
-    W_base = W_orig
-    W_new = project_out_rows(W_base, r, alpha, gamma)
-    col_norms = _col_norms(W_orig)
+    normed = _row_norms(W_orig)
+    W_base = (W_orig.to(dtype) / normed.to(dtype).clamp_min(1e-12).reshape(-1, 1)
+              if norm_mode == "pre" else W_orig.to(dtype))
+    W_new = project_out_rows(W_base, r, alpha, gamma).to(dtype)
+    row_norms = normed
     factor = None
     if norm_mode == "full":
-        factor = (col_norms / _col_norms(W_new).clamp_min(1e-12)).reshape(-1)
-        W_new = rescale_columns(W_new, factor)
-    return W_new.to(W.dtype), W_base, col_norms, factor
-
-
-def rescale_columns(W: torch.Tensor, factor: torch.Tensor) -> torch.Tensor:
-    """`W * factor` over the columns, multiplied in float32 one block of columns at a time (PR #326 review round 1).
-
-    A column the projection removed entirely has a guarded factor far above float16's range; cast to the weight's
-    dtype first, it turns infinite and the zero column becomes NaN. Multiplied in at least float32, the zero column
-    stays zero, and only a block is widened at a time.
-    """
-    out = torch.empty_like(W)
-    # At least float32, and the weight's own precision when it is wider.
-    wide = torch.promote_types(W.dtype, torch.float32)
-    factor_wide = factor.to(device=W.device, dtype=wide).reshape(-1)
-    for start in range(0, W.shape[1], GAIN_BLOCK):
-        block = W[:, start:start + GAIN_BLOCK].to(wide) * factor_wide[start:start + GAIN_BLOCK]
-        out[:, start:start + GAIN_BLOCK] = block.to(W.dtype)
-    return out
+        factor = (normed / _row_norms(W_new).clamp_min(1e-12)).reshape(-1)
+        W_new = W_new * factor.to(dtype).reshape(-1, 1)
+    return W_new.to(W.dtype), W_base, row_norms, factor
 
 
 def edited_weight(W: torch.Tensor, r: torch.Tensor, alpha: float,
@@ -944,6 +935,9 @@ def apply_edit(
     r = normalize_direction(direction)
     rows = r if r.dim() == 2 else r.unsqueeze(0)
     stats: dict = {"attn": {}, "mlp": {}, "norm_mode": norm_mode,
+                   # The precision the projection runs in, and where the weight's dtype is put back (issue #299).
+                   "projection_computed_in": projection_compute_dtype(torch.empty(0), None).name,
+                   "dtype_cast_back_at": "the write, once per tensor",
                    "post_norm_correction": bool(gammas),
                    "by_row": {"attn": [0.0] * rows.shape[0], "mlp": [0.0] * rows.shape[0]},
                    "fused": {}}
@@ -989,7 +983,6 @@ def apply_edit(
         # dtype, as before (PR #304 review round 1).
         gain = gain.to(device=param.device) if gain is not None else None
         r32 = rows.to(device=param.device, dtype=torch.float32)
-        r_cast = rows.to(device=param.device, dtype=param.dtype)
         r_one = r.to(device=param.device, dtype=param.dtype)
         gain32 = gain.to(torch.float32) if gain is not None else None
         left_all = r32 / safe_gain(gain32) if gain32 is not None else r32
@@ -1010,10 +1003,10 @@ def apply_edit(
                 # module path reads it. `left_j` and `proj[j]` here are rows of the matrix, not scalars: the
                 # slice is a matrix, so squaring the elementwise product would sum a different object and
                 # raise when the row is a vector (issue #132, PR #167 review round 1).
-                # The rows the edit projected on, rounded to the weight's dtype as the edit rounds them (PR #304
-                # review round 4).
-                proj_all = (gain_projection(r_cast.to(torch.float32), gain32, W_base) if gain32 is not None
-                            else r_cast @ W_base)
+                # The rows are read in the precision the projection runs in, as the module path reads them:
+                # `edit_one_tensor` casts once at the write, so rounding the rows here would measure a
+                # projection the edit did not make (issue #299, PR #304 review round 4).
+                proj_all = (gain_projection(r32, gain32, W_base) if gain32 is not None else r32 @ W_base)
                 # The rows carry the unscaled projection, and the rescale is the term apart (issue #258, PR #326
                 # review round 2).
                 proj32 = proj_all.to(torch.float32)
@@ -1072,7 +1065,6 @@ def apply_edit(
             # scalar sums leave the weight's dtype — a float32 row against a bf16 weight is a mixed-dtype
             # matmul, which torch rejects.
             r32 = rows.to(device=W.device, dtype=torch.float32)
-            r_cast = rows.to(device=W.device, dtype=W.dtype)
             gain32 = gain.to(torch.float32) if gain is not None else None
             # `project_out_rows` clamps the gain only where it divides, so the left factor uses the clamped
             # gain and the projection uses the gain as the edit applies it. The rows are batched: one
@@ -1081,10 +1073,10 @@ def apply_edit(
             # of serial synchronizations across a rank search, including runs that never asked for a
             # stability record.
             left_all = r32 / safe_gain(gain32) if gain32 is not None else r32
-            # The rows the edit projected on, rounded to the weight's dtype as the edit rounds them (PR #304 review
-            # round 4).
-            proj_all = (gain_projection(r_cast.to(torch.float32), gain32, W_base) if gain32 is not None
-                        else r_cast @ W_base)
+            # The rows are read in the precision the projection runs in, not in the weight's dtype: the edit
+            # rounds once at the write, so rounding the rows here would measure a projection the edit did not
+            # make (issue #299, PR #304 review round 4).
+            proj_all = (gain_projection(r32, gain32, W_base) if gain32 is not None else r32 @ W_base)
             # The products are read in the weight's dtype, but the reductions run in float32: squaring and
             # summing in float16 underflows small entries and overflows a large sum, so a row can read as
             # zero or infinite, and an infinite value turns into a NaN once the trial normalizes the shares
