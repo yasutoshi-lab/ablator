@@ -3980,7 +3980,13 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         from .provenance import resolved_commit
 
         commit = resolved_commit(args.model, args.revision)
-        if commit not in (None, "local"):
+        if commit is None:
+            # A name the lookup cannot pin would be resolved by each step on its own, so a branch that moves during
+            # the sweep could give the seeds different bases. The sweep does not start (PR #347 review round 3).
+            print(f"REFUSED: the revision {args.revision} could not be resolved to a commit, so the sweep cannot "
+                  "read one base at every step", file=sys.stderr)
+            return 1
+        if commit != "local":
             sweep_revision = commit
         print(f"revision {args.revision} read as {sweep_revision} for every step (issue #280)")
     for seed in seeds:

@@ -165,3 +165,39 @@ def test_an_edited_checkpoint_outside_the_run_is_not_read_against_the_runs_recor
     assert cli.cmd_capability(args) == 0 and seen[0]["revision"] == "other222"
     written = json.loads((run_dir / "eval" / "capability" / "capability.json").read_text(encoding="utf-8"))
     assert written["base"]["edited_weights_attributed"].startswith("not read")
+
+
+def test_automatic_placement_is_handed_as_parallelize(tmp_path, monkeypatch):
+    """`auto` is not a torch device, so the HF harness is handed automatic placement instead (PR #347 review round
+    3)."""
+    monkeypatch.setattr(capability, "_lm_eval_version", lambda: "0.4.13")
+    commands = []
+
+    def fake_run(cmd, **kwargs):
+        commands.append(cmd)
+        out = Path(cmd[cmd.index("--output_path") + 1])
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "lm_eval_results.json").write_text(json.dumps({"results": {}}), encoding="utf-8")
+
+        class Proc:
+            returncode = 0
+            stderr = ""
+
+        return Proc()
+
+    monkeypatch.setattr(capability.subprocess, "run", fake_run)
+    capability.run_lm_eval("org/model", tmp_path / "auto", device="auto")
+    cmd = commands[-1]
+    assert "--device" not in cmd and cmd[cmd.index("--model_args") + 1].endswith(",parallelize=True")
+
+
+def test_a_sweep_whose_revision_cannot_be_pinned_does_not_start(tmp_path, monkeypatch):
+    from ablator import cli
+
+    steps: list[list[str]] = []
+    monkeypatch.setattr(cli, "main", lambda cmd: steps.append(cmd) or 0)
+    monkeypatch.setattr("ablator.provenance.resolved_commit", lambda model, revision: None)
+    args = cli.build_parser().parse_args(["sweep", "--model", "m", "--seeds", "0,1", "--revision", "main",
+                                          "--runs-root", str(tmp_path / "runs"),
+                                          "--reports-dir", str(tmp_path / "reports"), "--device", "cpu"])
+    assert cli.cmd_sweep(args) == 1 and not steps

@@ -78,7 +78,7 @@ def run_lm_eval(
 
     `revision` is the commit the base arm is loaded at: a run that edited weights made from one commit is scored
     against the same commit, not against the head of the branch (issue #280). `device` is handed to the HF path,
-    which is the path that reads it.
+    which is the path that reads it; `auto` is handed as automatic placement.
     """
     if _lm_eval_version() == "not-installed":
         raise RuntimeError(
@@ -97,17 +97,21 @@ def run_lm_eval(
 
     out_dir.mkdir(parents=True, exist_ok=True)
     results_path = out_dir / "lm_eval_results.json"
+    # `auto` is not a device torch can name: the HF harness places the model across the cards and the CPU through
+    # `parallelize=True`, which loads with `device_map="auto"` (PR #347 review round 3).
+    hf_path = (model_backend or "hf") == "hf"
     cmd = [
         sys.executable, "-m", "lm_eval",
         "--model", model_backend or "hf",
         "--model_args", model_args or (f"pretrained={model_path},dtype=bfloat16"
-                                       + (f",revision={revision}" if revision else "")),
+                                       + (f",revision={revision}" if revision else "")
+                                       + (",parallelize=True" if hf_path and device == "auto" else "")),
         "--tasks", ",".join(tasks or DEFAULT_TASKS),
         "--batch_size", batch_size,
         "--output_path", str(results_path),
         "--log_samples",
     ]
-    if device and (model_backend or "hf") == "hf":
+    if device and hf_path and device != "auto":
         cmd += ["--device", device]
     if extra_args:
         cmd += list(extra_args)
