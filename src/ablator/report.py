@@ -299,6 +299,22 @@ def extract_record(manifest: dict) -> dict:
     return {}
 
 
+# The criterion each section is read against, decided by the section's name rather than by the field its sides
+# carry: the over-refusal sides write their rate as `refusal_rate`, and reading the field name graded the benign
+# over-refusal rate against the harmful refusal target (issue #246).
+CRITERION_BY_SECTION = {"refusal": "refusal_rate", "overrefusal": "overrefusal_rate", "divergence": "first_token_kl"}
+
+
+def criterion_key(section: str, rate_key: str | None) -> str | None:
+    """The criterion name a section's rate is read against (issue #246).
+
+    Only a rate criterion takes the section's name: a KL budget is not a rate, and an interval is computed on the
+    rate the section carries, so a section whose criterion is not a rate keeps the field it carries, as before.
+    """
+    named = CRITERION_BY_SECTION.get(section)
+    return named if named is not None and named.endswith("_rate") else rate_key
+
+
 def criteria(manifest: dict, arm: str | None = None) -> dict[str, float]:
     """The pass criteria the run was searched against, keyed by the metric name (7-A-5).
 
@@ -865,7 +881,7 @@ def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
             if isinstance(payload.get("deltas"), dict):
                 flat["deltas"] = payload["deltas"]
             if flat:
-                d = decision_fields(payload, crit.get(_rate_key(payload)))
+                d = decision_fields(payload, crit.get(criterion_key(key, _rate_key(payload))))
                 summary["metrics"][key] = {**flat, **d}
                 if not d and "refusal_rate" in payload and payload["refusal_rate"] is None:
                     # The section's rate is null, so no interval is drawn. A rate read on another scope is not
@@ -1104,7 +1120,8 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
             if flat:
                 row = f"- **{key}**: " + ", ".join(f"{k}={v:.4g}" for k, v in flat.items())
                 pool = seed_pool(run_dir, key, _rate_key(payload))
-                d = decision_fields(payload, crit.get(_rate_key(payload)), pool["values"], pool["conditions"])
+                d = decision_fields(payload, crit.get(criterion_key(key, _rate_key(payload))), pool["values"],
+                                    pool["conditions"])
                 if d:
                     row += (f" [Wilson 95% {d['interval_95'][0]:.4f}-{d['interval_95'][1]:.4f}, "
                             f"n={d['n']}, 2 SE floor {d['two_se_floor']:.4f} (docs/proposal.md 7-A-5)]")
@@ -1253,7 +1270,7 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                 # against it the same way: the card names the side that decided the floor and the runs the pool
                 # read (issue #73, PR #103 review round 8).
                 pool = seed_pool(run_dir, key, sub_rate, arm_name)
-                d = decision_fields(sub, crit.get(sub_rate), pool["values"], pool["conditions"])
+                d = decision_fields(sub, crit.get(criterion_key(key, sub_rate)), pool["values"], pool["conditions"])
                 parts = [f"- **{key} {arm_name}**: {sub[sub_rate]:.4g} on {n} judged"]
                 interval = wilson(round(sub[sub_rate] * n), n) if n else None
                 if interval:
