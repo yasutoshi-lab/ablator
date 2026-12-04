@@ -793,9 +793,8 @@ def test_the_per_row_measure_is_read_in_the_weight_dtype_but_reduced_in_float32(
         model.eval()
         modules = find_edit_modules(model)
         assert modules["attn"] and modules["mlp"]
-        # A freshly constructed tiny model leaves the gains at zero, which would make every projection read
-        # as taking nothing, so give them distinct positive values: the check is about the dtype, not about
-        # a zero gain.
+        # Give the norms distinct values, so each output row carries its own gain: the check is about the dtype
+        # the per-row measure is read in, not about a uniform gain.
         for name, param in model.named_parameters():
             if "layernorm" in name:
                 param.data.copy_((torch.arange(param.shape[0], dtype=torch.float32) + 1).to(dtype))
@@ -850,7 +849,9 @@ def test_a_row_the_float16_reduction_underflows_is_not_recorded_as_taking_nothin
     modules = find_edit_modules(model)
     for name, param in model.named_parameters():
         if "layernorm" in name:
-            param.data.copy_((torch.arange(param.shape[0], dtype=torch.float32) + 1).to(torch.float16))
+            # Gemma's norm multiplies by `1 + weight`, so the stored offset `arange` puts the gains 1, 2, ...
+            # (issue #243): row 0 keeps the unit gain the underflow threshold below is read against.
+            param.data.copy_(torch.arange(param.shape[0], dtype=torch.float32).to(torch.float16))
     basis = torch.eye(cfg.hidden_size)[:1]  # row 0, so the record holds one row
     for name in modules["mlp"]:
         model.get_submodule(name).weight.data.fill_(1.5e-4)

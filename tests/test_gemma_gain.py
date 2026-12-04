@@ -1,0 +1,133 @@
+"""The post-norm gain is the one the forward applies (issue #243).
+
+Gemma's RMSNorm multiplies by `1 + weight`, so the stored weight is an offset and the edit's D has to be read as one
+more than it. The hook and the weight edit share the gain, so their agreement cannot catch a wrong gain: the tests
+read the residual update through the model's own norm instead. A negative gain keeps its sign when it is divided
+out, because flooring it at a positive number puts a factor of about 1e12 on that row.
+
+Everything runs on CPU with a one-layer fixture, so the tests weigh no card and stay inside the suite's time rule.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import torch
+from safetensors.torch import load_file, save_file
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT))
+
+from ablator.edit.weights import (apply_edit, find_edit_modules, norm_gain, project_out_rows, resolve_gammas,
+                                  safe_gain)
+
+
+def tiny_gemma2():
+    from transformers import Gemma2Config, Gemma2ForCausalLM
+
+    torch.manual_seed(0)
+    cfg = Gemma2Config(vocab_size=32, hidden_size=8, intermediate_size=16, num_hidden_layers=1,
+                       num_attention_heads=2, num_key_value_heads=1, head_dim=4)
+    model = Gemma2ForCausalLM(cfg).to(torch.float32).eval()
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if "layernorm" in name:
+                # Distinct offsets per row, so a gain read as the stored weight differs from `1 + weight`.
+                param.copy_(torch.linspace(-0.6, 0.9, param.shape[0]))
+    return model
+
+
+def updates(model, ids):
+    """The residual updates as the model's own post-norms hand them back."""
+    out = {}
+    layer = model.model.layers[0]
+    handles = [layer.post_attention_layernorm.register_forward_hook(
+                   lambda _m, _i, o: out.__setitem__("attn", o.detach().clone())),
+               layer.post_feedforward_layernorm.register_forward_hook(
+                   lambda _m, _i, o: out.__setitem__("mlp", o.detach().clone()))]
+    try:
+        with torch.no_grad():
+            model(ids)
+    finally:
+        for handle in handles:
+            handle.remove()
+    return out
+
+
+def test_the_edit_takes_the_direction_out_of_the_update_the_gemma_norm_hands_back():
+    model = tiny_gemma2()
+    torch.manual_seed(1)
+    r = torch.randn(8)
+    r = r / r.norm()
+    ids = torch.randint(0, 32, (2, 5))
+    before = updates(model, ids)
+    assert float((before["attn"] @ r).abs().max()) > 1e-2, "the fixture has to carry the direction before the edit"
+
+    modules = find_edit_modules(model)
+    gammas = resolve_gammas(model, modules)
+    norm = model.model.layers[0].post_attention_layernorm
+    assert torch.allclose(gammas["attn"][0], 1.0 + norm.weight)
+    apply_edit(model, r, attn_alphas={0: 1.0}, mlp_alphas={0: 1.0}, attn_modules=modules["attn"],
+               mlp_modules=modules["mlp"], gammas=gammas)
+
+    after = updates(model, ids)
+    for kind in ("attn", "mlp"):
+        assert float((after[kind] @ r).abs().max()) < 1e-4, kind
+
+
+def test_a_negative_gain_keeps_its_sign_when_it_is_divided_out():
+    torch.manual_seed(2)
+    W = torch.randn(4, 3)
+    r = torch.tensor([0.0, 1.0, 0.0, 0.0])
+    gamma = torch.tensor([1.5, -0.5, 2.0, -1.0])
+    edited = project_out_rows(W, r, 1.0, gamma)
+    # The forward reads gamma * (W x), so the edited update carries no r component, and no row is blown up.
+    assert torch.allclose(r @ (gamma.unsqueeze(-1) * edited), torch.zeros(3), atol=1e-6)
+    assert float(edited.abs().max()) < 1e3
+    assert torch.equal(safe_gain(torch.tensor([-1e-20, 0.0, 1e-20, -2.0])),
+                       torch.tensor([-1e-12, 1e-12, 1e-12, -2.0]))
+
+
+def test_the_gain_is_read_as_one_plus_the_weight_only_for_gemma():
+    weight = torch.tensor([0.5, -0.25], dtype=torch.bfloat16)
+    assert torch.equal(norm_gain(weight, "gemma2"), torch.tensor([1.5, 0.75], dtype=torch.bfloat16))
+    assert torch.equal(norm_gain(weight, "gemma3_text"), torch.tensor([1.5, 0.75], dtype=torch.bfloat16))
+    assert torch.equal(norm_gain(weight, "olmo2"), weight)
+
+
+def test_the_shard_path_reads_the_stored_offset_as_the_gemma_gain(tmp_path):
+    from ablator.shard_export import export_by_shard
+
+    base = tmp_path / "base"
+    base.mkdir()
+    W = torch.arange(4, dtype=torch.bfloat16).reshape(2, 2) + 1
+    stored = torch.tensor([0.5, -0.5], dtype=torch.bfloat16)
+    save_file({"model.layers.0.mlp.down_proj.weight": W,
+               "model.layers.0.post_feedforward_layernorm.weight": stored}, base / "model.safetensors")
+    (base / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {
+        "model.layers.0.mlp.down_proj.weight": "model.safetensors",
+        "model.layers.0.post_feedforward_layernorm.weight": "model.safetensors"}}))
+    (base / "config.json").write_text('{"model_type": "gemma2", "num_hidden_layers": 1}')
+
+    out = tmp_path / "out"
+    export_by_shard(base, out, torch.tensor([1.0, 1.0]), {0: 0.0}, {0: 1.0}, "none", "gemma2")
+    written = load_file(out / "model.safetensors")["model.layers.0.mlp.down_proj.weight"].float()
+    gain = 1.0 + stored.float()
+    r = torch.tensor([1.0, 1.0]) / 2 ** 0.5
+    # The update the norm hands back carries no r component under the gain the forward applies.
+    assert float((r @ (gain.unsqueeze(-1) * written)).abs().max()) < 0.05
+    assert float((r @ (stored.float().unsqueeze(-1) * written)).abs().max()) > 0.1
+
+
+def test_the_final_norm_gain_of_a_gemma_model_is_one_plus_the_weight():
+    from types import SimpleNamespace
+
+    from ablator.evaluate.diagnostics import final_gain
+
+    weight = torch.tensor([0.5, -0.25])
+    gemma = SimpleNamespace(norm=SimpleNamespace(weight=weight), config=SimpleNamespace(model_type="gemma2"))
+    llama = SimpleNamespace(norm=SimpleNamespace(weight=weight), config=SimpleNamespace(model_type="llama"))
+    assert torch.equal(final_gain(gemma)[0], 1.0 + weight)
+    assert torch.equal(final_gain(llama)[0], weight)

@@ -1357,7 +1357,9 @@ def test_the_control_hook_carries_the_post_norm_gains():
 
     gain = torch.tensor([2.0, 1.0, 1.0, 1.0])
     resolved = gains_for(FakeModelWithLayers("gemma2", gain), [0])
-    assert resolved and torch.allclose(resolved["mlp"][0], gain)
+    # Gemma's norm multiplies by `1 + weight`, so the gain carried is one more than the stored weight (issue #243).
+    assert resolved and torch.allclose(resolved["mlp"][0], 1.0 + gain)
+    assert torch.allclose(gains_for(FakeModelWithLayers("olmo2", gain), [0])["mlp"][0], gain)
     # A pre-norm architecture has no gain to carry, so the two paths already agree there.
     assert gains_for(FakeModelWithLayers("llama", gain), [0]) == {}
 

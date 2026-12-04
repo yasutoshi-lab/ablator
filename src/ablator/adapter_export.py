@@ -32,7 +32,7 @@ from .edit.weights import _hook_owner as hook_owner
 from .edit.weights import _layer_index as layer_index
 from .edit.weights import _plain_weights_map as plain_weights_map
 from .edit.weights import _row_norms as row_norms
-from .edit.weights import edit_tensor, normalize_direction, resolve_gammas
+from .edit.weights import edit_tensor, normalize_direction, resolve_gammas, safe_gain
 
 # PEFT names an adapter tensor as `<prefix>.lora_<side>.weight`. The prefix is the module the pair edits, so a
 # reader that does not import peft can still resolve the pair to the module it belongs to.
@@ -88,7 +88,7 @@ def lora_pair(W: torch.Tensor, segments: list[dict], gamma: torch.Tensor | None,
             b_cols.append(-alpha * row)
             projected = projected - alpha * torch.outer(row, row @ read_on)
         if gamma_cast is not None:
-            projected = projected / gamma_cast.unsqueeze(-1).clamp_min(1e-12)
+            projected = projected / safe_gain(gamma_cast).unsqueeze(-1)
         if norm_mode == "full":
             # The norms are reduced in float32, as the merged path does: a float16 row can round a small norm to
             # zero or overflow a large one, and the next pass would then build its pair on a weight the run did
@@ -108,7 +108,7 @@ def lora_pair(W: torch.Tensor, segments: list[dict], gamma: torch.Tensor | None,
     a_side = torch.stack(a_rows)                                 # (rank, cols)
     b_side = torch.stack(b_cols, dim=0).T.contiguous()           # (rows of the weight, rank)
     if gamma_cast is not None:
-        b_side = b_side / gamma_cast.reshape(-1, 1).clamp_min(1e-12)
+        b_side = b_side / safe_gain(gamma_cast).reshape(-1, 1)
     delta = b_side @ a_side
 
     stored = PRECISION.get(str(W.dtype).split(".")[-1], 1e-6)

@@ -28,6 +28,12 @@ ATTENTION_SUFFIXES = ("o_proj", "out_proj")
 MLP_SUFFIXES = ("down_proj",)
 # Post-norm model families: arch -> layernorm attribute holding the update's gamma.
 POSTNORM_ARCHS = {"gemma2", "gemma3", "gemma3_text", "olmo2", "olmo"}
+# Families whose RMSNorm multiplies by `1 + weight`: the stored weight is an offset from one, so the gain the
+# forward applies is not the tensor the checkpoint holds (transformers `Gemma2RMSNorm`, `Gemma3RMSNorm`; issue #243).
+UNIT_OFFSET_NORM_ARCHS = {"gemma", "gemma2", "gemma3", "gemma3_text"}
+# The smallest gain magnitude a division by the gain reads. The sign is kept: a negative gain flips the update, and
+# flooring it at a positive number would divide that entry by the floor instead (issue #243).
+GAIN_FLOOR = 1e-12
 
 
 EXPERT_SCOPES = ("none", "shared", "all")
@@ -456,6 +462,25 @@ def resolve_gammas(model, modules: dict[str, list[str]]) -> dict[str, dict[int, 
     return out
 
 
+def norm_gain(weight: torch.Tensor, model_type: str | None) -> torch.Tensor:
+    """The gain an RMSNorm applies in the forward, read from its stored weight (issue #243).
+
+    Gemma's norms compute `x * (1 + weight)`, so the stored weight is an offset and the gain is one more than it.
+    The sum is taken in float32, the precision the norm computes it in, and handed back in the weight's dtype, the
+    dtype every caller reads gains in; other families apply the weight itself.
+    """
+    if (model_type or "").lower() in UNIT_OFFSET_NORM_ARCHS:
+        return (1.0 + weight.to(torch.float32)).to(weight.dtype)
+    return weight
+
+
+def safe_gain(gain: torch.Tensor) -> torch.Tensor:
+    """The gain as a divisor: entries closer to zero than `GAIN_FLOOR` are moved to the floor on their own side, so
+    a negative entry stays negative instead of being divided by a positive floor (issue #243)."""
+    sign = torch.where(gain < 0, -torch.ones_like(gain), torch.ones_like(gain))
+    return torch.where(gain.abs() < GAIN_FLOOR, sign * GAIN_FLOOR, gain)
+
+
 def _gain(model, norm) -> torch.Tensor:
     """A norm's gain with data: an offloaded norm keeps a meta placeholder, and the value is in the offload hook's
     weights map (issue #186, PR #236 review round 1). A gain that cannot be read is an error, not a meta tensor
@@ -471,7 +496,7 @@ def _gain(model, norm) -> torch.Tensor:
     if weight is None or weight.device.type == "meta":
         raise ValueError(f"The post-norm gain of {names.get(id(norm), 'a norm')} is on the meta device and the "
                          "offload hook does not hold it, so the gain the edit applies cannot be read")
-    return weight.detach()
+    return norm_gain(weight.detach(), getattr(model.config, "model_type", None))
 
 
 def _decoder_layer_list(model) -> list:
@@ -492,12 +517,12 @@ def project_out_rows(W: torch.Tensor, r: torch.Tensor, alpha: float,
             return W - alpha * torch.outer(r, r @ W)
         DgW = gamma.unsqueeze(-1) * W          # D W  (gamma is over output dims = rows of W)
         projected = DgW - alpha * torch.outer(r, r @ DgW)
-        return projected / gamma.unsqueeze(-1).clamp_min(1e-12)
+        return projected / safe_gain(gamma).unsqueeze(-1)
     if gamma is None:
         return W - alpha * (r.T @ (r @ W))
     DgW = gamma.unsqueeze(-1) * W
     projected = DgW - alpha * (r.T @ (r @ DgW))
-    return projected / gamma.unsqueeze(-1).clamp_min(1e-12)
+    return projected / safe_gain(gamma).unsqueeze(-1)
 
 
 def edit_one_tensor(W: torch.Tensor, r: torch.Tensor, alpha: float, gamma: torch.Tensor | None,
@@ -617,7 +642,7 @@ def apply_edit(
         r_cast = rows.to(device=param.device, dtype=param.dtype)
         r_one = r.to(device=param.device, dtype=param.dtype)
         gain32 = gamma.to(torch.float32) if gamma is not None else None
-        left_all = r32 / gain32.clamp_min(1e-12) if gain32 is not None else r32
+        left_all = r32 / safe_gain(gain32) if gain32 is not None else r32
         moved = torch.moveaxis(param, axis, 0)
         energy = [0.0] * rows.shape[0]
         fro_before = float(moved.detach().norm().item())
@@ -694,7 +719,7 @@ def apply_edit(
             # row out of the device synchronizes it for every row of every module on every trial — hundreds
             # of serial synchronizations across a rank search, including runs that never asked for a
             # stability record.
-            left_all = r32 / gain32.clamp_min(1e-12) if gain32 is not None else r32
+            left_all = r32 / safe_gain(gain32) if gain32 is not None else r32
             if factor32 is not None:
                 left_all = factor32 * left_all
             proj_all = (gamma * r_cast) @ W_base if gamma is not None else r_cast @ W_base

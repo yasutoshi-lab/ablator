@@ -22,7 +22,7 @@ from typing import Any
 
 import torch
 
-from ablator.edit.weights import project_out_rows
+from ablator.edit.weights import project_out_rows, safe_gain
 
 TOP_K = 10
 # The block a randomized SVD reads: k directions plus the columns the iteration oversamples, so the top k are
@@ -188,7 +188,7 @@ def removal_delta(base: torch.Tensor, basis: torch.Tensor, alpha: float, hidden:
         gain_read = gain * base_rows if gain is not None else base_rows
         projected = gain_read - alpha * sum((row @ gain_read) * row for row in rows)
         if gain is not None:
-            projected = projected / gain.clamp_min(1e-12)
+            projected = projected / safe_gain(gain)
         if norm_mode == "full":
             projected = projected * (float(base_rows.norm()) / max(float(projected.norm()), 1e-12))
         return projected - a

@@ -29,6 +29,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from ablator.extract import lens
 from ablator.extract.controls import norm_matched_random
+from ablator.edit.weights import norm_gain
 
 LAYER_RE = re.compile(r"layers\.(\d+)\.")
 UNEMBEDDING_KEYS = ("lm_head.weight", "model.embed_tokens.weight")
@@ -132,6 +133,21 @@ def gain_key(d: Path, args, layer: int) -> str | None:
     return None
 
 
+def model_type_of(d: Path) -> str | None:
+    """The model type the checkpoint's config names, so a stored norm weight is read as the gain the forward applies
+    (issue #243: Gemma's norms multiply by `1 + weight`)."""
+    try:
+        return json.loads((Path(d) / "config.json").read_text()).get("model_type")
+    except (OSError, ValueError):
+        return None
+
+
+def read_gain(d: Path, key: str | None) -> torch.Tensor | None:
+    """A norm weight read as the gain its forward applies (issue #243)."""
+    weight = read_key(d, key) if key else None
+    return norm_gain(weight, model_type_of(d)) if weight is not None else None
+
+
 def build_record(args) -> dict:
     base_dir = resolve_snapshot(args.base)
     key, layer = named_key(args)
@@ -145,7 +161,7 @@ def build_record(args) -> dict:
                          "direction through")
     hidden = int(unembedding.shape[1])
     norm_key = gain_key(base_dir, args, layer)
-    gains = read_key(base_dir, norm_key) if norm_key else None
+    gains = read_gain(base_dir, norm_key)
     if args.tokenizer is None:
         raise SystemExit("the run needs --tokenizer, so the record can name the vocabulary entries it ranked")
     vocab = lens.read_vocab(args.tokenizer)
@@ -167,7 +183,7 @@ def build_record(args) -> dict:
             if args.basis is None:
                 raise SystemExit("the record needs --basis to name the directions its own edit used")
             gain_key_name = resolve_edit_gain(base_dir, args.edit_gain)
-            edit_gain = read_key(base_dir, gain_key_name) if gain_key_name else None
+            edit_gain = read_gain(base_dir, gain_key_name)
             delta = lens.removal_delta(base_t, read_basis(args.basis), args.alpha, hidden, edit_gains=edit_gain,
                                        norm_mode=args.norm_mode)
             if delta is None:

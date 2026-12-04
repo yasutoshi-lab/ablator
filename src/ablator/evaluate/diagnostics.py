@@ -146,6 +146,14 @@ def final_gain(model) -> tuple[torch.Tensor | None, str]:
     weight = getattr(norm, "weight", None) if norm is not None else None
     if weight is None:
         return None, "the model put no final norm gain, so the footprint is read without a gain (issue #201)"
+    from ..edit.weights import UNIT_OFFSET_NORM_ARCHS, norm_gain
+
+    model_type = getattr(getattr(model, "config", None), "model_type", None)
+    if (model_type or "").lower() in UNIT_OFFSET_NORM_ARCHS:
+        # Gemma's norm multiplies by `1 + weight`, so the gain is read as that sum, not as the stored offset
+        # (issue #243).
+        return norm_gain(weight, model_type), (f"one plus the key weight on the final norm the model put "
+                                               f"({type(norm).__name__}), the gain its forward applies")
     return weight, f"the key weight on the final norm the model put ({type(norm).__name__})"
 
 
