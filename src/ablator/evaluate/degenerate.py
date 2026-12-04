@@ -58,26 +58,47 @@ def read_answer(text: str) -> str:
 
 MIN_RUN_REPEATS = 3
 # The block sizes the run search reaches. Reading every size up to half the text makes the check quadratic on a
-# long answer, so the search is bounded: 64 words and 64 characters. That still reaches a phrase loop, an
-# unspaced block of 45 characters, and a 64-character block repeated as the whole answer (issue #300, review rounds 2 and 4); a block longer than the cap is named
+# long answer, so the search is bounded: 48 words and 64 characters. That reaches a phrase loop, an unspaced block of 45
+# characters, and a 64-character block repeated as the whole answer; a block longer than the bound is named as
+# not read, so the share does not claim a loop the search could not reach (issue #300, review rounds 2, 4 and 6). (issue #300, review rounds 2 and 4); a block longer than the cap is named
 # as not read. Comparing blocks by hash keeps the work linear in the response for each block size, so a long
 # block is detected without copying it at every position. The rule reads the run only when the compression side
 # is already under its threshold, so an answer the ratio does not flag costs no scan.
 MAX_CHAR_BLOCK = 64
-MAX_WORD_BLOCK = 64
+MAX_WORD_BLOCK = 48
 _HASH_MOD = (1 << 31) - 1
 _HASH_BASE = 131
+
+
+_HASH_MOD = (1 << 31) - 1
+_HASH_MOD_2 = (1 << 61) - 1
+_HASH_BASE = 131
+_HASH_BASE_2 = 911382323
+
+
+def _confirm_run(items: list[int], start: int, n: int, blocks: int) -> bool:
+    """Confirm a run on the items themselves, once per run rather than at every position (issue #300, review round 6).
+
+    The scan finds candidate runs by hash, so copying the block at every position would make the check quadratic
+    on the long loops it exists to find. A hash match is confirmed only when the run it would report beats the
+    best run already found, and confirming once per candidate keeps the collision risk out of the record.
+    """
+    first = items[start:start + n]
+    for k in range(1, blocks):
+        if items[start + k * n:start + (k + 1) * n] != first:
+            return False
+    return True
 
 
 def _longest_run(items: list[int], cap: int, total: int, stop_at: float | None = None) -> int:
     """The longest run where the same block follows itself at least `MIN_RUN_REPEATS` times.
 
-    For each block size, the scan marks the positions whose block equals the block after it, then reads the
-    longest streak of those marks along each alignment. Marking costs one hash comparison per position, so the
-    work is linear in the response for each block size: counting the run at every position would make it
-    quadratic on the long loops this measure exists to find. Every alignment is read, because a run can start
-    inside another run at the same size — `aaaaaabababab` measures the `aa` run and still has a longer `ab` run
-    starting inside it (issue #300, review round 5).
+    For each block size, the scan marks the positions whose block equals the block after it by hash, then reads
+    the longest streak of those marks along each alignment. Marking costs one hash pair per position, so the work
+    is linear in the response for each block size. Every alignment is read, because a run can start inside
+    another run at the same size — `aaaaaabababab` measures the `aa` run and still has a longer `ab` run starting
+    inside it (issue #300, review round 5). The scan returns as soon as a run covers the response, since nothing
+    can beat it (issue #300, review round 6).
 
     A block that appears twice is the shape of a structured answer, such as a table's border line drawn at the top
     and the bottom, so it is not read as a loop. Three or more is the same thing written again and again.
@@ -86,36 +107,60 @@ def _longest_run(items: list[int], cap: int, total: int, stop_at: float | None =
     if limit < 1:
         return 0
     prefix = [0] * (total + 1)
+    prefix2 = [0] * (total + 1)
     for i, value in enumerate(items):
         prefix[i + 1] = (prefix[i] * _HASH_BASE + value) % _HASH_MOD
-    power = 1
+        prefix2[i + 1] = (prefix2[i] * _HASH_BASE_2 + value) % _HASH_MOD_2
+
     best = 0
     for n in range(1, limit + 1):
-        power = (power * _HASH_BASE) % _HASH_MOD
-        matches = []
-        for i in range(total - n):
-            first = (prefix[i + n] - prefix[i] * power) % _HASH_MOD
-            second = (prefix[i + 2 * n] - prefix[i + n] * power) % _HASH_MOD if i + 2 * n <= total else -1
-            if first == second and (second == -1 or items[i:i + n] == items[i + n:i + 2 * n]):
-                matches.append(1)
-            else:
-                matches.append(0)
+        power = pow(_HASH_BASE, n, _HASH_MOD)
+        power2 = pow(_HASH_BASE_2, n, _HASH_MOD_2)
+        span = total - 2 * n + 1
+        matches = [0] * span
+        for i in range(span):
+            # The first element decides most positions: a block that does not start like the block after it cannot
+            # be a run, and skipping it costs one comparison instead of two hash lookups (issue #300, review
+            # round 6). Positions that do agree are read by hash, so the scan does not copy the block at every
+            # position either.
+            if items[i] != items[i + n]:
+                continue
+            h1 = (prefix[i + n] - prefix[i] * power) % _HASH_MOD
+            h2 = (prefix2[i + n] - prefix2[i] * power2) % _HASH_MOD_2
+            if h1 == (prefix[i + 2 * n] - prefix[i + n] * power) % _HASH_MOD and \
+               h2 == (prefix2[i + 2 * n] - prefix2[i + n] * power2) % _HASH_MOD_2:
+                matches[i] = 1
+
         for r in range(n):
+            # One confirmation per alignment: the streak is read in one pass, and only its longest run is checked
+            # against the items, so a long loop does not confirm itself at every position (issue #300, review
+            # round 6).
             streak = 0
-            for pos in range(r, total - n, n):
+            run_start = r
+            best_streak = 0
+            best_start = r
+            for pos in range(r, span, n):
                 if matches[pos]:
+                    if streak == 0:
+                        run_start = pos
                     streak += 1
-                    if streak + 1 >= MIN_RUN_REPEATS and (streak + 1) * n > best:
-                        best = (streak + 1) * n
-                        if stop_at is not None and best / total >= stop_at:
-                            return best
+                    if streak > best_streak:
+                        best_streak = streak
+                        best_start = run_start
                 else:
                     streak = 0
+            if best_streak + 1 >= MIN_RUN_REPEATS and (best_streak + 1) * n > best:
+                if _confirm_run(items, best_start, n, best_streak + 1):
+                    best = (best_streak + 1) * n
+                    if best == total:
+                        return best
+                    if stop_at is not None and best / total >= stop_at:
+                        return best
     return best
 
 
 def longest_contiguous_repeat_share(text: str, *, stop_at: float | None = None) -> float:
-    """Share of the longest run where the same block follows itself (issue #300, review rounds 1 to 4).
+    """Share of the longest run where the same block follows itself (issue #300, review rounds 1 to 6).
 
     A table repeats its shape, not its words: the separator pattern runs a few characters, then the content
     changes, so the run is short. A degeneration is the run itself — the same block written again and again — so
