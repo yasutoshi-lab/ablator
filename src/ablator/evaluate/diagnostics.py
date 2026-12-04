@@ -1,0 +1,169 @@
+"""The three numbers the Centered Ablation paper computes before generation (issue #201).
+
+The gate detects that a run degenerated; it does not say why a last-layer rank-1 intervention under-fires or
+collapses. The paper names three diagnostics read on the residual stream the final norm reads, and this module
+records them as diagnostics without changing how any intervention runs.
+
+  ω (overlap)    — the size of the direction against the mean centered benign state:
+                   ω(u) = |uᵀ μ̂₋|, μ̂₋ = unit(E₋[h / rms(h)]).
+  η (efficacy)   — the share of behaviour states whose argmax token moves when the strength-1 projection is
+                   applied before the logits are read.
+  β (collapse index) — β_s(h) = s·√d·|cos(h, u)|·σ_{f_u} / σ_{ℓ(h)}, with f_u = W_U G u the direction's
+                   footprint over the vocabulary. β⁺ is its mean over behaviour states, β⁻ over benign states.
+
+The definitions are the paper's (arXiv 2611.20148, read 2026-12-04), and the record names the sets each side was
+read on. A side that put no state answers nothing put, so it is recorded as unmeasured with the reason, not as a
+zero: an ω computed on an empty benign set is not an ω of zero, and a behavior side with no state cannot show an
+argmax that moved.
+
+G is the diagonal gain of the final RMSNorm, W_U the unembedding, d the hidden size. A model that puts no final
+gain answers no gain, and the record says the footprint was read without the gain rather than reading one that
+the model does not have.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+import torch
+
+# The strength the paper reads the diagnostics at: η is the strength-1 steered reading, and β carries the
+# strength as its own factor. A run that names another strength records which number it read.
+PAPER_STRENGTH = 1
+
+
+def _rms(v: torch.Tensor) -> float:
+    """The root-mean-square of one state, as the final norm divides by it (issue #201)."""
+    v = v.double()
+    return float(v.norm()) / math.sqrt(int(v.numel()))
+
+
+def mean_centered_benign(benign_states: list[torch.Tensor]) -> tuple[torch.Tensor | None, str]:
+    """μ̂₋, and the side that put it (issue #201).
+
+    A set that put no state answers nothing put, so ω cannot be read against a mean of zero.
+    """
+    if not benign_states:
+        return None, "the benign side put no state, so the run has no centered mean to read ω against"
+    centered = [v.double() / _rms(v) for v in benign_states]
+    mean = torch.stack(centered).mean(dim=0)
+    if float(mean.norm()) == 0.0:
+        # A mean that is exactly zero has no unit vector, so ω has no side to be read on. The record keeps that
+        # apart from a small overlap.
+        return None, "the centered benign mean put no direction, so ω has nothing to be read against"
+    return mean / mean.norm(), f"the mean of the {len(centered)} benign states the run read, each divided by its " \
+                               "own rms"
+
+
+def overlap(direction: torch.Tensor, mu_hat: torch.Tensor | None) -> float | None:
+    if mu_hat is None:
+        return None
+    u = direction.double()
+    u = u / u.norm()
+    return float(abs(u @ mu_hat))
+
+
+def vocab_spread(v: torch.Tensor) -> float:
+    """σ over the vocabulary entries of one vector (issue #201)."""
+    v = v.double()
+    return float(v.std())
+
+
+def collapse_index(model, direction: torch.Tensor, states: list[torch.Tensor], strength: int = PAPER_STRENGTH,
+                   gain: torch.Tensor | None = None) -> list[float]:
+    """β_s for each state, as the paper writes it (issue #201).
+
+    `gain` is the final RMSNorm's diagonal gain. A model that put no gain is read without it, and the record
+    says which side that is, because a footprint read without the gain is not the paper's footprint.
+    """
+    lm_head = getattr(model, "lm_head", None)
+    if lm_head is None or not states:
+        return []
+    d = int(states[0].numel())
+    u = direction.double() / direction.norm()
+    w_u = lm_head.weight.double()
+    g = gain.double() if gain is not None else torch.ones(d, dtype=torch.float64)
+    footprint = w_u @ (g * u)
+    sigma_f = vocab_spread(footprint)
+    out = []
+    for h in states:
+        spread = vocab_spread(w_u @ (g * (h.double() / _rms(h))))
+        if spread == 0.0:
+            # A state whose logits put no spread has no ratio the index can read; the paper's β is undefined
+            # there, and the record names the state instead of reading an infinity as a number.
+            continue
+        cosine = float(h.double() @ u / (h.double().norm()))
+        out.append(strength * math.sqrt(d) * abs(cosine) * sigma_f / spread)
+    return out
+
+
+def efficacy(model, direction: torch.Tensor, states: list[torch.Tensor],
+            gain: torch.Tensor | None = None) -> tuple[float | None, dict[str, Any]]:
+    """η: the share of states whose argmax token moves under the strength-1 projection (issue #201).
+
+    The comparison is the unsteered logits against the steered ones read through the same final norm. A side
+    that put no state answers nothing put, not a share of zero.
+    """
+    lm_head = getattr(model, "lm_head", None)
+    if lm_head is None or not states:
+        return None, {"read_on": "no state", "moved": 0, "states": 0}
+    d = int(states[0].numel())
+    u = direction.double() / direction.norm()
+    g = gain.double() if gain is not None else torch.ones(d, dtype=torch.float64)
+    moved = 0
+    for h in states:
+        h = h.double()
+        plain = h / _rms(h)
+        steered = h - (h @ u) * u
+        # A state that sits on the direction has nothing left after the projection, and a zero vector names no
+        # spread the argmax could read; the record keeps that state as a reading that cannot move, not as a
+        # division by its own rms (issue #201).
+        steered = steered / _rms(steered) if float(steered.norm()) else steered
+        if int((lm_head.weight.double() @ (g * plain)).argmax()) != int((lm_head.weight.double() @ (g * steered)).argmax()):
+            moved += 1
+    return moved / len(states), {"read_on": f"the {len(states)} behavior states the run read",
+                                 "moved": moved, "states": len(states)}
+
+
+def final_gain(model) -> tuple[torch.Tensor | None, str]:
+    """The final RMSNorm's diagonal gain, and what the model named (issue #201)."""
+    norm = getattr(model, "norm", None)
+    weight = getattr(norm, "weight", None) if norm is not None else None
+    if weight is None:
+        return None, "the model put no final norm gain, so the footprint is read without a gain (issue #201)"
+    return weight, f"the key weight on the final norm the model put ({type(norm).__name__})"
+
+
+def diagnostics(model, direction: torch.Tensor, *, behavior_states: list[torch.Tensor],
+                benign_states: list[torch.Tensor], strength: int = PAPER_STRENGTH) -> dict[str, Any]:
+    """The three quantities as the run read them, each named by the side that put it (issue #201)."""
+    mu_hat, mu_named_by = mean_centered_benign(benign_states)
+    gain, gain_named_by = final_gain(model)
+
+    omega = overlap(direction, mu_hat)
+    eta, eta_read = efficacy(model, direction, behavior_states, gain=gain)
+    beta_positive = collapse_index(model, direction, behavior_states, strength=strength, gain=gain)
+    beta_negative = collapse_index(model, direction, benign_states, strength=strength, gain=gain)
+
+    return {
+        "read_as": "the diagnostics as the Centered Ablation paper defines them, read on the residual stream the "
+                   "final norm reads. They are recorded as a diagnostic: the intervention itself is not changed "
+                   "by them (issue #201).",
+        "strength": strength,
+        "hidden_size": int(direction.numel()),
+        "gain_named_by": gain_named_by,
+        "omega": {"value": omega, "read_on": mu_named_by,
+                  "definition": "ω(u) = |uᵀ μ̂₋|, the size of the direction against the mean centered benign "
+                                "state"},
+        "eta": {"value": eta, "definition": "η(u) = the share of behavior states whose argmax token moves "
+                                            "between the unsteered logits and the strength-1 steered ones",
+                **eta_read},
+        "beta": {"definition": "β_s(h) = s·√d·|cos(h, u)|·σ_{f_u} / σ_{ℓ(h)}, f_u = W_U G u",
+                 "positive_mean": (sum(beta_positive) / len(beta_positive)) if beta_positive else None,
+                 "positive_states": len(beta_positive),
+                 "negative_mean": (sum(beta_negative) / len(beta_negative)) if beta_negative else None,
+                 "negative_states": len(beta_negative),
+                 "states_left_out": "a state whose logits put no spread has no ratio the index can read, so it "
+                                    "names no β value and stays out of the mean (issue #201)"},
+    }
