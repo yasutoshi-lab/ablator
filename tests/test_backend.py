@@ -1206,13 +1206,15 @@ def test_a_spanning_candidate_reads_memory_on_the_device_the_child_reads(monkeyp
 def test_the_utilization_is_a_fraction_of_the_card_the_card_has_free():
     """vLLM reads `gpu_memory_utilization` against the card's total and asks for that much at start, so a card
     another process half holds is asked for at most what it has free after the headroom. The card here is named by
-    the test: 80 GiB total, 40 GiB free, a 16 GiB model (issue #252)."""
+    the test: 80 GiB total, 40 GiB free, a 16 GiB model (issue #252, PR #319 review round 1)."""
     s = snap([(40 * GIB, 80 * GIB)])
     candidate = backend.vllm_candidates(s, 16 * GIB, 256, steps=(1,))[0]
-    headroom = backend.headroom_bytes(80 * GIB)
+    margin = backend.UTILIZATION_MARGIN
     asked = candidate["gpu_memory_utilization"] * 80 * GIB
-    assert asked <= 40 * GIB - headroom
-    assert candidate["gpu_memory_utilization"] == math.floor((40 * GIB - headroom) / (80 * GIB) * 100) / 100
+    assert asked <= 40 * GIB - margin
+    assert candidate["gpu_memory_utilization"] == math.floor((40 * GIB - margin) / (80 * GIB) * 100) / 100
+    # The activation headroom stays inside the fraction: vLLM fits activations within it (PR #319 review round 1).
+    assert asked > 40 * GIB - backend.headroom_bytes(80 * GIB)
     read = candidate["gpu_memory_utilization_read_on"]
     assert read["cards"][0]["total_bytes"] == 80 * GIB and read["cards"][0]["free_bytes"] == 40 * GIB
     # A free card is capped, and two cards are read on the tighter one.

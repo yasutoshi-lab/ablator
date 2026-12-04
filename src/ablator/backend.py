@@ -11,7 +11,8 @@ a card that cannot holds a different number of layers, which is the pipeline spl
 
 The number the run asks for is not the number it was read under. vLLM reads `gpu_memory_utilization` as a
 fraction of the card's total memory and refuses to start when that much is not free, so the fraction is what the
-card had free after the headroom, over its total, on the tightest card the engine is given (issue #252). The
+card had free less a margin for the engine's own context, over its total, on the tightest card the engine is
+given (issue #252). The
 `cpu_offload_gb` is capped by the RAM the environment could actually give, and both are recorded as the values
 the load used (issue #83's reading of the memory cap).
 
@@ -373,13 +374,19 @@ def estimate_tokens(text: str) -> int:
 
 
 UTILIZATION_CAP = 0.95
+# What the fraction leaves outside vLLM's budget on a card: the CUDA context the engine's own process makes before
+# vLLM reads the free memory, and what another process can take between the snapshot and the start. The
+# activation headroom is not left out: vLLM fits weights, activations and the KV cache inside the fraction
+# (PR #319 review round 1).
+UTILIZATION_MARGIN = 1 * GIB
 
 
 def utilization_for(snapshot: dict[str, Any], plan: dict[str, Any]) -> tuple[float, dict[str, Any]]:
     """The `gpu_memory_utilization` the cards can give, and the reading it was decided on (issue #252).
 
     vLLM reads the fraction against the card's total memory and asks for that amount at start, so the fraction is
-    `(free - headroom) / total` on each card the engine is given, the smallest of them, capped at 0.95. It is
+    `(free - margin) / total` on each card the engine is given, the smallest of them, capped at 0.95. The margin
+    is the engine process's own context, not the activation headroom, which vLLM fits inside the fraction. It is
     rounded down: a fraction rounded up asks for more than the card had free. A ratio of the free memory to the
     model's size is not a fraction of the card, and on a card another process holds it asked for more than was
     free, so every candidate failed alike.
@@ -388,12 +395,13 @@ def utilization_for(snapshot: dict[str, Any], plan: dict[str, Any]) -> tuple[flo
     per_card = []
     for card in used:
         total = int(card["total_bytes"])
-        fraction = card_capacity(card) / total if total > 0 else 0.0
+        left = max(int(card["free_bytes"]) - UTILIZATION_MARGIN, 0)
+        fraction = left / total if total > 0 else 0.0
         per_card.append({"index": card["index"], "total_bytes": total, "free_bytes": int(card["free_bytes"]),
-                         "headroom_bytes": int(card["headroom_bytes"]), "fraction": fraction})
+                         "margin_bytes": UTILIZATION_MARGIN, "fraction": fraction})
     tightest = min((c["fraction"] for c in per_card), default=0.0)
     utilization = math.floor(min(UTILIZATION_CAP, tightest) * 100) / 100
-    return utilization, {"rule": "min over the cards given of (free - headroom) / total, capped at "
+    return utilization, {"rule": "min over the cards given of (free - margin) / total, capped at "
                                  f"{UTILIZATION_CAP} and rounded down (issue #252)",
                          "cards": per_card}
 
@@ -478,8 +486,8 @@ def build_vllm_engine(settings: dict[str, Any], model: str, device_index: int | 
 
     The dtype is bf16 on both paths and no quantization is passed, so an engine built here reads the same weights
     the HF path reads. The settings are the values the load used, not a request the environment answered
-    differently: `gpu_memory_utilization` is the fraction of the card's total the card had free after the
-    headroom at that moment (issue #252).
+    differently: `gpu_memory_utilization` is the fraction of the card's total the card had free, less the margin,
+    at that moment (issue #252).
 
     The engine that decided a candidate and the engine that answers the labels have to be given the same device.
     Changing `CUDA_VISIBLE_DEVICES` after CUDA has already been initialised in the process does not remap that
