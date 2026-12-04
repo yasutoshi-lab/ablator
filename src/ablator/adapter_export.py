@@ -60,10 +60,13 @@ def lora_pair(W: torch.Tensor, segments: list[dict], gamma: torch.Tensor | None,
     for `A`. A strength is a python number, so it does not widen the storage dtype: the pair is read at the
     precision the weight is stored at, the same way the merged path multiplies a row by its alpha (issue #97).
     """
-    # The gain is read at the wider of its own precision and the weight's, as the merged path reads it: a float32
-    # Gemma gain rounded to bf16 drops the offset the forward applies (PR #304 review round 1). Without a gain the
-    # pair is read at the weight's own precision, as before.
-    compute = torch.promote_types(W.dtype, gamma.dtype) if gamma is not None else W.dtype
+    # The pair is read at the precision the merged path computes the projection in — float32 for a bf16 weight
+    # (issue #299) — and the gain at its own precision, since a float32 Gemma gain rounded to bf16 drops the
+    # offset the forward applies (PR #304 review round 1). The pair is handed back in the weight's dtype, the
+    # precision the storage keeps.
+    from .edit.weights import projection_compute_dtype
+
+    compute = projection_compute_dtype(W, gamma)
     gamma_cast = gamma.to(compute) if gamma is not None else None
     a_rows, b_cols, per_row, factors = [], [], [], []
     current = W
@@ -71,9 +74,10 @@ def lora_pair(W: torch.Tensor, segments: list[dict], gamma: torch.Tensor | None,
     for n, seg in enumerate(segments):
         rows = seg["rows"]
         rows = rows if rows.dim() == 2 else rows.unsqueeze(0)
-        # The rows are rounded to the weight's dtype first, as the merged path rounds them, and only then widened
-        # for the gain (PR #304 review round 2).
-        rows = normalize_direction(rows).to(W.dtype).to(compute)
+        # The rows are read in the precision the merged path computes in, not rounded to the weight's dtype
+        # first: the merged path rounds once at the write, so rounding here would hold a pair for an edit the run
+        # did not make (PR #304 review round 2, issue #299).
+        rows = normalize_direction(rows).to(compute)
         alpha = float(seg["alpha"])
         if alpha == 0.0:
             # The merged path skips a module whose layer alpha is zero, so this pass ran no term on it. The rows

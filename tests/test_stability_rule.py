@@ -780,12 +780,13 @@ def test_the_row_breakdown_is_the_projection_piece_and_not_the_whole_weight_chan
     assert checked >= 2
 
 
-def test_the_per_row_measure_is_read_in_the_weight_dtype_but_reduced_in_float32(tmp_path):
-    """issue #44: a reduced-precision post-norm model edits in bf16 or fp16, so the projection has to be
-    multiplied in that dtype — a float32 row against a bf16 weight is a mixed-dtype matmul, which torch
-    rejects on every nonzero trial. The reduction still runs in float32, because squaring and summing in
-    float16 underflows small entries and overflows a large sum, which turns an infinite per-row energy into
-    a NaN once the trial normalizes the shares over the rows."""
+def test_the_per_row_measure_is_read_in_float32_and_reduced_in_float32(tmp_path):
+    """issue #44 and issue #299: a reduced-precision post-norm model keeps its bf16 or fp16 weight, but the
+    projection is computed in float32 and cast back once at the write. A float32 row against a bf16 weight is a
+    mixed-dtype matmul, which torch rejects, so the weight is widened for the arithmetic one block at a time
+    rather than rounded to the weight's dtype. The reduction stays in float32, because squaring and summing in
+    float16 underflows small entries and overflows a large sum, which turns an infinite per-row energy into a
+    NaN once the trial normalizes the shares over the rows."""
     import math
 
     from transformers import Gemma2Config, Gemma2ForCausalLM
@@ -813,7 +814,8 @@ def test_the_per_row_measure_is_read_in_the_weight_dtype_but_reduced_in_float32(
         gammas = resolve_gammas(model, modules)
         assert gammas, "the fixture has to be a post-norm architecture for this check"
         # Gemma's gain is `1 + weight`, kept in float32 so the offset the forward applies is not rounded away
-        # (issue #243, PR #304 review round 1); the measured projection reads it in the weight's dtype.
+        # (issue #243, PR #304 review round 1); the measured projection reads it in float32 as well, the
+        # precision the edit computes in (issue #299).
         assert all(g.dim() == 1 and g.dtype == torch.float32
                    for layer_gains in gammas.values() for g in layer_gains.values())
 
@@ -837,8 +839,9 @@ def test_the_per_row_measure_is_read_in_the_weight_dtype_but_reduced_in_float32(
                     left = basis[j].to(torch.float32) / g.to(torch.float32).clamp_min(1e-12)
                     # A Gemma gain is float32 (issue #243), so the projection is read with that gain in float32,
                     # the weight widened to meet it (PR #304 review round 3); the reduction stays in float32.
-                    # The row is the one the edit projected on, rounded to the weight's dtype (round 4).
-                    proj = (g.to(torch.float32) * basis[j].to(dtype).to(torch.float32)) @ W.to(torch.float32)
+                    # The row the edit projected on is read in float32 too: the edit rounds once at the write,
+                    # so rounding the row here would measure a projection the edit did not make (issue #299).
+                    proj = (g.to(torch.float32) * basis[j]) @ W.to(torch.float32)
                     expected += float((left ** 2).sum()) * float((proj ** 2).sum())
                 assert expected > 0.0 and math.isfinite(expected)
                 assert abs(stats["by_row"][kind][j] - round(expected, 6)) <= 1e-3 * expected
