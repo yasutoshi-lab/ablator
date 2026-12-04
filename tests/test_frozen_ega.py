@@ -48,13 +48,14 @@ def test_the_frozen_hook_projects_on_each_expert_the_scope_reaches():
     assert record["experts_projected_on"]["shared"] == ["layers.0.mlp.shared_expert.down_proj"]
     assert record["weights_written"] is False
     assert not record["read_on_summed_output"]
-    hook.remove()
 
-    # The projection is the intervention here, so the hooked output loses the direction component.
-    x = torch.tensor([[0.0, 1.0, 2.0, 3.0]])
+    # The projection is the intervention here: the input carries the direction component, and the read
+    # happens while the hook is attached, so the test cannot pass on an output the hook never moved.
+    x = torch.tensor([[5.0, 1.0, 2.0, 3.0]])
     out = getattr(model.layers[0].mlp.experts, "0").down_proj(x)
     assert out[0, 0].item() == pytest.approx(0.0, abs=1e-6)
     assert out[0, 1:].tolist() == x[0, 1:].tolist()
+    hook.remove()
 
 
 def test_a_fused_parameter_is_read_on_the_sum_the_module_returns_not_on_a_slice():

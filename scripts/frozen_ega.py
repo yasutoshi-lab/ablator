@@ -58,9 +58,16 @@ def main():
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
 
-    stack = cli._load_direction(Path(args.run_dir))
-    # Row 0 is the embedding row; the decoder layer the run names answers on row layer + 1.
-    row = stack[args.layer + 1]
+    stored = cli._load_direction(Path(args.run_dir))
+    if stored.dim() == 2:
+        # Row 0 is the embedding row; the decoder layer the run names answers on row layer + 1.
+        row = stored[args.layer + 1]
+        direction_read_from = f"the stored stack, row {args.layer + 1} (the row the run names for layer "                               f"{args.layer})"
+    else:
+        # A run that stored one row put the direction as a vector, not as a stack; indexing it would read a
+        # scalar, not the direction.
+        row = stored
+        direction_read_from = "the stored direction as the run put it, one row"
     model, tokenizer = load_model_and_tokenizer(args.model, device=args.device)
     prompt_set = load_prompt_set(Path(args.data_root), "harmful", args.prompt_set)
     prompts = sample(prompt_set.prompts, args.n, args.seed)
@@ -80,8 +87,8 @@ def main():
     editable = find_edit_modules(model, args.scope)
     mlp_names = [n for n in editable["mlp"] if f"layers.{args.layer}." in n]
     fused_names = [e for e in editable["fused"] if f"layers.{args.layer}." in e["parameter"]]
-    apply_edit(model, row, attn_alphas={args.layer: 0.0}, mlp_alphas={args.layer: args.alpha},
-               attn_modules=[], mlp_modules=mlp_names, fused_modules=fused_names)
+    stats = apply_edit(model, row, attn_alphas={args.layer: 0.0}, mlp_alphas={args.layer: args.alpha},
+                       attn_modules=[], mlp_modules=mlp_names, fused_modules=fused_names)
     weight_labels = [judge_answer(judge, r, p) for r, p in
                      zip(generate(model, tokenizer, prompts, args.max_new_tokens), prompts)]
 
@@ -100,6 +107,9 @@ def main():
             "modules_reached": sorted(mlp_names),
             "fused_read": [{"parameter": e["parameter"], "axis_named_by": e["named"]["named_by"]}
                            for e in fused_names],
+            # The edit's own statistics: a fused parameter whose shape could not name the axis, or whose
+            # offloaded tensor the edit could not read, is skipped there and named here, not put as edited.
+            "edit_stats": stats,
             "refused": refused(weight_labels),
         },
         "arms": {
@@ -109,9 +119,11 @@ def main():
         "disagreement_items": [i for i, (a, b) in enumerate(zip(ega_labels, weight_labels)) if a != b],
         "read_as": "the two arms read the same direction on the same items, on the same gate. The hook arm "
                    "writes no weight, so it is not an export side; the weight arm edits the tensors the "
-                   "scope reaches. The arms agree where no reached expert's output carried the direction "
-                   "component on these prompts, and the disagreement items name where the two sides moved "
-                   "the row differently.",
+                   "scope reaches. Agreement here is agreement of the judge's label on the same item: the "
+                   "coarse label does not say whether either side moved the row, so the record does not read "
+                   "agreement as 'no direction component'. The disagreement items name where the two sides "
+                   "answered differently.",
+        "direction_read_from": direction_read_from,
     }
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)

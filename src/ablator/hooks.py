@@ -79,6 +79,12 @@ class AblationHook:
         editable = find_edit_modules(self.model, self.moe_experts)
         found: dict[str, torch.nn.Module] = {}
         for kind in ("attn", "mlp"):
+            # Frozen EGA is the projection on the expert side, so a hook in this mode reads no attention
+            # output. The arm it compares against edits only the MLP side, and a hook that also projected the
+            # attention output would be a different intervention than the one the record is about (issue #203,
+            # PR #214 review round 2).
+            if self.frozen_ega and kind == "attn":
+                continue
             for name in editable[kind]:
                 if any(w in name for w in wanted):
                     found[name] = modules[name]
