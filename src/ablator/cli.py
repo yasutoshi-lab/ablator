@@ -31,7 +31,7 @@ from . import sufficiency
 from .evaluate import diagnostics as diagnostics_mod
 from .evaluate.noise import decision_floor, null_repeat_record, seed_record
 from .evaluate.paired import ensure_pad_token
-from .adapter_export import apply_adapter, fused_omitted, pairs_for_model, write_adapter
+from .adapter_export import apply_adapter, bias_omitted, fused_omitted, pairs_for_model, write_adapter
 from .artifacts import (
     check_message,
     expected_artifact,
@@ -3193,6 +3193,9 @@ def export_as_adapter(args: argparse.Namespace, run_dir: Path, manifest: dict) -
     omitted = fused_omitted(model, segments, modules, kernel)
     record = write_adapter(pairs, out, loaded, {"peft_type": "LORA", "task_type": "CausalLM"})
     record["fused_not_written"] = omitted
+    # A pair is a delta on the weight, so the biases the edit projected are not in the write either (issue #262).
+    biases = bias_omitted(model, segments, modules, kernel)
+    record["bias_not_written"] = biases
 
     if record["refused"]:
         manifest_mod.append_event(run_dir, manifest, "export", status="refused", arm=arm, path=str(out),
@@ -3206,7 +3209,8 @@ def export_as_adapter(args: argparse.Namespace, run_dir: Path, manifest: dict) -
                               rows_read_from=rows_read_from, segments_read=[s["label"] for s in segments],
                               reproduced_recorded_edit=reproduced_recorded_edit(
                                   edit_cfg, manifest.get("provenance", {}), stored_rows, loaded,
-                                  manifest.get("events", []), path="adapter", fused_not_written=omitted), **record)
+                                  manifest.get("events", []), path="adapter",
+                                  fused_not_written={**omitted, **biases}), **record)
     if not record["written"]:
         # A run whose alphas reach no module wrote no pair, so no dir was created. The record names the case as
         # nothing written, not as an adapter the next call would read (issue #149, PR #165 review round 2).
