@@ -994,3 +994,77 @@ def test_the_record_claims_special_tokens_only_on_the_path_that_measured_them():
         "not counted: the length was decided by the character estimate, which adds no special tokens")
     assert backend.special_token_note(counter, True) == (
         "counted with the special tokens the engine tokenizes with")
+
+
+def test_the_harness_results_this_call_wrote_are_the_ones_read(tmp_path, monkeypatch):
+    """issue #175: an old-style stamp sorts after a new-style one as text, so the latest file has to be read as an
+    instant, and a result an earlier run left in the dir is not read as this call's."""
+    import json
+
+    import pytest
+
+    from ablator.evaluate import capability
+
+    monkeypatch.setattr(capability, "_lm_eval_version", lambda: "0.4.13")
+    out = tmp_path / "out"
+    model_dir = out / "lm_eval_results.json" / "model"
+    model_dir.mkdir(parents=True)
+    # Left by an earlier run, under the old stamp shape that sorts last as text.
+    (model_dir / "results_20261129_163404.json").write_text(json.dumps({"results": {"old": {}}}), encoding="utf-8")
+    writes = []
+
+    def fake_run(cmd, **kwargs):
+        for name, task in writes:
+            (model_dir / name).write_text(json.dumps({"results": {task: {}}}), encoding="utf-8")
+
+        class Proc:
+            returncode = 0
+            stderr = ""
+
+        return Proc()
+
+    monkeypatch.setattr(capability.subprocess, "run", fake_run)
+    writes[:] = [("results_2026-12-01T00-00-00.000001.json", "first"),
+                 ("results_2026-12-02T09-30-00.000001.json", "new")]
+    record = capability.run_lm_eval("model", out)
+    assert list(record["scores"]) == ["new"]
+    assert record["results_file"].endswith("results_2026-12-02T09-30-00.000001.json")
+
+    # The logs and the settings are read from the record the scores came from, not from a record an earlier run
+    # left with a later stamp (PR #231 review round 1).
+    (model_dir / "results_2027-01-01T00-00-00.000001.json").write_text("{}", encoding="utf-8")
+    writes[:] = [("results.json", "unstamped")]
+    record = capability.run_lm_eval("model", out)
+    assert list(record["scores"]) == ["unstamped"]
+    assert capability.harness_run(out) == model_dir / "results.json"
+    # The path is stored relative to the output dir, so a reader in another working directory finds the same file.
+    assert record["results_file"] == "lm_eval_results.json/model/results.json"
+    monkeypatch.chdir(tmp_path)
+    assert capability.harness_run(out) == model_dir / "results.json"
+    # An earlier invocation's stamped log is not read as the log of the unstamped record the scores came from.
+    (model_dir / "samples_gsm8k_2026-12-01T00-00-00.000001.jsonl").write_text("{}\n", encoding="utf-8")
+    assert capability.sample_log(out, "gsm8k") is None
+    # A stamped log the same call wrote next to its unstamped record is that call's log (PR #231 review round 3).
+    log = "samples_gsm8k_2026-12-03T00-00-00.000001.jsonl"
+    writes[:] = [("results.json", "again"), (log, "x")]
+    capability.run_lm_eval("model", out)
+    assert capability.sample_log(out, "gsm8k") == model_dir / log
+
+    # A normalized record that names no list of logs cannot tell its own stamped log from an earlier one, so the
+    # unstamped scored record reads none (PR #231 review round 4).
+    normalized = json.loads((out / "normalized.json").read_text(encoding="utf-8"))
+    del normalized["sample_logs_written"]
+    (out / "normalized.json").write_text(json.dumps(normalized), encoding="utf-8")
+    assert capability.sample_log(out, "gsm8k") is None
+
+    # A rewrite of the same size is told apart by its content.
+    before = capability.results_files(model_dir, "samples_*.jsonl")
+    held = (model_dir / log).read_text(encoding="utf-8")
+    (model_dir / log).write_text(held.replace('"x"', '"y"'), encoding="utf-8")
+    assert len(held) == len((model_dir / log).read_text(encoding="utf-8")) and held != (model_dir / log).read_text()
+    assert capability.results_files(model_dir, "samples_*.jsonl")[model_dir / log] != before[model_dir / log]
+
+    # A call whose harness wrote nothing does not read what the dir already held.
+    writes[:] = []
+    with pytest.raises(FileNotFoundError, match="issue #175"):
+        capability.run_lm_eval("model", out)
