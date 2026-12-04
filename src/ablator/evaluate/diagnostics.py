@@ -61,7 +61,7 @@ def overlap(direction: torch.Tensor, mu_hat: torch.Tensor | None) -> float | Non
         return None
     u = direction.double()
     u = u / u.norm()
-    return float(abs(u @ mu_hat))
+    return float(abs(u @ mu_hat.double()))
 
 
 def vocab_spread(v: torch.Tensor) -> float:

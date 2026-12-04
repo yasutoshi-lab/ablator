@@ -34,7 +34,7 @@ class FakeModel:
 
 def test_omega_is_read_against_the_centered_benign_mean_the_run_put():
     benign = [torch.tensor([3.0, 1.0, 1.0, 1.0]), torch.tensor([1.0, 3.0, 1.0, 1.0])]
-    centered = [v / (v.norm() / math.sqrt(D)) for v in benign]
+    centered = [v.double() / (v.double().norm() / math.sqrt(D)) for v in benign]
     mean = torch.stack(centered).mean(dim=0)
     mu_hat = mean / mean.norm()
     assert diagnostics_mod.overlap(DIRECTION, mu_hat) == pytest.approx(float(mu_hat[0]))
@@ -81,7 +81,7 @@ def test_beta_is_the_ratio_the_logit_spread_can_decide():
     sigma_f = float((torch.eye(d, dtype=torch.float64) @ (torch.ones(d, dtype=torch.float64) * DIRECTION)).std())
     normalized = state.double() / diagnostics_mod._rms(state)
     sigma_l = float((torch.eye(d, dtype=torch.float64) @ (torch.ones(d, dtype=torch.float64) * normalized)).std())
-    cosine = float(state.double() @ DIRECTION / state.double().norm())
+    cosine = float(state.double() @ DIRECTION.double() / state.double().norm())
     expected = 1 * math.sqrt(d) * abs(cosine) * sigma_f / sigma_l
     assert diagnostics_mod.collapse_index(model, DIRECTION, [state]) == pytest.approx([expected])
 
