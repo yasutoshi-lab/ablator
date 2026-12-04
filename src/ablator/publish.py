@@ -28,7 +28,7 @@ from typing import Any
 
 from .artifacts import expected_sizes, hash_comparison, hash_file, verify_artifact
 from .report import _rate_key as rate_key
-from .report import CRITERION_BY_SECTION, criteria, current_edit_event, decision_fields, load_eval_results, render_model_card
+from .report import CRITERION_BY_SECTION, artifact_on_disk, criteria, current_edit_event, decision_fields, load_eval_results, render_model_card
 
 # docs/proposal.md 7-A-5's scale table: smoke 100, standard 1,000, large 10,000. The gate is the large row,
 # because 7-D-2 puts the final audit before distribution (issue #64, #148).
@@ -126,7 +126,8 @@ def eval_decision(run_dir: Path, manifest: dict, arm: str | None = None) -> dict
     edited side, and the gate's bound is read against the evaluated side, not against the outer payload
     (issue #44, PR #166 review round 2).
     """
-    crit = criteria(manifest, arm)
+    present = artifact_on_disk(run_dir)
+    crit = criteria(manifest, arm, present)
     evals = load_eval_results(run_dir)
     if not crit:
         return {"read_as": "no criterion the gate can read", "sections": {}, "passed": False,
@@ -139,7 +140,7 @@ def eval_decision(run_dir: Path, manifest: dict, arm: str | None = None) -> dict
     run_arm = (manifest.get("edit") or {}).get("arm")
     # The edit the criteria are read from; a section is that edit's measurement only when it was written after it
     # (PR #309 review round 1).
-    current_edit = current_edit_event(manifest, arm)
+    current_edit = current_edit_event(manifest, arm, present)
 
     sections = {}
     for name, payload in evals.items():
