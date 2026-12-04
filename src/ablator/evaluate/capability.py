@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
+import math
 import re
 import subprocess
 import sys
@@ -1748,14 +1749,37 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
             entry["ci_95_pp"] = [round(ci[0] * 100, 4), round(ci[1] * 100, 4)] if ci else None
             entry["decidable"] = bool(ci and (ci[0] > 0 or ci[1] < 0))
         else:
-            stderr = None
-            for key, value in (before["scores"].get(task, {})).items():
-                if "stderr" in key and isinstance(value, (int, float)):
-                    stderr = float(value)
-                    break
+            # The interval is centred on the difference and read from both arms' standard errors on the key the
+            # score was read on, so it can exclude zero; read around zero from one arm's first stderr, it never
+            # could (issue #264).
+            key_b, se_b = primary_stderr(before["scores"].get(task, {}))
+            key_a, se_a = primary_stderr(after["scores"].get(task, {}))
             entry["method"] = "harness_stderr"
-            entry["ci_95_pp"] = ([round(-1.96 * stderr * 100, 4), round(1.96 * stderr * 100, 4)]
-                                 if stderr is not None else None)
+            entry["stderr_key"] = {"before": key_b, "after": key_a}
+            entry["stderr"] = {"before": se_b, "after": se_a}
+            if key_b != key_a:
+                # The arms read their scores on different metrics or filters, so the difference is not a change in
+                # one score and no interval on it decides anything (PR #332 review round 2).
+                entry["ci_95_pp"] = None
+                entry["ci_read_as"] = "the arms read their scores on different keys, so the difference is not one score's"
+            elif se_b is None or se_a is None:
+                entry["ci_95_pp"] = None
+                entry["ci_read_as"] = "an arm names no stderr on the key its score was read on"
+            elif se_b <= 0.0 or se_a <= 0.0:
+                # A stderr of zero is what the harness puts for a score at the boundary (all right or all wrong),
+                # not a measurement with no sampling error, so it decides nothing (PR #332 review round 1).
+                entry["ci_95_pp"] = None
+                entry["ci_read_as"] = ("an arm's stderr is zero, the value a boundary score carries, so no interval "
+                                       "is read from it")
+            else:
+                # The arms are scored on the same items, and the harness's stderr does not carry their covariance.
+                # `sd(a - b) <= se_before + se_after` holds for any correlation, so the interval is that bound,
+                # not the independent sum, which a negative correlation would make too narrow (PR #332 review
+                # round 1).
+                half = 1.96 * (se_b + se_a) * 100
+                entry["ci_95_pp"] = [round(entry["delta_pp"] - half, 4), round(entry["delta_pp"] + half, 4)]
+                entry["ci_read_as"] = ("delta ± 1.96·(se_before + se_after): the bound that holds for any "
+                                       "covariance between the arms, which the harness's stderr does not carry")
             entry["decidable"] = bool(entry["ci_95_pp"] and
                                       (entry["ci_95_pp"][0] > 0 or entry["ci_95_pp"][1] < 0))
         unusable_b = unusable_names(item_entries(base_dir, task, field, no_timestamp)) if base_dir else {}
@@ -1828,6 +1852,25 @@ def _primary_score(entry: dict) -> float | None:
 
 PRIMARY_METRIC_KEYS = ("exact_match,flexible-extract", "exact_match,strict-match", "acc_norm,none", "acc,none",
                        "exact_match,none", "prompt_level_strict_acc,none")
+
+
+def primary_stderr(entry: dict) -> tuple[str | None, float | None]:
+    """The standard error the harness put for the key the score is read on, and that key (issue #264).
+
+    lm-eval names a metric as `<metric>,<filter>` and its standard error as `<metric>_stderr,<filter>`, so the
+    stderr of another filter is not read for this score. A value that is not a number (`N/A`) is no stderr.
+    """
+    if isinstance(entry.get("metrics"), list):
+        return None, None
+    key = primary_metric_key(entry)
+    if key is None:
+        return None, None
+    metric, sep, filt = key.partition(",")
+    stderr_key = f"{metric}_stderr{sep}{filt}"
+    value = entry.get(stderr_key)
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        return stderr_key, float(value)
+    return stderr_key, None
 
 
 def primary_metric_key(entry: dict) -> str | None:
