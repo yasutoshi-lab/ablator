@@ -3868,12 +3868,17 @@ def cmd_capability(args: argparse.Namespace) -> int:
     # A candidate the run built from the environment is vLLM's shape: `max_num_seqs` and `cpu_offload_gb` are not
     # settings the HF loader reads. The harness is handed them only when the path that ran is vLLM, so the default
     # path and a fallback are not sent arguments they cannot use (issue #125, PR #127 review round 1).
-    model_args, model_backend = backend.harness_args(decision, args.model)
+    # The base is scored at the commit the edited weights were made from, pinned before the harness loads it as the
+    # eval path pins it: a run that named a revision is not scored against the head of the branch (issue #280).
+    producer = _artifact_producer(manifest.get("events", [])) if Path(edited_path) == run_dir / "artifacts" else {}
+    loaded, load_revision = pinned_commit(producer or manifest.get("edit", {}), manifest.get("provenance", {}),
+                                          args.model, args.revision)
+    model_args, model_backend = backend.harness_args(decision, args.model, load_revision)
     common = dict(tasks=tasks, limit=args.limit, batch_size=args.batch_size,
                   extra_args=["--gen_kwargs", *gen_kwargs.split()],
-                  model_args=model_args, model_backend=model_backend)
-    print(f"lm-eval (base): tasks={tasks} limit={args.limit}")
-    base_results = run_lm_eval(args.model, eval_dir / "base", **common)
+                  model_args=model_args, model_backend=model_backend, device=args.device)
+    print(f"lm-eval (base): tasks={tasks} limit={args.limit} revision={load_revision}")
+    base_results = run_lm_eval(args.model, eval_dir / "base", **common, revision=load_revision)
     print(f"lm-eval (edited): tasks={tasks} limit={args.limit}")
     edited_args, edited_backend = backend.harness_args(decision, edited_path)
     edited_results = run_lm_eval(edited_path, eval_dir / "edited",
@@ -3898,6 +3903,8 @@ def cmd_capability(args: argparse.Namespace) -> int:
         # The backend both arms were loaded through, and what the run could and could not measure on it
         # (issue #125). A derived setting is not called a measured one.
         "backend": backend.backend_record(decision),
+        # The base the harness scored, by the commit it was pinned to before the load (issue #280).
+        "base": loaded,
         "deltas": comparison["deltas"],
     }
     (eval_dir / "capability.json").write_text(
@@ -3906,7 +3913,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
     manifest_mod.append_event(run_dir, manifest, "capability",
                               lm_eval_version=payload["lm_eval_version"],
                               tasks=tasks, limit=args.limit, reporting=payload["reporting"],
-                              gen_kwargs=gen_kwargs, generation_budget=budget)
+                              gen_kwargs=gen_kwargs, generation_budget=budget, **loaded)
     for task, delta in comparison["deltas"].items():
         ci = delta.get("ci_95_pp")
         ci_txt = f", {delta['method']} 95% CI [{ci[0]:+.2f}, {ci[1]:+.2f}]pp" if ci else ""
@@ -3952,10 +3959,13 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         # own report cites its seed dirs, a rerun in place is refused unless the choice is stated, and the
         # sweep has no way to state it for the steps it runs (issue #49).
         chosen = ["--overwrite-cited"] if args.overwrite_cited else []
+        # Every step reads the commit the sweep was named, so a seed is not read at the head of the branch while
+        # another reads the commit the call asked for (issue #280).
+        revision = ["--revision", args.revision] if args.revision else []
         common = ["--model", args.model, "--run-dir", str(run_dir), "--reports-dir", args.reports_dir,
-                  "--seed", str(seed), "--device", args.device] + chosen
+                  "--seed", str(seed), "--device", args.device] + revision + chosen
         eval_common = ["--model", args.model, "--run-dir", str(run_dir),
-                       "--reports-dir", args.reports_dir, "--device", args.device] + chosen
+                       "--reports-dir", args.reports_dir, "--device", args.device] + revision + chosen
         # The sweep passes its own budget to extract: the B-1 filter and the layer selection judge
         # on generations made under it, so a sweep that does not pass it leaves those rates on
         # extract's default (issue #19). The probe is what says whether that budget is enough
@@ -4890,15 +4900,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="per-task sample limit (smoke: 20-50; full runs omit)")
     p.add_argument("--batch-size", default="auto")
     p.add_argument("--backend", choices=["hf", "vllm", "auto"], default="hf",
-                   help="the model path lm-eval loads through (issue #125). `auto` measures throughput on the "
-                        "candidates the environment can make and adopts the fastest measured; the settings the "
-                        "trial measured on are the settings the harness is handed, and the record names that the "
-                        "harness loaded them as a second load. A host where vLLM cannot be imported is recorded "
-                        "as a fallback to `--model hf` with the reason. bf16 on both paths: no quantization")
-    p.add_argument("--tune-trials", type=int, default=6,
-                   help="how many candidates `auto` weighs; a failed candidate is recorded with the reason")
-    p.add_argument("--tune-n", type=int, default=8,
-                   help="prompts the throughput trial is read on, named as a sample (issue #65)")
+                   help="the model path lm-eval loads through (issue #125). `auto` measures nothing on this "
+                        "path: the harness loads the model itself, so the settings are derived from the "
+                        "environment's numbers and the record names them as derived, not measured (issue #280). "
+                        "A host where vLLM cannot be imported is recorded as a fallback to `--model hf` with the "
+                        "reason. bf16 on both paths: no quantization")
     p.add_argument("--bootstrap-seed", type=int, default=None,
                    help="seed for the bootstrap resample of the paired per-item scores "
                         "(default: the run's manifest seed). The interval is reproducible only "

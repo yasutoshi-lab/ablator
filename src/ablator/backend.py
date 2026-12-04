@@ -536,7 +536,7 @@ def build_vllm_engine(settings: dict[str, Any], model: str, device_index: int | 
     return LLM(**kwargs)
 
 
-def model_args_for(settings: dict[str, Any], model: str) -> str:
+def model_args_for(settings: dict[str, Any], model: str, revision: str | None = None) -> str:
     """The `model_args` string lm-eval reads for the vLLM backend (issue #125).
 
     lm-eval takes `--model vllm` with these settings as one comma-separated string, so the candidate the tuner
@@ -544,6 +544,9 @@ def model_args_for(settings: dict[str, Any], model: str) -> str:
     string, because the string is what the harness actually loaded with.
     """
     parts = [f"pretrained={model}", "dtype=bfloat16"]
+    # The commit the base is loaded at is part of what the harness reads (issue #280).
+    if revision:
+        parts.append(f"revision={revision}")
     for key in ("tensor_parallel_size", "pipeline_parallel_size", "cpu_offload_gb",
                 "gpu_memory_utilization", "max_model_len", "max_num_seqs", "max_num_batched_tokens"):
         value = settings.get(key)
@@ -970,7 +973,8 @@ def derive_settings(requested: str, model: str, budget: int,
              f"no candidate could be built from a model size named {size_from}")}
 
 
-def harness_args(decision: dict[str, Any], model: str) -> tuple[str | None, str | None]:
+def harness_args(decision: dict[str, Any], model: str,
+                 revision: str | None = None) -> tuple[str | None, str | None]:
     """The arguments lm-eval is handed for the path that ran (issue #125, PR #127 review round 1).
 
     A candidate is vLLM's shape: `max_num_seqs` and `cpu_offload_gb` are settings the HF loader does not read. A
@@ -981,7 +985,7 @@ def harness_args(decision: dict[str, Any], model: str) -> tuple[str | None, str 
         return None, None
     entry = decision.get("chosen") or {}
     chosen = entry.get("settings") or entry
-    return model_args_for(chosen, model), "vllm"
+    return model_args_for(chosen, model, revision), "vllm"
 
 
 def release() -> None:
