@@ -190,3 +190,28 @@ def test_from_a_worker_thread_the_child_stays_in_the_parents_group_and_a_timeout
         assert int(stat[stat.rfind(")") + 2:].split()[2]) == os.getpgrp()
     worker.join(timeout=60)
     assert "timeout" in outcome and _wait_gone(grandchild)
+
+
+def test_from_a_worker_thread_a_worker_the_child_left_is_ended_after_it_exits(tmp_path):
+    """The workers are tracked while the child lives, so one reparented after the child's exit is still ended (PR
+    #350 review round 6)."""
+    import threading
+
+    pid_file = tmp_path / "pid"
+    lingering = """
+import subprocess, sys, time
+grandchild = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+open(sys.argv[1], "w").write(str(grandchild.pid))
+time.sleep(0.5)
+"""
+    outcome: dict = {}
+
+    def run():
+        outcome["done"] = backend.run_child_command([sys.executable, "-c", lingering, str(pid_file)], timeout=30)
+
+    worker = threading.Thread(target=run)
+    worker.start()
+    worker.join(timeout=60)
+    assert outcome["done"].returncode == 0 and outcome["done"].group_ended is True
+    assert not _alive(int(pid_file.read_text()))

@@ -700,12 +700,15 @@ def run_child_command(cmd: list[str], *, timeout: int | None = None,
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
                             start_new_session=separate)
     ended: list[int] = []
+    # Off the main thread the workers are tracked while the child is alive: once it exits they are reparented and
+    # the process table no longer names them as its descendants (PR #350 review round 6).
+    seen: set[int] = set()
 
     def end_children() -> None:
         if separate:
             _kill_group(proc)
             return
-        for pid in _descendants(proc.pid) + [proc.pid]:
+        for pid in sorted(seen | set(_descendants(proc.pid))) + [proc.pid]:
             try:
                 os.kill(pid, signal.SIGKILL)
                 ended.append(pid)
@@ -755,9 +758,24 @@ def run_child_command(cmd: list[str], *, timeout: int | None = None,
         except subprocess.TimeoutExpired:
             return False
 
+    def wait_child() -> None:
+        if separate:
+            proc.wait(timeout=timeout)
+            return
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            seen.update(_descendants(proc.pid))
+            step = 0.1 if deadline is None else max(0.0, min(0.1, deadline - time.monotonic()))
+            try:
+                proc.wait(timeout=step)
+                return
+            except subprocess.TimeoutExpired:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise
+
     timed_out = False
     try:
-        proc.wait(timeout=timeout)
+        wait_child()
     except subprocess.TimeoutExpired:
         timed_out = True
     except BaseException:
