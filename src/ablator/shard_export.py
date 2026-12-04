@@ -326,7 +326,10 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                 for i in range(moved.shape[0]):
                     # A slice stored output-last is read transposed, so the rows are its output side (issue #261).
                     piece = moved[i].T.contiguous() if side == "last" else moved[i]
-                    new, _, _, _ = edit_one_tensor(piece, rows.to(torch.bfloat16), alpha_of(name), gamma,
+                    # The rows are handed at the precision the projection computes in, as the whole-model
+                    # path reads them; rounding them to the shard's storage dtype here would write a
+                    # different number for the same basis (issue #299, review round 1, issue #151).
+                    new, _, _, _ = edit_one_tensor(piece, rows, alpha_of(name), gamma,
                                                    norm_mode)
                     moved[i].copy_(new.T if side == "last" else new)
                 tensors[name] = torch.moveaxis(moved, 0, axis).contiguous()
@@ -337,7 +340,7 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                                                        else "no gain: the architecture is pre-norm")}
                 wrote.append(name)
                 continue
-            new, _, _, _ = edit_one_tensor(tensor, rows.to(torch.bfloat16), alpha_of(name), gamma, norm_mode)
+            new, _, _, _ = edit_one_tensor(tensor, rows, alpha_of(name), gamma, norm_mode)
             tensors[name] = new
             wrote.append(name)
         written.append(shard)
