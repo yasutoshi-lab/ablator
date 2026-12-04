@@ -276,21 +276,54 @@ def pool_runs(entries: list[dict], key: str, reference: dict | None = None, arm:
         samples.add(sample)
     return {"values": values, "conditions": dict(own["conditions"], pooled=pooled, left_out=left_out)}
 
+def _applied_edit(event: dict, arm: str | None) -> bool:
+    """An edit call that applied an edit, for the arm when one is named. A search that reached no choice writes an
+    `edit` event with status `not applied` and changes no weight, so it is not an edit the weights came from
+    (PR #309 review round 1)."""
+    return (event.get("event") == "edit" and event.get("status", "ok") == "ok"
+            and (arm is None or (event.get("details") or {}).get("arm") == arm))
+
+
+def current_edit_event(manifest: dict, arm: str | None = None) -> dict | None:
+    """The edit the weights in play were made by, for the arm when one is named (issue #247).
+
+    An artifact on disk is what an evaluation loads and what publish uploads, so when a save or export wrote one,
+    the edit is the applied edit that call wrote: the last applied edit before it. A later edit that did not save
+    leaves the artifact as it was, so it is not the edit those weights came from (PR #309 review round 1). Without
+    an artifact the weights are the latest applied edit's. An artifact another arm's edit wrote is not this arm's,
+    and then the arm's latest applied edit is read.
+    """
+    events = manifest.get("events", []) or []
+    for pos in range(len(events) - 1, -1, -1):
+        event = events[pos]
+        if event.get("event") in ("save", "export") and event.get("status") == "ok" \
+                and (event.get("details") or {}).get("format") != "adapter":
+            source = next((e for e in reversed(events[:pos]) if _applied_edit(e, None)), None)
+            if source is not None and (arm is None or (source.get("details") or {}).get("arm") == arm):
+                return source
+            break
+    return next((e for e in reversed(events) if _applied_edit(e, arm)), None)
+
+
 def edit_record(manifest: dict, arm: str | None = None) -> dict:
     """The gates the numbers were produced under, for one arm (issue #20).
 
     `update()` writes the `edit` block at a fixed key, so a second `edit` call in the same
     run dir replaces it: with two arms in one run dir the surviving block is whichever call
     finished last. The event list keeps each call's own record, so an arm is read back from
-    its own event; without an arm name the last call's block is all that is left.
+    its own event; without an arm name the last call's block is read.
+
+    The event is the edit the weights in play were made by (`current_edit_event`): the latest applied edit, or
+    the one that wrote the artifact on disk, so the gate and the card read the criteria and settings of those
+    weights rather than the first call's (issue #247, PR #309 review round 1). A run without an arm name keeps the
+    block unless an artifact was written by an earlier edit than the block's.
     """
+    current = current_edit_event(manifest, arm)
     if arm is not None:
-        # The latest edit of the arm: a second edit of the same arm replaces the weights the first one wrote, so
-        # the gate and the card read the criteria and the settings the current weights were made under, not the
-        # first call's (issue #247). It is the same choice the block makes for a run without an arm name.
-        for event in reversed(manifest.get("events", [])):
-            if event.get("event") == "edit" and (event.get("details") or {}).get("arm") == arm:
-                return event["details"]
+        return (current or {}).get("details") or (manifest.get("edit") or {})
+    latest = next((e for e in reversed(manifest.get("events", []) or []) if _applied_edit(e, None)), None)
+    if current is not None and latest is not None and current is not latest:
+        return current.get("details") or {}
     return manifest.get("edit") or {}
 
 
@@ -456,13 +489,9 @@ def _edit_event(manifest: dict, arm: str | None, named: bool) -> dict | None:
     cannot be attributed to the one being reported. A report requested without an arm name reads the block, which
     is the last call's record, so its matching event is the last edit.
     """
-    events = [event for event in manifest.get("events", []) if event.get("event") == "edit"]
-    if named and arm is not None:
-        for event in reversed(events):
-            if (event.get("details") or {}).get("arm") == arm:
-                return event
-        return None
-    return events[-1] if events else None
+    # The same choice `edit_record()` makes: the edit the weights in play came from, skipping a call that applied
+    # nothing (PR #309 review round 1).
+    return current_edit_event(manifest, arm if named else None)
 
 
 def _behavioural_reading(manifest: dict, evals: dict, arm_name: str | None,

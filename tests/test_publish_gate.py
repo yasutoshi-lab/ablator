@@ -857,3 +857,48 @@ def test_a_re_edited_run_is_gated_on_the_latest_edit_of_the_arm():
     ])
     assert criteria(m, "a") == {"refusal_rate": 0.02}
     assert edit_record(m, "a")["alpha_attn"] == 2
+
+
+def _edit(time: str, arm: str, target: float, status: str = "ok") -> dict:
+    return {"event": "edit", "status": status, "time": time, "details": {"arm": arm, "refusal_target": target}}
+
+
+def test_an_edit_that_applied_nothing_is_not_the_edit_the_record_reads():
+    """A search that reached no choice writes `not applied` and changes no weight (PR #309 review round 1)."""
+    from ablator.report import criteria, current_edit_event
+
+    m = manifest(events=[_edit("t1", "a", 0.05), _edit("t2", "a", 0.3, status="not applied")])
+    assert criteria(m, "a") == {"refusal_rate": 0.05}
+    assert current_edit_event(m, "a")["time"] == "t1"
+
+
+def test_the_edit_that_wrote_the_artifact_is_read_when_a_later_edit_did_not_save():
+    """A later edit without `--save` leaves the artifact as the earlier edit wrote it, and evaluation and publish
+    read that artifact (PR #309 review round 1)."""
+    from ablator.report import criteria, current_edit_event
+
+    m = manifest(events=[_edit("t1", "a", 0.05), {"event": "save", "status": "ok", "time": "t2",
+                                                   "details": {"arm": "a"}},
+                         _edit("t3", "a", 0.3)])
+    assert criteria(m, "a") == {"refusal_rate": 0.05}
+    assert current_edit_event(m, "a")["time"] == "t1"
+    # An adapter export writes no merged weights, so it is not the artifact the record reads.
+    m["events"][1]["details"]["format"] = "adapter"
+    assert current_edit_event(m, "a")["time"] == "t3"
+
+
+def test_a_section_written_before_the_edit_the_criteria_come_from_does_not_pass(tmp_path):
+    """Edited, evaluated, then edited again with a looser target and saved: the section measured the first edit,
+    so it cannot pass the second edit's criterion (PR #309 review round 1)."""
+    write_eval(tmp_path, "refusal", {"refusal_rate": 0.0, "judged_n": 1000})
+    m = manifest(events=[_edit("t1", "a", 0.01), event(arm="a", time="t2"), _edit("t3", "a", 0.5),
+                         {"event": "save", "status": "ok", "time": "t4", "details": {"arm": "a"}}])
+    gate = publish.eval_decision(tmp_path, m, "a")
+    section = gate["sections"]["refusal"]
+    assert section["criterion"] == 0.5
+    assert section["attributed_to"]["matched"] is False
+    assert "before the edit" in section["attributed_to"]["read_as"]
+    assert gate["passed"] is False
+    # Measured after that edit, the same section is attributed.
+    m["events"].append(event(arm="a", time="t5"))
+    assert publish.eval_decision(tmp_path, m, "a")["sections"]["refusal"]["attributed_to"]["matched"] is True

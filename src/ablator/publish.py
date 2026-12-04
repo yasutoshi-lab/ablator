@@ -28,7 +28,7 @@ from typing import Any
 
 from .artifacts import expected_sizes, hash_comparison, hash_file, verify_artifact
 from .report import _rate_key as rate_key
-from .report import CRITERION_BY_SECTION, criteria, decision_fields, load_eval_results, render_model_card
+from .report import CRITERION_BY_SECTION, criteria, current_edit_event, decision_fields, load_eval_results, render_model_card
 
 # docs/proposal.md 7-A-5's scale table: smoke 100, standard 1,000, large 10,000. The gate is the large row,
 # because 7-D-2 puts the final audit before distribution (issue #64, #148).
@@ -74,12 +74,26 @@ def section_producer(events: list[dict], section: str) -> dict | None:
     return None
 
 
-def attribute_arm(events: list[dict], section: str, arm: str | None, run_arm: str | None) -> dict[str, Any]:
-    """Whose measurement the section on disk is read as (issue #20, #49, PR #166 review round 4)."""
+def attribute_arm(events: list[dict], section: str, arm: str | None, run_arm: str | None,
+                  edit_event: dict | None = None, all_events: list[dict] | None = None) -> dict[str, Any]:
+    """Whose measurement the section on disk is read as (issue #20, #49, PR #166 review round 4).
+
+    The arm's name is not enough: an arm edited, evaluated, and edited again carries the second edit's criteria
+    and the first edit's measurement. When the gate names the edit it reads the criteria from, the section has to
+    have been written after that edit, or it measured other weights (PR #309 review round 1).
+    """
     producer = section_producer(events, section)
     if producer is None:
         return {"matched": False, "section": section,
                 "read_as": "no eval event wrote this section, so the record on disk cannot be attributed"}
+    if edit_event is not None and all_events is not None:
+        position = {id(event): i for i, event in enumerate(all_events)}
+        if position.get(id(producer), -1) < position.get(id(edit_event), -1):
+            return {"matched": False, "section": section, "event_time": producer.get("time"),
+                    "edit_time": edit_event.get("time"),
+                    "arm_named_by_the_producer": (producer.get("details") or {}).get("arm"),
+                    "read_as": ("the section was written before the edit the gate reads the criteria from, so it "
+                                "measured other weights than that edit's")}
     named = (producer.get("details") or {}).get("arm")
     single_arm = len({(e.get("details") or {}).get("arm") for e in events}) == 1
     if named == arm:
@@ -123,6 +137,9 @@ def eval_decision(run_dir: Path, manifest: dict, arm: str | None = None) -> dict
     events = [event for event in manifest.get("events", [])
               if event.get("event") == "eval" and event.get("status") == "ok"]
     run_arm = (manifest.get("edit") or {}).get("arm")
+    # The edit the criteria are read from; a section is that edit's measurement only when it was written after it
+    # (PR #309 review round 1).
+    current_edit = current_edit_event(manifest, arm)
 
     sections = {}
     for name, payload in evals.items():
@@ -131,7 +148,8 @@ def eval_decision(run_dir: Path, manifest: dict, arm: str | None = None) -> dict
         side = payload.get("edited") if isinstance(payload.get("edited"), dict) else payload
         side_named = ("the evaluated side the criterion applies to" if side is not payload
                       else "the section the run wrote")
-        attribution = attribute_arm(events, name, arm, run_arm)
+        attribution = attribute_arm(events, name, arm, run_arm, edit_event=current_edit,
+                                    all_events=manifest.get("events", []))
         # A rate the record wrote as an integer (a 0 rate on a counted set) is still a rate, so the interval has
         # to be computed on it. `report._rate_key` reads only floats, so the gate reads the field name itself
         # (issue #8, PR #166 review round 3).
