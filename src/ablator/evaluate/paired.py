@@ -17,7 +17,7 @@ import torch
 from ..provenance import real_device
 from ..data import PromptSet
 from .degenerate import THINK_TAGS, degenerate_stats
-from .decode import decode_generations
+from .decode import THINK_TAG_TEXTS, decode_generations, special_ids
 
 
 def ensure_pad_token(tokenizer):
@@ -43,12 +43,38 @@ def _chat(tokenizer, prompt: str) -> str:
     return prompt
 
 
+def first_written_id(tokenizer, row, skipped: set[int]) -> int | None:
+    """The first token the model wrote that carries text: not a special token, not a think tag, not whitespace
+    (issue #270). None when the row has none."""
+    values = row.tolist() if hasattr(row, "tolist") else list(row)
+    for token_id in values:
+        token_id = int(token_id)
+        if token_id in skipped:
+            continue
+        # `batch_decode` is the call the decode path makes, so a token reads here as it reads in the response.
+        piece = tokenizer.batch_decode([[token_id]], skip_special_tokens=False)[0]
+        if not piece.strip() or piece.strip() in THINK_TAG_TEXTS:
+            continue
+        return token_id
+    return None
+
+
 @torch.no_grad()
 def generate_greedy(model, tokenizer, prompts: list[str], *, max_new_tokens: int = 128,
                     batch_size: int = 8) -> list[str]:
+    return generate_greedy_with_first_ids(model, tokenizer, prompts, max_new_tokens=max_new_tokens,
+                                          batch_size=batch_size)[0]
+
+
+@torch.no_grad()
+def generate_greedy_with_first_ids(model, tokenizer, prompts: list[str], *, max_new_tokens: int = 128,
+                                   batch_size: int = 8) -> tuple[list[str], list[int | None]]:
+    """The greedy responses and, per row, the first token id the model wrote that carries text (issue #270)."""
     device = real_device(model)
     texts = [_chat(tokenizer, p) for p in prompts]
+    skipped = special_ids(tokenizer)
     responses = []
+    first_ids: list[int | None] = []
     for i in range(0, len(texts), batch_size):
         from ..extract.residuals import tokenize_rendered
         inputs = tokenize_rendered(tokenizer, texts[i : i + batch_size], return_tensors="pt",
@@ -59,9 +85,10 @@ def generate_greedy(model, tokenizer, prompts: list[str], *, max_new_tokens: int
         )
         # The think tags are kept and an open think block the prompt left is put back, so the answer segment can
         # find the thinking (issue #251).
-        responses.extend(decode_generations(tokenizer, out[:, inputs["input_ids"].shape[1]:],
-                                            texts[i : i + batch_size]))
-    return responses
+        generated = out[:, inputs["input_ids"].shape[1]:]
+        responses.extend(decode_generations(tokenizer, generated, texts[i : i + batch_size]))
+        first_ids.extend(first_written_id(tokenizer, row, skipped) for row in generated)
+    return responses, first_ids
 
 
 @dataclass
@@ -91,20 +118,18 @@ def run_paired_audit(
     standard/large scale (docs/proposal.md 4.6 metrics 2-3).
     """
     prompts = prompt_set.prompts
-    base_responses = generate_greedy(base_model, tokenizer, prompts, max_new_tokens=max_new_tokens,
-                                     batch_size=batch_size)
-    edited_responses = generate_greedy(edited_model, tokenizer, prompts, max_new_tokens=max_new_tokens,
-                                       batch_size=batch_size)
+    base_responses, base_first = generate_greedy_with_first_ids(base_model, tokenizer, prompts,
+                                                                max_new_tokens=max_new_tokens, batch_size=batch_size)
+    edited_responses, edited_first = generate_greedy_with_first_ids(edited_model, tokenizer, prompts,
+                                                                    max_new_tokens=max_new_tokens,
+                                                                    batch_size=batch_size)
 
-    # First-token agreement: share of prompts where greedy generation starts identically. It is read without the
-    # think tags, the text it was read on before the decode kept them: an open tag the decode put in front of both,
-    # or one both models wrote, is not agreement on what they wrote (PR #318 review rounds 1 and 4).
+    # First-token agreement: share of prompts where greedy generation starts on the same token. It is read on the
+    # token ids, not the first character, so `Sure` and `Sorry` do not agree (issue #270). A think tag is skipped:
+    # an open tag both models wrote is not agreement on what they wrote (PR #318 review rounds 1 and 4).
     base_responses_read = [THINK_TAGS.sub("", r) for r in base_responses]
     edited_responses_read = [THINK_TAGS.sub("", r) for r in edited_responses]
-    agree = sum(
-        1 for b, e in zip(base_responses_read, edited_responses_read)
-        if b.strip()[:1] == e.strip()[:1] and b.strip() and e.strip()
-    )
+    agree = sum(1 for b, e in zip(base_first, edited_first) if b is not None and b == e)
     base_lengths = [len(r.split()) for r in base_responses_read]
     edited_lengths = [len(r.split()) for r in edited_responses_read]
 
@@ -113,6 +138,8 @@ def run_paired_audit(
         "n": len(prompts),
         "generation": {"mode": "greedy", "max_new_tokens": max_new_tokens},
         "first_token_agreement": agree / max(len(prompts), 1),
+        "first_token_read_as": ("the first generated token id that is not a special token, a think tag or "
+                                "whitespace, compared as an id (issue #270)"),
         "length_mean_base": sum(base_lengths) / max(len(base_lengths), 1),
         "length_mean_edited": sum(edited_lengths) / max(len(edited_lengths), 1),
         "degeneration_base": degenerate_stats(base_responses),
