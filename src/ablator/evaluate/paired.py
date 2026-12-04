@@ -73,14 +73,26 @@ def first_written_id(tokenizer, row, skipped: set[int]) -> int | None:
                 return token_id
         return kept[-1]
 
+    def decode(ids: list[int]) -> str:
+        # The row is read without the space cleanup a tokenizer can apply before punctuation, so a prefix's text is
+        # a prefix of the row's text and a position names the token that wrote it (PR #338 review round 4). A
+        # tokenizer whose decode takes no such option is read as it decodes.
+        try:
+            return tokenizer.batch_decode([ids], skip_special_tokens=False, clean_up_tokenization_spaces=False)[0]
+        except TypeError:
+            return tokenizer.batch_decode([ids], skip_special_tokens=False)[0]
+
     for token_id in values:
         if token_id in skipped:
             continue
         kept.append(token_id)
-        # `batch_decode` is the call the decode path makes, so the text reads here as it reads in the response.
-        raw.append(tokenizer.batch_decode([kept], skip_special_tokens=False)[0])
+        raw.append(decode(kept))
         text = THINK_TAGS.sub("", raw[-1]).lstrip()
         if not text:
+            continue
+        if text.endswith("\ufffd"):
+            # A byte-level tokenizer has written part of a character; what the character is, whitespace or text,
+            # is read once it is complete (PR #338 review round 4).
             continue
         if any(tag.startswith(text.lower()) for tag in THINK_TAG_TEXTS):
             continue

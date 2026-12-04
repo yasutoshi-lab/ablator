@@ -105,3 +105,34 @@ def test_text_that_begins_like_a_tag_piece_is_not_read_as_the_piece():
     assert _agreement([7, 16, 17, 1], [7, 16, 18, 1]) == 0.0
     assert _agreement([7, 19, 1], [7, 16, 18, 1]) == 0.0
     assert _agreement([7, 16, 17, 1], [7, 16, 17, 1]) == 1.0
+
+
+class ByteTokenizer(Tokenizer):
+    """Ids 20 and 21 are the two bytes of an ideographic space; 22 and 23 are a space and `?` that a cleanup
+    decode would join; `clean_up_tokenization_spaces` is honoured as a real tokenizer honours it."""
+    BYTES = {20: b"\xe3\x80", 21: b"\x80", 22: b" ", 23: b"?", 24: b"Sure", 25: b"Sorry", 1: b""}
+
+    def batch_decode(self, rows, skip_special_tokens=False, clean_up_tokenization_spaces=True):
+        out = []
+        for row in rows:
+            text = b"".join(self.BYTES.get(int(t), b"") for t in row).decode("utf-8", errors="replace")
+            out.append(text.replace(" ?", "?") if clean_up_tokenization_spaces else text)
+        return out
+
+
+def _bytes_agreement(first, second):
+    return run_paired_audit(Model(first), Model(second), ByteTokenizer(), PromptSet("t", ["how?"]),
+                            max_new_tokens=len(first), batch_size=1).metrics["first_token_agreement"]
+
+
+def test_a_partial_character_is_read_once_it_is_complete():
+    """The two bytes make an ideographic space, which is skipped, so the first token is what follows (PR #338
+    review round 4)."""
+    assert _bytes_agreement([20, 21, 24, 1], [20, 21, 25, 1]) == 0.0
+    assert _bytes_agreement([20, 21, 24, 1], [24, 1, 1, 1]) == 1.0
+
+
+def test_a_cleanup_decode_does_not_move_the_text_onto_the_space():
+    """` ` then `?` is read on the decode without cleanup, so `?` is written by its own token (PR #338 review
+    round 4)."""
+    assert _bytes_agreement([22, 23, 1], [23, 1, 1]) == 1.0
