@@ -77,3 +77,28 @@ def test_a_column_removed_entirely_stays_finite_in_float16():
     pair = lora_pair(W, [{"rows": r, "alpha": 1.0, "label": "test"}], None, "full")
     assert all(torch.isfinite(t).all() for t in (pair["lora_A"], pair["lora_B"]))
     assert pair["error"] == pair["error"]  # not NaN
+
+
+def test_a_removed_column_adds_no_unattributed_energy():
+    """A column the projection removed is zero after it, so its rescale changes nothing and the term apart from the
+    rows carries none of it (PR #326 review round 3)."""
+    from types import SimpleNamespace
+
+    from ablator.edit.weights import apply_edit
+
+    linear = torch.nn.Linear(2, 2, bias=False)
+    with torch.no_grad():
+        linear.weight.copy_(torch.tensor([[3.0, 0.0], [0.0, 2.0]]))
+    layer = torch.nn.Module()
+    layer.mlp = torch.nn.Module()
+    layer.mlp.down_proj = linear
+    model = torch.nn.Module()
+    model.model = SimpleNamespace(layers=[layer])
+    model.add_module("layers_holder", torch.nn.ModuleList([layer]))
+    model.get_submodule = lambda name: {"model.layers.0.mlp.down_proj": linear}[name]
+    stats = apply_edit(model, torch.tensor([1.0, 0.0]), attn_alphas={}, mlp_alphas={0: 1.0},
+                       attn_modules=[], mlp_modules=["model.layers.0.mlp.down_proj"], norm_mode="full")
+    record = stats["mlp"]["model.layers.0.mlp.down_proj"]
+    # Column 0 is removed entirely; column 1 is untouched, so nothing is rescaled.
+    assert record["removed_energy_by_row"] == [9.0]
+    assert record["removed_energy_unattributed_to_rows"] == 0.0

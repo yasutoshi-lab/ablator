@@ -875,7 +875,13 @@ def apply_edit(
             if norm_mode == "full":
                 factor_cpu = factor.to(torch.float32).cpu()
                 norms_cpu = col_norms.to(torch.float32).cpu()
-                unattributed = float(((factor_cpu - 1.0) ** 2 * (norms_cpu / factor_cpu.clamp_min(1e-12)) ** 2).sum())
+                # The projected column's norm is `n_k / factor_k` except where the factor was guarded: a column the
+                # projection removed reads the guard there, not its norm of zero, and rescaling a zero column
+                # changes nothing (PR #326 review round 3).
+                projected_norms = norms_cpu / factor_cpu.clamp_min(1e-12)
+                projected_norms = torch.where(projected_norms <= 1e-12, torch.zeros_like(projected_norms),
+                                              projected_norms)
+                unattributed = float(((factor_cpu - 1.0) ** 2 * projected_norms ** 2).sum())
             else:
                 unattributed = 0.0
             stats[kind][name] = {
