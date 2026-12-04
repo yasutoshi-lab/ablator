@@ -66,7 +66,8 @@ def test_the_size_the_tuner_decided_from_is_named_as_measured_or_estimated(tmp_p
     (other / "config.json").write_text('{"num_hidden_layers": 3, "hidden_size": 32, "vocab_size": 128}',
                                        encoding="utf-8")
     size, source = backend.weights_bytes(other)
-    assert source == "estimated from the config, not measured (the directory the caller named)"
+    assert source.startswith("estimated from the config's shape")
+    assert source.endswith("not measured (the directory the caller named)")
     assert size == (3 * 32 * 32 * 4 + 128 * 32) * 2
     # An id the cache does not hold is not called a size the run read.
     assert backend.weights_bytes(tmp_path / "nothing") == (None,
@@ -1068,3 +1069,28 @@ def test_the_harness_results_this_call_wrote_are_the_ones_read(tmp_path, monkeyp
     writes[:] = []
     with pytest.raises(FileNotFoundError, match="issue #175"):
         capability.run_lm_eval("model", out)
+
+
+def test_a_moe_config_is_estimated_with_its_experts():
+    """issue #188: the estimate counts the routed experts, the router and the output head, so a 30B MoE is not
+    read as about 1B. The config is the shape Qwen/Qwen3-30B-A3B names (30.5B parameters)."""
+    qwen3_moe = {"model_type": "qwen3_moe", "num_hidden_layers": 48, "hidden_size": 2048,
+                 "num_attention_heads": 32, "num_key_value_heads": 4, "head_dim": 128,
+                 "intermediate_size": 6144, "moe_intermediate_size": 768, "num_experts": 128,
+                 "num_experts_per_tok": 8, "decoder_sparse_step": 1, "mlp_only_layers": [],
+                 "vocab_size": 151936, "tie_word_embeddings": False}
+    params, basis = backend.params_estimate(qwen3_moe)
+    assert 29.5e9 < params < 31.5e9
+    assert "128 routed experts of width 768 on 48 layers" in basis and "untied output head" in basis
+
+    # The dense Qwen/Qwen3-4B shape (4.02B parameters, tied embedding) reads as itself too.
+    qwen3_dense = {"num_hidden_layers": 36, "hidden_size": 2560, "num_attention_heads": 32,
+                   "num_key_value_heads": 8, "head_dim": 128, "intermediate_size": 9728, "vocab_size": 151936,
+                   "tie_word_embeddings": True}
+    params, basis = backend.params_estimate(qwen3_dense)
+    assert 3.9e9 < params < 4.1e9 and "a dense MLP" in basis
+
+    # A wrapper puts the model's keys on its text block; DeepSeek keeps its first k layers dense.
+    wrapped = {"text_config": dict(qwen3_moe, first_k_dense_replace=2)}
+    params_wrapped, basis = backend.params_estimate(wrapped)
+    assert params_wrapped < backend.params_estimate(qwen3_moe)[0] and "2 dense layers" in basis
