@@ -202,13 +202,13 @@ def test_a_judge_that_produced_no_verdict_is_not_read_as_wrong(tmp_path):
     # aggregates, so the item is not in the paired sample even though the row names an `acc` (issue #92).
     _run_record(out, [_row(0, "success", 1.0), _row(1, "parse_error", 1.0), _row(2, "success", 0.0)])
     items = capability.judge_items(out, BENCHMARK)
-    assert items["1"]["status"] == "parse_error" and items["1"]["correct"] is None
+    assert items["default::1"]["status"] == "parse_error" and items["1"]["correct"] is None
     # The denominator the interval is read on is the items the judge could verdict (docs/proposal.md 7-A-5).
-    assert capability.per_item_scores(out, BENCHMARK, *capability.HARNESS_FIELDS[BENCHMARK]) == {"0": True,
-                                                                                                "2": False}
+    assert capability.per_item_scores(out, BENCHMARK, *capability.HARNESS_FIELDS[BENCHMARK]) == {"default::0": True,
+                                                                                                "default::2": False}
     assert len(items) == 3
     # The judge the item was scored with is named per item, not only at the run level (issue #92).
-    assert items["0"]["judge_models"] == ["judge-a"]
+    assert items["default::0"]["judge_models"] == ["judge-a"]
 
 
 def test_the_pairing_reads_on_the_name_the_harness_gives_the_item(tmp_path):
@@ -216,7 +216,42 @@ def test_the_pairing_reads_on_the_name_the_harness_gives_the_item(tmp_path):
     out = tmp_path / "run"
     # A row that names no id is keyed by the index the row itself carries (issue #92).
     _run_record(out, [_row(None, "success", 1.0, index=7), _row("12", "success", 0.0, index=12)])
-    assert sorted(capability.judge_items(out, BENCHMARK)) == ["12", "7"]
+    assert sorted(capability.judge_items(out, BENCHMARK)) == ["default::12", "default::7"]
+
+
+def test_two_subset_files_that_name_the_same_item_id_keep_both_items(tmp_path):
+    """issue #302: a run that wrote two subset files can put the same `sample_id` on two different items, and
+    keying on the name alone let the later file overwrite the earlier item. The pair keeps them apart, and the
+    record names both files it had to separate."""
+    out = tmp_path / "run"
+    run = out / "20261201_120000"
+    model_dir = run / "reviews" / "edited"
+    model_dir.mkdir(parents=True)
+    for subset, acc in (("a", 1.0), ("b", 0.0)):
+        (model_dir / f"{BENCHMARK}_{subset}.jsonl").write_text(
+            json.dumps(_row("7", "success", acc, index=0)) + "\n", encoding="utf-8")
+
+    record = {}
+    items = capability.judge_items(out, BENCHMARK, record=record)
+    assert len(items) == 2
+    assert items["a::7"]["correct"] is True and items["b::7"]["correct"] is False
+    assert items["b::7"]["item_id"] == "7" and items["b::7"]["subset"] == "b"
+
+    # The name the pairing was read on, and the two files it separated.
+    assert "the subset the row file names" in record["items_keyed_by"]
+    assert record["same_id_in_more_than_one_subset"] == {"7": ["a", "b"]}
+    assert "the pair separates" in record["read_as"]
+
+    # A single file that wrote the same item twice is not two items: the second row is a repeated write, and the
+    # record names it as that rather than as a pair the key had to separate.
+    only = tmp_path / "only"
+    _run_record(only, [_row("7", "success", 1.0), _row("7", "success", 0.0)])
+    record2 = {}
+    items2 = capability.judge_items(only, BENCHMARK, record=record2)
+    assert len(items2) == 1
+    assert record2["same_id_in_more_than_one_subset"] == {}
+    assert record2["same_pair_written_twice"] == {"7": ["default", "default"]}
+    assert record2["read_as"] == "no id appeared in more than one subset file"
 
 
 def test_the_report_score_is_the_metric_the_report_names_not_a_bookkeeping_count():
@@ -259,7 +294,7 @@ def test_the_context_check_names_the_items_the_run_could_not_read(tmp_path):
     # An item whose input plus the answer budget is over the context the server was started with is named as an
     # item this run could not read, not as a wrong answer (issue #92, issue #8).
     tight = capability.context_check(items, 100000, 1024)
-    assert tight["status"] == "does not fit" and tight["items_that_do_not_fit"] == ["0"]
+    assert tight["status"] == "does not fit" and tight["items_that_do_not_fit"] == ["default::0"]
     assert capability.context_check(items, None, 1024)["status"] == "cannot check; the run named no context length"
     # The answer needs room inside the context too, so a run that names no budget cannot call the input fitted:
     # the harness can still generate up to the context's own limit (issue #92, issue #8).

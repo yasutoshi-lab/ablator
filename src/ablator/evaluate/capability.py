@@ -673,18 +673,51 @@ def judge_rows(arm_dir: Path, benchmark: str = "aa_lcr", no_timestamp: bool = Fa
     return [p for p in sorted((run / "reviews").rglob(f"{benchmark}*.jsonl")) if p.is_file()]
 
 
-def judge_items(arm_dir: Path, benchmark: str = "aa_lcr", field: str | None = None,
-                no_timestamp: bool = False) -> dict[str, dict]:
-    """item id -> what the judge produced for that item, as the harness names it (issue #92).
+def subset_name(path: Path, benchmark: str) -> str:
+    """The subset the row file was written under, as the harness named it (issue #302).
 
-    The item is keyed by the name the harness gives it (`sample_id`), because that is the name two runs of the
-    same dataset put on the same item; a row that names no id is keyed by the index the row itself carries. An
-    item whose judge produced no usable verdict keeps its status and is not read as wrong, so it stays out of the
-    paired sample (docs/proposal.md 7-A-5, issue #8).
+    The harness writes one file per subset, so the file name is the only place the subset is recorded. A file
+    whose name carries no subset part is named as the whole benchmark.
+    """
+    stem = path.stem
+    if stem.startswith(benchmark + "_"):
+        return stem[len(benchmark) + 1:]
+    return stem
+
+
+def item_key(subset: str, item_id: str) -> str:
+    """The pair that separates two items the harness named with the same id (issue #302).
+
+    `sample_id` is the name two runs of the same dataset put on the same item, which is why it is the key. Two
+    subset files of one run can put that name on different items, and keying on the name alone lets the later
+    file overwrite the earlier item. The pair keeps them apart, and the record names both parts.
+    """
+    return f"{subset}{ITEM_PAIR_SEPARATOR}{item_id}"
+
+
+ITEM_PAIR_SEPARATOR = "::"
+
+
+def judge_items(arm_dir: Path, benchmark: str = "aa_lcr", field: str | None = None,
+                no_timestamp: bool = False, record: dict | None = None) -> dict[str, dict]:
+    """item id -> what the judge produced for that item, as the harness names it (issue #92, issue #302).
+
+    The item is keyed by the pair the harness's file name and `sample_id` make, because that is the name two runs
+    of the same dataset put on the same item, and the pair is what separates two subset files that put that name
+    on different items; a row that names no id is keyed by the index the row itself carries. An item whose judge
+    produced no usable verdict keeps its status and is not read as wrong, so it stays out of the paired sample
+    (docs/proposal.md 7-A-5, issue #8).
+
+    `record` names how the key was built and what the pair separated: ids that appear in more than one subset
+    file, and an id the same file put on two rows. The second is not a different item, so it is named as a
+    repeated write rather than as two items (issue #302).
     """
     field = field or HARNESS_FIELDS.get(benchmark, (None, None))[0]
     out: dict[str, dict] = {}
+    ids_seen: dict[str, list[str]] = {}
+    repeated_in_one_file: dict[str, list[str]] = {}
     for path in judge_rows(arm_dir, benchmark, no_timestamp):
+        subset = subset_name(path, benchmark)
         for line in path.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
@@ -692,15 +725,22 @@ def judge_items(arm_dir: Path, benchmark: str = "aa_lcr", field: str | None = No
             score = row.get("sample_score") or {}
             value = score.get("score") or {}
             status = str(value.get("status") or "unjudged")
-            key = score.get("sample_id")
-            key = str(key) if key is not None else str(row.get("index"))
+            named_id = score.get("sample_id")
+            named_id = str(named_id) if named_id is not None else str(row.get("index"))
+            key = item_key(subset, named_id)
+            ids_seen.setdefault(named_id, []).append(subset)
+            if key in out:
+                # The same pair, twice: the file wrote this item again, so the later row is not a second item.
+                repeated_in_one_file.setdefault(named_id, []).append(subset)
             summary = value.get("judge_summary") or {}
             values = value.get("value") or {}
             # A value that a status outside the usable set carries is not a score the harness aggregates, so it
             # is not read as a verdict either (issue #92, docs/proposal.md 7-A-5).
             usable = status in USABLE_JUDGE_STATUSES
             out[key] = {
-                "item_id": key,
+                "item_id": named_id,
+                "subset": subset,
+                "key": key,
                 "status": status,
                 "metric_named": field in values,
                 "correct": bool(values[field]) if usable and field in values else None,
@@ -713,6 +753,18 @@ def judge_items(arm_dir: Path, benchmark: str = "aa_lcr", field: str | None = No
                 "usable": usable,
                 "scoring": "judge",
             }
+    if record is not None:
+        record["items_keyed_by"] = ("the subset the row file names, joined with the id the harness put on the "
+                                    "item (issue #302)")
+        record["subset_named_by"] = "the file name the harness wrote the subset under"
+        # The subsets the id appeared in, in the order the files were read. Two files that put the same name on
+        # different items are two items, and the record names both files rather than the one that overwrote.
+        record["same_id_in_more_than_one_subset"] = {k: v for k, v in sorted(ids_seen.items())
+                                                      if len(set(v)) > 1}
+        record["same_pair_written_twice"] = {k: v for k, v in sorted(repeated_in_one_file.items())}
+        record["read_as"] = ("the pair separates the items the harness named with the same id, so a later file "
+                             "does not overwrite an earlier item"
+                             if across_subsets else "no id appeared in more than one subset file")
     return out
 
 
@@ -918,7 +970,7 @@ def subproblem_pairs(base_dir: Path, edited_dir: Path, benchmark: str = "scicode
 
 
 def item_entries(arm_dir: Path, task: str, field: str | None = None,
-                 no_timestamp: bool = False) -> dict[str, dict]:
+                 no_timestamp: bool = False, record: dict | None = None) -> dict[str, dict]:
     """The per-item entries the harness wrote for one task, in either scoring path (issues #90, #91 and #92).
 
     A benchmark scored by a judge is read as a verdict, a benchmark that runs the model's code is read as an
@@ -929,7 +981,7 @@ def item_entries(arm_dir: Path, task: str, field: str | None = None,
         return trial_results(arm_dir, task)
     if task in EXECUTION_BENCHMARKS:
         return execution_items(arm_dir, task, no_timestamp)
-    return judge_items(arm_dir, task, field, no_timestamp)
+    return judge_items(arm_dir, task, field, no_timestamp, record)
 
 
 def harbor_job_dir(arm_dir: Path) -> Path:

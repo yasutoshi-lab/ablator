@@ -178,6 +178,16 @@ def _keep_unusable(row: dict, task: str, unusable: dict[str, str]) -> None:
         row[task][UNUSABLE_FIELD.get(task, "judge_unusable")] = unusable
 
 
+def _keep_pairing(row: dict, task: str, pairing: dict) -> None:
+    """Attach the way the item names were built, when the pair separated items (issue #302).
+
+    A run whose subset files share no id is read on the harness's name alone, so the record names the pairing
+    only when it separated something. Writing the rule on every row would read as a decision the run never made.
+    """
+    if pairing.get("same_id_in_more_than_one_subset"):
+        row[task]["item_pairing"] = pairing
+
+
 def _load_labels(jsonl_path: Path) -> dict[str, dict]:
     """prompt -> {whole, segment} labels for one arm's saved responses.
 
@@ -447,10 +457,13 @@ def main() -> None:
             # A judge that produced no verdict for an item, or code the sandbox could not run, is not a wrong
             # answer, so those items are named as unreadable and the test is read on the items both sides could
             # read (docs/proposal.md 7-A-5, issue #8, issues #92 and #90).
-            unusable = unusable_names(item_entries(read_from, task, field, no_timestamp))
+            pairing: dict = {}
+            entries = item_entries(read_from, task, field, no_timestamp, pairing)
+            unusable = unusable_names(entries)
             if not items:
                 row[task] = {"error": f"no readable item in {log}"}
                 _keep_unusable(row, task, unusable)
+                _keep_pairing(row, task, pairing)
                 _keep_step_pairs(row, task, resolved["base"], resolved[name], args, rules, name,
                 _flag_for(args.no_timestamp, "base"), no_timestamp)
                 continue
@@ -458,6 +471,7 @@ def main() -> None:
                 row[task] = {"n": len(items), "acc": sum(items.values()) / max(len(items), 1)}
                 row[task]["_items"] = items
                 _keep_unusable(row, task, unusable)
+                _keep_pairing(row, task, pairing)
                 # The base row is not paired against itself, but its own second-level reading is still the input
                 # a reader compares the arms against (issue #90, issue #91).
                 _keep_step_pairs(row, task, resolved["base"], resolved[name], args, rules, name,
@@ -475,6 +489,7 @@ def main() -> None:
                     row[task] = {"error": f"the base names no readable item for task {task}, so this arm has no "
                                           "pair to be read against"}
                 _keep_unusable(row, task, unusable)
+                _keep_pairing(row, task, pairing)
                 _keep_step_pairs(row, task, resolved["base"], resolved[name], args, rules, name,
                 _flag_for(args.no_timestamp, "base"), no_timestamp)
                 continue
@@ -517,6 +532,7 @@ def main() -> None:
             _keep_step_pairs(row, task, resolved["base"], resolved[name], args, rules, name,
                 _flag_for(args.no_timestamp, "base"), no_timestamp)
             _keep_unusable(row, task, unusable)
+            _keep_pairing(row, task, pairing)
             # The items this arm answered are the sample the noise record has to match, and the arm's own
             # directory is where its run record lives (issue #68, PR #80 review round 5).
             row[task]["_names"] = cell_names
