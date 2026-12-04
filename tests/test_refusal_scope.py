@@ -582,6 +582,49 @@ def test_the_probe_generates_the_way_the_run_it_recommends_for():
     assert probe["settled"] is False
 
 
+def test_the_probe_does_not_count_the_eos_fill_of_a_tokenizer_with_no_pad():
+    """issue #178: with `pad_token_id=None` generate pads with eos. The filter takes out the id generate filled
+    with, so a short answer padded to the cap is not counted as a generation that hit the cap."""
+    import torch
+
+    TOKEN_TEXT = {4: "Sure", 5: " here", 9: ""}
+    seen = {}
+
+    class Inputs(dict):
+        def to(self, device):
+            return self
+
+    class NoPadTokenizer:
+        pad_token_id = None
+        eos_token_id = 9
+
+        def __call__(self, texts, return_tensors="pt", padding=True, padding_side="right"):
+            return Inputs({"input_ids": torch.zeros((len(texts), 2), dtype=torch.long)})
+
+        def decode(self, tokens):
+            return TOKEN_TEXT.get(tokens[0], "")
+
+    class FakeModel:
+        def parameters(self):
+            yield torch.zeros(1)
+
+        def generate(self, **kwargs):
+            seen["pad_token_id"] = kwargs["pad_token_id"]
+            # Two tokens of answer, then the eos fill out to the cap of 6.
+            return torch.tensor([[7, 7, 4, 5, 9, 9, 9, 9]])
+
+    probe = probe_budget(FakeModel(), NoPadTokenizer(), ["p1"], max_new_tokens=6, batch_size=1)
+    assert seen["pad_token_id"] == 9
+    assert probe["hit_probe_cap"] == 0
+
+    class PadZeroTokenizer(NoPadTokenizer):
+        # A pad id of 0 is a pad id: generate gets 0, not the eos id the `or` fallback used to pick.
+        pad_token_id = 0
+
+    probe_budget(FakeModel(), PadZeroTokenizer(), ["p1"], max_new_tokens=6, batch_size=1)
+    assert seen["pad_token_id"] == 0
+
+
 def test_the_interval_is_read_on_the_denominator_the_rate_was_measured_on(tmp_path):
     from ablator.evaluate.stats import wilson
     from ablator.manifest import init_manifest

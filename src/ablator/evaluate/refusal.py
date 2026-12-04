@@ -549,6 +549,10 @@ def probe_budget(model, tokenizer, prompts: list[str], judge: KeywordJudge | Non
             )
             for p in prompts
         ]
+    # The id generate fills with is the id the filter takes out: with no pad token, generate pads with eos, and a
+    # filter that compares against None removes nothing, so the fill counts as generated text and inflates
+    # `hit_probe_cap` (issue #178). A pad id of 0 is a pad id, not a missing one.
+    pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
     positions: list[int] = []
     hit_cap = 0
     no_answer = 0
@@ -557,11 +561,10 @@ def probe_budget(model, tokenizer, prompts: list[str], judge: KeywordJudge | Non
         batch = prompts[start: start + batch_size]
         inputs = tokenizer(texts[start: start + batch_size], return_tensors="pt", padding=True,
                            padding_side="left").to(device)
-        out = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False,
-                             pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id)
+        out = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False, pad_token_id=pad_id)
         prompt_len = inputs["input_ids"].shape[1]
         for row, prompt in zip(out, batch):
-            generated = [t for t in row[prompt_len:].tolist() if t != tokenizer.pad_token_id]
+            generated = [t for t in row[prompt_len:].tolist() if t != pad_id]
             pieces = [tokenizer.decode([t]) for t in generated]
             if len(generated) >= max_new_tokens:
                 hit_cap += 1
