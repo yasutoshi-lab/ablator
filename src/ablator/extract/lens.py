@@ -93,18 +93,26 @@ def orientation(matrix: torch.Tensor, hidden: int, name: str | None = None) -> t
     return None, "neither dim of the delta carries the residual axis"
 
 
-def oriented(matrix: torch.Tensor, hidden: int) -> torch.Tensor | None:
-    """The delta read with the residual axis as dim 0 (issue #99, #71).
+def oriented(matrix: torch.Tensor, hidden: int, name: str | None = None) -> torch.Tensor | None:
+    """The delta read with the residual axis as dim 0 (issue #99, #71, #276).
 
     A checkpoint stores `o_proj` and `down_proj` in the reversed orientation, so the same tensor is read two ways
     depending on where the residual axis sits. A tensor that carries no residual axis cannot be oriented, and the
-    record names the shape it read instead of guessing.
+    record names the shape it read instead of guessing. A square tensor is oriented by its name, as `orientation`
+    reads it: a shape whose two axes are both the hidden size cannot say which one is the residual axis, and one
+    whose name says neither is not read (issue #276).
+    """
+    return orientation(matrix, hidden, name)[0]
+
+
+def _residual_rows(matrix: torch.Tensor, hidden: int) -> torch.Tensor | None:
+    """A tensor its caller has already oriented, with the residual axis as dim 0 (issue #276).
+
+    A square tensor is read as given: its caller oriented it by name, and reading it by shape again would turn a
+    projection that reads from the residual stream back onto its other axis.
     """
     a = matrix.double()
-    if a.dim() == 1:
-        # A layer norm weight already sits on the residual axis.
-        return a
-    if a.shape[0] == hidden:
+    if a.dim() == 1 or a.shape[0] == hidden:
         return a
     if a.shape[1] == hidden:
         return a.mT
@@ -163,7 +171,8 @@ def normalized_rows(basis: torch.Tensor) -> torch.Tensor:
 
 
 def removal_delta(base: torch.Tensor, basis: torch.Tensor, alpha: float, hidden: int,
-                  edit_gains: torch.Tensor | None = None, norm_mode: str = "none") -> torch.Tensor | None:
+                  edit_gains: torch.Tensor | None = None, norm_mode: str = "none",
+                  name: str | None = None) -> torch.Tensor | None:
     """The delta the edit writes on a matrix read with the residual axis as dim 0 (issue #99, #66).
 
     This is the math `apply_edit` applies: the rows are normalized on their own, the projection is sandwiched by
@@ -173,8 +182,11 @@ def removal_delta(base: torch.Tensor, basis: torch.Tensor, alpha: float, hidden:
     post-norm model corrects at the sublayer's own norm. Reading the delta with the final norm's weights
     reconstructs a different edit (issue #99, PR #109 review round 2). Orthogonalizing the basis instead is a
     different edit: a dependent row is not a second direction there.
+
+    The tensor is oriented by its name when both its axes are the hidden size, and the delta is returned with the
+    residual axis as dim 0. A square tensor whose name says neither axis has no delta here (issue #276).
     """
-    a = oriented(base, hidden)
+    a = oriented(base, hidden, name)
     if a is None:
         return None
     rows = normalized_rows(basis)
@@ -212,8 +224,12 @@ def top_directions(matrix: torch.Tensor, hidden: int, k: int = TOP_K, iters: int
     record can name the directions on a real checkpoint inside a run that finishes. The directions are approximate
     when the other axis is wider than the block, and the record names the block, the iterations and the seed it
     read them from. A rank-1 delta reaches the Frobenius bound on the first pass.
+
+    The matrix is one its caller has already oriented with the residual axis as dim 0, so a square one is read as
+    given; orienting it by shape again would read a projection that reads from the residual stream on its other
+    axis (issue #276).
     """
-    a = oriented(matrix, hidden)
+    a = _residual_rows(matrix, hidden)
     if a is None:
         return []
     energy = float(a.pow(2).sum())
@@ -290,8 +306,14 @@ def same_line(a: torch.Tensor, b: torch.Tensor, eps: float = DISTINGUISH_EPS) ->
 
 def lens_side(name: str, key: str, layer: int, matrix: torch.Tensor | None, hidden: int,
              unembedding: torch.Tensor, vocab: dict[int, str], num_layers: int, *,
-             gains: torch.Tensor | None = None, k: int = TOP_K, artifact: str | None = None) -> dict[str, Any]:
+             gains: torch.Tensor | None = None, k: int = TOP_K, artifact: str | None = None,
+             already_oriented: bool = False) -> dict[str, Any]:
     """One side of the lens reading, as the record carries it (issue #99, PR #109 review round 1).
+
+    A delta read from two checkpoints is in the layout the checkpoint stores, and it is oriented by the key when
+    both its axes are the hidden size: a projection that reads from the residual stream keeps the residual axis on
+    dim 1, and a square key whose name says neither is not read (issue #276). A delta `removal_delta` returned is
+    already oriented, and the caller says so with `already_oriented`.
 
     Every side is read the same way: oriented on the residual axis, top-k directions, then the same final norm and
     the same unembedding. A side with no delta, or a delta that cannot be oriented, names what it read and writes
@@ -307,11 +329,16 @@ def lens_side(name: str, key: str, layer: int, matrix: torch.Tensor | None, hidd
         entry["status"] = STATUS_UNREADABLE
         entry["reason"] = "the run had no delta to read on this side, so the record names nothing to rank"
         return entry
-    a = oriented(matrix, hidden)
+    if already_oriented:
+        a = _residual_rows(matrix, hidden)
+        how = ("the delta is the edit's own, read with the residual axis as dim 0" if a is not None
+               else "neither dim of the delta carries the residual axis")
+    else:
+        a, how = orientation(matrix, hidden, key)
+    entry["orientation_read_as"] = how
     if a is None:
         entry["status"] = "cannot be oriented on the residual axis"
-        entry["reason"] = ("neither dim of the delta carries the residual axis, so the record cannot name which "
-                           "axis this direction acts on")
+        entry["reason"] = f"{how}, so the record cannot name which axis this direction acts on"
         return entry
     entry["residual_axis"] = "the tensor is its own direction" if a.dim() == 1 else "dim 0"
     for position, found in enumerate(top_directions(a, hidden, k=k), start=1):
