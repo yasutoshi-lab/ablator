@@ -8,11 +8,18 @@ what decide whether the suite stays inside the five-minute rule (docs/proposal.m
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
-import pytest
-import torch
+# The suite runs on CPU (the docstring above, and the CI runner has no card). A host card another process fills
+# made the xdist workers race for a CUDA context and fail on out of memory, so the cards are hidden before torch
+# initializes CUDA, and the suite reads the same environment on every host (issue #177). A test that weighs a card
+# names the card itself.
+os.environ["CUDA_VISIBLE_DEVICES"] = ""
+
+import pytest  # noqa: E402
+import torch  # noqa: E402
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
