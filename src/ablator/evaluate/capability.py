@@ -1509,7 +1509,12 @@ def results_files(out_dir: Path, pattern: str = "*results*.json") -> dict[Path, 
     for path in out_dir.rglob(pattern):
         if path.is_file():
             stat = path.stat()
-            out[path] = (stat.st_mtime_ns, stat.st_size, hashlib.sha256(path.read_bytes()).hexdigest())
+            digest = hashlib.sha256()
+            # Read in chunks: a sample log can be large, and the fingerprint does not need it held whole.
+            with open(path, "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    digest.update(chunk)
+            out[path] = (stat.st_mtime_ns, stat.st_size, digest.hexdigest())
     return out
 
 
