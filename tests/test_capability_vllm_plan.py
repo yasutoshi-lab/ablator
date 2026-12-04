@@ -47,6 +47,7 @@ def test_a_call_without_a_budget_is_not_planned(monkeypatch, tmp_path):
     monkeypatch.setattr(backend, "vllm_available", lambda: True)
     decision = backend.derive_settings("vllm", "model", None, snapshot=snap([(48 * GIB, 49 * GIB)]), size=8 * GIB)
     assert decision["backend"] == "hf" and decision["chosen"] is None
+    assert "no max_new_tokens" in decision["fallback_reason"]
 
     from ablator import cli
     from ablator import manifest as manifest_mod
@@ -127,3 +128,32 @@ def test_the_record_names_the_card_and_the_window_the_plan_read(monkeypatch, tmp
     assert plan["cards_planned_on"] == [1] and plan["native_context"] == 8192
     assert plan["native_context_from"] == "config.json" and plan["visible_card"] == 1 == seen[0]["visible_card"]
     assert plan["card_mapping"] == "narrowed to the one card the run named"
+
+
+def test_auto_without_a_budget_falls_back_to_hf(monkeypatch, tmp_path):
+    """`auto` reads the kwargs on the HF path when no vLLM context can be sized (PR #348 review round 2)."""
+    from ablator import cli
+    from ablator import manifest as manifest_mod
+
+    monkeypatch.setattr(backend, "vllm_available", lambda: True)
+    monkeypatch.setattr(backend, "hardware_snapshot", lambda: snap([(48 * GIB, 49 * GIB)]))
+    monkeypatch.setattr(backend, "weights_bytes", lambda model, revision=None: (8 * GIB, "named by the test"))
+    monkeypatch.setattr(backend, "supported_context", lambda model, revision=None: (8192, "config.json"))
+    monkeypatch.setattr("ablator.provenance.resolved_commit", lambda model, revision: "abc123")
+    run_dir = tmp_path / "run"
+    manifest_mod.init_manifest(run_dir, model="org/model", config="capability", seed=0)
+    (run_dir / "artifacts").mkdir()
+    seen = []
+
+    def fake_lm_eval(model, out_dir, **kwargs):
+        out_dir.mkdir(parents=True, exist_ok=True)
+        seen.append(kwargs)
+        return {"lm_eval_version": "0.4.13", "scores": {}, "model": model}
+
+    monkeypatch.setattr(capability, "run_lm_eval", fake_lm_eval)
+    monkeypatch.setattr(capability, "compare", lambda *a, **k: {"deltas": {}})
+    args = cli.build_parser().parse_args(["capability", "--model", "org/model", "--run-dir", str(run_dir),
+                                          "--backend", "auto", "--device", "cuda:0",
+                                          "--gen-kwargs", "temperature=0"])
+    assert cli.cmd_capability(args) == 0
+    assert seen and seen[0]["model_backend"] is None

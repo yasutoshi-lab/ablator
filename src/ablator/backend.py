@@ -980,6 +980,7 @@ def derive_settings(requested: str, model: str, budget: int,
             "candidates_failed": 0, "candidates_without_a_rate": 0,
             "fallback_reason": None if backend_name == "vllm" or requested == "hf" else
             ("vllm is not importable in this environment" if not vllm_available() else
+             "the generation kwargs name no max_new_tokens, so no vLLM context could be sized" if budget is None else
              f"the card the run named ({logical_card}) is not in the snapshot, so no candidate could be planned on "
              "it" if no_card else
              f"no candidate could be built from a model size named {size_from}")}

@@ -3862,9 +3862,10 @@ def cmd_capability(args: argparse.Namespace) -> int:
     tasks = args.tasks.split(",")
     from . import backend
 
-    if budget is None and args.backend != "hf":
-        # A vLLM plan sizes its context from the generation budget, so a call that names none has no plan to make
-        # (issue #281).
+    if budget is None and args.backend == "vllm":
+        # A vLLM plan sizes its context from the generation budget, so a call that asked for vLLM and names none
+        # has no plan to make. `auto` falls back to HF, which reads the kwargs as they are (issue #281, PR #348
+        # review round 2).
         print("the generation kwargs name no max_new_tokens, so the vLLM path cannot size its context; name one "
               "in --gen-kwargs or use --backend hf (issue #281)", file=sys.stderr)
         return 1
