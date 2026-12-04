@@ -1225,6 +1225,20 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                 if not isinstance(sub, dict):
                     continue
                 sub_rate = _rate_key(sub)
+                if sub_rate is None and "refusal_rate" in sub:
+                    # The arm judged nothing on its scope, so it has no rate and no interval. It is still named,
+                    # with the count that was missing, so a reader does not take the card as having measured one
+                    # arm only; a rate read on another scope is not printed in its place (issue #179, PR #224
+                    # review round 1).
+                    parts = [f"- **{key} {arm_name}**: no rate: nothing could be judged on "
+                             f"{sub.get('scope') or 'the scope the rate is read on'}, so no interval"]
+                    if sub.get("answer_segment_missing"):
+                        parts.append(f"answer_segment_missing {sub['answer_segment_missing']}")
+                    if isinstance(sub.get("whole_text_refusal_rate"), float):
+                        parts.append(f"whole-text rate {sub['whole_text_refusal_rate']:.4g} is read on another "
+                                     "scope and is not this arm's rate")
+                    lines.append(", ".join(parts))
+                    continue
                 if sub_rate is None:
                     continue
                 counts = {k: v for k, v in sub.items()

@@ -822,3 +822,25 @@ def test_a_null_segment_rate_is_not_replaced_by_the_whole_text_rate(tmp_path):
     metrics = summarize(run_dir)["metrics"]["refusal"]
     assert "interval_95" not in metrics
     assert metrics["interval_read_as"].startswith("no interval")
+
+
+def test_an_arm_with_a_null_rate_is_named_on_the_card(tmp_path):
+    """issue #179, PR #224 review round 1: a nested arm whose refusal rate is null is named on the card as having no
+    rate, instead of being dropped or printed with the whole-text rate."""
+    import json
+
+    from ablator import manifest as manifest_mod
+    from ablator.report import render_model_card
+
+    run_dir = tmp_path / "run"
+    manifest_mod.init_manifest(run_dir, model="test/base", config="t", seed=0)
+    (run_dir / "eval").mkdir()
+    payload = {"base": {"judged_n": 20, "refusal_rate": 0.1, "scope": "answer_segment"},
+               "edited": {"judged_n": 0, "refusal_rate": None, "whole_text_refusal_rate": 0.4,
+                          "answer_segment_missing": 20, "scope": "answer_segment"}}
+    (run_dir / "eval" / "overrefusal.json").write_text(json.dumps(payload), encoding="utf-8")
+    card = render_model_card(run_dir)
+    edited = next(line for line in card.splitlines() if line.startswith("- **overrefusal edited**"))
+    assert "no rate" in edited and "answer_segment_missing 20" in edited
+    assert "not this arm's rate" in edited and "Wilson" not in edited
+    assert any(line.startswith("- **overrefusal base**: 0.1") for line in card.splitlines())
