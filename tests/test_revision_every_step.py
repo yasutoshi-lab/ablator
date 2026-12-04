@@ -87,3 +87,47 @@ def test_capability_scores_the_base_at_the_commit_the_edit_was_made_from(tmp_pat
     assert written["base"]["resolved_revision"] == "abc123"
     events = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))["events"]
     assert [e for e in events if e["event"] == "capability"][-1]["details"]["resolved_revision"] == "abc123"
+
+
+def _capability_run(tmp_path, monkeypatch, edit_block: dict | None, *flags: str):
+    from ablator import cli
+    from ablator import manifest as manifest_mod
+
+    run_dir = tmp_path / "run"
+    manifest_mod.init_manifest(run_dir, model="org/model", config="capability", seed=0)
+    if edit_block is not None:
+        manifest = manifest_mod.load(run_dir)
+        manifest_mod.update(manifest, edit=edit_block)
+        manifest_mod.write(run_dir, manifest)
+    (run_dir / "artifacts").mkdir()
+    seen: list[dict] = []
+
+    def fake_lm_eval(model, out_dir, **kwargs):
+        out_dir.mkdir(parents=True, exist_ok=True)
+        seen.append({"model": model, **kwargs})
+        return {"lm_eval_version": "0.4.13", "scores": {}, "model": model}
+
+    monkeypatch.setattr(capability, "run_lm_eval", fake_lm_eval)
+    monkeypatch.setattr(capability, "compare", lambda *a, **k: {"deltas": {}})
+    monkeypatch.setattr("ablator.provenance.resolved_commit", lambda model, revision: "moved999")
+    args = cli.build_parser().parse_args(["capability", "--model", "org/model", "--run-dir", str(run_dir),
+                                          "--device", "cpu", *flags])
+    return cli.cmd_capability(args), seen, run_dir
+
+
+def test_a_call_without_a_revision_reads_the_commit_the_edit_was_made_from(tmp_path, monkeypatch):
+    """The branch head has moved since the edit, so resolving it again would score another base (PR #347 review
+    round 1)."""
+    code, seen, _ = _capability_run(tmp_path, monkeypatch,
+                                    {"model": "org/model", "resolved_revision": "made111"})
+    assert code == 0 and seen[0]["revision"] == "made111"
+
+
+def test_a_base_at_another_commit_than_the_edits_is_refused(tmp_path, monkeypatch):
+    code, seen, run_dir = _capability_run(tmp_path, monkeypatch,
+                                          {"model": "org/model", "resolved_revision": "made111"},
+                                          "--revision", "main")
+    assert code == 1 and not seen
+    events = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))["events"]
+    refused = [e for e in events if e["event"] == "capability"][-1]
+    assert refused["status"] == "refused" and "made111" in refused["details"]["reason"]

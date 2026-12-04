@@ -3871,8 +3871,27 @@ def cmd_capability(args: argparse.Namespace) -> int:
     # The base is scored at the commit the edited weights were made from, pinned before the harness loads it as the
     # eval path pins it: a run that named a revision is not scored against the head of the branch (issue #280).
     producer = _artifact_producer(manifest.get("events", [])) if Path(edited_path) == run_dir / "artifacts" else {}
-    loaded, load_revision = pinned_commit(producer or manifest.get("edit", {}), manifest.get("provenance", {}),
-                                          args.model, args.revision)
+    read_record, provenance_block = producer or manifest.get("edit", {}), manifest.get("provenance", {})
+    recorded = (read_record.get("resolved_revision") if read_record.get("model")
+                else provenance_block.get("revision"))
+    if args.revision is None and recorded not in (None, "local"):
+        # A call that names no revision reads the commit the edited weights were made from, not the commit the
+        # branch head resolves to now (PR #347 review round 1).
+        loaded = {"model": args.model, "requested_revision": None, "resolved_revision": recorded,
+                  "read_from": "the record the edited weights were made from"}
+        load_revision = recorded
+    else:
+        loaded, load_revision = pinned_commit(read_record, provenance_block, args.model, args.revision)
+    if recorded is not None and not same_base_as_recorded(loaded, read_record, provenance_block):
+        # A base at another commit, or of another model, is not the base the edit changed, so the deltas would
+        # read the difference between two bases as the edit's (PR #347 review round 1).
+        recorded_model = read_record.get("model") or provenance_block.get("source")
+        reason = (f"the base this call would score is {loaded.get('model')} at {loaded.get('resolved_revision')}, "
+                  f"not the base the edited weights were made from ({recorded_model} at {recorded}), so the "
+                  "comparison is not run")
+        print(f"REFUSED: {reason}", file=sys.stderr)
+        manifest_mod.append_event(run_dir, manifest, "capability", status="refused", reason=reason, **loaded)
+        return 1
     model_args, model_backend = backend.harness_args(decision, args.model, load_revision)
     common = dict(tasks=tasks, limit=args.limit, batch_size=args.batch_size,
                   extra_args=["--gen_kwargs", *gen_kwargs.split()],
