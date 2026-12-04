@@ -627,3 +627,36 @@ def test_a_symlinked_cache_is_written_at_the_file_it_points_to(tmp_path):
     assert batch.write_cache_entries(link, [{"model": "m"}]) == "through a temporary file and a rename"
     assert link.is_symlink()
     assert batch.read_cache_entries(shared)[0] == [{"model": "m"}]
+
+
+def test_a_cache_write_that_cannot_make_a_temporary_file_keeps_the_old_cache(tmp_path, monkeypatch):
+    """PR #232 review round 2: only a directory that refuses a new file falls back to the in-place write; another
+    failure keeps the old cache, and a symlink loop is raised as an OSError the caller names."""
+    import errno
+    import tempfile
+
+    import pytest
+
+    path = tmp_path / "cache.json"
+    path.write_text('[{"model": "old"}]', encoding="utf-8")
+
+    def no_space(*args, **kwargs):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(tempfile, "mkstemp", no_space)
+    with pytest.raises(OSError):
+        batch.write_cache_entries(path, [{"model": "new"}])
+    assert batch.read_cache_entries(path)[0] == [{"model": "old"}]
+
+    def refused(*args, **kwargs):
+        raise PermissionError(errno.EACCES, "Permission denied")
+
+    monkeypatch.setattr(tempfile, "mkstemp", refused)
+    assert batch.write_cache_entries(path, [{"model": "new"}]).startswith("in place")
+    assert batch.read_cache_entries(path)[0] == [{"model": "new"}]
+
+    monkeypatch.undo()
+    loop = tmp_path / "loop.json"
+    loop.symlink_to(loop)
+    with pytest.raises(OSError):
+        batch.write_cache_entries(loop, [])

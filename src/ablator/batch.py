@@ -247,12 +247,18 @@ def write_cache_entries(path: Path, entries: list[Any]) -> str:
     import os
     import tempfile
 
-    target = path.resolve() if path.is_symlink() else path
+    try:
+        target = path.resolve(strict=False) if path.is_symlink() else path
+    except RuntimeError as exc:  # a symlink loop on Python before 3.13 raises RuntimeError, not OSError
+        raise OSError(f"the cache path cannot be resolved: {exc}") from exc
     target.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(entries, ensure_ascii=False, indent=2)
     try:
         fd, tmp = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
-    except OSError:
+    except PermissionError:
+        # Only a directory the run may not create a file in falls back to the in-place write. Any other failure
+        # (no space, an I/O error) is raised before the old file is opened, so the cache it held is kept (PR #232
+        # review round 2).
         target.write_text(text, encoding="utf-8")
         return "in place: the directory takes no temporary file"
     try:
