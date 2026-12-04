@@ -57,6 +57,10 @@ def main(argv: list[str] | None = None) -> int:
                         help="the logical index the parent resolved to this process's card. A UUID entry is not an "
                              "integer, so the record keeps it as the name the mapping held (issue #125, PR #127 "
                              "review round 10)")
+    parser.add_argument("--record-file", default=None,
+                        help="the file the parent reads this process's record from. vLLM writes its own log to "
+                             "stdout, so a line it prints after the record would otherwise be read as the answer "
+                             "(issue #282)")
     parser.add_argument("--device-index", type=int, default=0,
                         help="the device this process sees. After `CUDA_VISIBLE_DEVICES` is narrowed by the "
                              "parent, the card the parent resolved is this process's first device, so the parent "
@@ -110,7 +114,12 @@ def main(argv: list[str] | None = None) -> int:
     # The text is what a labels reading is judged on, so it is captured in labels mode as well (issue #125, PR
     # #127 review round 10).
     record["free_while_held_bytes"] = backend.card_free(args.device_index)
-    print(json.dumps(record, ensure_ascii=False))
+    text = json.dumps(record, ensure_ascii=False)
+    if args.record_file:
+        Path(args.record_file).write_text(text, encoding="utf-8")
+    # The same record is printed behind a marker, so a parent that reads stdout finds it among the engine's log
+    # lines (issue #282).
+    print(backend.CHILD_RECORD_MARKER + text, flush=True)
     return 0
 
 

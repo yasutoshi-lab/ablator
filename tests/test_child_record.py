@@ -1,0 +1,78 @@
+"""A child's record is read wherever the engine's log put it (issue #282).
+
+vLLM writes its log to stdout by default, so a line printed after the record was read as the child's answer and a
+measured trial was recorded as one that answered nothing. The child here is a stand-in that prints the record and
+then a log line, so the test runs no engine and weighs no card.
+"""
+
+from __future__ import annotations
+
+import json
+
+from ablator import backend
+
+MEASURED = {"status": "measured", "tokens": 4, "seconds": 1.0, "tokens_per_s": 4.0, "settings": {}}
+
+
+def _child(stdout: str, write_file: bool):
+    def fake_run(cmd, **kwargs):
+        if write_file:
+            path = cmd[cmd.index("--record-file") + 1]
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(MEASURED, handle)
+
+        class Proc:
+            returncode = 0
+            stderr = ""
+
+        Proc.stdout = stdout
+        return Proc()
+
+    return fake_run
+
+
+def test_a_log_line_after_the_record_does_not_hide_it(monkeypatch):
+    monkeypatch.setattr(backend, "card_free", lambda idx: 0)
+    trailing = json.dumps(MEASURED) + "\nINFO 12-05 shutting down worker\n"
+    monkeypatch.setattr(backend.subprocess, "run", _child(trailing, write_file=False))
+    assert backend.run_trial_child("m", {}, ["p"], 8)["status"] == "measured"
+    assert backend.run_labels_child("m", {}, ["p"])["status"] == "measured"
+
+
+def test_the_file_the_parent_named_is_read_first(monkeypatch):
+    monkeypatch.setattr(backend, "card_free", lambda idx: 0)
+    monkeypatch.setattr(backend.subprocess, "run", _child("INFO only log lines\n", write_file=True))
+    record = backend.run_trial_child("m", {}, ["p"], 8)
+    assert record["status"] == "measured" and record["tokens"] == 4
+    path = record["command"][record["command"].index("--record-file") + 1]
+    from pathlib import Path
+    assert not Path(path).exists()
+
+
+def test_the_marked_line_is_read_among_log_lines():
+    marked = backend.CHILD_RECORD_MARKER + json.dumps(MEASURED)
+    stdout = "\n".join(["INFO start", marked, '{"not": "the record", "but": "a json log"}', "INFO exit"])
+    assert backend.read_child_record(stdout, None) == MEASURED
+    assert backend.read_child_record("INFO nothing\n", None) is None
+
+
+def test_the_child_writes_the_record_file(tmp_path, monkeypatch):
+    import contextlib
+    import io
+    from types import SimpleNamespace
+
+    from ablator import backend_trial
+
+    monkeypatch.setattr(backend, "build_vllm_engine", lambda settings, model, **kw: SimpleNamespace())
+    monkeypatch.setattr(backend, "generate_and_measure",
+                        lambda eng, prompts, budget, capture=False: (2, 1.0, ["x"] * len(prompts)))
+    monkeypatch.setattr(backend, "card_free", lambda idx: 0)
+    prompts = tmp_path / "prompts.json"
+    prompts.write_text(json.dumps(["p"]), encoding="utf-8")
+    record_file = tmp_path / "record.json"
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        backend_trial.main(["--model", "m", "--settings-json", "{}", "--prompts-file", str(prompts),
+                            "--budget", "8", "--record-file", str(record_file)])
+    assert json.loads(record_file.read_text(encoding="utf-8"))["status"] == "measured"
+    assert out.getvalue().startswith(backend.CHILD_RECORD_MARKER)
