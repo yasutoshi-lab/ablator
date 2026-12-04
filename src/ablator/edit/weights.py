@@ -936,7 +936,7 @@ def apply_edit(
     rows = r if r.dim() == 2 else r.unsqueeze(0)
     stats: dict = {"attn": {}, "mlp": {}, "norm_mode": norm_mode,
                    # The precision the projection runs in, and where the weight's dtype is put back (issue #299).
-                   "projection_computed_in": str(projection_compute_dtype(torch.empty(0), None)),
+                   "projection_computed_in": str(projection_compute_dtype(torch.empty(0), None)).split(".")[-1],
                    "dtype_cast_back_at": "the write, once per tensor",
                    "post_norm_correction": bool(gammas),
                    "by_row": {"attn": [0.0] * rows.shape[0], "mlp": [0.0] * rows.shape[0]},

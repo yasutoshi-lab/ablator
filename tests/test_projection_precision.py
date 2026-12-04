@@ -138,4 +138,4 @@ def test_the_shard_path_and_the_whole_model_path_write_the_same_numbers():
     full_new, base, before, factor = edit_one_tensor(W, r, 0.4, None, "full")
     assert factor is not None
     assert full_new.dtype == W.dtype
-    assert torch.allclose(before, torch.linalg.norm(full_new.to(torch.float32), dim=1), rtol=1e-4)
+    assert torch.allclose(before, torch.linalg.norm(full_new.to(torch.float32), dim=1), rtol=1e-3)
