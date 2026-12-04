@@ -1042,3 +1042,20 @@ def test_a_tiny_ridge_reads_the_limit_and_a_negative_one_is_refused():
     with pytest.raises(argparse.ArgumentTypeError):
         nonnegative_ridge("-1e-6")
     assert nonnegative_ridge("0") == 0.0
+
+
+def test_a_tiny_ridge_neither_amplifies_rounding_nor_overflows():
+    """A mean inside the samples' span reads its own direction at a tiny ridge, because the projection's rounding
+    is not amplified, and a ridge that would overflow the norm still reads a unit direction (issue #250, PR #317
+    review round 6)."""
+    harmful = torch.tensor([[1.0, 2.0, 3.0], [2.0, 4.0, 6.0], [4.0, 8.0, 12.0]])
+    direction, _ = estimators.whitened_direction(harmful, torch.zeros_like(harmful), ridge=1e-20,
+                                                 covariance_from="the test")
+    expected = torch.tensor([1.0, 2.0, 3.0]) / torch.tensor([1.0, 2.0, 3.0]).norm()
+    assert abs(float(direction @ expected)) > 0.999
+    torch.manual_seed(0)
+    harmful, harmless = torch.randn(4, 8) + torch.randn(8), torch.randn(4, 8)
+    small, _ = estimators.whitened_direction(harmful, harmless, ridge=1e-6, covariance_from="the test")
+    huge, record = estimators.whitened_direction(harmful, harmless, ridge=1e-160, covariance_from="the test")
+    assert record["settled"] and torch.isfinite(huge).all()
+    assert abs(float(huge.norm()) - 1.0) < 1e-5 and float(small @ huge) > 0.999

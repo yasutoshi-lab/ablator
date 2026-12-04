@@ -222,11 +222,19 @@ def whitened_direction(harmful: torch.Tensor, harmless: torch.Tensor, *, ridge: 
     coefficients = vectors.T @ mean
     in_span = vectors @ coefficients
     outside = mean - in_span
-    pseudo = applied <= 0 and rank < hidden
-    out = vectors @ (coefficients / (variances + applied))
-    if rank < hidden and not pseudo:
-        out = out + outside / applied
     mean_sq = float(mean @ mean)
+    # A residual at the projection's own rounding is not a part of the mean outside the span: a tiny ridge would
+    # amplify it into the answer, so it is read as zero at the same order of tolerance the rank uses (PR #317
+    # review round 6).
+    if float(outside @ outside) <= mean_sq * hidden * torch.finfo(torch.float64).eps:
+        outside = torch.zeros_like(outside)
+    pseudo = applied <= 0 and rank < hidden
+    if pseudo or rank == hidden:
+        out = vectors @ (coefficients / (variances + applied))
+    else:
+        # The answer is scaled by the ridge, which leaves its direction as it is, so a tiny ridge does not overflow
+        # the norm into a zero direction (PR #317 review round 6).
+        out = vectors @ (coefficients * (applied / (variances + applied))) + outside
     record["ridge_read_against"] = "the mean variance of the paired differences (trace / hidden)"
     record["ridge_applied"] = applied
     record["mean_share_outside_the_samples_span"] = (round(float(outside @ outside) / mean_sq, 6)
