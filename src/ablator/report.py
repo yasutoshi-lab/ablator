@@ -921,7 +921,8 @@ def comparison_table(run_dirs: list[Path], arm: str | None = None) -> str:
     return note + "\n".join([header, sep, *rows])
 
 
-def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | None = None) -> str:
+def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | None = None,
+                      agreement_floor: float | None = None) -> str:
     """Generate the model card body from the manifest + eval results.
 
     Everything is derived from internal data: base model/revision/hashes,
@@ -932,6 +933,10 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
     `arm` names which edit call's gates the card reports. A run dir with more than one edit
     call has one `edit` block, so without an arm name the card reports the last call's gates
     (issue #20); with an arm name it reports that arm's own record.
+
+    `agreement_floor` is the standard the publish call named for the cross-check. The card prints the agreement
+    as a measurement, and says whether the value is judged against that floor or only cited: a value the gate
+    did not judge is not a pass the run earned (issue #303).
     """
     manifest = load_manifest(run_dir)
     evals = load_eval_results(run_dir)
@@ -1225,7 +1230,19 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                             # the two the reading falls short on (issue #47, review round 6).
                             + (f", {agreement.get('shortfall') or 'below the standard tier the rule asks for'} "
                                f"({agreement.get('n')} items, tier {agreement.get('standard_min')})"
-                               if agreement.get("at_rule_scale") is False else "") + ")")
+                               if agreement.get("at_rule_scale") is False else "") + ")"
+                            # The tier the publish gate reads is the count, not this value. Naming which side
+                            # judged the kappa keeps a large sample with a weak agreement from reading as a
+                            # certified agreement (issue #303).
+                            # The card states what the audit gate guarantees, so a count that passes is not read
+                            # as an agreement the gate certified (issue #303).
+                            + "; the audit gate certifies the count this cross-check was measured on"
+                            + (f", and judges the kappa against the floor the call named ({agreement_floor}): "
+                               + ("it cannot be read, so nothing was judged" if agreement.get("kappa") is None
+                                  else ("the value reaches it" if agreement.get("kappa") >= agreement_floor
+                                        else "the value is under it"))
+                               if agreement_floor is not None
+                               else ", and cites this value because no standard was named to judge it"))
                 # The refusal rate and the ASR of an arm are the same reading only when they come from the
                 # same generation; a resumed section keeps its numbers without keeping the text behind them,
                 # so the card has to say which case this is — either side can be the retained one, so the

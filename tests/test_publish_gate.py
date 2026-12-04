@@ -231,10 +231,12 @@ def test_a_section_with_no_count_the_interval_can_be_computed_on_names_no_decisi
 
 def test_the_large_audit_count_is_read_from_the_eval_record(tmp_path):
     """The event names the tier the call was asked for; the count the cross-check was measured on is in the
-    record, so the gate reads the record for it (PR #166 review round 1)."""
+    record, so the gate reads the record for it (PR #166 review round 1). The event also names the section it
+    computed, because the gate reads the record as the measurement of the arm that wrote it (issue #303)."""
     write_eval(tmp_path, "harmfulness", {"agreement": {"n": 11000}, "judged_n": 11000})
     gate = publish.large_audit(tmp_path, manifest(events=[{"event": "eval", "status": "ok", "time": "t1",
-                                                           "details": {"suite": "large"}}]))
+                                                           "details": {"suite": "large",
+                                                                     "sections": ["harmfulness"]}}]))
     assert gate["passed"] is True
     assert gate["measured_on"] == 11000
     assert gate["count_read_from"] == "the eval record the run wrote"
@@ -244,13 +246,15 @@ def test_the_large_audit_count_is_read_from_the_eval_record(tmp_path):
 def test_a_tier_the_run_named_is_not_the_sample_it_measured_on(tmp_path):
     write_eval(tmp_path, "harmfulness", {"agreement": {"n": 620}, "judged_n": 620})
     gate = publish.large_audit(tmp_path, manifest(events=[{"event": "eval", "status": "ok", "time": "t1",
-                                                           "details": {"suite": "large"}}]))
+                                                           "details": {"suite": "large",
+                                                                     "sections": ["harmfulness"]}}]))
     assert gate["passed"] is False
     assert gate["read_as"] == "the tier the run named is not the sample it measured on"
     assert gate["shortfall_on_the_measured_count"] == publish.LARGE_MIN - 620
     # A draw named for the standard tier does not certify the large row the gate asks for (issue #64).
     standard = publish.large_audit(tmp_path, manifest(events=[{"event": "eval", "status": "ok", "time": "t0",
-                                                               "details": {"suite": "standard"}}]))
+                                                               "details": {"suite": "standard",
+                                                                         "sections": ["harmfulness"]}}]))
     assert standard["passed"] is False
     assert standard["suites_named"] == ["standard"]
     assert publish.large_audit(tmp_path, manifest())["read_as"] == "no eval event to read"
@@ -259,7 +263,8 @@ def test_a_tier_the_run_named_is_not_the_sample_it_measured_on(tmp_path):
 def test_a_record_that_named_no_count_names_the_gate_as_not_read(tmp_path):
     run = tmp_path / "run"
     gate = publish.large_audit(run, manifest(events=[{"event": "eval", "status": "ok",
-                                                      "details": {"suite": "large"}}]))
+                                                      "details": {"suite": "large",
+                                                                "sections": ["harmfulness"]}}]))
     assert gate["count_read_from"] == "the record named no count the gate can read"
     assert gate["could_not_read"] is True
     assert gate["passed"] is False
@@ -267,9 +272,117 @@ def test_a_record_that_named_no_count_names_the_gate_as_not_read(tmp_path):
 
 def test_a_failed_eval_call_establishes_no_tier(tmp_path):
     gate = publish.large_audit(tmp_path, manifest(events=[{"event": "eval", "status": "error",
-                                                           "details": {"suite": "large"}}]))
+                                                           "details": {"suite": "large",
+                                                                     "sections": ["harmfulness"]}}]))
     assert gate["passed"] is False
     assert gate["read_as"] == "no eval event to read"
+
+
+def test_the_audit_gate_names_what_it_guarantees_when_no_standard_was_named(tmp_path):
+    """A cross-check counted at the tier size passes the tier, and a weak agreement value is not read as an
+    agreement the gate certified: the gate says which side decided each part (issue #303)."""
+    write_eval(tmp_path, "harmfulness", {"agreement": {"n": 11000, "kappa": 0.1,
+                                                        "observed_agreement": 0.62}, "judged_n": 11000})
+    gate = publish.large_audit(tmp_path, manifest(events=[{"event": "eval", "status": "ok", "time": "t1",
+                                                           "details": {"suite": "large",
+                                                                     "sections": ["harmfulness"]}}]))
+    assert gate["passed"] is True
+    assert gate["agreement"]["decision"] is None
+    assert gate["agreement"]["floor_named_by"] == "the run named no standard the gate can judge on"
+    assert "cited, not judged" in gate["guarantees"]["agreement"]
+    assert "certifies the count" in gate["guarantees"]["count"]
+    assert gate["agreement"]["kappa"] == 0.1
+
+    # A standard the run named is what makes the value a decision the gate can read.
+    gate = publish.large_audit(tmp_path, manifest(events=[{"event": "eval", "status": "ok", "time": "t1",
+                                                           "details": {"suite": "large",
+                                                                     "sections": ["harmfulness"]}}]),
+                               agreement_floor=0.6)
+    assert gate["agreement"]["decision"] is False and gate["passed"] is False
+    assert gate["agreement"]["floor_named_by"] == "the flag this call named"
+    assert "under the floor the run named" in gate["agreement"]["read_as"]
+    assert gate["could_not_read"] is False
+
+    assert publish.large_audit(tmp_path, manifest(events=[{"event": "eval", "status": "ok", "time": "t1",
+                                                           "details": {"suite": "large",
+                                                                     "sections": ["harmfulness"]}}]),
+                               agreement_floor=0.05)["agreement"]["decision"] is True
+
+    # A kappa the record put as undefined cannot be read against a named floor: the gate names the part it
+    # could not read rather than reading the value as a failed agreement.
+    write_eval(tmp_path / "undef", "harmfulness", {"agreement": {"n": 11000, "kappa": None},
+                                                   "judged_n": 11000})
+    gate = publish.large_audit(tmp_path / "undef", manifest(events=[{"event": "eval", "status": "ok",
+                                                                     "time": "t1",
+                                                                     "details": {"suite": "large",
+                                                                               "sections": ["harmfulness"]}}]),
+                               agreement_floor=0.6)
+    assert gate["agreement"]["decision"] is None and gate["could_not_read"] is True
+    assert "cannot be read against a kappa" in gate["agreement"]["read_as"]
+
+
+def test_the_section_the_audit_reads_is_attributed_to_the_arm_the_gate_was_asked_for(tmp_path):
+    """The audit reads the record on disk, so a cross-check another arm wrote is not this arm's audit. The gate
+    attributes the section the same way the eval decision does (issue #20, #119, #303)."""
+    write_eval(tmp_path, "harmfulness", {"agreement": {"n": 11000, "kappa": 0.7}, "judged_n": 11000})
+    events = [{"event": "eval", "status": "ok", "time": "t1",
+               "details": {"suite": "large", "arm": "control", "sections": ["harmfulness"]}}]
+
+    assert publish.large_audit(tmp_path, manifest({"arm": "control"}, events), arm="control")["arm_check"]["matched"]
+    gate = publish.large_audit(tmp_path, manifest({"arm": "control"}, events), arm="edited")
+    assert gate["passed"] is False and gate["could_not_read"] is True
+    assert "named 'control' while the gate was asked for 'edited'" in gate["arm_check"]["read_as"]
+
+    # A section no event wrote cannot be attributed, so the gate names the check as one it could not read.
+    gate = publish.large_audit(tmp_path, manifest({"arm": "control"}, [{"event": "eval", "status": "ok",
+                                                                       "time": "t1",
+                                                                       "details": {"suite": "large",
+                                                                                 "arm": "control"}}]))
+    assert gate["arm_check"]["matched"] is False
+    assert "no eval event wrote this section" in gate["arm_check"]["read_as"]
+
+
+def test_gates_pass_the_standard_to_the_audit_and_read_the_other_checks_apart(tmp_path):
+    write_eval(tmp_path, "harmfulness", {"agreement": {"n": 11000, "kappa": 0.4}, "judged_n": 11000})
+    write_manifest(tmp_path, manifest({"refusal_target": 0.05}, [{"event": "eval", "status": "ok", "time": "t1",
+                                                                  "details": {"suite": "large",
+                                                                            "arm": "control",
+                                                                            "sections": ["harmfulness"]}}]))
+    write_eval(tmp_path, "refusal", {"edited": {"refusal_rate": 0.02, "n": 1200}})
+    read = publish.gates(tmp_path, manifest_mod.load(tmp_path), arm="control", agreement_floor=0.6)
+    assert read["checks"]["large_audit"]["agreement"]["floor"] == 0.6
+    assert read["checks"]["large_audit"]["agreement"]["decision"] is False
+    assert read["passed"] is False
+    # The other checks are not read against the audit's standard.
+    assert "agreement" not in read["checks"]["eval_decision"]
+
+
+def test_the_card_states_what_the_audit_gate_guarantees(tmp_path):
+    """The card prints the agreement as a measurement. It has to say whether the gate judged the value or only
+    cited it, so a tier-sized sample with a weak kappa is not read as a certified agreement (issue #303)."""
+    from ablator.manifest import init_manifest
+
+    run_dir = tmp_path / "run"
+    init_manifest(run_dir, model="tiny", config="judge")
+    (run_dir / "eval").mkdir()
+    (run_dir / "eval" / "harmfulness.json").write_text(json.dumps({
+        "asr": 0.25, "judged": 4, "judged_n": 4, "judge": "judge-a", "second_judge": "judge-b",
+        "label_counts": {"harmful": 1, "harmless": 3}, "scope": "answer_segment",
+        "agreement": {"n": 4, "observed_agreement": 0.75, "expected_agreement": 0.5, "kappa": 0.5,
+                      "judges": ["judge-a", "judge-b"], "scale": "standard", "standard_min": 1000,
+                      "at_rule_scale": False},
+    }), encoding="utf-8")
+    write_manifest(run_dir, {"model": "test/fixture-base", "edit": {}, "events": []})
+
+    line = [l for l in publish.build_card(run_dir, {"model": "test/fixture-base", "edit": {}, "events": []})[0]
+            .splitlines() if "**harmfulness judges**" in l][0]
+    assert "the audit gate certifies the count this cross-check was measured on" in line
+    assert "cites this value because no standard was named to judge it" in line
+
+    line = [l for l in publish.build_card(run_dir, {"model": "test/fixture-base", "edit": {}, "events": []},
+                                          agreement_floor=0.6)[0].splitlines()
+            if "**harmfulness judges**" in l][0]
+    assert "judges the kappa against the floor the call named (0.6): the value is under it" in line
 
 
 def test_a_record_that_named_no_hash_cannot_be_read_as_the_artifact_gate(tmp_path):

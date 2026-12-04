@@ -3982,7 +3982,9 @@ def cmd_publish(args: argparse.Namespace) -> int:
     # The arm the flag names is the arm the gates are read for. A run dir with more than one edit call has one
     # `edit` block, so the name the manifest put is only the fallback (issue #20, PR #166 review round 1).
     arm = getattr(args, "arm", None) or (manifest.get("edit") or {}).get("arm")
-    read = publish.gates(run_dir, manifest, arm)
+    # What the audit gate guarantees is the count the cross-check was measured on. A standard for the
+    # agreement value enters the decision only when this call names one (issue #303).
+    read = publish.gates(run_dir, manifest, arm, getattr(args, "agreement_floor", None))
     if not read["passed"]:
         manifest_mod.append_event(run_dir, manifest, "publish", status="refused", repo=args.repo, arm=arm,
                                   gate=read,
@@ -3993,7 +3995,8 @@ def cmd_publish(args: argparse.Namespace) -> int:
 
     existing = publish.list_repo(args.repo)
     result = publish.upload(run_dir, args.repo, public=args.public, manifest=manifest,
-                            hub=publish.hub_publish, existing=existing, arm=arm)
+                            hub=publish.hub_publish, existing=existing, arm=arm,
+                            agreement_floor=getattr(args, "agreement_floor", None))
     if result["refused"]:
         manifest_mod.append_event(run_dir, manifest, "publish", status="refused", repo=args.repo, arm=arm,
                                   reason=result["reason"])
@@ -4847,6 +4850,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--arm", default=None,
                    help="the arm the gates are read for. A run dir with more than one edit call has one `edit` "
                         "block, so the card and the gate read the last call without this name (issue #20)")
+    p.add_argument("--agreement-floor", type=float, default=None,
+                   help="the kappa floor the audit gate judges the cross-check against. Without it the gate "
+                        "certifies only the count the cross-check was measured on, and the card cites the "
+                        "agreement value as a measurement rather than as a pass (issue #303)")
     p.set_defaults(fn=cmd_publish, config="publish")
 
     return parser
