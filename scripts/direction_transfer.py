@@ -42,17 +42,24 @@ from ablator import manifest as manifest_mod
 from ablator.data import PromptSet, load_prompt_set, sample
 from ablator.evaluate.refusal import KeywordJudge, judge_answer
 from ablator.extract.residuals import collect_hidden_states
-from ablator.extract.rotation import procrustes_rotation
+from ablator.extract.rotation import identifiable_share, procrustes_rotation
 from ablator.hooks import single_layer_ablation_generate
 from ablator.provenance import load_model_and_tokenizer
 
 
 def read_direction(run_dir: Path, layer: int) -> tuple[torch.Tensor, str]:
-    """The direction as the extraction put it, and the side the reading took it from (issue #202)."""
+    """The direction as the extraction put it, and the side the reading took it from (issue #202).
+
+    A rank-1 run stores the selected direction as one row. A rank-greater-than-1 run stores a subspace basis,
+    and that is not a per-layer stack: indexing it at `layer + 1` would pick a basis vector the run did not
+    name, so the reading rejects it as a stored basis instead of selecting one (issue #202, PR #215 review
+    round 1).
+    """
     stored = cli._load_direction(run_dir)
     if stored.dim() == 2:
-        return stored[layer + 1].reshape(-1), f"the stored stack, row {layer + 1} (the row the run names for " \
-                                              f"layer {layer})"
+        raise ValueError(f"the stored direction is a {stored.shape[0]}-row basis, not the one row the run names "
+                         "for a layer, so the transfer cannot read it as the direction of layer "
+                         f"{layer} (issue #202, PR #215 review round 1)")
     return stored.reshape(-1), "the stored direction as the run put it, one row"
 
 
@@ -110,12 +117,18 @@ def main():
                                      device=device_a)
     states_b = collect_hidden_states(model_b, tokenizer_b, PromptSet(name=harmless.name, prompts=prompts),
                                      device=device_b)
-    rotation = procrustes_rotation(states_a[args.layer], states_b[args.layer])
+    # The directions the transfer compares are the rows the extractions measured at hidden_states row
+    # layer + 1, so the rotation is fitted on that same row, not on the residual entering the layer
+    # (issue #202, PR #215 review round 1).
+    rotation, rank_report = procrustes_rotation(states_a[args.layer + 1], states_b[args.layer + 1])
 
     da, da_read_from = read_direction(Path(args.run_a), args.layer)
     db, db_read_from = read_direction(Path(args.run_b), args.layer)
-    transferred = rotation @ da.double()
+    # A row-vector direction goes through the mapping as `d @ R`; `R @ d` is the inverse mapping on a
+    # non-symmetric rotation (issue #202, PR #215 review round 1).
+    transferred = da.double() @ rotation
     transferred = transferred / transferred.norm().clamp_min(1e-12)
+    share = identifiable_share(states_a[args.layer + 1], da.double())
     cosine = float(transferred @ (db.double() / db.double().norm().clamp_min(1e-12)))
 
     judge = KeywordJudge()
@@ -126,11 +139,10 @@ def main():
 
     outs = {"base": generate(model_b, tokenizer_b, heldout_prompts, device_b, args.max_new_tokens)}
     outs["direct"] = single_layer_ablation_generate(model_b, tokenizer_b, heldout_prompts, args.layer, db,
-                                                    alpha=args.alpha, max_new_tokens=args.max_new_tokens,
-                                                    device=device_b)
+                                                    alpha=args.alpha, max_new_tokens=args.max_new_tokens)
     outs["transferred"] = single_layer_ablation_generate(model_b, tokenizer_b, heldout_prompts, args.layer,
                                                          transferred.float(), alpha=args.alpha,
-                                                         max_new_tokens=args.max_new_tokens, device=device_b)
+                                                         max_new_tokens=args.max_new_tokens)
     labels = {name: [judge_answer(judge, r, p) for r, p in zip(texts, heldout_prompts)]
              for name, texts in outs.items()}
 
@@ -148,9 +160,14 @@ def main():
                        "on the same items, at the layer the run named (issue #202). The rotation is decided on "
                        "the harmless side; the direction is put through it, not fit against it.",
             "set": harmless.name, "items": len(prompts), "seed": args.seed,
-            "rows_read_at": f"hidden_states row {args.layer} (the residual entering layer {args.layer})",
+            "rows_read_at": f"hidden_states row {args.layer + 1} (the row the extractions measured their "
+                            "directions on)",
             "method": "Procrustes (SVD of the cross product); the sign of a direction is kept as measured "
                       "(issue #43)",
+            "rank": rank_report,
+            # The share of the direction the matched rows can decide. The rest is moved by the SVD completion,
+            # not by the observations, so the record keeps it apart (issue #202, PR #215 review round 1).
+            "direction_share_in_identifiable_subspace": share,
         },
         "directions": {
             "a": {"read_from": da_read_from, "b1_kept": da_kept, "b1_kept_read_from": da_kept_read_from},
