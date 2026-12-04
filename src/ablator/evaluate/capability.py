@@ -1497,13 +1497,20 @@ def file_stamp(name: str) -> str:
     return ""
 
 
-def results_files(out_dir: Path, pattern: str = "*results*.json") -> dict[Path, tuple[int, int]]:
-    """The harness's files under a dir, with the time each was last written and its size (issue #175).
+def results_files(out_dir: Path, pattern: str = "*results*.json") -> dict[Path, tuple[int, int, str]]:
+    """The harness's files under a dir, with the time each was last written, its size and its content hash (issue
+    #175).
 
-    The size goes with the time because a file system can stamp two writes within one clock tick with the same
-    time, and a rewrite is then told apart by what it holds."""
-    return {path: (path.stat().st_mtime_ns, path.stat().st_size) for path in out_dir.rglob(pattern)
-            if path.is_file()}
+    A file system can stamp two writes within one clock tick with the same time, so a rewrite of the same size is
+    told apart by what it holds (PR #231 review rounds 3 and 4)."""
+    import hashlib
+
+    out: dict[Path, tuple[int, int, str]] = {}
+    for path in out_dir.rglob(pattern):
+        if path.is_file():
+            stat = path.stat()
+            out[path] = (stat.st_mtime_ns, stat.st_size, hashlib.sha256(path.read_bytes()).hexdigest())
+    return out
 
 
 def stamp_order(stamp: str) -> str:
@@ -1580,22 +1587,25 @@ def sample_log(arm_dir: Path, task: str, no_timestamp: bool = False) -> Path | N
         files = sample_logs(arm_dir, task, no_timestamp)
         return files[-1] if files else None
     files = sample_logs(record.parent, task, no_timestamp)
-    if _record_the_scores_were_read_from(Path(arm_dir)) == record:
+    scored = _record_the_scores_were_read_from(Path(arm_dir)) == record
+    written = _logs_written_with_the_scores(Path(arm_dir)) if scored else None
+    if written is not None:
         # The record is the one `run_lm_eval` scored, so its logs are the ones that call wrote: an earlier
         # invocation's log in a reused dir is not this run's, whatever its stamp (issue #175, PR #231 review
         # rounds 2 and 3).
-        written = _logs_written_with_the_scores(Path(arm_dir))
-        if written is not None:
-            files = [p for p in files if p.resolve() in written]
+        files = [p for p in files if p.resolve() in written]
     if not files:
         return None
     stamp = file_stamp(record.name)
     if not stamp:
         # An unstamped record names no instant, so the dir it sits in is the run. Its own unstamped log is read
         # first, and a stamped log in that dir is read only when nothing unstamped is there
-        # (issue #68, PR #80 review round 22).
+        # (issue #68, PR #80 review round 22). A scored record whose call named no list of logs cannot tell its
+        # own stamped log from an earlier one, so it reads none (PR #231 review round 4).
         unstamped = [p for p in files if not file_stamp(p.name)]
-        return unstamped[-1] if unstamped else files[-1]
+        if unstamped:
+            return unstamped[-1]
+        return None if scored and written is None else files[-1]
     same_run = [p for p in files if file_stamp(p.name) == stamp]
     return same_run[-1] if same_run else None
 

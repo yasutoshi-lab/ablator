@@ -1050,6 +1050,20 @@ def test_the_harness_results_this_call_wrote_are_the_ones_read(tmp_path, monkeyp
     capability.run_lm_eval("model", out)
     assert capability.sample_log(out, "gsm8k") == model_dir / log
 
+    # A normalized record that names no list of logs cannot tell its own stamped log from an earlier one, so the
+    # unstamped scored record reads none (PR #231 review round 4).
+    normalized = json.loads((out / "normalized.json").read_text(encoding="utf-8"))
+    del normalized["sample_logs_written"]
+    (out / "normalized.json").write_text(json.dumps(normalized), encoding="utf-8")
+    assert capability.sample_log(out, "gsm8k") is None
+
+    # A rewrite of the same size is told apart by its content.
+    before = capability.results_files(model_dir, "samples_*.jsonl")
+    held = (model_dir / log).read_text(encoding="utf-8")
+    (model_dir / log).write_text(held.replace('"x"', '"y"'), encoding="utf-8")
+    assert len(held) == len((model_dir / log).read_text(encoding="utf-8")) and held != (model_dir / log).read_text()
+    assert capability.results_files(model_dir, "samples_*.jsonl")[model_dir / log] != before[model_dir / log]
+
     # A call whose harness wrote nothing does not read what the dir already held.
     writes[:] = []
     with pytest.raises(FileNotFoundError, match="issue #175"):
