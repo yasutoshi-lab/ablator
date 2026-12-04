@@ -4457,10 +4457,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--batch-size", type=int, default=8,
                    help="how many prompts are sent to `model.generate` at a time, in order, so the record can be "
                         "reproduced on a smaller memory footprint (issue #66, PR #76 review round 46)")
-    p.add_argument("--post-norm-gains", action="store_true", default=True,
+    p.add_argument("--post-norm-gains", dest="post_norm_gains", action="store_true", default=True,
                    help="resolve the per-sublayer RMSNorm gains for post-norm architectures and pass them to the "
                         "hook, so the measured side reproduces the gamma-corrected weight edit (issue #66, "
                         "PR #76 review round 69)")
+    p.add_argument("--no-post-norm-gains", dest="post_norm_gains", action="store_false",
+                   help="read the hook path without the gains. The record names which side the run chose, so a "
+                        "run with the gains and one without them are two readings, not one reading printed "
+                        "twice (issue #297)")
     p.add_argument("--noise-record", default=None,
                    help="the null repeat record the run reads the noise floor from (issue #68); without one the "
                         "decision reads against the sampling floor alone and says the noise side was not measured")

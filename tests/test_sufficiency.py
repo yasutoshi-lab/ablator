@@ -385,3 +385,32 @@ def test_the_sufficiency_event_is_readable_as_yaml_shape(tmp_path):
     reloaded = yaml.safe_load(yaml.safe_dump(manifest))
     assert reloaded["events"][-1]["details"]["sides"]["arm"]["rate"] == pytest.approx(0.90)
     assert event["details"]["op"] == "addition"
+
+
+def test_the_gain_choice_can_be_named_off_and_the_record_names_which_side_ran(capsys):
+    """The default resolves the gains, and the record has to be able to read a run that chose not to use them.
+    Without the negative form the two readings cannot be compared, which is why the issue names it (issue #297)."""
+    from ablator.cli import main
+    from ablator.evaluate.refusal import KeywordJudge
+
+    with pytest.raises(SystemExit):
+        main(["sufficiency", "--help"])
+    assert "--no-post-norm-gains" in capsys.readouterr().out
+
+    arms = sufficiency_arms()
+    prompt_list = [f"p{i}" for i in range(30)]
+    fake = lambda prompts, vector, layer, alpha: [REFUSED] * len(prompts)  # noqa: E731
+    judge = KeywordJudge()
+
+    without = sufficiency.measure_sides(None, None, judge, prompt_list, arms, scope="answer_segment",
+                                        budget=256, batch_size=8, seed=0, prompt_set="heldout_en",
+                                        generate=fake, operation="addition", gammas=None)
+    assert all(side["post_norm_gains"] is False for side in without["sides"].values()
+               if side["status"] == "measured")
+
+    with_gains = sufficiency.measure_sides(None, None, judge, prompt_list, arms, scope="answer_segment",
+                                           budget=256, batch_size=8, seed=0, prompt_set="heldout_en",
+                                           generate=fake, operation="addition",
+                                           gammas={"mlp": {ARM_LAYER: torch.ones(5)}})
+    assert all(side["post_norm_gains"] is True for side in with_gains["sides"].values()
+               if side["status"] == "measured")
