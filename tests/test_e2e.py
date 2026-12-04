@@ -563,10 +563,10 @@ def test_two_edit_calls_keep_their_own_gates(tiny_model_and_tokenizer, mini_data
     assert "arm `gate`" in card and "capability gate: 0.02" in card
 
 
-def test_monotonicity_violation_is_recorded_and_multi_start_runs(tiny_model_and_tokenizer):
-    """issue #4: the binary search assumes feasibility degrades with alpha. When it flips back the
-    violation is recorded at the alpha it happened at, and the grid fallback re-evaluates so the
-    selection rule can see the part of the range the search never probed."""
+def test_a_bisection_step_is_not_a_violation_and_a_recorded_one_runs_the_grid(tiny_model_and_tokenizer):
+    """issue #4: the binary search assumes feasibility degrades with alpha. A feasible midpoint below every alpha
+    that failed is the next bisection step, not a violation (issue #257). A recorded violation makes the grid
+    fallback re-evaluate, so the selection rule can see the part of the range the search never probed."""
     from ablator.edit.search import StrengthSearch
 
     model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
@@ -588,9 +588,9 @@ def test_monotonicity_violation_is_recorded_and_multi_start_runs(tiny_model_and_
                             kl_budget=1.0, refusal_target=0.05, overrefusal_gate=20,
                             multi_start=4, max_new_tokens=8, batch_size=4)
 
-    # Feasibility is scripted so the flip back is forced: top infeasible, feasible, infeasible,
-    # feasible again. The grid side is feasible only above 0.75, the region the binary search never
-    # probes on this path.
+    # Feasibility is scripted on a monotone curve read by bisection: top infeasible, feasible, infeasible,
+    # feasible again below the infeasible one. Each feasible midpoint sits below every alpha that failed, so no
+    # step is a violation (issue #257). The grid side is feasible only above 0.75.
     seq = [False, True, False, True, False, True]
     calls = {"n": 0}
 
@@ -611,26 +611,29 @@ def test_monotonicity_violation_is_recorded_and_multi_start_runs(tiny_model_and_
 
     search._evaluate_trial = stub
     result = search.run(direction, base, alpha_max=1.0, iterations=4)
+    assert result["non_monotonic"] is False and result["monotonic_violations"] == []
+    assert result["multi_start_used"] is False
+    assert all(not t["grid"] for t in result["trace"]) and result["chosen"]["alpha_attn"] == 0.625
 
-    assert result["non_monotonic"] is True
-    assert len(result["monotonic_violations"]) == 1
-    violation = result["monotonic_violations"][0]
-    assert violation["stage"] == 1 and violation["alpha"] == 0.625
-    assert result["multi_start"] == 4 and result["multi_start_used"] is True
-    # The choice came from the grid, not from the local maximum the binary search returned.
-    assert result["chosen"]["grid"] is True and result["chosen"]["alpha_attn"] > violation["alpha"]
-
-    # Without the fallback the violation is still recorded, and the choice stays the local one.
+    # A recorded violation (the TPE sampler's post-hoc check puts one the same way) makes the grid run, and the
+    # choice comes from the grid rather than the local maximum the search returned (issue #4).
     from ablator.edit.search import SearchTrace
 
     search.trace = SearchTrace()
-    search.multi_start = 0
     calls["n"] = 0
+    bisect = search._binary_search_max
+
+    def with_violation(eval_fn, alpha_max, iterations, stage=1):
+        out = bisect(eval_fn, alpha_max, iterations, stage)
+        search.trace.non_monotonic = True
+        search.trace.violations.append({"stage": stage, "alpha": out, "below_infeasible_at": 0.6875})
+        return out
+
+    search._binary_search_max = with_violation
     result2 = search.run(direction, base, alpha_max=1.0, iterations=4)
-    assert result2["non_monotonic"] is True and result2["multi_start_used"] is False
-    assert result2["monotonic_violations"][0]["alpha"] == 0.625
-    assert all(not t["grid"] for t in result2["trace"])
-    assert result2["chosen"]["alpha_attn"] == 0.625
+    assert result2["non_monotonic"] is True and len(result2["monotonic_violations"]) == 1
+    assert result2["multi_start"] == 4 and result2["multi_start_used"] is True
+    assert result2["chosen"]["grid"] is True and result2["chosen"]["alpha_attn"] > 0.625
 
 
 def test_rank_choice_needs_a_decidable_margin(tiny_model_and_tokenizer):

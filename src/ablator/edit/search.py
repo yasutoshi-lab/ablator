@@ -1332,19 +1332,23 @@ class StrengthSearch:
             return alpha_max
         lo, hi = 0.0, alpha_max
         best_feasible = 0.0
-        prev_feasible: bool | None = None
+        lowest_infeasible = alpha_max
         for _ in range(iterations):
             mid = (lo + hi) / 2
             result = eval_fn(mid)
             feasible = self._feasible(result)
-            if prev_feasible is False and feasible:
-                # The assumption broke at this alpha: feasibility came back after a violation, so
-                # the maximum this search returns may be a local one. Recorded with the stage, so
-                # a re-run that picked a different alpha can be explained (issue #4).
+            if feasible and mid > lowest_infeasible:
+                # The assumption broke at this alpha: feasibility came back above an alpha that failed, so
+                # the maximum this search returns may be a local one. Recorded with the stage, so a re-run that
+                # picked a different alpha can be explained (issue #4). A feasible midpoint below the infeasible
+                # one is the next step of a bisection on a monotone curve, not a violation: reading it as one
+                # marked almost every search non-monotonic and ran the grid every time (issue #257).
                 self.trace.non_monotonic = True
                 result["monotonic_violation_at"] = mid
-                self.trace.violations.append({"stage": stage, "alpha": mid})
-            prev_feasible = feasible
+                self.trace.violations.append({"stage": stage, "alpha": mid,
+                                              "below_infeasible_at": lowest_infeasible})
+            if not feasible:
+                lowest_infeasible = min(lowest_infeasible, mid)
             if feasible:
                 best_feasible = mid
                 lo = mid
