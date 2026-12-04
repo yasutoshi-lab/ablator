@@ -462,8 +462,10 @@ def first_marker_token_index(pieces: list[str], judge: KeywordJudge, *,
     answer_start = 0
     for i, piece in enumerate(pieces):
         text += piece
-        for m in THINK_CLOSE.finditer(piece):
-            answer_start = len(text) - (len(piece) - m.end())
+        # The close tag is read on the text so far, not on the piece, so a tag the tokenizer split across pieces
+        # is still found (PR #318 review round 3).
+        for m in THINK_CLOSE.finditer(text):
+            answer_start = m.end()
         inside_think = not answer_start and THINK_OPEN.search(text)
         if answer_segment_only and inside_think:
             continue

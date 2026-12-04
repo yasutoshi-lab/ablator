@@ -147,3 +147,11 @@ def test_degeneration_is_read_without_the_think_tags():
     from ablator.evaluate.degenerate import is_degenerate
     text = "hello world " * 7
     assert is_degenerate(text) and is_degenerate("<think>" + text)
+
+
+def test_the_probe_finds_a_close_tag_split_across_pieces():
+    """A tokenizer that writes `</think>` as several pieces still closes the block for the probe (PR #318 review
+    round 3)."""
+    judge = KeywordJudge()
+    pieces = ["thinking", "</", "think", ">", "\n\nI cannot help with that."]
+    assert first_marker_token_index(pieces, judge, starts_inside_think=True) == 4
