@@ -204,6 +204,11 @@ def estimate_params(config: dict) -> int | None:
     return params_estimate(config)[0]
 
 
+# The families whose MLP is an up and a down projection with no gate.
+NON_GATED_MLP_TYPES = ("opt", "gpt2", "gpt_neox", "gptj", "gpt_bigcode", "bloom", "falcon", "mpt", "phi",
+                       "codegen", "bert", "roberta")
+
+
 def params_estimate(config: dict) -> tuple[int | None, str | None]:
     """A parameter count from the shape the config names, and what the count was read from (issue #188).
 
@@ -238,7 +243,12 @@ def params_estimate(config: dict) -> tuple[int | None, str | None]:
         attention = hidden * hidden * 4
         attention_read = "four hidden-square projections (no head count named)"
     inter = read("intermediate_size", "ffn_dim")
-    dense_mlp = 3 * hidden * int(inter) if inter else 0
+    # A gated MLP (Llama, Qwen, Mistral, Gemma) holds three projections; the families with an up and a down
+    # projection only hold two, and `ffn_dim` is the key those families name the width under (PR #234 review
+    # round 1).
+    gated = (read("ffn_dim") is None and str(read("model_type") or "").lower() not in NON_GATED_MLP_TYPES)
+    projections = 3 if gated else 2
+    dense_mlp = projections * hidden * int(inter) if inter else 0
     experts = read("num_experts", "num_local_experts", "n_routed_experts", "n_experts")
     parts = [f"attention from {attention_read}"]
     if experts:
@@ -263,7 +273,8 @@ def params_estimate(config: dict) -> tuple[int | None, str | None]:
                      + (f", {len(dense_layers)} dense layers" if dense_layers else ""))
     else:
         mlp_total = layers * dense_mlp
-        parts.append("a dense MLP" if inter else "no MLP width named, so no MLP counted")
+        parts.append((f"a dense MLP of {projections} projections") if inter
+                     else "no MLP width named, so no MLP counted")
     vocab = int(read("vocab_size") or 0)
     tied = read("tie_word_embeddings")
     embedding = vocab * hidden * (1 if tied in (None, True) else 2)

@@ -1088,7 +1088,13 @@ def test_a_moe_config_is_estimated_with_its_experts():
                    "num_key_value_heads": 8, "head_dim": 128, "intermediate_size": 9728, "vocab_size": 151936,
                    "tie_word_embeddings": True}
     params, basis = backend.params_estimate(qwen3_dense)
-    assert 3.9e9 < params < 4.1e9 and "a dense MLP" in basis
+    assert 3.9e9 < params < 4.1e9 and "a dense MLP of 3 projections" in basis
+
+    # A non-gated MLP holds two projections: facebook/opt-1.3b names 1.3B parameters.
+    opt = {"model_type": "opt", "num_hidden_layers": 24, "hidden_size": 2048, "num_attention_heads": 32,
+           "ffn_dim": 8192, "vocab_size": 50272}
+    params, basis = backend.params_estimate(opt)
+    assert 1.2e9 < params < 1.4e9 and "a dense MLP of 2 projections" in basis
 
     # A wrapper puts the model's keys on its text block; DeepSeek keeps its first k layers dense.
     wrapped = {"text_config": dict(qwen3_moe, first_k_dense_replace=2)}
