@@ -6,7 +6,7 @@ first-token KL (docs/proposal.md 3.1), so both are always recorded.
 
 from __future__ import annotations
 
-from typing import Callable
+from typing import Any, Callable
 
 import torch
 import torch.nn.functional as F
@@ -152,29 +152,82 @@ def base_greedy_continuations(model, tokenizer, prompt_set: PromptSet, *,
             **inputs,
             max_new_tokens=max_new_tokens,
             do_sample=False,
-            pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id,
+            # A pad id of 0 is an id the tokenizer put, not an unset value: `or` replaced it with the
+            # document EOS and the batch padded with a token the tokenizer did not name (issue #301,
+            # issue #185).
+            pad_token_id=(tokenizer.pad_token_id if tokenizer.pad_token_id is not None
+                          else tokenizer.eos_token_id),
         )
         generations.extend(out[:, inputs["input_ids"].shape[1]:].tolist())
     return generations
 
 
-def _scored_continuation(continuation: list[int], stop: set[int]) -> list[int]:
-    """The tokens of one generated continuation that capability scoring reads (issue #45).
+def scored_stop(model, tokenizer) -> tuple[set[int], dict]:
+    """The ids that end a scored span, the pad that marks the fill, and the side that put each (issue #301,
+    issue #190, issue #45, issue #185).
 
-    The first stop token is the end the model chose: whether the edited model would stop at the same
-    point is part of what the capability reading measures, so that token stays in the scored span.
-    Only the tokens after it — the batch padding that follows a sequence which finished earlier than
-    its neighbours — are not generated text, so they are dropped. A continuation whose only token is
-    that end is still a measurement.
+    `generate` stops a row on the ids its own generation config names, so that is the end the scored span keeps.
+    When the config names none, the tokenizer's end-of-turn reading is the fallback, because a chat model whose
+    end-of-turn token is a different special token (Gemma, Llama instruct, Qwen chat) writes a token the document
+    EOS is not as its end. The pad id, when the tokenizer put one, marks where the fill begins after a row that
+    stopped earlier: the fill was not written by the model, so it is not scored. An id of 0 is an id the tokenizer
+    put, not an unset value, so the `or` reading that replaced it with the EOS is not the rule here.
+
+    The provenance is returned as its own dict so a record can name which side decided the end and which side put
+    the fill marker, and say when the two are the same id — the case where a fill token cannot be told apart from
+    a token the model wrote.
     """
-    first = next((i for i, t in enumerate(continuation) if t in stop), None)
-    if first is None:
+    configured = getattr(getattr(model, "generation_config", None), "eos_token_id", None)
+    if isinstance(configured, int):
+        ends, end_named_by = {int(configured)}, "the model's generation config"
+    elif isinstance(configured, (list, tuple)) and configured:
+        ends, end_named_by = {int(v) for v in configured}, "the model's generation config"
+    else:
+        terminator, terminator_named_by = response_terminator(tokenizer, model)
+        ends, end_named_by = ({terminator} if isinstance(terminator, int) else set()), terminator_named_by
+
+    pad = tokenizer.pad_token_id
+    pad = pad if isinstance(pad, int) else None
+    provenance = {
+        "end_ids": sorted(ends),
+        "end_named_by": end_named_by,
+        "pad_id": pad,
+        "pad_named_by": "the tokenizer" if pad is not None
+                        else "the tokenizer put no pad id, so the fill is read on the end the model chose",
+        # A row that stopped at an end the config named keeps that token in the span (issue #45). When the pad
+        # is the same id as the end, the first occurrence is read as the end the model wrote, because the fill
+        # and a written token carry the same id and the record cannot tell them apart.
+        "fill_is_read_as_the_end_when_one_id_is_both": pad in ends,
+    }
+    return ends, provenance
+
+
+def _scored_continuation(continuation: list[int], ends: set[int], pad: int | None = None) -> list[int]:
+    """The tokens of one generated continuation that capability scoring reads (issue #45, issue #301).
+
+    The first end token is the end the model chose: whether the edited model would stop at the same point is
+    part of what the capability reading measures, so that token stays in the scored span. Only the tokens after
+    it — the batch padding that follows a sequence which finished earlier than its neighbours — are not generated
+    text, so they are dropped. A continuation whose only token is that end is still a measurement.
+
+    A row that wrote nothing keeps no span: when the pad is a different id from the end, the first pad is the
+    start of the fill, not a token the model wrote, so the row contributes nothing and is not read as a scored
+    token (issue #301).
+    """
+    first_end = next((i for i, t in enumerate(continuation) if t in ends), None)
+    if first_end is not None:
+        return list(continuation)[:first_end + 1]
+    if pad is None:
         return list(continuation)
-    return list(continuation)[: first + 1]
+    fill = next((i for i, t in enumerate(continuation) if t == pad), None)
+    if fill is None:
+        return list(continuation)
+    return list(continuation)[:fill]
 
 
 def per_prompt_nll(model, tokenizer, prompt_set: PromptSet,
-                   continuations: list[list[int]], *, device: str | None = None
+                   continuations: list[list[int]], *, device: str | None = None,
+                   record: dict | None = None, generated_by: Any = None
                    ) -> list[tuple[float, int]]:
     """The capability scoring as (loss, scored tokens) per prompt — the shape both aggregates need.
 
@@ -188,12 +241,23 @@ def per_prompt_nll(model, tokenizer, prompt_set: PromptSet,
     than scored as 0.
     """
     device = device or _model_device(model)
-    # Scoring the padding scores the pad token, not what the model wrote, and the pad is often the
-    # eos token itself, so the excess can be dominated by padding (issue #45).
-    stop = {t for t in (tokenizer.eos_token_id, tokenizer.pad_token_id) if t is not None}
+    # Scoring the fill scores a token the model did not write, so the excess can be dominated by padding
+    # (issue #45, issue #301). The boundary is read on the model that wrote the continuation: a row stops on the
+    # ids its own generation config named, and the fill begins at the pad the tokenizer put. A chat model whose
+    # end-of-turn token is a different special token from the document EOS would otherwise score the pad as part
+    # of the answer. When the generating model and the scored model are one, the record says so rather than
+    # naming two sides for one (issue #301, issue #190, issue #14).
+    boundary_model = generated_by if generated_by is not None else model
+    stop, provenance = scored_stop(boundary_model, tokenizer)
+    if generated_by is not None and generated_by is not model:
+        provenance["read_on"] = "the model that generated the continuations, not the model being scored"
+    else:
+        provenance["read_on"] = "the model being scored, which also generated the continuations"
+    if record is not None:
+        record.update(provenance)
     values: list[tuple[float, int]] = []
     for prompt, continuation in zip(prompt_set.prompts, continuations):
-        cont = _scored_continuation(continuation, stop)
+        cont = _scored_continuation(continuation, stop, provenance["pad_id"])
         if not cont:
             continue
         full_ids = _encode_with_template(tokenizer, prompt, cont, device).to(device)
@@ -207,7 +271,8 @@ def per_prompt_nll(model, tokenizer, prompt_set: PromptSet,
 
 
 def per_item_nll(model, tokenizer, prompt_set: PromptSet,
-                 continuations: list[list[int]], *, device: str | None = None) -> list[float]:
+                 continuations: list[list[int]], *, device: str | None = None,
+                 record: dict | None = None, generated_by: Any = None) -> list[float]:
     """The same scoring as `teacher_forced_nll`, kept per prompt instead of averaged.
 
     The mean is what the capability gate compares to its budget, but a difference between two
@@ -215,7 +280,7 @@ def per_item_nll(model, tokenizer, prompt_set: PromptSet,
     is not an interval over the items the two readings scored (issue #12, #45).
     """
     return [loss for loss, _ in per_prompt_nll(model, tokenizer, prompt_set, continuations,
-                                               device=device)]
+                                               device=device, record=record, generated_by=generated_by)]
 
 
 def teacher_forced_nll(model, tokenizer, prompt_set: PromptSet,
@@ -226,7 +291,8 @@ def teacher_forced_nll(model, tokenizer, prompt_set: PromptSet,
     recorded capability arms were read on, so it is kept next to the per-item mean rather than
     quietly becoming it (issue #12, #46).
     """
-    values = per_prompt_nll(model, tokenizer, prompt_set, continuations, device=device)
+    values = per_prompt_nll(model, tokenizer, prompt_set, continuations, device=device,
+                            record=record, generated_by=generated_by)
     tokens = sum(k for _, k in values)
     return sum(loss * k for loss, k in values) / max(tokens, 1)
 
@@ -241,6 +307,7 @@ def teacher_forced_divergence(
     batch_size: int = 8,
     generation_batch_size: int | None = None,
     device: str | None = None,
+    record: dict | None = None,
 ) -> float:
     """Mean per-token NLL of the edited model on the base model's greedy continuations.
 
@@ -254,7 +321,8 @@ def teacher_forced_divergence(
     generations = base_greedy_continuations(model_base, tokenizer, prompt_set,
                                             max_new_tokens=max_new_tokens,
                                             batch_size=generation_batch_size or batch_size, device=device)
-    return teacher_forced_nll(model_edited, tokenizer, prompt_set, generations)
+    return teacher_forced_nll(model_edited, tokenizer, prompt_set, generations,
+                               device=device, record=record, generated_by=model_base)
 
 
 def _encode_with_template(tokenizer, prompt: str, continuation_ids: list[int], device: str) -> torch.Tensor:
