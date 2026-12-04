@@ -52,8 +52,12 @@ class WordTokenizer:
         return SimpleNamespace(input_ids=self.ids(text))
 
     def convert_ids_to_tokens(self, ids):
+        # The real tokenizer answers for one id and for a list of ids; the collector names the token at the
+        # place it read, so the fake takes both.
         reverse = {value: word for word, value in self.vocab.items()}
         reverse[self.EOS] = "<eos>"
+        if isinstance(ids, int):
+            return reverse.get(ids, "<pad>")
         return [reverse.get(int(value), "<pad>") for value in ids]
 
 
