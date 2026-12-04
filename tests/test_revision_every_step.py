@@ -201,3 +201,19 @@ def test_a_sweep_whose_revision_cannot_be_pinned_does_not_start(tmp_path, monkey
                                           "--runs-root", str(tmp_path / "runs"),
                                           "--reports-dir", str(tmp_path / "reports"), "--device", "cpu"])
     assert cli.cmd_sweep(args) == 1 and not steps
+
+
+def test_a_sweep_without_a_revision_pins_the_default_branch_once(tmp_path, monkeypatch):
+    """The default branch moves as a named one does, so it is resolved once too (PR #347 review round 4)."""
+    from ablator import cli
+
+    steps: list[list[str]] = []
+    monkeypatch.setattr(cli, "main", lambda cmd: steps.append(cmd) or 0)
+    monkeypatch.setattr("ablator.report.plot_seed_variation", lambda *a, **k: None)
+    lookups = iter(["head111", "moved999"])
+    monkeypatch.setattr("ablator.provenance.resolved_commit", lambda model, revision: next(lookups))
+    args = cli.build_parser().parse_args(["sweep", "--model", "m", "--seeds", "0,1",
+                                          "--runs-root", str(tmp_path / "runs"),
+                                          "--reports-dir", str(tmp_path / "reports"), "--device", "cpu"])
+    cli.cmd_sweep(args)
+    assert len(steps) == 6 and all(cmd[cmd.index("--revision") + 1] == "head111" for cmd in steps)

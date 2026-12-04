@@ -3975,20 +3975,24 @@ def cmd_sweep(args: argparse.Namespace) -> int:
     ci_seed = args.bootstrap_seed if args.bootstrap_seed is not None else seeds[0]
     n_resamples = args.n_resamples or rules["n_resamples"]
     run_dirs: list[Path] = []
-    sweep_revision = args.revision
-    if args.revision:
-        from .provenance import resolved_commit
+    from .provenance import resolved_commit
 
-        commit = resolved_commit(args.model, args.revision)
-        if commit is None:
-            # A name the lookup cannot pin would be resolved by each step on its own, so a branch that moves during
-            # the sweep could give the seeds different bases. The sweep does not start (PR #347 review round 3).
-            print(f"REFUSED: the revision {args.revision} could not be resolved to a commit, so the sweep cannot "
-                  "read one base at every step", file=sys.stderr)
-            return 1
-        if commit != "local":
-            sweep_revision = commit
-        print(f"revision {args.revision} read as {sweep_revision} for every step (issue #280)")
+    # The base is pinned once, named or not: a default branch moves as a named one does, and each step resolving
+    # it on its own could give the seeds different bases (issue #280, PR #347 review rounds 2 and 4).
+    sweep_revision = args.revision
+    commit = resolved_commit(args.model, args.revision)
+    if commit is None and args.revision:
+        # A name the lookup cannot pin would be resolved by each step on its own. The sweep does not start (PR #347
+        # review round 3).
+        print(f"REFUSED: the revision {args.revision} could not be resolved to a commit, so the sweep cannot "
+              "read one base at every step", file=sys.stderr)
+        return 1
+    if commit is None:
+        print("the default revision could not be resolved to a commit, so each step reads the default branch on "
+              "its own and the base is not pinned across the sweep (issue #280)", file=sys.stderr)
+    elif commit != "local":
+        sweep_revision = commit
+        print(f"revision {args.revision or 'default'} read as {sweep_revision} for every step (issue #280)")
     for seed in seeds:
         run_dir = Path(args.runs_root) / args.model.replace("/", "--") / f"{args.tag}-seed{seed}"
         run_dir.mkdir(parents=True, exist_ok=True)
