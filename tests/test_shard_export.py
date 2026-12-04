@@ -79,6 +79,7 @@ def test_the_shard_path_writes_the_same_weights_as_the_whole_model_path(tmp_path
         assert wrote[name].dtype == torch.bfloat16
     # A checkpoint that was already BF16 is not named as converted.
     assert info["source_dtypes_mixed_on_write"] == {}
+    assert info["dtype"] == "bfloat16" and info["shard_dtypes_written"] == {"model.safetensors": ["BF16"]}
 
     for mode in ("pre", "full"):
         model = small_saved_model(tmp_path / f"base-{mode}")
@@ -392,6 +393,34 @@ def test_a_checkpoint_stored_in_float32_is_written_as_bf16_and_named_as_converte
     assert all(t.dtype == torch.bfloat16 for t in wrote.values())
     assert info["source_dtypes_mixed_on_write"] == {"model.safetensors": {"read_as": ["F32"],
                                                                           "written_as": "bfloat16 for the floating tensors"}}
+
+
+def test_a_float32_source_with_a_copied_shard_names_the_output_as_mixed(tmp_path):
+    """issue #182: a shard the run copied keeps its source dtype, so a float32 source written through this path is
+    BF16 where a shard was read and float32 where one was copied. The record names each shard's dtype as written
+    and the top-level dtype as mixed."""
+    import json
+
+    import torch
+
+    base = tmp_path / "base"
+    base.mkdir()
+    save_file({"model.layers.0.self_attn.o_proj.weight": torch.ones(2, 2, dtype=torch.float32)},
+              base / "model-00001-of-00002.safetensors")
+    save_file({"model.layers.1.input_layernorm.weight": torch.ones(2, dtype=torch.float32)},
+              base / "model-00002-of-00002.safetensors")
+    write_artifact(base, {"config.json": '{"model_type": "llama", "num_hidden_layers": 2}',
+                          "model.safetensors.index.json": json.dumps({"weight_map": {
+                              "model.layers.0.self_attn.o_proj.weight": "model-00001-of-00002.safetensors",
+                              "model.layers.1.input_layernorm.weight": "model-00002-of-00002.safetensors"}})})
+    out = tmp_path / "out"
+    info = export_by_shard(base, out, torch.arange(2, dtype=torch.float32), {0: 1.0, 1: 0.0}, {0: 0.0, 1: 0.0},
+                           "none", "llama")
+    assert info["shards_copied_without_read"] == ["model-00002-of-00002.safetensors"]
+    assert info["shard_dtypes_written"] == {"model-00001-of-00002.safetensors": ["BF16"],
+                                            "model-00002-of-00002.safetensors": ["F32"]}
+    assert info["floating_dtypes_written"] == ["BF16", "F32"]
+    assert info["dtype"] == "mixed"
 
 
 def test_an_integer_buffer_in_a_written_shard_keeps_its_dtype(tmp_path):

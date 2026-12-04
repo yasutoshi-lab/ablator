@@ -117,6 +117,11 @@ def stored_dtypes(artifact: Path, shard: str) -> dict[str, str]:
         return {k: str(f.get_slice(k).get_dtype()) for k in sorted(f.keys())}
 
 
+def is_floating_dtype(name: str) -> bool:
+    """Whether a safetensors header dtype is a floating one (F8_*, F16, BF16, F32, F64)."""
+    return name.startswith("F") or name == "BF16"
+
+
 def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                     attn_alphas: dict[int, float], mlp_alphas: dict[int, float],
                     norm_mode: str, model_type: str, moe_experts: str = "shared",
@@ -228,11 +233,20 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
         shutil.copy2(artifact / shard, out / shard)
 
     weights = set(mapping.values())
+    # The dtypes each weight shard holds as written, read back from the headers the output put. A copied shard
+    # keeps the dtype its source stored, so a float32 source written through this path is BF16 where the run
+    # read a shard and float32 where it copied one; the top-level dtype names that as mixed instead of letting
+    # "bfloat16" stand for the whole output (issue #182).
+    dtypes_written = {shard: sorted(set(stored_dtypes(out, shard).values())) for shard in sorted(weights)}
+    floating_written = sorted({d for ds in dtypes_written.values() for d in ds if is_floating_dtype(d)})
     copied_files = sorted(n for n in (p.name for p in artifact.iterdir() if p.is_file()) if n not in weights)
     for name in copied_files:
         shutil.copy2(artifact / name, out / name)
 
-    return {"path": str(out), "streamed": True, "method": "shard by shard", "dtype": "bfloat16",
+    return {"path": str(out), "streamed": True, "method": "shard by shard",
+            "dtype": "bfloat16" if set(floating_written) <= {"BF16"} else "mixed",
+            "floating_dtypes_written": floating_written,
+            "shard_dtypes_written": dtypes_written,
             "norm_mode": norm_mode, "model_type": model_type,
             "index": index_name, "index_written": bool(index_name),
             "tensors_named_by_the_index": len(mapping),
