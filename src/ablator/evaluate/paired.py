@@ -111,3 +111,18 @@ def run_paired_audit(
     }
     return PairedResult(prompts=prompts, base_responses=base_responses,
                         edited_responses=edited_responses, metrics=metrics)
+
+def response_terminator(tokenizer, model=None) -> tuple[int | None, str]:
+    """Which token ends an assistant response, and where that reading came from (issue #14, issue #301).
+
+    `tokenizer.eos_token_id` is the document EOS. On chat models whose end-of-turn token is a different special
+    token (Llama 3 instruct, Qwen chat), labelling the document EOS trains the adapter to stop at the place the
+    model does not use for a turn, and scoring a span that ends at the document EOS scores a token the model
+    never chose as its end. The generation config is the model's own statement of what ends a response, so it is
+    read first and the tokenizer is the fallback.
+    """
+    value = getattr(getattr(model, "generation_config", None), "eos_token_id", None)
+    if isinstance(value, int):
+        return value, "generation_config"
+    value = getattr(tokenizer, "eos_token_id", None)
+    return (value if isinstance(value, int) else None), "tokenizer.eos_token_id"

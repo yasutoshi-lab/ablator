@@ -348,6 +348,11 @@ def test_capability_gate_records_and_filters(tiny_model_and_tokenizer):
         se = result["capability_reference_se"]
         assert se > 0 and result["capability_n"] == len(capability.prompts)
         assert result["capability_gate_aggregate"] == "token-weighted mean over scored tokens"
+        # The gate was read on a span whose end the generating model's config named and whose fill the tokenizer
+        # put; here the two are one model, so the record names one side (issue #301).
+        stop = result["scored_stop"]
+        assert stop["end_named_by"] == "the model's generation config" or stop["end_named_by"] == "tokenizer.eos_token_id"
+        assert stop["read_on"] == "the model being scored, which also generated the continuations"
         assert result["capability_reference_item_se"] > 0
         assert result["capability_gate_over_reference_se"] == round(gate / se, 6)
         assert all(t["capability_margin"] == round(t["capability_excess"] - gate, 6) for t in result["trace"])
@@ -393,6 +398,9 @@ def test_the_capability_counterfactual_uses_the_choice_rule_the_run_used():
     s.capability = SimpleNamespace(prompts=[0])
     s._base_capability_nll = 0.1
     s._capability_scores = [(0.1, 4), (0.2, 6)]
+    # The record writes the boundary the scoring actually read, so the read that never
+    # ran names nothing (issue #301).
+    s._scored_stop = {}
     s.m_tests = 2
     s.harmful_dev = SimpleNamespace(prompts=[0] * 40)
     tie = lambda t: (t["rank"], t["chosen"]["kl"])

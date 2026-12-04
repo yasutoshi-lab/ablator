@@ -2480,14 +2480,20 @@ def cmd_eval(args: argparse.Namespace) -> int:
     print(f"batch size for the forward passes: {fwd_record['used']} ({fwd_record['read_from']})")
     if "divergence" not in skip and can_read_both:
         kl = first_token_kl(base_model, edited_model, tokenizer, harmless, batch_size=fwd_record["used"])
+        stop_record = {}
         tfd = teacher_forced_divergence(base_model, edited_model, tokenizer, harmless,
                                          batch_size=fwd_record["used"],
                                          generation_batch_size=gen_record["used"],
-                                        max_new_tokens=args.max_new_tokens)
+                                        max_new_tokens=args.max_new_tokens, record=stop_record)
         results["divergence"] = {"first_token_kl": kl, "teacher_forced_divergence": tfd,
                                   # The number the boundary decision reads, and the width it was computed on
                                   # (issue #204): the value is the computation, not the rounding of a float32 row.
-                                  "first_token_kl_computed_in": "float64"}
+                                  "first_token_kl_computed_in": "float64",
+                                  # Which side put the token that ends the scored span, and which side put
+                                  # the fill that follows a row which stopped earlier (issue #301). The
+                                  # boundary is the generation config reading, not the document EOS the
+                                  # tokenizer names, and a pad id of 0 is read as an id the tokenizer put.
+                                  "scored_stop": stop_record}
         (eval_dir / "divergence.json").write_text(json.dumps(results["divergence"], indent=2, ensure_ascii=False), "utf-8")
 
     # Over-refusal on benign prompts.

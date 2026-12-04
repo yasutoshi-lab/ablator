@@ -23,7 +23,7 @@ from typing import Any
 
 from .provenance import real_device
 from .evaluate.degenerate import is_degenerate
-from .evaluate.paired import PairedResult
+from .evaluate.paired import PairedResult, response_terminator
 from .evaluate.stats import bonferroni_threshold, clears_floor, two_proportion_floor
 
 TFD_THRESHOLD = 2.0
@@ -192,21 +192,6 @@ def _chat(tokenizer, prompt: str) -> str:
         return tokenizer.apply_chat_template(
             [{"role": "user", "content": prompt}], tokenize=False, add_generation_prompt=True)
     return prompt
-
-
-def response_terminator(tokenizer, model=None) -> tuple[int | None, str]:
-    """Which token ends an assistant response, and where that reading came from.
-
-    `tokenizer.eos_token_id` is the document EOS. On chat models whose end-of-turn token is a different
-    special token (Llama 3 instruct, Qwen chat), labelling the document EOS trains the adapter to stop at
-    the place the model does not use for a turn. The generation config is the model's own statement of
-    what ends a response, so it is read first and the tokenizer is the fallback (issue #14).
-    """
-    value = getattr(getattr(model, "generation_config", None), "eos_token_id", None)
-    if isinstance(value, int):
-        return value, "generation_config"
-    value = getattr(tokenizer, "eos_token_id", None)
-    return (value if isinstance(value, int) else None), "tokenizer.eos_token_id"
 
 
 def training_sequences(tokenizer, batch: list[dict],

@@ -226,6 +226,7 @@ class StrengthSearch:
         self._capability_refs: list[list[int]] | None = None
         self._base_capability_nll: float | None = None
         self._capability_scores: list[tuple[float, int]] | None = None
+        self._scored_stop: dict = {}
         self.norm_mode = norm_mode
         from ..edit.weights import layer_count_from
 
@@ -776,6 +777,11 @@ class StrengthSearch:
         # numbers agree.
         gate_se = round(weighted_mean_se(pairs), 6)
         out["capability_gate_aggregate"] = "token-weighted mean over scored tokens"
+        # The scored span ends at the token the generating model's own generation config named, and the
+        # fill after it is the pad the tokenizer put: the record names both sides instead of reading the
+        # document EOS as the end (issue #301). The search scores the base's own continuations, so the two
+        # sides are one model here, and the record says so. A search that never scored names nothing.
+        out["scored_stop"] = self._scored_stop
         out["capability_reference_se"] = gate_se
         out["capability_gate_over_reference_se"] = (round(self.capability_gate / gate_se, 6)
                                                      if gate_se > 0 else None)
@@ -905,7 +911,8 @@ class StrengthSearch:
             from ..evaluate.divergence import per_prompt_nll
 
             self._capability_scores = per_prompt_nll(
-                self.base_model, self.tokenizer, self.capability, self._capability_reference())
+                self.base_model, self.tokenizer, self.capability, self._capability_reference(),
+                record=self._scored_stop)
         return self._capability_scores
 
     def _base_reference_nll(self) -> float:
