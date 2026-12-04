@@ -671,7 +671,7 @@ def test_the_trial_entry_point_is_the_one_an_installed_run_can_launch(tmp_path, 
 
         return Proc()
 
-    monkeypatch.setattr(backend.subprocess, "run", fake_run)
+    monkeypatch.setattr(backend, "run_child_command", fake_run)
     # The mapping is not narrowed for the child, so the parent's reading and the engine's device are the same
     # index within the mapping the run inherited (issue #125, PR #127 review round 8).
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2")
@@ -706,7 +706,7 @@ def test_the_trial_entry_point_is_the_one_an_installed_run_can_launch(tmp_path, 
 
         return Proc()
 
-    monkeypatch.setattr(backend.subprocess, "run", quiet)
+    monkeypatch.setattr(backend, "run_child_command", quiet)
     monkeypatch.setattr(backend, "card_free", lambda idx: 20 * GIB)
     answer = backend.run_trial_child("model", {"max_num_seqs": 4}, ["p"], 256, logical_card=1)
     # The child of a mapping that does not hold the named card reads device 0 of what it inherited, so the parent
@@ -727,7 +727,7 @@ def test_the_trial_entry_point_is_the_one_an_installed_run_can_launch(tmp_path, 
 
         return Proc()
 
-    monkeypatch.setattr(backend.subprocess, "run", answered_held)
+    monkeypatch.setattr(backend, "run_child_command", answered_held)
     reads = [30 * GIB, 26 * GIB]
     monkeypatch.setattr(backend, "card_free", lambda idx: reads.pop(0) if reads else 30 * GIB)
     held = backend.run_trial_child("model", {"max_num_seqs": 4}, ["p"], 256, logical_card=0)
@@ -1129,7 +1129,7 @@ def _child_env(monkeypatch):
 
         return Proc()
 
-    monkeypatch.setattr(backend.subprocess, "run", fake_run)
+    monkeypatch.setattr(backend, "run_child_command", fake_run)
     monkeypatch.setattr(backend, "card_free", lambda idx: 20 * GIB)
     monkeypatch.setattr(backend, "vllm_available", lambda: True)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")

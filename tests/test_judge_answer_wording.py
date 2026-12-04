@@ -512,7 +512,7 @@ def test_the_child_names_the_revision_the_parent_gave_it(monkeypatch):
 
         return Proc()
 
-    monkeypatch.setattr(backend.subprocess, "run", fake_run)
+    monkeypatch.setattr(backend, "run_child_command", fake_run)
     record = backend.run_labels_child("judge-a", {"max_model_len": 2048}, ["p"], revision="c0ffee")
     # The record names the command the parent built, so the revision the child was given is readable from the run
     # record and not only from the process that ran.

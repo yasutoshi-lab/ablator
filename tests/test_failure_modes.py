@@ -80,7 +80,7 @@ def test_a_trial_on_an_unreadable_card_names_why_nothing_was_put_back(monkeypatc
         return SimpleNamespace(returncode=0, stderr="",
                                stdout=json.dumps({"status": "measured", "free_while_held_bytes": 5}))
 
-    monkeypatch.setattr(backend.subprocess, "run", fake_run)
+    monkeypatch.setattr(backend, "run_child_command", fake_run)
     record = backend.run_trial_child("m", {}, ["p"], 8, logical_card=3)
     assert record["held_bytes"] is None and "holds no device" in record["put_back_unavailable"]
 
@@ -99,7 +99,7 @@ def test_the_prompts_file_is_removed_when_the_child_cannot_be_launched(monkeypat
         raise OSError("cannot exec")
 
     monkeypatch.setattr(backend.tempfile, "NamedTemporaryFile", tracking)
-    monkeypatch.setattr(backend.subprocess, "run", broken)
+    monkeypatch.setattr(backend, "run_child_command", broken)
     monkeypatch.setattr(backend, "card_free", lambda idx: 0)
     with pytest.raises(OSError):
         if runner == "trial":

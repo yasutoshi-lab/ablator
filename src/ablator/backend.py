@@ -31,6 +31,7 @@ import json
 import math
 import os
 import subprocess
+import signal
 import sys
 import tempfile
 import time
@@ -550,6 +551,238 @@ def read_child_record(stdout: str | None, record_file: str | Path | None) -> dic
     return None
 
 
+GROUP_EXIT_WAIT_S = 30.0
+
+
+def _kill_group(proc: subprocess.Popen, separate: bool = True) -> None:
+    """End the child's whole process group: the engine's core and its tp/pp workers are the child's children, and
+    a kill sent to the child alone leaves them holding the card (issue #283). A child that was not given its own
+    session shares the parent's group, so it is ended alone (PR #350 review round 10)."""
+    if not separate:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        return
+    if hasattr(os, "killpg"):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    else:  # pragma: no cover - a host without process groups ends the child alone
+        proc.kill()
+
+
+class ProcessGroupNotEnded(RuntimeError):
+    """A child's process group still had a live member after the wait, so the card it held cannot be read as put
+    back and no later candidate is run on it (PR #350 review round 2)."""
+
+
+def _live_members(pgid: int) -> int | None:
+    """How many processes of the group are alive and not zombies, read from `/proc`; None where the host has no
+    `/proc` (PR #350 review round 2).
+
+    A worker that exited but that no parent has reaped yet still answers a signal, so a container whose first
+    process does not reap orphans would read an ended group as alive. A zombie holds no memory.
+    """
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return None
+    live = 0
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        # `comm` can hold spaces and parentheses, so the fields are read after its closing one.
+        fields = stat[stat.rfind(")") + 2:].split()
+        if len(fields) >= 3 and fields[2] == str(pgid) and fields[0] not in ("Z", "X"):
+            live += 1
+    return live
+
+
+def _group_gone(pgid: int, seconds: float = GROUP_EXIT_WAIT_S) -> bool:
+    """Whether every process of the group has exited, waited for up to `seconds` (PR #350 review rounds 1 and 2).
+
+    A kill is a signal, not an exit: the next candidate reads the card's free memory, so the workers have to be gone
+    before the call returns, not only signalled. A member that exited and was not reaped is read as gone.
+    """
+    if not hasattr(os, "killpg"):  # pragma: no cover
+        return True
+    end = time.monotonic() + seconds
+    while True:
+        live = _live_members(pgid)
+        if live is None:
+            try:
+                os.killpg(pgid, 0)
+            except ProcessLookupError:
+                return True
+            except PermissionError:
+                return False
+        elif live == 0:
+            return True
+        if time.monotonic() >= end:
+            return False
+        time.sleep(0.05)
+
+
+# The leader of a child's session: it starts the command, passes its exit code back, and ends its own group when
+# the parent process is gone, whatever ended the parent and whichever thread started the child (PR #350 review round
+# 8). It is the session's leader, so a signal sent to the parent's group, which no longer reaches the session, is
+# read through the parent's exit instead.
+SESSION_LEADER = """
+import os, signal, subprocess, sys
+parent = int(sys.argv[1])
+child = subprocess.Popen(sys.argv[2:])
+
+
+def end_the_rest():
+    # Every other member of this group is ended before the leader leaves, so what the command left is not kept
+    # alive by a parent that dies before it signals the group (PR #350 review round 10). A process is held by a
+    # pidfd before its group is read and is signalled through that pidfd, so a pid reused between the read and the
+    # signal names a process that is no longer the one the fd holds, and the signal does not reach it (PR #350 review
+    # round 11). A host without pidfds leaves this to the parent's group signal.
+    if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
+        return
+    me, group = os.getpid(), os.getpgrp()
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        entries = []
+    for entry in entries:
+        if not entry.isdigit() or int(entry) == me:
+            continue
+        try:
+            fd = os.pidfd_open(int(entry))
+        except OSError:
+            continue
+        try:
+            with open(f"/proc/{entry}/stat", encoding="utf-8", errors="replace") as handle:
+                stat = handle.read()
+            fields = stat[stat.rfind(")") + 2:].split()
+            if len(fields) >= 3 and fields[2] == str(group):
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+
+
+while True:
+    try:
+        # The command's exit is read as it happens, so the time the parent reads is the command's own (PR #350
+        # review round 10).
+        code = child.wait(timeout=0.2)
+    except subprocess.TimeoutExpired:
+        code = None
+    # The parent is read before the leader leaves: a parent that died as the command exited leaves no one else to
+    # end what the command left (PR #350 review round 9).
+    if os.getppid() != parent:
+        os.killpg(0, signal.SIGKILL)
+    if code is not None:
+        end_the_rest()
+        sys.exit(code if code >= 0 else 128 - code)
+"""
+
+
+def _wait_unreaped(proc: subprocess.Popen, timeout: float | None) -> bool:
+    """Wait for the leader to exit without reaping it, so its pid, which names the group, is not free for another
+    process while the group is signalled (PR #350 review round 8). False when the time ran out."""
+    deadline = None if timeout is None else time.monotonic() + timeout
+    while True:
+        try:
+            info = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+        except ChildProcessError:
+            return True
+        if info is not None:
+            return True
+        if deadline is not None and time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
+def run_child_command(cmd: list[str], *, timeout: float | None = None,
+                      env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    """Run a child in its own session, and end the session when the child is done or times out (issue #283).
+
+    `subprocess.run(timeout=)` kills the direct child only. A vLLM engine starts its core and its workers as the
+    child's own children, and those can outlive it while still holding memory, so a later candidate fails for a
+    reason the record would read as that candidate's shape. The command runs under a leader of a new session
+    (`SESSION_LEADER`), which ends the session if the parent dies. The time is read on the leader's exit, not on the
+    pipes closing, because a worker that inherited the pipes would keep them open (PR #350 review round 1). Once
+    the leader has exited or its time is up, the whole group is signalled while the leader is still unreaped, so
+    its pid cannot name another group, and waited for before the call returns. A timeout is raised as
+    `subprocess.run` raises it. A group with a live member after the wait raises `ProcessGroupNotEnded`, which no
+    trial runner catches, so the run stops instead of reading the next candidate on a card a worker still holds.
+    """
+    import threading
+
+    separate = hasattr(os, "killpg") and hasattr(os, "waitid")
+    launched = [sys.executable, "-c", SESSION_LEADER, str(os.getpid()), *cmd] if separate else list(cmd)
+    proc = subprocess.Popen(launched, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+                            start_new_session=separate)
+    out: list[str] = []
+    err: list[str] = []
+
+    def pump(stream, sink: list[str]) -> None:
+        try:
+            sink.append(stream.read())
+        except (OSError, ValueError):
+            pass
+
+    readers = [threading.Thread(target=pump, args=(proc.stdout, out), daemon=True),
+               threading.Thread(target=pump, args=(proc.stderr, err), daemon=True)]
+    for reader in readers:
+        reader.start()
+
+    timed_out = False
+    leader_exited = True
+    try:
+        if separate:
+            timed_out = not _wait_unreaped(proc, timeout)
+        else:  # pragma: no cover - a host without sessions ends the child alone
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+    finally:
+        # The leader has exited, or its time is up, or the call was interrupted: what is left of its session holds
+        # the card, so it is ended while the leader's pid still names the group (issue #283, PR #350 review rounds
+        # 1 and 8), then the leader is reaped within a bound (PR #350 review round 3) and the group waited for.
+        _kill_group(proc, separate)
+        if timed_out:
+            leader_exited = _wait_unreaped(proc, GROUP_EXIT_WAIT_S) if separate else True
+        # With `/proc` the unreaped leader is read as the zombie it is, so the group is checked before the leader is
+        # reaped. Without it a probe cannot tell the zombie leader from a live member, so the leader is reaped first
+        # and the group probed after (PR #350 review round 9).
+        read_by_proc = Path("/proc").is_dir()
+        group_ended = leader_exited and (_group_gone(proc.pid) if read_by_proc and separate else True)
+        if leader_exited:
+            try:
+                proc.wait(timeout=GROUP_EXIT_WAIT_S)
+            except subprocess.TimeoutExpired:
+                group_ended = False
+            if group_ended and separate and not read_by_proc:
+                group_ended = _group_gone(proc.pid)
+        for reader in readers:
+            reader.join(timeout=5)
+    if not group_ended:
+        # A worker still alive holds the card the next candidate would be read on, so the sequence stops here
+        # rather than read memory the trial did not put back (PR #350 review round 2). A timeout is named in the
+        # reason, so the stop does not hide it.
+        raise ProcessGroupNotEnded(
+            f"the child's process group {proc.pid} still had a live process {GROUP_EXIT_WAIT_S:.0f} s after it was "
+            "ended" + (f", after the child timed out at {timeout} s" if timed_out else "")
+            + ", so no later candidate is read on the card it holds")
+    if timed_out:
+        raise subprocess.TimeoutExpired(cmd, timeout, output="".join(out), stderr="".join(err))
+    result = subprocess.CompletedProcess(cmd, proc.returncode, "".join(out), "".join(err))
+    result.group_ended = group_ended
+    return result
+
+
 def _record_file() -> str:
     with tempfile.NamedTemporaryFile("w", suffix=".record.json", delete=False, encoding="utf-8") as handle:
         return handle.name
@@ -703,7 +936,7 @@ def run_trial_child(model: str, settings: dict[str, Any], prompts: list[str], bu
         record["memory_read_on"] = ("device 0 of the inherited mapping only: the candidate spans "
                                     f"{cards_spanned(settings)} cards, and the other cards' memory is not read")
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout, env=env)
+        proc = run_child_command(cmd, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
         record.update({"status": "failed", "reason": f"the child timed out after {timeout} s"})
         Path(prompts_file).unlink(missing_ok=True)
@@ -718,6 +951,9 @@ def run_trial_child(model: str, settings: dict[str, Any], prompts: list[str], bu
 
     answered = read_child_record(proc.stdout, record_file)
     Path(record_file).unlink(missing_ok=True)
+    if getattr(proc, "group_ended", None) is not None:
+        # Whether the processes the child left were seen to exit before the next reading (issue #283).
+        record["process_group_ended"] = proc.group_ended
     if answered is None:
         record.update({"status": "failed", "reason": f"the child answered no record (exit {proc.returncode})",
                        "stderr": (proc.stderr or "")[-400:]})
@@ -872,7 +1108,7 @@ def run_labels_child(model: str, settings: dict[str, Any], prompts: list[str],
               "mapping_resolved_for_the_child": card, "child_mapping": mapping_note,
               "labels_read_through": "a child process whose mapping was established before CUDA init"}
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout, env=env)
+        proc = run_child_command(cmd, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
         record.update({"status": "failed", "reason": f"the child timed out after {timeout} s"})
         Path(prompts_file).unlink(missing_ok=True)
@@ -887,6 +1123,9 @@ def run_labels_child(model: str, settings: dict[str, Any], prompts: list[str],
 
     answered = read_child_record(proc.stdout, record_file)
     Path(record_file).unlink(missing_ok=True)
+    if getattr(proc, "group_ended", None) is not None:
+        # Whether the processes the child left were seen to exit before the next reading (issue #283).
+        record["process_group_ended"] = proc.group_ended
     if answered is None:
         record.update({"status": "failed",
                        "reason": f"the child answered no record (exit {proc.returncode})",

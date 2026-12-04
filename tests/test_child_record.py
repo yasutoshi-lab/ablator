@@ -34,14 +34,14 @@ def _child(stdout: str, write_file: bool):
 def test_a_log_line_after_the_record_does_not_hide_it(monkeypatch):
     monkeypatch.setattr(backend, "card_free", lambda idx: 0)
     trailing = json.dumps(MEASURED) + "\nINFO 12-05 shutting down worker\n"
-    monkeypatch.setattr(backend.subprocess, "run", _child(trailing, write_file=False))
+    monkeypatch.setattr(backend, "run_child_command", _child(trailing, write_file=False))
     assert backend.run_trial_child("m", {}, ["p"], 8)["status"] == "measured"
     assert backend.run_labels_child("m", {}, ["p"])["status"] == "measured"
 
 
 def test_the_file_the_parent_named_is_read_first(monkeypatch):
     monkeypatch.setattr(backend, "card_free", lambda idx: 0)
-    monkeypatch.setattr(backend.subprocess, "run", _child("INFO only log lines\n", write_file=True))
+    monkeypatch.setattr(backend, "run_child_command", _child("INFO only log lines\n", write_file=True))
     record = backend.run_trial_child("m", {}, ["p"], 8)
     assert record["status"] == "measured" and record["tokens"] == 4
     path = record["command"][record["command"].index("--record-file") + 1]
