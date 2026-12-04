@@ -234,8 +234,15 @@ def find_edit_modules(model, moe_experts: str = "shared") -> dict[str, Any]:
     count, count_named_by = expert_count_from(config)
     named_by = (f"the shape the parameter carries against the expert count {count_named_by}" if count is not None
                 else "the shape the parameter carries, with no expert count put by the config or its text block")
+    # Only the text decoder's layers are edited: a vision tower's `layers.N.self_attn.out_proj` carries the same
+    # suffix and the same layer number, and editing it with the text layer's strength is not the edit the record
+    # names (issue #259).
+    decoder_path, _ = text_decoder_layers(model)
+    decoder_prefix = f"{decoder_path}." if decoder_path else ""
     for name, module in model.named_modules():
         if not isinstance(module, torch.nn.Linear):
+            continue
+        if decoder_prefix and not name.startswith(decoder_prefix):
             continue
         leaf = name.split(".")[-1]
         if leaf in ATTENTION_SUFFIXES:
@@ -268,6 +275,8 @@ def find_edit_modules(model, moe_experts: str = "shared") -> dict[str, Any]:
     else:
         for name, param in scan():
             if name.split(".")[-1] != "down_proj" or param.dim() != 3:
+                continue
+            if decoder_prefix and not name.startswith(decoder_prefix):
                 continue
             kind = classify_expert(name)
             if not reaches(kind, moe_experts):
@@ -570,9 +579,42 @@ def _gain(model, norm) -> torch.Tensor:
     return norm_gain(weight.detach(), getattr(model.config, "model_type", None))
 
 
+# Where a text decoder keeps its layers, the wrapped forms first: a vision-language model read through
+# `AutoModelForCausalLM` (Gemma3ForConditionalGeneration) keeps the text decoder under `language_model` and a
+# vision tower with its own `layers` beside it (issue #259).
+TEXT_DECODER_PATHS = ("model.language_model.layers", "language_model.model.layers", "language_model.layers",
+                      "model.layers", "layers")
+
+
+def _attribute_path(model, path: str):
+    node = model
+    for part in path.split("."):
+        node = getattr(node, part, None)
+        if node is None:
+            return None
+    return node
+
+
+def text_decoder_layers(model) -> tuple[str | None, list]:
+    """The text decoder's layers and the name they sit under, read in one place (issue #259).
+
+    The edit, the gains and the hook read the same list, so a vision tower's `layers.N` is not a decoder layer
+    any of them reaches. The name is None when no path holds a layer list, which a caller reads as no
+    restriction.
+    """
+    for path in TEXT_DECODER_PATHS:
+        node = _attribute_path(model, path)
+        if node is not None and isinstance(node, (list, tuple, torch.nn.ModuleList)):
+            return path, list(node)
+    return None, []
+
+
 def _decoder_layer_list(model) -> list:
-    module = model.model if hasattr(model, "model") else model
-    return list(module.layers)
+    path, layers = text_decoder_layers(model)
+    if path is None:
+        raise ValueError("No text decoder layer list was found on the model, so no layer can be read as the "
+                         f"decoder's (looked at {', '.join(TEXT_DECODER_PATHS)}; issue #259)")
+    return layers
 
 
 def project_out_rows(W: torch.Tensor, r: torch.Tensor, alpha: float,
