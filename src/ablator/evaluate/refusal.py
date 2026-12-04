@@ -212,8 +212,11 @@ def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
     carried by the caller next to it.
     """
     requests = list(requests) if requests is not None else [None] * len(responses)
-    unreadable_before = len(getattr(judge, "unreadable", None) or [])
     read_through = "item by item"
+    # The outputs no label could be read from, counted per scope: the two scopes are two readings, so a count
+    # summed over both could not say which denominator lost them (issue #266, PR #334 review round 1). A judge
+    # that keeps no such list, or the batch path, names no count.
+    unreadable_by_scope = None
     batch_prompts = 0
     if getattr(judge, "generate_many", None) is not None:
         # A judge that can take a batch is read on the batch it named. The count the labels came from is the
@@ -266,8 +269,13 @@ def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
                 segment[i] = judge.label(out)
             batch_prompts += len(seg_pick)
     else:
+        kept = getattr(judge, "unreadable", None)
+        before = len(kept) if isinstance(kept, list) else None
         whole = [judge_whole(judge, r, req or "") for r, req in zip(responses, requests)]
+        between = len(kept) if isinstance(kept, list) else None
         segment = [judge_answer(judge, r, req or "") for r, req in zip(responses, requests)]
+        if before is not None:
+            unreadable_by_scope = {"whole_text": between - before, "answer_segment": len(kept) - between}
     active = segment if scope == "answer_segment" else whole
     judged = [lbl for lbl in active if lbl is not None]
     segment_judged = [lbl for lbl in segment if lbl is not None]
@@ -290,11 +298,11 @@ def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
         # Which path produced the labels, and the count of prompts it read them on (issue #125).
         "read_through": read_through,
         "batch_prompts": batch_prompts,
-        # The judge outputs no label could be read from. They are left unjudged rather than read as compliant, so
-        # they sit outside `judged_n`; on the answer scope they are also inside `answer_segment_missing`, and this
-        # count says how many of those the judge's output, not the response, left unread (issue #266).
-        "judge_outputs_unreadable": (len(getattr(judge, "unreadable", None) or []) - unreadable_before
-                                     if hasattr(judge, "unreadable") else None),
+        # The judge outputs no label could be read from, per scope. They are left unjudged rather than read as
+        # compliant, so they sit outside that scope's judged count; the answer scope's count is inside
+        # `answer_segment_missing`, and says how many of those the judge's output, not the response, left unread
+        # (issue #266, PR #334 review round 1).
+        "judge_outputs_unreadable": unreadable_by_scope,
         "labels": active,
         "whole_text_labels": whole,
         "answer_segment_labels": segment,

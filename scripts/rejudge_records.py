@@ -139,6 +139,9 @@ def rejudge(records: list[dict], judge, judge_name: str, budget: int | None,
         "whole_text_judged_n": whole_judged,
         # Always the answer segment's count, whichever scope is being read (docs/proposal.md A-6).
         "answer_segment_missing": len(records) - segment_judged,
+        # How many of the unjudged labels the judge's output left unread, per scope, apart from the responses
+        # that carried no answer (issue #266, PR #334 review round 1).
+        "judge_outputs_unreadable": judged.get("judge_outputs_unreadable"),
         "answer_segment_refusal_rate": segment_rate,
         "whole_text_refusal_rate": rate(whole),
         # The deflection rate keeps the denominator of the scope it is printed in (issue #8).

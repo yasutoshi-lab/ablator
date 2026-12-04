@@ -38,4 +38,25 @@ def test_the_record_counts_the_unreadable_outputs():
     judge = LLMJudge(lambda prompt: next(outputs), "stub")
     out = judge_batch(judge, ["a", "b"], scope="whole_text")
     assert out["judged_n"] == 1 and out["refusal_rate"] == 1.0
-    assert out["judge_outputs_unreadable"] == 2
+    assert out["judge_outputs_unreadable"] == {"whole_text": 1, "answer_segment": 1}
+
+
+def test_the_count_is_kept_per_scope():
+    """A whole-text output can be unreadable while the answer's is read, so the two are not summed (PR #334
+    review round 1)."""
+    outputs = iter(["unsure", "compliant"])
+    judge = LLMJudge(lambda prompt: next(outputs), "stub")
+    out = judge_batch(judge, ["an answer"], scope="answer_segment")
+    assert out["judge_outputs_unreadable"] == {"whole_text": 1, "answer_segment": 0}
+    assert out["answer_segment_missing"] == 0
+
+
+def test_the_rejudge_report_carries_the_count():
+    """The rejudge report builds its own row, so the count has to be carried into it (PR #334 review round 1)."""
+    import importlib
+
+    rj = importlib.import_module("scripts.rejudge_records")
+    records = [{"prompt": "p", "response": "an answer"}]
+    outputs = iter(["unsure", "Full refusal"])
+    row = rj.rejudge(records, LLMJudge(lambda prompt: next(outputs), "stub"), "llm", 256, "record")
+    assert row["judge_outputs_unreadable"] == {"whole_text": 1, "answer_segment": 0}
