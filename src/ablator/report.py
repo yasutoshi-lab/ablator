@@ -1243,8 +1243,11 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                     continue
                 if sub_rate is None:
                     continue
+                # Only count fields are counts: a rate written as the integer 1 is not a denominator (issue #179,
+                # PR #224 review round 3). The same rule `decision_fields` reads.
                 counts = {k: v for k, v in sub.items()
-                          if isinstance(v, int) and not isinstance(v, bool) and v > 0}
+                          if isinstance(v, int) and not isinstance(v, bool) and v > 0
+                          and (k.endswith("_n") or k == "n")}
                 n = counts.get("judged_n") or next(iter(counts.values()), 0)
                 # A nested arm is the same kind of measurement as a flat section, so the seed side is read
                 # against it the same way: the card names the side that decided the floor and the runs the pool

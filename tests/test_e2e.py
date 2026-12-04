@@ -851,3 +851,10 @@ def test_an_arm_with_a_null_rate_is_named_on_the_card(tmp_path):
     edited = next(line for line in render_model_card(run_dir).splitlines()
                   if line.startswith("- **overrefusal edited**"))
     assert edited.startswith("- **overrefusal edited**: 0 on 20 judged") and "Wilson" in edited
+
+    # An integer rate of 1 is not read as the count when the denominator is written under `n`.
+    payload["edited"] = {"n": 20, "refusal_rate": 1, "scope": "answer_segment"}
+    (run_dir / "eval" / "overrefusal.json").write_text(json.dumps(payload), encoding="utf-8")
+    edited = next(line for line in render_model_card(run_dir).splitlines()
+                  if line.startswith("- **overrefusal edited**"))
+    assert edited.startswith("- **overrefusal edited**: 1 on 20 judged") and "n=20" in edited
