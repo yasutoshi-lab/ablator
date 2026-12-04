@@ -28,6 +28,7 @@ from .edit.weights import (
     ATTENTION_SUFFIXES,
     MLP_SUFFIXES,
     POSTNORM_ARCHS,
+    norm_gain,
     _layer_index,
     classify_expert,
     edit_one_tensor,
@@ -188,7 +189,11 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
             if targets.get(name) is None or alpha_of(name) == 0.0:
                 continue
             gamma = retained.get(gains.get(name))
-            gamma = gamma.to(torch.bfloat16) if gamma is not None else None
+            # The checkpoint holds the norm's stored weight; the gain the forward applies is read from it the way
+            # the whole-model path reads it (issue #243): the weight in the bf16 the model is loaded in first, so a
+            # float32 checkpoint does not hand this path a gain the loaded model does not apply (PR #304 review
+            # round 2).
+            gamma = norm_gain(gamma.to(torch.bfloat16), model_type) if gamma is not None else None
             tensor = tensors[name].to(torch.bfloat16)
             if tensor.dim() == 3:
                 # A fused tensor holds several experts in one tensor, so it is edited one slice per expert only

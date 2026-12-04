@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import torch
 
+from .edit.weights import safe_gain
 from .provenance import real_device
 
 # The two sides the engine names for a hook. A value outside these is not an operation the record can read, so
@@ -180,13 +181,13 @@ class AblationHook:
                 y_eff = g_local * y if g_local is not None else y
                 delta = project_out(y_eff)
                 if g_local is not None:
-                    delta = delta / g_local.clamp_min(1e-12)
+                    delta = delta / safe_gain(g_local)
                 return (y - delta if self.operation == "removal" else y + delta).to(output[0].dtype), *output[1:]
             y = output.float()
             y_eff = g_local * y if g_local is not None else y
             delta = project_out(y_eff)
             if g_local is not None:
-                delta = delta / g_local.clamp_min(1e-12)
+                delta = delta / safe_gain(g_local)
             return (y - delta if self.operation == "removal" else y + delta).to(output.dtype)
 
         return hook

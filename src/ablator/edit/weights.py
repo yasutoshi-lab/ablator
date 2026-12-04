@@ -28,6 +28,14 @@ ATTENTION_SUFFIXES = ("o_proj", "out_proj")
 MLP_SUFFIXES = ("down_proj",)
 # Post-norm model families: arch -> layernorm attribute holding the update's gamma.
 POSTNORM_ARCHS = {"gemma2", "gemma3", "gemma3_text", "olmo2", "olmo"}
+# Families whose RMSNorm multiplies by `1 + weight`: the stored weight is an offset from one, so the gain the
+# forward applies is not the tensor the checkpoint holds (transformers `Gemma2RMSNorm`, `Gemma3RMSNorm`; issue #243).
+UNIT_OFFSET_NORM_ARCHS = {"gemma", "gemma2", "gemma3", "gemma3_text"}
+# The smallest gain magnitude a division by the gain reads. The sign is kept: a negative gain flips the update, and
+# flooring it at a positive number would divide that entry by the floor instead (issue #243).
+GAIN_FLOOR = 1e-12
+# The columns a gain-corrected edit widens at a time (PR #304 review round 4).
+GAIN_BLOCK = 4096
 
 
 EXPERT_SCOPES = ("none", "shared", "all")
@@ -456,6 +464,40 @@ def resolve_gammas(model, modules: dict[str, list[str]]) -> dict[str, dict[int, 
     return out
 
 
+def norm_gain(weight: torch.Tensor, model_type: str | None) -> torch.Tensor:
+    """The gain an RMSNorm applies in the forward, read from its stored weight (issue #243).
+
+    Gemma's norms compute `x * (1 + weight)`, so the stored weight is an offset and the gain is one more than it.
+    The sum is taken and kept in float32, the precision the norm computes it in: a bf16 offset of 2^-8 is a gain of
+    1 + 2^-8 in the forward, which bf16 would round back to 1 (PR #304 review round 1). Other families apply the
+    weight itself.
+    """
+    if (model_type or "").lower() in UNIT_OFFSET_NORM_ARCHS:
+        return 1.0 + weight.to(torch.float32)
+    return weight
+
+
+def gain_projection(rows32: torch.Tensor, gain32: torch.Tensor, W: torch.Tensor, block: int = GAIN_BLOCK) -> torch.Tensor:
+    """`(D r_j)^T W` for every row, read in float32 with the gain the edit applied (PR #304 review round 3).
+
+    A bf16 weight would round a Gemma gain of 1 + 2^-8 to 1 if the product were read in the weight's dtype, so the
+    measured projection would not be the one the edit took out. The weight is widened one block of columns at a
+    time, so the measurement holds a float32 copy of a block rather than of the whole weight.
+    """
+    left = gain32.unsqueeze(0) * rows32
+    out = torch.empty(left.shape[0], W.shape[1], dtype=torch.float32, device=W.device)
+    for start in range(0, W.shape[1], block):
+        out[:, start:start + block] = left @ W[:, start:start + block].to(torch.float32)
+    return out
+
+
+def safe_gain(gain: torch.Tensor) -> torch.Tensor:
+    """The gain as a divisor: entries closer to zero than `GAIN_FLOOR` are moved to the floor on their own side, so
+    a negative entry stays negative instead of being divided by a positive floor (issue #243)."""
+    sign = torch.where(gain < 0, -torch.ones_like(gain), torch.ones_like(gain))
+    return torch.where(gain.abs() < GAIN_FLOOR, sign * GAIN_FLOOR, gain)
+
+
 def _gain(model, norm) -> torch.Tensor:
     """A norm's gain with data: an offloaded norm keeps a meta placeholder, and the value is in the offload hook's
     weights map (issue #186, PR #236 review round 1). A gain that cannot be read is an error, not a meta tensor
@@ -471,7 +513,7 @@ def _gain(model, norm) -> torch.Tensor:
     if weight is None or weight.device.type == "meta":
         raise ValueError(f"The post-norm gain of {names.get(id(norm), 'a norm')} is on the meta device and the "
                          "offload hook does not hold it, so the gain the edit applies cannot be read")
-    return weight.detach()
+    return norm_gain(weight.detach(), getattr(model.config, "model_type", None))
 
 
 def _decoder_layer_list(model) -> list:
@@ -487,17 +529,27 @@ def project_out_rows(W: torch.Tensor, r: torch.Tensor, alpha: float,
     r is a (hidden,) unit vector (rank-1) or an (rank, hidden) stack of
     orthonormal unit vectors (subspace projection, sum of outer products).
     """
-    if r.dim() == 1:
-        if gamma is None:
-            return W - alpha * torch.outer(r, r @ W)
-        DgW = gamma.unsqueeze(-1) * W          # D W  (gamma is over output dims = rows of W)
-        projected = DgW - alpha * torch.outer(r, r @ DgW)
-        return projected / gamma.unsqueeze(-1).clamp_min(1e-12)
     if gamma is None:
+        if r.dim() == 1:
+            return W - alpha * torch.outer(r, r @ W)
         return W - alpha * (r.T @ (r @ W))
-    DgW = gamma.unsqueeze(-1) * W
-    projected = DgW - alpha * (r.T @ (r @ DgW))
-    return projected / gamma.unsqueeze(-1).clamp_min(1e-12)
+    # The gain is read at the wider of its own precision and the weight's, so a float32 gain is not rounded to the
+    # weight's dtype before it multiplies; the result is handed back in the weight's dtype (PR #304 review round 1).
+    # The rows act on the output side only, so the columns are independent: the weight is widened one block of
+    # columns at a time, and an edit holds a widened block rather than a widened copy of the whole weight (PR #304
+    # review round 4).
+    dtype = torch.promote_types(W.dtype, gamma.dtype)
+    rc, gc = r.to(dtype), gamma.to(dtype)
+    divisor = safe_gain(gc).unsqueeze(-1)
+    out = torch.empty_like(W)
+    for start in range(0, W.shape[1], GAIN_BLOCK):
+        DgW = gc.unsqueeze(-1) * W[:, start:start + GAIN_BLOCK].to(dtype)   # D W (gamma is over the rows of W)
+        if rc.dim() == 1:
+            projected = DgW - alpha * torch.outer(rc, rc @ DgW)
+        else:
+            projected = DgW - alpha * (rc.T @ (rc @ DgW))
+        out[:, start:start + GAIN_BLOCK] = (projected / divisor).to(W.dtype)
+    return out
 
 
 def edit_one_tensor(W: torch.Tensor, r: torch.Tensor, alpha: float, gamma: torch.Tensor | None,
@@ -611,13 +663,15 @@ def apply_edit(
             fused_read[name] = {"applied": False, "axis": axis, "experts": int(param.shape[axis]),
                                 "reason": "the alphas do not reach the layer the parameter sits on"}
             continue
-        gamma = (gammas.get("mlp", {}) or {}).get(layer)
-        gamma = gamma.to(device=param.device, dtype=param.dtype) if gamma is not None else None
+        gain = (gammas.get("mlp", {}) or {}).get(layer)
+        # The edit reads the gain at its own precision; the measured projection below reads it in the weight's
+        # dtype, as before (PR #304 review round 1).
+        gain = gain.to(device=param.device) if gain is not None else None
         r32 = rows.to(device=param.device, dtype=torch.float32)
         r_cast = rows.to(device=param.device, dtype=param.dtype)
         r_one = r.to(device=param.device, dtype=param.dtype)
-        gain32 = gamma.to(torch.float32) if gamma is not None else None
-        left_all = r32 / gain32.clamp_min(1e-12) if gain32 is not None else r32
+        gain32 = gain.to(torch.float32) if gain is not None else None
+        left_all = r32 / safe_gain(gain32) if gain32 is not None else r32
         moved = torch.moveaxis(param, axis, 0)
         energy = [0.0] * rows.shape[0]
         fro_before = float(moved.detach().norm().item())
@@ -626,13 +680,16 @@ def apply_edit(
                 W_orig = moved[i].detach().clone()
                 # The same arithmetic the module path and the shard path run on one tensor, so a fused slice is
                 # not edited by a different reading than the dense path (issue #151, #132).
-                W_new, W_base, _, factor = edit_one_tensor(W_orig, r_one, alpha, gamma, norm_mode)
+                W_new, W_base, _, factor = edit_one_tensor(W_orig, r_one, alpha, gain, norm_mode)
                 moved[i].copy_(W_new.to(param.dtype))
                 # A row's contribution is read as the product of two squared vector norms, the same way the
                 # module path reads it. `left_j` and `proj[j]` here are rows of the matrix, not scalars: the
                 # slice is a matrix, so squaring the elementwise product would sum a different object and
                 # raise when the row is a vector (issue #132, PR #167 review round 1).
-                proj_all = (gamma * r_cast) @ W_base if gamma is not None else r_cast @ W_base
+                # The rows the edit projected on, rounded to the weight's dtype as the edit rounds them (PR #304
+                # review round 4).
+                proj_all = (gain_projection(r_cast.to(torch.float32), gain32, W_base) if gain32 is not None
+                            else r_cast @ W_base)
                 factor32 = factor.to(torch.float32).reshape(-1) if factor is not None else None
                 left_i = left_all * factor32 if factor32 is not None else left_all
                 taken = (left_i ** 2).sum(dim=1) * (proj_all.to(torch.float32) ** 2).sum(dim=1)
@@ -643,7 +700,7 @@ def apply_edit(
             stats["by_row"]["mlp"][j] += energy[j]
         fused_read[name] = {
             "applied": True, "axis": axis, "experts": int(moved.shape[0]),
-            "alpha": float(alpha), "gamma_corrected": gamma is not None,
+            "alpha": float(alpha), "gamma_corrected": gain is not None,
             "fro_before": round(fro_before, 6), "fro_after": round(float(param.norm().item()), 6),
             "removed_energy_by_row": [round(v, 6) for v in energy],
             "energy_read_on": "the mlp kind the row list reports. A fused parameter is not a module, so the "
@@ -655,7 +712,7 @@ def apply_edit(
             "gain_read_on": ("the sublayer gain, read on the sum the router weights scale. A routed expert whose "
                              "contribution is scaled by its routing weight is not the same reading as a dense "
                              "MLP, so the record names the gain as applied to the sublayer output, not to this "
-                             "expert alone" if gamma is not None else "no gain: the architecture is pre-norm"),
+                             "expert alone" if gain is not None else "no gain: the architecture is pre-norm"),
         }
 
     for kind, names, alphas in (
@@ -670,12 +727,14 @@ def apply_edit(
             if W is None or W.device.type == "meta":
                 continue
             r_device = r.to(device=W.device, dtype=W.dtype)
-            gamma = (gammas.get(kind, {}) or {}).get(_layer_index(name))
-            gamma = gamma.to(device=W.device, dtype=W.dtype) if gamma is not None else None
+            gain = (gammas.get(kind, {}) or {}).get(_layer_index(name))
+            # The edit reads the gain at its own precision; the measured projection below reads it in the weight's
+            # dtype, as before (PR #304 review round 1).
+            gain = gain.to(device=W.device) if gain is not None else None
             W_orig = W.detach().clone()
             # The same arithmetic the shard path runs, so the two paths cannot write different numbers for the
             # same tensor (issue #151, PR #161 rule).
-            W_new, W_base, row_norms, factor = edit_one_tensor(W_orig, r_device, alpha, gamma, norm_mode)
+            W_new, W_base, row_norms, factor = edit_one_tensor(W_orig, r_device, alpha, gain, norm_mode)
             with torch.no_grad():
                 W.copy_(W_new.to(W.dtype))
             # The projection is measured on the base the edit actually used, in that weight's own dtype and
@@ -686,7 +745,7 @@ def apply_edit(
             # matmul, which torch rejects.
             r32 = rows.to(device=W.device, dtype=torch.float32)
             r_cast = rows.to(device=W.device, dtype=W.dtype)
-            gain32 = gamma.to(torch.float32) if gamma is not None else None
+            gain32 = gain.to(torch.float32) if gain is not None else None
             factor32 = factor.to(torch.float32).reshape(-1) if factor is not None else None
             # `project_out_rows` clamps the gain only where it divides, so the left factor uses the clamped
             # gain and the projection uses the gain as the edit applies it. The rows are batched: one
@@ -694,10 +753,13 @@ def apply_edit(
             # row out of the device synchronizes it for every row of every module on every trial — hundreds
             # of serial synchronizations across a rank search, including runs that never asked for a
             # stability record.
-            left_all = r32 / gain32.clamp_min(1e-12) if gain32 is not None else r32
+            left_all = r32 / safe_gain(gain32) if gain32 is not None else r32
             if factor32 is not None:
                 left_all = factor32 * left_all
-            proj_all = (gamma * r_cast) @ W_base if gamma is not None else r_cast @ W_base
+            # The rows the edit projected on, rounded to the weight's dtype as the edit rounds them (PR #304 review
+            # round 4).
+            proj_all = (gain_projection(r_cast.to(torch.float32), gain32, W_base) if gain32 is not None
+                        else r_cast @ W_base)
             # The products are read in the weight's dtype, but the reductions run in float32: squaring and
             # summing in float16 underflows small entries and overflows a large sum, so a row can read as
             # zero or infinite, and an infinite value turns into a NaN once the trial normalizes the shares
@@ -722,7 +784,7 @@ def apply_edit(
                 unattributed = 0.0
             stats[kind][name] = {
                 "alpha": float(alpha),
-                "gamma_corrected": gamma is not None,
+                "gamma_corrected": gain is not None,
                 "fro_before": float(W_orig.norm().item()),
                 "fro_after": float(W_new.norm().item()),
                 "removed_energy_by_row": [round(v, 6) for v in values],
