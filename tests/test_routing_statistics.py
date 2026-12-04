@@ -546,3 +546,38 @@ def test_the_growth_is_named_after_a_later_batch_selects_a_lower_expert():
                                                 "not the expert count the model has")
     block = counters.table()["layers"][LAYER]
     assert block["counts"] == [1, 1, 0, 1]
+
+
+class TemplatedTokenizer(FakeTokenizer):
+    """A tokenizer with a chat template: the rendered text is what the edited model receives (issue #273)."""
+    chat_template = "named by the test"
+
+    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True):
+        return f"<user>{messages[0]['content']}</user><assistant>" if add_generation_prompt else \
+            f"<user>{messages[0]['content']}</user>"
+
+    def __call__(self, texts, return_tensors="pt", padding=True, padding_side="left", add_special_tokens=True):
+        return super().__call__(texts, return_tensors=return_tensors, padding=padding, padding_side=padding_side)
+
+
+def test_the_routers_are_read_on_the_rendered_prompt(tmp_path, monkeypatch):
+    """The count reads the positions of the text the chat template rendered, not of the raw prompt (issue #273)."""
+    from ablator import cli
+    from ablator import manifest as manifest_mod
+
+    run_dir = tmp_path / "run"
+    manifest_mod.init_manifest(run_dir, model="test/fixture-base", config="routing", seed=0)
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", lambda *a, **k: (FakeModel(1), TemplatedTokenizer()))
+    prompt = "a prompt the router read"
+
+    class OneSet:
+        name = "pool_en"
+        prompts: ClassVar[list[str]] = [prompt]
+
+    monkeypatch.setattr(cli, "load_prompt_set", lambda data_root, kind, name: OneSet())
+    assert cli.main(["routing", "--run-dir", str(run_dir), "--model", "test/fixture-base",
+                     "--out", str(tmp_path / "routing"), "--batch-size", "1", "--top-k", "1"]) == 0
+    event = manifest_mod.load(run_dir)["events"][-1]["details"]
+    rendered = TemplatedTokenizer().apply_chat_template([{"role": "user", "content": prompt}])
+    assert event["table"]["harmful"]["layers"][LAYER]["tokens_read"] == len(rendered)
+    assert event["sides_read"]["harmful"]["rendered_through"].startswith("the chat template")

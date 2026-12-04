@@ -93,7 +93,7 @@ from .extract.probe import (
     position_definition,
     read_record,
 )
-from .extract.residuals import collect_hidden_states, tokenize_rendered
+from .extract.residuals import _build_inputs, collect_hidden_states, tokenize_rendered
 from .provenance import (
     cap_record,
     judge_identity,
@@ -434,12 +434,17 @@ def cmd_routing(args: argparse.Namespace) -> int:
             continue
         for start in range(0, len(prompt_set.prompts), size):
             texts = prompt_set.prompts[start:start + size]
-            inputs = tokenizer(texts, return_tensors="pt", padding=True, padding_side="left").to(device)
+            # The routers are read on the text the edited model receives: the chat template the extraction, the
+            # probe and the generation render, tokenized the way they tokenize it (issue #273).
+            inputs = _build_inputs(tokenizer, texts, device)
             counters[side].pending_mask = inputs["attention_mask"]
             with torch.no_grad():
                 model(**inputs)
         sides_read[side] = {"set": sets[side], "prompts": len(prompt_set.prompts),
-                            "read_as": "the hook counted the selection the router put on these prompts"}
+                            "read_as": "the hook counted the selection the router put on these prompts",
+                            "rendered_through": ("the chat template, as the extraction and the generation render "
+                                                 "it" if getattr(tokenizer, "chat_template", None)
+                                                 else "the raw prompt: the tokenizer has no chat template")}
 
     for handle in handles:
         handle.remove()
