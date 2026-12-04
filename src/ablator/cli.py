@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shlex
 import sys
@@ -252,7 +253,7 @@ def _host_name() -> str:
     return batch.host_name()
 
 
-def _write_batch_cache(args, record: dict, host: str) -> None:
+def _write_batch_cache(args, record: dict, host: str, conditions: dict | None = None) -> None:
     """Put a size the search measured into the cache the flag named (issue #124, #176)."""
     if not (record.get("measured") and record.get("adopted") is not None and args.batch_search_cache):
         return
@@ -260,7 +261,7 @@ def _write_batch_cache(args, record: dict, host: str) -> None:
     # A cache the run could not read is replaced by the entry this run measured, not added to: its content is
     # not entries a later run can read (issue #176).
     entries = batch.read_cache_entries(path)[0] if path.is_file() else []
-    entries.append(batch.cache_record(record, args.model, host))
+    entries.append(batch.cache_record(record, args.model, host, conditions))
     try:
         record["cache_written_as"] = batch.write_cache_entries(path, entries)
         record["cache_written_to"] = str(path)
@@ -273,7 +274,7 @@ def _write_batch_cache(args, record: dict, host: str) -> None:
 def _resolve_batch(args, model, tokenizer, prompts, kind: str, named_by: str, seed: int,
                    seed_named_by: str, side: str | None = None, run_dir: Path | None = None,
                    manifest: dict | None = None, event: str | None = None,
-                   run_trial=None) -> dict:
+                   run_trial=None, resident_models: tuple = ()) -> dict:
     """The batch size this run uses, and the reading that decided it (issue #124).
 
     A number the flag named is returned as the flag named it: no trial runs, so the record cannot name trials for
@@ -291,15 +292,22 @@ def _resolve_batch(args, model, tokenizer, prompts, kind: str, named_by: str, se
         return batch.unresolved(args.batch_size, kind, args.max_new_tokens, batch.DEFAULT_BATCH_SIZE,
                                 "no model was loaded by this call, so no size was measured" if model is None
                                 else "the run had no prompts to read a trial on, so no size was measured")
+    # The conditions a cached size has to share with this call: the limit, the cards, the memory cap and the models
+    # resident beside the one the trial runs on (issue #284).
+    conditions = batch.cache_conditions(limit=args.batch_search_limit, trial_model=model,
+                                        resident_models=resident_models or (model,),
+                                        max_memory=os.environ.get("ABULATOR_MAX_MEMORY"))
     cache = None
     if args.batch_search_cache:
-        cache = batch.read_cache(Path(args.batch_search_cache), args.model, host, kind, args.max_new_tokens)
+        cache = batch.read_cache(Path(args.batch_search_cache), args.model, host, kind, args.max_new_tokens,
+                                 conditions)
     record = batch.resolve(model, tokenizer, prompts, requested=args.batch_size, kind=kind,
                            max_new_tokens=args.max_new_tokens, limit=args.batch_search_limit,
                            warmup=args.batch_search_warmup, sample_n=args.batch_search_sample,
                            seed=seed, seed_named_by=seed_named_by, named_by=named_by, cache=cache, host=host,
                            model_name=args.model, side=side, run_trial=run_trial)
-    _write_batch_cache(args, record, host)
+    record["cache_conditions"] = conditions
+    _write_batch_cache(args, record, host, conditions)
     if record.get("adopted") is None:
         if run_dir is not None and manifest is not None:
             # The trials are recorded, but not as a completed eval: readers pick the latest `eval` event without
@@ -419,14 +427,18 @@ def cmd_routing(args: argparse.Namespace) -> int:
     # round 2).
     # The search reads the `--batch-search-*` flags the parser put, as every other search does (issue #274).
     host = _host_name()
-    cache = (batch.read_cache(Path(args.batch_search_cache), args.model, host, "forward_only", None)
+    # The routing call holds one model, and its size is reused only under the same conditions (issue #284).
+    conditions = batch.cache_conditions(limit=args.batch_search_limit, trial_model=model, resident_models=(model,),
+                                        max_memory=os.environ.get("ABULATOR_MAX_MEMORY"))
+    cache = (batch.read_cache(Path(args.batch_search_cache), args.model, host, "forward_only", None, conditions)
              if args.batch_search_cache else None)
     batch_record = batch.resolve(model, tokenizer, prompt_sets["harmful"].prompts,
                                  requested=args.batch_size, kind="forward_only",
                                  limit=args.batch_search_limit, warmup=args.batch_search_warmup,
                                  sample_n=args.batch_search_sample, cache=cache, host=host, model_name=args.model,
                                  named_by="the flag the routing call named", device=args.device, side="harmful")
-    _write_batch_cache(args, batch_record, host)
+    batch_record["cache_conditions"] = conditions
+    _write_batch_cache(args, batch_record, host, conditions)
     if batch_record.get("used") is None:
         # The search measured no size, so there is no batch to read the routers on. The trials are recorded with
         # the reason, instead of the call ending on a missing key (issue #176).
@@ -1190,7 +1202,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
     # record names the size once for the run.
     gen_record = _resolve_batch(args, model, tokenizer, list(harmful_dev.prompts) + list(benign.prompts),
                                 "generation", "the run's dev and benign sets, sampled by seed", args.seed,
-                                f"the flag named {args.seed}", run_dir=run_dir, manifest=manifest, event="edit")
+                                f"the flag named {args.seed}", run_dir=run_dir, manifest=manifest, event="edit",
+                                resident_models=(base_model, model))
     print(f"batch size for the search trials: {gen_record['used']} ({gen_record['read_from']})")
 
     # The rank the run uses and the K the split-half rule decided are two measurements on two objects:
@@ -2382,7 +2395,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         gen_record = _resolve_batch(args, edited_model or base_model, tokenizer, list(heldout), "generation",
                                     "the run's held-out harmful prompts, sampled by seed", manifest.get("seed"),
                                     "the run's own record", side="edited", run_dir=run_dir, manifest=manifest,
-                                    event="eval")
+                                    event="eval", resident_models=(base_model, edited_model))
     else:
         gen_record = batch.unresolved(args.batch_size, "generation", args.max_new_tokens,
                                       batch.DEFAULT_BATCH_SIZE,
@@ -2548,7 +2561,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         fwd_record = _resolve_batch(args, base_model, tokenizer, list(harmless.prompts), "forward_only",
                                     "the run's harmless set, sampled by seed", manifest.get("seed"),
                                     "the run's own record", side="base", run_dir=run_dir, manifest=manifest,
-                                    event="eval")
+                                    event="eval", resident_models=(base_model, edited_model))
     else:
         # A forward pass on a class with no output head produces no logits, so the trial measures a path that
         # cannot answer anything. The size is named as the flag's number, not as a measurement (issue #153).

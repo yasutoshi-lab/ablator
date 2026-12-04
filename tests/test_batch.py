@@ -602,7 +602,8 @@ def test_every_search_path_names_the_size_it_uses():
     import pytest
 
     cache = {"adopted": 4, "kind": "generation", "max_new_tokens": 8, "read_from": "an earlier run"}
-    reused = batch.search(lambda size: {}, kind="generation", max_new_tokens=8, requested="auto", limit=2,
+    # The limit holds the cached size, since a size above it is not reused (issue #284).
+    reused = batch.search(lambda size: {}, kind="generation", max_new_tokens=8, requested="auto", limit=8,
                           sample=["a"], seed=0, named_by="the test", cache=cache)
     assert reused["used"] == 4 and batch.used_size(reused) == 4
 
