@@ -165,9 +165,9 @@ def test_an_ignored_sigterm_stays_ignored(monkeypatch):
         signal.signal(signal.SIGTERM, previous)
 
 
-def test_from_a_worker_thread_the_child_stays_in_the_parents_group_and_a_timeout_ends_its_tree(tmp_path):
-    """No SIGTERM handler can be installed off the main thread, so the child is not put in a session a signal to
-    the parent's group would miss; a timeout still ends the grandchild (PR #350 review round 5)."""
+def test_from_a_worker_thread_a_timeout_ends_the_childs_session(tmp_path):
+    """Off the main thread the child is still the leader of its own session, so its group is ended whole (PR #350
+    review rounds 5 and 7)."""
     import threading
 
     pid_file = tmp_path / "pid"
@@ -181,20 +181,13 @@ def test_from_a_worker_thread_the_child_stays_in_the_parents_group_and_a_timeout
 
     worker = threading.Thread(target=run)
     worker.start()
-    end = time.monotonic() + 20
-    while not (pid_file.exists() and pid_file.read_text()) and time.monotonic() < end:
-        time.sleep(0.05)
-    grandchild = int(pid_file.read_text())
-    if Path(f"/proc/{grandchild}/stat").exists():
-        stat = Path(f"/proc/{grandchild}/stat").read_text()
-        assert int(stat[stat.rfind(")") + 2:].split()[2]) == os.getpgrp()
     worker.join(timeout=60)
-    assert "timeout" in outcome and _wait_gone(grandchild)
+    assert "timeout" in outcome and _wait_gone(int(pid_file.read_text()))
 
 
 def test_from_a_worker_thread_a_worker_the_child_left_is_ended_after_it_exits(tmp_path):
-    """The workers are tracked while the child lives, so one reparented after the child's exit is still ended (PR
-    #350 review round 6)."""
+    """The child's session is ended whole, so a worker reparented after the child's exit is still ended, without
+    naming it by a pid that could have been reused (PR #350 review rounds 6 and 7)."""
     import threading
 
     pid_file = tmp_path / "pid"
