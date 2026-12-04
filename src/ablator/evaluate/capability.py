@@ -1757,17 +1757,24 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
             entry["method"] = "harness_stderr"
             entry["stderr_key"] = {"before": key_b, "after": key_a}
             entry["stderr"] = {"before": se_b, "after": se_a}
-            if se_b is not None and se_a is not None:
-                half = 1.96 * math.sqrt(se_b ** 2 + se_a ** 2) * 100
-                entry["ci_95_pp"] = [round(entry["delta_pp"] - half, 4), round(entry["delta_pp"] + half, 4)]
-                # The two arms are scored on the same items, and the harness's stderr does not carry the pairing,
-                # so the two are combined as if independent. A positive correlation between the arms makes this
-                # wider than the paired interval, not narrower.
-                entry["ci_read_as"] = ("delta ± 1.96·sqrt(se_before² + se_after²), the arms combined as "
-                                       "independent: the pairing the per-item logs would carry is not read")
-            else:
+            if se_b is None or se_a is None:
                 entry["ci_95_pp"] = None
                 entry["ci_read_as"] = "an arm names no stderr on the key its score was read on"
+            elif se_b <= 0.0 or se_a <= 0.0:
+                # A stderr of zero is what the harness puts for a score at the boundary (all right or all wrong),
+                # not a measurement with no sampling error, so it decides nothing (PR #332 review round 1).
+                entry["ci_95_pp"] = None
+                entry["ci_read_as"] = ("an arm's stderr is zero, the value a boundary score carries, so no interval "
+                                       "is read from it")
+            else:
+                # The arms are scored on the same items, and the harness's stderr does not carry their covariance.
+                # `sd(a - b) <= se_before + se_after` holds for any correlation, so the interval is that bound,
+                # not the independent sum, which a negative correlation would make too narrow (PR #332 review
+                # round 1).
+                half = 1.96 * (se_b + se_a) * 100
+                entry["ci_95_pp"] = [round(entry["delta_pp"] - half, 4), round(entry["delta_pp"] + half, 4)]
+                entry["ci_read_as"] = ("delta ± 1.96·(se_before + se_after): the bound that holds for any "
+                                       "covariance between the arms, which the harness's stderr does not carry")
             entry["decidable"] = bool(entry["ci_95_pp"] and
                                       (entry["ci_95_pp"][0] > 0 or entry["ci_95_pp"][1] < 0))
         unusable_b = unusable_names(item_entries(base_dir, task, field, no_timestamp)) if base_dir else {}

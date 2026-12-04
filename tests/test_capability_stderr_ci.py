@@ -18,7 +18,7 @@ def test_a_large_drop_is_decidable_on_the_harness_stderr():
     entry = compare(_scores(0.80, 0.01), _scores(0.20, 0.02))["deltas"]["gsm8k"]
     assert entry["method"] == "harness_stderr"
     assert math.isclose(entry["delta_pp"], -60.0)
-    half = 1.96 * math.sqrt(0.01 ** 2 + 0.02 ** 2) * 100
+    half = 1.96 * (0.01 + 0.02) * 100
     assert entry["ci_95_pp"] == [round(-60.0 - half, 4), round(-60.0 + half, 4)]
     assert entry["decidable"] is True
     # The score is read on flexible-extract, so the stderr is that filter's, not strict-match's.
@@ -36,3 +36,18 @@ def test_an_arm_with_no_stderr_on_the_key_gives_no_interval():
                                   "exact_match_stderr,flexible-extract": "N/A"}}}
     entry = compare(_scores(0.80, 0.01), after)["deltas"]["gsm8k"]
     assert entry["ci_95_pp"] is None and entry["decidable"] is False
+
+
+def test_a_zero_stderr_decides_nothing():
+    """A boundary score carries a stderr of zero, which is not a measurement with no sampling error (PR #332
+    review round 1)."""
+    entry = compare(_scores(0.0, 0.0), _scores(1.0, 0.0))["deltas"]["gsm8k"]
+    assert entry["ci_95_pp"] is None and entry["decidable"] is False
+
+
+def test_the_bound_holds_for_a_negative_correlation():
+    """Complementary answers on the same items widen the paired spread past the independent sum; the bound
+    `se_before + se_after` still covers it (PR #332 review round 1)."""
+    entry = compare(_scores(0.50, 0.05), _scores(0.55, 0.05))["deltas"]["gsm8k"]
+    assert entry["ci_95_pp"][0] < 0 < entry["ci_95_pp"][1]
+    assert entry["decidable"] is False

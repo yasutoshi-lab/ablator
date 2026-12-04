@@ -97,7 +97,7 @@ def test_capability_delta_carries_its_interval(tmp_path):
     assert d2["method"] == "harness_stderr"
     # The interval is centred on the difference (0 here) and reads both arms' stderr on the score's filter, in
     # the key form lm-eval writes (`<metric>_stderr,<filter>`; issue #264).
-    half = round(1.96 * (2 * 0.268 ** 2) ** 0.5 * 100, 4)
+    half = round(1.96 * (0.268 + 0.268) * 100, 4)
     assert d2["ci_95_pp"] == [-half, half]
 
     # The config can name a different rule, and the report prints the rule it used.
