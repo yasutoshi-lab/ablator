@@ -1588,7 +1588,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "norm_rule": NORM_RULE if args.norm_mode != "none" else None,
         # The rule the biases were read under, named only when the scope reaches a bias, so a run on a model with
         # none is pooled as before (issue #262, PR #330 review round 1).
-        "bias_rule": BIAS_RULE if biases_in_reach(model, find_edit_modules(model, args.moe_experts)) else None,
+        "bias_rule": BIAS_RULE if biases_in_reach(model, find_edit_modules(model, args.moe_experts),
+                                                  hidden=_direction_width(direction)) else None,
         "iterations": args.iterations, "n_harmless_kl": args.n_harmless_kl,
         "capability_gate": args.capability_gate, "capability_pool": args.capability_pool,
         "capability_n": args.capability_n,
@@ -2259,7 +2260,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                                      fused_not_written=fused_not_read_e,
                                                      biases_reached=biases_in_reach(
                                                          edited_model, modules_e,
-                                                         *_strengths_by_side(edit_cfg, kernel)))
+                                                         *_strengths_by_side(edit_cfg, kernel),
+                                                         hidden=_direction_width(direction)))
             stages = edit_cfg.get("taxonomy_stages")
             if stages:
                 # Two-stage removal (案B): apply each stage's role rows in order.
@@ -3023,6 +3025,13 @@ def adapter_bias_missing(edit_cfg: dict, biases: dict) -> tuple[dict, str]:
     return {}, "the recorded edit names no bias rule and left these biases as stored, as the write does"
 
 
+def _direction_width(direction) -> int | None:
+    """The width of the direction the edit runs on, the hidden size `apply_edit` checks a fused slice against
+    (PR #331 review round 1). None for an object that carries no shape."""
+    shape = getattr(direction, "shape", None)
+    return int(shape[-1]) if shape is not None else None
+
+
 def _strengths_by_side(edit_cfg: dict, kernel) -> tuple[dict, dict]:
     """The strength each layer's attention and MLP side ran at, any stage counted (PR #330 review round 2)."""
     stages = edit_cfg.get("taxonomy_stages") or [{"alpha_attn": edit_cfg.get("alpha_attn") or 0.0,
@@ -3321,7 +3330,8 @@ def cmd_export(args: argparse.Namespace) -> int:
         reproduced = reproduced_recorded_edit(edit_cfg, provenance, stored_rows, loaded,
                                               manifest.get("events", []), fused_not_written=not_read,
                                               biases_reached=biases_in_reach(model, modules, attn_alphas_e,
-                                                                             mlp_alphas_e))
+                                                                             mlp_alphas_e,
+                                                                             hidden=_direction_width(direction)))
         # The export reconstructs the edit block, so the artifact's producer is the arm that block records, not
         # the label this command was given (issue #70, PR #95 review round 7). The event names the base this call
         # loaded, so a later evaluation reads the artifact against this call's base instead of the block a later

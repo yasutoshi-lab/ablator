@@ -276,7 +276,10 @@ class StrengthSearch:
         # it is not snapshotted, not materialized, and not counted as an MLP-side removal (issue #263).
         from .weights import fused_entry_edits
 
-        self._fused_names = {e["parameter"] for e in (self.modules.get("fused") or []) if fused_entry_edits(model, e)}
+        # The direction is not read yet, so only the axis decides here; `_read_fused_names` narrows it on the
+        # direction's width once the run has one (PR #331 review round 1).
+        self._fused_names = {e["parameter"] for e in (self.modules.get("fused") or [])
+                             if fused_entry_edits(model, e, None)}
         # Offloaded editable layers hold their weights as meta parameters (data
         # lives on disk, read per forward). Materialize them once and replace the
         # hook's lazy dataset with a plain dict, so the hook loads the same
@@ -331,6 +334,21 @@ class StrengthSearch:
         from .weights import edit_param
 
         return edit_param(self.model, name) if name in self._fused_names else edit_tensor(self.model, name)
+
+    def _read_fused_names(self) -> None:
+        """The fused parameters the edit writes on this direction's width, the check `apply_edit` makes (issue #263,
+        PR #331 review round 1)."""
+        from .weights import fused_entry_edits
+
+        shape = getattr(self.direction, "shape", None)
+        modules = getattr(self, "modules", None)
+        if shape is None or modules is None:
+            # A search the caller built without its modules, or handed a stand-in for the direction, has no width
+            # to read; the axis-only set stands.
+            return
+        hidden = int(shape[-1])
+        self._fused_names = {e["parameter"] for e in (modules.get("fused") or [])
+                             if fused_entry_edits(self.model, e, hidden)}
 
     def _bias_of(self, name: str):
         """The bias the edit projects with this weight, or None (issue #262)."""
@@ -995,6 +1013,7 @@ class StrengthSearch:
         from .weights import normalize_direction
 
         self.direction = normalize_direction(direction)
+        self._read_fused_names()
         self.base_model = base_model
         self._alpha_max = alpha_max
         # The component breakdown is read on the rows this run projected onto, not on the whole stored
@@ -1203,6 +1222,7 @@ class StrengthSearch:
         # Row-wise, the way every other entry point normalizes: a (rank, hidden) basis divided by its Frobenius norm
         # reads as a scaled basis to whoever reads this line (issue #193).
         self.direction = normalize_direction(direction)
+        self._read_fused_names()
         self.base_model = base_model
         rng = random.Random(seed)
         shape_trials = []

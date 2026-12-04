@@ -74,5 +74,17 @@ def test_a_slice_whose_output_side_is_not_the_hidden_size_counts_no_removal():
     entry = find_edit_modules(model, "all")["fused"][0]
     assert entry["axis"] == 0
     search = _search(model)
+    search.direction = torch.ones(8)
+    search._read_fused_names()
     search._rank_in_use = 1
     assert search._trial_energy(0.0, 1.0, {"attn": [0.0], "mlp": [0.0]})["mlp"] == 0.0
+
+
+def test_the_width_is_the_directions_not_the_wrappers_config():
+    """A wrapper's top block can put another hidden size than its text decoder; the edit checks the direction's
+    width, so the search reads the same width (PR #331 review round 1)."""
+    model = Stub(SimpleNamespace(num_hidden_layers=1, model_type="qwen3_moe", hidden_size=4096, num_experts=4))
+    search = _search(model)
+    search.direction = torch.ones(8)
+    search._read_fused_names()
+    assert "model.layers.0.mlp.experts.down_proj" in search._editable_names()

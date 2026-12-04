@@ -199,7 +199,8 @@ def fused_omitted(model, segments: list[dict], modules: dict, kernel) -> dict[st
         name = entry["parameter"]
         # A parameter the edit leaves as stored (no expert axis, or a slice whose output side is not the hidden
         # size) is not an omission: the adapter that writes nothing there reproduces it (issue #263).
-        if not fused_entry_edits(model, entry):
+        hidden = int(segments[0]["rows"].shape[-1]) if segments else None
+        if not fused_entry_edits(model, entry, hidden):
             continue
         layer = layer_index(name)
         strengths = [float(seg["alpha_mlp"]) * float(kernel[layer]) for seg in segments]
