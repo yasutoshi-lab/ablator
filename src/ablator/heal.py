@@ -113,6 +113,17 @@ def refusal_mixing(pairs: list[dict], judge, *, scope: str = "answer_segment") -
     judged = judge_batch(judge, [pairs[i]["target"] for i in with_target],
                          [pairs[i]["prompt"] for i in with_target], scope=scope)
     answered = [with_target[k] for k, label in enumerate(judged["labels"]) if label in REFUSAL_LABELS]
+    if judged["judged_n"] == 0:
+        # A set whose teacher answers all failed to reach an answer segment answers nothing judged, so the share
+        # is not a rate of zero: the count is what the rule could answer, and nothing here is countable
+        # (issue #8, issue #199).
+        return {"pairs": len(pairs), "teacher_answers_judged": 0, "refusal_pairs": None, "share": None,
+                "refusal_rows": [], "rows_without_teacher_answer": [i for i in range(len(pairs))
+                                                                    if i not in set(with_target)],
+                "answer_segment_missing": judged["answer_segment_missing"],
+                "judge": getattr(judge, "name", "keyword"), "scope": scope,
+                "read_as": "the teacher answers the training set carries, but none of them put an answer the rule "
+                           "could label, so the mixing rate answers nothing judged (issue #8, issue #199)"}
     return {"pairs": len(pairs), "teacher_answers_judged": judged["judged_n"], "refusal_pairs": len(answered),
             "share": len(answered) / judged["judged_n"], "refusal_rows": answered,
             "rows_without_teacher_answer": [index for index in range(len(pairs)) if index not in set(with_target)],

@@ -3564,8 +3564,14 @@ def cmd_heal(args: argparse.Namespace) -> int:
     heal_parts = None
     heal_shard = None
     if args.train and stopped:
+        # A run that asked to train and was stopped by the rate it named did not produce the adapter the caller
+        # asked for, so the record names the stop as an error rather than as a successful decision (issue #199).
         print(f"heal: the mixing rate crossed the limit the run named ({policy['limit']}), so the training "
               f"set was kept as counted and nothing trained (issue #199)", file=sys.stderr)
+        manifest_mod.append_event(run_dir, manifest, "heal", status="error", trigger=t, pairs=len(pairs),
+                                  error="the mixing rate crossed the limit the run named", mixing=mixing,
+                                  policy=policy, trained=False)
+        return 1
     elif args.train:
         if not pairs:
             print("heal: cannot train on an empty training set (issue #14)", file=sys.stderr)
