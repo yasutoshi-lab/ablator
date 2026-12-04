@@ -4184,7 +4184,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--position", choices=list(routing.POSITIONS), default="all_tokens",
                    help="which positions the count reads. `final_token` is the last position the row actually "
                         "carries, not the last column of a padded batch (issue #133).")
-    p.add_argument("--mapping", choices=list(routing.MAPINGS), default="difference",
+    p.add_argument("--mapping", choices=list(routing.MAPPINGS), default="difference",
                    help="the mapping the scale is read on: the share difference, the Laplace-smoothed ratio, or "
                         "the router-probability-weighted mean difference. The record names which one the run used.")
     p.add_argument("--eps", type=float, default=1.0, help="the Laplace smoothing the ratio reads on")

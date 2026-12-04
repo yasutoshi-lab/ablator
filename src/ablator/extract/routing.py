@@ -26,7 +26,7 @@ from typing import Any
 import torch
 
 POSITIONS = ("all_tokens", "final_token")
-MAPINGS = ("difference", "smoothed_ratio", "weighted_mean")
+MAPPINGS = ("difference", "smoothed_ratio", "weighted_mean")
 NORMALIZATIONS = ("softmax", "sigmoid")
 # The keys the families put the router's scoring function on. A router whose code applies a function the config
 # does not name cannot be read as naming one, so the count keeps its own reading apart (issue #192).
@@ -382,8 +382,8 @@ def expert_scale(counters_by_side: dict[str, RouterCounters], mapping: str = "di
     OBLITERATUS puts the direction on. An expert whose cumulative weight is under `min_weight` is named as
     excluded, because the sample that side read cannot answer for the scale there.
     """
-    if mapping not in MAPINGS:
-        raise ValueError(f"The mapping {mapping!r} is not one of {MAPINGS}, so the scale cannot name which "
+    if mapping not in MAPPINGS:
+        raise ValueError(f"The mapping {mapping!r} is not one of {MAPPINGS}, so the scale cannot name which "
                          "reading produced it")
     sides = sorted(side for side, counters in counters_by_side.items() if counters.counts)
     if not sides:

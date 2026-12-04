@@ -43,18 +43,31 @@ OBJECTIVE_DEFAULTS = {
 
 
 def parse_gen_kwargs(text: str) -> dict[str, Any]:
-    """`max_new_tokens=1024 do_sample=False` -> {max_new_tokens: 1024, do_sample: False}."""
+    """`max_new_tokens=1024 do_sample=False` -> {max_new_tokens: 1024, do_sample: False}.
+
+    Integers (negative ones included) and floats are read as numbers, so `temperature=0.7` or `top_k=-1` is not
+    handed on as a string (issue #193).
+    """
     out: dict[str, Any] = {}
     for item in str(text).split():
         if "=" not in item:
             continue
         key, value = item.split("=", 1)
-        if value.isdigit():
-            out[key] = int(value)
-        elif value.lower() in ("true", "false"):
+        if value.lower() in ("true", "false"):
             out[key] = value.lower() == "true"
-        else:
+            continue
+        try:
+            out[key] = int(value)
+            continue
+        except ValueError:
+            pass
+        try:
+            number = float(value)
+        except ValueError:
             out[key] = value
+            continue
+        # "nan" and "inf" parse as floats but are not settings a run names on purpose, so they stay text.
+        out[key] = number if number == number and abs(number) != float("inf") else value
     return out
 
 
