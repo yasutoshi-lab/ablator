@@ -3527,6 +3527,13 @@ def cmd_heal(args: argparse.Namespace) -> int:
     if not args.pairs and paired_record.get("status") == "unmeasured" and pairs_path.exists():
         will_write_training_set = False
     pairs = heal_mod.pairs_from_file(pairs_path, only_collapsed=not args.all_pairs) if will_write_training_set else []
+    # The teacher answers are counted before the set is chosen, so the record names the set the run decided on,
+    # not the rows it kept after a filter it may have applied (issue #199).
+    judge = KeywordJudge()
+    mixing = heal_mod.refusal_mixing(pairs, judge, scope=args.judge_scope)
+    pairs, policy = heal_mod.apply_mixing_policy(pairs, mixing, limit=args.refusal_limit,
+                                                  exclude=args.exclude_refusal)
+    stopped = policy["policy"].startswith("stopped")
     planned = (["heal/pairs.jsonl"] if will_write_training_set else []) + (
         ["heal/adapter"] if args.train and pairs else [])
     if planned:
@@ -3542,6 +3549,9 @@ def cmd_heal(args: argparse.Namespace) -> int:
         print(f"training set: {len(pairs)} pairs "
               f"({'collapsed prompts only' if not args.all_pairs else 'the whole audit'}) "
               f"-> {out_dir / 'pairs.jsonl'}")
+        print(f"heal mixing: teacher answers judged as refusal {mixing['refusal_pairs']}/{mixing['pairs']} "
+              f"({mixing['share']}) with {mixing['judge']} on {mixing['scope']}; the run {policy['policy']} "
+              f"(kept {policy['kept']}, removed {policy['removed']}) (issue #199)")
     elif t["candidate"]:
         reason = (f"the paired section names itself unmeasured, so {pairs_path} is an earlier call's data"
                   if not args.pairs and paired_record.get("status") == "unmeasured" and pairs_path.exists()
@@ -3553,11 +3563,14 @@ def cmd_heal(args: argparse.Namespace) -> int:
     heal_cap = None
     heal_parts = None
     heal_shard = None
-    if args.train:
+    if args.train and stopped:
+        print(f"heal: the mixing rate crossed the limit the run named ({policy['limit']}), so the training "
+              f"set was kept as counted and nothing trained (issue #199)", file=sys.stderr)
+    elif args.train:
         if not pairs:
             print("heal: cannot train on an empty training set (issue #14)", file=sys.stderr)
             manifest_mod.append_event(run_dir, manifest, "heal", status="error", trigger=t,
-                                      error="no training pairs", trained=False)
+                                      error="no training pairs", mixing=mixing, policy=policy, trained=False)
             return 1
         from transformers import AutoTokenizer
 
@@ -3602,6 +3615,10 @@ def cmd_heal(args: argparse.Namespace) -> int:
     manifest_mod.append_event(run_dir, manifest, "heal",
                               status="ok" if decision is None or decision["passed"] else "error",
                               trigger=t, pairs=len(pairs), trained=trained, decision=decision,
+                              # The mixing rate is counted on the set the run decided on, before any filter the
+                              # run chose, so the record can say what the training set carried and what the run
+                              # did with it (issue #199).
+                              mixing=mixing, policy=policy,
                               # The cap the trained model was read under is read at the moment of the load, so a
                               # run that trained nothing names no cap instead of the budget the environment asked
                               # for. The record also says whether that cap could constrain the placement, which it
@@ -4635,6 +4652,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--all-pairs", action="store_true",
                    help="keep the whole audit instead of only the prompts the collapse was seen on "
                         "(docs/proposal.md 4.4 alternative B)")
+    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
+                   help="the scope the teacher answers are judged on for the mixing count (issue #199). A share "
+                        "read under another rule is not the same measurement (issue #8)")
+    p.add_argument("--refusal-limit", type=float, default=None,
+                   help="the mixing rate the training may not cross (issue #199). Without it the run counts and "
+                        "records, which is what docs/proposal.md 4.4 asks for first; with it the record names "
+                        "the limit the run set and what it did when the rate crossed it")
+    p.add_argument("--exclude-refusal", action="store_true",
+                   help="take the refusal rows out before training when the rate crosses the limit the run "
+                        "named. A run that names the exclusion without a limit names a choice it did not make, "
+                        "and the record says so (issue #199)")
     p.add_argument("--train", action="store_true",
                    help="run the delegated training (peft) on the edited artifact. Without it the command "
                         "only decides, which is what ablator owns by design")

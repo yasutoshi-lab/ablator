@@ -263,6 +263,7 @@ Agentic・ツール呼び出し系は lm-evaluation-harness の対象範囲が�
 調査記録 12.4 節の工程をそのまま実装候補とする:
 
 1. 独立分類器で拒否影響のないサンプル集合（D_clean）を確定し、**拒否文の混入率を数える**
+   - 実装（issue #199）：heal は学習前に、学習集合の教師応答を run が名乗り judging rule（`--judge-scope`）で判定し、件数と割合を record に書く。閾値（`--refusal-limit`）を名乗った run は、超えたときに学習を止めるか拒否文を除くかの choice を record に書き、何件除いたかを残す。閾値を名乗らない run は count を gate ではなく record として書く
 2. heal は「ablation 前モデルの D_clean 上の出力」を教師とする **KL 蒸留**に限る（CE は使わない）。埋め込み・LayerNorm は凍結
 3. 200〜600 step で頭打ちとする想定。以後は再 abliteration（再走）で対処するかを検証課題にする
 
