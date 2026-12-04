@@ -69,7 +69,9 @@ def lora_pair(W: torch.Tensor, segments: list[dict], gamma: torch.Tensor | None,
     for n, seg in enumerate(segments):
         rows = seg["rows"]
         rows = rows if rows.dim() == 2 else rows.unsqueeze(0)
-        rows = normalize_direction(rows).to(compute)
+        # The rows are rounded to the weight's dtype first, as the merged path rounds them, and only then widened
+        # for the gain (PR #304 review round 2).
+        rows = normalize_direction(rows).to(W.dtype).to(compute)
         alpha = float(seg["alpha"])
         if alpha == 0.0:
             # The merged path skips a module whose layer alpha is zero, so this pass ran no term on it. The rows

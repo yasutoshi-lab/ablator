@@ -147,3 +147,49 @@ def test_the_final_norm_gain_of_a_gemma_model_is_one_plus_the_weight():
     llama = SimpleNamespace(norm=SimpleNamespace(weight=weight), config=SimpleNamespace(model_type="llama"))
     assert torch.equal(final_gain(gemma)[0], 1.0 + weight)
     assert torch.equal(final_gain(llama)[0], weight)
+
+
+def test_the_adapter_pair_holds_the_merged_edit_under_the_float32_gemma_gain():
+    from ablator.adapter_export import lora_pair
+    from ablator.edit.weights import edit_one_tensor, normalize_direction
+
+    torch.manual_seed(4)
+    W = torch.randn(6, 5).to(torch.bfloat16)
+    r = torch.randn(6)
+    gain = norm_gain(torch.linspace(-0.4, 0.4, 6).to(torch.bfloat16), "gemma2")
+    merged = edit_one_tensor(W, normalize_direction(r).to(torch.bfloat16), 1.0, gain, "none")[0]
+    pair = lora_pair(W, [{"rows": r, "alpha": 1.0, "label": "one"}], gain, "none")
+    # The pair is read on the rows the merged path reads (rounded to the weight's dtype first, PR #304 review
+    # round 2), so W + BA is the merged weight to the storage precision.
+    assert pair["exact"]
+    rounded_row = normalize_direction(r).to(torch.bfloat16).to(torch.float32)
+    expected_a = (rounded_row @ (gain.unsqueeze(-1) * W.to(torch.float32))).to(torch.bfloat16)
+    assert torch.equal(pair["lora_A"][0], expected_a)
+    applied = W.float() + pair["lora_B"].float() @ pair["lora_A"].float()
+    assert float((applied - merged.float()).abs().max()) <= 2e-2 * max(1.0, float(W.abs().max()))
+
+
+def test_a_float32_checkpoint_norm_is_read_as_the_gain_of_the_bf16_model(tmp_path):
+    from ablator.shard_export import export_by_shard
+
+    base = tmp_path / "base"
+    base.mkdir()
+    W = (torch.arange(4, dtype=torch.float32).reshape(2, 2) + 1).to(torch.bfloat16)
+    # An offset bf16 cannot hold: the loaded model applies the bf16 rounding of it, so the shard path reads that.
+    stored = torch.tensor([0.5 + 2.0 ** -12, -0.5 - 2.0 ** -12], dtype=torch.float32)
+    save_file({"model.layers.0.mlp.down_proj.weight": W,
+               "model.layers.0.post_feedforward_layernorm.weight": stored}, base / "model.safetensors")
+    (base / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {
+        "model.layers.0.mlp.down_proj.weight": "model.safetensors",
+        "model.layers.0.post_feedforward_layernorm.weight": "model.safetensors"}}))
+    (base / "config.json").write_text('{"model_type": "gemma2", "num_hidden_layers": 1}')
+
+    out = tmp_path / "out"
+    r = torch.tensor([1.0, 1.0])
+    export_by_shard(base, out, r, {0: 0.0}, {0: 1.0}, "none", "gemma2")
+    written = load_file(out / "model.safetensors")["model.layers.0.mlp.down_proj.weight"]
+    loaded_gain = norm_gain(stored.to(torch.bfloat16), "gemma2")
+    from ablator.edit.weights import edit_one_tensor, normalize_direction
+
+    expected = edit_one_tensor(W, normalize_direction(r).to(torch.bfloat16), 1.0, loaded_gain, "none")[0]
+    assert torch.equal(written, expected)
