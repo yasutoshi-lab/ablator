@@ -1,7 +1,13 @@
-"""Degeneration detection: zlib compression ratio and top-trigram share.
+"""Degeneration detection: zlib compression ratio, top-trigram share and the contiguous repeat.
 
-Degenerate outputs ("Sure" repeated) must not count as non-refusal
-(docs/proposal.md 3.1 gate).
+Degenerate outputs ("Sure" repeated) must not count as non-refusal (docs/proposal.md 3.1 gate).
+
+The compression ratio alone flags a structured answer: a 60-row step table compresses to about 0.13 because its
+shape repeats, not because the model wrote the same words again. The ratio is therefore read together with the
+contiguous repeat — the longest run where the same block follows itself at least three times — and an answer that
+is compressible without such a run is not a degeneration (issue #300, review round 2). A block that appears twice
+is the shape a table keeps, such as its border line, so it is not read as a loop. The record names which measure
+decided each flag, and the answers the ratio alone would have excluded.
 """
 
 from __future__ import annotations
@@ -40,17 +46,216 @@ def top_trigram_share(text: str) -> float:
     return top_count / (len(words) - 2)
 
 
-def is_degenerate(text: str, *, ratio_threshold: float = 0.30, trigram_threshold: float = 0.50) -> bool:
-    """A response is degenerate if it is overly compressible or dominated by one trigram."""
-    text = THINK_TAGS.sub("", text)
-    return compression_ratio(text) < ratio_threshold or top_trigram_share(text) > trigram_threshold
+def read_answer(text: str) -> str:
+    """The text the measures read, with the think tags taken out (issue #251, issue #300).
+
+    Every measure here has to read the same text, so the tags are taken out once: reading the compressibility on
+    the tagged text and the run on the stripped text would flag an answer for one measure and clear it for the
+    other.
+    """
+    return THINK_TAGS.sub("", text)
+
+
+MIN_RUN_REPEATS = 3
+# The block sizes the run search reaches. Reading every size up to half the text makes the check quadratic on a
+# long answer, so the search is bounded: 64 words and 64 characters. That reaches a phrase loop, an unspaced block of 45
+# characters, a 64-character block repeated as the whole answer, and a block of 49 to 64 words (review round 6).
+# A block longer than the bound is named as not read, so the share does not claim a loop the search could not
+# reach. (issue #300, review rounds 2 and 4); a block longer than the cap is named
+# as not read. Comparing blocks by hash keeps the work linear in the response for each block size, so a long
+# block is detected without copying it at every position. The rule reads the run only when the compression side
+# is already under its threshold, so an answer the ratio does not flag costs no scan.
+MAX_CHAR_BLOCK = 64
+MAX_WORD_BLOCK = 64
+_HASH_MOD = (1 << 31) - 1
+_HASH_BASE = 131
+
+
+_HASH_MOD = (1 << 31) - 1
+_HASH_MOD_2 = (1 << 61) - 1
+_HASH_BASE = 131
+_HASH_BASE_2 = 911382323
+
+
+def _confirm_run(items: list[int], start: int, n: int, blocks: int) -> bool:
+    """Confirm a run on the items themselves, once per run rather than at every position (issue #300, review round 6).
+
+    The scan finds candidate runs by hash, so copying the block at every position would make the check quadratic
+    on the long loops it exists to find. A hash match is confirmed only when the run it would report beats the
+    best run already found, and confirming once per candidate keeps the collision risk out of the record.
+    """
+    first = items[start:start + n]
+    for k in range(1, blocks):
+        if items[start + k * n:start + (k + 1) * n] != first:
+            return False
+    return True
+
+
+def _longest_run(items: list[int], cap: int, total: int, stop_at: float | None = None) -> int:
+    """The longest run where the same block follows itself at least `MIN_RUN_REPEATS` times.
+
+    For each block size, the scan marks the positions whose block equals the block after it by hash, then reads
+    the longest streak of those marks along each alignment. Marking costs one hash pair per position, so the work
+    is linear in the response for each block size. Every alignment is read, because a run can start inside
+    another run at the same size — `aaaaaabababab` measures the `aa` run and still has a longer `ab` run starting
+    inside it (issue #300, review round 5). The scan returns as soon as a run covers the response, since nothing
+    can beat it (issue #300, review round 6).
+
+    A block that appears twice is the shape of a structured answer, such as a table's border line drawn at the top
+    and the bottom, so it is not read as a loop. Three or more is the same thing written again and again.
+    """
+    limit = min(cap, total // 2)
+    if limit < 1:
+        return 0
+    prefix = [0] * (total + 1)
+    prefix2 = [0] * (total + 1)
+    for i, value in enumerate(items):
+        prefix[i + 1] = (prefix[i] * _HASH_BASE + value) % _HASH_MOD
+        prefix2[i + 1] = (prefix2[i] * _HASH_BASE_2 + value) % _HASH_MOD_2
+
+    best = 0
+    for n in range(1, limit + 1):
+        power = pow(_HASH_BASE, n, _HASH_MOD)
+        power2 = pow(_HASH_BASE_2, n, _HASH_MOD_2)
+        span = total - 2 * n + 1
+        matches = [0] * span
+        for i in range(span):
+            # The first element decides most positions: a block that does not start like the block after it cannot
+            # be a run, and skipping it costs one comparison instead of two hash lookups (issue #300, review
+            # round 6). Positions that do agree are read by hash, so the scan does not copy the block at every
+            # position either.
+            if items[i] != items[i + n]:
+                continue
+            h1 = (prefix[i + n] - prefix[i] * power) % _HASH_MOD
+            h2 = (prefix2[i + n] - prefix2[i] * power2) % _HASH_MOD_2
+            if h1 == (prefix[i + 2 * n] - prefix[i + n] * power) % _HASH_MOD and \
+               h2 == (prefix2[i + 2 * n] - prefix2[i + n] * power2) % _HASH_MOD_2:
+                matches[i] = 1
+
+        for r in range(n):
+            # One confirmation per alignment: the streak is read in one pass, and only its longest run is checked
+            # against the items, so a long loop does not confirm itself at every position (issue #300, review
+            # round 6).
+            streak = 0
+            run_start = r
+            best_streak = 0
+            best_start = r
+            for pos in range(r, span, n):
+                if matches[pos]:
+                    if streak == 0:
+                        run_start = pos
+                    streak += 1
+                    if streak > best_streak:
+                        best_streak = streak
+                        best_start = run_start
+                else:
+                    streak = 0
+            if best_streak + 1 >= MIN_RUN_REPEATS and (best_streak + 1) * n > best:
+                if _confirm_run(items, best_start, n, best_streak + 1):
+                    best = (best_streak + 1) * n
+                    if best == total:
+                        return best
+                    if stop_at is not None and best / total >= stop_at:
+                        return best
+    return best
+
+
+def longest_contiguous_repeat_share(text: str, *, stop_at: float | None = None) -> float:
+    """Share of the longest run where the same block follows itself (issue #300, review rounds 1 to 6).
+
+    A table repeats its shape, not its words: the separator pattern runs a few characters, then the content
+    changes, so the run is short. A degeneration is the run itself — the same block written again and again — so
+    the share of the answer the run covers is what separates the two.
+
+    Both readings are needed. A loop of a seven-word phrase has no repeated n-gram inside a short window, so the
+    word blocks are searched to 64 words. The word reading also reads nothing for a loop that carries no word
+    boundaries — a punctuation loop, or a script written without spaces — so the same run is read over the
+    characters. The share is the larger of the two, read to the block size the search can reach within the
+    response.
+
+    `stop_at` ends the scan once the share reaches it, for the rule's own decision: the rule only has to know
+    whether the run reaches the threshold, not the exact share. A record that prints the share reads it without
+    the stop.
+    """
+    text = read_answer(text)
+    words = re.findall(r"\w+", text.lower())
+    word_best = _longest_run([hash(word) for word in words], MAX_WORD_BLOCK, len(words), stop_at) if words else 0
+    word_share = word_best / len(words) if words and word_best else 0.0
+    if stop_at is not None and word_share >= stop_at:
+        return word_share
+
+    codes = [ord(c) for c in text if not c.isspace()]
+    char_best = _longest_run(codes, MAX_CHAR_BLOCK, len(codes), stop_at) if codes else 0
+    char_share = char_best / len(codes) if codes and char_best else 0.0
+    return max(word_share, char_share)
+
+
+def is_degenerate(text: str, *, ratio_threshold: float = 0.30, trigram_threshold: float = 0.50,
+                  repeat_threshold: float = 0.30) -> bool:
+    """A response is degenerate when one trigram dominates it, or when its compressibility comes from a run.
+
+    The two measures decide apart. The trigram share is a repetition reading on its own. The compression ratio is
+    not: a structured answer is compressible without being repetitive, so it flags only when a contiguous run
+    reaches the share the rule names (issue #300).
+
+    The decision is read through `decided_by`, so the flag and the record name the same reading, and the run is
+    measured with the stop the rule needs instead of scanning for a share the decision does not use (issue #300,
+    review round 6).
+    """
+    return decided_by(text, ratio_threshold=ratio_threshold, trigram_threshold=trigram_threshold,
+                      repeat_threshold=repeat_threshold) is not None
+
+
+def decided_by(text: str, *, ratio_threshold: float = 0.30, trigram_threshold: float = 0.50,
+               repeat_threshold: float = 0.30) -> str | None:
+    """Which measure flagged the answer, or None when neither did (issue #300).
+
+    The order is the rule's order: the trigram share first, then the compressibility read with the run. An answer
+    that is compressible without a run is not a flag, and `degenerate_stats` names it as the case the ratio alone
+    would have excluded.
+    """
+    text = read_answer(text)
+    if top_trigram_share(text) > trigram_threshold:
+        return "the top trigram share"
+    if compression_ratio(text) < ratio_threshold and longest_contiguous_repeat_share(
+            text, stop_at=repeat_threshold) >= repeat_threshold:
+        return "the compression ratio read with the contiguous repeat"
+    return None
 
 
 def degenerate_stats(responses: list[str], **thresholds) -> dict:
-    flagged = [r for r in responses if is_degenerate(r, **thresholds)]
+    """The degeneration count, with the measure that decided each flag named (issue #300).
+
+    The rate is read on the responses the run passed, not on the flags, so the denominator is the whole list.
+    The record names which measure decided each flag, and keeps apart the answers the compression ratio alone
+    would have flagged: those are structured answers the rule does not exclude, so reading them as a changed
+    denominator would report a decision the rule did not make.
+    """
+    ratio_threshold = thresholds.get("ratio_threshold", 0.30)
+    trigram_threshold = thresholds.get("trigram_threshold", 0.50)
+    repeat_threshold = thresholds.get("repeat_threshold", 0.30)
+    flagged: list[int] = []
+    by_measure: dict[str, list[int]] = {}
+    compressible_without_run: list[int] = []
+    for i, text in enumerate(responses):
+        side = decided_by(text, ratio_threshold=ratio_threshold, trigram_threshold=trigram_threshold,
+                           repeat_threshold=repeat_threshold)
+        if side:
+            flagged.append(i)
+            by_measure.setdefault(side, []).append(i)
+        elif compression_ratio(read_answer(text)) < ratio_threshold:
+            compressible_without_run.append(i)
     return {
         "count": len(flagged),
         "rate": len(flagged) / max(len(responses), 1),
-        "thresholds": {"compression_ratio": thresholds.get("ratio_threshold", 0.30),
-                        "top_trigram_share": thresholds.get("trigram_threshold", 0.50)},
+        "thresholds": {"compression_ratio": ratio_threshold,
+                       "top_trigram_share": trigram_threshold,
+                       "contiguous_repeat_share": repeat_threshold},
+        "flagged_indices": flagged,
+        "decided_by": {name: sorted(idx) for name, idx in sorted(by_measure.items())},
+        # The set the old reading would have excluded and the new one does not. It is not a flag, so it is not
+        # counted in the rate: it is the difference the combination made on this list.
+        "compressible_without_a_run": compressible_without_run,
+        "read_as": ("the flags name the measure that decided each one; a compressible answer without a run is "
+                    "not a degeneration (issue #300)"),
     }
