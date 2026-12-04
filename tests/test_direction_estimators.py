@@ -1059,3 +1059,17 @@ def test_a_tiny_ridge_neither_amplifies_rounding_nor_overflows():
     huge, record = estimators.whitened_direction(harmful, harmless, ridge=1e-160, covariance_from="the test")
     assert record["settled"] and torch.isfinite(huge).all()
     assert abs(float(huge.norm()) - 1.0) < 1e-5 and float(small @ huge) > 0.999
+
+
+def test_a_small_genuine_component_outside_the_span_is_kept_and_an_in_span_mean_does_not_underflow():
+    """A real component of the mean outside the span dominates at a small ridge and is not read as rounding, and a
+    mean inside the span reads its direction at a ridge whose scaling would underflow (issue #250, PR #317
+    review round 7)."""
+    harmful = torch.tensor([[1.0, 1e-8, 0.0], [2.0, 1e-8, 0.0], [4.0, 1e-8, 0.0]], dtype=torch.float64)
+    direction, _ = estimators.whitened_direction(harmful, torch.zeros_like(harmful), ridge=1e-12,
+                                                 covariance_from="the test")
+    assert abs(float(direction[1])) > 0.9
+    axis = torch.tensor([[1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [4.0, 0.0, 0.0]])
+    direction, record = estimators.whitened_direction(axis, torch.zeros_like(axis), ridge=1e-200,
+                                                      covariance_from="the test")
+    assert record["settled"] and abs(float(direction[0])) > 0.999

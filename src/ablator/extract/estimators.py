@@ -222,14 +222,20 @@ def whitened_direction(harmful: torch.Tensor, harmless: torch.Tensor, *, ridge: 
     coefficients = vectors.T @ mean
     in_span = vectors @ coefficients
     outside = mean - in_span
+    # The residual is projected out a second time, so what is left is the part of the mean outside the span down
+    # to rounding, not the first projection's own error (PR #317 review round 7).
+    outside = outside - vectors @ (vectors.T @ outside)
     mean_sq = float(mean @ mean)
     # A residual at the projection's own rounding is not a part of the mean outside the span: a tiny ridge would
-    # amplify it into the answer, so it is read as zero at the same order of tolerance the rank uses (PR #317
-    # review round 6).
-    if float(outside @ outside) <= mean_sq * hidden * torch.finfo(torch.float64).eps:
+    # amplify it into the answer, so it is read as zero at the same order of tolerance the rank uses. The
+    # tolerance is on the norm, not its square, so a genuine small component is kept (PR #317 review rounds 6
+    # and 7).
+    if float(outside.norm()) <= mean_sq ** 0.5 * hidden * torch.finfo(torch.float64).eps:
         outside = torch.zeros_like(outside)
     pseudo = applied <= 0 and rank < hidden
-    if pseudo or rank == hidden:
+    if pseudo or rank == hidden or not bool(outside.any()):
+        # Nothing is divided by the ridge alone here, so the answer is not scaled by it, and a tiny ridge does not
+        # underflow the norm into a missing direction (PR #317 review round 7).
         out = vectors @ (coefficients / (variances + applied))
     else:
         # The answer is scaled by the ridge, which leaves its direction as it is, so a tiny ridge does not overflow
