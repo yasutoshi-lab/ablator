@@ -38,3 +38,27 @@ def test_a_stage_where_nothing_failed_is_not_called_checked():
     assert best == 1.0
     search._grid_check(1, 1.0, best, lambda alpha: {"feasible": True})
     assert search._monotonicity_by_stage[1].startswith("not checked")
+
+
+def test_a_grid_point_the_bisection_already_read_is_not_a_check():
+    """With one grid point the grid only re-reads the top the bisection read first, so it cannot show a violation
+    and the stage is not called checked (PR #324 review round 5)."""
+    search = _search()
+    search.search_sampler = "binary"
+    search.multi_start = 1
+    search.trace.multi_start_used = False
+    search._bisection_points = {}
+    search._monotonicity_by_stage = {}
+    curve = lambda alpha: {"feasible": alpha <= 0.3}  # noqa: E731
+    best = search._binary_search_max(curve, 1.0, 4)
+    search._grid_check(1, 1.0, best, curve)
+    assert search._monotonicity_by_stage[1].startswith("not checked")
+    # Four grid points read 0.5 and 0.75, which the bisection never read above its lowest failure.
+    search = _search()
+    search.search_sampler = "binary"
+    search.multi_start = 4
+    search._bisection_points = {}
+    search._monotonicity_by_stage = {}
+    best = search._binary_search_max(curve, 1.0, 4)
+    search._grid_check(1, 1.0, best, curve)
+    assert search._monotonicity_by_stage[1].startswith("checked")

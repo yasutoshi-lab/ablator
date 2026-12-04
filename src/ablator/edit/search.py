@@ -54,6 +54,7 @@ for the evaluation (issue #141).
 
 from __future__ import annotations
 
+import math
 import random
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -1317,12 +1318,19 @@ class StrengthSearch:
                 self.trace.non_monotonic = True
                 self.trace.violations.append({"stage": stage, "alpha": max(above),
                                               "below_infeasible_at": min(failed), "post_hoc": True})
-        if not failed:
+        if any(v["stage"] == stage for v in self.trace.violations):
+            # A violation the points showed is the check's answer, whichever point showed it.
+            self._monotonicity_by_stage[stage] = "checked: a violation was read"
+        elif not failed:
             # Nothing failed, so no point can show a feasible alpha above a failed one, and a sampler need not have
             # read the top of the range: the stage is not called checked (PR #324 review round 3).
             self._monotonicity_by_stage[stage] = ("not checked: no alpha failed, so a violation could not have "
                                                   "been seen")
-        elif any(independent and alpha > min(failed) for alpha, _, independent in points):
+        # A grid point the bisection already read repeats a reading, so on a deterministic evaluation it cannot
+        # show anything new (PR #324 review round 5).
+        elif any(independent and alpha > min(failed)
+                 and not any(math.isclose(alpha, seen) for seen, _, placed in points if not placed)
+                 for alpha, _, independent in points):
             self._monotonicity_by_stage[stage] = ("checked: an alpha placed independently of the outcomes was read "
                                                   "above the lowest failed one")
         else:
