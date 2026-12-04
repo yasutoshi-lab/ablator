@@ -111,3 +111,19 @@ def test_a_saved_gemma3_vlm_is_written_as_the_whole_model_path_writes_it(tmp_pat
     for name, before in saved.items():
         if "vision" in name:
             assert torch.equal(wrote[name], before), name
+
+
+def test_an_excluded_projection_in_a_wider_dtype_is_named_as_rounded_with_its_shard(tmp_path):
+    base = tmp_path / "base"
+    base.mkdir()
+    torch.manual_seed(0)
+    source = {"model.layers.0.self_attn.o_proj.weight": torch.randn(4, 4),
+              "model.vision_tower.encoder.layers.0.self_attn.out_proj.weight": torch.randn(6, 6)}
+    save_file(source, base / "model.safetensors")
+    info = export_by_shard(base, tmp_path / "out", torch.ones(4), {0: 1.0}, {0: 1.0}, "none", "llama")
+    wrote = load_file(tmp_path / "out" / "model.safetensors")
+    vision = "model.vision_tower.encoder.layers.0.self_attn.out_proj.weight"
+    assert torch.equal(wrote[vision], source[vision].to(torch.bfloat16))
+    assert info["projections_outside_the_decoder"] == [vision]
+    assert "rounded to BF16" in info["projections_outside_the_decoder_read_as"]
+    assert info["source_dtypes_mixed_on_write"]["model.safetensors"]["read_as"] == ["F32"]

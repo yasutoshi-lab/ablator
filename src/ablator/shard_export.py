@@ -162,8 +162,10 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
     content it read.
 
     Only the text decoder's layers are edited, the ones the whole-model path loads and edits: a vision tower's
-    projections, and a layer past `layer_count` (a multi-token-prediction layer the loader does not read) are
-    written as they were read (issue #260).
+    projections, and a layer past `layer_count` (a multi-token-prediction layer the loader does not read) are not
+    edited (issue #260). They take the dtype every tensor of the shard they sit in takes: a shard the run reads is
+    written with its floating tensors in BF16, the dtype the whole-model path loads and writes, and a shard it
+    copies keeps the source's (issue #182, PR #328 review round 1).
     """
     artifact, out = Path(artifact), Path(out)
     mapping, index_name, pickle_shards = shard_map(artifact)
@@ -320,10 +322,14 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
             "tensors_named_by_the_index": len(mapping),
             "tensors_the_edit_lands_on": sorted(targets),
             # The decoder the edit reads, and the projections outside it (a vision tower, a layer past the layer
-            # count) written as they were read, as the whole-model path leaves them (issue #260).
+            # count) the edit does not write, as the whole-model path does not. Their dtype on write follows the
+            # shard they sit in, named by `source_dtypes_mixed_on_write` (issue #260, PR #328 review round 1).
             "decoder_prefix": prefix,
             "decoder_layer_count": layer_count,
             "projections_outside_the_decoder": left_outside,
+            "projections_outside_the_decoder_read_as": ("not edited; a shard the run read writes its floating "
+                                                        "tensors in BF16, so one stored in a wider dtype there is "
+                                                        "rounded to BF16, and a copied shard keeps its bytes"),
             # The scope the record named, the fused tensors this path read as one tensor per expert, and the ones
             # the shape could not name. A tensor named here as not read was written as it was read, so a reader
             # cannot count it as an edited expert (issue #132).
