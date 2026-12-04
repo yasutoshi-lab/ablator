@@ -179,9 +179,14 @@ def weights_bytes(source: str | Path, revision: str | None = None) -> tuple[int 
         return path.stat().st_size, f"measured from the file on disk, read through {resolved_from}"
     config = path / "config.json" if path.is_dir() else None
     if config is not None and config.is_file():
-        params = (json_loads(config) or {}).get("num_parameters") or estimate_params(json_loads(config) or {})
+        named = json_loads(config) or {}
+        if named.get("num_parameters"):
+            return int(named["num_parameters"]) * 2, f"the count the config names, not measured ({resolved_from})"
+        params, basis = params_estimate(named)
         if params:
-            return int(params) * 2, f"estimated from the config, not measured ({resolved_from})"
+            # The record names what the estimate counted, so a size read from the shape is not taken for the count
+            # a checkpoint carries (issue #188).
+            return int(params) * 2, f"{basis}, not measured ({resolved_from})"
     return None, f"no size named ({resolved_from})"
 
 
@@ -196,16 +201,86 @@ def json_loads(path: Path) -> dict | None:
 
 def estimate_params(config: dict) -> int | None:
     """A parameter count from the shape the config names, when the config carries no count itself."""
-    from .edit.weights import layer_count_from
+    return params_estimate(config)[0]
 
-    layers, _layers_named_by = layer_count_from(config)
-    hidden = config.get("hidden_size")
-    if not layers or not hidden:
+
+# The families whose MLP is an up and a down projection with no gate.
+NON_GATED_MLP_TYPES = ("opt", "gpt2", "gpt_neox", "gptj", "gpt_bigcode", "bloom", "falcon", "mpt", "phi",
+                       "codegen", "bert", "roberta")
+
+
+def params_estimate(config: dict) -> tuple[int | None, str | None]:
+    """A parameter count from the shape the config names, and what the count was read from (issue #188).
+
+    Each layer is read as attention (the query, key, value and output projections at the head counts the config
+    names) plus its MLP: a dense MLP of three projections at `intermediate_size`, or, on a layer the config makes
+    sparse, every routed expert at the expert width, the router, and the shared experts. The embedding is counted
+    once more when the output head is not tied to it. A count of `hidden * hidden * 4` per layer read a 30B MoE as
+    about 1B, so every candidate the derive built was one the weights do not fit.
+    """
+    from .edit.weights import config_blocks, layer_count_from
+
+    def read(*keys):
+        for _where, block in config_blocks(config):
+            for key in keys:
+                value = block.get(key) if isinstance(block, dict) else getattr(block, key, None)
+                if value is not None:
+                    return value
         return None
-    vocab = config.get("vocab_size") or 0
-    per_layer = hidden * hidden * 4
-    total = int(layers) * per_layer + int(vocab) * hidden
-    return total or None
+
+    layers, _ = layer_count_from(config)
+    hidden = read("hidden_size", "d_model")
+    if not layers or not hidden:
+        return None, None
+    layers, hidden = int(layers), int(hidden)
+    heads = read("num_attention_heads")
+    if heads:
+        head_dim = int(read("head_dim") or hidden // int(heads))
+        kv_heads = int(read("num_key_value_heads") or heads)
+        attention = hidden * head_dim * (2 * int(heads) + 2 * kv_heads)
+        attention_read = "the head counts"
+    else:
+        attention = hidden * hidden * 4
+        attention_read = "four hidden-square projections (no head count named)"
+    inter = read("intermediate_size", "ffn_dim")
+    # A gated MLP (Llama, Qwen, Mistral, Gemma) holds three projections; the families with an up and a down
+    # projection only hold two, and `ffn_dim` is the key those families name the width under (PR #234 review
+    # round 1).
+    gated = (read("ffn_dim") is None and str(read("model_type") or "").lower() not in NON_GATED_MLP_TYPES)
+    projections = 3 if gated else 2
+    dense_mlp = projections * hidden * int(inter) if inter else 0
+    experts = read("num_experts", "num_local_experts", "n_routed_experts", "n_experts")
+    parts = [f"attention from {attention_read}"]
+    if experts:
+        experts = int(experts)
+        expert_width = int(read("moe_intermediate_size", "expert_intermediate_size") or inter or 0)
+        shared = int(read("n_shared_experts", "num_shared_experts") or 0)
+        shared_width = read("shared_expert_intermediate_size")
+        shared_mlp = (3 * hidden * int(shared_width) if shared_width
+                      else shared * 3 * hidden * expert_width)
+        sparse_mlp = experts * 3 * hidden * expert_width + hidden * experts + shared_mlp
+        # The layers the config keeps dense: the first k (DeepSeek's `first_k_dense_replace`), the listed ones
+        # (Qwen's `mlp_only_layers`), or every layer off the sparse step (Qwen's `decoder_sparse_step`).
+        dense_layers = set(range(int(read("first_k_dense_replace") or 0)))
+        dense_layers |= {int(i) for i in (read("mlp_only_layers") or [])}
+        step = int(read("decoder_sparse_step") or 1)
+        if step > 1:
+            dense_layers |= {i for i in range(layers) if (i + 1) % step != 0}
+        dense_layers = {i for i in dense_layers if 0 <= i < layers}
+        mlp_total = (layers - len(dense_layers)) * sparse_mlp + len(dense_layers) * dense_mlp
+        parts.append(f"{experts} routed experts of width {expert_width} on {layers - len(dense_layers)} layers"
+                     + (f", shared experts of width {shared_width or expert_width}" if shared_mlp else "")
+                     + (f", {len(dense_layers)} dense layers" if dense_layers else ""))
+    else:
+        mlp_total = layers * dense_mlp
+        parts.append((f"a dense MLP of {projections} projections") if inter
+                     else "no MLP width named, so no MLP counted")
+    vocab = int(read("vocab_size") or 0)
+    tied = read("tie_word_embeddings")
+    embedding = vocab * hidden * (1 if tied in (None, True) else 2)
+    total = layers * attention + mlp_total + embedding
+    parts.append("the embedding" + (" and an untied output head" if tied is False else ""))
+    return (total or None), "estimated from the config's shape: " + "; ".join(parts)
 
 
 CONCURRENCY_STEPS = (1, 2, 4, 8, 16, 32, 64, 128)
