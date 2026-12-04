@@ -27,7 +27,8 @@ import torch
 ATTENTION_SUFFIXES = ("o_proj", "out_proj")
 MLP_SUFFIXES = ("down_proj",)
 # Post-norm model families: arch -> layernorm attribute holding the update's gamma.
-POSTNORM_ARCHS = {"gemma2", "gemma3", "gemma3_text", "olmo2", "olmo"}
+# OLMo-1 (`olmo`) is pre-norm, and its parameter-free LayerNorm holds no gain, so it is not listed (issue #244).
+POSTNORM_ARCHS = {"gemma2", "gemma3", "gemma3_text", "olmo2"}
 # Families whose RMSNorm multiplies by `1 + weight`: the stored weight is an offset from one, so the gain the
 # forward applies is not the tensor the checkpoint holds (transformers `Gemma2RMSNorm`, `Gemma3RMSNorm`; issue #243).
 UNIT_OFFSET_NORM_ARCHS = {"gemma", "gemma2", "gemma3", "gemma3_text"}
