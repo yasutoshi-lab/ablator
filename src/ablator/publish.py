@@ -42,6 +42,9 @@ CARD_NAME = "model_card.md"
 # The same table the card reads, so the gate and the card cannot grade a section against different criteria
 # (issue #246).
 METRIC_BY_SECTION = CRITERION_BY_SECTION
+# The field a section's sides write their rate under when it is not the criterion's name: the over-refusal sides are
+# the refusal judge's output on the benign set, so they carry `refusal_rate` (issue #246).
+SIDE_RATE_FIELD = {"overrefusal": "refusal_rate"}
 
 
 def section_producer(events: list[dict], section: str) -> dict | None:
@@ -140,7 +143,10 @@ def eval_decision(run_dir: Path, manifest: dict, arm: str | None = None) -> dict
         named = METRIC_BY_SECTION.get(name)
         metric = named or rate_key(side) or numeric
         if named is not None and named not in side:
-            value_key = rate_key(side)
+            # Only the shape the over-refusal section is written in is read across: any other section that lacks
+            # its own metric stays unreadable, so a divergence record without a KL cannot pass the KL budget on a
+            # rate it happens to carry (PR #308 review round 1).
+            value_key = SIDE_RATE_FIELD.get(name)
             if value_key is not None and value_key in side:
                 # The value is the rate the side wrote; it is read under the criterion's name, so the gate's
                 # checks below read one key (issue #246).

@@ -833,3 +833,14 @@ def test_the_card_prints_the_over_refusal_gate_next_to_the_over_refusal_rate(tmp
     assert criterion_key("refusal", "refusal_rate") == "refusal_rate"
     # A KL budget is not a rate, so the divergence section keeps the field it carries.
     assert criterion_key("divergence", None) is None
+
+
+def test_a_divergence_record_without_a_kl_is_not_read_through_another_rate(tmp_path):
+    """Only the over-refusal shape is read across: a divergence record that carries no KL stays unreadable, so a
+    rate it happens to carry cannot pass the KL budget (PR #308 review round 1)."""
+    write_eval(tmp_path, "divergence", {"agreement_rate": 0.001, "n_items": 1500})
+    gate = publish.eval_decision(tmp_path, manifest({"kl_budget": 0.05}, [event(sections=("divergence",))]))
+    section = gate["sections"]["divergence"]
+    assert section["metric"] == "first_token_kl"
+    assert section.get("holds") is not True
+    assert gate["passed"] is False
