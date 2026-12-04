@@ -275,7 +275,8 @@ def build_record(args) -> dict[str, Any]:
 def _control_row(control: Checkpoint, key: str, base: Checkpoint, basis: torch.Tensor, hidden: int, top_k: int,
                  level_path: str, level: str, layout: str = "basis") -> dict[str, Any]:
     """The control's row for the same tensor, read through the same format (issue #97, PR #110 round 1)."""
-    tensor, base_tensor = control.get(key), base.get(key)
+    # The base is read under the decoder prefix it carries, as the level's row read it (issue #277).
+    tensor, (base_tensor, _base_key) = control.get(key), delta.base_tensor(base, key)
     if tensor is None or base_tensor is None:
         return {"status": "cannot be read", "kind": "control", "row_kind": delta.ROW_KIND["control"],
                 "artifact": str(control.path),

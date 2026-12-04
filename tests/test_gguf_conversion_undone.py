@@ -103,3 +103,17 @@ def test_a_conversion_the_run_cannot_take_back_is_not_compared(tmp_path):
     no_family = write_gguf(tmp_path / "no_family.gguf", [("blk.0.attn_norm.weight", np.ones(HIDDEN) + 1)], {})
     row = delta.gguf_rows(no_family, base, BASIS, HIDDEN)[0]
     assert row["status"] == "cannot be compared" and "names no model family" in row["reason"]
+
+
+def test_a_multimodal_base_is_read_under_its_decoder_prefix(tmp_path):
+    """A Gemma 3 checkpoint that carries a vision tower keeps its text layers under `model.language_model.` or
+    `language_model.`, so the mapped key is read there before the row is called unreadable (PR #344 review round
+    1)."""
+    norm = np.array([0.5, -0.25, 0.0, 1.5], dtype=np.float32)
+    path = write_gguf(tmp_path / "gemma3.gguf", [("blk.0.ffn_norm.weight", norm + 1)],
+                      {"general.architecture": "gemma3"})
+    for prefix in ("model.language_model.layers", "language_model.model.layers"):
+        base = {f"{prefix}.0.pre_feedforward_layernorm.weight": torch.tensor(norm).double()}
+        row = delta.gguf_rows(path, base, BASIS, HIDDEN)[0]
+        assert row["rms"] == 0.0 and row["base_key"] == f"{prefix}.0.pre_feedforward_layernorm.weight"
+        assert row["checkpoint_key"] == "model.layers.0.pre_feedforward_layernorm.weight"

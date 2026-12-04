@@ -225,6 +225,26 @@ def hf_key(gguf_name: str, family: str | None = None) -> str | None:
     return GGML_TO_CHECKPOINT.get(gguf_name)
 
 
+def base_tensor(base, key: str) -> tuple[torch.Tensor | None, str | None]:
+    """The base tensor a mapped key names, and the key the base carries it under (issue #277).
+
+    A checkpoint whose decoder sits inside a multimodal model keeps the text layers under
+    `model.language_model.` or `language_model.`, so the key the gguf name maps to is looked up there too before
+    the row is called unreadable.
+    """
+    if not hasattr(base, "get"):
+        return None, None
+    candidates = [key]
+    if key.startswith("model."):
+        candidates.append("model.language_model." + key[len("model."):])
+    candidates.append("language_model." + key)
+    for candidate in candidates:
+        tensor = base.get(candidate)
+        if tensor is not None:
+            return tensor, candidate
+    return None, None
+
+
 def _module_of(gguf_name: str) -> str:
     parts = gguf_name.split(".")
     return ".".join(parts[2:]) if parts[0] == "blk" else gguf_name
@@ -451,14 +471,16 @@ def gguf_rows(path: Path, base, basis: torch.Tensor | None, hidden: int, top_k: 
             row["reason"] = f"{undone}, so the difference to the checkpoint would be the conversion, not the artifact"
             rows.append(row)
             continue
-        base_tensor = base.get(key) if hasattr(base, "get") else None
-        if base_tensor is None:
+        base_read, base_key = base_tensor(base, key)
+        if base_read is None:
             row["status"] = "cannot be read"
             row["reason"] = f"the base the run read does not name {key}, so there is no delta"
             rows.append(row)
             continue
-        reading = delta_reading(info["name"], tensor, base_tensor, basis, hidden, top_k=top_k, kind=kind,
+        reading = delta_reading(info["name"], tensor, base_read, basis, hidden, top_k=top_k, kind=kind,
                                 checkpoint_key=key, ggtype=info["type"], basis_layout=basis_layout)
         reading["conversion_undone"] = undone
+        if base_key != key:
+            reading["base_key"] = base_key
         rows.append(reading)
     return rows
