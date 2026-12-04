@@ -110,6 +110,10 @@ def rule_this_code_cannot_read(manifest: dict[str, Any], step: str) -> str | Non
     is another direction, so restoring the ridge does not reproduce that run and the step is stopped instead of
     named as a reproduction (PR #317 review round 3).
     """
+    if step == "edit":
+        # The edit block names the norm mode and the rule it was read under (issue #258).
+        from .edit.weights import norm_rule_cannot_be_read
+        return norm_rule_cannot_be_read(manifest.get("edit") or {})
     if step != "extract":
         return None
     details = last_event(manifest, step)

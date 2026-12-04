@@ -374,6 +374,19 @@ def _row_norms(W: torch.Tensor, chunk_rows: int = 256) -> torch.Tensor:
     return torch.cat(parts) if parts else torch.zeros(0, dtype=torch.float32)
 
 
+def _col_norms(W: torch.Tensor, chunk_rows: int = 256) -> torch.Tensor:
+    """Per-column L2 norms reduced in float32, read a block of rows at a time (issue #258).
+
+    The columns are the input side of the weight. The projection acts on the rows (the residual side), so a
+    rescale per column keeps the projected direction out, where a rescale per row puts some of it back.
+    """
+    total = torch.zeros(W.shape[1], dtype=torch.float32, device=W.device)
+    for start in range(0, W.shape[0], chunk_rows):
+        block = W[start:start + chunk_rows].to(torch.float32)
+        total += (block * block).sum(dim=0)
+    return total.sqrt()
+
+
 def _hook_owner(model, param_name: str):
     """The hooked module that loads `param_name`, and the key its weights_map uses."""
     parts = param_name.split(".")
@@ -593,25 +606,46 @@ def project_out_rows(W: torch.Tensor, r: torch.Tensor, alpha: float,
     return out
 
 
+# The rule `pre` and `full` read the norms under. An edit that rescaled under them records it, so a run made under
+# the earlier per-row rule is not pooled with, reproduced as, or reconstructed into the weights this code writes
+# (issue #258).
+NORM_RULE = "per input column: full rescales each column back to its norm, pre restores it (issue #258)"
+
+
+def norm_rule_cannot_be_read(edit_cfg: dict) -> str | None:
+    """Why this code cannot write the weights an edit record names under its norm mode, or None (issue #258)."""
+    mode = (edit_cfg or {}).get("norm_mode") or "none"
+    if mode == "none" or (edit_cfg or {}).get("norm_rule") == NORM_RULE:
+        return None
+    return (f"the record's norm_mode={mode} was read under the per-row rule used before issue #258, and this code "
+            "reads it per input column, so the weights it writes are not the weights the record names")
+
+
 def edit_one_tensor(W: torch.Tensor, r: torch.Tensor, alpha: float, gamma: torch.Tensor | None,
                     norm_mode: str) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    """The weight one tensor gets, the base the projection read, the row norms, and the rescale factor.
+    """The weight one tensor gets, the base the projection read, the column norms, and the rescale factor.
 
     The whole-model path and the shard path have to write the same numbers, so the arithmetic lives here once
-    (issue #151). `pre` normalizes the base rows first, `full` rescales the rows back after the projection, and
-    `none` projects as it is. The factor is None when the path did not rescale, so a caller cannot read a missing
-    factor as a factor of one. The base is returned because the energy a row takes is measured on the base the
-    edit actually used.
+    (issue #151). The norms are read per column, the input side: the projection acts on the rows (the residual
+    side), so a per-column scale commutes with it and keeps the projected direction out, where a per-row scale
+    put part of it back (issue #258).
+
+    `full` rescales each column back to its base norm after the projection, so at alpha 0 the factor is one and
+    the weight is the base. `pre` normalizes each column before the projection and restores its norm after; a
+    per-column scale commutes with the row-side projection, so that is the projection of the weight as stored,
+    and the base is the stored weight (issue #258). Writing the normalized base, as `pre` did, left a weight that
+    did not return to the base at alpha 0. `none` projects as it is. The factor is None when the path did not
+    rescale, so a caller cannot read a missing factor as a factor of one.
     """
     W_orig = W.detach()
-    W_base = W_orig / W_orig.norm(dim=1, keepdim=True).clamp_min(1e-12) if norm_mode == "pre" else W_orig
+    W_base = W_orig
     W_new = project_out_rows(W_base, r, alpha, gamma)
-    row_norms = _row_norms(W_orig)
+    col_norms = _col_norms(W_orig)
     factor = None
     if norm_mode == "full":
-        factor = (row_norms / _row_norms(W_new).clamp_min(1e-12)).reshape(-1)
-        W_new = W_new * factor.to(W.dtype).reshape(-1, 1)
-    return W_new.to(W.dtype), W_base, row_norms, factor
+        factor = (col_norms / _col_norms(W_new).clamp_min(1e-12)).reshape(-1)
+        W_new = W_new * factor.to(device=W_new.device, dtype=W_new.dtype).reshape(1, -1)
+    return W_new.to(W.dtype), W_base, col_norms, factor
 
 
 def edited_weight(W: torch.Tensor, r: torch.Tensor, alpha: float,
@@ -644,8 +678,9 @@ def apply_edit(
 
     norm_mode:
       'none': plain projection
-      'pre' : normalize base rows first, then project
-      'full': project, then rescale rows back to their original norms
+      'pre' : normalize each input column, project, and restore its norm; a per-column scale commutes with the
+              row-side projection, so this writes the plain projection (issue #258)
+      'full': project, then rescale each input column back to its original norm (issue #258)
 
     gammas: per-sublayer post-norm gains (see resolve_gammas); None entries or
     None overall mean no correction.
@@ -654,7 +689,7 @@ def apply_edit(
     call actually takes from the weights: the piece the projection removes is
     `alpha * outer(D^-1 r_j, r_j^T D W_base)`, whose squared Frobenius norm is
     `alpha^2 * ||D^-1 r_j||^2 * ||r_j^T D W_base||^2` (D is the post-norm gain, absent on pre-norm
-    architectures), and under `full` the rescale lands on the left factor. The measurement is on the weight
+    architectures), and under `full` the per-column rescale lands on the right factor (issue #258). The measurement is on the weight
     as this module is edited — the same normalized base, the same gain, the same device — so a row that
     carries energy in the samples but none in the weights reads as taking none here (issue #44).
 
@@ -732,8 +767,11 @@ def apply_edit(
                 proj_all = (gain_projection(r_cast.to(torch.float32), gain32, W_base) if gain32 is not None
                             else r_cast @ W_base)
                 factor32 = factor.to(torch.float32).reshape(-1) if factor is not None else None
-                left_i = left_all * factor32 if factor32 is not None else left_all
-                taken = (left_i ** 2).sum(dim=1) * (proj_all.to(torch.float32) ** 2).sum(dim=1)
+                # Under `full` the rescale is per column, so it lands on the projected row's columns (issue #258).
+                proj32 = proj_all.to(torch.float32)
+                if factor32 is not None:
+                    proj32 = proj32 * factor32
+                taken = (left_all ** 2).sum(dim=1) * (proj32 ** 2).sum(dim=1)
                 for j in range(rows.shape[0]):
                     energy[j] += float(alpha ** 2 * taken[j])
             param.copy_(torch.moveaxis(moved, 0, axis).to(param.dtype))
@@ -775,7 +813,7 @@ def apply_edit(
             W_orig = W.detach().clone()
             # The same arithmetic the shard path runs, so the two paths cannot write different numbers for the
             # same tensor (issue #151, PR #161 rule).
-            W_new, W_base, row_norms, factor = edit_one_tensor(W_orig, r_device, alpha, gain, norm_mode)
+            W_new, W_base, col_norms, factor = edit_one_tensor(W_orig, r_device, alpha, gain, norm_mode)
             with torch.no_grad():
                 W.copy_(W_new.to(W.dtype))
             # The projection is measured on the base the edit actually used, in that weight's own dtype and
@@ -795,8 +833,6 @@ def apply_edit(
             # of serial synchronizations across a rank search, including runs that never asked for a
             # stability record.
             left_all = r32 / safe_gain(gain32) if gain32 is not None else r32
-            if factor32 is not None:
-                left_all = factor32 * left_all
             # The rows the edit projected on, rounded to the weight's dtype as the edit rounds them (PR #304 review
             # round 4).
             proj_all = (gain_projection(r_cast.to(torch.float32), gain32, W_base) if gain32 is not None
@@ -807,20 +843,22 @@ def apply_edit(
             # over the rows. The values stay unrounded while the modules of a kind add into the same row:
             # rounding here would drop a small module's contribution before the total is read, so a trial
             # whose removal is positive could report a breakdown of zeros.
-            taken = (left_all ** 2).sum(dim=1) * (proj_all.to(torch.float32) ** 2).sum(dim=1)
+            # Under `full` the rescale is per column, so it lands on the projected row's columns (issue #258).
+            proj32 = proj_all.to(torch.float32) * factor32 if factor32 is not None else proj_all.to(torch.float32)
+            taken = (left_all ** 2).sum(dim=1) * (proj32 ** 2).sum(dim=1)
             values = (float(alpha) ** 2 * taken).tolist()
             for j, v in enumerate(values):
                 stats["by_row"][kind][j] += v
-            # Two terms move the weight and belong to no basis row: the base normalization under `pre`, and
-            # the rescale `(1 - factor) * W_base` under `full`. They are recorded apart so the row list is
-            # not read as the whole change this call made to the weight.
-            # Read from the row norms alone, so the diagnostic allocates one value per row rather than a
-            # float32 copy of the weight on every trial: under `pre` the base row is `W_i / n_i`, and under
-            # `full` the rescale is `factor_i * W_i`, so each term's squared norm is `(factor_i - 1)^2 n_i^2`.
-            if norm_mode == "pre":
-                unattributed = float((((1.0 / row_norms.clamp_min(1e-12)) - 1.0) ** 2 * row_norms ** 2).sum())
-            elif norm_mode == "full":
-                unattributed = float(((factor - 1.0) ** 2 * row_norms ** 2).sum())
+            # The rescale under `full` moves the weight and belongs to no basis row, so it is recorded apart and
+            # the row list is not read as the whole change this call made to the weight. It is read from the
+            # column norms alone, so the diagnostic allocates one value per column rather than a float32 copy of
+            # the weight on every trial.
+            # Under `full` the rescale is `(factor_k - 1)` times the projected column, whose norm is
+            # `n_k / factor_k`. `pre` restores each column's norm, so it adds no term (issue #258).
+            if norm_mode == "full":
+                factor_cpu = factor.to(torch.float32).cpu()
+                norms_cpu = col_norms.to(torch.float32).cpu()
+                unattributed = float(((factor_cpu - 1.0) ** 2 * (norms_cpu / factor_cpu.clamp_min(1e-12)) ** 2).sum())
             else:
                 unattributed = 0.0
             stats[kind][name] = {

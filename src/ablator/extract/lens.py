@@ -167,8 +167,8 @@ def removal_delta(base: torch.Tensor, basis: torch.Tensor, alpha: float, hidden:
     """The delta the edit writes on a matrix read with the residual axis as dim 0 (issue #99, #66).
 
     This is the math `apply_edit` applies: the rows are normalized on their own, the projection is sandwiched by
-    the post-norm gain when the architecture has one, `pre` normalizes the base rows first, and `full` rescales
-    the rows back to their base norms. The gain here is the one the **edit** applied for this sublayer, which is
+    the post-norm gain when the architecture has one, `pre` is the projection itself (a per-column normalization
+    and restore commutes with it), and `full` rescales each input column back to its base norm (issue #258). The gain here is the one the **edit** applied for this sublayer, which is
     not the norm the lens reads tokens through: a pre-norm model applies no correction to the edit, and a
     post-norm model corrects at the sublayer's own norm. Reading the delta with the final norm's weights
     reconstructs a different edit (issue #99, PR #109 review round 2). Orthogonalizing the basis instead is a
@@ -184,7 +184,9 @@ def removal_delta(base: torch.Tensor, basis: torch.Tensor, alpha: float, hidden:
         # row reads on it. The gain is applied to the whole vector before the projection and divided out after it,
         # so a vector the basis does not read is left where it was, and every basis row contributes (issue #99,
         # PR #109 review round 3).
-        base_rows = a / a.norm().clamp_min(1e-12) if norm_mode == "pre" else a
+        # A residual-sized vector is one column of the matrix path, so `full` rescales it as a column, to its own
+        # norm (issue #258).
+        base_rows = a
         gain_read = gain * base_rows if gain is not None else base_rows
         projected = gain_read - alpha * sum((row @ gain_read) * row for row in rows)
         if gain is not None:
@@ -192,10 +194,10 @@ def removal_delta(base: torch.Tensor, basis: torch.Tensor, alpha: float, hidden:
         if norm_mode == "full":
             projected = projected * (float(base_rows.norm()) / max(float(projected.norm()), 1e-12))
         return projected - a
-    base_rows = a / a.norm(dim=1, keepdim=True).clamp_min(1e-12) if norm_mode == "pre" else a
+    base_rows = a
     projected = project_out_rows(base_rows, rows, alpha, gain)
     if norm_mode == "full":
-        factor = (base_rows.norm(dim=1) / projected.norm(dim=1).clamp_min(1e-12)).reshape(-1, 1)
+        factor = (base_rows.norm(dim=0) / projected.norm(dim=0).clamp_min(1e-12)).reshape(1, -1)
         projected = projected * factor
     return projected - a
 

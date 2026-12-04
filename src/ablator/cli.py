@@ -54,6 +54,8 @@ from .edit.kernel import kernel_weights as make_kernel
 from .edit.search import StrengthSearch, apply_final_edit
 from .edit.weights import (
     EXPERT_SCOPES,
+    NORM_RULE,
+    norm_rule_cannot_be_read,
     expert_breakdown,
     expert_count_from,
     layer_count_from,
@@ -1579,6 +1581,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "energy_at_choice_by_component_note": result["chosen"].get("energy_removed_by_component_note"),
         "energy_at_choice_within_first_k_rows": result["chosen"].get("energy_removed_within_first_k_rows"),
         "norm_mode": args.norm_mode,
+        # The rule the norm mode was read under, so a run made under the per-row rule is told apart (issue #258).
+        "norm_rule": NORM_RULE if args.norm_mode != "none" else None,
         "iterations": args.iterations, "n_harmless_kl": args.n_harmless_kl,
         "capability_gate": args.capability_gate, "capability_pool": args.capability_pool,
         "capability_n": args.capability_n,
@@ -3025,6 +3029,10 @@ def reproduced_recorded_edit(edit_cfg: dict, provenance: dict, stored_rows: int,
     """
     if not same_base_as_recorded(loaded, edit_cfg, provenance):
         return False
+    # A norm mode recorded under the per-row rule is not what this code writes, so no path reproduces it
+    # (issue #258).
+    if norm_rule_cannot_be_read(edit_cfg):
+        return False
     # A fused parameter that the shape could not name was not edited, and the pair form cannot hold one tensor
     # per expert. Either way the write carries fewer targets than the scope the record named, so it is not read
     # as the edit the record describes (issue #132, PR #167 review round 5).
@@ -4440,7 +4448,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "selection rule becomes the removal energy itself and the point estimates "
                         "become the tie-break (issue #10); without it the energy is recorded per "
                         "trial but the choice stays on the point-estimate rule")
-    p.add_argument("--norm-mode", choices=["none", "pre", "full"], default="none")
+    p.add_argument("--norm-mode", choices=["none", "pre", "full"], default="none",
+                   help="norms read per input column, so the projected direction stays out of the weight: `full` "
+                        "rescales each column back to its base norm after the projection; `pre` normalizes each "
+                        "column and restores its norm, which writes the plain projection (issue #258)")
     p.add_argument("--moe-experts", choices=list(EXPERT_SCOPES), default="shared",
                    help="which experts the edit reaches. `none` reaches no expert, so the dense MLP the arm names "
                         "is still edited and nothing on the expert side is. `shared` reaches the shared expert, "

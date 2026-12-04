@@ -119,8 +119,9 @@ def test_the_top_directions_are_read_by_a_bounded_block_pass():
 
 
 def test_the_record_describes_the_edit_the_run_applied_not_a_projection_it_guessed():
-    """The edit normalizes each basis row on its own, sandwiches the projection with the post-norm gain, and can
-    normalize the base rows first or rescale them back. A dependent row is not a second direction there, so a
+    """The edit normalizes each basis row on its own, sandwiches the projection with the post-norm gain, and under
+    `full` rescales each input column back; `pre` is the projection itself (issue #258). A dependent row is not a
+    second direction there, so a
     reading that orthogonalizes the basis reports a different edit. A run with the default rank stores a
     one-dimensional direction, which is one row (issue #99, #66, PR #109 review round 1)."""
     stored = torch.tensor([0.0, 0.0, 1.0, 0.0]).double()  # the rank-1 shape extraction saves
@@ -130,10 +131,10 @@ def test_the_record_describes_the_edit_the_run_applied_not_a_projection_it_guess
     rows = normalize_direction(basis)
     for gains, norm_mode in ((None, "none"), (GAINS, "none"), (None, "pre"), (GAINS, "pre"), (None, "full")):
         base = lens.oriented(UNEMBEDDING, HIDDEN)
-        base_rows = base / base.norm(dim=1, keepdim=True).clamp_min(1e-12) if norm_mode == "pre" else base
+        base_rows = base
         projected = project_out_rows(base_rows, rows, 1.0, gains.double() if gains is not None else None)
         if norm_mode == "full":
-            factor = (base_rows.norm(dim=1) / projected.norm(dim=1).clamp_min(1e-12)).reshape(-1, 1)
+            factor = (base_rows.norm(dim=0) / projected.norm(dim=0).clamp_min(1e-12)).reshape(1, -1)
             projected = projected * factor
         assert torch.allclose(lens.removal_delta(UNEMBEDDING, basis, 1.0, HIDDEN, edit_gains=gains,
                                                   norm_mode=norm_mode), projected - base, atol=1e-9)

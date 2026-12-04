@@ -314,9 +314,9 @@ def test_the_trial_record_splits_the_removal_per_component(tiny_model_and_tokeni
 
 
 def test_the_breakdown_is_read_on_the_weights_as_the_norm_mode_edits_them(tiny_model_and_tokenizer):
-    """issue #44: `--norm-mode pre` projects the row-normalized weights, so the per-row removal has to be
-    read on those weights, not on the stored ones: rows with different norms put different amounts of the
-    removal on different basis rows."""
+    """issue #44, issue #258: the per-row removal is read on the base the edit used. `pre` normalizes each input
+    column and restores its norm, which commutes with the row-side projection, so its base is the stored weight
+    and its breakdown is the plain projection's."""
     from transformers import AutoModelForCausalLM
 
     from ablator.edit.weights import apply_edit, find_edit_modules, resolve_gammas
@@ -336,10 +336,6 @@ def test_the_breakdown_is_read_on_the_weights_as_the_norm_mode_edits_them(tiny_m
                        mlp_alphas={i: 1.0 for i in range(layers)},
                        attn_modules=modules["attn"], mlp_modules=modules["mlp"], norm_mode="pre",
                        gammas=resolve_gammas(model, modules))
-    # On the row-normalized weights the two basis rows do not carry the same energy, so the breakdown is
-    # not the same as it would be on the stored weights.
-    normalized = {name: W / W.norm(dim=1, keepdim=True) for name, W in original.items()}
-    plain = {name: W for name, W in original.items()}
     def expected(kind, weights):
         return [round(sum(float((basis[j] @ weights[name]).pow(2).sum()) for name in modules[kind]), 6)
                 for j in range(2)]
@@ -347,8 +343,11 @@ def test_the_breakdown_is_read_on_the_weights_as_the_norm_mode_edits_them(tiny_m
         return all(abs(x - y) < 1e-5 for x, y in zip(a, b))
 
     for kind in ("attn", "mlp"):
-        assert close(stats["by_row"][kind], expected(kind, normalized))
-        assert not close(stats["by_row"][kind], expected(kind, plain))
+        assert close(stats["by_row"][kind], expected(kind, original))
+    # The weight `pre` writes is the plain projection, so the basis rows are out of it.
+    for name in modules["attn"] + modules["mlp"]:
+        W = model.get_submodule(name).weight.detach()
+        assert float((basis @ W).abs().max()) < 1e-5
 
 
 def test_the_run_records_the_rank_next_to_the_decided_k_and_the_rule_it_ran_under(
@@ -716,10 +715,9 @@ def test_the_per_row_measure_stays_one_dimensional_under_the_post_norm_gain():
 
 
 def test_the_row_breakdown_is_the_projection_piece_and_not_the_whole_weight_change(tiny_model_and_tokenizer):
-    """issue #44: under `--norm-mode full` the rescale moves the weight by `(1 - factor) * W_base`, and
-    under `pre` the base normalization moves it. Neither belongs to a basis row, so the row list has to be
-    named as the piece the projection removes and the rest recorded apart, not folded into a row it cannot
-    explain."""
+    """issue #44: under `--norm-mode full` the rescale moves the weight by `(factor - 1)` times each projected
+    column (issue #258). It belongs to no basis row, so the row list has to be named as the piece the projection
+    removes and the rest recorded apart, not folded into a row it cannot explain."""
     from transformers import AutoModelForCausalLM
 
     from ablator.edit.weights import apply_edit, find_edit_modules, resolve_gammas
@@ -759,14 +757,17 @@ def test_the_row_breakdown_is_the_projection_piece_and_not_the_whole_weight_chan
             W = original[name]
             pieces_rows = [basis[j] @ W for j in range(2)]
             projected = W - sum(torch.outer(basis[j], pieces_rows[j]) for j in range(2))
-            factor = W.norm(dim=1, keepdim=True).clamp_min(1e-12) / projected.norm(dim=1, keepdim=True).clamp_min(1e-12)
-            per_row = [round(float(((factor.reshape(-1) * basis[j]) ** 2).sum()) * float((pieces_rows[j] ** 2).sum()), 6)
+            # The rescale is per input column (issue #258).
+            factor = W.norm(dim=0, keepdim=True).clamp_min(1e-12) / projected.norm(dim=0, keepdim=True).clamp_min(1e-12)
+            per_row = [round(float((basis[j] ** 2).sum()) * float(((factor.reshape(-1) * pieces_rows[j]) ** 2).sum()), 6)
                        for j in range(2)]
-            unattributed = round(float(((factor - 1.0) * W).pow(2).sum()), 6)
+            unattributed = round(float(((factor - 1.0) * projected).pow(2).sum()), 6)
             assert all(abs(a - b) < 1e-5 for a, b in zip(s["removed_energy_by_row"], per_row))
             assert abs(s["removed_energy_unattributed_to_rows"] - unattributed) < 1e-5
-            # The fixture's weight rows have different norms, so the rescale is not 1 and the row list is
-            # smaller than the change the edit made: the record has to name the part the rows cannot carry.
+            # The projection shortens the columns by different amounts, so the rescale is not 1 and the row list
+            # is not the whole change the edit made: the record has to name the part the rows cannot carry.
+            # The rescale is per column, so the basis rows stay out of the weight (issue #258).
+            assert float((basis @ (factor * projected)).abs().max()) < 1e-5
             assert unattributed > 0.0
             total_change = float(((factor * projected) - W).pow(2).sum())
             assert abs(sum(per_row) - total_change) > 1e-4
@@ -877,9 +878,9 @@ def test_a_row_the_float16_reduction_underflows_is_not_recorded_as_taking_nothin
 def test_the_term_no_basis_row_accounts_for_is_reduced_in_float32_too(tiny_model_and_tokenizer):
     """issue #44: the same underflow that empties a row's projection on a float16 model empties the term the
     rows cannot account for, so the unattributed energy has to be summed in float32 as well. The fixture
-    keeps every term under the smallest float16 subnormal — a flat weight row and a direction that straddles
-    zero, so the rescale factor stays near 1 — and a float16 reduction reads 0.0 for a weight the edit did
-    change."""
+    keeps every term under the smallest float16 subnormal — a flat weight and a direction that takes part of
+    each column, so the per-column rescale term is small in every entry but not in the sum — and a float16
+    reduction reads 0.0 for a weight the edit did change (issue #258)."""
     from transformers import AutoModelForCausalLM
 
     from ablator.edit.weights import apply_edit, find_edit_modules, resolve_gammas
@@ -889,7 +890,7 @@ def test_the_term_no_basis_row_accounts_for_is_reduced_in_float32_too(tiny_model
     modules = find_edit_modules(model)
     hidden = model.config.hidden_size
     direction = torch.full((hidden,), 1 / (hidden ** 0.5))
-    direction[:12] *= -1
+    direction[:4] *= -1
     direction = direction / direction.norm()
     crafted = {}
     for name in modules["mlp"]:
@@ -907,13 +908,16 @@ def test_the_term_no_basis_row_accounts_for_is_reduced_in_float32_too(tiny_model
     for name, s in stats["mlp"].items():
         W = crafted[name]
         projected = W - torch.outer(d16, d16 @ W)
-        factor = W.norm(dim=1, keepdim=True) / projected.norm(dim=1, keepdim=True).clamp_min(1e-12)
-        term = (factor - 1.0) * W
+        # The rescale is per input column, and the term it adds is `(factor - 1)` times the projected column
+        # (issue #258).
+        factor = W.norm(dim=0, keepdim=True) / projected.norm(dim=0, keepdim=True).clamp_min(1e-12)
+        term = (factor - 1.0) * projected
         # Every square rounds below the smallest float16 subnormal, so the float16 reduction is empty; the
         # record keeps the value because the reduction runs in float32.
         assert float((term ** 2).sum()) == 0.0, "the fixture has to underflow in float16"
         assert s["removed_energy_unattributed_to_rows"] > 0.0
-        assert s["removed_energy_unattributed_to_rows"] == round(float((term.to(torch.float32) ** 2).sum()), 6)
+        assert abs(s["removed_energy_unattributed_to_rows"]
+                   - round(float((term.to(torch.float32) ** 2).sum()), 6)) <= 1e-6
         checked += 1
     assert checked >= 1
 
@@ -998,18 +1002,18 @@ def test_the_stable_core_cap_stops_when_nothing_was_decided(tiny_model_and_token
 def test_the_unattributed_term_is_reduced_in_float32_without_copying_the_weight(tiny_model_and_tokenizer):
     """issue #44: the term no basis row accounts for has to be summed in float32, but a full float32 copy of
     every edited weight on every trial is what pushes a production-size reduced-precision model over the
-    memory limit. The row norms are the whole calculation, and the reduction is chunked so a float16 row
-    that rounds to zero in its own dtype is still measured."""
+    memory limit. The column norms are the whole calculation (the rescale is per input column, issue #258), and
+    the reduction is chunked so a float16 column that rounds to zero in its own dtype is still measured."""
     from transformers import AutoModelForCausalLM
 
-    from ablator.edit.weights import _row_norms, apply_edit, find_edit_modules, normalize_direction, resolve_gammas
+    from ablator.edit.weights import _col_norms, apply_edit, find_edit_modules, normalize_direction, resolve_gammas
 
     model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer).to(torch.float16)
     model.eval()
     modules = find_edit_modules(model)
     hidden = model.config.hidden_size
     direction = torch.full((hidden,), 1 / (hidden ** 0.5))
-    direction[:12] *= -1
+    direction[:4] *= -1
     direction = direction / direction.norm()
     crafted = {}
     for name in modules["mlp"]:
@@ -1028,13 +1032,15 @@ def test_the_unattributed_term_is_reduced_in_float32_without_copying_the_weight(
         # In float16 the squares of this weight round below the smallest subnormal, so a dtype reduction
         # reads as nothing was taken.
         assert float(((W ** 2).sum(dim=1)).sum()) == 0.0
-        n = _row_norms(W)
-        p = _row_norms(W - torch.outer(d16, d16 @ W))
+        n = _col_norms(W)
+        p = _col_norms(W - torch.outer(d16, d16 @ W))
         factor = n / p.clamp_min(1e-12)
         assert float((n ** 2).sum()) > 0.0
-        assert s["removed_energy_unattributed_to_rows"] == round(float(((factor - 1.0) ** 2 * n ** 2).sum()), 6)
+        # The term is `(factor - 1)` times the projected column, whose norm is `n / factor`.
+        expected = round(float(((factor - 1.0) ** 2 * p ** 2).sum()), 6)
+        assert expected > 0.0 and abs(s["removed_energy_unattributed_to_rows"] - expected) <= 1e-6
         # Chunking does not change the value.
-        assert torch.allclose(_row_norms(W, chunk_rows=4), n)
+        assert torch.allclose(_col_norms(W, chunk_rows=4), n)
 
 
 def test_a_row_total_below_the_reporting_precision_still_carries_the_breakdown(tiny_model_and_tokenizer):
