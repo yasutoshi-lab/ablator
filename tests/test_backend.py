@@ -1044,6 +1044,11 @@ def test_the_harness_results_this_call_wrote_are_the_ones_read(tmp_path, monkeyp
     # An earlier invocation's stamped log is not read as the log of the unstamped record the scores came from.
     (model_dir / "samples_gsm8k_2026-12-01T00-00-00.000001.jsonl").write_text("{}\n", encoding="utf-8")
     assert capability.sample_log(out, "gsm8k") is None
+    # A stamped log the same call wrote next to its unstamped record is that call's log (PR #231 review round 3).
+    log = "samples_gsm8k_2026-12-03T00-00-00.000001.jsonl"
+    writes[:] = [("results.json", "again"), (log, "x")]
+    capability.run_lm_eval("model", out)
+    assert capability.sample_log(out, "gsm8k") == model_dir / log
 
     # A call whose harness wrote nothing does not read what the dir already held.
     writes[:] = []

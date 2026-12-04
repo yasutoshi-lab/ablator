@@ -107,6 +107,7 @@ def run_lm_eval(
     # The results an earlier run left in the same dir are not this call's reading, so the files are read against
     # what the dir held before the harness ran (issue #175, issue #119).
     before = results_files(out_dir)
+    logs_before = results_files(out_dir, "samples_*.jsonl")
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         raise RuntimeError(f"lm_eval failed (exit {proc.returncode}):\n{proc.stderr[-4000:]}")
@@ -139,6 +140,11 @@ def run_lm_eval(
         # finds the same file, and the record names which of the harness's outputs it took (issue #175, PR #231
         # review round 2).
         "results_file": chosen.relative_to(out_dir).as_posix(),
+        # The per-item logs this call wrote, so a reused dir's earlier logs are not paired with these scores
+        # (issue #175, PR #231 review round 3).
+        "sample_logs_written": sorted(path.relative_to(out_dir).as_posix()
+                                      for path, mtime in results_files(out_dir, "samples_*.jsonl").items()
+                                      if logs_before.get(path) != mtime),
     }
     with open(out_dir / "normalized.json", "w", encoding="utf-8") as f:
         json.dump(normalized, f, ensure_ascii=False, indent=2)
@@ -1445,12 +1451,17 @@ def latest_record(records: list[Path]) -> Path | None:
     return max(records, key=str)
 
 
+def _normalized(root: Path) -> dict:
+    try:
+        data = json.loads((root / "normalized.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def _record_the_scores_were_read_from(root: Path) -> Path | None:
     """The results file `run_lm_eval` named in the dir's `normalized.json`, when it is still there (issue #175)."""
-    try:
-        named = json.loads((root / "normalized.json").read_text(encoding="utf-8")).get("results_file")
-    except (OSError, ValueError, AttributeError):
-        return None
+    named = _normalized(root).get("results_file")
     if not isinstance(named, str) or not named:
         return None
     path = root / named
@@ -1459,6 +1470,14 @@ def _record_the_scores_were_read_from(root: Path) -> Path | None:
     except ValueError:
         return None
     return path if path.is_file() else None
+
+
+def _logs_written_with_the_scores(root: Path) -> set[Path] | None:
+    """The per-item logs `run_lm_eval` named as written by the call it scored, or None when it named none."""
+    named = _normalized(root).get("sample_logs_written")
+    if not isinstance(named, list):
+        return None
+    return {(root / str(name)).resolve() for name in named}
 
 
 def file_stamp(name: str) -> str:
@@ -1478,9 +1497,13 @@ def file_stamp(name: str) -> str:
     return ""
 
 
-def results_files(out_dir: Path) -> dict[Path, int]:
-    """The harness's results files under a dir, with the time each was last written (issue #175)."""
-    return {path: path.stat().st_mtime_ns for path in out_dir.rglob("*results*.json") if path.is_file()}
+def results_files(out_dir: Path, pattern: str = "*results*.json") -> dict[Path, tuple[int, int]]:
+    """The harness's files under a dir, with the time each was last written and its size (issue #175).
+
+    The size goes with the time because a file system can stamp two writes within one clock tick with the same
+    time, and a rewrite is then told apart by what it holds."""
+    return {path: (path.stat().st_mtime_ns, path.stat().st_size) for path in out_dir.rglob(pattern)
+            if path.is_file()}
 
 
 def stamp_order(stamp: str) -> str:
@@ -1557,19 +1580,22 @@ def sample_log(arm_dir: Path, task: str, no_timestamp: bool = False) -> Path | N
         files = sample_logs(arm_dir, task, no_timestamp)
         return files[-1] if files else None
     files = sample_logs(record.parent, task, no_timestamp)
+    if _record_the_scores_were_read_from(Path(arm_dir)) == record:
+        # The record is the one `run_lm_eval` scored, so its logs are the ones that call wrote: an earlier
+        # invocation's log in a reused dir is not this run's, whatever its stamp (issue #175, PR #231 review
+        # rounds 2 and 3).
+        written = _logs_written_with_the_scores(Path(arm_dir))
+        if written is not None:
+            files = [p for p in files if p.resolve() in written]
     if not files:
         return None
     stamp = file_stamp(record.name)
     if not stamp:
         # An unstamped record names no instant, so the dir it sits in is the run. Its own unstamped log is read
         # first, and a stamped log in that dir is read only when nothing unstamped is there
-        # (issue #68, PR #80 review round 22). When the record is the one `run_lm_eval` scored, a stamped log in a
-        # reused dir is an earlier invocation's, so the task is named as having no log instead (issue #175, PR
-        # #231 review round 2).
+        # (issue #68, PR #80 review round 22).
         unstamped = [p for p in files if not file_stamp(p.name)]
-        if unstamped:
-            return unstamped[-1]
-        return None if _record_the_scores_were_read_from(Path(arm_dir)) == record else files[-1]
+        return unstamped[-1] if unstamped else files[-1]
     same_run = [p for p in files if file_stamp(p.name) == stamp]
     return same_run[-1] if same_run else None
 
