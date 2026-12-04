@@ -33,6 +33,24 @@ def test_the_row_is_read_in_float64_not_in_the_dtype_the_forward_put():
     assert read.shape == (1, 4)
 
 
+def test_the_row_is_read_on_a_device_that_can_hold_float64_when_the_model_runs_on_mps():
+    # The MPS backend carries no float64, so a row the forward put there cannot be read on the width the
+    # computation needs (issue #204, PR #212 review round 1). This host has no MPS device, so the test reads the
+    # device name the helper checks: the row comes off the MPS side before the conversion, and the record's
+    # number is still the float64 computation.
+    from ablator.evaluate import divergence
+
+    fake_mps = SimpleNamespace(type="mps")
+    real = divergence._model_device
+    divergence._model_device = lambda model: fake_mps
+    try:
+        read = divergence._last_position_logits(FakeModel(torch.zeros(1, 2, 4, dtype=torch.bfloat16)), {})
+    finally:
+        divergence._model_device = real
+    assert read.device.type == "cpu"
+    assert read.dtype == torch.float64
+
+
 def test_the_float64_computation_keeps_a_row_that_float32_rounds_to_zero():
     # At 1e8 the spacing a float32 row can keep is 8, so the two rows are one row on float32 storage: a KL read
     # on the rounded storage answers zero. The float64 row keeps the difference, and the sum reads it. A

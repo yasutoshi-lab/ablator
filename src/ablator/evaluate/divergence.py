@@ -34,8 +34,12 @@ def _last_position_logits(model, inputs, ref_device=None) -> torch.Tensor:
     out = model(**{k: (v.to(device) if hasattr(v, "to") else v) for k, v in inputs.items()})
     # The row is read in float64, not in the dtype the forward put (issue #204). A bf16 row rounded through
     # float32 can land on the other side of a bound the same row measured against, so the boundary decision is
-    # read on the computation rather than on the rounding.
-    logits = out.logits[:, -1, :].double()
+    # read on the computation rather than on the rounding. The MPS backend carries no float64, so the row is
+    # moved off the MPS device before the computation reads it (issue #204, PR #212 review round 1).
+    logits = out.logits[:, -1, :]
+    if getattr(device, "type", "") == "mps":
+        logits = logits.cpu()
+    logits = logits.double()
     return logits if ref_device is None else logits.to(ref_device)
 
 
