@@ -120,7 +120,7 @@ def stored_dtypes(artifact: Path, shard: str) -> dict[str, str]:
 def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                     attn_alphas: dict[int, float], mlp_alphas: dict[int, float],
                     norm_mode: str, model_type: str, moe_experts: str = "shared",
-                    expert_count: int | None = None) -> dict[str, Any]:
+                    expert_count: int | None = None, expert_count_named_by: str | None = None) -> dict[str, Any]:
     """Write the edited weights one shard at a time and name what the run read from where (issue #151).
 
     A shard is read, edited and released one at a time. Only the gain vectors a later shard needs stay held,
@@ -191,7 +191,9 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                 # name the axis leaves the shard as it was read, and the tensor is named as not edited rather
                 # than written under a picked axis (issue #132).
                 axis, note = expert_axis(tensor, expert_count,
-                                         "the shape the checkpoint holds against the expert count config.json put")
+                                         (f"the shape the checkpoint holds against the expert count {expert_count_named_by}"
+                                          if expert_count_named_by else
+                                          "the shape the checkpoint holds against the expert count config.json put"))
                 if axis is None:
                     experts_not_read[name] = note["read_as"]
                     continue
@@ -240,6 +242,9 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
             # cannot count it as an edited expert (issue #132).
             "moe_experts": moe_experts,
             "expert_count_named_by_config": int(expert_count) if expert_count is not None else None,
+            # The key and the block the reading took the count from: the top block or the text block the config
+            # put (issue #209).
+            "expert_count_named_by": expert_count_named_by,
             "fused_tensors_read": {name: experts_read[name] for name in sorted(experts_read)},
             "fused_tensors_not_read": {name: experts_not_read[name] for name in sorted(experts_not_read)},
             "tensors_changed": changed,

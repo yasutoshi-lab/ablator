@@ -226,7 +226,13 @@ class StrengthSearch:
         self._base_capability_nll: float | None = None
         self._capability_scores: list[tuple[float, int]] | None = None
         self.norm_mode = norm_mode
-        self.num_layers = num_layers or model.config.num_hidden_layers
+        from ..edit.weights import layer_count_from
+
+        read_layers, _layers_named_by = layer_count_from(model.config)
+        self.num_layers = num_layers or read_layers
+        if self.num_layers is None:
+            raise ValueError("No block put the key `num_hidden_layers`, so the run names the layer "
+                             "count as nothing put, not as a count of zero (issue #209)")
         self.max_new_tokens = max_new_tokens
         self.batch_size = batch_size
         self.judge = KeywordJudge()

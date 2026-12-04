@@ -42,7 +42,8 @@ class RouterCounters:
     """
 
     def __init__(self, top_k: int, position: str = "all_tokens", expert_count: int | None = None,
-                 normalization: str | None = None, normalization_named_by: str | None = None):
+                 normalization: str | None = None, normalization_named_by: str | None = None,
+                 expert_count_named_by: str | None = None):
         if position not in POSITIONS:
             raise ValueError(f"The position {position!r} is not one of {POSITIONS}, so the count cannot name "
                              "which tokens it read")
@@ -52,8 +53,10 @@ class RouterCounters:
         self.top_k = int(top_k)
         self.position = position
         # The expert count the config put, used when the router answers with indices and the shape
-        # cannot name it (issue #133, PR #169 review round 1).
+        # cannot name it (issue #133, PR #169 review round 1). The block that put the count is named apart, so a
+        # wrapper config that put the key on its text block cannot be read as the top config put it (issue #209).
         self.expert_count = int(expert_count) if expert_count is not None else None
+        self.expert_count_named_by = expert_count_named_by
         # The function the router uses, named by the config or by the flag the run used. `None` is a run that
         # named nothing, not a default the count picked for it (issue #192).
         self.normalization = normalization
@@ -75,6 +78,16 @@ class RouterCounters:
         self.max_index_seen: dict[int, int] = {}
         self.tokens_read: dict[int, int] = {}
         self.rows_read: dict[int, int] = {}
+
+    def expert_count_phrase(self) -> str:
+        """The side that put the expert count, as the record names it (issue #133, PR #169 review round 1, #209).
+
+        A count read on the top config keeps the phrase the top block names, and a count read through the text
+        block is named as the text block put it. A count the run did not name is not read as a count the config
+        put.
+        """
+        return f"the expert count {self.expert_count_named_by}" if self.expert_count_named_by else \
+            "the expert count the config put"
 
     def rows_view(self, tensor: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor | None:
         """The (batch, seq, last) view the mask names, read from the block the router answered with (issue #133).
@@ -197,12 +210,12 @@ class RouterCounters:
             applied, eligible = None, list(floats)
         prob_row = eligible[0] if len(eligible) == 1 else None
         if prob_row is not None:
-            experts, named_by = int(prob_row.shape[-1]), ("the expert count the config put" if count is not None
-                                                          and int(prob_row.shape[-1]) == int(count)
-                                                          else "the shape the router put")
+            experts, named_by = int(prob_row.shape[-1]), (self.expert_count_phrase() if count is not None
+                                                           and int(prob_row.shape[-1]) == int(count)
+                                                           else "the shape the router put")
         elif ints:
             experts = int(count) if count else (int(picked.max()) + 1 if picked.numel() else 0)
-            named_by = ("the expert count the config put" if count else
+            named_by = (self.expert_count_phrase() if count else
                         "the largest index the router put, not the expert count the config named")
         else:
             # The selection was read on the row the router put, so the table is sized from that row even when the
@@ -246,7 +259,7 @@ class RouterCounters:
         if experts_named_by == "the shape the router put":
             named_by = experts_named_by
         elif self.expert_count is not None and experts == int(self.expert_count):
-            named_by = "the expert count the config put"
+            named_by = self.expert_count_phrase()
         else:
             named_by = experts_named_by
         row_counts = self.counts.setdefault(layer, [0] * experts)
@@ -524,15 +537,16 @@ def no_router_reason(config) -> str:
     """The error names apart the side the hook read no name on, and the side the model names no router (issue #208).
 
     A config that put an expert count names a model that chooses experts: when the hook attached nothing, the run
-    read no module by the names it knows, and that is not the same as a model with no routers. A config that put
-    no count names nothing as a router, so the run can only say that no name put a router on the side the hook
-    reads.
+    read no module by the names it knows, and that is not the same as a model with no routers. The count is read
+    through the block that put it (issue #209), so a wrapper config names its text block as the side that put the
+    count. A config that put no count names nothing as a router, so the run can only say that no name put a router
+    on the side the hook reads.
     """
     from ..edit.weights import expert_count_from
 
-    count = expert_count_from(config)
+    count, count_named_by = expert_count_from(config)
     if count is not None:
-        return (f"the hook read no module by the names it knows for routers (`gate` or `router`), but the config "
+        return (f"the hook read no module by the names it knows for routers (`gate` or `router`), but {count_named_by} "
                 f"put {count} experts, so the model names routers the hook did not look at")
     return "the model names no router the hook can count on, so no selection was read"
 
@@ -546,10 +560,9 @@ def scoring_function_from(config) -> tuple[str | None, str | None]:
     """
     if config is None:
         return None, None
-    blocks = [("the config", config), ("the text block the config put", getattr(config, "text_config", None))]
-    for where, block in blocks:
-        if block is None:
-            continue
+    from ..edit.weights import config_blocks
+
+    for where, block in config_blocks(config):
         for key in SCORING_KEYS:
             value = block.get(key) if isinstance(block, dict) else getattr(block, key, None)
             if value in NORMALIZATIONS:

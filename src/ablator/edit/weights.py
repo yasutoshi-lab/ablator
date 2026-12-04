@@ -122,20 +122,52 @@ def expert_axis(param: torch.Tensor, expert_count: int | None, named_by: str) ->
                   "expert_count_named_by_the_record": int(expert_count) if expert_count is not None else None}
 
 
-def expert_count_from(config) -> int | None:
-    """The expert count the model put, read from the keys the families use (issue #132, PR #167 review round 1).
+def config_blocks(config) -> list[tuple[str, Any]]:
+    """The blocks a config can put the model's keys on, in the order the reading takes them (issue #192, #209).
+
+    A wrapper config puts the model's keys on its text block, so a reading that names a key has to say which
+    block put it. A block that put no key answers nothing, and the reading names which block answered so the
+    record can separate the two sides.
+    """
+    if config is None:
+        return []
+    blocks = [("the config", config)]
+    text = config.get("text_config") if isinstance(config, dict) else getattr(config, "text_config", None)
+    if text is not None:
+        blocks.append(("the text block the config put", text))
+    return blocks
+
+
+def expert_count_from(config) -> tuple[int | None, str | None]:
+    """The expert count the model put, and the key and block that named it, read from the keys the families use
+    (issue #132, PR #167 review round 1, issue #192, #209).
 
     A config that names the count under one key and a checkpoint that names it under another would decide the
     axis on one side and leave the fused tensor unchanged on the other, so both sides read through this. A
+    wrapper config puts the model's keys on its text block, so the record names which block put the count. A
     config that put no count is named as nothing put, not as a count of zero.
     """
-    if config is None:
-        return None
-    for key in ("num_experts", "n_experts"):
-        value = config.get(key) if isinstance(config, dict) else getattr(config, key, None)
+    for where, block in config_blocks(config):
+        for key in ("num_experts", "n_experts"):
+            value = block.get(key) if isinstance(block, dict) else getattr(block, key, None)
+            if value:
+                return int(value), f"the key {key} on {where}"
+    return None, None
+
+
+def layer_count_from(config) -> tuple[int | None, str | None]:
+    """The layer count the model put, and the key and block that named it (issue #209, #195).
+
+    The direct reads called the top block `the config` even when a wrapper put the key on its text block, so
+    every side that sizes a kernel or a candidate list reads through here. A config that put no layer count
+    answers nothing put, which is not a count of zero: a run that read `or 0` sized a kernel for a model with
+    no layers instead of naming the side that put nothing.
+    """
+    for where, block in config_blocks(config):
+        value = block.get("num_hidden_layers") if isinstance(block, dict) else getattr(block, "num_hidden_layers", None)
         if value:
-            return int(value)
-    return None
+            return int(value), f"the key num_hidden_layers on {where}"
+    return None, None
 
 
 HYPER_CONNECTION_KEYS = ("hyper_connections", "num_residual_streams", "n_hyper_connections")
@@ -190,9 +222,9 @@ def find_edit_modules(model, moe_experts: str = "shared") -> dict[str, Any]:
         raise ValueError(f"The model puts {streams} residual streams. Ablator resolves one stream per layer, so "
                          "the direction this edit reads is not the stream the model keeps (issue #135)")
     attn, mlp, fused, excluded = [], [], [], []
-    count = expert_count_from(config)
-    named_by = ("the shape the parameter carries against the expert count the model put" if count is not None
-                else "the shape the parameter carries, with no expert count the model put")
+    count, count_named_by = expert_count_from(config)
+    named_by = (f"the shape the parameter carries against the expert count {count_named_by}" if count is not None
+                else "the shape the parameter carries, with no expert count put by the config or its text block")
     for name, module in model.named_modules():
         if not isinstance(module, torch.nn.Linear):
             continue

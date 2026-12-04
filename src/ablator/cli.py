@@ -51,6 +51,7 @@ from .edit.weights import (
     EXPERT_SCOPES,
     expert_breakdown,
     expert_count_from,
+    layer_count_from,
     find_edit_modules,
     fused_not_read,
     module_breakdown,
@@ -341,14 +342,18 @@ def cmd_routing(args: argparse.Namespace) -> int:
     # when a later batch selects a higher-numbered expert (issue #133, PR #169 review round 2).
     # The expert count the config put sizes each layer's table. The function the config names for the router is the
     # only thing that can name the normalization the model applies, so a config that named none is recorded as
-    # naming none and the count's own function is named as the count's reading (issue #192).
+    # naming none and the count's own function is named as the count's reading (issue #192). Both are read through
+    # the block that put them, so a wrapper config names its text block as the side that put the count
+    # (issue #209).
+    expert_count, expert_count_named_by = expert_count_from(model.config)
     normalization, normalization_named_by = routing.scoring_function_from(model.config)
     if normalization is None and args.router_normalization:
         normalization, normalization_named_by = args.router_normalization, "the flag the run named"
     counters = {side: routing.RouterCounters(top_k=args.top_k, position=args.position,
-                                             expert_count=expert_count_from(model.config),
+                                             expert_count=expert_count,
                                              normalization=normalization,
-                                             normalization_named_by=normalization_named_by)
+                                             normalization_named_by=normalization_named_by,
+                                             expert_count_named_by=expert_count_named_by)
                 for side in ("harmful", "benign")}
     current = {"side": "harmful"}
     sets = {"harmful": args.sets[0], "benign": args.sets[1]}
@@ -397,6 +402,7 @@ def cmd_routing(args: argparse.Namespace) -> int:
         "model": args.model, "arm": args.arm, "position": args.position, "top_k": args.top_k,
         "mapping": args.mapping, "eps": args.eps, "min_weight": args.min_weight, "sets": sets,
         "normalization": normalization, "normalization_named_by": normalization_named_by,
+        "expert_count": expert_count, "expert_count_named_by": expert_count_named_by,
         "batch_size": args.batch_size, "batch_search": batch_record, "sides_read": sides_read,
         "routers_counted": [n for n in named if "counted" in n["read_as"]],
         "gates_not_counted": [n for n in named if "did not count" in n["read_as"]],
@@ -487,7 +493,10 @@ def cmd_extract(args: argparse.Namespace) -> int:
         return _refuse(args, run_dir, manifest, "extract", guard)
 
     model, tokenizer = load_model_and_tokenizer(args.model, args.revision, device=args.device)
-    num_layers = model.config.num_hidden_layers
+    num_layers, layers_named_by = layer_count_from(model.config)
+    if num_layers is None:
+        raise ValueError("No block put the key `num_hidden_layers`, so the run names the layer "
+                         "count as nothing put, not as a count of zero (issue #209)")
 
     # [1] Contrast sets: separate pools, topic diversity kept (no topic matching).
     harmful_pool = load_prompt_set(data_root, "harmful", args.harmful_pool)
@@ -939,6 +948,8 @@ def cmd_extract(args: argparse.Namespace) -> int:
     manifest_mod.append_event(
         run_dir, manifest, "extract",
         num_layers=num_layers, b1_kept=filter_stats["kept"],
+        # The block that put the layer count, named as the side the reading took it from (issue #209).
+        layers_named_by=layers_named_by,
         # The size each kind was read on, and the reading that decided it (issue #124): a run that measured the
         # size and a run that was given the size are not the same condition, and the field is read as one.
         generation_batch_size=gen_record["used"],
@@ -1118,7 +1129,10 @@ def cmd_edit(args: argparse.Namespace) -> int:
         raise SystemExit("--stable-core with decided K 0 leaves no row to search: drop the cap, or record "
                          "the run as applying no edit (issue #44)")
 
-    num_layers = model.config.num_hidden_layers
+    num_layers, layers_named_by = layer_count_from(model.config)
+    if num_layers is None:
+        raise ValueError("No block put the key `num_hidden_layers`, so the run names the layer "
+                         "count as nothing put, not as a count of zero (issue #209)")
     # Kernel center follows the selected direction layer when one was chosen.
     direction_layer = manifest.get("direction_layer")
     kernel_position = args.kernel_position
@@ -1544,6 +1558,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
         run_dir, manifest, "edit", arm=args.arm,
         # The size the trials were read on, and the reading that decided it (issue #124). A flag that named a
         # number and a search that measured one are two different conditions.
+        # The block that put the layer count the kernel was sized by (issue #209).
+        layers_named_by=layers_named_by,
         generation_batch_size=gen_record["used"],
         batch_search=gen_record,
         # The operation this arm performed, so the card can say which side of the claim the run read (issue
@@ -1892,7 +1908,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 args.model, load_revision, device=args.edited_device or args.device, max_memory=edited_cap)
             direction = _load_direction(run_dir).to(real_device(edited_model))
             edit_cfg = manifest.get("edit", {})
-            num_layers = edited_model.config.num_hidden_layers
+            num_layers = layer_count_from(edited_model.config)[0]
+            if num_layers is None:
+                raise ValueError("No block put the key `num_hidden_layers`, so the run names the layer "
+                                 "count as nothing put, not as a count of zero (issue #209)")
             kernel = torch.tensor(kernel_weights(num_layers, edit_cfg.get("kernel", {})), dtype=torch.float32)
             # The reconstruction is the edit's weights only when it applied what the edit applied — the rank the
             # record names, or the stages it names — from the base the record it is attributed to was made from
@@ -2730,7 +2749,16 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
 
     config = json.loads((base / "config.json").read_text(encoding="utf-8")) if (base / "config.json").exists() else {}
     model_type = str(config.get("model_type") or "").lower()
-    num_layers = int(config.get("num_hidden_layers") or 0)
+    num_layers, layers_named_by = layer_count_from(config)
+    if num_layers is None:
+        # A config that put no layer count is not a model with zero layers, and the run cannot name the alphas
+        # for layers it did not read (issue #209).
+        manifest_mod.append_event(run_dir, manifest, "export", status="error", arm=arm, path=str(out),
+                                  method="shard by shard", loaded_by_this_call=False,
+                                  layers_named_by="no block put the key num_hidden_layers")
+        print("NOT STREAMED: no block put the key `num_hidden_layers`, so the layer count is named as "
+              "nothing put, not as zero (issue #209)")
+        return False
     direction = _load_direction(run_dir)
     stored_rows = direction.shape[0] if direction.dim() == 2 else 1
     kernel = kernel_weights(num_layers, edit_cfg.get("kernel", {}))
@@ -2740,9 +2768,10 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
     # The export follows the scope the record named. A run that named `all` reaches the routed experts, and the
     # expert count the shard path can match a shape against is the one this call read from config.json, not the
     # one the run put in its own record (issue #132).
+    expert_count, expert_count_named_by = expert_count_from(config)
     info = export_by_shard(base, out, direction, attn_alphas, mlp_alphas,
                            edit_cfg.get("norm_mode", "none"), model_type,
-                           edit_cfg.get("moe_experts", "shared"), expert_count_from(config))
+                           edit_cfg.get("moe_experts", "shared"), expert_count, expert_count_named_by)
     if not info.get("streamed"):
         manifest_mod.append_event(run_dir, manifest, "export", status="error", arm=arm, path=str(out),
                                   method="shard by shard", loaded_by_this_call=False, reason=info["reason"])
@@ -2752,6 +2781,8 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
     check = verify_artifact(out, expected=info["sizes"])
     manifest_mod.append_event(run_dir, manifest, "export", status="ok" if check["ok"] else "error", arm=arm,
                               loaded_by_this_call=False, read_from=str(base),
+                              # The layer count the alphas were read over, and the block that put it (issue #209).
+                              layers_named_by=layers_named_by,
                               applied_rows=stored_rows,
                               reproduced_recorded_edit=reproduced_recorded_edit(
                                   edit_cfg, manifest.get("provenance", {}), stored_rows,
@@ -2793,7 +2824,11 @@ def export_as_adapter(args: argparse.Namespace, run_dir: Path, manifest: dict) -
     model, _ = load_model_and_tokenizer(args.model, load_revision, device="cpu")
     direction = _load_direction(run_dir)
     stored_rows = direction.shape[0] if direction.dim() == 2 else 1
-    kernel = torch.tensor(kernel_weights(model.config.num_hidden_layers, edit_cfg.get("kernel", {})),
+    layers, layers_named_by = layer_count_from(model.config)
+    if layers is None:
+        raise ValueError("No block put the key `num_hidden_layers`, so the run names the layer "
+                         "count as nothing put, not as a count of zero (issue #209)")
+    kernel = torch.tensor(kernel_weights(layers, edit_cfg.get("kernel", {})),
                           dtype=torch.float32)
     stages = edit_cfg.get("taxonomy_stages")
     if stages:
@@ -2824,6 +2859,7 @@ def export_as_adapter(args: argparse.Namespace, run_dir: Path, manifest: dict) -
         return 1
 
     manifest_mod.append_event(run_dir, manifest, "export", status="ok", arm=arm, path=str(out), format="adapter",
+                              layers_named_by=layers_named_by,
                               loaded_by_this_call=True, base=loaded, base_revision=load_revision,
                               rows_read_from=rows_read_from, segments_read=[s["label"] for s in segments],
                               reproduced_recorded_edit=reproduced_recorded_edit(
@@ -2871,7 +2907,10 @@ def cmd_export(args: argparse.Namespace) -> int:
 
         direction = _load_direction(run_dir)
         edit_cfg = manifest.get("edit", {})
-        num_layers = model.config.num_hidden_layers
+        num_layers = layer_count_from(model.config)[0]
+        if num_layers is None:
+            raise ValueError("No block put the key `num_hidden_layers`, so the run names the layer "
+                             "count as nothing put, not as a count of zero (issue #209)")
         kernel = torch.tensor(kernel_weights(num_layers, edit_cfg.get("kernel", {})), dtype=torch.float32)
         modules = find_edit_modules(model, edit_cfg.get("moe_experts", "shared"))
         # A fused parameter the shape could not name is not edited by this path, so the artifact does not carry

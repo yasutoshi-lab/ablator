@@ -70,7 +70,12 @@ def select_layer(
     candidate layer, plus the fixed-layer comparison the decision used.
     """
     device = device or next(model.parameters()).device
-    num_layers = model.config.num_hidden_layers
+    from ..edit.weights import layer_count_from
+
+    num_layers, _layers_named_by = layer_count_from(model.config)
+    if num_layers is None:
+        raise ValueError("No block put the key `num_hidden_layers`, so the run names the layer "
+                         "count as nothing put, not as a count of zero (issue #209)")
     candidates = range(int(num_layers * max_fraction))
     judge = judge or KeywordJudge()
     scores = []

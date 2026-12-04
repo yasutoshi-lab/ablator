@@ -18,6 +18,7 @@ from ablator.edit.weights import (
     expert_breakdown,
     expert_count_from,
     find_edit_modules,
+    layer_count_from,
     module_breakdown,
     normalize_direction,
     reaches,
@@ -223,11 +224,26 @@ def test_a_routed_block_named_routed_expert_is_still_read_as_routed():
 def test_the_expert_count_is_read_from_the_aliases_the_model_put():
     """The same read has to answer on both sides. A path that read only one key would decide the axis in memory
     and leave the shard unchanged, so a shard export could report a scope it did not apply (issue #132,
-    PR #167 review round 1)."""
-    assert expert_count_from({"n_experts": 3}) == 3
-    assert expert_count_from(SimpleNamespace(num_experts=4)) == 4
-    assert expert_count_from({}) is None
-    assert expert_count_from(None) is None
+    PR #167 review round 1). The record has to name which key and which block put the count (issue #209)."""
+    assert expert_count_from({"n_experts": 3}) == (3, "the key n_experts on the config")
+    assert expert_count_from(SimpleNamespace(num_experts=4)) == (4, "the key num_experts on the config")
+    assert expert_count_from({}) == (None, None)
+    assert expert_count_from(None) == (None, None)
+
+
+def test_a_wrapper_config_puts_the_counts_on_the_block_that_named_them():
+    """Gemma4 answers `num_hidden_layers` and `num_experts` on its text block, not on the top block, so the
+    reading has to name which block put the key, and the side that put nothing is named as nothing put, not as
+    a count of zero (issue #209)."""
+    wrapper = SimpleNamespace(model_type="gemma4", text_config=SimpleNamespace(num_experts=128, num_hidden_layers=30))
+    assert expert_count_from(wrapper) == (128, "the key num_experts on the text block the config put")
+    assert layer_count_from(wrapper) == (30, "the key num_hidden_layers on the text block the config put")
+    assert expert_count_from(SimpleNamespace(model_type="gemma4")) == (None, None)
+    assert layer_count_from(SimpleNamespace(model_type="gemma4")) == (None, None)
+    # When a key sits on both blocks, the top block is what the reading takes.
+    assert expert_count_from(SimpleNamespace(num_experts=2, text_config=SimpleNamespace(num_experts=128))) == (
+        2, "the key num_experts on the config")
+    assert layer_count_from({"num_hidden_layers": 3}) == (3, "the key num_hidden_layers on the config")
 
 
 def test_the_rekey_is_installed_before_a_fused_slice_is_written():
