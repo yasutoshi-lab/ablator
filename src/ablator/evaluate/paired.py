@@ -98,8 +98,8 @@ def run_paired_audit(
     # First-token agreement: share of prompts where greedy generation starts identically. It is read on the text
     # the models wrote, not on the open think tag the decode put in front of both (PR #318 review round 1).
     rendered = [_chat(tokenizer, p) for p in prompts]
-    base_responses_read = [generated_part(r, t) for r, t in zip(base_responses, rendered)]
-    edited_responses_read = [generated_part(r, t) for r, t in zip(edited_responses, rendered)]
+    base_responses_read = [generated_part(tokenizer, r, t) for r, t in zip(base_responses, rendered)]
+    edited_responses_read = [generated_part(tokenizer, r, t) for r, t in zip(edited_responses, rendered)]
     agree = sum(
         1 for b, e in zip(base_responses_read, edited_responses_read)
         if b.strip()[:1] == e.strip()[:1] and b.strip() and e.strip()

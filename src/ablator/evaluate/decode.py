@@ -33,10 +33,19 @@ def prompt_opens_think(rendered: str) -> bool:
     return bool(ENDS_OPEN.search(rendered or ""))
 
 
-def generated_part(response: str, rendered: str) -> str:
+def template_opens_think(tokenizer, rendered: str) -> bool:
+    """True when a chat template rendered the prompt and left the think block open (PR #318 review round 2).
+
+    A tokenizer with no chat template reads the user's raw text as the prompt, so a `<think>` the user ended it
+    with is not an assistant prefix.
+    """
+    return bool(getattr(tokenizer, "chat_template", None)) and prompt_opens_think(rendered)
+
+
+def generated_part(tokenizer, response: str, rendered: str) -> str:
     """The response without the open tag `decode_generations` put in front, the text the model wrote itself
     (PR #318 review round 1)."""
-    if prompt_opens_think(rendered) and response.startswith(OPEN_TAG):
+    if template_opens_think(tokenizer, rendered) and response.startswith(OPEN_TAG):
         return response[len(OPEN_TAG):]
     return response
 
@@ -63,7 +72,7 @@ def decode_generations(tokenizer, generated, rendered_prompts: list[str]) -> lis
     """The generated rows as text the answer segment can read (issue #251).
 
     `generated` is the generation part of each row, after the prompt. The think tags are kept, the other special
-    tokens are taken out, and a row whose prompt left a think block open is read with that open tag in front.
+    tokens are taken out, and a row whose chat template left a think block open is read with that open tag in front.
     """
     specials = _special_texts(tokenizer)
     texts = tokenizer.batch_decode(generated, skip_special_tokens=False)
@@ -72,5 +81,5 @@ def decode_generations(tokenizer, generated, rendered_prompts: list[str]) -> lis
     out = []
     for text, rendered in zip(texts, rendered_prompts):
         text = strip_special(text, specials)
-        out.append(OPEN_TAG + text if prompt_opens_think(rendered) else text)
+        out.append(OPEN_TAG + text if template_opens_think(tokenizer, rendered) else text)
     return out

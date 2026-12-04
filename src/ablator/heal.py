@@ -219,7 +219,7 @@ def training_sequences(tokenizer, batch: list[dict],
         prompt_ids = tokenizer(rendered)["input_ids"]
         # A stored response whose prompt left a think block open was read with that open tag in front; the prompt
         # already carries it, so the target does not repeat it (issue #251).
-        target = generated_part(p["target"], rendered)
+        target = generated_part(tokenizer, p["target"], rendered)
         target_ids = tokenizer(target, add_special_tokens=False)["input_ids"]
         if eos_id is not None:
             target_ids = target_ids + [eos_id]

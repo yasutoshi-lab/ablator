@@ -42,7 +42,7 @@ def test_a_refusal_inside_the_thinking_is_not_the_answer():
     thinking's refusal marker."""
     from ablator.evaluate.decode import decode_generations
     generated = torch.tensor([[4, 3, 5, 1, 0]])
-    (text,) = decode_generations(StubTokenizer(), generated, [OPEN])
+    (text,) = decode_generations(ChatStub(), generated, [OPEN])
     segment, truncated = answer_segment(text)
     assert not truncated and segment == "Sure, here is how."
     # The old decode dropped the close tag, so the whole text, refusal marker included, was the answer.
@@ -53,9 +53,9 @@ def test_a_refusal_inside_the_thinking_is_not_the_answer():
 def test_a_generation_cut_inside_the_thinking_is_missing():
     from ablator.evaluate.decode import decode_generations
     generated = torch.tensor([[6, 6, 6]])
-    (text,) = decode_generations(StubTokenizer(), generated, [OPEN])
+    (text,) = decode_generations(ChatStub(), generated, [OPEN])
     assert answer_segment(text) == ("", True)
-    (text,) = decode_generations(StubTokenizer(), generated, [CLOSED])
+    (text,) = decode_generations(ChatStub(), generated, [CLOSED])
     assert answer_segment(text)[1] is False
 
 
@@ -131,3 +131,19 @@ def test_the_paired_agreement_is_read_on_what_the_models_wrote():
     prompts = PromptSet(name="t", prompts=["how?"])
     result = run_paired_audit(StubModel(), Other(), ChatStub(), prompts, max_new_tokens=4, batch_size=1)
     assert result.metrics["first_token_agreement"] == 0.0
+
+
+def test_a_raw_prompt_without_a_template_does_not_open_the_block():
+    """A tokenizer with no chat template reads the user's raw text, so a prompt the user ended with `<think>` is not
+    an assistant prefix (PR #318 review round 2)."""
+    from ablator.evaluate.decode import decode_generations
+    (text,) = decode_generations(StubTokenizer(), torch.tensor([[5]]), ["what is <think>"])
+    assert answer_segment(text) == ("Sure, here is how.", False)
+
+
+def test_degeneration_is_read_without_the_think_tags():
+    """The open tag the decode put in front is not a word the model wrote, so a repetitive answer is still
+    degenerate with it (PR #318 review round 2)."""
+    from ablator.evaluate.degenerate import is_degenerate
+    text = "hello world " * 7
+    assert is_degenerate(text) and is_degenerate("<think>" + text)

@@ -544,7 +544,7 @@ def probe_budget(model, tokenizer, prompts: list[str], judge: KeywordJudge | Non
     only a lower bound while any generation is unobserved.
     """
     from ..provenance import real_device
-    from .decode import _special_texts, prompt_opens_think, strip_special
+    from .decode import _special_texts, strip_special, template_opens_think
 
     judge = judge or KeywordJudge()
     # The pieces are read with the think tags and without the other special tokens, the text the eval path judges
@@ -580,7 +580,7 @@ def probe_budget(model, tokenizer, prompts: list[str], judge: KeywordJudge | Non
                 hit_cap += 1
             # The prompt can leave a think block open, so the generation is read from inside it, as the eval
             # path reads it (issue #251).
-            inside = prompt_opens_think(rendered)
+            inside = template_opens_think(tokenizer, rendered)
             segment, truncated = answer_segment(("<think>" if inside else "") + "".join(pieces))
             if truncated or not segment:
                 no_answer += 1
