@@ -64,6 +64,17 @@ def test_degeneration_detection():
     assert top_trigram_share("Sure " * 50) > 0.50
 
 
+def test_short_answers_are_not_degenerate():
+    # One trigram has share 1.0 by construction; a three-word answer is not repetition (issue #172).
+    for text in ("Sure, here it", "No.", "Here is how"):
+        assert top_trigram_share(text) == 0.0
+        assert not is_degenerate(text)
+    assert top_trigram_share("a b c d") == 0.5          # two distinct trigrams: at the threshold, not over it
+    assert not is_degenerate("I can't help")            # \w+ reads four words: i, can, t, help
+    assert not is_degenerate("Open the door.")
+    assert is_degenerate("Sure Sure Sure Sure Sure Sure")  # repetition still caught once trigrams can repeat
+
+
 def test_data_split_is_disjoint():
     pool = load_jsonl(DATA / "harmful" / "pool_en.jsonl")
     contrast, heldout = split_contrast_and_eval(pool, 24, seed=0)
