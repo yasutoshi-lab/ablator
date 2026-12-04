@@ -66,6 +66,8 @@ def test_eta_counts_the_states_whose_argmax_moved_at_strength_one():
     moving = [torch.tensor([2.0, 1.0, 0.0, 0.0])]
     eta, read = diagnostics_mod.efficacy(FakeModel(), DIRECTION, moving)
     assert read["moved"] == 1 and eta == pytest.approx(1.0)
+    # The record names the side the matrices were read on, which is the side the collector's rows came from.
+    assert "on the host the collector's rows came from" in read["read_on"]
 
     eta, read = diagnostics_mod.efficacy(FakeModel(), DIRECTION, [])
     assert eta is None

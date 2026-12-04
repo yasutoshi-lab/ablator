@@ -14,7 +14,9 @@ records them as diagnostics without changing how any intervention runs.
 The definitions are the paper's (arXiv 2611.20148, read 2026-12-04), and the record names the sets each side was
 read on. A side that put no state answers nothing put, so it is recorded as unmeasured with the reason, not as a
 zero: an ω computed on an empty benign set is not an ω of zero, and a behavior side with no state cannot show an
-argmax that moved.
+argmax that moved. The reading happens on the host, the same side the collector's rows come from, because the
+unembedding and the final gain are read there too; mixing a card's weight with a host row is not a reading the
+record can name (issue #118, issue #201).
 
 G is the diagonal gain of the final RMSNorm, W_U the unembedding, d the hidden size. A model that puts no final
 gain answers no gain, and the record says the footprint was read without the gain rather than reading one that
@@ -75,25 +77,29 @@ def collapse_index(model, direction: torch.Tensor, states: list[torch.Tensor], s
     """β_s for each state, as the paper writes it (issue #201).
 
     `gain` is the final RMSNorm's diagonal gain. A model that put no gain is read without it, and the record
-    says which side that is, because a footprint read without the gain is not the paper's footprint.
+    says which side that is, because a footprint read without the gain is not the paper's footprint. The
+    matrices are read on the host, the same side the collector's rows came from: a call that keeps the
+    unembedding on a card and the states on the host raises on the multiplication instead of reading it
+    (issue #118, issue #201).
     """
     lm_head = getattr(model, "lm_head", None)
     if lm_head is None or not states:
         return []
     d = int(states[0].numel())
     u = direction.double() / direction.norm()
-    w_u = lm_head.weight.double()
-    g = gain.double() if gain is not None else torch.ones(d, dtype=torch.float64)
+    w_u = lm_head.weight.double().cpu()
+    g = gain.double().cpu() if gain is not None else torch.ones(d, dtype=torch.float64)
     footprint = w_u @ (g * u)
     sigma_f = vocab_spread(footprint)
     out = []
     for h in states:
-        spread = vocab_spread(w_u @ (g * (h.double() / _rms(h))))
+        h = h.double().cpu()
+        spread = vocab_spread(w_u @ (g * (h / _rms(h))))
         if spread == 0.0:
             # A state whose logits put no spread has no ratio the index can read; the paper's β is undefined
             # there, and the record names the state instead of reading an infinity as a number.
             continue
-        cosine = float(h.double() @ u / (h.double().norm()))
+        cosine = float(h @ u / h.norm())
         out.append(strength * math.sqrt(d) * abs(cosine) * sigma_f / spread)
     return out
 
@@ -103,26 +109,30 @@ def efficacy(model, direction: torch.Tensor, states: list[torch.Tensor],
     """η: the share of states whose argmax token moves under the strength-1 projection (issue #201).
 
     The comparison is the unsteered logits against the steered ones read through the same final norm. A side
-    that put no state answers nothing put, not a share of zero.
+    that put no state answers nothing put, not a share of zero. The matrices are read on the host, the same
+    side the collector's rows came from, so the reading does not mix a card's weight with a host row
+    (issue #118, issue #201).
     """
     lm_head = getattr(model, "lm_head", None)
     if lm_head is None or not states:
         return None, {"read_on": "no state", "moved": 0, "states": 0}
     d = int(states[0].numel())
     u = direction.double() / direction.norm()
-    g = gain.double() if gain is not None else torch.ones(d, dtype=torch.float64)
+    w_u = lm_head.weight.double().cpu()
+    g = gain.double().cpu() if gain is not None else torch.ones(d, dtype=torch.float64)
     moved = 0
     for h in states:
-        h = h.double()
+        h = h.double().cpu()
         plain = h / _rms(h)
         steered = h - (h @ u) * u
         # A state that sits on the direction has nothing left after the projection, and a zero vector names no
         # spread the argmax could read; the record keeps that state as a reading that cannot move, not as a
         # division by its own rms (issue #201).
         steered = steered / _rms(steered) if float(steered.norm()) else steered
-        if int((lm_head.weight.double() @ (g * plain)).argmax()) != int((lm_head.weight.double() @ (g * steered)).argmax()):
+        if int((w_u @ (g * plain)).argmax()) != int((w_u @ (g * steered)).argmax()):
             moved += 1
-    return moved / len(states), {"read_on": f"the {len(states)} behavior states the run read",
+    return moved / len(states), {"read_on": f"the {len(states)} behavior states the run read, on the host the "
+                                            "collector's rows came from",
                                  "moved": moved, "states": len(states)}
 
 
