@@ -3010,6 +3010,19 @@ def cmd_eval(args: argparse.Namespace) -> int:
 # -- [5] export -------------------------------------------------------------------
 
 
+def adapter_bias_missing(edit_cfg: dict, biases: dict) -> tuple[dict, str]:
+    """The biases a pair lacks against the recorded edit, and how they were read (PR #330 review round 3).
+
+    A record made under the bias rule projected the biases, so a pair that leaves them is not that edit. A record
+    made before it left them as stored, which is what a pair leaves too, so they are not an omission there.
+    """
+    if not biases:
+        return {}, "no bias the strengths reach"
+    if (edit_cfg or {}).get("bias_rule") == BIAS_RULE:
+        return dict(biases), "the recorded edit projected these biases, so the write lacks them"
+    return {}, "the recorded edit names no bias rule and left these biases as stored, as the write does"
+
+
 def _strengths_by_side(edit_cfg: dict, kernel) -> tuple[dict, dict]:
     """The strength each layer's attention and MLP side ran at, any stage counted (PR #330 review round 2)."""
     stages = edit_cfg.get("taxonomy_stages") or [{"alpha_attn": edit_cfg.get("alpha_attn") or 0.0,
@@ -3223,6 +3236,10 @@ def export_as_adapter(args: argparse.Namespace, run_dir: Path, manifest: dict) -
     # A pair is a delta on the weight, so the biases the edit projected are not in the write either (issue #262).
     biases = bias_omitted(model, segments, modules, kernel)
     record["bias_not_written"] = biases
+    # A record made under the bias rule projected these biases, so a pair that leaves them is not that edit. A record
+    # made before it left them as stored, which is what a pair leaves too, so they are not an omission there
+    # (PR #330 review round 3).
+    bias_missing, record["bias_not_written_read_as"] = adapter_bias_missing(edit_cfg, biases)
 
     if record["refused"]:
         manifest_mod.append_event(run_dir, manifest, "export", status="refused", arm=arm, path=str(out),
@@ -3237,7 +3254,7 @@ def export_as_adapter(args: argparse.Namespace, run_dir: Path, manifest: dict) -
                               reproduced_recorded_edit=reproduced_recorded_edit(
                                   edit_cfg, manifest.get("provenance", {}), stored_rows, loaded,
                                   manifest.get("events", []), path="adapter",
-                                  fused_not_written={**omitted, **biases}, biases_reached=sorted(biases)), **record)
+                                  fused_not_written={**omitted, **bias_missing}), **record)
     if not record["written"]:
         # A run whose alphas reach no module wrote no pair, so no dir was created. The record names the case as
         # nothing written, not as an adapter the next call would read (issue #149, PR #165 review round 2).

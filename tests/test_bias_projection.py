@@ -183,3 +183,22 @@ def test_a_one_dimensional_fused_bias_is_not_read_as_a_modules_bias(tmp_path):
     name = "model.layers.0.mlp.experts.down_proj_bias"
     assert torch.equal(wrote[name], source[name].to(torch.bfloat16))
     assert name in info["fused_tensors_not_read"]
+
+
+
+def test_the_adapter_reads_a_legacy_record_by_the_biases_it_left():
+    """A pair leaves the biases as a record made before the bias rule left them, so that record is reproduced;
+    a record made under the rule projected them, so it is not (PR #330 review round 3)."""
+    from ablator import cli
+    from ablator.edit.weights import BIAS_RULE
+
+    loaded = {"model": "test/fixture-base", "resolved_revision": "abc"}
+    legacy = {"model": "test/fixture-base", "resolved_revision": "abc"}
+    biases = {"model.layers.0.self_attn.o_proj.bias": "a LoRA pair changes no bias"}
+    missing, _ = cli.adapter_bias_missing(legacy, biases)
+    assert missing == {}
+    assert cli.reproduced_recorded_edit(legacy, {}, 1, loaded, [], path="adapter", fused_not_written=missing) is True
+    named = {**legacy, "bias_rule": BIAS_RULE}
+    missing, _ = cli.adapter_bias_missing(named, biases)
+    assert missing == biases
+    assert cli.reproduced_recorded_edit(named, {}, 1, loaded, [], path="adapter", fused_not_written=missing) is False
