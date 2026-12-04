@@ -405,13 +405,10 @@ def edit_tensor(model, module_name: str):
     W = getattr(mod, "weight", None)
     if W is None or W.device.type != "meta":
         return W
-    owner, key = _hook_owner(model, f"{module_name}.weight")
-    if owner is None:
-        return W
-    try:
-        return owner._hf_hook.weights_map[key]
-    except (KeyError, TypeError):
-        return W
+    # The same read `edit_param` makes: a lazy reader (a safetensors-indexed offload) answers a new tensor per
+    # lookup, so the hook's map is rekeyed to a plain dict first. Returning the lookup without it handed the edit a
+    # tensor the hook does not hold, and the next forward read the weight as it was (issue #248).
+    return edit_param(model, f"{module_name}.weight")
 
 
 def edit_param(model, param_name: str):
