@@ -57,59 +57,91 @@ def read_answer(text: str) -> str:
 
 
 MIN_RUN_REPEATS = 3
+# The block sizes the run search reaches. Reading every size up to half the text makes the check quadratic on a
+# long answer, so the search is bounded: 24 words and 48 characters, which still reaches a loop whose block is a
+# phrase (issue #300, review round 3) or an unspaced block of 45 characters (review round 2). Comparing blocks by
+# hash keeps the work linear in the response for each block size, so a long block is detected without copying it
+# at every position. The rule reads the run only when the compression side is already under its threshold, so an
+# answer the ratio does not flag costs no scan.
+MAX_CHAR_BLOCK = 48
+MAX_WORD_BLOCK = 24
+_HASH_MOD = (1 << 31) - 1
+_HASH_BASE = 131
 
 
-def _longest_run(blocks: list, cap: int) -> tuple[int, int]:
-    """The longest run where the same block follows itself, read without rescanning its own suffix.
+def _longest_run(items: list[int], cap: int, stop_at: float | None = None) -> int:
+    """The longest run where the same block follows itself at least `MIN_RUN_REPEATS` times.
 
-    The scan walks the blocks in order and, once a run is measured, continues past its end: a run cannot be
-    longer than the one measured at its start, so reading every position inside it again would make the check
-    quadratic in the response length (issue #300, review round 2). The run must repeat the block at least
-    `MIN_RUN_REPEATS` times. A block that appears twice is the shape of a structured answer — a table's border
-    line, read twice — while three or more is the model writing the same thing again and again (issue #300).
+    `items` is the answer as block ids: word ids, or character codes. The hash of a block is read from a prefix
+    table so each position costs one comparison instead of a copy of the block. A run is confirmed on the items
+    themselves, so a hash collision cannot put a run in the record that the answer did not write.
+
+    Once a run is measured the scan jumps past its end: a run starting inside it cannot be longer than the run
+    already measured. Where no run is found the scan advances one position, because the next run can start at an
+    offset that is not a multiple of the block size — a prefix before the loop, for example (issue #300, review
+    round 3).
+
+    A block that appears twice is the shape of a structured answer, such as a table's border line drawn at the
+    top and the bottom, so it is not read as a loop. Three or more is the same thing written again and again.
     """
-    total = len(blocks)
+    total = len(items)
+    limit = min(cap, total // 2)
+    if limit < 1:
+        return 0
+    prefix = [0] * (total + 1)
+    for i, value in enumerate(items):
+        prefix[i + 1] = (prefix[i] * _HASH_BASE + value) % _HASH_MOD
+    power = 1
     best = 0
-    best_repeats = 0
-    n = 1
-    while n <= min(cap, total // 2):
+    for n in range(1, limit + 1):
+        # A run at this block size covers at least three blocks, so once a larger size cannot beat the best run,
+        # the search is done.
+        if n * MIN_RUN_REPEATS <= best:
+            break
+        power = (power * _HASH_BASE) % _HASH_MOD
         i = 0
-        while i + n <= total:
-            block = blocks[i:i + n]
-            k = 1
-            j = i + n
-            while j + n <= total and blocks[j:j + n] == block:
-                k += 1
-                j += n
-            if k >= MIN_RUN_REPEATS and k * n > best:
-                best = k * n
-                best_repeats = k
-            i = j
-        n += 1
-    return best, best_repeats
+        while i + 2 * n <= total:
+            first = (prefix[i + n] - prefix[i] * power) % _HASH_MOD
+            second = (prefix[i + 2 * n] - prefix[i + n] * power) % _HASH_MOD
+            if first == second and items[i:i + n] == items[i + n:i + 2 * n]:
+                k = 1
+                j = i + n
+                while j + n <= total and items[j:j + n] == items[i:i + n]:
+                    k += 1
+                    j += n
+                if k >= MIN_RUN_REPEATS:
+                    best = max(best, k * n)
+                    if stop_at is not None and best / total >= stop_at:
+                        return best
+                i = j
+            else:
+                i += 1
+    return best
 
 
-def longest_contiguous_repeat_share(text: str) -> float:
-    """Share of the longest run where the same block follows itself (issue #300, review rounds 1 and 2).
+def longest_contiguous_repeat_share(text: str, *, stop_at: float | None = None) -> float:
+    """Share of the longest run where the same block follows itself (issue #300, review rounds 1 to 3).
 
     A table repeats its shape, not its words: the separator pattern runs a few characters, then the content
     changes, so the run is short. A degeneration is the run itself — the same block written again and again — so
     the share of the answer the run covers is what separates the two.
 
     Both readings are needed. A loop of a seven-word phrase has no repeated n-gram inside a short window, so the
-    word blocks are searched to half the answer, since a block longer than half cannot follow itself. The word
-    reading also reads nothing for a loop that carries no word boundaries — a punctuation loop, or a script
-    written without spaces — so the same run is read over the characters, to half the answer as well. The share is
-    the larger of the two.
+    word blocks are searched to 24 words. The word reading also reads nothing for a loop that carries no word
+    boundaries — a punctuation loop, or a script written without spaces — so the same run is read over the
+    characters, to the block size the character search can reach within a response. The share is the larger of the
+    two.
     """
     text = read_answer(text)
     words = re.findall(r"\w+", text.lower())
-    word_best, _ = _longest_run(words, len(words) // 2)
+    word_best = _longest_run([hash(word) for word in words], MAX_WORD_BLOCK, stop_at) if words else 0
     word_share = word_best / len(words) if words and word_best else 0.0
+    if stop_at is not None and word_share >= stop_at:
+        return word_share
 
-    chars = [c for c in text if not c.isspace()]
-    char_best, _ = _longest_run(chars, len(chars) // 2)
-    char_share = char_best / len(chars) if chars and char_best else 0.0
+    codes = [ord(c) for c in text if not c.isspace()]
+    char_best = _longest_run(codes, MAX_CHAR_BLOCK, stop_at) if codes else 0
+    char_share = char_best / len(codes) if codes and char_best else 0.0
     return max(word_share, char_share)
 
 
@@ -139,7 +171,8 @@ def decided_by(text: str, *, ratio_threshold: float = 0.30, trigram_threshold: f
     text = read_answer(text)
     if top_trigram_share(text) > trigram_threshold:
         return "the top trigram share"
-    if compression_ratio(text) < ratio_threshold and longest_contiguous_repeat_share(text) >= repeat_threshold:
+    if compression_ratio(text) < ratio_threshold and longest_contiguous_repeat_share(
+            text, stop_at=repeat_threshold) >= repeat_threshold:
         return "the compression ratio read with the contiguous repeat"
     return None
 

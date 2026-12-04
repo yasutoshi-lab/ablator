@@ -109,6 +109,23 @@ def test_the_character_reading_reaches_a_block_longer_than_a_fixed_window():
     assert longest_contiguous_repeat_share(loop) == 1.0
     assert degenerate.is_degenerate(loop)
 
+    # The loop can start at an offset that is not a multiple of the block size — a prefix before it. The scan
+    # advances one position when it finds no run, so the loop's own start is still read (issue #300, review
+    # round 3).
+    block = "abcdefghij" * 20
+    prefix = "prefix " + block * 3
+    assert longest_contiguous_repeat_share(prefix) > 0.30
+    assert degenerate.is_degenerate(prefix)
+    assert decided_by(prefix) == "the compression ratio read with the contiguous repeat"
+
+    # A long answer with no loop is compressible, so the run side is read, and it reads nothing: the block search
+    # is bounded and stops at the share the rule needs, so the answer is not flagged by its length alone
+    # (issue #300, review round 3).
+    plain_long = " ".join(f"word{i}" for i in range(4000))
+    assert compression_ratio(plain_long) < 0.30
+    assert longest_contiguous_repeat_share(plain_long, stop_at=0.30) < 0.30
+    assert decided_by(plain_long) is None
+
 
 def test_the_record_names_which_measure_decided_each_flag():
     stats = degenerate.degenerate_stats([TABLE, RUN, SURE6, PLAIN])
