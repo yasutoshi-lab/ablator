@@ -414,3 +414,34 @@ def test_the_gain_choice_can_be_named_off_and_the_record_names_which_side_ran(ca
                                            gammas={"mlp": {ARM_LAYER: torch.ones(5)}})
     assert all(side["post_norm_gains"] is True for side in with_gains["sides"].values()
                if side["status"] == "measured")
+
+def test_a_failed_attach_removes_the_hook_that_was_attached(monkeypatch):
+    """The second injection can fail on the module the record named, and the first hook is still on the model
+    for every later generation in the same process. The removal has to cover the hooks attached so far
+    (issue #295)."""
+
+    removed = []
+
+    class FailingHook:
+        def __init__(self, model, layers, tensor, alphas, gammas=None, normalize=True, operation="removal"):
+            self.name = f"hook{len(removed) + attached[0]}"
+
+        def attach(self):
+            attached[0] += 1
+            if attached[0] == 2:
+                raise RuntimeError("the module the record named cannot be reached")
+            return self
+
+        def remove(self):
+            removed.append(self.name)
+
+    attached = [0]
+    monkeypatch.setattr(sufficiency, "AblationHook", FailingHook)
+    monkeypatch.setattr(sufficiency, "plain_generate", lambda *a, **k: ["x"])
+
+    injections = [{"layer": 0, "tensor": None, "alpha": 1.0, "operation": "removal", "vector": "a"},
+                  {"layer": 1, "tensor": None, "alpha": 1.0, "operation": "addition", "vector": "b"}]
+    with pytest.raises(RuntimeError):
+        sufficiency.hooked_generate(None, None, ["p"], injections, 8, 2, {})
+    # The hook that was attached before the failure is removed; the one that failed never counts as attached.
+    assert removed == ["hook0"]

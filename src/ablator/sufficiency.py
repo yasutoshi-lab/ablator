@@ -81,15 +81,18 @@ def hooked_generate(model, tokenizer, prompts: list[str], injections: list[dict]
     path that read an add-back by flipping the sign at the call site now hands the operation to the hook
     (issue #206). A run that read the injections in a different order, or attached only one of them, is a
     different intervention, so the record keeps the hooks on for the whole generation and names them apart.
+    The attach is inside the same block as the generation: a second attach that raises leaves the first hook on
+    the model, and every later generation read in the same process goes through it, so whatever was attached is
+    removed on the way out (issue #98, issue #295).
     """
     hooks = []
-    for injection in injections:
-        # The record names the vector as a description; the hook has to be attached with the tensor the side read
-        # (issue #98, PR #108 review round 1).
-        hooks.append(AblationHook(model, [injection["layer"]], injection["tensor"],
-                                 {injection["layer"]: injection["alpha"]}, gammas=gammas, normalize=False,
-                                 operation=operation or injection.get("operation") or "removal").attach())
     try:
+        for injection in injections:
+            # The record names the vector as a description; the hook has to be attached with the tensor the side
+            # read (issue #98, PR #108 review round 1).
+            hooks.append(AblationHook(model, [injection["layer"]], injection["tensor"],
+                                     {injection["layer"]: injection["alpha"]}, gammas=gammas, normalize=False,
+                                     operation=operation or injection.get("operation") or "removal").attach())
         return plain_generate(model, tokenizer, prompts, budget, batch_size)
     finally:
         for hook in hooks:
