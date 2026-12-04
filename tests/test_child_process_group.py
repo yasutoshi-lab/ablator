@@ -77,3 +77,23 @@ def test_the_trial_runner_reads_a_timeout_as_a_failed_trial(monkeypatch):
     monkeypatch.setattr(backend, "card_free", lambda idx: 0)
     record = backend.run_trial_child("m", {}, ["p"], 8, timeout=3)
     assert record["status"] == "failed" and "timed out after 3 s" in record["reason"]
+
+
+INHERITS = """
+import subprocess, sys
+grandchild = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+open(sys.argv[1], "w").write(str(grandchild.pid))
+print("record", flush=True)
+"""
+
+
+@pytest.mark.skipif(not hasattr(os, "killpg"), reason="the host has no process groups")
+def test_a_worker_holding_the_pipes_does_not_hold_the_call(tmp_path):
+    """The call is decided on the child's exit, not on its pipes closing, and the group is gone when it returns
+    (PR #350 review round 1)."""
+    pid_file = tmp_path / "pid"
+    started = time.monotonic()
+    done = backend.run_child_command([sys.executable, "-c", INHERITS, str(pid_file)], timeout=30)
+    assert time.monotonic() - started < 20
+    assert done.returncode == 0 and "record" in done.stdout and done.group_ended is True
+    assert not _alive(int(pid_file.read_text()))

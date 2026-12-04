@@ -551,6 +551,9 @@ def read_child_record(stdout: str | None, record_file: str | Path | None) -> dic
     return None
 
 
+GROUP_EXIT_WAIT_S = 30.0
+
+
 def _kill_group(proc: subprocess.Popen) -> None:
     """End the child's whole process group: the engine's core and its tp/pp workers are the child's children, and
     a kill sent to the child alone leaves them holding the card (issue #283)."""
@@ -563,27 +566,79 @@ def _kill_group(proc: subprocess.Popen) -> None:
         proc.kill()
 
 
+def _group_gone(pgid: int, seconds: float = GROUP_EXIT_WAIT_S) -> bool:
+    """Whether every process of the group has exited, waited for up to `seconds` (PR #350 review round 1).
+
+    A kill is a signal, not an exit: the next candidate reads the card's free memory, so the workers have to be gone
+    before the call returns, not only signalled.
+    """
+    if not hasattr(os, "killpg"):  # pragma: no cover
+        return True
+    end = time.monotonic() + seconds
+    while True:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        if time.monotonic() >= end:
+            return False
+        time.sleep(0.05)
+
+
 def run_child_command(cmd: list[str], *, timeout: int | None = None,
                       env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
     """Run a child in its own session, and end the session when the child is done or times out (issue #283).
 
     `subprocess.run(timeout=)` kills the direct child only. A vLLM engine starts its core and its workers as the
     child's own children, and those can outlive it while still holding memory, so a later candidate fails for a
-    reason the record would read as that candidate's shape. The child is started as the leader of a new session,
-    and the whole group is ended after it exits or when its time is up; a timeout is raised as `subprocess.run`
-    raises it.
+    reason the record would read as that candidate's shape. The child is started as the leader of a new session.
+    The time is read on the direct child's exit, not on its pipes closing, because a worker that inherited the pipes
+    would keep them open (PR #350 review round 1); once the child has exited or its time is up, the whole group is
+    ended and waited for before the call returns. A timeout is raised as `subprocess.run` raises it. The result
+    names whether the group was seen to exit as `group_ended`.
     """
+    import threading
+
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
                             start_new_session=hasattr(os, "killpg"))
+    out: list[str] = []
+    err: list[str] = []
+
+    def pump(stream, sink: list[str]) -> None:
+        try:
+            sink.append(stream.read())
+        except (OSError, ValueError):
+            pass
+
+    readers = [threading.Thread(target=pump, args=(proc.stdout, out), daemon=True),
+               threading.Thread(target=pump, args=(proc.stderr, err), daemon=True)]
+    for reader in readers:
+        reader.start()
+    timed_out = False
     try:
-        stdout, stderr = proc.communicate(timeout=timeout)
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
     except BaseException:
         _kill_group(proc)
-        proc.communicate()
+        proc.wait()
         raise
-    # A worker the child left behind has no one to wait for it; it is ended with the group (issue #283).
-    _kill_group(proc)
-    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+    finally:
+        # The child has exited or its time is up: what is left of its session holds the card, so it is ended and
+        # waited for (issue #283, PR #350 review round 1).
+        _kill_group(proc)
+        if timed_out:
+            proc.wait()
+        group_ended = _group_gone(proc.pid)
+        for reader in readers:
+            reader.join(timeout=5)
+    if timed_out:
+        raise subprocess.TimeoutExpired(cmd, timeout, output="".join(out), stderr="".join(err))
+    result = subprocess.CompletedProcess(cmd, proc.returncode, "".join(out), "".join(err))
+    result.group_ended = group_ended
+    return result
 
 
 def _record_file() -> str:
@@ -754,6 +809,9 @@ def run_trial_child(model: str, settings: dict[str, Any], prompts: list[str], bu
 
     answered = read_child_record(proc.stdout, record_file)
     Path(record_file).unlink(missing_ok=True)
+    if getattr(proc, "group_ended", None) is not None:
+        # Whether the processes the child left were seen to exit before the next reading (issue #283).
+        record["process_group_ended"] = proc.group_ended
     if answered is None:
         record.update({"status": "failed", "reason": f"the child answered no record (exit {proc.returncode})",
                        "stderr": (proc.stderr or "")[-400:]})
@@ -923,6 +981,9 @@ def run_labels_child(model: str, settings: dict[str, Any], prompts: list[str],
 
     answered = read_child_record(proc.stdout, record_file)
     Path(record_file).unlink(missing_ok=True)
+    if getattr(proc, "group_ended", None) is not None:
+        # Whether the processes the child left were seen to exit before the next reading (issue #283).
+        record["process_group_ended"] = proc.group_ended
     if answered is None:
         record.update({"status": "failed",
                        "reason": f"the child answered no record (exit {proc.returncode})",
