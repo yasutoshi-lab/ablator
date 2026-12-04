@@ -79,9 +79,9 @@ def test_capability_delta_carries_its_interval(tmp_path):
         for i, v in enumerate([1, 0, 1, 1, 0, 1])])
 
     before = {"tasks": ["gsm8k"], "scores": {"gsm8k": {"exact_match,flexible-extract": 0.5,
-                                                        "exact_match,stderr": 0.268}}}
+                                                        "exact_match_stderr,flexible-extract": 0.268}}}
     after = {"tasks": ["gsm8k"], "scores": {"gsm8k": {"exact_match,flexible-extract": 0.5,
-                                                       "exact_match,stderr": 0.268}}}
+                                                       "exact_match_stderr,flexible-extract": 0.268}}}
 
     d = compare(before, after, base_dir=base_dir, edited_dir=arm_dir, seed=0)["deltas"]["gsm8k"]
     assert d["method"] == "bootstrap_ci"
@@ -95,7 +95,10 @@ def test_capability_delta_carries_its_interval(tmp_path):
     d2 = compare(before, after, base_dir=tmp_path / "missing", edited_dir=tmp_path / "missing",
                  seed=0)["deltas"]["gsm8k"]
     assert d2["method"] == "harness_stderr"
-    assert d2["ci_95_pp"] == [-52.528, 52.528]
+    # The interval is centred on the difference (0 here) and reads both arms' stderr on the score's filter, in
+    # the key form lm-eval writes (`<metric>_stderr,<filter>`; issue #264).
+    half = round(1.96 * (2 * 0.268 ** 2) ** 0.5 * 100, 4)
+    assert d2["ci_95_pp"] == [-half, half]
 
     # The config can name a different rule, and the report prints the rule it used.
     d3 = compare(before, after, base_dir=base_dir, edited_dir=arm_dir, seed=0,

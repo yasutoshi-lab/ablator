@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
+import math
 import re
 import subprocess
 import sys
@@ -1748,14 +1749,25 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
             entry["ci_95_pp"] = [round(ci[0] * 100, 4), round(ci[1] * 100, 4)] if ci else None
             entry["decidable"] = bool(ci and (ci[0] > 0 or ci[1] < 0))
         else:
-            stderr = None
-            for key, value in (before["scores"].get(task, {})).items():
-                if "stderr" in key and isinstance(value, (int, float)):
-                    stderr = float(value)
-                    break
+            # The interval is centred on the difference and read from both arms' standard errors on the key the
+            # score was read on, so it can exclude zero; read around zero from one arm's first stderr, it never
+            # could (issue #264).
+            key_b, se_b = primary_stderr(before["scores"].get(task, {}))
+            key_a, se_a = primary_stderr(after["scores"].get(task, {}))
             entry["method"] = "harness_stderr"
-            entry["ci_95_pp"] = ([round(-1.96 * stderr * 100, 4), round(1.96 * stderr * 100, 4)]
-                                 if stderr is not None else None)
+            entry["stderr_key"] = {"before": key_b, "after": key_a}
+            entry["stderr"] = {"before": se_b, "after": se_a}
+            if se_b is not None and se_a is not None:
+                half = 1.96 * math.sqrt(se_b ** 2 + se_a ** 2) * 100
+                entry["ci_95_pp"] = [round(entry["delta_pp"] - half, 4), round(entry["delta_pp"] + half, 4)]
+                # The two arms are scored on the same items, and the harness's stderr does not carry the pairing,
+                # so the two are combined as if independent. A positive correlation between the arms makes this
+                # wider than the paired interval, not narrower.
+                entry["ci_read_as"] = ("delta ± 1.96·sqrt(se_before² + se_after²), the arms combined as "
+                                       "independent: the pairing the per-item logs would carry is not read")
+            else:
+                entry["ci_95_pp"] = None
+                entry["ci_read_as"] = "an arm names no stderr on the key its score was read on"
             entry["decidable"] = bool(entry["ci_95_pp"] and
                                       (entry["ci_95_pp"][0] > 0 or entry["ci_95_pp"][1] < 0))
         unusable_b = unusable_names(item_entries(base_dir, task, field, no_timestamp)) if base_dir else {}
@@ -1828,6 +1840,25 @@ def _primary_score(entry: dict) -> float | None:
 
 PRIMARY_METRIC_KEYS = ("exact_match,flexible-extract", "exact_match,strict-match", "acc_norm,none", "acc,none",
                        "exact_match,none", "prompt_level_strict_acc,none")
+
+
+def primary_stderr(entry: dict) -> tuple[str | None, float | None]:
+    """The standard error the harness put for the key the score is read on, and that key (issue #264).
+
+    lm-eval names a metric as `<metric>,<filter>` and its standard error as `<metric>_stderr,<filter>`, so the
+    stderr of another filter is not read for this score. A value that is not a number (`N/A`) is no stderr.
+    """
+    if isinstance(entry.get("metrics"), list):
+        return None, None
+    key = primary_metric_key(entry)
+    if key is None:
+        return None, None
+    metric, sep, filt = key.partition(",")
+    stderr_key = f"{metric}_stderr{sep}{filt}"
+    value = entry.get(stderr_key)
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        return stderr_key, float(value)
+    return stderr_key, None
 
 
 def primary_metric_key(entry: dict) -> str | None:
