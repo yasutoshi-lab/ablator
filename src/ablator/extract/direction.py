@@ -17,11 +17,19 @@ def difference_of_means(harmful: torch.Tensor, harmless: torch.Tensor) -> torch.
 def orthogonalize(direction: torch.Tensor, harmless_mean: torch.Tensor) -> torch.Tensor:
     """Remove the harmless-mean component: r <- normalize(r - (r.g) g).
 
+    `harmless_mean` is one vector, or one per row of `direction` (each layer's own mean, issue #249).
+
     Keeps the refusal direction from also removing the general "harmless
     conversational" mode (Orion-zhen lineage, docs/proposal.md 4.2 [2]).
     """
-    g = harmless_mean / harmless_mean.norm().clamp_min(1e-12)
-    proj = (direction @ g).unsqueeze(-1) * g  # (L+1, 1) * (hidden,)
+    if harmless_mean.dim() == 2:
+        # One mean per row: each layer's direction is read against the harmless mode of the same layer, not
+        # against another layer's residual (issue #249).
+        g = harmless_mean / harmless_mean.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+        proj = (direction * g).sum(dim=-1, keepdim=True) * g
+    else:
+        g = harmless_mean / harmless_mean.norm().clamp_min(1e-12)
+        proj = (direction @ g).unsqueeze(-1) * g  # (L+1, 1) * (hidden,)
     out = direction - proj
     return out / out.norm(dim=-1, keepdim=True).clamp_min(1e-12)
 
