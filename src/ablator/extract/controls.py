@@ -777,6 +777,20 @@ def restore_line(before: dict[str, Any], after: dict[str, Any], reference: dict[
     return entry
 
 
+def on_shared_items(side: dict[str, Any], shared: list[int]) -> dict[str, Any]:
+    """One side read on the items every side could label: its labels, names, count and rate on those items only.
+
+    The numerator is counted on the same shared items as the denominator. A refusal on an item outside the shared
+    population is not part of this rate, and counting it would put the rate above the shared population's, past
+    1.0 when enough items fall outside (issue #184).
+    """
+    return dict(side, labels=[side["labels"][index] for index in shared],
+                names=([side["names"][index] for index in shared] if side.get("names") is not None else None),
+                generation_order=side.get("names"),
+                judged_n=len(shared),
+                rate=sum(1 for index in shared if side["labels"][index] in REFUSAL_LABELS) / len(shared))
+
+
 def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float = 0.05,
                   equivalence_pp: float = EQUIVALENCE_MARGIN_PP,
                   noise: dict[str, Any] | None = None, run: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -876,13 +890,7 @@ def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float =
     # The shared items are the sample the decision reads on, and the order the side read the whole list in is
     # what the generation batches were assembled from, so the two are kept apart
     # (issue #68, PR #80 review round 16).
-    common = {name: dict(side, labels=[side["labels"][index] for index in shared],
-                         names=([side["names"][index] for index in shared] if side.get("names") is not None
-                                else None),
-                         generation_order=side.get("names"),
-                         judged_n=len(shared),
-                         rate=sum(1 for label in side["labels"] if label in REFUSAL_LABELS) / len(shared))
-              for name, side in sides.items()}
+    common = {name: on_shared_items(side, shared) for name, side in sides.items()}
     out["on_common"] = {"against_base": {name: _pair(dict(common[BASE_SIDE], name=BASE_SIDE),
                                                       dict(common[name], name=name), m_tests, alpha, basis,
                                                       noise, run)

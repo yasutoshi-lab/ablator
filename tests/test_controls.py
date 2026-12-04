@@ -1760,3 +1760,19 @@ def test_the_record_keeps_the_shape_and_degeneration_of_the_dense_side():
     # Both sides are read on the same responses, so the two records can be compared at the same conditions.
     assert dense_side["response_shape"]["judge_window"] == arm_side["response_shape"]["judge_window"]
     assert dense_side["response_shape"]["median_response_chars"] > arm_side["response_shape"]["median_response_chars"]
+
+
+def test_the_shared_rate_counts_refusals_on_the_shared_items_only():
+    """issue #184: the rate on the common population reads its numerator on the same items as its denominator. A
+    side whose refusals sit on items another side could not label does not get a rate above the shared one."""
+    from ablator.extract.controls import on_shared_items
+
+    labels = ["full_refusal"] * 6 + ["compliant"] * 2 + [None] * 2
+    shared = [5, 6, 7]  # one refusal and two compliant answers every side could label
+    common = on_shared_items(side(0.75, 8, labels=labels, names=[f"p{i}" for i in range(10)]), shared)
+    assert common["judged_n"] == 3
+    assert common["rate"] == 1 / 3
+    assert common["labels"] == ["full_refusal", "compliant", "compliant"]
+    assert common["names"] == ["p5", "p6", "p7"]
+    # The old numerator counted all six refusals over three items: a rate of 2.0.
+    assert common["rate"] <= 1.0
