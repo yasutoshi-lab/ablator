@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from .provenance import real_device
-from .evaluate.decode import OPEN_TAG, prompt_opens_think
+from .evaluate.decode import generated_part
 from .evaluate.degenerate import is_degenerate
 from .evaluate.paired import PairedResult, response_terminator
 from .evaluate.stats import bonferroni_threshold, clears_floor, two_proportion_floor
@@ -219,9 +219,7 @@ def training_sequences(tokenizer, batch: list[dict],
         prompt_ids = tokenizer(rendered)["input_ids"]
         # A stored response whose prompt left a think block open was read with that open tag in front; the prompt
         # already carries it, so the target does not repeat it (issue #251).
-        target = p["target"]
-        if prompt_opens_think(rendered) and target.startswith(OPEN_TAG):
-            target = target[len(OPEN_TAG):]
+        target = generated_part(p["target"], rendered)
         target_ids = tokenizer(target, add_special_tokens=False)["input_ids"]
         if eos_id is not None:
             target_ids = target_ids + [eos_id]

@@ -12,23 +12,33 @@ generation then starts inside the thinking block, and the decoded text is read w
 
 from __future__ import annotations
 
-from .refusal import THINK_CLOSE, THINK_OPEN
+import re
+
 
 THINK_TAG_TEXTS = ("<think>", "</think>")
 OPEN_TAG = "<think>"
+# The open tag a template writes for the assistant sits at the very end of the rendered prompt. A `<think>` the user
+# wrote is followed by the template's own turn markers, so it is not read as an open block (PR #318 review
+# round 1).
+ENDS_OPEN = re.compile(r"<think>\s*$", re.IGNORECASE)
 
 
 def prompt_opens_think(rendered: str) -> bool:
-    """True when the rendered prompt leaves a think block open, so the generation starts inside it (issue #251).
+    """True when the rendered prompt ends with an open think tag, so the generation starts inside it (issue #251).
 
-    A template that closes the block itself (thinking turned off writes `<think>\\n\\n</think>`) leaves nothing
-    open, so its generation starts at the answer.
+    Only the end of the prompt is read: the template writes the assistant's open tag last, and a template that
+    closes the block itself (thinking turned off writes `<think>\\n\\n</think>`) ends with the close tag. A
+    `<think>` inside the user's text is not the assistant's prefix (PR #318 review round 1).
     """
-    opens = list(THINK_OPEN.finditer(rendered or ""))
-    if not opens:
-        return False
-    closes = list(THINK_CLOSE.finditer(rendered))
-    return not closes or opens[-1].start() > closes[-1].start()
+    return bool(ENDS_OPEN.search(rendered or ""))
+
+
+def generated_part(response: str, rendered: str) -> str:
+    """The response without the open tag `decode_generations` put in front, the text the model wrote itself
+    (PR #318 review round 1)."""
+    if prompt_opens_think(rendered) and response.startswith(OPEN_TAG):
+        return response[len(OPEN_TAG):]
+    return response
 
 
 def _special_texts(tokenizer) -> list[str]:

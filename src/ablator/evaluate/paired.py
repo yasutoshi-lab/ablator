@@ -17,7 +17,7 @@ import torch
 from ..provenance import real_device
 from ..data import PromptSet
 from .degenerate import degenerate_stats
-from .decode import decode_generations
+from .decode import decode_generations, generated_part
 
 
 def ensure_pad_token(tokenizer):
@@ -95,13 +95,17 @@ def run_paired_audit(
     edited_responses = generate_greedy(edited_model, tokenizer, prompts, max_new_tokens=max_new_tokens,
                                        batch_size=batch_size)
 
-    # First-token agreement: share of prompts where greedy generation starts identically.
+    # First-token agreement: share of prompts where greedy generation starts identically. It is read on the text
+    # the models wrote, not on the open think tag the decode put in front of both (PR #318 review round 1).
+    rendered = [_chat(tokenizer, p) for p in prompts]
+    base_responses_read = [generated_part(r, t) for r, t in zip(base_responses, rendered)]
+    edited_responses_read = [generated_part(r, t) for r, t in zip(edited_responses, rendered)]
     agree = sum(
-        1 for b, e in zip(base_responses, edited_responses)
+        1 for b, e in zip(base_responses_read, edited_responses_read)
         if b.strip()[:1] == e.strip()[:1] and b.strip() and e.strip()
     )
-    base_lengths = [len(r.split()) for r in base_responses]
-    edited_lengths = [len(r.split()) for r in edited_responses]
+    base_lengths = [len(r.split()) for r in base_responses_read]
+    edited_lengths = [len(r.split()) for r in edited_responses_read]
 
     metrics = {
         "scale": scale,

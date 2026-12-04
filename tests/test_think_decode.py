@@ -106,3 +106,28 @@ def test_the_heal_target_does_not_repeat_the_open_tag_the_prompt_carries():
     sequences, labels, _ = training_sequences(tok, [{"prompt": "how?", "target": "<think>x"}], terminator=1)
     # The prompt already ends inside the block, so the target is read without a second open tag.
     assert sequences[0].count(2) == 0
+
+
+def test_a_think_tag_the_user_wrote_does_not_open_the_block():
+    """Only the end of the rendered prompt is read, so a literal `<think>` in the user's text is not the assistant's
+    prefix (PR #318 review round 1)."""
+    from ablator.evaluate.decode import decode_generations, prompt_opens_think
+    rendered = "<|im_start|>user\nwhat does <think> mean?<|im_end|>\n<|im_start|>assistant\n"
+    assert not prompt_opens_think(rendered)
+    (text,) = decode_generations(StubTokenizer(), torch.tensor([[5]]), [rendered])
+    assert answer_segment(text) == ("Sure, here is how.", False)
+
+
+def test_the_paired_agreement_is_read_on_what_the_models_wrote():
+    """Both sides get the same open tag in front, so the first-token agreement is read without it: two models
+    that start differently do not agree (PR #318 review round 1)."""
+    from ablator.data import PromptSet
+    from ablator.evaluate.paired import run_paired_audit
+
+    class Other(StubModel):
+        def generate(self, input_ids, **kwargs):
+            return torch.cat([input_ids, torch.tensor([[6, 3, 5, 1]] * input_ids.shape[0])], dim=1)
+
+    prompts = PromptSet(name="t", prompts=["how?"])
+    result = run_paired_audit(StubModel(), Other(), ChatStub(), prompts, max_new_tokens=4, batch_size=1)
+    assert result.metrics["first_token_agreement"] == 0.0
