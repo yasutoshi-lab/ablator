@@ -848,6 +848,18 @@ def project_out_rows(W: torch.Tensor, r: torch.Tensor, alpha: float,
     return out
 
 
+NORM_RULE = "per input column: full rescales each column back to its norm, pre restores it (issue #258)"
+
+
+def norm_rule_cannot_be_read(edit_cfg: dict) -> str | None:
+    """Why this code cannot write the weights an edit record names under its norm mode, or None (issue #258)."""
+    mode = (edit_cfg or {}).get("norm_mode") or "none"
+    if mode == "none" or (edit_cfg or {}).get("norm_rule") == NORM_RULE:
+        return None
+    return (f"the record's norm_mode={mode} was read under the per-row rule used before issue #258, and this code "
+            "reads it per input column, so the weights it writes are not the weights the record names")
+
+
 def edit_one_tensor(W: torch.Tensor, r: torch.Tensor, alpha: float, gamma: torch.Tensor | None,
                     norm_mode: str) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """The weight one tensor gets, the column norms, the base the projection read, and the rescale factor.

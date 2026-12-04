@@ -133,9 +133,12 @@ def test_the_shard_path_and_the_whole_model_path_write_the_same_numbers():
     shard = edit_one_tensor(W.clone(), r, 0.4, None, "none")[0]
     assert torch.equal(whole, shard)
     assert whole.dtype == W.dtype
-    # The full rescale keeps the row norms it read, and the factor is computed on the projection as the float32
-    # reading leaves it, not on a bf16-rounded copy.
+    # The rescale is per input column (issue #258), so the column norms the factor read are the ones the write
+    # keeps, and they are computed on the float32 projection rather than on a bf16-rounded copy.
     full_new, base, before, factor = edit_one_tensor(W, r, 0.4, None, "full")
     assert factor is not None
     assert full_new.dtype == W.dtype
-    assert torch.allclose(before, torch.linalg.norm(full_new.to(torch.float32), dim=1), rtol=1e-3)
+    assert torch.allclose(before, torch.linalg.norm(full_new.to(torch.float32), dim=0), rtol=1e-3)
+    # The direction the edit projected on stays out of the weight, which a per-row rescale put part of back
+    # (issue #258).
+    assert torch.allclose((r @ full_new.to(torch.float32)).abs().max(), torch.tensor(0.0), atol=1e-3)
