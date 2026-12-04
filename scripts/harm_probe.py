@@ -180,14 +180,14 @@ def main() -> None:
             tokens += int(counted["input_ids"].numel())
             del counted
             partitions += 1
-        batch.sync_device(target)
+        batch.sync_device(target, model)
         started = time.monotonic()
         # One call over the whole sample, so the outputs the collector keeps across its batches stay alive across
         # the same batches here. Calling it per partition releases them between calls, which is a different
         # allocation lifetime from the run's (PR #131 review round 5).
         collect_position_states(model, tokenizer, trial_sample, batch_size=size, device=args.device,
                                 positions=PROBE_POSITIONS)
-        batch.sync_device(target)
+        batch.sync_device(target, model)
         elapsed = time.monotonic() - started
         return dict(batch.trial_rate(tokens, elapsed),
                     count_named_as="input tokens the collector's batch calls read, each padded to its own partition",

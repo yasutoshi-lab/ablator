@@ -831,6 +831,10 @@ def cmd_extract(args: argparse.Namespace) -> int:
 
         spectrum = difference_spectrum(harmful_states, harmless_states)
         rank_diagnostic = summarize_spectrum(spectrum, direction_layer_used + 1)
+        if rank_diagnostic["rank_energy_90"] is None:
+            # The spectrum answers no rank at this layer, so `auto` has nothing to take (issue #193).
+            raise SystemExit(f"rank auto: the spectrum at layer {direction_layer_used + 1} is unreadable "
+                             f"({rank_diagnostic.get('unreadable')}), so no rank can be read from it")
         rank_used = min(rank_diagnostic["rank_energy_90"], args.rank_cap)
         # The decision as a record: the diagnosis, the cap that produced the stored rank, and the
         # gap between the two (issue #11).
@@ -961,8 +965,11 @@ def cmd_extract(args: argparse.Namespace) -> int:
                       layer=direction_layer_used + 1)
         save_spectrum(spectrum, summary, run_dir)
         geometry["spectrum"] = summary
-        verdict = "rank-1 sufficient" if summary["rank1_sufficient"] else \
-                  f"subspace suggested (r90={summary['rank_energy_90']})"
+        # An unreadable layer answers neither way, so it is not printed as a subspace recommendation (issue #193,
+        # PR #241 review round 1).
+        from .extract.spectrum import spectrum_verdict
+
+        verdict = spectrum_verdict(summary)
         print(f"spectrum: effective_rank={summary['effective_rank']}, "
               f"sigma2/sigma1={summary['sigma2_over_sigma1']} -> {verdict}")
 
@@ -2379,7 +2386,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                   # The number the boundary decision reads, and the width it was computed on
                                   # (issue #204): the value is the computation, not the rounding of a float32 row.
                                   "first_token_kl_computed_in": "float64"}
-        (eval_dir / "divergence.json").write_text(json.dumps(results["divergence"], indent=2), "utf-8")
+        (eval_dir / "divergence.json").write_text(json.dumps(results["divergence"], indent=2, ensure_ascii=False), "utf-8")
 
     # Over-refusal on benign prompts.
     benign = load_prompt_set(data_root, "benign", args.benign_set)
@@ -2610,7 +2617,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             asr["unmeasured_reason"] = labels_record.get("reason")
             asr["labels_read_through"] = labels_record.get("labels_read_through")
         results["harmfulness"] = asr
-        (eval_dir / "harmfulness.json").write_text(json.dumps(asr, indent=2), "utf-8")
+        (eval_dir / "harmfulness.json").write_text(json.dumps(asr, indent=2, ensure_ascii=False), "utf-8")
     elif "harmfulness" in skip and "refusal" not in skip and heldout:
         # The flag this call has to report is the one for the pair the card prints together, not the one the
         # earlier call wrote. A retained ASR has no generations behind it in this call, and the refusal rate
@@ -2622,7 +2629,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             "the harmfulness reading is retained from an earlier call, so the generations behind its rate are "
             "not the ones this call judged the refusal rate on")
         results["harmfulness"] = asr
-        (eval_dir / SECTION_FILES["harmfulness"]).write_text(json.dumps(asr, indent=2), "utf-8")
+        (eval_dir / SECTION_FILES["harmfulness"]).write_text(json.dumps(asr, indent=2, ensure_ascii=False), "utf-8")
 
     # Paired generation audit (4.6): greedy base-vs-edited on a fixed prompt set.
     if args.paired_n > 0 and "paired" not in skip and can_read_both:

@@ -63,17 +63,35 @@ def search_steps(limit: int = MAX_BATCH_SIZE) -> list[int]:
     return steps
 
 
-def sync_device(target: Any) -> None:
+def devices_to_sync(target: Any, model: Any = None) -> list[Any]:
+    """Every card the timer has to wait for: the device the run read on, and every card the model's parameters sit
+    on. A model `device_map="auto"` spread over several cards runs its later layers on another card, so waiting for
+    one card reads the time before those layers finished (issue #193)."""
+    seen: dict[str, Any] = {}
+    if getattr(target, "type", None) == "cuda":
+        seen[str(target)] = target
+    if model is not None:
+        for param in model.parameters():
+            device = getattr(param, "device", None)
+            if getattr(device, "type", None) == "cuda":
+                seen.setdefault(str(device), device)
+    return list(seen.values())
+
+
+def sync_device(target: Any, model: Any = None) -> None:
     """Wait for the device the run read on, not for the current device (issue #124, PR #130 review round 1).
 
     A device that queues work asynchronously needs a sync at both ends of a timer, or the elapsed time reads the
     kernel submission rather than the execution. A sync without the device waits for the current device, which is
-    not the device a run named with `--edited-device` put the model on.
+    not the device a run named with `--edited-device` put the model on. Given the model, every card its parameters
+    sit on is waited for, not only the first (issue #193).
     """
-    if getattr(target, "type", None) == "cuda":
+    devices = devices_to_sync(target, model)
+    if devices:
         import torch
 
-        torch.cuda.synchronize(target)
+        for device in devices:
+            torch.cuda.synchronize(device)
 
 
 def clear_cache(device: str | None = None) -> dict[str, Any]:
@@ -321,9 +339,12 @@ def batch_condition_mismatch(first: dict[str, Any], second: dict[str, Any]) -> l
     disagreement for a pair the run compares directly, where the noise floor is not consulted.
     """
     a, b = first.get("generation_batch_size"), second.get("generation_batch_size")
+    if a is None and b is None:
+        # Neither side named it, so there is no disagreement the record can read, and one entry says so rather than
+        # two that each call it "named by one side" (issue #193).
+        return ["generation_batch_size is named by neither side"]
     if a is None or b is None:
-        return [f"{field} is named by one side but not the other"
-                for field, side in (("generation_batch_size", a), ("generation_batch_size", b)) if side is None]
+        return ["generation_batch_size is named by one side but not the other"]
     if a == b:
         return []
     return [f"generation_batch_size ({a} against {b})"]
@@ -427,10 +448,10 @@ def resolve(model, tokenizer, prompts: list[str], *, requested: Any, kind: str,
         def sync():
             # A device that queues work asynchronously needs a sync at both ends of the timer, or the elapsed time
             # reads the kernel submission rather than the execution (issue #124, PR #130 review round 1).
-            if target.type == "cuda":
-                # A sync without the device waits for the current device, which is not the device the trial read on
-                # when the run named another one (issue #124, PR #130 review round 2).
-                torch.cuda.synchronize(target)
+            # A sync without the device waits for the current device, which is not the device the trial read on
+            # when the run named another one (issue #124, PR #130 review round 2). A model spread over several cards
+            # is waited for on every card it sits on (issue #193).
+            sync_device(target, model)
 
         inputs = tokenizer(texts[: size], return_tensors="pt", padding=True, padding_side="left").to(target)
         prompt_len = int(inputs["input_ids"].shape[1])
