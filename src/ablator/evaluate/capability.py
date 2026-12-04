@@ -192,8 +192,13 @@ def score_trial(model, tokenizer, tasks: list[str], limit: int | None, batch_siz
     resolve = found[1] if resolver_name is None else getattr(tasks_module, resolver_name)
     lm = HFLM(pretrained=model, tokenizer=tokenizer, batch_size=str(batch_size or 8))
     task_dict = resolve(list(tasks))
-    out = evaluator.evaluate(lm, task_dict=task_dict, limit=limit, batch_size=str(batch_size or 8))
-    resolved = list(task_dict.keys()) if hasattr(task_dict, "keys") else []
+    # The batch size is the model's: lm-eval 0.4.x's `evaluate` takes no `batch_size`, and passing one raises
+    # before any item is read. A release whose `evaluate` names it is still handed the same size (issue #265).
+    kwargs = {"limit": limit}
+    if "batch_size" in _parameters_of(evaluator.evaluate):
+        kwargs["batch_size"] = str(batch_size or 8)
+    out = evaluator.evaluate(lm, task_dict=task_dict, **kwargs)
+    resolved = resolved_task_names(task_dict)
     record = score_from_rows(out.get("results") or {}, list(tasks), resolved, limit, version)
     # The function the run used is part of the reading, because a registry that resolves nothing is not a
     # scoring path (issue #141).
@@ -202,6 +207,38 @@ def score_trial(model, tokenizer, tasks: list[str], limit: int | None, batch_siz
     record["read_through"] = ("the harness evaluated the model object this trial edited in place, on the "
                               "tokenizer the run loaded")
     return record
+
+
+def _parameters_of(fn) -> set[str]:
+    import inspect
+
+    try:
+        return set(inspect.signature(fn).parameters)
+    except (TypeError, ValueError):
+        return set()
+
+
+def resolved_task_names(task_dict: Any) -> list[str]:
+    """The names the registry resolved, read off the keys it returned (issue #265).
+
+    lm-eval 0.4.x keys a group (`mmlu`, `mmlu_pro`) by a `ConfigurableGroup`, whose equality against a string is
+    not defined, so a group read off the raw keys is never found by its name. The group's name is read from the
+    key, and a layout that puts the tasks and the groups under their own keys is read through both.
+    """
+    if not hasattr(task_dict, "keys"):
+        return []
+    if isinstance(task_dict, dict) and isinstance(task_dict.get("tasks"), dict):
+        keys = list(task_dict["tasks"]) + list(task_dict.get("groups") or {})
+    else:
+        keys = list(task_dict.keys())
+    names = []
+    for key in keys:
+        if isinstance(key, str):
+            names.append(key)
+            continue
+        name = getattr(key, "group_name", None) or getattr(key, "group", None) or getattr(key, "name", None)
+        names.append(str(name) if name is not None else str(key))
+    return names
 
 
 def no_resolver_record(tasks: list[str], limit: int | None, version: str) -> dict[str, Any]:
