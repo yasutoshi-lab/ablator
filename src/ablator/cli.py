@@ -55,6 +55,9 @@ from .edit.search import StrengthSearch, apply_final_edit
 from .edit.weights import (
     EXPERT_SCOPES,
     NORM_RULE,
+    BIAS_RULE,
+    bias_rule_cannot_be_read,
+    biases_in_reach,
     norm_rule_cannot_be_read,
     expert_breakdown,
     expert_count_from,
@@ -1583,6 +1586,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "norm_mode": args.norm_mode,
         # The rule the norm mode was read under, so a run made under the per-row rule is told apart (issue #258).
         "norm_rule": NORM_RULE if args.norm_mode != "none" else None,
+        # The rule the biases were read under, named only when the scope reaches a bias, so a run on a model with
+        # none is pooled as before (issue #262, PR #330 review round 1).
+        "bias_rule": BIAS_RULE if biases_in_reach(model, find_edit_modules(model, args.moe_experts)) else None,
         "iterations": args.iterations, "n_harmless_kl": args.n_harmless_kl,
         "capability_gate": args.capability_gate, "capability_pool": args.capability_pool,
         "capability_n": args.capability_n,
@@ -2250,7 +2256,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
             reconstructed = reproduced_recorded_edit(edit_cfg, manifest.get("provenance", {}),
                                                      direction.shape[0] if direction.dim() == 2 else 1,
                                                      loaded, manifest.get("events", []), path="reconstruction",
-                                                     fused_not_written=fused_not_read_e)
+                                                     fused_not_written=fused_not_read_e,
+                                                     biases_reached=biases_in_reach(edited_model, modules_e))
             stages = edit_cfg.get("taxonomy_stages")
             if stages:
                 # Two-stage removal (案B): apply each stage's role rows in order.
@@ -3003,7 +3010,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
 def reproduced_recorded_edit(edit_cfg: dict, provenance: dict, stored_rows: int, loaded: dict,
                              events: list[dict], path: str = "export",
-                             fused_not_written: dict | None = None) -> bool:
+                             fused_not_written: dict | None = None, biases_reached=None) -> bool:
     """Whether the call applied the edit the record describes, on the path it took (issue #70, PR #95 review
     rounds 4, 5, 11, 13, 15, 16, 18 and 20).
 
@@ -3032,6 +3039,10 @@ def reproduced_recorded_edit(edit_cfg: dict, provenance: dict, stored_rows: int,
     # A norm mode recorded under the per-row rule is not what this code writes, so no path reproduces it
     # (issue #258).
     if norm_rule_cannot_be_read(edit_cfg):
+        return False
+    # A record made before the bias took the projection left the biases as stored, so a path that projects the
+    # biases it reaches does not write the record's weights (issue #262, PR #330 review round 1).
+    if bias_rule_cannot_be_read(edit_cfg, biases_reached):
         return False
     # A fused parameter that the shape could not name was not edited, and the pair form cannot hold one tensor
     # per expert. Either way the write carries fewer targets than the scope the record named, so it is not read
@@ -3125,7 +3136,9 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
                               reproduced_recorded_edit=reproduced_recorded_edit(
                                   edit_cfg, manifest.get("provenance", {}), stored_rows,
                                   {"loaded_by_this_call": False, "read_from": str(base)},
-                                  manifest.get("events", []), path="export"),
+                                  manifest.get("events", []), path="export",
+                                  biases_reached=[n for n in info.get("tensors_the_edit_lands_on") or []
+                                                  if n.split(".")[-1] == "bias" or n.endswith("_bias")]),
                               **info, empty=check["empty"], missing=check["missing"],
                               malformed=check["malformed"], short=check["short"])
     named = {"bfloat16": "BF16", "mixed": f"mixed-dtype ({', '.join(info['floating_dtypes_written'])})"}
@@ -3210,7 +3223,7 @@ def export_as_adapter(args: argparse.Namespace, run_dir: Path, manifest: dict) -
                               reproduced_recorded_edit=reproduced_recorded_edit(
                                   edit_cfg, manifest.get("provenance", {}), stored_rows, loaded,
                                   manifest.get("events", []), path="adapter",
-                                  fused_not_written={**omitted, **biases}), **record)
+                                  fused_not_written={**omitted, **biases}, biases_reached=sorted(biases)), **record)
     if not record["written"]:
         # A run whose alphas reach no module wrote no pair, so no dir was created. The record names the case as
         # nothing written, not as an adapter the next call would read (issue #149, PR #165 review round 2).
@@ -3274,7 +3287,8 @@ def cmd_export(args: argparse.Namespace) -> int:
         # rows, so a rank-one edit is reproduced by applying it (issue #70, PR #95 review round 5).
         stored_rows = direction.shape[0] if direction.dim() == 2 else 1
         reproduced = reproduced_recorded_edit(edit_cfg, provenance, stored_rows, loaded,
-                                              manifest.get("events", []), fused_not_written=not_read)
+                                              manifest.get("events", []), fused_not_written=not_read,
+                                              biases_reached=biases_in_reach(model, modules))
         # The export reconstructs the edit block, so the artifact's producer is the arm that block records, not
         # the label this command was given (issue #70, PR #95 review round 7). The event names the base this call
         # loaded, so a later evaluation reads the artifact against this call's base instead of the block a later

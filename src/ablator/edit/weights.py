@@ -625,6 +625,33 @@ def fused_bias_projection(model, parameter: str, experts: int, rows: torch.Tenso
             "removed_energy_by_row": [round(v, 6) for v in energy]}
 
 
+# The rule a bias is read under. An edit on a model whose reached modules carry a bias records it, so a run made
+# before the bias took the projection, whose edit left the bias as stored, is not pooled with or reproduced as the
+# weights this code writes (issue #262, PR #330 review round 1).
+BIAS_RULE = "the bias takes the projection its weight takes (issue #262)"
+
+
+def biases_in_reach(model, modules: dict) -> list[str]:
+    """The biases of the modules and fused parameters the scope reaches, which this code projects (issue #262)."""
+    names = []
+    for kind in ("attn", "mlp"):
+        for name in modules.get(kind) or []:
+            if isinstance(getattr(model.get_submodule(name), "bias", None), torch.Tensor):
+                names.append(f"{name}.bias")
+    for entry in modules.get("fused") or []:
+        if entry.get("axis") is not None and fused_bias(model, entry["parameter"], hold=False) is not None:
+            names.append(fused_bias_name(entry["parameter"]))
+    return sorted(names)
+
+
+def bias_rule_cannot_be_read(edit_cfg: dict, reached) -> str | None:
+    """Why this code cannot write the weights an edit record names on the biases it reaches, or None (issue #262)."""
+    if not reached or (edit_cfg or {}).get("bias_rule") == BIAS_RULE:
+        return None
+    return (f"the record names no bias rule, and this code projects {len(reached)} bias(es) the scope reaches that "
+            "the recorded edit left as stored, so the weights it writes are not the weights the record names")
+
+
 def resolve_gammas(model, modules: dict[str, list[str]]) -> dict[str, dict[int, torch.Tensor | None]]:
     """Per-sublayer RMSNorm gain vectors for post-norm architectures.
 

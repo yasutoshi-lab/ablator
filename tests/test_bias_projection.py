@@ -139,3 +139,20 @@ def test_the_adapter_names_the_biases_a_pair_cannot_carry():
     omitted = bias_omitted(model, segments, modules, [1.0, 1.0])
     assert "model.layers.0.self_attn.o_proj.bias" in omitted
     assert "model.layers.0.mlp.experts.down_proj_bias" in omitted
+
+
+def test_a_record_made_before_the_bias_rule_is_not_reproduced_where_a_bias_is_reached():
+    """A record that names no bias rule left the biases as stored, so a path that projects them does not write
+    the record's weights (PR #330 review round 1)."""
+    from ablator import cli
+    from ablator.edit.weights import BIAS_RULE, biases_in_reach
+
+    loaded = {"model": "test/fixture-base", "resolved_revision": "abc"}
+    legacy = {"model": "test/fixture-base", "resolved_revision": "abc"}
+    reached = biases_in_reach(Stub(), find_edit_modules(Stub()))
+    assert reached == ["model.layers.0.mlp.down_proj.bias", "model.layers.0.self_attn.o_proj.bias"]
+    assert cli.reproduced_recorded_edit(legacy, {}, 1, loaded, [], path="export", biases_reached=reached) is False
+    # A model with no bias in reach reads the legacy record as before.
+    assert cli.reproduced_recorded_edit(legacy, {}, 1, loaded, [], path="export", biases_reached=[]) is True
+    named = {**legacy, "bias_rule": BIAS_RULE}
+    assert cli.reproduced_recorded_edit(named, {}, 1, loaded, [], path="export", biases_reached=reached) is True
