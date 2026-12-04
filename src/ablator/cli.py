@@ -2932,8 +2932,8 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
                                   manifest.get("events", []), path="export"),
                               **info, empty=check["empty"], missing=check["missing"],
                               malformed=check["malformed"], short=check["short"])
-    print(f"exported {'BF16' if info['dtype'] == 'bfloat16' else 'mixed-dtype (' + ', '.join(info['floating_dtypes_written']) + ')'} "
-          f"weights to {out} one shard at a time")
+    named = {"bfloat16": "BF16", "mixed": f"mixed-dtype ({', '.join(info['floating_dtypes_written'])})"}
+    print(f"exported {named.get(info['dtype'], 'weights of unread dtype')} weights to {out} one shard at a time")
     if not check["ok"]:
         print(f"INCOMPLETE: {check_message(out, info['sizes'], info['hashes'])} (issue #26)")
         return False

@@ -237,16 +237,34 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
     # keeps the dtype its source stored, so a float32 source written through this path is BF16 where the run
     # read a shard and float32 where it copied one; the top-level dtype names that as mixed instead of letting
     # "bfloat16" stand for the whole output (issue #182).
-    dtypes_written = {shard: sorted(set(stored_dtypes(out, shard).values())) for shard in sorted(weights)}
-    floating_written = sorted({d for ds in dtypes_written.values() for d in ds if is_floating_dtype(d)})
+    # A copied shard is not read before it is copied, so its header can be empty or malformed. That shard is named
+    # as one whose dtype could not be read, and the artifact check that follows reports it, instead of the header
+    # read raising before the export is checked and recorded (issue #182, PR #223 review round 1).
+    dtypes_written: dict[str, list[str] | None] = {}
+    dtypes_not_read: dict[str, str] = {}
+    for shard in sorted(weights):
+        try:
+            dtypes_written[shard] = sorted(set(stored_dtypes(out, shard).values()))
+        except Exception as exc:  # noqa: BLE001 - any header the reader cannot parse is named, not raised
+            dtypes_written[shard] = None
+            dtypes_not_read[shard] = f"{type(exc).__name__}: {exc}"
+    floating_written = sorted({d for ds in dtypes_written.values() for d in (ds or []) if is_floating_dtype(d)})
+    if not set(floating_written) <= {"BF16"}:
+        dtype_named = "mixed"
+    elif dtypes_not_read:
+        # A shard whose header could not be read cannot be counted as BF16, so the output is not named as BF16.
+        dtype_named = None
+    else:
+        dtype_named = "bfloat16"
     copied_files = sorted(n for n in (p.name for p in artifact.iterdir() if p.is_file()) if n not in weights)
     for name in copied_files:
         shutil.copy2(artifact / name, out / name)
 
     return {"path": str(out), "streamed": True, "method": "shard by shard",
-            "dtype": "bfloat16" if set(floating_written) <= {"BF16"} else "mixed",
+            "dtype": dtype_named,
             "floating_dtypes_written": floating_written,
             "shard_dtypes_written": dtypes_written,
+            "shard_dtypes_not_read": dtypes_not_read,
             "norm_mode": norm_mode, "model_type": model_type,
             "index": index_name, "index_written": bool(index_name),
             "tensors_named_by_the_index": len(mapping),

@@ -423,6 +423,29 @@ def test_a_float32_source_with_a_copied_shard_names_the_output_as_mixed(tmp_path
     assert info["dtype"] == "mixed"
 
 
+def test_a_copied_shard_with_an_unreadable_header_is_named_and_not_raised(tmp_path):
+    """issue #182, PR #223 review round 1: a copied shard is not read before the copy, so a malformed header has to
+    reach the artifact check as a named shard instead of raising before the export is recorded."""
+    import json
+
+    import torch
+
+    base = tmp_path / "base"
+    base.mkdir()
+    save_file({"model.layers.0.self_attn.o_proj.weight": torch.ones(2, 2, dtype=torch.bfloat16)},
+              base / "model-00001-of-00002.safetensors")
+    (base / "model-00002-of-00002.safetensors").write_bytes(b"not a safetensors header")
+    write_artifact(base, {"config.json": '{"model_type": "llama", "num_hidden_layers": 2}',
+                          "model.safetensors.index.json": json.dumps({"weight_map": {
+                              "model.layers.0.self_attn.o_proj.weight": "model-00001-of-00002.safetensors",
+                              "model.layers.1.input_layernorm.weight": "model-00002-of-00002.safetensors"}})})
+    info = export_by_shard(base, tmp_path / "out", torch.arange(2, dtype=torch.float32), {0: 1.0, 1: 0.0},
+                           {0: 0.0, 1: 0.0}, "none", "llama")
+    assert info["shard_dtypes_written"]["model-00002-of-00002.safetensors"] is None
+    assert list(info["shard_dtypes_not_read"]) == ["model-00002-of-00002.safetensors"]
+    assert info["dtype"] is None
+
+
 def test_an_integer_buffer_in_a_written_shard_keeps_its_dtype(tmp_path):
     """A shard can hold buffers beside the weights. Converting an integer or boolean buffer to BF16 can change its
     values, and a consumer that expects an integer does not read the same tensor back (issue #151, PR #162 review
