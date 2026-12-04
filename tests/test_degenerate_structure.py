@@ -161,6 +161,13 @@ def test_the_scan_reads_a_run_at_any_offset_and_past_a_short_run_it_found():
     assert longest_contiguous_repeat_share(beyond) == 0.0
     assert not degenerate.is_degenerate(beyond)
 
+    # A block of 49 to 64 words is inside the bound, so a loop of it is read. Lowering the bound to 48 lost these
+    # (issue #300, review round 6).
+    fifty_words = " ".join(f"word{i}" for i in range(50)) * 8
+    assert compression_ratio(fifty_words) < 0.30
+    assert longest_contiguous_repeat_share(fifty_words) > 0.30
+    assert degenerate.is_degenerate(fifty_words)
+
 
 def test_the_record_names_which_measure_decided_each_flag():
     stats = degenerate.degenerate_stats([TABLE, RUN, SURE6, PLAIN])

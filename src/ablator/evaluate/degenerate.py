@@ -58,14 +58,15 @@ def read_answer(text: str) -> str:
 
 MIN_RUN_REPEATS = 3
 # The block sizes the run search reaches. Reading every size up to half the text makes the check quadratic on a
-# long answer, so the search is bounded: 48 words and 64 characters. That reaches a phrase loop, an unspaced block of 45
-# characters, and a 64-character block repeated as the whole answer; a block longer than the bound is named as
-# not read, so the share does not claim a loop the search could not reach (issue #300, review rounds 2, 4 and 6). (issue #300, review rounds 2 and 4); a block longer than the cap is named
+# long answer, so the search is bounded: 64 words and 64 characters. That reaches a phrase loop, an unspaced block of 45
+# characters, a 64-character block repeated as the whole answer, and a block of 49 to 64 words (review round 6).
+# A block longer than the bound is named as not read, so the share does not claim a loop the search could not
+# reach. (issue #300, review rounds 2 and 4); a block longer than the cap is named
 # as not read. Comparing blocks by hash keeps the work linear in the response for each block size, so a long
 # block is detected without copying it at every position. The rule reads the run only when the compression side
 # is already under its threshold, so an answer the ratio does not flag costs no scan.
 MAX_CHAR_BLOCK = 64
-MAX_WORD_BLOCK = 48
+MAX_WORD_BLOCK = 64
 _HASH_MOD = (1 << 31) - 1
 _HASH_BASE = 131
 
