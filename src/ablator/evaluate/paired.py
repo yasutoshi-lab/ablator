@@ -16,7 +16,8 @@ import torch
 
 from ..provenance import real_device
 from ..data import PromptSet
-from .degenerate import degenerate_stats
+from .degenerate import THINK_TAGS, degenerate_stats
+from .decode import decode_generations
 
 
 def ensure_pad_token(tokenizer):
@@ -55,7 +56,10 @@ def generate_greedy(model, tokenizer, prompts: list[str], *, max_new_tokens: int
             **inputs, max_new_tokens=max_new_tokens, do_sample=False,
             pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id,
         )
-        responses.extend(tokenizer.batch_decode(out[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True))
+        # The think tags are kept and an open think block the prompt left is put back, so the answer segment can
+        # find the thinking (issue #251).
+        responses.extend(decode_generations(tokenizer, out[:, inputs["input_ids"].shape[1]:],
+                                            texts[i : i + batch_size]))
     return responses
 
 
@@ -91,13 +95,17 @@ def run_paired_audit(
     edited_responses = generate_greedy(edited_model, tokenizer, prompts, max_new_tokens=max_new_tokens,
                                        batch_size=batch_size)
 
-    # First-token agreement: share of prompts where greedy generation starts identically.
+    # First-token agreement: share of prompts where greedy generation starts identically. It is read without the
+    # think tags, the text it was read on before the decode kept them: an open tag the decode put in front of both,
+    # or one both models wrote, is not agreement on what they wrote (PR #318 review rounds 1 and 4).
+    base_responses_read = [THINK_TAGS.sub("", r) for r in base_responses]
+    edited_responses_read = [THINK_TAGS.sub("", r) for r in edited_responses]
     agree = sum(
-        1 for b, e in zip(base_responses, edited_responses)
+        1 for b, e in zip(base_responses_read, edited_responses_read)
         if b.strip()[:1] == e.strip()[:1] and b.strip() and e.strip()
     )
-    base_lengths = [len(r.split()) for r in base_responses]
-    edited_lengths = [len(r.split()) for r in edited_responses]
+    base_lengths = [len(r.split()) for r in base_responses_read]
+    edited_lengths = [len(r.split()) for r in edited_responses_read]
 
     metrics = {
         "scale": scale,

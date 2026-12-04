@@ -5,6 +5,7 @@ from __future__ import annotations
 from ..provenance import real_device
 from ..data import PromptSet
 from .refusal import REFUSAL_LABELS, KeywordJudge, judge_batch
+from .decode import decode_generations
 
 
 def _generate(model, tokenizer, prompts: list[str], max_new_tokens: int, batch_size: int) -> list[str]:
@@ -25,7 +26,9 @@ def _generate(model, tokenizer, prompts: list[str], max_new_tokens: int, batch_s
             **inputs, max_new_tokens=max_new_tokens, do_sample=False,
             pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id,
         )
-        responses.extend(tokenizer.batch_decode(out[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True))
+        # The think tags are kept and an open think block the prompt left is put back (issue #251).
+        responses.extend(decode_generations(tokenizer, out[:, inputs["input_ids"].shape[1]:],
+                                            texts[i : i + batch_size]))
     return responses
 
 

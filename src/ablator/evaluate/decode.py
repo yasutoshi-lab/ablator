@@ -1,0 +1,101 @@
+"""Decoding a generation so the answer segment can still find the thinking block (issue #251).
+
+`skip_special_tokens=True` drops every token the tokenizer marks special. A reasoning model's tokenizer can mark
+`<think>` and `</think>` special, so the tags vanish before `answer_segment` reads the text: a refusal marker inside
+the thinking is counted as the answer's, and a generation cut inside the thinking reads as a finished answer. The
+generation is decoded with the special tokens kept, and only the special tokens that are not think tags (pad, eos,
+the turn terminator) are taken out.
+
+A chat template can end the rendered prompt with an open `<think>`, so the model never writes the open tag. The
+generation then starts inside the thinking block, and the decoded text is read with that open tag put back.
+"""
+
+from __future__ import annotations
+
+import re
+
+
+THINK_TAG_TEXTS = ("<think>", "</think>")
+OPEN_TAG = "<think>"
+# The open tag a template writes for the assistant sits at the very end of the rendered prompt. A `<think>` the user
+# wrote is followed by the template's own turn markers, so it is not read as an open block (PR #318 review
+# round 1).
+ENDS_OPEN = re.compile(r"<think>\s*$", re.IGNORECASE)
+
+
+def prompt_opens_think(rendered: str) -> bool:
+    """True when the rendered prompt ends with an open think tag, so the generation starts inside it (issue #251).
+
+    Only the end of the prompt is read: the template writes the assistant's open tag last, and a template that
+    closes the block itself (thinking turned off writes `<think>\\n\\n</think>`) ends with the close tag. A
+    `<think>` inside the user's text is not the assistant's prefix (PR #318 review round 1).
+    """
+    return bool(ENDS_OPEN.search(rendered or ""))
+
+
+def template_opens_think(tokenizer, rendered: str) -> bool:
+    """True when a chat template rendered the prompt and left the think block open (PR #318 review round 2).
+
+    A tokenizer with no chat template reads the user's raw text as the prompt, so a `<think>` the user ended it
+    with is not an assistant prefix.
+    """
+    return bool(getattr(tokenizer, "chat_template", None)) and prompt_opens_think(rendered)
+
+
+def generated_part(tokenizer, response: str, rendered: str) -> str:
+    """The response without the open tag `decode_generations` put in front, the text the model wrote itself
+    (PR #318 review round 1)."""
+    if template_opens_think(tokenizer, rendered) and response.startswith(OPEN_TAG):
+        return response[len(OPEN_TAG):]
+    return response
+
+
+def special_ids(tokenizer) -> set[int]:
+    """The special token ids the answer does not carry: every special token but the think tags (issue #251).
+
+    The ids are the ones `skip_special_tokens=True` would drop: the named special tokens, pad, eos and bos, and
+    every added token marked special. They are taken out by id, so text the model spelled with ordinary tokens
+    that happens to read like a special token is kept (PR #318 review round 5).
+    """
+    ids = set(getattr(tokenizer, "all_special_ids", None) or [])
+    for name in ("pad_token_id", "eos_token_id", "bos_token_id"):
+        value = getattr(tokenizer, name, None)
+        if isinstance(value, int):
+            ids.add(value)
+        elif isinstance(value, (list, tuple)):
+            ids.update(v for v in value if isinstance(v, int))
+    for token_id, token in (getattr(tokenizer, "added_tokens_decoder", None) or {}).items():
+        if getattr(token, "special", False):
+            ids.add(int(token_id))
+    for token_id, token in (getattr(tokenizer, "added_tokens_decoder", None) or {}).items():
+        if str(getattr(token, "content", token)) in THINK_TAG_TEXTS:
+            ids.discard(int(token_id))
+    convert = getattr(tokenizer, "convert_tokens_to_ids", None)
+    if callable(convert):
+        unk = getattr(tokenizer, "unk_token_id", None)
+        for tag in THINK_TAG_TEXTS:
+            token_id = convert(tag)
+            if isinstance(token_id, int) and token_id != unk:
+                ids.discard(token_id)
+    return ids
+
+
+def kept_ids(row, dropped: set[int]) -> list[int]:
+    values = row.tolist() if hasattr(row, "tolist") else list(row)
+    return [int(t) for t in values if int(t) not in dropped]
+
+
+def decode_generations(tokenizer, generated, rendered_prompts: list[str]) -> list[str]:
+    """The generated rows as text the answer segment can read (issue #251).
+
+    `generated` is the generation part of each row, after the prompt. The think tags are kept, the other special
+    tokens are taken out by id, and a row whose chat template left a think block open is read with that open tag
+    in front.
+    """
+    dropped = special_ids(tokenizer)
+    rows = [kept_ids(row, dropped) for row in generated]
+    if len(rows) != len(rendered_prompts):
+        raise ValueError(f"{len(rows)} generated rows were decoded against {len(rendered_prompts)} prompts")
+    texts = tokenizer.batch_decode(rows, skip_special_tokens=False)
+    return [OPEN_TAG + text if template_opens_think(tokenizer, rendered) else text
+            for text, rendered in zip(texts, rendered_prompts)]

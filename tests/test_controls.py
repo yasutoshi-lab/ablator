@@ -1280,8 +1280,9 @@ def test_the_sample_is_generated_in_bounded_batches_in_order():
         def batch_decode(self, rows, skip_special_tokens=True):
             # The order the batches come back in is what the record reads, so the fake names each response by its
             # position in the sample, not by its position in the batch.
-            out = [f"r{counted[0] + index}" for index in range(rows.shape[0])]
-            counted[0] += rows.shape[0]
+            # The decode hands the rows over as id lists, so the count is the list's length (issue #251).
+            out = [f"r{counted[0] + index}" for index in range(len(rows))]
+            counted[0] += len(rows)
             return out
 
     class FakeModel:

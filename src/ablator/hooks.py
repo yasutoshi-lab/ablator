@@ -27,6 +27,7 @@ import torch
 
 from .edit.weights import safe_gain
 from .provenance import real_device
+from .evaluate.decode import decode_generations
 
 # The two sides the engine names for a hook. A value outside these is not an operation the record can read, so
 # the hook refuses it rather than defaulting to one side (issue #206).
@@ -296,6 +297,7 @@ def single_layer_ablation_generate(
             pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id,
         )
         generated = out[:, inputs["input_ids"].shape[1]:]
-        return tokenizer.batch_decode(generated, skip_special_tokens=True)
+        # The think tags are kept and an open think block the prompt left is put back (issue #251).
+        return decode_generations(tokenizer, generated, texts)
     finally:
         hook.remove()

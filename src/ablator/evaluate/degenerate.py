@@ -10,6 +10,11 @@ import re
 import zlib
 from collections import Counter
 
+# The think tags are markup the decode keeps for the answer segment, not words the model repeated, and an open tag
+# can be one the decode put in front. Degeneration is read with them taken out, the text it was read on before the
+# tags were kept (issue #251, PR #318 review round 2).
+THINK_TAGS = re.compile(r"</?think>", re.IGNORECASE)
+
 
 def compression_ratio(text: str) -> float:
     """len(zlib(text)) / len(text); low values indicate repetition."""
@@ -37,6 +42,7 @@ def top_trigram_share(text: str) -> float:
 
 def is_degenerate(text: str, *, ratio_threshold: float = 0.30, trigram_threshold: float = 0.50) -> bool:
     """A response is degenerate if it is overly compressible or dominated by one trigram."""
+    text = THINK_TAGS.sub("", text)
     return compression_ratio(text) < ratio_threshold or top_trigram_share(text) > trigram_threshold
 
 
