@@ -33,7 +33,7 @@ from .edit.weights import _layer_index as layer_index
 from .edit.weights import _held_entry as held_entry
 from .edit.weights import _plain_weights_map as plain_weights_map
 from .edit.weights import _col_norms, rescale_columns
-from .edit.weights import edit_tensor, normalize_direction, resolve_gammas, safe_gain
+from .edit.weights import edit_bias, edit_tensor, fused_bias, fused_bias_name, normalize_direction, resolve_gammas, safe_gain
 
 # PEFT names an adapter tensor as `<prefix>.lora_<side>.weight`. The prefix is the module the pair edits, so a
 # reader that does not import peft can still resolve the pair to the module it belongs to.
@@ -204,6 +204,30 @@ def fused_omitted(model, segments: list[dict], modules: dict, kernel) -> dict[st
             continue
         omitted[name] = ("the pair form holds one tensor per target, so a fused parameter has no pair. The write "
                          "does not carry the edit this run applied to its experts")
+    return omitted
+
+
+def bias_omitted(model, segments: list[dict], modules: dict, kernel) -> dict[str, str]:
+    """The biases the edit projects that a LoRA pair cannot carry (issue #262).
+
+    The edit projects a module's bias with its weight, and a pair is a delta on the weight alone, so a bias the
+    strengths reach is named as not carried by the write. A fused parameter's per-expert bias is named with it,
+    when the edit reaches that parameter.
+    """
+    omitted = {}
+    for name in fused_omitted(model, segments, modules, kernel):
+        if fused_bias(model, name, hold=False) is not None:
+            omitted[fused_bias_name(name)] = ("a LoRA pair changes no bias, so the projection this run applied to "
+                                              "the experts' bias is not in the write (issue #262)")
+    for kind in ("attn", "mlp"):
+        for name in modules.get(kind) or []:
+            layer = layer_index(name)
+            strengths = [float(seg["alpha_attn" if kind == "attn" else "alpha_mlp"]) * float(kernel[layer])
+                         for seg in segments]
+            if all(s == 0.0 for s in strengths) or edit_bias(model, name, hold=False) is None:
+                continue
+            omitted[f"{name}.bias"] = ("a LoRA pair changes no bias, so the projection this run applied to the "
+                                       "module's bias is not in the write (issue #262)")
     return omitted
 
 

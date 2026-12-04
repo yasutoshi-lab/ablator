@@ -36,6 +36,7 @@ from .edit.weights import (
     expert_axis,
     fused_output_side,
     fused_slice_output_mismatch,
+    project_out_vector,
     normalize_direction,
     reaches,
 )
@@ -85,7 +86,11 @@ def kind_of(tensor_name: str, moe_experts: str = "shared") -> str | None:
     part would call every tensor a weight and name no target at all.
     """
     parts = tensor_name.split(".")
-    leaf = parts[-2] if parts[-1] == "weight" else parts[-1]
+    # A module's bias takes the projection its weight takes, and a fused down_proj keeps its per-expert bias as
+    # `down_proj_bias` beside it, so both are read on the side their weight is (issue #262).
+    leaf = parts[-2] if parts[-1] in ("weight", "bias") else parts[-1]
+    if leaf.endswith("_bias") and leaf[:-len("_bias")] in MLP_SUFFIXES:
+        leaf = leaf[:-len("_bias")]
     if leaf in ATTENTION_SUFFIXES:
         return "attn"
     if leaf in MLP_SUFFIXES and reaches(classify_expert(tensor_name), moe_experts):
@@ -116,6 +121,12 @@ def decoder_layer_of(tensor_name: str, prefix: str) -> int | None:
         return None
     number = tensor_name[len(head):].split(".", 1)[0]
     return int(number) if number.isdigit() else None
+
+
+def is_bias(tensor_name: str) -> bool:
+    """A module's `.bias` or a fused parameter's `*_bias` (issue #262)."""
+    last = tensor_name.split(".")[-1]
+    return last == "bias" or last.endswith("_bias")
 
 
 def gain_name(tensor_name: str, names: set[str], kind: str) -> str | None:
@@ -209,6 +220,22 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
         kind = targets.get(name)
         return ((attn_alphas if kind == "attn" else mlp_alphas).get(_layer_index(name), 0.0)) if kind else 0.0
 
+    def fused_weight_not_edited(weight: str) -> str | None:
+        """Why the fused weight a `*_bias` belongs to is not edited, read from the header's shape, or None."""
+        if weight not in mapping:
+            return "the checkpoint holds no such weight"
+        from safetensors import safe_open
+
+        with safe_open(artifact / mapping[weight], framework="pt") as f:
+            shape = list(f.get_slice(weight).get_shape())
+        if len(shape) != 3:
+            return f"the weight's shape {shape} is not a fused one"
+        axis, note = expert_axis(torch.empty(shape, device="meta"), expert_count,
+                                 expert_count_named_by or "the expert count config.json put")
+        if axis is None:
+            return note["read_as"]
+        return fused_slice_output_mismatch([s for i, s in enumerate(shape) if i != axis], rows.shape[-1], side)
+
     gain_shards = sorted({mapping[g] for g in gains.values() if g})
     retained: dict[str, torch.Tensor] = {}
     for shard in gain_shards:
@@ -246,6 +273,38 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
             # round 2).
             gamma = norm_gain(gamma.to(torch.bfloat16), model_type) if gamma is not None else None
             tensor = tensors[name].to(torch.bfloat16)
+            if is_bias(name):
+                # The bias takes `D^-1 (I - alpha r r^T) D b`, the projection the hook applies to the output it is
+                # part of. A fused one holds a bias per expert on the axis the expert count names (issue #262).
+                if name.split(".")[-1] == "bias":
+                    # A module's bias. A fused `*_bias` is read per expert below, as the whole-model path reads it
+                    # only with its weight and only as (experts, hidden) (PR #330 review round 2).
+                    if tensor.dim() != 1:
+                        experts_not_read[name] = f"the bias shape {list(tensor.shape)} is not one vector"
+                        continue
+                    tensors[name] = project_out_vector(tensor, rows, alpha_of(name), gamma)
+                    wrote.append(name)
+                    continue
+                weight_reason = fused_weight_not_edited(name[:-len("_bias")])
+                if weight_reason is not None:
+                    # The whole-model path projects a fused bias only with the weight it belongs to, so a bias
+                    # whose weight is left as read is left too (issue #262).
+                    experts_not_read[name] = f"the weight it belongs to is not edited: {weight_reason}"
+                    continue
+                axes = [i for i, size in enumerate(tensor.shape) if expert_count is not None and size == expert_count]
+                if tensor.dim() != 2 or len(axes) != 1 or tensor.shape[1 - axes[0]] != rows.shape[-1]:
+                    experts_not_read[name] = (f"the bias shape {list(tensor.shape)} does not read as (experts, "
+                                              f"{rows.shape[-1]} hidden) against the expert count "
+                                              f"{expert_count}, so it is not written")
+                    continue
+                moved = torch.moveaxis(tensor, axes[0], 0).clone()
+                for i in range(moved.shape[0]):
+                    moved[i] = project_out_vector(moved[i], rows, alpha_of(name), gamma)
+                tensors[name] = torch.moveaxis(moved, 0, axes[0]).contiguous()
+                experts_read[name] = {"axis_named_by": f"the dim equal to the expert count {expert_count}",
+                                      "experts": int(moved.shape[0]), "read_as": "a bias per expert"}
+                wrote.append(name)
+                continue
             if tensor.dim() == 3:
                 # A fused tensor holds several experts in one tensor, so it is edited one slice per expert only
                 # when the shape names the axis against the expert count config.json put. A shape that cannot

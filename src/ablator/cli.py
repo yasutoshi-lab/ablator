@@ -31,7 +31,7 @@ from . import sufficiency
 from .evaluate import diagnostics as diagnostics_mod
 from .evaluate.noise import decision_floor, null_repeat_record, seed_record
 from .evaluate.paired import ensure_pad_token
-from .adapter_export import apply_adapter, fused_omitted, pairs_for_model, write_adapter
+from .adapter_export import apply_adapter, bias_omitted, fused_omitted, pairs_for_model, write_adapter
 from .artifacts import (
     check_message,
     expected_artifact,
@@ -55,6 +55,9 @@ from .edit.search import StrengthSearch, apply_final_edit
 from .edit.weights import (
     EXPERT_SCOPES,
     NORM_RULE,
+    BIAS_RULE,
+    bias_rule_cannot_be_read,
+    biases_in_reach,
     norm_rule_cannot_be_read,
     expert_breakdown,
     expert_count_from,
@@ -1583,6 +1586,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "norm_mode": args.norm_mode,
         # The rule the norm mode was read under, so a run made under the per-row rule is told apart (issue #258).
         "norm_rule": NORM_RULE if args.norm_mode != "none" else None,
+        # The rule the biases were read under, named only when the scope reaches a bias, so a run on a model with
+        # none is pooled as before (issue #262, PR #330 review round 1).
+        "bias_rule": BIAS_RULE if biases_in_reach(model, find_edit_modules(model, args.moe_experts)) else None,
         "iterations": args.iterations, "n_harmless_kl": args.n_harmless_kl,
         "capability_gate": args.capability_gate, "capability_pool": args.capability_pool,
         "capability_n": args.capability_n,
@@ -2250,7 +2256,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
             reconstructed = reproduced_recorded_edit(edit_cfg, manifest.get("provenance", {}),
                                                      direction.shape[0] if direction.dim() == 2 else 1,
                                                      loaded, manifest.get("events", []), path="reconstruction",
-                                                     fused_not_written=fused_not_read_e)
+                                                     fused_not_written=fused_not_read_e,
+                                                     biases_reached=biases_in_reach(
+                                                         edited_model, modules_e,
+                                                         *_strengths_by_side(edit_cfg, kernel)))
             stages = edit_cfg.get("taxonomy_stages")
             if stages:
                 # Two-stage removal (案B): apply each stage's role rows in order.
@@ -3001,9 +3010,31 @@ def cmd_eval(args: argparse.Namespace) -> int:
 # -- [5] export -------------------------------------------------------------------
 
 
+def adapter_bias_missing(edit_cfg: dict, biases: dict) -> tuple[dict, str]:
+    """The biases a pair lacks against the recorded edit, and how they were read (PR #330 review round 3).
+
+    A record made under the bias rule projected the biases, so a pair that leaves them is not that edit. A record
+    made before it left them as stored, which is what a pair leaves too, so they are not an omission there.
+    """
+    if not biases:
+        return {}, "no bias the strengths reach"
+    if (edit_cfg or {}).get("bias_rule") == BIAS_RULE:
+        return dict(biases), "the recorded edit projected these biases, so the write lacks them"
+    return {}, "the recorded edit names no bias rule and left these biases as stored, as the write does"
+
+
+def _strengths_by_side(edit_cfg: dict, kernel) -> tuple[dict, dict]:
+    """The strength each layer's attention and MLP side ran at, any stage counted (PR #330 review round 2)."""
+    stages = edit_cfg.get("taxonomy_stages") or [{"alpha_attn": edit_cfg.get("alpha_attn") or 0.0,
+                                                  "alpha_mlp": edit_cfg.get("alpha_mlp") or 0.0}]
+    attn = {i: sum(abs(float(st["alpha_attn"]) * float(k)) for st in stages) for i, k in enumerate(kernel)}
+    mlp = {i: sum(abs(float(st["alpha_mlp"]) * float(k)) for st in stages) for i, k in enumerate(kernel)}
+    return attn, mlp
+
+
 def reproduced_recorded_edit(edit_cfg: dict, provenance: dict, stored_rows: int, loaded: dict,
                              events: list[dict], path: str = "export",
-                             fused_not_written: dict | None = None) -> bool:
+                             fused_not_written: dict | None = None, biases_reached=None) -> bool:
     """Whether the call applied the edit the record describes, on the path it took (issue #70, PR #95 review
     rounds 4, 5, 11, 13, 15, 16, 18 and 20).
 
@@ -3032,6 +3063,10 @@ def reproduced_recorded_edit(edit_cfg: dict, provenance: dict, stored_rows: int,
     # A norm mode recorded under the per-row rule is not what this code writes, so no path reproduces it
     # (issue #258).
     if norm_rule_cannot_be_read(edit_cfg):
+        return False
+    # A record made before the bias took the projection left the biases as stored, so a path that projects the
+    # biases it reaches does not write the record's weights (issue #262, PR #330 review round 1).
+    if bias_rule_cannot_be_read(edit_cfg, biases_reached):
         return False
     # A fused parameter that the shape could not name was not edited, and the pair form cannot hold one tensor
     # per expert. Either way the write carries fewer targets than the scope the record named, so it is not read
@@ -3125,7 +3160,12 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
                               reproduced_recorded_edit=reproduced_recorded_edit(
                                   edit_cfg, manifest.get("provenance", {}), stored_rows,
                                   {"loaded_by_this_call": False, "read_from": str(base)},
-                                  manifest.get("events", []), path="export"),
+                                  manifest.get("events", []), path="export",
+                                  # The biases this call wrote, not every bias it named: a bias on a layer the
+                                  # strengths do not reach is left as stored (PR #330 review round 2).
+                                  biases_reached=[n for names in (info.get("tensors_changed") or {}).values()
+                                                  for n in names
+                                                  if n.split(".")[-1] == "bias" or n.endswith("_bias")]),
                               **info, empty=check["empty"], missing=check["missing"],
                               malformed=check["malformed"], short=check["short"])
     named = {"bfloat16": "BF16", "mixed": f"mixed-dtype ({', '.join(info['floating_dtypes_written'])})"}
@@ -3193,6 +3233,13 @@ def export_as_adapter(args: argparse.Namespace, run_dir: Path, manifest: dict) -
     omitted = fused_omitted(model, segments, modules, kernel)
     record = write_adapter(pairs, out, loaded, {"peft_type": "LORA", "task_type": "CausalLM"})
     record["fused_not_written"] = omitted
+    # A pair is a delta on the weight, so the biases the edit projected are not in the write either (issue #262).
+    biases = bias_omitted(model, segments, modules, kernel)
+    record["bias_not_written"] = biases
+    # A record made under the bias rule projected these biases, so a pair that leaves them is not that edit. A record
+    # made before it left them as stored, which is what a pair leaves too, so they are not an omission there
+    # (PR #330 review round 3).
+    bias_missing, record["bias_not_written_read_as"] = adapter_bias_missing(edit_cfg, biases)
 
     if record["refused"]:
         manifest_mod.append_event(run_dir, manifest, "export", status="refused", arm=arm, path=str(out),
@@ -3206,7 +3253,8 @@ def export_as_adapter(args: argparse.Namespace, run_dir: Path, manifest: dict) -
                               rows_read_from=rows_read_from, segments_read=[s["label"] for s in segments],
                               reproduced_recorded_edit=reproduced_recorded_edit(
                                   edit_cfg, manifest.get("provenance", {}), stored_rows, loaded,
-                                  manifest.get("events", []), path="adapter", fused_not_written=omitted), **record)
+                                  manifest.get("events", []), path="adapter",
+                                  fused_not_written={**omitted, **bias_missing}), **record)
     if not record["written"]:
         # A run whose alphas reach no module wrote no pair, so no dir was created. The record names the case as
         # nothing written, not as an adapter the next call would read (issue #149, PR #165 review round 2).
@@ -3261,6 +3309,7 @@ def cmd_export(args: argparse.Namespace) -> int:
         # reproduction, and on what (issue #132, PR #167 review round 5).
         mlp_alphas_e = {i: float(k) * float(edit_cfg["alpha_mlp"]) for i, k in enumerate(kernel)}
         not_read = fused_not_read(modules, mlp_alphas_e)
+        attn_alphas_e = {i: float(k) * float(edit_cfg["alpha_attn"]) for i, k in enumerate(kernel)}
         _afe(model, direction, edit_cfg["alpha_attn"], edit_cfg["alpha_mlp"], kernel,
              modules, norm_mode=edit_cfg.get("norm_mode", "none"))
         # The export applies the whole stored direction in one pass, so it does not reproduce an edit that ran on
@@ -3270,7 +3319,9 @@ def cmd_export(args: argparse.Namespace) -> int:
         # rows, so a rank-one edit is reproduced by applying it (issue #70, PR #95 review round 5).
         stored_rows = direction.shape[0] if direction.dim() == 2 else 1
         reproduced = reproduced_recorded_edit(edit_cfg, provenance, stored_rows, loaded,
-                                              manifest.get("events", []), fused_not_written=not_read)
+                                              manifest.get("events", []), fused_not_written=not_read,
+                                              biases_reached=biases_in_reach(model, modules, attn_alphas_e,
+                                                                             mlp_alphas_e))
         # The export reconstructs the edit block, so the artifact's producer is the arm that block records, not
         # the label this command was given (issue #70, PR #95 review round 7). The event names the base this call
         # loaded, so a later evaluation reads the artifact against this call's base instead of the block a later

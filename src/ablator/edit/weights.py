@@ -541,6 +541,127 @@ def edit_param(model, param_name: str, hold: bool = True):
         return param
 
 
+def edit_bias(model, module_name: str, hold: bool = True):
+    """The bias an edit has to land on for a module, or None when the module has no bias (issue #262).
+
+    The hook projects the module's whole output, the bias included, so a weight edit that left the bias would keep
+    its component along the direction. The offloaded case reads the hook's map entry, as `edit_tensor` does.
+    """
+    mod = model.get_submodule(module_name)
+    b = getattr(mod, "bias", None)
+    if not isinstance(b, torch.Tensor):
+        return None
+    if b.device.type != "meta":
+        return b
+    return edit_param(model, f"{module_name}.bias", hold=hold)
+
+
+def fused_bias_name(parameter: str) -> str:
+    """The name a fused down_proj keeps its per-expert bias under (GPT-OSS: `experts.down_proj_bias`)."""
+    return f"{parameter}_bias"
+
+
+def fused_bias(model, parameter: str, hold: bool = True):
+    """The per-expert bias a fused parameter carries, or None when it carries none (issue #262)."""
+    name = fused_bias_name(parameter)
+    try:
+        model.get_parameter(name)
+    except AttributeError:
+        return None
+    return edit_param(model, name, hold=hold)
+
+
+def project_out_vector(b: torch.Tensor, r: torch.Tensor, alpha: float,
+                       gamma: torch.Tensor | None = None) -> torch.Tensor:
+    """`D^-1 (I - alpha r r^T) D b`: the projection a bias takes, the arithmetic the weight takes on one column
+    (issue #262). The norm modes rescale a weight's input columns, which a bias does not have, so none applies."""
+    # The rows are rounded to the bias's dtype, as the weight path rounds them to the weight's (PR #304 review round 4).
+    return project_out_rows(b.unsqueeze(-1), r.to(b.dtype), alpha, gamma).squeeze(-1)
+
+
+def bias_energy_by_row(b: torch.Tensor, rows: torch.Tensor, alpha: float, gamma: torch.Tensor | None) -> list[float]:
+    """`alpha^2 * ||D^-1 r_j||^2 * (r_j^T D b)^2` per basis row: what the projection takes from the bias."""
+    r32 = rows.to(device=b.device, dtype=torch.float32)
+    b32 = b.detach().to(torch.float32)
+    if gamma is not None:
+        g32 = gamma.to(device=b.device, dtype=torch.float32)
+        left, along = r32 / safe_gain(g32), r32 @ (g32 * b32)
+    else:
+        left, along = r32, r32 @ b32
+    return (float(alpha) ** 2 * (left ** 2).sum(dim=1) * along ** 2).tolist()
+
+
+def fused_bias_projection(model, parameter: str, experts: int, rows: torch.Tensor, r: torch.Tensor,
+                          alpha: float, gain: torch.Tensor | None) -> dict | None:
+    """Project each expert's bias a fused parameter carries, and say how it was read (issue #262).
+
+    The bias is `(experts, hidden)`: the axis that holds the expert count is the expert axis and the other has to
+    be the hidden side. A shape that names neither is not written, and the record says so.
+    """
+    b = fused_bias(model, parameter)
+    if b is None:
+        return None
+    name = fused_bias_name(parameter)
+    if b.device.type == "meta":
+        return {"parameter": name, "projected": False,
+                "reason": "the bias is meta, so the tensor the forward reads was not read"}
+    hidden = rows.shape[-1]
+    axes = [i for i, size in enumerate(b.shape) if size == experts]
+    if b.dim() != 2 or len(axes) != 1 or b.shape[1 - axes[0]] != hidden:
+        return {"parameter": name, "projected": False, "shape": [int(s) for s in b.shape],
+                "reason": f"the shape does not read as ({experts} experts, {hidden} hidden), so the bias is not "
+                          "written"}
+    axis = axes[0]
+    b_gain = gain.to(device=b.device) if gain is not None else None
+    energy = [0.0] * rows.shape[0]
+    with torch.no_grad():
+        moved = torch.moveaxis(b, axis, 0)
+        for i in range(moved.shape[0]):
+            for j, v in enumerate(bias_energy_by_row(moved[i], rows, alpha, b_gain)):
+                energy[j] += v
+            moved[i].copy_(project_out_vector(moved[i].detach().clone(), r.to(device=b.device), alpha,
+                                              b_gain).to(b.dtype))
+    return {"parameter": name, "projected": True, "axis": int(axis),
+            "removed_energy_by_row": [round(v, 6) for v in energy]}
+
+
+# The rule a bias is read under. An edit on a model whose reached modules carry a bias records it, so a run made
+# before the bias took the projection, whose edit left the bias as stored, is not pooled with or reproduced as the
+# weights this code writes (issue #262, PR #330 review round 1).
+BIAS_RULE = "the bias takes the projection its weight takes (issue #262)"
+
+
+def biases_in_reach(model, modules: dict, attn_strengths: dict | None = None,
+                    mlp_strengths: dict | None = None) -> list[str]:
+    """The biases of the modules and fused parameters the scope reaches, which this code projects (issue #262).
+
+    With the per-layer strengths, a bias on a layer its side runs at zero is not reached: the edit leaves it as
+    stored under either rule (PR #330 review round 2). Without them every bias the scope names is counted.
+    """
+    def reached(kind: str, name: str) -> bool:
+        strengths = attn_strengths if kind == "attn" else mlp_strengths
+        return strengths is None or float(strengths.get(_layer_index(name), 0.0)) != 0.0
+
+    names = []
+    for kind in ("attn", "mlp"):
+        for name in modules.get(kind) or []:
+            if reached(kind, name) and isinstance(getattr(model.get_submodule(name), "bias", None), torch.Tensor):
+                names.append(f"{name}.bias")
+    for entry in modules.get("fused") or []:
+        if (entry.get("axis") is not None and reached("mlp", entry["parameter"])
+                and fused_bias(model, entry["parameter"], hold=False) is not None):
+            names.append(fused_bias_name(entry["parameter"]))
+    return sorted(names)
+
+
+def bias_rule_cannot_be_read(edit_cfg: dict, reached) -> str | None:
+    """Why this code cannot write the weights an edit record names on the biases it reaches, or None (issue #262)."""
+    if not reached or (edit_cfg or {}).get("bias_rule") == BIAS_RULE:
+        return None
+    return (f"the record names no bias rule, and this code projects {len(reached)} bias(es) the scope reaches that "
+            "the recorded edit left as stored, so the weights it writes are not the weights the record names")
+
+
 def resolve_gammas(model, modules: dict[str, list[str]]) -> dict[str, dict[int, torch.Tensor | None]]:
     """Per-sublayer RMSNorm gain vectors for post-norm architectures.
 
@@ -884,6 +1005,7 @@ def apply_edit(
                 for j in range(rows.shape[0]):
                     energy[j] += float(alpha ** 2 * taken[j])
             param.copy_(torch.moveaxis(moved, 0, axis).to(param.dtype))
+        bias_read = fused_bias_projection(model, name, int(moved.shape[0]), rows, r, alpha, gain)
         for j in range(rows.shape[0]):
             stats["by_row"]["mlp"][j] += energy[j]
         fused_read[name] = {
@@ -898,6 +1020,7 @@ def apply_edit(
             "wrote_into": ("the hook's weights_map entry the rekey installed, not the tensor the module's "
                            "parameter holds" if param is not declared else "the tensor the module's parameter holds"),
             "axis_named_by": entry["named"]["named_by"],
+            "bias": bias_read,
             "gain_read_on": ("the sublayer gain, read on the sum the router weights scale. A routed expert whose "
                              "contribution is scaled by its routing weight is not the same reading as a dense "
                              "MLP, so the record names the gain as applied to the sublayer output, not to this "
@@ -987,6 +1110,16 @@ def apply_edit(
                 "removed_energy_by_row": [round(v, 6) for v in values],
                 "removed_energy_unattributed_to_rows": round(unattributed, 6),
             }
+            # The hook projects the output with the bias in it, so the bias takes the same projection; the energy
+            # it gives up is recorded apart from the weight's rows (issue #262).
+            b = edit_bias(model, name)
+            if b is not None and b.device.type != "meta":
+                b_gain = gain.to(device=b.device) if gain is not None else None
+                taken_b = bias_energy_by_row(b, rows, alpha, b_gain)
+                with torch.no_grad():
+                    b.copy_(project_out_vector(b.detach(), r.to(device=b.device), alpha, b_gain).to(b.dtype))
+                stats[kind][name]["bias_projected"] = True
+                stats[kind][name]["bias_removed_energy_by_row"] = [round(v, 6) for v in taken_b]
     # `by_row` stays unrounded here: the caller normalizes the rows into shares, and a total below the
     # reporting precision would read as zero before that normalization, so a trial with a positive removal
     # could report that none of it fell on any row. The rounding happens when the number is reported.

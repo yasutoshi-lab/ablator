@@ -328,14 +328,25 @@ class StrengthSearch:
 
         return edit_param(self.model, name) if name in self._fused_names else edit_tensor(self.model, name)
 
+    def _bias_of(self, name: str):
+        """The bias the edit projects with this weight, or None (issue #262)."""
+        from .weights import edit_bias, fused_bias
+
+        return fused_bias(self.model, name) if name in self._fused_names else edit_bias(self.model, name)
+
     def _save(self) -> None:
         # Snapshots live on CPU: on an offloaded GPU there is no VRAM headroom to
-        # clone the editable weights on-device.
+        # clone the editable weights on-device. The bias is held with its weight, because the edit projects it
+        # too and a trial that restored only the weight would leave the last trial's bias (issue #262).
         self._snapshot = {}
+        self._bias_snapshot = {}
         for n in self._editable_names():
             t = self._weight_of(n)
             if t is not None and t.device.type != "meta":
                 self._snapshot[n] = t.detach().to("cpu").clone()
+            b = self._bias_of(n)
+            if b is not None and b.device.type != "meta":
+                self._bias_snapshot[n] = b.detach().to("cpu").clone()
 
     def _restore(self) -> None:
         if self._snapshot is None:
@@ -345,6 +356,10 @@ class StrengthSearch:
                 t = self._weight_of(n)
                 if t is not None:
                     t.copy_(S)
+            for n, S in (getattr(self, "_bias_snapshot", None) or {}).items():
+                b = self._bias_of(n)
+                if b is not None:
+                    b.copy_(S)
 
     # -- trial ---------------------------------------------------------------------
 

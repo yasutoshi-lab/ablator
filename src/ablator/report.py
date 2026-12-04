@@ -48,7 +48,10 @@ POOL_FIELDS = ("model", "config", "resolved_revision", "generation_budget", "jud
               "whitening_rule",
               # The same norm mode writes other weights under the per-column rule issue #258 put, so a run that
               # names no rule is not pooled with one that names it.
-              "norm_rule")
+              "norm_rule",
+              # A run whose scope reaches a bias writes other weights under the rule issue #262 put, so a run on such
+              # a model that names no rule is not pooled with one that names it.
+              "bias_rule")
 # The prompt set a metric was measured on is the set that names it, not the held-out pool of the run: the
 # over-refusal rate is read on the benign set, chosen independently of the harmful pool
 # (issue #73, PR #103 review round 15).
@@ -131,6 +134,7 @@ def seed_conditions(manifest: dict, data: dict, side: dict | None = None) -> dic
         "benign_set": data.get("benign_set"),
         "judged_n": named.get("judged_n") or named.get("heldout_n") or named.get("n"),
         "rank": edit.get("rank"), "norm_mode": edit.get("norm_mode"), "norm_rule": edit.get("norm_rule"),
+        "bias_rule": edit.get("bias_rule"),
         "kernel": edit.get("kernel"),
         # The expert scope decides which tensors the arm acted on, so two runs that share the rank and the norm
         # mode but reached different expert sets are different interventions (issue #132, PR #167 review round 2).
