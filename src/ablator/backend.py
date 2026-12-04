@@ -640,7 +640,12 @@ child = subprocess.Popen(sys.argv[2:])
 
 def end_the_rest():
     # Every other member of this group is ended before the leader leaves, so what the command left is not kept
-    # alive by a parent that dies before it signals the group (PR #350 review round 10).
+    # alive by a parent that dies before it signals the group (PR #350 review round 10). A process is held by a
+    # pidfd before its group is read and is signalled through that pidfd, so a pid reused between the read and the
+    # signal names a process that is no longer the one the fd holds, and the signal does not reach it (PR #350 review
+    # round 11). A host without pidfds leaves this to the parent's group signal.
+    if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
+        return
     me, group = os.getpid(), os.getpgrp()
     try:
         entries = os.listdir("/proc")
@@ -650,15 +655,19 @@ def end_the_rest():
         if not entry.isdigit() or int(entry) == me:
             continue
         try:
-            stat = open(f"/proc/{entry}/stat", encoding="utf-8", errors="replace").read()
+            fd = os.pidfd_open(int(entry))
         except OSError:
             continue
-        fields = stat[stat.rfind(")") + 2:].split()
-        if len(fields) >= 3 and fields[2] == str(group):
-            try:
-                os.kill(int(entry), signal.SIGKILL)
-            except OSError:
-                pass
+        try:
+            with open(f"/proc/{entry}/stat", encoding="utf-8", errors="replace") as handle:
+                stat = handle.read()
+            fields = stat[stat.rfind(")") + 2:].split()
+            if len(fields) >= 3 and fields[2] == str(group):
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
 
 
 while True:

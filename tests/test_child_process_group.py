@@ -255,7 +255,8 @@ def test_the_leader_reads_the_parent_before_it_leaves():
     assert body.index("os.getppid() != parent") < body.index("sys.exit(")
 
 
-@pytest.mark.skipif(not Path("/proc").is_dir(), reason="the leader reads its group from /proc")
+@pytest.mark.skipif(not Path("/proc").is_dir() or not hasattr(os, "pidfd_open"),
+                    reason="the leader reads its group from /proc and signals through a pidfd")
 def test_the_leader_ends_what_the_command_left_before_it_leaves(tmp_path):
     """A worker the command left is ended by the leader itself, so a parent that dies before it signals the group
     does not leave it running (PR #350 review round 10)."""
@@ -279,3 +280,11 @@ def test_a_child_without_its_own_session_is_ended_alone(monkeypatch):
     monkeypatch.delattr(backend.os, "waitid", raising=False)
     with pytest.raises(subprocess.TimeoutExpired):
         backend.run_child_command([sys.executable, "-c", "import time; time.sleep(30)"], timeout=0.5)
+
+
+def test_the_leader_signals_through_a_pidfd_opened_before_the_group_is_read():
+    """A pid reused between the read and the signal is not reached, because the signal goes through the fd that
+    held the process the group was read for (PR #350 review round 11)."""
+    body = backend.SESSION_LEADER
+    assert "os.kill(" not in body
+    assert body.index("os.pidfd_open(") < body.index("/stat") < body.index("pidfd_send_signal(fd")
