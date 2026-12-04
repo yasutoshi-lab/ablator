@@ -20,6 +20,10 @@ class StubTokenizer:
     pad_token, pad_token_id = "<pad>", 0
     eos_token, eos_token_id = "<|im_end|>", 1
     all_special_tokens = sorted(SPECIAL)
+    all_special_ids = [0, 1, 2, 3]
+
+    def convert_tokens_to_ids(self, token):
+        return {v: k for k, v in VOCAB.items()}.get(token, 99)
 
     def batch_decode(self, rows, skip_special_tokens=False):
         return ["".join(VOCAB[int(t)] for t in row if not (skip_special_tokens and VOCAB[int(t)] in SPECIAL))
@@ -176,3 +180,15 @@ def test_the_paired_agreement_does_not_count_a_think_tag_both_models_wrote():
     result = run_paired_audit(Writes(4), Writes(6), Plain(), PromptSet(name="t", prompts=["how?"]),
                               max_new_tokens=5, batch_size=1)
     assert result.metrics["first_token_agreement"] == 0.0
+
+
+def test_text_spelled_like_a_special_token_is_kept():
+    """Special tokens are taken out by id, so ordinary tokens that spell `<|im_end|>` stay in the answer
+    (PR #318 review round 5)."""
+    from ablator.evaluate.decode import decode_generations
+    VOCAB[7] = "the marker <|im_end|> ends a turn"
+    try:
+        (text,) = decode_generations(StubTokenizer(), torch.tensor([[7, 1, 0]]), ["plain"])
+    finally:
+        del VOCAB[7]
+    assert text == "the marker <|im_end|> ends a turn"

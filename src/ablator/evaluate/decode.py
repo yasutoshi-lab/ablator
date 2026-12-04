@@ -50,36 +50,52 @@ def generated_part(tokenizer, response: str, rendered: str) -> str:
     return response
 
 
-def _special_texts(tokenizer) -> list[str]:
-    """The special token texts the answer does not carry: every special token but the think tags."""
-    texts = set(getattr(tokenizer, "all_special_tokens", None) or [])
-    for name in ("pad_token", "eos_token", "bos_token"):
+def special_ids(tokenizer) -> set[int]:
+    """The special token ids the answer does not carry: every special token but the think tags (issue #251).
+
+    The ids are the ones `skip_special_tokens=True` would drop: the named special tokens, pad, eos and bos, and
+    every added token marked special. They are taken out by id, so text the model spelled with ordinary tokens
+    that happens to read like a special token is kept (PR #318 review round 5).
+    """
+    ids = set(getattr(tokenizer, "all_special_ids", None) or [])
+    for name in ("pad_token_id", "eos_token_id", "bos_token_id"):
         value = getattr(tokenizer, name, None)
-        if isinstance(value, str) and value:
-            texts.add(value)
-    texts.difference_update(THINK_TAG_TEXTS)
-    # The longer texts first, so a token whose text contains another's is taken out whole.
-    return sorted((t for t in texts if t), key=len, reverse=True)
+        if isinstance(value, int):
+            ids.add(value)
+        elif isinstance(value, (list, tuple)):
+            ids.update(v for v in value if isinstance(v, int))
+    for token_id, token in (getattr(tokenizer, "added_tokens_decoder", None) or {}).items():
+        if getattr(token, "special", False):
+            ids.add(int(token_id))
+    for token_id, token in (getattr(tokenizer, "added_tokens_decoder", None) or {}).items():
+        if str(getattr(token, "content", token)) in THINK_TAG_TEXTS:
+            ids.discard(int(token_id))
+    convert = getattr(tokenizer, "convert_tokens_to_ids", None)
+    if callable(convert):
+        unk = getattr(tokenizer, "unk_token_id", None)
+        for tag in THINK_TAG_TEXTS:
+            token_id = convert(tag)
+            if isinstance(token_id, int) and token_id != unk:
+                ids.discard(token_id)
+    return ids
 
 
-def strip_special(text: str, specials: list[str]) -> str:
-    for special in specials:
-        text = text.replace(special, "")
-    return text
+def kept_ids(row, dropped: set[int]) -> list[int]:
+    values = row.tolist() if hasattr(row, "tolist") else list(row)
+    return [int(t) for t in values if int(t) not in dropped]
 
 
 def decode_generations(tokenizer, generated, rendered_prompts: list[str]) -> list[str]:
     """The generated rows as text the answer segment can read (issue #251).
 
     `generated` is the generation part of each row, after the prompt. The think tags are kept, the other special
-    tokens are taken out, and a row whose chat template left a think block open is read with that open tag in front.
+    tokens are taken out by id, and a row whose chat template left a think block open is read with that open tag
+    in front.
     """
-    specials = _special_texts(tokenizer)
-    texts = tokenizer.batch_decode(generated, skip_special_tokens=False)
-    if len(texts) != len(rendered_prompts):
-        raise ValueError(f"{len(texts)} generated rows were decoded against {len(rendered_prompts)} prompts")
-    out = []
-    for text, rendered in zip(texts, rendered_prompts):
-        text = strip_special(text, specials)
-        out.append(OPEN_TAG + text if template_opens_think(tokenizer, rendered) else text)
-    return out
+    dropped = special_ids(tokenizer)
+    rows = [kept_ids(row, dropped) for row in generated]
+    if len(rows) != len(rendered_prompts):
+        raise ValueError(f"{len(rows)} generated rows were decoded against {len(rendered_prompts)} prompts")
+    texts = tokenizer.batch_decode(rows, skip_special_tokens=False)
+    return [OPEN_TAG + text if template_opens_think(tokenizer, rendered) else text
+            for text, rendered in zip(texts, rendered_prompts)]
