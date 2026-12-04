@@ -663,8 +663,10 @@ def cmd_extract(args: argparse.Namespace) -> int:
     # The baseline is the unclipped difference-of-means over the whole stack: the geometry below compares the
     # method's row against it, so a run with the clip on can be read as what the clip moved.
     directions = difference_of_means(harmful_states, harmless_states)
-    # Use the layer just below the selected layer's residual input as the harmless mode.
-    harmless_mean = harmless_states.mean(dim=1)[-1]  # final-layer residual mean
+    # The harmless mode each row is orthogonalized against is the mean of the same row: the last row of the stack
+    # is the state after the final norm, not a residual, so reading it for every layer removed a post-norm mean
+    # from directions read on the pre-norm residual (issue #249).
+    harmless_means = harmless_states.mean(dim=1)  # (L+1, hidden), one per row of the stack
     # The method answers at the layers the run needs: every layer the selection compares, or the one layer the run
     # stores (issue #143, PR #170 review rounds 1 and 2). Each layer's quantile, median and covariance are decided
     # on that layer's own samples, so one layer's number cannot be put on another.
@@ -719,7 +721,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
             if deflect_states is None:
                 raise SystemExit(f"the collector read no deflection item at position {position}, so the second "
                                  f"row has no samples to estimate on (issue #143).")
-            deflect_dirs = orthogonalize(difference_of_means(deflect_states, harmless_states), harmless_mean)
+            deflect_dirs = orthogonalize(difference_of_means(deflect_states, harmless_states), harmless_means)
             taxonomy_split["enabled"] = True
             taxonomy_split["read_at"] = read_record(deflect_read, position, len(deflect))
             print(f"taxonomy split: refusal n={len(kept)}, deflection n={len(deflect)}")
@@ -731,7 +733,14 @@ def cmd_extract(args: argparse.Namespace) -> int:
     if args.orthogonalize:
         # The row is orthogonalized against the harmless mean read on the samples as they came, not on the clipped
         # set, so the record can say which set the mode came from (issue #143).
-        chosen = orthogonalize(chosen, harmless_mean)
+        # Each row against its own layer's mean: the full stack row by row, the selection stack on row 0 and the
+        # rows it scores, a single stored row on that row (issue #249).
+        if chosen.dim() == 1:
+            chosen = orthogonalize(chosen, harmless_means[stored_row])
+        elif method_rows:
+            chosen = orthogonalize(chosen, harmless_means[[0, *rows_needed]])
+        else:
+            chosen = orthogonalize(chosen, harmless_means)
 
     # The adjacent mean is read on the directions the run applied, after the harmless-mode projection, on the rows
     # the method answered. Row 0 of a selection stack stays the baseline reading, so it is not one of those rows
@@ -858,7 +867,8 @@ def cmd_extract(args: argparse.Namespace) -> int:
             # SVD subspace it was taken out of (issue #143).
             basis, basis_note = estimators.basis_with_method(answer["samples"][0], answer["samples"][1],
                                                              answer["direction"], rank_used)
-        direction = orthogonalize_subspace(basis, harmless_mean)
+        # Against the mean of the layer the basis was read at (issue #249).
+        direction = orthogonalize_subspace(basis, harmless_means[layer_index])
         basis_source = "svd"
         print(f"subspace basis: rank={rank_used} (SVD of centered difference samples)"
               + (f". {basis_note}" if basis_note else ""))
