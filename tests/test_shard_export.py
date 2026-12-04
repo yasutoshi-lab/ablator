@@ -446,6 +446,36 @@ def test_a_copied_shard_with_an_unreadable_header_is_named_and_not_raised(tmp_pa
     assert info["dtype"] is None
 
 
+def test_an_export_with_an_unreadable_shard_header_is_recorded_as_an_error(tmp_path):
+    """issue #182, PR #223 review round 2: the artifact check reads sizes, not headers, so the CLI does not record an
+    export whose shard header could not be read back as complete."""
+    import json
+
+    run_dir = tmp_path / "run"
+    manifest = manifest_mod.init_manifest(run_dir, model=str(tmp_path / "base"), config="export", seed=0)
+    manifest_mod.update(manifest, edit={"arm": "test-arm", "alpha_attn": 1.0, "alpha_mlp": 0.0,
+                                        "kernel": {}, "norm_mode": "none", "rank": 1})
+    manifest_mod.write(run_dir, manifest)
+    base = tmp_path / "base"
+    base.mkdir()
+    save_file({"model.layers.0.self_attn.o_proj.weight": torch.ones(2, 2, dtype=torch.bfloat16)},
+              base / "model-00001-of-00002.safetensors")
+    (base / "model-00002-of-00002.safetensors").write_bytes(b"not a safetensors header")
+    write_artifact(base, {"config.json": '{"model_type": "llama", "num_hidden_layers": 2}',
+                          "model.safetensors.index.json": json.dumps({"weight_map": {
+                              "model.layers.0.self_attn.o_proj.weight": "model-00001-of-00002.safetensors",
+                              "model.layers.1.input_layernorm.weight": "model-00002-of-00002.safetensors"}})})
+    (run_dir / "direction").mkdir()
+    save_file({"direction": torch.tensor([1.0, 0.0], dtype=torch.float32)}, run_dir / "direction" /
+              "direction.safetensors")
+
+    from ablator.cli import main
+    assert main(["export", "--run-dir", str(run_dir), "--model", str(base), "--streaming"]) == 1
+    event = manifest_mod.load(run_dir)["events"][-1]
+    assert event["event"] == "export" and event["status"] == "error"
+    assert list(event["details"]["shard_dtypes_not_read"]) == ["model-00002-of-00002.safetensors"]
+
+
 def test_an_integer_buffer_in_a_written_shard_keeps_its_dtype(tmp_path):
     """A shard can hold buffers beside the weights. Converting an integer or boolean buffer to BF16 can change its
     values, and a consumer that expects an integer does not read the same tensor back (issue #151, PR #162 review

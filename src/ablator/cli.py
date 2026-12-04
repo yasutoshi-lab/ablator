@@ -2921,7 +2921,12 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
         return False
 
     check = verify_artifact(out, expected=info["sizes"])
-    manifest_mod.append_event(run_dir, manifest, "export", status="ok" if check["ok"] else "error", arm=arm,
+    # The artifact check reads sizes and the index, not shard headers. A shard whose header the export could not
+    # read back is not a shard a loader can open, so the export is not recorded as complete (issue #182, PR #223
+    # review round 2).
+    unreadable = sorted(info.get("shard_dtypes_not_read") or {})
+    complete = check["ok"] and not unreadable
+    manifest_mod.append_event(run_dir, manifest, "export", status="ok" if complete else "error", arm=arm,
                               loaded_by_this_call=False, read_from=str(base),
                               # The layer count the alphas were read over, and the block that put it (issue #209).
                               layers_named_by=layers_named_by,
@@ -2936,6 +2941,9 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
     print(f"exported {named.get(info['dtype'], 'weights of unread dtype')} weights to {out} one shard at a time")
     if not check["ok"]:
         print(f"INCOMPLETE: {check_message(out, info['sizes'], info['hashes'])} (issue #26)")
+        return False
+    if unreadable:
+        print(f"INCOMPLETE: the header of {', '.join(unreadable)} could not be read back (issue #182)")
         return False
     return True
 
