@@ -386,35 +386,64 @@ def _hook_owner(model, param_name: str):
     return None, None
 
 
+class _OverlayWeightsMap(dict):
+    """A hook's weights map that holds only the entries a run wrote, over the lazy map it replaced (issue #248,
+    PR #315 review round 1).
+
+    A disk offload reads each value from its file on lookup, so a new tensor comes back every time and a write into
+    it is lost. Rekeying the whole map into a plain dict keeps every tensor of the hook's module in RAM, which a
+    disk-offloaded model is offloaded to avoid. The overlay keeps the entries put into it and reads every other
+    entry from the lazy map, as before.
+    """
+
+    def __init__(self, base):
+        super().__init__()
+        self.base = base
+
+    def __missing__(self, key):
+        return self.base[key]
+
+    def __contains__(self, key):
+        return dict.__contains__(self, key) or key in self.base
+
+    def get(self, key, default=None):
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+
 def _plain_weights_map(hook, module):
-    """Rekey a lazy PrefixedDataset to the plain dict of relative names the hook looks up."""
+    """The hook's map as one a write can land on: a plain dict stays as it is, and a lazy reader is wrapped in an
+    overlay that holds only the entries put into it (issue #248, PR #315 review round 1). `module` is kept for the
+    callers that name the hook's owner."""
     if isinstance(hook.weights_map, dict):
         return hook.weights_map
-    from accelerate.utils import named_module_tensors
-
-    return {name: hook.weights_map[name]
-            for name, _ in named_module_tensors(module, include_buffers=hook.offload_buffers,
-                                                 recurse=hook.place_submodules,
-                                                 remove_non_persistent=True)}
+    return _OverlayWeightsMap(hook.weights_map)
 
 
-def edit_tensor(model, module_name: str):
+def _held_entry(weights_map, key):
+    """The entry the map holds for `key`, put into an overlay first, so a write into it is what the next lookup
+    returns (issue #248)."""
+    if isinstance(weights_map, _OverlayWeightsMap) and not dict.__contains__(weights_map, key):
+        weights_map[key] = weights_map.base[key]
+    return weights_map[key]
+
+
+def edit_tensor(model, module_name: str, hold: bool = True):
     """The tensor edits must land on: the module's param, or the hook's weights_map
     entry when the module was offloaded (its param is meta without data)."""
     mod = model.get_submodule(module_name)
     W = getattr(mod, "weight", None)
     if W is None or W.device.type != "meta":
         return W
-    owner, key = _hook_owner(model, f"{module_name}.weight")
-    if owner is None:
-        return W
-    try:
-        return owner._hf_hook.weights_map[key]
-    except (KeyError, TypeError):
-        return W
+    # The same read `edit_param` makes: a lazy reader (a safetensors-indexed offload) answers a new tensor per
+    # lookup, so the hook's map is rekeyed to a plain dict first. Returning the lookup without it handed the edit a
+    # tensor the hook does not hold, and the next forward read the weight as it was (issue #248).
+    return edit_param(model, f"{module_name}.weight", hold=hold)
 
 
-def edit_param(model, param_name: str):
+def edit_param(model, param_name: str, hold: bool = True):
     """The tensor an edit has to land on for a parameter name, not a module name (issue #132).
 
     `edit_tensor` reads a module's `weight`. A fused expert parameter is named by the parameter itself, so the
@@ -423,6 +452,9 @@ def edit_param(model, param_name: str):
     does not hold would be recorded as an edit while the next forward reads the original weight (issue #132,
     PR #167 review round 1, following the rule issue #149 set for the adapter path). The caller writes through
     whatever this returns and records which side it wrote into.
+
+    `hold=False` is a read that writes nothing: the map is not rekeyed and the tensor is not kept, so a caller that
+    only reads (an adapter export) does not load a disk-offloaded module into RAM (PR #315 review round 2).
     """
     param = model.get_parameter(param_name)
     if param is None or param.device.type != "meta":
@@ -431,10 +463,18 @@ def edit_param(model, param_name: str):
     if owner is None:
         return param
     hook = owner._hf_hook
+    if not hold:
+        # A read that writes nothing does not have to keep the tensor: the value is read from the map as it stands,
+        # so a disk-offloaded weight read only to export an adapter goes back to disk afterwards (PR #315 review
+        # round 2).
+        try:
+            return hook.weights_map[key]
+        except (KeyError, TypeError):
+            return param
     plain = _plain_weights_map(hook, owner)
     hook.weights_map = plain
     try:
-        return plain[key]
+        return _held_entry(plain, key)
     except (KeyError, TypeError):
         return param
 
