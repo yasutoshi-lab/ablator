@@ -105,8 +105,11 @@ def test_the_record_writes_the_token_it_read_at_the_offset():
     assert record["shorter_than_the_offset"] == [1]
     # A filter that removed an item shifts the collector's places, so the token is put under the run's identity,
     # not under the place the collector was handed (issue #143, PR #170 review round 2; issue #205).
-    record = read_record(read, "offset:-2", len(prompts), identity=[5])
+    record = read_record(read, "offset:-2", len(prompts), identity=[5, 6])
     assert record["indexes"] == [5] and record["tokens"] == {5: "there"}
+    # The item that named no place is put under the same identity, so the record cannot name one item as read
+    # and another as its token (issue #143, PR #170 review round 3; issue #205).
+    assert record["shorter_than_the_offset"] == [6]
 
 
 def test_the_named_positions_keep_their_definitions_and_gain_their_tokens():

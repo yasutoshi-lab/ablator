@@ -85,8 +85,8 @@ def position_definition(position: str) -> str:
                 "end, so the record has no definition for it (issue #205)")
     back = -value
     return (f"the position {back} places back from the last position the row carries, as the batch call produced "
-            "it (issue #205). Where the call appended its own token after the text, the offset counts back from "
-            "that token, so this is not the text read {back} words before its end; an item whose row carries "
+            f"it (issue #205). Where the call appended its own token after the text, the offset counts back from "
+            f"that token, so this is not the text read {back} words before its end; an item whose row carries "
             "fewer positions than the offset names no position and contributes no row.")
 
 
