@@ -567,10 +567,16 @@ def run_trial_child(model: str, settings: dict[str, Any], prompts: list[str], bu
     # The parent and the child read the same device index because the mapping is not narrowed for either. The
     # memory a trial held and put back is therefore the memory of the device the engine allocated on (issue #125,
     # PR #127 review round 8). A run that names no device is read on the first device of the mapping it inherited.
-    view = logical_card if logical_card is not None else 0
+    # A child whose mapping was not narrowed reads its memory on device 0 of the mapping it inherited, so the parent
+    # reads the same index; reading the named card there would subtract readings of two different cards (issue
+    # #173, PR #239 review round 1). A candidate that spans cards is read on that one device, and the record says so.
+    view = logical_card if card is not None and logical_card is not None else 0
     record = {"settings": dict(settings), "command": cmd, "device_index_named": logical_card,
               "mapping_resolved_for_the_child": card, "child_mapping": mapping_note,
               "device_read_by_the_parent": view, "free_before_child_bytes": card_free(view)}
+    if cards_spanned(settings) > 1:
+        record["memory_read_on"] = ("device 0 of the inherited mapping only: the candidate spans "
+                                    f"{cards_spanned(settings)} cards, and the other cards' memory is not read")
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:

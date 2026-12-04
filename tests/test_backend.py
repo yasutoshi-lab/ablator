@@ -708,7 +708,9 @@ def test_the_trial_entry_point_is_the_one_an_installed_run_can_launch(tmp_path, 
     monkeypatch.setattr(backend.subprocess, "run", quiet)
     monkeypatch.setattr(backend, "card_free", lambda idx: 20 * GIB)
     answer = backend.run_trial_child("model", {"max_num_seqs": 4}, ["p"], 256, logical_card=1)
-    assert answer["device_index_named"] == 1 and answer["device_read_by_the_parent"] == 1
+    # The child of a mapping that does not hold the named card reads device 0 of what it inherited, so the parent
+    # reads that device too, not an index its own mapping does not hold (issue #173, PR #239 review round 1).
+    assert answer["device_index_named"] == 1 and answer["device_read_by_the_parent"] == 0
     assert answer["put_back_bytes"] is None
     assert "no reading while its engine was alive" in answer["put_back_unavailable"]
 
@@ -1185,3 +1187,16 @@ def test_a_named_card_missing_from_the_snapshot_is_named_as_the_fallback_reason(
     decision = backend.decide_backend("auto", "model", 64, lambda s: {}, snapshot=_two_cards(), size=8 * GIB,
                                       size_from="named by the test", logical_card=5)
     assert decision["backend"] == "hf" and "is not in the snapshot" in decision["fallback_reason"]
+
+
+def test_a_spanning_candidate_reads_memory_on_the_device_the_child_reads(monkeypatch):
+    """PR #239 review round 1: with the mapping kept, the child reads device 0, so the parent reads device 0 too."""
+    _child_env(monkeypatch)
+    read: list = []
+    monkeypatch.setattr(backend, "card_free", lambda idx: read.append(idx) or 20 * GIB)
+    record = backend.run_trial_child("model", {"tensor_parallel_size": 2}, ["p"], 64, logical_card=1)
+    assert set(read) == {0} and record["device_read_by_the_parent"] == 0
+    assert record["memory_read_on"].startswith("device 0 of the inherited mapping only")
+    read.clear()
+    record = backend.run_trial_child("model", {"tensor_parallel_size": 1}, ["p"], 64, logical_card=1)
+    assert set(read) == {1} and "memory_read_on" not in record
