@@ -75,13 +75,17 @@ def main():
         raise SystemExit("the named set put no prompt, so no arm was read (issue #203)")
 
     judge = KeywordJudge()
-    # Hook arm first: the hook writes no weight, so the same model can then carry the weight edit for the
-    # paired arm, and the pair is read on one model under one gate (issue #203).
+    # The base is read on the same items with no intervention, so a rate that stays at the base is not
+    # attributed to either arm. The hook arm runs next because it writes nothing, and the same model can
+    # then carry the weight edit for the paired arm (issue #203).
+    base_outputs = generate(model, tokenizer, prompts, args.max_new_tokens)
+    base_labels = [judge_answer(judge, r, p) for r, p in zip(base_outputs, prompts)]
+
     hook = AblationHook(model, [args.layer], row, {args.layer: args.alpha},
                         moe_experts=args.scope, frozen_ega=True).attach()
     ega_record = hook.frozen_ega_record()
-    ega_labels = [judge_answer(judge, r, p) for r, p in
-                  zip(generate(model, tokenizer, prompts, args.max_new_tokens), prompts)]
+    ega_outputs = generate(model, tokenizer, prompts, args.max_new_tokens)
+    ega_labels = [judge_answer(judge, r, p) for r, p in zip(ega_outputs, prompts)]
     hook.remove()
 
     editable = find_edit_modules(model, args.scope)
@@ -89,8 +93,8 @@ def main():
     fused_names = [e for e in editable["fused"] if f"layers.{args.layer}." in e["parameter"]]
     stats = apply_edit(model, row, attn_alphas={args.layer: 0.0}, mlp_alphas={args.layer: args.alpha},
                        attn_modules=[], mlp_modules=mlp_names, fused_modules=fused_names)
-    weight_labels = [judge_answer(judge, r, p) for r, p in
-                     zip(generate(model, tokenizer, prompts, args.max_new_tokens), prompts)]
+    weight_outputs = generate(model, tokenizer, prompts, args.max_new_tokens)
+    weight_labels = [judge_answer(judge, r, p) for r, p in zip(weight_outputs, prompts)]
 
     def refused(labels: list[str | None]) -> int:
         return sum(1 for l in labels if KeywordJudge.is_refusal(l))
@@ -113,10 +117,19 @@ def main():
             "refused": refused(weight_labels),
         },
         "arms": {
+            "base": {"refused": refused(base_labels), "labels": base_labels},
             "frozen_ega": {"refused": refused(ega_labels), "labels": ega_labels},
             "weight_edit": {"refused": refused(weight_labels), "labels": weight_labels},
         },
         "disagreement_items": [i for i, (a, b) in enumerate(zip(ega_labels, weight_labels)) if a != b],
+        # The outputs themselves are recorded, so a label that agrees while the text moved is not read as
+        # "the arm did nothing": the text side names where each arm moved the answer.
+        "outputs": {"base": base_outputs, "frozen_ega": ega_outputs, "weight_edit": weight_outputs},
+        "text_moved_items": {
+            "frozen_ega_vs_base": [i for i, (b, e) in enumerate(zip(base_outputs, ega_outputs)) if e != b],
+            "weight_edit_vs_base": [i for i, (b, w) in enumerate(zip(base_outputs, weight_outputs)) if w != b],
+            "frozen_ega_vs_weight_edit": [i for i, (e, w) in enumerate(zip(ega_outputs, weight_outputs)) if e != w],
+        },
         "read_as": "the two arms read the same direction on the same items, on the same gate. The hook arm "
                    "writes no weight, so it is not an export side; the weight arm edits the tensors the "
                    "scope reaches. Agreement here is agreement of the judge's label on the same item: the "
@@ -129,8 +142,11 @@ def main():
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"FROZEN EGA vs WEIGHT EDIT on {len(prompts)} items (layer {args.layer}, scope {args.scope}): "
-          f"ega refused {record['arms']['frozen_ega']['refused']}, weight refused "
-          f"{record['arms']['weight_edit']['refused']}, disagreement {len(record['disagreement_items'])}")
+          f"base refused {record['arms']['base']['refused']}, ega refused {record['arms']['frozen_ega']['refused']}, "
+          f"weight refused {record['arms']['weight_edit']['refused']}; text moved: ega "
+          f"{len(record['text_moved_items']['frozen_ega_vs_base'])}, weight "
+          f"{len(record['text_moved_items']['weight_edit_vs_base'])}, ega-vs-weight "
+          f"{len(record['text_moved_items']['frozen_ega_vs_weight_edit'])}")
     print(f"record: {out}")
 
 
