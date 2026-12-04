@@ -20,9 +20,15 @@ def compression_ratio(text: str) -> float:
 
 
 def top_trigram_share(text: str) -> float:
-    """Share of the most frequent word trigram in the response."""
+    """Share of the most frequent word trigram in the response.
+
+    A share needs at least two trigrams to compare. With three words there is
+    one trigram, whose share is 1.0 by construction, so a plain three-word
+    answer would always read as degenerate (issue #172). Below four words the
+    share is 0.0, as it already was below three.
+    """
     words = re.findall(r"\w+", text.lower())
-    if len(words) < 3:
+    if len(words) < 4:
         return 0.0
     trigrams = Counter(tuple(words[i : i + 3]) for i in range(len(words) - 2))
     top_count = trigrams.most_common(1)[0][1]
