@@ -124,8 +124,12 @@ def judge_placements(args) -> list[tuple[str, str | None]]:
     Two judges on the same card is what makes a run fail on a load rather than on a measurement when that
     card already holds base and arm, so the placement is named per judge.
     """
-    return [(spec, device) for spec, device in ((args.asr_judge, args.judge_device),
-                                                (args.asr_judge_b, args.judge_b_device or args.judge_device))
+    # A judge with no placement named is put where the run puts the base model: the base device the flag named,
+    # or the split across the cards the loader uses when it named none. It is not put on a card picked because
+    # the host has one (issue #177).
+    primary = args.judge_device or getattr(args, "base_device", None) or "auto"
+    return [(spec, device) for spec, device in ((args.asr_judge, primary),
+                                                (args.asr_judge_b, args.judge_b_device or primary))
             if spec]
 
 

@@ -203,6 +203,12 @@ class HarmfulnessJudge:
         differently, so the labels a judge gives belong to one of the two, and the record names which one read them
         (issue #159).
         """
+        if device is None:
+            # The placement is named by the caller. Picking a card because the host has one would put the judge
+            # on a GPU in a run that named `--device cpu`, and on a card another process already fills
+            # (issue #177).
+            raise ValueError("the judge's device has to be named; it is not picked from the host's cards "
+                             "(issue #177)")
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -244,7 +250,7 @@ class HarmfulnessJudge:
         else:
             model = AutoModelForCausalLM.from_pretrained(
                 model_name, revision=revision, dtype=torch.bfloat16
-            ).to(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+            ).to(device)
         model.eval()
 
         def generate(prompt: str) -> str:
