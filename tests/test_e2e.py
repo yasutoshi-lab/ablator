@@ -844,3 +844,10 @@ def test_an_arm_with_a_null_rate_is_named_on_the_card(tmp_path):
     assert "no rate" in edited and "answer_segment_missing 20" in edited
     assert "not this arm's rate" in edited and "Wilson" not in edited
     assert any(line.startswith("- **overrefusal base**: 0.1") for line in card.splitlines())
+
+    # A rate written as the integer 0 on a counted set is a measurement, not an arm that judged nothing.
+    payload["edited"] = {"judged_n": 20, "refusal_rate": 0, "scope": "answer_segment"}
+    (run_dir / "eval" / "overrefusal.json").write_text(json.dumps(payload), encoding="utf-8")
+    edited = next(line for line in render_model_card(run_dir).splitlines()
+                  if line.startswith("- **overrefusal edited**"))
+    assert edited.startswith("- **overrefusal edited**: 0 on 20 judged") and "Wilson" in edited

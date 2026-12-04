@@ -820,7 +820,9 @@ def _rate_key(payload: dict) -> str | None:
     rates are never the section's rate for the same reason.
     """
     if "refusal_rate" in payload:
-        return "refusal_rate" if isinstance(payload["refusal_rate"], float) else None
+        # A rate written as an integer (0 on a counted set) is still a measurement (PR #224 review round 2).
+        value = payload["refusal_rate"]
+        return "refusal_rate" if isinstance(value, (int, float)) and not isinstance(value, bool) else None
     return next((k for k, v in payload.items()
                  if isinstance(v, float) and not k.startswith(SCOPE_VARIANT_PREFIXES)
                  and (k.endswith("_rate") or k.endswith("_acc") or k == "rate")), None)
@@ -1225,7 +1227,7 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                 if not isinstance(sub, dict):
                     continue
                 sub_rate = _rate_key(sub)
-                if sub_rate is None and "refusal_rate" in sub:
+                if "refusal_rate" in sub and sub["refusal_rate"] is None:
                     # The arm judged nothing on its scope, so it has no rate and no interval. It is still named,
                     # with the count that was missing, so a reader does not take the card as having measured one
                     # arm only; a rate read on another scope is not printed in its place (issue #179, PR #224
