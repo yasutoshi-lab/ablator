@@ -983,3 +983,13 @@ def test_the_whitened_direction_does_not_jump_with_the_ridge():
     scaled, _ = estimators.whitened_direction(harmful * 100, harmless * 100, ridge=1e-6,
                                               covariance_from="the test put them in order")
     assert float(scaled @ directions[0]) > 0.999
+
+
+def test_a_zero_ridge_on_a_singular_covariance_reads_the_pseudo_inverse():
+    """A ridge of zero leaves a singular covariance with no inverse, so the run reads the pseudo-inverse instead of
+    failing on the solve (issue #250, PR #317 review round 1)."""
+    x = torch.tensor([[1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [4.0, 1.0, 0.0]])
+    direction, record = estimators.whitened_direction(x, torch.zeros_like(x), ridge=0.0,
+                                                      covariance_from="the test put them in order")
+    assert direction is not None and torch.isfinite(direction).all()
+    assert "pseudo-inverse" in record["inverted_as"]

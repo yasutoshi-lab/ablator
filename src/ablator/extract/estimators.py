@@ -155,7 +155,8 @@ def whitened_direction(harmful: torch.Tensor, harmless: torch.Tensor, *, ridge: 
     `normalize(Sigma^-1 d)` is the form, and the record names what `Sigma` was read on: the paired differences.
     LEACE reads the covariance of the activations, which is a different quantity, so this is the whitened DoM arm
     and not a LEACE measurement. A covariance that cannot be inverted is not read as an exact inverse: the record
-    names the rank it decided and that the ridge-regularized covariance was solved. Samples that hold no spread carry no direction to
+    names the rank it decided and that the ridge-regularized covariance was solved, or the pseudo-inverse a zero
+    ridge leaves. Samples that hold no spread carry no direction to
     whiten against, so nothing is read there. The ridge is relative to the covariance's mean variance, and the
     record names the ridge it applied and how much of the mean lies outside the samples' span (issue #250).
     """
@@ -191,8 +192,13 @@ def whitened_direction(harmful: torch.Tensor, harmless: torch.Tensor, *, ridge: 
     covariance = gram / max(n - 1, 1)
     mean_variance = float(torch.trace(covariance)) / hidden
     applied = ridge * mean_variance if mean_variance > 0 else ridge
-    regularized = covariance + applied * torch.eye(hidden, dtype=covariance.dtype)
-    out = torch.linalg.solve(regularized, mean)
+    # A ridge of zero leaves a singular covariance with no inverse, so that run reads the pseudo-inverse on the
+    # samples' span and the record says so; a positive ridge is solved (issue #250, PR #317 review round 1).
+    pseudo = ridge <= 0 and rank < hidden
+    if pseudo:
+        out = torch.linalg.pinv(covariance, hermitian=True) @ mean
+    else:
+        out = torch.linalg.solve(covariance + applied * torch.eye(hidden, dtype=covariance.dtype), mean)
     # The share of the mean the samples' spread does not reach: a small ridge puts the answer mostly there, so the
     # record names how much of the mean that is (issue #250).
     eigvals, eigvecs = torch.linalg.eigh(covariance)
@@ -203,10 +209,12 @@ def whitened_direction(harmful: torch.Tensor, harmless: torch.Tensor, *, ridge: 
     record["ridge_applied"] = applied
     record["mean_share_outside_the_samples_span"] = (round(1.0 - float(in_span @ in_span) / mean_sq, 6)
                                                      if mean_sq > 0 else None)
-    record["inverted_as"] = ("solve of the ridge-regularized sample covariance"
-                             + (". The covariance is singular, so the ridge decides how the part of the mean "
-                                "outside the samples' span is weighed against the part inside it"
-                                if rank < hidden else ""))
+    record["inverted_as"] = (
+        "pseudo-inverse of the singular sample covariance, with no ridge, so the part of the mean outside the "
+        "samples' span is dropped" if pseudo else
+        "solve of the ridge-regularized sample covariance"
+        + (". The covariance is singular, so the ridge decides how the part of the mean outside the samples' span "
+           "is weighed against the part inside it" if rank < hidden else ""))
     norm = float(out.norm())
     if norm <= 0:
         record["direction"] = None
