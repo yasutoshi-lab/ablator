@@ -794,3 +794,42 @@ def test_the_gate_decides_on_each_sections_boolean_not_on_its_sentence(tmp_path)
     assert gate["sections"]["refusal"]["holds"] is None
     assert gate["sections_that_could_not_be_read"] == ["refusal"]
     assert gate["passed"] is False and gate["could_not_read"] is True
+
+
+def test_the_over_refusal_section_is_graded_against_the_over_refusal_gate_not_the_refusal_target(tmp_path):
+    """The over-refusal sides write their rate as `refusal_rate`, the shape `cli.py` writes. The gate reads the
+    section against `overrefusal_gate`, so a benign rate cannot pass the harmful refusal target (issue #246)."""
+    write_eval(tmp_path, "overrefusal", {"base": {"refusal_rate": 0.2, "judged_n": 400},
+                                         "edited": {"refusal_rate": 0.0, "judged_n": 400}})
+    only_refusal = publish.eval_decision(tmp_path, manifest({"refusal_target": 0.05},
+                                                            [event(sections=("overrefusal",))]))
+    section = only_refusal["sections"]["overrefusal"]
+    assert section["metric"] == "overrefusal_rate" and section["in_the_gate"] is False
+    assert only_refusal["passed"] is False
+    assert only_refusal["criteria_with_no_section_written"] == ["refusal_rate"]
+
+    gated = publish.eval_decision(tmp_path, manifest({"overrefusal_gate": 0.05},
+                                                     [event(sections=("overrefusal",))]))
+    section = gated["sections"]["overrefusal"]
+    assert section["metric"] == "overrefusal_rate" and section["criterion"] == 0.05
+    assert section["in_the_gate"] is True and section["n"] == 400
+    assert "refusal_rate" in section["side_read_from"]
+    assert gated["criteria_with_no_section_written"] == []
+
+
+def test_the_card_prints_the_over_refusal_gate_next_to_the_over_refusal_rate(tmp_path):
+    from ablator.report import criterion_key, render_model_card
+
+    run = tmp_path / "run"
+    manifest_mod.init_manifest(run, model="m", config="eval")
+    m = manifest_mod.load(run)
+    manifest_mod.update(m, edit={"refusal_target": 0.3, "overrefusal_gate": 0.05})
+    manifest_mod.write(run, m)
+    write_eval(run, "overrefusal", {"edited": {"refusal_rate": 0.0, "judged_n": 400}})
+    line = next(l for l in render_model_card(run).splitlines() if l.startswith("- **overrefusal edited**"))
+    assert "pass criterion 0.05" in line and "pass criterion 0.3" not in line
+
+    assert criterion_key("overrefusal", "refusal_rate") == "overrefusal_rate"
+    assert criterion_key("refusal", "refusal_rate") == "refusal_rate"
+    # A KL budget is not a rate, so the divergence section keeps the field it carries.
+    assert criterion_key("divergence", None) is None

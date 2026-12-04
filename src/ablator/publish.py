@@ -28,7 +28,7 @@ from typing import Any
 
 from .artifacts import expected_sizes, hash_comparison, hash_file, verify_artifact
 from .report import _rate_key as rate_key
-from .report import criteria, decision_fields, load_eval_results, render_model_card
+from .report import CRITERION_BY_SECTION, criteria, decision_fields, load_eval_results, render_model_card
 
 # docs/proposal.md 7-A-5's scale table: smoke 100, standard 1,000, large 10,000. The gate is the large row,
 # because 7-D-2 puts the final audit before distribution (issue #64, #148).
@@ -39,7 +39,9 @@ CARD_NAME = "model_card.md"
 # The metric each section writes, so a section the run called unmeasured can still be matched to the criterion
 # the run named for it. A section the run did not write a value for cannot be read as a pass for that criterion
 # (issue #148, PR #166 review round 2).
-METRIC_BY_SECTION = {"refusal": "refusal_rate", "overrefusal": "overrefusal_rate", "divergence": "first_token_kl"}
+# The same table the card reads, so the gate and the card cannot grade a section against different criteria
+# (issue #246).
+METRIC_BY_SECTION = CRITERION_BY_SECTION
 
 
 def section_producer(events: list[dict], section: str) -> dict | None:
@@ -132,7 +134,18 @@ def eval_decision(run_dir: Path, manifest: dict, arm: str | None = None) -> dict
         # (issue #8, PR #166 review round 3).
         numeric = next((k for k in crit if k in side and isinstance(side[k], (int, float))
                         and not isinstance(side[k], bool)), None)
-        metric = rate_key(side) or numeric or METRIC_BY_SECTION.get(name)
+        # A section the gate knows is read against the criterion its name decides, before the field the side
+        # happens to carry: the over-refusal sides write their rate as `refusal_rate`, and reading the field name
+        # first graded the benign over-refusal rate against the harmful refusal target (issue #246).
+        named = METRIC_BY_SECTION.get(name)
+        metric = named or rate_key(side) or numeric
+        if named is not None and named not in side:
+            value_key = rate_key(side)
+            if value_key is not None and value_key in side:
+                # The value is the rate the side wrote; it is read under the criterion's name, so the gate's
+                # checks below read one key (issue #246).
+                side = {**side, named: side[value_key]}
+                side_named += f" (its `{value_key}`, read as the section's `{named}`)"
         if metric is None:
             sections[name] = {"read_as": "no metric the gate can read for this section", "in_the_gate": False,
                               "side_read_from": side_named, "attributed_to": attribution}
