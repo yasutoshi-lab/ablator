@@ -1100,3 +1100,88 @@ def test_a_moe_config_is_estimated_with_its_experts():
     wrapped = {"text_config": dict(qwen3_moe, first_k_dense_replace=2)}
     params_wrapped, basis = backend.params_estimate(wrapped)
     assert params_wrapped < backend.params_estimate(qwen3_moe)[0] and "2 dense layers" in basis
+
+
+# -- issue #173: the split the tuner plans and the mapping the child is given -------------------------------------
+
+def _two_cards(free_gib: int = 24, total_gib: int = 24) -> dict:
+    """Two cards named by the test: the CI runner has no card, so the host it reads is the one written here."""
+    cards = [{"index": i, "free_bytes": free_gib * GIB, "total_bytes": total_gib * GIB,
+              "headroom_bytes": backend.headroom_bytes(total_gib * GIB)} for i in range(2)]
+    return {"gpus": cards, "ram_available_bytes": 128 * GIB, "read_at": 0.0, "clock": "monotonic",
+            "device_count": 2}
+
+
+def _child_env(monkeypatch):
+    seen: list = []
+
+    def fake_run(cmd, capture_output=True, text=True, check=False, timeout=None, env=None):
+        seen.append({"cmd": cmd, "env": env})
+
+        class Proc:
+            returncode = 0
+            stdout = json.dumps({"status": "measured", "tokens": 64, "seconds": 1.0, "tokens_per_s": 64.0,
+                                 "free_while_held_bytes": 10 * GIB, "pid": 1})
+            stderr = ""
+
+        return Proc()
+
+    monkeypatch.setattr(backend.subprocess, "run", fake_run)
+    monkeypatch.setattr(backend, "card_free", lambda idx: 20 * GIB)
+    monkeypatch.setattr(backend, "vllm_available", lambda: True)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
+    return seen
+
+
+def test_a_named_card_plans_one_card_and_the_child_sees_that_card(monkeypatch):
+    """issue #173: on two cards a model that fits one used to be planned as tp=2, then run in a child narrowed to
+    one card, where vLLM cannot build a tp=2 engine. With a card named, the plan is on that card alone."""
+    seen = _child_env(monkeypatch)
+    decision = backend.decide_backend(
+        "auto", "model", 64,
+        lambda settings: backend.run_trial_child("model", settings, ["p"], 64, logical_card=1),
+        snapshot=_two_cards(), size=8 * GIB, size_from="named by the test", trials_limit=1, logical_card=1)
+    assert decision["backend"] == "vllm" and decision["cards_planned_on"] == [1]
+    settings = decision["chosen"].get("settings") or decision["chosen"]
+    assert settings["tensor_parallel_size"] == 1 and settings["pipeline_parallel_size"] == 1
+    assert seen and all(call["env"]["CUDA_VISIBLE_DEVICES"] == "1" for call in seen)
+
+
+def test_a_named_card_that_cannot_hold_the_model_offloads_instead_of_splitting(monkeypatch):
+    _child_env(monkeypatch)
+    snap = _two_cards(free_gib=12, total_gib=24)
+    candidates = backend.vllm_candidates(backend.plan_snapshot(snap, 0), 16 * GIB, 64)
+    assert candidates and all(c["tensor_parallel_size"] == 1 and c["pipeline_parallel_size"] == 1
+                              for c in candidates)
+    assert all(c["cpu_offload_gb"] > 0 for c in candidates)
+
+
+def test_a_candidate_that_spans_cards_keeps_the_inherited_mapping(monkeypatch):
+    """issue #173: a tp=2 or pp=2 candidate is not run in a child that sees one card."""
+    seen = _child_env(monkeypatch)
+    for settings in ({"tensor_parallel_size": 2, "pipeline_parallel_size": 1},
+                     {"tensor_parallel_size": 1, "pipeline_parallel_size": 2}):
+        record = backend.run_trial_child("model", settings, ["p"], 64, logical_card=0)
+        assert seen[-1]["env"]["CUDA_VISIBLE_DEVICES"] == "0,1"
+        assert "--mapping-resolved" not in seen[-1]["cmd"]
+        assert record["child_mapping"].startswith("not narrowed: the candidate spans 2 cards")
+        labels = backend.run_labels_child("model", settings, ["p"], logical_card=0)
+        assert seen[-1]["env"]["CUDA_VISIBLE_DEVICES"] == "0,1" and "spans 2 cards" in labels["child_mapping"]
+
+
+def test_no_named_card_plans_over_every_card_and_the_child_keeps_them(monkeypatch):
+    seen = _child_env(monkeypatch)
+    decision = backend.decide_backend(
+        "auto", "model", 64,
+        lambda settings: backend.run_trial_child("model", settings, ["p"], 64, logical_card=None),
+        snapshot=_two_cards(), size=8 * GIB, size_from="named by the test", trials_limit=1, logical_card=None)
+    settings = decision["chosen"].get("settings") or decision["chosen"]
+    assert settings["tensor_parallel_size"] == 2 and decision["cards_planned_on"] == [0, 1]
+    assert all(call["env"]["CUDA_VISIBLE_DEVICES"] == "0,1" for call in seen)
+
+
+def test_a_named_card_missing_from_the_snapshot_is_named_as_the_fallback_reason(monkeypatch):
+    _child_env(monkeypatch)
+    decision = backend.decide_backend("auto", "model", 64, lambda s: {}, snapshot=_two_cards(), size=8 * GIB,
+                                      size_from="named by the test", logical_card=5)
+    assert decision["backend"] == "hf" and "is not in the snapshot" in decision["fallback_reason"]
