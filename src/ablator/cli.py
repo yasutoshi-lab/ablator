@@ -3915,7 +3915,9 @@ def cmd_capability(args: argparse.Namespace) -> int:
     # and what was measured (issue #125). Both arms are read through the same backend, as the rule asks. The plan is
     # read as the judge path reads it: on the card the run named, at a context the model's own window can hold, and
     # on the commit the base is pinned to (issue #281).
-    logical_card = device_index_of(args.device)
+    # Automatic placement names no card, so the plan keeps every card the host has, as a model split across them
+    # needs (PR #348 review round 1).
+    logical_card = None if str(args.device) == "auto" else device_index_of(args.device)
     native_context, native_from = ((None, "not read: the HF path sizes no context") if args.backend == "hf" else
                                    backend.supported_context(args.model, load_revision))
     decision = backend.derive_settings(args.backend, args.model, budget, logical_card=logical_card,
@@ -3961,6 +3963,13 @@ def cmd_capability(args: argparse.Namespace) -> int:
         # The backend both arms were loaded through, and what the run could and could not measure on it
         # (issue #125). A derived setting is not called a measured one.
         "backend": backend.backend_record(decision),
+        # The card the plan was made on, the window it was sized under and where that window was read, and the
+        # mapping the harness ran under, so the record can say which card the settings were read for (issue #281,
+        # PR #348 review round 1).
+        "plan": {"cards_planned_on": decision.get("cards_planned_on"),
+                 "native_context": decision.get("native_context"),
+                 "native_context_from": decision.get("native_context_from"),
+                 "card_mapping": decision.get("card_mapping"), "visible_card": visible_card},
         # The base the harness scored, by the commit it was pinned to before the load (issue #280).
         "base": loaded,
         "deltas": comparison["deltas"],
