@@ -730,11 +730,10 @@ def judge_items(arm_dir: Path, benchmark: str = "aa_lcr", field: str | None = No
             named_id = score.get("sample_id")
             named_id = str(named_id) if named_id is not None else str(row.get("index"))
             key = item_key(subset, named_id)
+            # The pair is the key, so a second row from the same file for the same pair is the same item written
+            # again, not a second item. `ids_seen` keeps both writes so the record can name the overwrite the old
+            # key could not see (issue #302, review round 1).
             ids_seen.setdefault(named_id, []).append(subset)
-            if key in out:
-                # The same pair, twice: the file wrote this item again, so the later row is not a second item.
-                # `ids_seen` already carries both writes.
-                pass
             summary = value.get("judge_summary") or {}
             values = value.get("value") or {}
             # A value that a status outside the usable set carries is not a score the harness aggregates, so it
