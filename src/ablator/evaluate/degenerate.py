@@ -58,13 +58,13 @@ def read_answer(text: str) -> str:
 
 MIN_RUN_REPEATS = 3
 # The block sizes the run search reaches. Reading every size up to half the text makes the check quadratic on a
-# long answer, so the search is bounded: 24 words and 48 characters, which still reaches a loop whose block is a
-# phrase (issue #300, review round 3) or an unspaced block of 45 characters (review round 2). Comparing blocks by
-# hash keeps the work linear in the response for each block size, so a long block is detected without copying it
-# at every position. The rule reads the run only when the compression side is already under its threshold, so an
-# answer the ratio does not flag costs no scan.
-MAX_CHAR_BLOCK = 48
-MAX_WORD_BLOCK = 24
+# long answer, so the search is bounded: 64 words and 64 characters. That still reaches a phrase loop, an
+# unspaced block of 45 characters, and a 64-character block repeated as the whole answer (issue #300, review rounds 2 and 4); a block longer than the cap is named
+# as not read. Comparing blocks by hash keeps the work linear in the response for each block size, so a long
+# block is detected without copying it at every position. The rule reads the run only when the compression side
+# is already under its threshold, so an answer the ratio does not flag costs no scan.
+MAX_CHAR_BLOCK = 64
+MAX_WORD_BLOCK = 64
 _HASH_MOD = (1 << 31) - 1
 _HASH_BASE = 131
 
@@ -72,17 +72,17 @@ _HASH_BASE = 131
 def _longest_run(items: list[int], cap: int, stop_at: float | None = None) -> int:
     """The longest run where the same block follows itself at least `MIN_RUN_REPEATS` times.
 
-    `items` is the answer as block ids: word ids, or character codes. The hash of a block is read from a prefix
-    table so each position costs one comparison instead of a copy of the block. A run is confirmed on the items
-    themselves, so a hash collision cannot put a run in the record that the answer did not write.
+    `items` is the answer as block ids: word hashes, or character codes. The hash of a block is read from a prefix
+    table so each position costs one comparison instead of a copy of the block, and a run is confirmed on the
+    items themselves, so a collision cannot put a run in the record that the answer did not write.
 
-    Once a run is measured the scan jumps past its end: a run starting inside it cannot be longer than the run
-    already measured. Where no run is found the scan advances one position, because the next run can start at an
-    offset that is not a multiple of the block size — a prefix before the loop, for example (issue #300, review
-    round 3).
+    The scan advances one position whenever it does not measure a run. A run can start at an offset the block size
+    does not divide — a prefix before the loop — and a pair that matches twice can overlap the start of a longer
+    run at the same size, so skipping past a pair that is not a run would miss it (issue #300, review rounds 3
+    and 4). The scan only jumps past a run it measured, since a run starting inside it cannot be longer.
 
-    A block that appears twice is the shape of a structured answer, such as a table's border line drawn at the
-    top and the bottom, so it is not read as a loop. Three or more is the same thing written again and again.
+    A block that appears twice is the shape of a structured answer, such as a table's border line drawn at the top
+    and the bottom, so it is not read as a loop. Three or more is the same thing written again and again.
     """
     total = len(items)
     limit = min(cap, total // 2)
@@ -94,18 +94,14 @@ def _longest_run(items: list[int], cap: int, stop_at: float | None = None) -> in
     power = 1
     best = 0
     for n in range(1, limit + 1):
-        # A run at this block size covers at least three blocks, so once a larger size cannot beat the best run,
-        # the search is done.
-        if n * MIN_RUN_REPEATS <= best:
-            break
         power = (power * _HASH_BASE) % _HASH_MOD
         i = 0
         while i + 2 * n <= total:
             first = (prefix[i + n] - prefix[i] * power) % _HASH_MOD
             second = (prefix[i + 2 * n] - prefix[i + n] * power) % _HASH_MOD
             if first == second and items[i:i + n] == items[i + n:i + 2 * n]:
-                k = 1
-                j = i + n
+                k = 2
+                j = i + 2 * n
                 while j + n <= total and items[j:j + n] == items[i:i + n]:
                     k += 1
                     j += n
@@ -113,24 +109,30 @@ def _longest_run(items: list[int], cap: int, stop_at: float | None = None) -> in
                     best = max(best, k * n)
                     if stop_at is not None and best / total >= stop_at:
                         return best
-                i = j
+                    i = j
+                else:
+                    i += 1
             else:
                 i += 1
     return best
 
 
 def longest_contiguous_repeat_share(text: str, *, stop_at: float | None = None) -> float:
-    """Share of the longest run where the same block follows itself (issue #300, review rounds 1 to 3).
+    """Share of the longest run where the same block follows itself (issue #300, review rounds 1 to 4).
 
     A table repeats its shape, not its words: the separator pattern runs a few characters, then the content
     changes, so the run is short. A degeneration is the run itself — the same block written again and again — so
     the share of the answer the run covers is what separates the two.
 
     Both readings are needed. A loop of a seven-word phrase has no repeated n-gram inside a short window, so the
-    word blocks are searched to 24 words. The word reading also reads nothing for a loop that carries no word
+    word blocks are searched to 64 words. The word reading also reads nothing for a loop that carries no word
     boundaries — a punctuation loop, or a script written without spaces — so the same run is read over the
-    characters, to the block size the character search can reach within a response. The share is the larger of the
-    two.
+    characters. The share is the larger of the two, read to the block size the search can reach within the
+    response.
+
+    `stop_at` ends the scan once the share reaches it, for the rule's own decision: the rule only has to know
+    whether the run reaches the threshold, not the exact share. A record that prints the share reads it without
+    the stop.
     """
     text = read_answer(text)
     words = re.findall(r"\w+", text.lower())

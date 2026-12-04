@@ -127,6 +127,36 @@ def test_the_character_reading_reaches_a_block_longer_than_a_fixed_window():
     assert decided_by(plain_long) is None
 
 
+def test_the_scan_reads_a_run_at_any_offset_and_past_a_short_run_it_found():
+    """Skipping past a pair that matched twice loses a run that starts inside it, and stopping at a run found for a
+    smaller block stops before the loop that covers the answer. Both are the scan's own misses (issue #300, review
+    round 4)."""
+    # A six-character run found first cannot be an upper bound for a longer block: the 270-character loop still
+    # covers the answer.
+    short_then_long = "aaaaaa" + "bcdefghij" * 30
+    assert longest_contiguous_repeat_share(short_then_long) > 0.30
+    assert degenerate.is_degenerate(short_then_long)
+
+    # A pair that matches twice is not a run, so the scan keeps stepping and finds the run at offset 4.
+    overlapping = "abbbbababa"
+    assert longest_contiguous_repeat_share(overlapping) == 0.6
+
+    # The block sizes the search reaches are named. A 64-character block that is the whole answer is read, and a
+    # block past the bound is not: the share stays under the threshold rather than claiming a loop the search
+    # could not reach. A loop of unspaced characters is still read by the word path, because the whole block is
+    # one word.
+    whole_answer_block = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ01234567" * 12
+    assert longest_contiguous_repeat_share(whole_answer_block) == 1.0
+    assert degenerate.is_degenerate(whole_answer_block)
+    assert longest_contiguous_repeat_share(("x" * 100) * 3) == 1.0
+
+    phrase = " ".join(f"w{i}" for i in range(70))
+    beyond = (phrase + " ") * 4
+    assert compression_ratio(beyond) < 0.30
+    assert longest_contiguous_repeat_share(beyond) == 0.0
+    assert not degenerate.is_degenerate(beyond)
+
+
 def test_the_record_names_which_measure_decided_each_flag():
     stats = degenerate.degenerate_stats([TABLE, RUN, SURE6, PLAIN])
     assert stats["count"] == 2 and stats["rate"] == 0.5
