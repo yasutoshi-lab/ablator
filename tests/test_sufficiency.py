@@ -21,6 +21,7 @@ sys.path.insert(0, str(PROJECT_ROOT / "src"))
 sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 
 from ablator import sufficiency
+from ablator.extract.controls import CONTROL_SIDES
 from ablator.hooks import AblationHook
 from ablator.manifest import init_manifest, load, write
 from ablator.report import claim_types, render_model_card
@@ -175,10 +176,11 @@ def test_the_sufficiency_arms_are_read_on_the_addition_side_and_the_record_names
         assert claim["on_common"]["against_base"][name]["equivalent"] is True
         assert claim["on_common"]["against_arm"][name]["decidable"] is True
     assert claim["claim"] is True
-    # The sufficiency arms hold the removal constant nowhere: every side named here put its vector in, so the
-    # record reads the sufficiency hypothesis on its own arms, not as a recovery downstream of an edit it did
-    # not make.
-    assert all(side["operation"] == "addition" for side in sides.values() if side["status"] == "measured")
+    # The sufficiency arms hold the removal constant nowhere: every arm side named here put its vector in, and
+    # the base side names no operation, so the record reads the sufficiency hypothesis on its own arms, not as
+    # a recovery downstream of an edit it did not make.
+    assert sides["base"]["operation"] == "none"
+    assert all(sides[name]["operation"] == "addition" for name in CONTROL_SIDES if name != "base")
 
 
 def test_build_arms_names_the_side_the_vector_was_put_in_on():
