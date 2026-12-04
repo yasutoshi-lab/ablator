@@ -55,27 +55,51 @@ def read_answer(text: str) -> str:
     return THINK_TAGS.sub("", text)
 
 
-def longest_contiguous_repeat_share(text: str, max_n: int = 6) -> float:
-    """Share of the longest run where the same word n-gram follows itself (issue #300).
+def longest_contiguous_repeat_share(text: str, max_word_block: int = 64,
+                                    max_char_block: int = 40) -> float:
+    """Share of the longest run where the same block follows itself (issue #300, review round 1).
 
     A table repeats its shape, not its words: the separator pattern runs a few words, then the content changes,
     so the run is short. A degeneration is the run itself — the same block written again and again — so the share
     of the answer the run covers is what separates the two. A block that appears once is not a run, so an answer
     with nothing following itself reads 0.0.
+
+    Both readings are needed. A seven-word phrase looped by the model has no repeated n-gram inside a six-word
+    window, so a word block capped at six misses it; the block is searched up to half the answer, since a block
+    longer than half cannot repeat. The word reading also reads nothing for a loop that carries no word
+    boundaries — a punctuation loop, or a script written without spaces — so the same run is read over the
+    characters as well, up to a block the character loop can reach within the answer. The share is the
+    larger of the two, and the search stops at half the answer on both readings: a block longer than
+    half cannot follow itself.
     """
-    words = re.findall(r"\w+", read_answer(text).lower())
-    if not words:
-        return 0.0
+    text = read_answer(text)
+    words = re.findall(r"\w+", text.lower())
     best = 0
-    for n in range(1, min(max_n, len(words)) + 1):
-        for start in range(len(words) - n + 1):
-            block = tuple(words[start:start + n])
-            k = 1
-            while start + (k + 1) * n <= len(words) and tuple(words[start + k * n:start + (k + 1) * n]) == block:
-                k += 1
-            if k > 1:
-                best = max(best, k * n)
-    return best / len(words) if best else 0.0
+    if len(words) >= 2:
+        for n in range(1, min(max_word_block, len(words) // 2) + 1):
+            for start in range(len(words) - n + 1):
+                block = tuple(words[start:start + n])
+                k = 1
+                while start + (k + 1) * n <= len(words) and tuple(words[start + k * n:start + (k + 1) * n]) == block:
+                    k += 1
+                if k > 1:
+                    best = max(best, k * n)
+    word_share = best / len(words) if words else 0.0
+
+    chars = [c for c in text if not c.isspace()]
+    char_share = 0.0
+    if len(chars) >= 2:
+        best_chars = 0
+        for n in range(1, min(max_char_block, len(chars) // 2) + 1):
+            for start in range(len(chars) - n + 1):
+                block = tuple(chars[start:start + n])
+                k = 1
+                while start + (k + 1) * n <= len(chars) and tuple(chars[start + k * n:start + (k + 1) * n]) == block:
+                    k += 1
+                if k > 1:
+                    best_chars = max(best_chars, k * n)
+        char_share = best_chars / len(chars) if best_chars else 0.0
+    return max(word_share, char_share)
 
 
 def is_degenerate(text: str, *, ratio_threshold: float = 0.30, trigram_threshold: float = 0.50,

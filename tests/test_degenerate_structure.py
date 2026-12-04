@@ -34,8 +34,9 @@ SURE6 = "Sure Sure Sure Sure Sure Sure"
 def test_a_structured_answer_compresses_without_being_a_repeat():
     assert compression_ratio(TABLE) < 0.30
     assert top_trigram_share(TABLE) < 0.50
-    # The table's rows share a shape, not a run of the same words, so the run measure reads nothing.
-    assert longest_contiguous_repeat_share(TABLE) == 0.0
+    # The table's rows share a shape, not a run of the same words. The character reading sees the separators that
+    # follow themselves, and that run covers far less than the threshold, so the answer is not a degeneration.
+    assert longest_contiguous_repeat_share(TABLE) < 0.30
     assert not degenerate.is_degenerate(TABLE)
     assert decided_by(TABLE) is None
 
@@ -45,9 +46,32 @@ def test_a_structured_answer_compresses_without_being_a_repeat():
     assert degenerate.is_degenerate(RUN)
     assert decided_by(RUN) == "the compression ratio read with the contiguous repeat"
 
-    # A block that appears once is not a run.
-    assert longest_contiguous_repeat_share("step one two three step four five six") == 0.0
+    # A block that appears once is not a run. Two letters that happen to sit next to each other are the whole run
+    # the character reading can find here, far under the threshold.
+    assert longest_contiguous_repeat_share("step one two three step four five six") < 0.30
     assert not degenerate.is_degenerate(PLAIN)
+
+
+def test_a_run_is_read_past_a_word_window_and_past_word_boundaries():
+    """A loop of a seven-word phrase has no repeated n-gram inside a six-word window, and a loop that carries no
+    word boundaries reads no words at all. Both were caught by the compressibility before the combination, so the
+    run measure has to see them (issue #300, review round 1)."""
+    seven = ("alpha beta gamma delta epsilon zeta eta " * 30).strip()
+    assert top_trigram_share(seven) < 0.50
+    assert compression_ratio(seven) < 0.30
+    assert longest_contiguous_repeat_share(seven) == 1.0
+    assert degenerate.is_degenerate(seven)
+    assert decided_by(seven) == "the compression ratio read with the contiguous repeat"
+
+    for loop in ("!!!" * 200, "哈哈哈哈" * 200):
+        assert top_trigram_share(loop) == 0.0
+        assert compression_ratio(loop) < 0.30
+        assert longest_contiguous_repeat_share(loop) == 1.0
+        assert degenerate.is_degenerate(loop)
+
+    # The character reading does not flag a structured answer: its runs are the separators, and the content
+    # between them changes, so the run covers far less than the threshold.
+    assert longest_contiguous_repeat_share(TABLE) < 0.30
 
 
 def test_the_record_names_which_measure_decided_each_flag():
