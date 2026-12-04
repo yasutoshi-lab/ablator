@@ -105,7 +105,7 @@ BF16 重みを主成果物として書き出し、chat template はベースか�
 uv run --no-sync ablator report --from-run $RUN --out reports/
 ```
 
-manifest から評価結果・設定・seed をまとめ、グラフとモデルカードを生成する。Hub への公開（`ablator publish`）は手動ゲートで、現時点では未実装。
+manifest から評価結果・設定・seed をまとめ、グラフとモデルカードを生成する。Hub への公開（`ablator publish`）は実装済みで、record の三つの gate が pass と read できた run だけ upload する（issue #148、この文書の「配布」の行参照）。
 
 ## 複数 seed・比較
 

@@ -23,7 +23,7 @@ report = ["matplotlib>=3.8"]
 # Heal training is delegated to peft; ablator does not implement a training loop (docs/proposal.md 4.4,
 # issue #14). The decision and the record are ablator's, the loop is not.
 train = ["peft>=0.11"]
-# The suite runs in parallel so it stays inside the 1-minute rule (docs/proposal.md 7-C-1, issue #94).
+# The suite runs in parallel so it stays inside the 5-minute rule (docs/proposal.md 7-C-1, issues #94 and #128).
 dev = ["pytest>=8.0", "pytest-xdist>=3.6", "ruff>=0.4"]
 # Which tokenizer path a judge reads depends on the repository: a `tokenizer.json` is read by the fast backend, and
 # a `tokenizer.model` needs `tiktoken` or `sentencepiece`. A host with neither reads no tokenizer, so the record
@@ -37,7 +37,8 @@ ablator = "ablator.cli:main"
 where = ["src"]
 
 [tool.pytest.ini_options]
-# The suite runs in parallel so it stays inside the 1-minute rule (docs/proposal.md 7-C-1, issue #94). The
+# The suite runs in parallel so it stays inside the 5-minute rule (docs/proposal.md 7-C-1, issues #94 and
+# #128). The
 # default is read from here, so every documented entry point runs parallel without carrying `-n 8` in the
 # command line. It needs pytest-xdist, which the dev extra installs.
 addopts = "-n 8"
