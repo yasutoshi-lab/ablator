@@ -113,3 +113,10 @@ def test_a_record_file_cut_inside_a_character_falls_back_to_the_marked_line(tmp_
     cut.write_bytes('{"status": "measured", "outputs": ["拒'.encode("utf-8")[:-1])
     marked = backend.CHILD_RECORD_MARKER + json.dumps(MEASURED)
     assert backend.read_child_record(marked + "\n", cut) == MEASURED
+
+
+def test_a_response_that_carries_a_line_separator_is_read_whole():
+    """`splitlines()` cuts at U+2028, which the child writes as is (PR #349 review round 4)."""
+    record = {**MEASURED, "outputs": ["first\u2028second"]}
+    marked = backend.CHILD_RECORD_MARKER + json.dumps(record, ensure_ascii=False)
+    assert backend.read_child_record("INFO\n" + marked + "\nINFO exit\n", None) == record

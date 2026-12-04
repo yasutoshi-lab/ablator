@@ -525,7 +525,9 @@ def read_child_record(stdout: str | None, record_file: str | Path | None) -> dic
                 value = None
             if isinstance(value, dict):
                 return value
-    lines = [line.strip() for line in (stdout or "").splitlines() if line.strip()]
+    # The record is written with `ensure_ascii=False`, so a response can carry U+2028 or another separator that
+    # `splitlines()` would cut the line at. Lines are split on the newline the child printed (PR #349 review round 4).
+    lines = [line.strip("\r\n\t ") for line in (stdout or "").split("\n") if line.strip("\r\n\t ")]
     for line in reversed(lines):
         if line.startswith(CHILD_RECORD_MARKER):
             try:
