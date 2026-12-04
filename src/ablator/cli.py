@@ -4127,6 +4127,13 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
             steps.append({**entry, "status": "not_run",
                           "reason": f"no side named {', '.join(plan['cannot_name'])}"})
             continue
+        # A rule the record named that this code no longer reads is not reproduced by restoring the inputs, and the
+        # steps after it read its record, so the run stops there (issue #250, PR #317 review round 3).
+        unreadable = reproduce_mod.rule_this_code_cannot_read(original, step)
+        if unreadable:
+            steps.append({**entry, "status": "stopped", "reason": unreadable})
+            stopped = step
+            break
         for field, item in plan["values"].items():
             setattr(ns, field, item["value"])
         code = ns.fn(ns)

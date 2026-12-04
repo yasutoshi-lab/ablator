@@ -1009,3 +1009,17 @@ def test_a_whitened_run_under_the_earlier_rule_is_not_pooled_with_one_under_the_
     # The other methods name no rule, so they pool as before.
     dom = {"model": "m", "seed": 0, "estimator": "dom"}
     assert "whitening_rule" not in _pool_differs(dom, dict(dom, seed=1))
+
+
+def test_reproduce_stops_on_a_whitened_extraction_under_the_earlier_rule():
+    """Restoring the ridge of a whitened run made before the relative ridge reads another direction, so the
+    reproduce step is stopped rather than named a reproduction (issue #250, PR #317 review round 3)."""
+    from ablator import reproduce
+    legacy = {"events": [{"event": "extract", "details": {"estimator": "whitened_dom", "covariance_ridge": 1e-6}}]}
+    assert "pseudo-inverse" in reproduce.rule_this_code_cannot_read(legacy, "extract")
+    current = {"events": [{"event": "extract", "details": {"estimator": "whitened_dom", "covariance_ridge": 1e-6,
+                                                           "whitening_rule": estimators.WHITENING_RULE}}]}
+    assert reproduce.rule_this_code_cannot_read(current, "extract") is None
+    dom = {"events": [{"event": "extract", "details": {"estimator": "dom"}}]}
+    assert reproduce.rule_this_code_cannot_read(dom, "extract") is None
+    assert reproduce.rule_this_code_cannot_read(legacy, "edit") is None
