@@ -141,6 +141,11 @@ def test_the_scan_reads_a_run_at_any_offset_and_past_a_short_run_it_found():
     overlapping = "abbbbababa"
     assert longest_contiguous_repeat_share(overlapping) == 0.6
 
+    # A run measured at one alignment does not rule out a longer run starting inside it: the `aa` run is read, and
+    # the four `ab` repeats inside it are read as well (issue #300, review round 5).
+    inside = "aaaaaabababab"
+    assert longest_contiguous_repeat_share(inside) == 8 / 13
+
     # The block sizes the search reaches are named. A 64-character block that is the whole answer is read, and a
     # block past the bound is not: the share stays under the threshold rather than claiming a loop the search
     # could not reach. A loop of unspaced characters is still read by the word path, because the whole block is

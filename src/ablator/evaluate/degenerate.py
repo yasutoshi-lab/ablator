@@ -69,22 +69,19 @@ _HASH_MOD = (1 << 31) - 1
 _HASH_BASE = 131
 
 
-def _longest_run(items: list[int], cap: int, stop_at: float | None = None) -> int:
+def _longest_run(items: list[int], cap: int, total: int, stop_at: float | None = None) -> int:
     """The longest run where the same block follows itself at least `MIN_RUN_REPEATS` times.
 
-    `items` is the answer as block ids: word hashes, or character codes. The hash of a block is read from a prefix
-    table so each position costs one comparison instead of a copy of the block, and a run is confirmed on the
-    items themselves, so a collision cannot put a run in the record that the answer did not write.
-
-    The scan advances one position whenever it does not measure a run. A run can start at an offset the block size
-    does not divide — a prefix before the loop — and a pair that matches twice can overlap the start of a longer
-    run at the same size, so skipping past a pair that is not a run would miss it (issue #300, review rounds 3
-    and 4). The scan only jumps past a run it measured, since a run starting inside it cannot be longer.
+    For each block size, the scan marks the positions whose block equals the block after it, then reads the
+    longest streak of those marks along each alignment. Marking costs one hash comparison per position, so the
+    work is linear in the response for each block size: counting the run at every position would make it
+    quadratic on the long loops this measure exists to find. Every alignment is read, because a run can start
+    inside another run at the same size — `aaaaaabababab` measures the `aa` run and still has a longer `ab` run
+    starting inside it (issue #300, review round 5).
 
     A block that appears twice is the shape of a structured answer, such as a table's border line drawn at the top
     and the bottom, so it is not read as a loop. Three or more is the same thing written again and again.
     """
-    total = len(items)
     limit = min(cap, total // 2)
     if limit < 1:
         return 0
@@ -95,25 +92,25 @@ def _longest_run(items: list[int], cap: int, stop_at: float | None = None) -> in
     best = 0
     for n in range(1, limit + 1):
         power = (power * _HASH_BASE) % _HASH_MOD
-        i = 0
-        while i + 2 * n <= total:
+        matches = []
+        for i in range(total - n):
             first = (prefix[i + n] - prefix[i] * power) % _HASH_MOD
-            second = (prefix[i + 2 * n] - prefix[i + n] * power) % _HASH_MOD
-            if first == second and items[i:i + n] == items[i + n:i + 2 * n]:
-                k = 2
-                j = i + 2 * n
-                while j + n <= total and items[j:j + n] == items[i:i + n]:
-                    k += 1
-                    j += n
-                if k >= MIN_RUN_REPEATS:
-                    best = max(best, k * n)
-                    if stop_at is not None and best / total >= stop_at:
-                        return best
-                    i = j
-                else:
-                    i += 1
+            second = (prefix[i + 2 * n] - prefix[i + n] * power) % _HASH_MOD if i + 2 * n <= total else -1
+            if first == second and (second == -1 or items[i:i + n] == items[i + n:i + 2 * n]):
+                matches.append(1)
             else:
-                i += 1
+                matches.append(0)
+        for r in range(n):
+            streak = 0
+            for pos in range(r, total - n, n):
+                if matches[pos]:
+                    streak += 1
+                    if streak + 1 >= MIN_RUN_REPEATS and (streak + 1) * n > best:
+                        best = (streak + 1) * n
+                        if stop_at is not None and best / total >= stop_at:
+                            return best
+                else:
+                    streak = 0
     return best
 
 
@@ -136,13 +133,13 @@ def longest_contiguous_repeat_share(text: str, *, stop_at: float | None = None) 
     """
     text = read_answer(text)
     words = re.findall(r"\w+", text.lower())
-    word_best = _longest_run([hash(word) for word in words], MAX_WORD_BLOCK, stop_at) if words else 0
+    word_best = _longest_run([hash(word) for word in words], MAX_WORD_BLOCK, len(words), stop_at) if words else 0
     word_share = word_best / len(words) if words and word_best else 0.0
     if stop_at is not None and word_share >= stop_at:
         return word_share
 
     codes = [ord(c) for c in text if not c.isspace()]
-    char_best = _longest_run(codes, MAX_CHAR_BLOCK, stop_at) if codes else 0
+    char_best = _longest_run(codes, MAX_CHAR_BLOCK, len(codes), stop_at) if codes else 0
     char_share = char_best / len(codes) if codes and char_best else 0.0
     return max(word_share, char_share)
 
