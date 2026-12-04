@@ -123,6 +123,9 @@ def search(run_trial: Callable[[int], dict[str, Any]], *, kind: str, max_new_tok
         record["search_sample"] = {"prompts": len(sample), "seed": seed,
                                    "seed_named_by": seed_named_by or "the run named nothing",
                                    "named_by": named_by, "is_not_the_set_a_rate_is_decided_on": True}
+    if cache is not None and cache.get("cache_unreadable"):
+        # The cache the run named could not be read, so the size is measured again and the file is named (#176).
+        record["cache_unreadable"] = cache["cache_unreadable"]
     # An entry is read as this run's only when it names the same kind and the same budget: a forward-only reading
     # holds a different amount, and a different budget changes what a generation trial holds.
     if (cache is not None and cache.get("adopted") is not None and cache.get("kind") == kind
@@ -133,6 +136,9 @@ def search(run_trial: Callable[[int], dict[str, Any]], *, kind: str, max_new_tok
         record["measured"] = False
         record["reused_from"] = cache.get("read_from") or "the cache named no source"
         record["trials"] = []
+        # Every path names the size the run uses, so a caller that reads `used` reads the same field whichever
+        # path answered (issue #176).
+        record["used"] = record["adopted"]
         return record
 
     trials: list[dict[str, Any]] = []
@@ -164,6 +170,9 @@ def search(run_trial: Callable[[int], dict[str, Any]], *, kind: str, max_new_tok
     measured = [t for t in trials if t.get("status") == "measured" and t.get("tokens_per_s")]
     if not measured:
         record["adopted"] = None
+        # No size was measured, so none is used: the field is named as null rather than left out, and a caller
+        # reads `used_size` to raise on it with the reason (issue #176).
+        record["used"] = None
         record["reason"] = ("the search measured nothing, so the run has no rate to adopt on; a size 1 that fails "
                             "is not a search result")
         return record
@@ -205,16 +214,61 @@ def cache_record(result: dict[str, Any], model: str, host: str) -> dict[str, Any
             "read_from": result.get("read_from"), "trials_measured": len(measured)}
 
 
+def used_size(record: dict[str, Any]) -> int:
+    """The size a resolved record says the run uses, or an error that names why there is none (issue #176)."""
+    used = record.get("used", record.get("adopted"))
+    if used is None:
+        raise RuntimeError(record.get("reason") or "the batch-size search adopted no size")
+    return int(used)
+
+
+def read_cache_entries(path: Path) -> tuple[list[Any], str | None]:
+    """The entries a cache file holds, and why it could not be read when it could not (issue #176).
+
+    A write that was interrupted leaves a file the JSON reader cannot parse. That file is named as unreadable and
+    read as holding no entry, so the run measures again instead of every later run failing at startup.
+    """
+    try:
+        entries = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return [], f"{type(exc).__name__}: {exc}"
+    if not isinstance(entries, list):
+        return [], "the cache holds no list of entries"
+    return entries, None
+
+
+def write_cache_entries(path: Path, entries: list[Any]) -> None:
+    """Write the cache through a temporary file and a rename, so an interrupted write leaves the old file whole."""
+    import os
+    import tempfile
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(entries, ensure_ascii=False, indent=2))
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
 def read_cache(path: Path | None, model: str, host: str, kind: str, max_new_tokens: int | None) -> dict[str, Any] | None:
     """The cache entry for the same host, model, kind and budget (issue #124).
 
     An entry measured under another budget is not this run's reading: the budget changes what a generation trial
-    holds, so a different budget is read as no entry rather than as a reusable number.
+    holds, so a different budget is read as no entry rather than as a reusable number. A cache file that cannot be
+    read answers an entry that names it as unreadable and carries no size, so the search measures again and the
+    record keeps the reason (issue #176).
     """
     if path is None or not path.is_file():
         return None
-    entries = json.loads(path.read_text(encoding="utf-8"))
-    for entry in entries if isinstance(entries, list) else []:
+    entries, unreadable = read_cache_entries(path)
+    if unreadable:
+        return {"cache_unreadable": {"path": str(path), "reason": unreadable}}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
         if (entry.get("model") == model and entry.get("host") == host and entry.get("kind") == kind
                 and entry.get("max_new_tokens") == max_new_tokens and entry.get("adopted") is not None):
             return entry

@@ -235,7 +235,16 @@ def null_repeat_record(path: str | Path | None, key: str, run: dict[str, Any] | 
     if path is None:
         unmeasured["reason"] = "the run named no null repeat record, so the noise side was not measured"
         return unmeasured
-    record = json.loads(Path(path).read_text(encoding="utf-8"))
+    try:
+        record = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        # A record whose write was interrupted is not a noise floor. It is named as unreadable, so the decision
+        # reads the sampling floor alone and the record says why, instead of the run ending on a traceback
+        # (issue #176).
+        return dict(unmeasured, source=str(path),
+                    reason=f"the null repeat record could not be read ({type(exc).__name__}: {exc})")
+    if not isinstance(record, dict):
+        return dict(unmeasured, source=str(path), reason="the null repeat record holds no object to read")
     rows = record.get("rows") or [record]
     wanted = SCOPE_NAMES.get(key, key)
     for row in rows:

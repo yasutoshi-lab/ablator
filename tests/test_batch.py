@@ -574,3 +574,43 @@ def test_the_count_is_read_after_the_timer_stops(monkeypatch):
                            model_name="test model", clock=clock)
     assert events[:3] == ["clock", "clock", "count"]
     assert record["trials"][0]["status"] == "measured"
+
+
+def test_a_cache_that_cannot_be_read_is_named_and_measured_again(tmp_path):
+    """issue #176: an interrupted cache write leaves a file the reader cannot parse. The run names it, measures
+    again, and replaces it through a temporary file and a rename."""
+    path = tmp_path / "cache.json"
+    path.write_text('[{"model": "m", "host": "h", "ki', encoding="utf-8")
+    cache = batch.read_cache(path, "m", "h", "generation", 8)
+    assert cache["cache_unreadable"]["path"] == str(path)
+    record = batch.search(lambda size: {"tokens_per_s": float(size), "items_the_trial_read": size},
+                          kind="generation", max_new_tokens=8, requested="auto", limit=2, warmup=0,
+                          sample=["a"] * 2, seed=0, named_by="the test", cache=cache)
+    assert record["measured"] is True and record["used"] == 2
+    assert record["cache_unreadable"]["path"] == str(path)
+
+    entries, unreadable = batch.read_cache_entries(path)
+    assert entries == [] and unreadable
+    batch.write_cache_entries(path, [batch.cache_record(record, "m", "h")])
+    assert batch.read_cache(path, "m", "h", "generation", 8)["adopted"] == 2
+    assert [p.name for p in tmp_path.iterdir()] == ["cache.json"]  # no temporary file is left behind
+
+
+def test_every_search_path_names_the_size_it_uses():
+    """issue #176: the reused path and the path that measured nothing both carry `used`, and `used_size` raises
+    with the search's reason when there is none."""
+    import pytest
+
+    cache = {"adopted": 4, "kind": "generation", "max_new_tokens": 8, "read_from": "an earlier run"}
+    reused = batch.search(lambda size: {}, kind="generation", max_new_tokens=8, requested="auto", limit=2,
+                          sample=["a"], seed=0, named_by="the test", cache=cache)
+    assert reused["used"] == 4 and batch.used_size(reused) == 4
+
+    def fail(size):
+        raise RuntimeError("out of memory")
+
+    nothing = batch.search(fail, kind="generation", max_new_tokens=8, requested="auto", limit=2, warmup=0,
+                           sample=["a"], seed=0, named_by="the test", clear=lambda: True)
+    assert "used" in nothing and nothing["used"] is None
+    with pytest.raises(RuntimeError, match="measured nothing"):
+        batch.used_size(nothing)

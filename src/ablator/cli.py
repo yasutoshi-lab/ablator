@@ -271,10 +271,11 @@ def _resolve_batch(args, model, tokenizer, prompts, kind: str, named_by: str, se
                            model_name=args.model, side=side, run_trial=run_trial)
     if record.get("measured") and record.get("adopted") is not None and args.batch_search_cache:
         path = Path(args.batch_search_cache)
-        entries = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else []
+        # A cache the run could not read is replaced by the entry this run measured, not added to: its content is
+        # not entries a later run can read (issue #176).
+        entries = batch.read_cache_entries(path)[0] if path.is_file() else []
         entries.append(batch.cache_record(record, args.model, host))
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(entries, ensure_ascii=False, indent=2), encoding="utf-8")
+        batch.write_cache_entries(path, entries)
         record["cache_written_to"] = str(path)
     if record.get("adopted") is None:
         if run_dir is not None and manifest is not None:
@@ -386,7 +387,15 @@ def cmd_routing(args: argparse.Namespace) -> int:
     batch_record = batch.resolve(model, tokenizer, prompt_sets["harmful"].prompts,
                                  requested=args.batch_size, kind="forward_only",
                                  named_by="the flag the routing call named", device=args.device, side="harmful")
-    size = int(batch_record["used"])
+    if batch_record.get("used") is None:
+        # The search measured no size, so there is no batch to read the routers on. The trials are recorded with
+        # the reason, instead of the call ending on a missing key (issue #176).
+        manifest_mod.append_event(run_dir, manifest, "routing", status="error", model=args.model, arm=args.arm,
+                                  reason=batch_record.get("reason"), batch_search=batch_record,
+                                  batch_size=args.batch_size)
+        print(f"NO BATCH SIZE: {batch_record.get('reason')} (issue #176)")
+        return 1
+    size = batch.used_size(batch_record)
     handles, named = routing.attach_router_counters(model, counters, current)
     if not handles:
         # The hook reading no name that puts a router is not the same as the model naming no router, so the error

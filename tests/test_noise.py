@@ -1520,3 +1520,16 @@ def test_the_newest_run_is_chosen_by_the_instant_not_by_the_text(tmp_path):
     assert harness_run(out) == newer / "lm_eval_results_2026-12-01T00-00-00.json"
     # The older run's log is not the newest run's log.
     assert sample_log(out, "gsm8k") is None
+
+
+def test_a_null_repeat_record_that_cannot_be_read_is_named_not_raised(tmp_path):
+    """issue #176: a record whose write was interrupted is named as unreadable, so the decision reads the sampling
+    floor alone and says why, instead of the run ending on a traceback."""
+    broken = tmp_path / "null_repeat.json"
+    broken.write_text('{"rows": [{"scope": "answer_segm', encoding="utf-8")
+    row = null_repeat_record(broken, "segment")
+    assert row["status"] == "unmeasured" and row["noise_floor_pp"] is None
+    assert row["source"] == str(broken) and "could not be read" in row["reason"]
+    listed = tmp_path / "list.json"
+    listed.write_text("[1, 2]", encoding="utf-8")
+    assert "no object" in null_repeat_record(listed, "segment")["reason"]
