@@ -252,6 +252,23 @@ def test_shards_under_their_own_names_are_read_from_the_index_weight_map(tmp_pat
     assert out["status"] == "not readable"
     assert out["missing"] == ["edited-part-2.safetensors (named by the index's weight_map)"]
 
+    # The index's path is read as written: a file with the same basename at the root is not the indexed shard.
+    (art / "edited-part-2.safetensors").write_text("x", encoding="utf-8")
+    index["weight_map"]["b.weight"] = "shards/edited-part-2.safetensors"
+    (art / "model.safetensors.index.json").write_text(json.dumps(index), encoding="utf-8")
+    out = backend.vllm_readable(art)
+    assert out["missing"] == ["shards/edited-part-2.safetensors (named by the index's weight_map)"]
+    (art / "shards").mkdir()
+    (art / "shards" / "edited-part-2.safetensors").write_text("x", encoding="utf-8")
+    assert backend.vllm_readable(art)["status"] == "readable"
+
+    # An index whose weight_map is not a mapping is named, not raised on.
+    for broken in ({"weight_map": ["edited-part-1.safetensors"]}, ["not", "a", "dict"]):
+        (art / "model.safetensors.index.json").write_text(json.dumps(broken), encoding="utf-8")
+        out = backend.vllm_readable(art)
+        assert out["status"] == "not readable"
+        assert "a weight_map the index names as a mapping of tensors to shards" in out["missing"]
+
 
 def test_a_path_the_run_cannot_measure_is_recorded_as_derived(monkeypatch):
     monkeypatch.setattr(backend, "vllm_available", lambda: True)
