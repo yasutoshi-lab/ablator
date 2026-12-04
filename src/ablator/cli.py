@@ -3457,6 +3457,7 @@ def cmd_heal(args: argparse.Namespace) -> int:
         # review round 2).
         heal_shard = largest_shard_file(artifacts)
         tokenizer = AutoTokenizer.from_pretrained(args.model, revision=args.revision)
+        ensure_pad_token(tokenizer)  # the training batches pad as every other step does (issue #185)
         # A training step's time is not the throughput the doubling search measures: it depends on the optimizer
         # and the adapter as much as on the batch shape, so the search's reading does not apply here. The run uses
         # the number the flag named, and names that no trial produced it (issue #124).
