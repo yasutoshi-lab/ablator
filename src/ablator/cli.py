@@ -3103,7 +3103,8 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
     expert_count, expert_count_named_by = expert_count_from(config)
     info = export_by_shard(base, out, direction, attn_alphas, mlp_alphas,
                            edit_cfg.get("norm_mode", "none"), model_type,
-                           edit_cfg.get("moe_experts", "shared"), expert_count, expert_count_named_by)
+                           edit_cfg.get("moe_experts", "shared"), expert_count, expert_count_named_by,
+                           layer_count=num_layers)
     if not info.get("streamed"):
         manifest_mod.append_event(run_dir, manifest, "export", status="error", arm=arm, path=str(out),
                                   method="shard by shard", loaded_by_this_call=False, reason=info["reason"])
