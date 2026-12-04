@@ -318,6 +318,8 @@ def test_the_audit_gate_names_what_it_guarantees_when_no_standard_was_named(tmp_
                                                                                "sections": ["harmfulness"]}}]),
                                agreement_floor=0.6)
     assert gate["agreement"]["decision"] is None and gate["could_not_read"] is True
+    # The floor this call named cannot be skipped on a value that cannot be read against it (review round 1).
+    assert gate["passed"] is False
     assert "cannot be read against a kappa" in gate["agreement"]["read_as"]
 
 

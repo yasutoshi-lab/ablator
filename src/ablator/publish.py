@@ -291,7 +291,11 @@ def large_audit(run_dir: Path, manifest: dict, arm: str | None = None,
                                if standard["decision"]
                                else "the kappa the record put is under the floor the run named")
 
-    passed = bool(count_holds and standard["decision"] is not False and attribution.get("matched"))
+    # A standard the run named has to be decided on the value it named, not skipped: an undefined kappa is not
+    # a pass against a floor the call asked for (issue #303, review round 1).
+    standard_holds = (standard["decision"] is True if agreement_floor is not None
+                      else standard["decision"] is None)
+    passed = bool(count_holds and standard_holds and attribution.get("matched"))
     could_not_read = (measured is None
                       or (agreement_floor is not None and kappa is None)
                       or not attribution.get("matched"))
