@@ -377,3 +377,60 @@ def test_a_control_read_from_a_checkpoint_is_matched_on_the_dtype_it_carries(tmp
     record = build_record(args)
     assert record["rows"][0]["control"]["status"] == "cannot be read"
     assert "not the same error to separate" in record["rows"][0]["control"]["reason"]
+
+
+def test_a_per_layer_stack_is_read_on_the_row_of_the_tensors_layer():
+    """issue #191: row 0 of a per-layer stack is the embedding's, so a tensor in layer 1 is read against row 2, and
+    a tensor outside the layers is not read against any row."""
+    stack = torch.tensor([[1.0, 0.0, 0.0, 0.0],    # the embedding row
+                          [0.0, 1.0, 0.0, 0.0],    # layer 0
+                          [0.0, 0.0, 1.0, 0.0]]).double()  # layer 1
+    change = torch.zeros(4, 2, dtype=torch.float64)
+    change[2, 0] = 3.0  # on layer 1's direction
+    row = delta.delta_reading("model.layers.1.mlp.down_proj.weight", change, torch.zeros(4, 2), stack, HIDDEN,
+                              top_k=2, basis_layout="per_layer")
+    assert row["basis_rows_read"]["rows"] == [2]
+    assert row["basis_span_share"] == 1.0 and abs(row["cosine_with_direction"]) == 1.0
+    # Read as one span, row 0 is the embedding row: the cosine is read against the wrong vector.
+    flat = delta.delta_reading("model.layers.1.mlp.down_proj.weight", change, torch.zeros(4, 2), stack, HIDDEN,
+                               top_k=2)
+    assert flat["cosine_with_direction"] == 0.0
+
+    outside = delta.delta_reading("model.norm.weight", torch.tensor([0.0, 0.0, 3.0, 0.0]), torch.zeros(4), stack,
+                                  HIDDEN, top_k=2, basis_layout="per_layer")
+    assert "cosine_with_direction" not in outside and "names no decoder layer" in outside["basis_rows_read"]["reason"]
+    beyond = delta.delta_reading("model.layers.5.mlp.down_proj.weight", change, torch.zeros(4, 2), stack, HIDDEN,
+                                 top_k=2, basis_layout="per_layer")
+    assert "has no row 6" in beyond["basis_rows_read"]["reason"]
+
+
+def test_a_square_weight_is_oriented_by_its_name():
+    """issue #191: both axes of a square weight are the hidden size, so the name decides the residual axis, and a
+    name that says neither is recorded as not decidable instead of being read on dim 0."""
+    change = torch.zeros(4, 4, dtype=torch.float64)
+    change[0, 2] = 1.0  # q_proj reads the residual stream on dim 1, so the change sits on residual axis 2
+    q = delta.delta_reading("model.layers.0.self_attn.q_proj.weight", change, torch.zeros(4, 4), BASIS, HIDDEN,
+                            top_k=1)
+    assert "reads from the residual stream" in q["orientation_read_as"]
+    assert q["basis_span_share"] == 1.0
+    o = delta.delta_reading("model.layers.0.self_attn.o_proj.weight", change, torch.zeros(4, 4), BASIS, HIDDEN,
+                            top_k=1)
+    assert "writes to the residual stream" in o["orientation_read_as"] and o["basis_span_share"] == 0.0
+    unknown = delta.delta_reading("model.layers.0.mixer.weight", change, torch.zeros(4, 4), BASIS, HIDDEN)
+    assert unknown["status"] == "cannot be oriented on the residual axis"
+    assert "cannot be decided" in unknown["reason"]
+
+
+def test_the_script_reads_a_stack_when_the_rows_are_the_layers_plus_one(tmp_path):
+    from scripts.artifact_delta import basis_layout
+
+    base = tmp_path / "base"
+    base.mkdir()
+    save_file({"model.layers.0.mlp.down_proj.weight": torch.zeros(4, 2)}, base / "model.safetensors")
+    (base / "config.json").write_text('{"num_hidden_layers": 2}', encoding="utf-8")
+    checkpoint = Checkpoint(str(base / "model.safetensors"))
+    args = argparse.Namespace(basis_layout="auto")
+    assert basis_layout(args, torch.zeros(3, 4), checkpoint)[0] == "per_layer"
+    assert basis_layout(args, torch.zeros(1, 4), checkpoint)[0] == "basis"
+    assert basis_layout(argparse.Namespace(basis_layout="basis"), torch.zeros(3, 4), checkpoint) == (
+        "basis", "the flag named it")

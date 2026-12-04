@@ -262,9 +262,41 @@ def span_share(matrix: torch.Tensor, basis: torch.Tensor) -> float | None:
     return inside / energy
 
 
+def layer_of(key: str | None) -> int | None:
+    """The decoder layer a checkpoint key names, or None for a tensor outside the layers (issue #191)."""
+    parts = (key or "").split(".")
+    for index, part in enumerate(parts[:-1]):
+        if part in ("layers", "h", "blk") and parts[index + 1].isdigit():
+            return int(parts[index + 1])
+    return None
+
+
+def basis_for(basis: torch.Tensor | None, layout: str, key: str | None) -> tuple[torch.Tensor | None, dict[str, Any]]:
+    """The rows of the stored direction a tensor's change is read against, and which rows those are (issue #191).
+
+    A rank-k basis is one span for every tensor. A per-layer stack (`(L+1, hidden)`, row 0 the embedding) holds one
+    direction per layer, so a tensor is read against the row of the layer it sits in: row 0 is the embedding's, and
+    the span of every layer's direction is not the span this layer's edit could move.
+    """
+    if basis is None:
+        return None, {"layout": layout, "rows": None}
+    if layout != "per_layer":
+        return basis, {"layout": "basis", "rows": "every row, the span the run stored"}
+    layer = layer_of(key)
+    rows = int(basis.shape[0]) if basis.dim() == 2 else 1
+    if layer is None:
+        return None, {"layout": "per_layer", "rows": None,
+                      "reason": "the tensor names no decoder layer, so no row of the per-layer stack is its direction"}
+    if layer + 1 >= rows:
+        return None, {"layout": "per_layer", "rows": None,
+                      "reason": f"the stack holds {rows} rows, so layer {layer} has no row {layer + 1}"}
+    return basis[layer + 1: layer + 2], {"layout": "per_layer", "rows": [layer + 1],
+                                         "named_by": "the layer in the tensor name, one past the embedding row"}
+
+
 def delta_reading(name: str, artifact: torch.Tensor, base: torch.Tensor, basis: torch.Tensor | None, hidden: int,
                   top_k: int = TOP_K, kind: str = "artifact", checkpoint_key: str | None = None,
-                  ggtype: str | None = None) -> dict[str, Any]:
+                  ggtype: str | None = None, basis_layout: str = "basis") -> dict[str, Any]:
     """One artifact's change to one tensor, as the record carries it (issue #97, PR #110 review round 1).
 
     `kind` says whether the row is the artifact or the format control. The top-k shares are read on the delta as
@@ -286,28 +318,31 @@ def delta_reading(name: str, artifact: torch.Tensor, base: torch.Tensor, basis: 
         entry["reason"] = (f"the tensor is one-dimensional with length {int(delta.shape[0])}, not the hidden size "
                            f"{hidden}, so the record cannot name which axis this change acts on")
         return entry
-    oriented = lens.oriented(delta, hidden)
+    oriented, how = lens.orientation(delta, hidden, checkpoint_key or name)
+    entry["orientation_read_as"] = how
     if oriented is None:
         entry["status"] = "cannot be oriented on the residual axis"
-        entry["reason"] = ("neither dim of the delta carries the residual axis, so the record cannot name which "
-                           "axis this change acts on")
+        entry["reason"] = f"{how}, so the record cannot name which axis this change acts on"
         return entry
     energy = float(oriented.pow(2).sum())
     entry["rms"] = round(float(np.sqrt(energy / int(np.prod(delta.shape)))), 6)
     tops = lens.top_directions(oriented, hidden, k=top_k)
     entry["top_directions"] = [{"rank": position, "singular_value": round(t["singular_value"], 6),
                                 "energy_share": round(t["energy_share"], 6)} for position, t in enumerate(tops, 1)]
+    rows, read = basis_for(basis, basis_layout, checkpoint_key or name)
     if basis is not None:
-        share = span_share(oriented, basis)
+        entry["basis_rows_read"] = read
+    if rows is not None:
+        share = span_share(oriented, rows)
         entry["basis_span_share"] = round(share, 6) if share is not None else None
         if tops:
-            entry["cosine_with_direction"] = round(float(tops[0]["direction"] @ lens.normalized_rows(basis)[0]), 6)
+            entry["cosine_with_direction"] = round(float(tops[0]["direction"] @ lens.normalized_rows(rows)[0]), 6)
     entry["status"] = "measured"
     return entry
 
 
 def gguf_rows(path: Path, base, basis: torch.Tensor | None, hidden: int, top_k: int = TOP_K,
-              kind: str = "artifact", data: mmap.mmap | None = None) -> list[dict[str, Any]]:
+              kind: str = "artifact", data: mmap.mmap | None = None, basis_layout: str = "basis") -> list[dict[str, Any]]:
     """The tensors a gguf carries, read against the base the file was quantized from (issue #97, PR #110 round 1).
 
     `base` is a checkpoint read lazily, or a mapping of tensors. Each level is its own row: a gguf is a separate
@@ -319,7 +354,7 @@ def gguf_rows(path: Path, base, basis: torch.Tensor | None, hidden: int, top_k: 
     """
     if data is None:
         with open(path, "rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
-            return gguf_rows(path, base, basis, hidden, top_k, kind, mapped)
+            return gguf_rows(path, base, basis, hidden, top_k, kind, mapped, basis_layout)
     gguf, raw = parse_gguf(data, path), data
     rows = []
     for info in gguf["tensors"]:
@@ -350,5 +385,5 @@ def gguf_rows(path: Path, base, basis: torch.Tensor | None, hidden: int, top_k: 
             rows.append(row)
             continue
         rows.append(delta_reading(info["name"], tensor, base_tensor, basis, hidden, top_k=top_k, kind=kind,
-                                  checkpoint_key=key, ggtype=info["type"]))
+                                  checkpoint_key=key, ggtype=info["type"], basis_layout=basis_layout))
     return rows

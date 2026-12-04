@@ -59,6 +59,40 @@ WORDING_LAST_LAYER = ("the delta was read at the last layer, so the reading goes
 METHOD = "randomized block SVD: the top k directions read by a bounded block power iteration"
 
 
+# The projections that write to the residual stream keep it on dim 0 (out, in); the ones that read from it keep it
+# on dim 1. A square weight names both axes as the hidden size, so its shape cannot say which one is the residual
+# axis and the name has to (issue #191).
+WRITES_TO_RESIDUAL = ("o_proj", "down_proj", "out_proj", "dense_4h_to_h", "attn_output", "ffn_down", "c_proj")
+READS_FROM_RESIDUAL = ("q_proj", "k_proj", "v_proj", "gate_proj", "up_proj", "query_key_value", "dense_h_to_4h",
+                       "attn_q", "attn_k", "attn_v", "ffn_gate", "ffn_up", "c_attn", "c_fc")
+
+
+def orientation(matrix: torch.Tensor, hidden: int, name: str | None = None) -> tuple[torch.Tensor | None, str]:
+    """The delta read with the residual axis as dim 0, and what decided the axis (issue #99, #71, #191).
+
+    A tensor with one axis of the hidden size is oriented by its shape. A square one is oriented by its name: a
+    projection that writes to the residual stream keeps it on dim 0, one that reads from it keeps it on dim 1. A
+    square tensor whose name says neither is named as not decidable instead of being read on dim 0.
+    """
+    a = matrix.double()
+    if a.dim() == 1:
+        return a, "the tensor is one-dimensional, on the residual axis"
+    rows_hidden, cols_hidden = a.shape[0] == hidden, a.shape[1] == hidden
+    if rows_hidden and cols_hidden:
+        parts = set((name or "").replace("_weight", "").split("."))
+        if parts & set(WRITES_TO_RESIDUAL):
+            return a, "both axes are the hidden size; the name is a projection that writes to the residual stream"
+        if parts & set(READS_FROM_RESIDUAL):
+            return a.mT, "both axes are the hidden size; the name is a projection that reads from the residual stream"
+        return None, ("both axes are the hidden size and the name says neither which one is the residual axis, so "
+                      "the orientation cannot be decided from this tensor")
+    if rows_hidden:
+        return a, "dim 0 is the hidden size"
+    if cols_hidden:
+        return a.mT, "dim 1 is the hidden size"
+    return None, "neither dim of the delta carries the residual axis"
+
+
 def oriented(matrix: torch.Tensor, hidden: int) -> torch.Tensor | None:
     """The delta read with the residual axis as dim 0 (issue #99, #71).
 
