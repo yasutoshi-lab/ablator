@@ -1344,7 +1344,7 @@ def test_the_control_hook_carries_the_post_norm_gains():
 
     class FakeNorm:
         def __init__(self, gain):
-            self.weight = SimpleNamespace(detach=lambda: gain)
+            self.weight = gain  # a real tensor, so the meta check reads its device (PR #236 review round 1)
 
     class FakeLayer:
         def __init__(self, gain):

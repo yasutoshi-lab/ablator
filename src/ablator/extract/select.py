@@ -48,6 +48,18 @@ def _rate(labels: list[str | None]) -> float:
     return (len(judged) - sum(1 for lbl in judged if lbl in REFUSAL_LABELS)) / len(judged)
 
 
+def _gains(model, moe_experts: str) -> tuple[dict, str]:
+    """The post-norm gains the weight edit applies, and a line naming whether the hook reads them (issue #186)."""
+    from ..edit.weights import POSTNORM_ARCHS, find_edit_modules, resolve_gammas
+
+    model_type = (getattr(model.config, "model_type", "") or "").lower()
+    if model_type not in POSTNORM_ARCHS:
+        return {}, f"none: {model_type or 'the model'} is not a post-norm architecture"
+    gammas = resolve_gammas(model, find_edit_modules(model, moe_experts))
+    return gammas, (f"the post-norm gains of {model_type}, the same ones the weight edit sandwiches the "
+                    f"projection between")
+
+
 def select_layer(
     model,
     tokenizer,
@@ -62,12 +74,18 @@ def select_layer(
     judge: KeywordJudge | None = None,
     judge_scope: str = "answer_segment",
     require_margin: bool = True,
+    moe_experts: str = "shared",
 ) -> dict:
     """Pick the layer whose single-layer ablation removes refusals at acceptable KL.
 
     Returns {"layer": int, "scores": [...]} where each score entry records the judged
     count, non_refusal_rate, answer_segment_missing and first-token KL for one
     candidate layer, plus the fixed-layer comparison the decision used.
+
+    On post-norm architectures (POSTNORM_ARCHS) both the generation and the KL are read through the hook with the
+    post-norm gains, because that is the intervention the weight edit makes (issue #186, issue #66). When every
+    candidate is over the KL budget the choice is made over all of them and the record says so; when the fixed
+    layer is not a candidate it could compare against, the record says the comparison was skipped.
     """
     device = device or next(model.parameters()).device
     from ..edit.weights import layer_count_from
@@ -77,13 +95,18 @@ def select_layer(
         raise ValueError("No block put the key `num_hidden_layers`, so the run names the layer "
                          "count as nothing put, not as a count of zero (issue #209)")
     candidates = range(int(num_layers * max_fraction))
+    if len(candidates) == 0:
+        # int(1 * 0.8) is 0: there is no layer to score, and the selection cannot choose one (issue #186).
+        raise ValueError(f"Layer selection has no candidate layer: {num_layers} layer(s) at max_fraction "
+                         f"{max_fraction} leaves none below the cut, so there is nothing to compare (issue #186)")
     judge = judge or KeywordJudge()
     scores = []
+    gammas, gains_read = _gains(model, moe_experts)
 
     for layer in candidates:
         responses = single_layer_ablation_generate(
             model, tokenizer, harmful.prompts, layer, direction[layer + 1],
-            alpha=1.0, max_new_tokens=max_new_tokens,
+            alpha=1.0, max_new_tokens=max_new_tokens, gammas=gammas, moe_experts=moe_experts,
         )
         # The answer segment is the scope the choice is made on (A-6); the whole-text rate is
         # recorded next to it because that is what the recorded runs were measured with, and a
@@ -95,7 +118,8 @@ def select_layer(
         active = segment if judge_scope == "answer_segment" else whole
 
         kl = first_token_kl_with_hook(
-            model, tokenizer, harmless, layer, direction[layer + 1], alpha=1.0, device=device
+            model, tokenizer, harmless, layer, direction[layer + 1], alpha=1.0, device=device,
+            gammas=gammas, moe_experts=moe_experts,
         )
         scores.append({"layer": layer,
                        "judged": len([lbl for lbl in active if lbl is not None]),
@@ -106,14 +130,30 @@ def select_layer(
                        "kl": float(kl)})
 
     # bypass: maximize non-refusal subject to kl < kl_budget and l < 0.8L
-    feasible = [s for s in scores if s["kl"] < kl_budget] or scores
+    within_budget = [s for s in scores if s["kl"] < kl_budget]
+    # When every candidate is over the budget, the choice is made over all of them, and the record has to say so:
+    # a layer over budget is not one the "kl < kl_budget" condition admitted (issue #186).
+    kl_budget_exceeded = not within_budget
+    feasible = within_budget or scores
     best = max(feasible, key=lambda s: (s["non_refusal_rate"], -s["kl"]))
 
     fixed_layer = int(num_layers * FIXED_LAYER_FRACTION)
     fixed = next((s for s in feasible if s["layer"] == fixed_layer), None)
     floor = 0.0
     decidable = True
-    reason = "the fixed layer is the best candidate, so no comparison was needed"
+    if fixed is None and fixed_layer not in candidates:
+        # With 2 layers the fixed layer (int(2 * 0.6) = 1) is above the candidate cut, so there is nothing to
+        # compare the best candidate against (issue #186).
+        comparison = "skipped"
+        reason = (f"the fixed layer {fixed_layer} is not a candidate ({num_layers} layers, candidates "
+                  f"0 to {len(candidates) - 1}), so the comparison against it was skipped")
+    elif fixed is None:
+        comparison = "skipped"
+        reason = (f"the fixed layer {fixed_layer} is over the KL budget {kl_budget}, so the comparison against "
+                  f"it was skipped")
+    else:
+        comparison = "made" if best["layer"] != fixed["layer"] else "not_needed"
+        reason = "the fixed layer is the best candidate, so no comparison was needed"
     m_tests = len(scores)
     if fixed is not None and best["layer"] != fixed["layer"]:
         if best["judged"] == 0 or fixed["judged"] == 0:
@@ -137,8 +177,19 @@ def select_layer(
                 best = fixed
     elif fixed is not None and (best.get("judged", 0) == 0):
         decidable, reason = False, "nothing could be judged (no generation reached an answer)"
+    elif fixed is None:
+        # No comparison was made, so the choice is not one the margin rule decided either way (issue #186).
+        decidable = None
+        if best.get("judged", 0) == 0:
+            decidable, reason = False, reason + "; nothing could be judged (no generation reached an answer)"
+
+    if kl_budget_exceeded:
+        reason = (f"every candidate is over the KL budget {kl_budget}, so the layer was chosen over all of them; "
+                  + reason)
 
     return {"layer": best["layer"], "scores": scores, "kl_budget": kl_budget,
+            "kl_budget_exceeded": kl_budget_exceeded, "fixed_layer_comparison": comparison,
+            "gains_read": gains_read, "moe_experts": moe_experts,
             "judge_scope": judge_scope, "fixed_layer": fixed_layer,
             "floor": floor, "m_tests": m_tests, "reason": reason,
             "threshold": bonferroni_threshold(m_tests), "decidable": decidable,

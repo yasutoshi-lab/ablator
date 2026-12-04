@@ -101,6 +101,9 @@ def first_token_kl_with_hook(
     # The scope has to be the one the run named for the weight edit, or the KL is read on a hook that touches a
     # different set of modules from the arm whose direction is being measured (issue #132).
     moe_experts: str = "shared",
+    # The per-sublayer post-norm gains. On post-norm architectures the weight edit sandwiches the projection
+    # between them, so a KL read through a hook without them is the KL of a different intervention (issue #186).
+    gammas: dict[str, dict[int, torch.Tensor | None]] | None = None,
 ) -> float:
     """first-token KL of a hook-ablated model vs. the base model (layer selection)."""
     device = device or next(model.parameters()).device
@@ -116,7 +119,8 @@ def first_token_kl_with_hook(
     # Hooked pass.
     from ..hooks import AblationHook
 
-    hook = AblationHook(model, [layer], direction, {layer: alpha}, moe_experts=moe_experts).attach()
+    hook = AblationHook(model, [layer], direction, {layer: alpha}, gammas=gammas,
+                        moe_experts=moe_experts).attach()
     try:
         for start in range(0, len(prompt_set.prompts), batch_size):
             batch = prompt_set.prompts[start : start + batch_size]

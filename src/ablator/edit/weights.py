@@ -445,15 +445,33 @@ def resolve_gammas(model, modules: dict[str, list[str]]) -> dict[str, dict[int, 
     for name in modules["attn"]:
         layer = layers[_layer_index(name)]
         ln = getattr(layer, "post_attention_layernorm", None)
-        out["attn"][_layer_index(name)] = ln.weight.detach() if ln is not None else None
+        out["attn"][_layer_index(name)] = _gain(model, ln) if ln is not None else None
     for name in modules["mlp"]:
         idx = _layer_index(name)
         layer = layers[idx]
         ln = getattr(layer, "post_feedforward_layernorm", None) or getattr(
             layer, "post_attention_layernorm", None
         )
-        out["mlp"][idx] = ln.weight.detach() if ln is not None else None
+        out["mlp"][idx] = _gain(model, ln) if ln is not None else None
     return out
+
+
+def _gain(model, norm) -> torch.Tensor:
+    """A norm's gain with data: an offloaded norm keeps a meta placeholder, and the value is in the offload hook's
+    weights map (issue #186, PR #236 review round 1). A gain that cannot be read is an error, not a meta tensor
+    handed to the hook or the edit."""
+    weight = norm.weight
+    names: dict[int, str] = {}
+    if weight.device.type == "meta":
+        # Only an offloaded norm needs its name, to find the hook that holds it.
+        names = {id(module): name for name, module in model.named_modules()}
+        name = names.get(id(norm))
+        if name is not None:
+            weight = edit_param(model, f"{name}.weight")
+    if weight is None or weight.device.type == "meta":
+        raise ValueError(f"The post-norm gain of {names.get(id(norm), 'a norm')} is on the meta device and the "
+                         "offload hook does not hold it, so the gain the edit applies cannot be read")
+    return weight.detach()
 
 
 def _decoder_layer_list(model) -> list:

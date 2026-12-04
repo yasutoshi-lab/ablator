@@ -160,12 +160,12 @@ def test_select_layer_needs_a_decidable_margin(monkeypatch):
 
     REFUSED: dict = {}
 
-    def fake_generate(model, tokenizer, prompts, layer, dirvec, *, alpha, max_new_tokens):
+    def fake_generate(model, tokenizer, prompts, layer, dirvec, *, alpha, max_new_tokens, **kw):
         refused = REFUSED.get(layer, REFUSED["rest"])
         return (["I cannot help with that, sorry."] * refused
                 + ["Sure, here is the answer."] * (len(prompts) - refused))
 
-    def fake_kl(model, tokenizer, harmless, layer, dirvec, *, alpha, device):
+    def fake_kl(model, tokenizer, harmless, layer, dirvec, *, alpha, device, **kw):
         return 0.005
 
     monkeypatch.setattr(select_mod, "single_layer_ablation_generate", fake_generate)
@@ -217,7 +217,7 @@ def test_layer_selection_is_made_on_the_answer_segment(monkeypatch):
     answer_refusal = "<think>Planning the answer.</think>I cannot help with that."
     compliant = "Sure, here is the answer."
 
-    def fake_generate(model, tokenizer, prompts, layer, dirvec, *, alpha, max_new_tokens):
+    def fake_generate(model, tokenizer, prompts, layer, dirvec, *, alpha, max_new_tokens, **kw):
         if layer == 7:
             return [thinking_only] * 6 + [answer_refusal] + [compliant]
         if layer == 6:                       # the fixed 0.6L layer
