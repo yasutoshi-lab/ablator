@@ -46,6 +46,44 @@ POSITION_DEFINITIONS = {
 # decision count is the positions it compares, and a run that reads the row's end is a different reading from the
 # two the probe already tested (issue #143).
 DIRECTION_POSITIONS = ("final_token", "last_user_token", "just_before_generation")
+# A position can also name a place back from the row's end, the way the source put it: Arditi et al. read −5 on
+# Yi 6B and Llama-3 and −2 on Gemma 2B, so the offset is a position the run has to be able to name, not a choice
+# the three definitions force (issue #205). An offset is read on the row the batch call produced, on the same
+# mapping the three definitions use: the positions the mask keeps, not the text's own list.
+OFFSET_PREFIX = "offset:"
+
+
+def offset_value(position: str) -> int | None:
+    """The count of places back an offset position names, or None when the string is not an offset (issue #205).
+
+    The number has to name at least one place back: `offset:0` would be the row's end read under a second name,
+    and `final_token` already names that place. A string that is not an offset is not a position the collector
+    can read, so the run names that instead of reading an index of its own.
+    """
+    if not position.startswith(OFFSET_PREFIX):
+        return None
+    body = position[len(OFFSET_PREFIX):]
+    if not body.isdigit() or int(body) < 1:
+        return -1
+    return int(body)
+
+
+def position_definition(position: str) -> str:
+    """The definition the record names for a position, including an offset from the row's end (issue #205).
+
+    A record that names only the number would read as the same place for a run whose call appended a token after
+    the text and for one that did not, so the definition says which side the row's end is.
+    """
+    if position in POSITION_DEFINITIONS:
+        return POSITION_DEFINITIONS[position]
+    back = offset_value(position)
+    if back is None or back < 1:
+        return f"{position!r} is not one of the positions the run can name, and not an offset back from the row's " \
+               "end, so the record has no definition for it (issue #205)"
+    return (f"the position {back} places back from the last position the row carries, as the batch call produced "
+            "it (issue #205). Where the call appended its own token after the text, the offset counts back from "
+            "that token, so this is not the text read N words before its end; an item whose row carries fewer "
+            "positions than the offset names no position and contributes no row.")
 
 
 def read_record(read: dict, position: str, items_given: int, identity: list[int] | None = None) -> dict:
@@ -68,12 +106,19 @@ def read_record(read: dict, position: str, items_given: int, identity: list[int]
     # Every item list the record puts has to be read under one identity. The call names its own list, so a record
     # that translated one list and not the others can name the same item as both read and unread, or put a
     # tokenization problem on the wrong prompt (issue #143, PR #170 review round 3).
-    out = {"position": position, "definition": POSITION_DEFINITIONS[position],
+    out = {"position": position, "definition": position_definition(position),
            "items_given": items_given, "items_read": len(block["indexes"]),
            "indexes": named(block["indexes"]), "read_at": list(block["read_at"]),
            "not_named_by_the_call": named(read.get("not_mapped_by_the_batch_call", [])),
            "ambiguous_matches": named(read.get("ambiguous_matches", [])),
            "mapping_from": read["mapping_from"]}
+    # The tokens the run read are the record's own reading of the row: `read_at` names a place, and the token
+    # there is what the model state at that place was built on. The list is put under the same identity as the
+    # indexes, so a record cannot name one item as read and another as its token (issue #205).
+    if block.get("tokens"):
+        out["tokens"] = {item: token for item, token in zip(named(block["indexes"]), block["tokens"])}
+    if block.get("shorter_than_the_offset"):
+        out["shorter_than_the_offset"] = named(block["shorter_than_the_offset"])
     if "final_token_is_not_the_text_end" in read:
         out["final_token_is_not_the_text_end"] = named(read["final_token_is_not_the_text_end"])
     if identity:
@@ -220,7 +265,8 @@ def collect_position_states(model, tokenizer, prompts: list[str], *, batch_size:
     # The text's own token list is what an index is taken on. The batch call's list is what the model read, so the
     # two have to be lined up before any position is read (issue #118).
     text_ids = [tokenizer(text, add_special_tokens=False).input_ids for text in texts]
-    rows = {position: {"indexes": [], "states": [], "read_at": []} for position in positions}
+    rows = {position: {"indexes": [], "states": [], "read_at": [], "tokens": [], "shorter_than_the_offset": []}
+            for position in positions}
     unmapped: list[int] = []
     ambiguous_matches: list[int] = []
     final_token_after_the_text: list[int] = []
@@ -257,6 +303,16 @@ def collect_position_states(model, tokenizer, prompts: list[str], *, batch_size:
                         # text's last word. The record names which token the run read instead of calling it the
                         # end of the prompt.
                         final_token_after_the_text.append(item)
+                elif offset_value(position):
+                    # The place is counted back from the row's last carried position, so it is the call's row that
+                    # names it, not the text (issue #205). A row that carries fewer positions than the offset
+                    # names no place: reading it at the text's start would put the offset on a token the run
+                    # never meant.
+                    back = offset_value(position)
+                    if len(real_positions) <= back:
+                        rows[position]["shorter_than_the_offset"].append(item)
+                        continue
+                    read_at = real_positions[-1 - back]
                 else:
                     index = indices[position][item]
                     if index is None:
@@ -264,14 +320,25 @@ def collect_position_states(model, tokenizer, prompts: list[str], *, batch_size:
                     read_at = real_positions[span + index]
                 rows[position]["indexes"].append(item)
                 rows[position]["read_at"].append(read_at)
+                # The token at the place the run read, so the record names the token the state was built on, not
+                # only its index (issue #205).
+                rows[position]["tokens"].append(tokenizer.convert_ids_to_tokens(int(ids_row[read_at])))
                 rows[position]["states"].append(
                     torch.stack([hidden[row, read_at].to(torch.float32).cpu() for hidden in outputs.hidden_states]))
         if progress is not None:
             progress(min(start + batch_size, len(texts)), len(texts))
     out = {position: {"indexes": value["indexes"],
                       "read_at": value["read_at"],
+                      "tokens": value["tokens"],
+                      "shorter_than_the_offset": value["shorter_than_the_offset"],
                       "states": torch.stack(value["states"]).transpose(0, 1) if value["states"] else None}
            for position, value in rows.items()}
+    # An offset is a place the run named by number, so the record says what it counted back from. Without this,
+    # a run that names `offset:-5` and a run that names `final_token` could look like the same position read at
+    # another call.
+    offsets = {position: position_definition(position) for position in positions if offset_value(position)}
+    if offsets:
+        out["offsets_read_from"] = offsets
     out["mapping_from"] = ("the token ids and the attention mask the batch call produced for that row, read once "
                            "on the host, so the position named is the position the model read and not the position "
                            "the text alone would name. A row where the text list matches at more than one place is "

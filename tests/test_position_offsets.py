@@ -1,0 +1,135 @@
+"""The position the direction is read at can be a count back from the row's end (issue #205).
+
+The three named positions cover the places the source put its readings on, but the source chose a different
+place per model: −5 on Yi 6B and Llama-3, −2 on Gemma 2B. An offset is a place the batch call names, the same
+way `final_token` is: the positions the mask kept, not the text's own list. The record writes the token it read
+at each item, and an item whose row carries fewer positions than the offset names no position instead of being
+read at the text's start.
+"""
+
+import argparse
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT / "src"))
+
+from ablator.extract import probe as probe_module
+from ablator.extract.probe import collect_position_states, offset_value, position_definition, read_record
+from tests.test_direction_estimators import RowNamingModel  # noqa: E402
+
+
+class WordTokenizer:
+    """A tokenizer whose ids name the words, so `convert_ids_to_tokens` can name the token at the place the run
+    read (issue #205)."""
+
+    PAD = 0
+    EOS = 900
+
+    def __init__(self, append: bool = True):
+        self.chat_template = None
+        self.append = append
+        self.vocab = {}
+
+    def _id(self, word: str) -> int:
+        if word not in self.vocab:
+            self.vocab[word] = len(self.vocab) + 1
+        return self.vocab[word]
+
+    def ids(self, text: str) -> list[int]:
+        return [self._id(word) for word in text.split()]
+
+    def __call__(self, text, add_special_tokens=True, **kwargs):
+        if isinstance(text, list):
+            rows = [self.ids(item) + ([self.EOS] if self.append else []) for item in text]
+            width = max(len(row) for row in rows)
+            return Batch({"input_ids": torch.tensor([[self.PAD] * (width - len(row)) + row for row in rows]),
+                          "attention_mask": torch.tensor([[0] * (width - len(row)) + [1] * len(row) for row in rows])})
+        return SimpleNamespace(input_ids=self.ids(text))
+
+    def convert_ids_to_tokens(self, ids):
+        reverse = {value: word for word, value in self.vocab.items()}
+        reverse[self.EOS] = "<eos>"
+        return [reverse.get(int(value), "<pad>") for value in ids]
+
+
+class Batch(dict):
+    # The generation and the collector move the batch to the model's device; the fake stays on CPU.
+    def to(self, device):
+        return self
+
+
+def test_an_offset_names_a_place_back_from_the_rows_end_as_the_call_produced_it():
+    assert offset_value("offset:-5") == 5
+    assert offset_value("final_token") is None
+    # `offset:0` would be the row's end under a second name, and `final_token` already names that place.
+    assert offset_value("offset:0") == -1
+    definition = position_definition("offset:-2")
+    assert "2 places back from the last position the row carries" in definition
+    # The definition says which side the row's end is, so a call that appended its own token cannot read the
+    # offset as the text's words counted from its end.
+    assert "not the text read N words before its end" in definition
+    assert "names no position" in definition
+    assert position_definition("bogus") == ('\'bogus\' is not one of the positions the run can name, '
+                                            "and not an offset back from the row's end, so the record has no "
+                                            "definition for it (issue #205)")
+
+
+def test_the_record_writes_the_token_it_read_at_the_offset():
+    tokenizer = WordTokenizer()
+    prompts = ["hello there friend", "hi"]
+    read = collect_position_states(RowNamingModel(layers=1, hidden=2), tokenizer, prompts,
+                                   batch_size=2, device="cpu", positions=("offset:-2",))
+    # The first row carries 3 word tokens plus the token the call appended, so 2 places back from the row's end
+    # is "there"; the second row carries 2 positions, which is not more than the offset, so it names no place.
+    assert read["offset:-2"]["read_at"] == [2]
+    assert read["offset:-2"]["tokens"] == ["there"]
+    assert read["offset:-2"]["shorter_than_the_offset"] == [1]
+    assert read["offsets_read_from"]["offset:-2"] == position_definition("offset:-2")
+
+    record = read_record(read, "offset:-2", len(prompts))
+    assert record["definition"] == position_definition("offset:-2")
+    assert record["items_read"] == 1
+    assert record["tokens"] == {0: "there"}
+    assert record["shorter_than_the_offset"] == [1]
+    # A filter that removed an item shifts the collector's places, so the token is put under the run's identity,
+    # not under the place the collector was handed (issue #143, PR #170 review round 2; issue #205).
+    record = read_record(read, "offset:-2", len(prompts), identity=[5])
+    assert record["indexes"] == [5] and record["tokens"] == {5: "there"}
+
+
+def test_the_named_positions_keep_their_definitions_and_gain_their_tokens():
+    tokenizer = WordTokenizer(append=False)
+    prompts = ["plain item here"]
+    read = collect_position_states(RowNamingModel(layers=1, hidden=2), tokenizer, prompts,
+                                   batch_size=1, device="cpu", positions=("final_token",))
+    record = read_record(read, "final_token", len(prompts))
+    assert record["definition"] == probe_module.POSITION_DEFINITIONS["final_token"]
+    # Without the appended token the row's end is the text's last word, so the record names the word it read.
+    assert read["final_token"]["read_at"] == [3] and record["tokens"] == {0: "here"}
+
+
+def test_the_cli_reads_an_offset_position_and_refuses_the_rest():
+    from ablator.cli import _direction_position
+
+    assert _direction_position("final_token") == "final_token"
+    assert _direction_position("offset:-5") == "offset:-5"
+    for bad in ("offset:0", "offset:-3x", "second_to_last"):
+        with pytest.raises(argparse.ArgumentTypeError) as exc:
+            _direction_position(bad)
+        assert "not an offset back from the row's end" in str(exc.value)
+
+
+def test_the_offset_is_a_candidate_the_search_can_name():
+    """Issue #140 puts layers into the search space; an offset is the same kind of candidate on the position
+    side, so a position string is read as a candidate the search can pass to the collector (issue #205)."""
+    assert offset_value("offset:-5") == 5
+    read = {"offset:-5": {"indexes": [], "read_at": [], "tokens": [], "shorter_than_the_offset": [],
+                          "states": None},
+            "mapping_from": "the token ids and the attention mask the batch call produced"}
+    record = read_record(read, "offset:-5", 0)
+    assert record["definition"] == position_definition("offset:-5")
