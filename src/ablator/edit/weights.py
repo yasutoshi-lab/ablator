@@ -850,29 +850,48 @@ def project_out_rows(W: torch.Tensor, r: torch.Tensor, alpha: float,
 
 def edit_one_tensor(W: torch.Tensor, r: torch.Tensor, alpha: float, gamma: torch.Tensor | None,
                     norm_mode: str) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    """The weight one tensor gets, the base the projection read, the row norms, and the rescale factor.
+    """The weight one tensor gets, the column norms, the base the projection read, and the rescale factor.
 
     The whole-model path and the shard path have to write the same numbers, so the arithmetic lives here once
-    (issue #151). `pre` normalizes the base rows first, `full` rescales the rows back after the projection, and
-    `none` projects as it is. The factor is None when the path did not rescale, so a caller cannot read a missing
-    factor as a factor of one. The base is returned because the energy a row takes is measured on the base the
-    edit actually used.
+    (issue #151). The norms are read per column, the input side: the projection acts on the rows (the residual
+    side), so a per-column scale commutes with it and keeps the projected direction out, where a per-row scale
+    put part of it back (issue #258).
 
-    The projection, the base normalization and the rescale are computed in the precision
-    `projection_compute_dtype` names, and the weight is cast back to its own dtype once at the end (issue #299).
+    `full` rescales each column back to its base norm after the projection, so at alpha 0 the factor is one and
+    the weight is the base. `none` projects as it is. The factor is None when the path did not rescale, so a
+    caller cannot read a missing factor as a factor of one.
+
+    The arithmetic runs in the precision `projection_compute_dtype` names — float32 for a bf16 weight — and the
+    weight is put back into its own dtype once, at the return (issue #299). The base is returned in that
+    precision, so the energy a row takes is measured on the same reading the edit used.
     """
     dtype = projection_compute_dtype(W, gamma)
     W_orig = W.detach()
-    normed = _row_norms(W_orig)
-    W_base = (W_orig.to(dtype) / normed.to(dtype).clamp_min(1e-12).reshape(-1, 1)
-              if norm_mode == "pre" else W_orig.to(dtype))
-    W_new = project_out_rows(W_base, r, alpha, gamma).to(dtype)
-    row_norms = normed
+    W_base = W_orig.to(dtype)
+    W_new = project_out_rows(W_base, r, alpha, gamma)
+    col_norms = _col_norms(W_orig)
     factor = None
     if norm_mode == "full":
-        factor = (normed / _row_norms(W_new).clamp_min(1e-12)).reshape(-1)
-        W_new = W_new * factor.to(dtype).reshape(-1, 1)
-    return W_new.to(W.dtype), W_base, row_norms, factor
+        factor = (col_norms / _col_norms(W_new).clamp_min(1e-12)).reshape(-1)
+        W_new = rescale_columns(W_new, factor)
+    return W_new.to(W.dtype), W_base, col_norms, factor
+
+
+def rescale_columns(W: torch.Tensor, factor: torch.Tensor) -> torch.Tensor:
+    """`W * factor` over the columns, multiplied in float32 one block of columns at a time (PR #326 review round 1).
+
+    A column the projection removed entirely has a guarded factor far above float16's range; cast to the weight's
+    dtype first, it turns infinite and the zero column becomes NaN. Multiplied in at least float32, the zero column
+    stays zero, and only a block is widened at a time.
+    """
+    out = torch.empty_like(W)
+    # At least float32, and the weight's own precision when it is wider.
+    wide = torch.promote_types(W.dtype, torch.float32)
+    factor_wide = factor.to(device=W.device, dtype=wide).reshape(-1)
+    for start in range(0, W.shape[1], GAIN_BLOCK):
+        block = W[:, start:start + GAIN_BLOCK].to(wide) * factor_wide[start:start + GAIN_BLOCK]
+        out[:, start:start + GAIN_BLOCK] = block.to(W.dtype)
+    return out
 
 
 def edited_weight(W: torch.Tensor, r: torch.Tensor, alpha: float,
