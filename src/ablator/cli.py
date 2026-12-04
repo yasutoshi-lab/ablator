@@ -4131,7 +4131,9 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
         # steps after it read its record, so the run stops there (issue #250, PR #317 review round 3).
         unreadable = reproduce_mod.rule_this_code_cannot_read(original, step)
         if unreadable:
-            steps.append({**entry, "status": "stopped", "reason": unreadable})
+            # The step did not run, so the code is the reproduce run's own refusal, which the status below reads
+            # as a stop (PR #317 review round 4).
+            steps.append({**entry, "status": "stopped", "exit_code": 1, "reason": unreadable})
             stopped = step
             break
         for field, item in plan["values"].items():
