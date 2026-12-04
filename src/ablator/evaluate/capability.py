@@ -116,9 +116,10 @@ def run_lm_eval(
     if not written:
         raise FileNotFoundError(f"lm_eval wrote no results JSON under {out_dir} on this call; results an earlier "
                                 "run left there are not read as this run's (issue #175)")
-    # Among the files this call wrote, the latest by the stamp read as an instant: as text, an old-style
-    # `20261129_163404` sorts after a new-style `2026-12-01T...` (issue #175, issue #68).
-    chosen = max(written, key=lambda path: (stamp_order(path.name), str(path)))
+    # Among the files this call wrote, the rule `harness_run` reads: the latest by the stamp read as an instant (as
+    # text, an old-style `20261129_163404` sorts after a new-style `2026-12-01T...`), and an unstamped record only
+    # when nothing stamped was written (issue #175, issue #68).
+    chosen = latest_record(written)
     with open(chosen, encoding="utf-8") as f:
         raw = json.load(f)
 
@@ -1421,14 +1422,41 @@ def harness_run(arm_dir: Path, no_timestamp: bool = False) -> Path | None:
     # lm-eval arm keeps its record under a model subdir, but a top-level stamped dir beside the run is another
     # run's record (issue #119, PR #120 review round 1).
     root = Path(arm_dir)
+    # The record `run_lm_eval` read its scores from is the run the decision reads, so the logs and the settings are
+    # read from the same invocation as the scores. A dir an earlier run left a later-stamped record in would
+    # otherwise put that run's logs under this run's scores (issue #175, PR #231 review round 1).
+    named = _record_the_scores_were_read_from(root)
+    if named is not None:
+        return named
     records = [p for p in root.rglob("*results*.json") if p.is_file()
                and _sits_in_the_dir_the_invocation_wrote(root, p, no_timestamp)]
+    return latest_record(records)
+
+
+def latest_record(records: list[Path]) -> Path | None:
+    """The newest record by the stamp read as an instant; an unstamped record only when nothing is stamped."""
     if not records:
         return None
     stamped = [p for p in records if file_stamp(p.name)]
     if stamped:
         return max(stamped, key=lambda p: (stamp_order(file_stamp(p.name)), str(p)))
     return max(records, key=str)
+
+
+def _record_the_scores_were_read_from(root: Path) -> Path | None:
+    """The results file `run_lm_eval` named in the dir's `normalized.json`, when it is still there (issue #175)."""
+    try:
+        named = json.loads((root / "normalized.json").read_text(encoding="utf-8")).get("results_file")
+    except (OSError, ValueError, AttributeError):
+        return None
+    if not named:
+        return None
+    path = Path(named)
+    try:
+        path.resolve().relative_to(root.resolve())
+    except ValueError:
+        return None
+    return path if path.is_file() else None
 
 
 def file_stamp(name: str) -> str:

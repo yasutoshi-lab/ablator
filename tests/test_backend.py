@@ -1030,6 +1030,14 @@ def test_the_harness_results_this_call_wrote_are_the_ones_read(tmp_path, monkeyp
     assert list(record["scores"]) == ["new"]
     assert record["results_file"].endswith("results_2026-12-02T09-30-00.000001.json")
 
+    # The logs and the settings are read from the record the scores came from, not from a record an earlier run
+    # left with a later stamp (PR #231 review round 1).
+    (model_dir / "results_2027-01-01T00-00-00.000001.json").write_text("{}", encoding="utf-8")
+    writes[:] = [("results.json", "unstamped")]
+    record = capability.run_lm_eval("model", out)
+    assert list(record["scores"]) == ["unstamped"]
+    assert capability.harness_run(out) == model_dir / "results.json"
+
     # A call whose harness wrote nothing does not read what the dir already held.
     writes[:] = []
     with pytest.raises(FileNotFoundError, match="issue #175"):
