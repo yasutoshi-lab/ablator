@@ -67,8 +67,12 @@ def overlap(direction: torch.Tensor, mu_hat: torch.Tensor | None) -> float | Non
 
 
 def vocab_spread(v: torch.Tensor) -> float:
-    """σ over the vocabulary entries of one vector (issue #201)."""
-    v = v.double()
+    """σ over the vocabulary entries of one vector (issue #201).
+
+    The reading is a number the record writes, not a node in a graph: the live run raised the autograd warning
+    because the unembedding carries a grad, so the spread is read on the tensor detached from it.
+    """
+    v = v.double().detach()
     return float(v.std())
 
 
