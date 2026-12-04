@@ -76,8 +76,10 @@ def lora_pair(W: torch.Tensor, segments: list[dict], gamma: torch.Tensor | None,
         rows = rows if rows.dim() == 2 else rows.unsqueeze(0)
         # The rows are read in the precision the merged path computes in, not rounded to the weight's dtype
         # first: the merged path rounds once at the write, so rounding here would hold a pair for an edit the run
-        # did not make (PR #304 review round 2, issue #299).
-        rows = normalize_direction(rows).to(compute)
+        # did not make (PR #304 review round 2, issue #299). The normalization is read there too, because the
+        # basis the run stored was normalized at that precision; normalizing in the row's own dtype would put a
+        # different row in the pair.
+        rows = normalize_direction(rows.to(compute))
         alpha = float(seg["alpha"])
         if alpha == 0.0:
             # The merged path skips a module whose layer alpha is zero, so this pass ran no term on it. The rows

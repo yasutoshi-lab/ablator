@@ -470,7 +470,9 @@ def test_the_rescale_is_reduced_in_float32_as_the_merged_path_reduces_it():
 
     torch.manual_seed(7)
     W = (torch.randn(H, H, dtype=torch.float32) * 1e3).to(torch.float16)
-    r = unit(1).to(torch.float16)
+    # The row is read at the precision the projection runs in, so the pair holds the normalization the run
+    # stored, not the float16 copy of it (issue #299).
+    r = unit(1)
     # The dtype's own reading of the same columns is a different number, so the test names which reduction is
     # read.
     assert not torch.equal(W.norm(dim=0).to(torch.float32), col_norms(W))

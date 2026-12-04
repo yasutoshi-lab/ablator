@@ -139,6 +139,7 @@ def test_the_shard_path_and_the_whole_model_path_write_the_same_numbers():
     assert factor is not None
     assert full_new.dtype == W.dtype
     assert torch.allclose(before, torch.linalg.norm(full_new.to(torch.float32), dim=0), rtol=1e-3)
-    # The direction the edit projected on stays out of the weight, which a per-row rescale put part of back
-    # (issue #258).
-    assert torch.allclose((r @ full_new.to(torch.float32)).abs().max(), torch.tensor(0.0), atol=1e-3)
+    # At the strength that takes a row out entirely, the direction stays out of the weight after the rescale —
+    # a per-row rescale put part of it back (issue #258).
+    full_one, _, _, _ = edit_one_tensor(W, r, 1.0, None, "full")
+    assert torch.allclose((r @ full_one.to(torch.float32)).abs().max(), torch.tensor(0.0), atol=1e-3)
