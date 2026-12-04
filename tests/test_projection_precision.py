@@ -76,6 +76,11 @@ def test_the_projection_runs_in_float32_for_a_bf16_weight():
     # two differ on this stub, so the test names the reading the write holds.
     expected = (W.to(torch.float32) - 0.5 * torch.outer(r, r @ W.to(torch.float32))).to(W.dtype)
     assert torch.equal(out, expected)
+    # The projection the edit computed is kept at the precision it ran in until the write, so a caller that
+    # reads a further step on it — the rescale factor — sees the un-rounded number (issue #299).
+    unrounded = project_out_rows(W, r, 0.5, cast=False)
+    assert unrounded.dtype == torch.float32
+    assert not torch.equal(unrounded, out)
     bf16_arithmetic = W - 0.5 * torch.outer(r.to(W.dtype), r.to(W.dtype) @ W)
     assert not torch.equal(out, bf16_arithmetic)
 

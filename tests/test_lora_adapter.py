@@ -477,7 +477,9 @@ def test_the_rescale_is_reduced_in_float32_as_the_merged_path_reduces_it():
     # read.
     assert not torch.equal(W.norm(dim=0).to(torch.float32), col_norms(W))
     pair = lora_pair(W, [seg(r, 1.0)], None, "full")
-    expected = col_norms(W) / col_norms(project_out_rows(W, r, 1.0)).clamp_min(1e-12)
+    # The factor is read on the projection as the edit computed it, before the storage rounding (issue #299),
+    # so the pair's factor is compared against the un-rounded projection rather than the number the write holds.
+    expected = col_norms(W) / col_norms(project_out_rows(W, r, 1.0, cast=False)).clamp_min(1e-12)
     assert pair["factor_read_at"] == "the column norms reduced in float32, as the merged path reduces them"
     assert pair["factors_per_pass"][0] == [round(float(v), 8) for v in expected]
     assert pair["exact"] is False
