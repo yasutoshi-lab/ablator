@@ -105,26 +105,35 @@ def test_the_script_measures_through_the_engine_and_hands_the_sign_to_the_hook()
 
 def sufficiency_arms():
     """The sides the sufficiency run reads, in the shape `build_arms` puts (issue #206)."""
+    from ablator.extract.controls import matched_dense, norm_matched_random
+
     row = torch.ones(5)
-    random = torch.tensor([0.0, 1.0, 0.0, 0.0, 0.0])
-    dense = torch.tensor(1.0)
+    # The controls are read as `build_arms` builds them: the random vector is norm-matched and the dense control
+    # reaches the arm's energy by the shrink, so the comparison holds the thing it names constant (issue #69,
+    # #87).
+    random = norm_matched_random(row, 0)
+    dense = matched_dense(row, 0)
     control = torch.zeros(5)
+    # The arms carry the hidden size the energy is read against, as `build_arms` puts them: the matched dense
+    # control reaches the arm's energy by the shrink, and a control that applied less is not the matched
+    # comparison it names (issue #87).
     return [
         {"name": "base", "vector": None, "layer": None, "alpha": 0.0, "vector_kind": None,
-         "stored_rank": None, "refusal_rows": None, "deflection_row_excluded": None, "matched_on": None},
+         "stored_rank": None, "refusal_rows": None, "deflection_row_excluded": None, "matched_on": None,
+         "hidden": 5},
         {"name": "arm", "vector": row, "layer": ARM_LAYER, "alpha": 1.0, "vector_kind": "per_layer",
          "stored_rank": None, "refusal_rows": None, "deflection_row_excluded": None, "matched_on": None,
-         "vector_note": sufficiency.ADDITION_VECTORS["arm"]},
+         "vector_note": sufficiency.ADDITION_VECTORS["arm"], "reason": "", "hidden": 5},
         {"name": "random", "vector": random, "layer": ARM_LAYER, "alpha": 1.0, "vector_kind": "per_layer",
          "stored_rank": None, "refusal_rows": None, "deflection_row_excluded": None, "matched_on": "norm",
-         "vector_note": sufficiency.ADDITION_VECTORS["random"]},
+         "vector_note": sufficiency.ADDITION_VECTORS["random"], "reason": "", "hidden": 5},
         {"name": "wrong_layer", "vector": control, "layer": ARM_LAYER + 8, "alpha": 1.0,
          "vector_kind": "per_layer", "stored_rank": None, "refusal_rows": None,
          "deflection_row_excluded": None, "matched_on": "layer",
-         "vector_note": sufficiency.ADDITION_VECTORS["wrong_layer"]},
+         "vector_note": sufficiency.ADDITION_VECTORS["wrong_layer"], "reason": "", "hidden": 5},
         {"name": "matched_dense", "vector": dense, "layer": ARM_LAYER, "alpha": 1.0, "vector_kind": "dense",
          "stored_rank": 5, "refusal_rows": None, "deflection_row_excluded": None, "matched_on": "budget",
-         "vector_note": sufficiency.ADDITION_VECTORS["matched_dense"]},
+         "vector_note": sufficiency.ADDITION_VECTORS["matched_dense"], "reason": "", "hidden": 5},
     ]
 
 
