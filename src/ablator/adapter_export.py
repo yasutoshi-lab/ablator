@@ -33,6 +33,7 @@ from .edit.weights import _layer_index as layer_index
 from .edit.weights import _held_entry as held_entry
 from .edit.weights import _plain_weights_map as plain_weights_map
 from .edit.weights import _col_norms, rescale_columns
+from .edit.weights import fused_entry_edits
 from .edit.weights import edit_bias, edit_tensor, fused_bias, fused_bias_name, normalize_direction, resolve_gammas, safe_gain
 
 # PEFT names an adapter tensor as `<prefix>.lora_<side>.weight`. The prefix is the module the pair edits, so a
@@ -196,7 +197,9 @@ def fused_omitted(model, segments: list[dict], modules: dict, kernel) -> dict[st
     omitted = {}
     for entry in (modules.get("fused") or []):
         name = entry["parameter"]
-        if entry["axis"] is None:
+        # A parameter the edit leaves as stored (no expert axis, or a slice whose output side is not the hidden
+        # size) is not an omission: the adapter that writes nothing there reproduces it (issue #263).
+        if not fused_entry_edits(model, entry):
             continue
         layer = layer_index(name)
         strengths = [float(seg["alpha_mlp"]) * float(kernel[layer]) for seg in segments]

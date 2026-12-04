@@ -272,7 +272,11 @@ class StrengthSearch:
         self.trace = self._new_trace()
         self._snapshot: dict[str, torch.Tensor] | None = None
         self._named = dict(model.named_modules())
-        self._fused_names = {e["parameter"] for e in (self.modules.get("fused") or [])}
+        # Only the fused parameters the edit writes: an entry whose shape named no expert axis is left as stored, so
+        # it is not snapshotted, not materialized, and not counted as an MLP-side removal (issue #263).
+        from .weights import fused_entry_edits
+
+        self._fused_names = {e["parameter"] for e in (self.modules.get("fused") or []) if fused_entry_edits(model, e)}
         # Offloaded editable layers hold their weights as meta parameters (data
         # lives on disk, read per forward). Materialize them once and replace the
         # hook's lazy dataset with a plain dict, so the hook loads the same

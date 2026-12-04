@@ -143,6 +143,31 @@ def fused_slice_output_mismatch(slice_shape, hidden: int, side: str) -> str | No
     return None
 
 
+def hidden_size_from(config) -> int | None:
+    """The hidden size the config or its text block put, or None (issue #263)."""
+    for _, block in config_blocks(config):
+        value = block.get("hidden_size") if isinstance(block, dict) else getattr(block, "hidden_size", None)
+        if value:
+            return int(value)
+    return None
+
+
+def fused_entry_edits(model, entry: dict) -> bool:
+    """Whether the edit writes a fused parameter `find_edit_modules` named (issue #263).
+
+    An entry whose shape named no expert axis is not written, and neither is one whose slice does not carry the
+    hidden size on the side its family names (issue #261). A caller that counts what a trial removed counts only
+    the entries this answers True for.
+    """
+    if entry.get("axis") is None:
+        return False
+    hidden = hidden_size_from(getattr(model, "config", None))
+    if hidden is None:
+        return True
+    shape = [s for i, s in enumerate(model.get_parameter(entry["parameter"]).shape) if i != int(entry["axis"])]
+    return fused_slice_output_mismatch(shape, hidden, entry.get("output_side", "first")) is None
+
+
 def expert_axis(param: torch.Tensor, expert_count: int | None, named_by: str) -> tuple[int | None, dict]:
     """The axis a fused expert parameter's experts sit on, read from the shape the parameter carries (issue #132).
 
@@ -648,7 +673,7 @@ def biases_in_reach(model, modules: dict, attn_strengths: dict | None = None,
             if reached(kind, name) and isinstance(getattr(model.get_submodule(name), "bias", None), torch.Tensor):
                 names.append(f"{name}.bias")
     for entry in modules.get("fused") or []:
-        if (entry.get("axis") is not None and reached("mlp", entry["parameter"])
+        if (fused_entry_edits(model, entry) and reached("mlp", entry["parameter"])
                 and fused_bias(model, entry["parameter"], hold=False) is not None):
             names.append(fused_bias_name(entry["parameter"]))
     return sorted(names)
