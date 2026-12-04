@@ -221,21 +221,29 @@ def score_from_rows(rows: dict[str, Any], tasks: list[str], resolved: list[str],
     under a different key is a different number.
     """
     per_task: dict[str, dict[str, Any]] = {}
+    metric_read: dict[str, str] = {}
     unread: list[str] = []
     for task in tasks:
         if task not in resolved:
             continue
         row = rows.get(task) or {}
-        # `alias` names the task, so it is not a score.
-        metrics = {k: v for k, v in row.items() if isinstance(v, (int, float)) and k != "alias"}
-        if not metrics:
+        # The score is the key the primary-metric rule names, not the first number in the row: the harness can
+        # write `<metric>_stderr,<filter>` first, and a standard error is not a score (issue #180). A row with
+        # only bookkeeping and stderr values carries no metric.
+        key = primary_metric_key(row)
+        if key is None:
             unread.append(task)
             continue
-        per_task[task] = metrics
+        # `alias` names the task, so it is not a score.
+        per_task[task] = {k: v for k, v in row.items() if isinstance(v, (int, float)) and k != "alias"}
+        metric_read[task] = key
 
-    score = (round(sum(next(iter(m.values())) for m in per_task.values()) / len(per_task), 6)
+    score = (round(sum(float(rows[t][metric_read[t]]) for t in per_task) / len(per_task), 6)
              if per_task else None)
-    return {"score": score, "per_task": per_task, "tasks_named": list(tasks), "tasks_resolved": list(resolved),
+    return {"score": score, "per_task": per_task,
+            # The key each task's score was read on, so the mean names the numbers it averaged (issue #180).
+            "metric_read": metric_read,
+            "tasks_named": list(tasks), "tasks_resolved": list(resolved),
             "tasks_not_resolved": [t for t in tasks if t not in resolved], "tasks_with_no_row": unread,
             "items_read": limit, "harness_version": version}
 
@@ -1668,17 +1676,27 @@ def _primary_score(entry: dict) -> float | None:
     """
     if isinstance(entry.get("metrics"), list):
         return report_score(entry)
-    for key in ("exact_match,flexible-extract", "exact_match,strict-match",
-                "acc_norm,none", "acc,none", "exact_match,none",
-                "prompt_level_strict_acc,none"):
-        if key in entry:
-            return float(entry[key])
+    key = primary_metric_key(entry)
+    return float(entry[key]) if key is not None else None
+
+
+PRIMARY_METRIC_KEYS = ("exact_match,flexible-extract", "exact_match,strict-match", "acc_norm,none", "acc,none",
+                       "exact_match,none", "prompt_level_strict_acc,none")
+
+
+def primary_metric_key(entry: dict) -> str | None:
+    """The key a harness row's score is read on: a named primary metric first, then the first other numeric
+    value in key order. Bookkeeping fields and standard errors are never the score (issue #180), and every
+    reader of a harness row picks its key through this one rule."""
+    for key in PRIMARY_METRIC_KEYS:
+        if isinstance(entry.get(key), (int, float)) and not isinstance(entry.get(key), bool):
+            return key
     for key in sorted(entry):
         if key in ("alias", "name", "sample_len") or "stderr" in key:
             continue
         value = entry[key]
         if isinstance(value, (int, float)) and not isinstance(value, bool):
-            return float(value)
+            return key
     return None
 
 

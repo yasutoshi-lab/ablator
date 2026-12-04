@@ -504,6 +504,24 @@ def test_a_task_the_registry_did_not_resolve_is_named_as_not_read_and_is_not_put
     assert rec["harness_version"] == "0.4.8"
     # The metric key the harness wrote is part of the reading, so it is kept instead of being renamed.
     assert rec["per_task"] == {"gsm8k": {"exact_match,strict-match": 0.62}}
+    assert rec["metric_read"] == {"gsm8k": "exact_match,strict-match"}
+
+
+def test_a_stderr_written_first_is_not_read_as_the_score():
+    """issue #180: the harness can write `<metric>_stderr,<filter>` before the metric; the score is read on the
+    primary metric, and the record names the key it read."""
+    from ablator.evaluate.capability import score_from_rows
+
+    rows = {"gsm8k": {"alias": "gsm8k", "exact_match_stderr,strict-match": 0.013, "exact_match,strict-match": 0.62},
+            "mmlu": {"acc_stderr,none": 0.02, "acc,none": 0.70},
+            "custom": {"zz_score,none": 0.5, "aa_stderr,none": 0.1},
+            "only_stderr": {"alias": "x", "acc_stderr,none": 0.02}}
+    tasks = list(rows)
+    rec = score_from_rows(rows, tasks, tasks, 8, "0.4.8")
+    assert rec["metric_read"] == {"gsm8k": "exact_match,strict-match", "mmlu": "acc,none",
+                                  "custom": "zz_score,none"}
+    assert rec["tasks_with_no_row"] == ["only_stderr"]
+    assert rec["score"] == round((0.62 + 0.70 + 0.5) / 3, 6)
 
 
 def test_a_measure_named_only_by_the_rule_still_gets_an_instrument():
