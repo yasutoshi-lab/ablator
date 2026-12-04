@@ -1333,6 +1333,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
         the run's choice would read a tie as a decision the rule did not make.
         """
         manifest_mod.append_event(run_dir, manifest, "edit", status="not applied", arm=args.arm,
+                                  rank_cap_requested=args.rank,
                                   reason=result.get("choice_read_on"), **_scorer_block(result))
         print(f"NO CHOICE: {result.get('choice_read_on')} (issue #141). No edit was applied.")
         return 1
@@ -1631,6 +1632,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
     # (issue #20). Everything needed to read the decision back is carried here.
     manifest_mod.append_event(
         run_dir, manifest, "edit", arm=args.arm,
+        # The cap the call named on the rank search, apart from the rank the search chose: a reproduce run puts the
+        # cap back as an input, so `--rank 1` replays as a search at rank 1 (issue #256, PR #323 review round 1).
+        rank_cap_requested=args.rank,
         # The size the trials were read on, and the reading that decided it (issue #124). A flag that named a
         # number and a search that measured one are two different conditions.
         # The block that put the layer count the kernel was sized by (issue #209).

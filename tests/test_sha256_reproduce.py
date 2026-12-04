@@ -558,3 +558,16 @@ def test_the_reproduce_comparison_does_not_read_a_record_a_later_failed_write_ov
     result = reproduce_mod.artifact_compare({"events": [ok, failed]}, same)
     assert result["compared"] is False and "original" in result["reason"]
     assert reproduce_mod.artifact_compare({"events": [ok]}, same)["matched"] == ["a.safetensors"]
+
+
+def test_the_edit_rank_cap_the_call_named_is_restored_as_an_input():
+    """An edit event that put the cap the call named is replayed under that cap, apart from the rank the search
+    chose; an event that put only the chosen rank still names it as a measurement (issue #256, PR #323 review
+    round 1)."""
+    capped = {"events": [{"event": "edit", "details": {"rank": 1, "rank_cap_requested": 1}}]}
+    plan = reproduce_mod.resolve(capped, "edit", {}, {"rank": None})
+    assert plan["values"]["rank"]["value"] == 1 and plan["values"]["rank"]["named_by"] == "the record"
+    unset = {"events": [{"event": "edit", "details": {"rank": 2, "rank_cap_requested": None}}]}
+    assert reproduce_mod.resolve(unset, "edit", {}, {"rank": None})["values"]["rank"]["value"] is None
+    legacy = {"events": [{"event": "edit", "details": {"rank": 2}}]}
+    assert "rank" in reproduce_mod.resolve(legacy, "edit", {}, {"rank": None})["named_by_the_record_as_a_measurement"]
