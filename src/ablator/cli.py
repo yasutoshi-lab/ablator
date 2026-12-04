@@ -82,6 +82,8 @@ from .extract.probe import (
     DIRECTION_POSITIONS,
     POSITION_DEFINITIONS,
     collect_position_states,
+    offset_value,
+    position_definition,
     read_record,
 )
 from .provenance import (
@@ -116,6 +118,23 @@ from .shard_export import export_by_shard
 
 def _default_device() -> str:
     return "cuda" if torch.cuda.is_available() else "cpu"
+
+
+def _direction_position(value: str) -> str:
+    """A position the collector can name: one of the three, or a count back from the row's end (issue #205).
+
+    `offset:-5` is read on the row the batch call produced, so it is not the text's fifth-from-last word for a
+    call that appended its own token after the text. The number has to name at least one place back, because
+    `offset:0` would be `final_token` under a second name.
+    """
+    if value in DIRECTION_POSITIONS:
+        return value
+    back = offset_value(value)
+    if back is not None and back < 0:
+        return value
+    raise argparse.ArgumentTypeError(
+        f"{value!r} is not one of the positions the collector names ({', '.join(DIRECTION_POSITIONS)}) and not "
+        "an offset back from the row's end like `offset:-5` (issue #205)")
 
 
 def _save_direction(run_dir: Path, direction: torch.Tensor, geometry: dict) -> Path:
@@ -601,7 +620,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
         kept_positions = _occurrence_places(harmful_contrast, labels, kept)
 
     direction_reading = {"position": position,
-                         "definition": POSITION_DEFINITIONS[position],
+                         "definition": position_definition(position),
                          "harmful": read_record(harmful_read, position, len(kept), kept_positions),
                          "harmless": read_record(harmless_read, position, len(harmless_contrast))}
 
@@ -4116,10 +4135,14 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the percentile a symmetric clip reads on each side's own samples (issue #143). A run "
                         "that names nothing clips nothing, and the record says no rule was applied rather than "
                         "a count of 0")
-    p.add_argument("--direction-position", choices=list(DIRECTION_POSITIONS), default="final_token",
+    p.add_argument("--direction-position", type=_direction_position, default="final_token",
                    help="the position the collector reads (issue #143). `final_token` is the last position the "
                         "row carries as the call produced it, so a call that appends its own token after the "
-                        "text puts the position on that token and the record names the item")
+                        "text puts the position on that token and the record names the item. An offset names a "
+                        "place back from that end, like `offset:-5` (issue #205); the source read −5 on Yi 6B "
+                        "and Llama-3 and −2 on Gemma 2B, so the offset is a position the run can name rather "
+                        "than one the three definitions force. The record writes the token it read at each "
+                        "item, and a row shorter than the offset names no position")
     p.add_argument("--split-half-seeds", type=int, nargs="+", default=[0, 1, 2],
                    help="the half-pairs the stability rule reads on (issue #143). A repeated seed is the same "
                         "half-pair counted twice, and a half too thin for the rule carries no decision")
