@@ -304,7 +304,7 @@ def large_audit(run_dir: Path, manifest: dict, arm: str | None = None,
             "measured_on": measured, "tier_asks_for": LARGE_MIN,
             "shortfall_on_the_measured_count": (None if measured is None or measured >= LARGE_MIN
                                                  else LARGE_MIN - measured),
-            "guarantees": {"count": "the tier the run named, read as the count the cross-check certifies",
+            "guarantees": {"count": "certifies the count the cross-check was measured on as the tier the run named",
                            "agreement": (f"the floor this call named ({agreement_floor})"
                                          if agreement_floor is not None
                                          else "nothing: the agreement value is cited, not judged"),
@@ -445,7 +445,7 @@ def hub_publish(repo: str, files: list[Path], *, public: bool, api: Any | None =
 
 def upload(run_dir: Path, repo: str, *, public: bool, manifest: dict,
            hub: Callable[..., dict], existing: list[str] | None = None,
-           arm: str | None = None) -> dict[str, Any]:
+           arm: str | None = None, agreement_floor: float | None = None) -> dict[str, Any]:
     """Write the card, hand the files to the hub, and record what this call put where (issue #148).
 
     A repo whose content the listing read is refused before anything is written. A repo the run could not list
@@ -460,7 +460,7 @@ def upload(run_dir: Path, repo: str, *, public: bool, manifest: dict,
         # the reason, instead of a FileNotFoundError traceback after it (issue #193).
         return {"refused": True, "reason": f"the run has no artifacts dir at {run_dir / 'artifacts'}, so there is "
                                            "nothing to publish"}
-    card, license = build_card(run_dir, manifest, arm)
+    card, license = build_card(run_dir, manifest, arm, agreement_floor)
     out = run_dir / CARD_NAME
     out.write_text(card, encoding="utf-8")
     files = sorted(p for p in (run_dir / "artifacts").iterdir() if p.is_file())

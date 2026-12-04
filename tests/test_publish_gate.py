@@ -334,10 +334,14 @@ def test_the_section_the_audit_reads_is_attributed_to_the_arm_the_gate_was_asked
     assert "named 'control' while the gate was asked for 'edited'" in gate["arm_check"]["read_as"]
 
     # A section no event wrote cannot be attributed, so the gate names the check as one it could not read.
+    # An event that named the sections it computed, and named this one as not among them, cannot be read as the
+    # producer of a file the run left from an earlier call (issue #119).
     gate = publish.large_audit(tmp_path, manifest({"arm": "control"}, [{"event": "eval", "status": "ok",
-                                                                       "time": "t1",
-                                                                       "details": {"suite": "large",
-                                                                                 "arm": "control"}}]))
+                                                                        "time": "t1",
+                                                                        "details": {"suite": "large",
+                                                                                  "arm": "control",
+                                                                                  "sections": ["refusal"]}}]),
+                               arm="control")
     assert gate["arm_check"]["matched"] is False
     assert "no eval event wrote this section" in gate["arm_check"]["read_as"]
 
