@@ -107,6 +107,42 @@ def reaches(kind: str, scope: str) -> bool:
     return kind == "dense"
 
 
+# Families whose fused down_proj holds each expert as `(intermediate, hidden)` and computes `x @ W`, so the output
+# side of a slice is its last axis. Every other fused family holds `(hidden, intermediate)` the way `F.linear`
+# reads it. The shape cannot decide this alone: GPT-OSS puts hidden = intermediate = 2880 (issue #261).
+FUSED_OUTPUT_LAST_FAMILIES = ("gpt_oss", "openai_privacy_filter", "llama4", "llama4_text", "aria", "aria_text")
+
+
+def model_types_of(config) -> list[str]:
+    """The model types the config and its text block put, in the order `config_blocks` reads them."""
+    out = []
+    for _, block in config_blocks(config):
+        value = block.get("model_type") if isinstance(block, dict) else getattr(block, "model_type", None)
+        if value:
+            out.append(str(value).lower())
+    return out
+
+
+def fused_output_side(model_types) -> tuple[str, str]:
+    """Which axis of a fused expert slice is the output (hidden) side, and what named it (issue #261)."""
+    types = [str(t).lower() for t in (model_types or []) if t]
+    for family in types:
+        if family in FUSED_OUTPUT_LAST_FAMILIES:
+            return "last", (f"the model type {family!r}, a family that stores each expert as (intermediate, "
+                            "hidden) and computes x @ W")
+    return "first", ("the model types " + (", ".join(repr(t) for t in types) or "(none put)")
+                     + ", none of them a family that computes x @ W, so the slice is read as F.linear reads it")
+
+
+def fused_slice_output_mismatch(slice_shape, hidden: int, side: str) -> str | None:
+    """Why a fused slice cannot be read as one expert's down_proj on the side named, or None (issue #261)."""
+    out_dim = int(slice_shape[-1] if side == "last" else slice_shape[0])
+    if out_dim != int(hidden):
+        return (f"the slice's {side} axis, read as its output side, holds {out_dim}, not the hidden size "
+                f"{int(hidden)} the direction carries, so the slice is not edited")
+    return None
+
+
 def expert_axis(param: torch.Tensor, expert_count: int | None, named_by: str) -> tuple[int | None, dict]:
     """The axis a fused expert parameter's experts sit on, read from the shape the parameter carries (issue #132).
 
@@ -157,7 +193,9 @@ def expert_count_from(config) -> tuple[int | None, str | None]:
     config that put no count is named as nothing put, not as a count of zero.
     """
     for where, block in config_blocks(config):
-        for key in ("num_experts", "n_experts"):
+        # GPT-OSS and Mixtral put the count as `num_local_experts` in config.json; the config object maps
+        # `num_experts` onto it, so a reading of the file and a reading of the object name the same count (issue #261).
+        for key in ("num_experts", "n_experts", "num_local_experts"):
             value = block.get(key) if isinstance(block, dict) else getattr(block, key, None)
             if value:
                 return int(value), f"the key {key} on {where}"
@@ -286,7 +324,9 @@ def find_edit_modules(model, moe_experts: str = "shared") -> dict[str, Any]:
                                  "reason": f"the scope {moe_experts!r} does not reach a {kind} fused parameter"})
                 continue
             axis, note = expert_axis(param, count, named_by)
-            fused.append({"parameter": name, "axis": axis, "expert_count": count, "named": note})
+            side, side_named_by = fused_output_side(model_types_of(config))
+            fused.append({"parameter": name, "axis": axis, "expert_count": count, "named": note,
+                          "output_side": side, "output_side_named_by": side_named_by})
         fused_note = ("the model carries named_parameters and the scope reached no fused parameter"
                       if not fused else "the parameters named above")
     return {"attn": attn, "mlp": mlp, "fused": fused, "moe_experts": moe_experts,
@@ -798,6 +838,15 @@ def apply_edit(
             fused_read[name] = {"applied": False, "axis": axis, "experts": int(param.shape[axis]),
                                 "reason": "the alphas do not reach the layer the parameter sits on"}
             continue
+        # The output side of each slice is named by the family, not by the shape: a family that computes `x @ W`
+        # holds the hidden side last, and projecting the first axis there edits the input side (issue #261).
+        side = entry.get("output_side", "first")
+        slice_shape = [s for i, s in enumerate(param.shape) if i != axis]
+        mismatch = fused_slice_output_mismatch(slice_shape, rows.shape[-1], side)
+        if mismatch is not None:
+            fused_read[name] = {"applied": False, "axis": axis, "experts": int(param.shape[axis]),
+                                "output_side": side, "reason": mismatch}
+            continue
         gain = (gammas.get("mlp", {}) or {}).get(layer)
         # The edit reads the gain at its own precision; the measured projection below reads it in the weight's
         # dtype, as before (PR #304 review round 1).
@@ -812,11 +861,14 @@ def apply_edit(
         fro_before = float(moved.detach().norm().item())
         with torch.no_grad():
             for i in range(moved.shape[0]):
+                # A slice stored output-last is read transposed, so the rows are its output side (issue #261).
                 W_orig = moved[i].detach().clone()
+                if side == "last":
+                    W_orig = W_orig.T.contiguous()
                 # The same arithmetic the module path and the shard path run on one tensor, so a fused slice is
                 # not edited by a different reading than the dense path (issue #151, #132).
                 W_new, W_base, _, factor = edit_one_tensor(W_orig, r_one, alpha, gain, norm_mode)
-                moved[i].copy_(W_new.to(param.dtype))
+                moved[i].copy_((W_new.T if side == "last" else W_new).to(param.dtype))
                 # A row's contribution is read as the product of two squared vector norms, the same way the
                 # module path reads it. `left_j` and `proj[j]` here are rows of the matrix, not scalars: the
                 # slice is a matrix, so squaring the elementwise product would sum a different object and
@@ -836,6 +888,7 @@ def apply_edit(
             stats["by_row"]["mlp"][j] += energy[j]
         fused_read[name] = {
             "applied": True, "axis": axis, "experts": int(moved.shape[0]),
+            "output_side": side, "output_side_named_by": entry.get("output_side_named_by"),
             "alpha": float(alpha), "gamma_corrected": gain is not None,
             "fro_before": round(fro_before, 6), "fro_after": round(float(param.norm().item()), 6),
             "removed_energy_by_row": [round(v, 6) for v in energy],
