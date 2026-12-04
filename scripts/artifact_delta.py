@@ -144,10 +144,11 @@ class Checkpoint:
                     return None
                 start = self.gguf["data_start"] + info["offset"]
                 block = self.data[start:start + size]
-                tensor = torch.from_numpy(delta.dequantize(block, info["type"], info["dims"])).reshape(
+                tensor = torch.from_numpy(delta.dequantize(block, info["type"], info["dims"])).double().reshape(
                     delta.hf_shape(info["dims"]))
-                # A control goes through the same conversion as the level, so it is taken back the same way, and a
-                # tensor the run cannot take back is not read against the base (issue #277).
+                # A control goes through the same conversion as the level, so it is taken back the same way, at the
+                # same float64 the level is, and a tensor the run cannot take back is not read against the base
+                # (issue #277, PR #344 review round 3).
                 return delta.undo_conversion(tensor, info["name"], self.gguf["metadata"])[0]
             return None
         if self.map is not None:

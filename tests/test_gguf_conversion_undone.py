@@ -146,3 +146,27 @@ def test_a_prefixed_safetensors_control_is_read_beside_the_level(tmp_path):
     row = build_record(args)["rows"][0]
     assert row["rms"] == 0.0 and row["base_key"] == key
     assert row["control"]["kind"] == "control" and row["control"]["rms"] == 0.5
+
+
+def test_a_gguf_control_is_taken_back_at_the_levels_precision(tmp_path):
+    """The level is widened to float64 before 1 is taken out of a Gemma norm, so the control is too: two identical
+    stored tensors read the same delta against the same base (PR #344 review round 3)."""
+    import argparse
+
+    # Taking 1 out of 1e8 in float32 leaves 1e8, since float32 spaces its values 8 apart there; float64 leaves
+    # 99999999.
+    stored = np.array([1e8, 0.0, 0.0, 0.0], dtype=np.float32)
+    key = "model.layers.0.input_layernorm.weight"
+    base_dir = tmp_path / "base"
+    base_dir.mkdir()
+    save_file({key: torch.zeros(HIDDEN, dtype=torch.float32)}, base_dir / "model.safetensors")
+    basis = tmp_path / "basis.safetensors"
+    save_file({"direction": BASIS}, basis)
+    level = write_gguf(tmp_path / "level.gguf", [("blk.0.attn_norm.weight", stored)],
+                       {"general.architecture": "gemma2"})
+    control = write_gguf(tmp_path / "control.gguf", [("blk.0.attn_norm.weight", stored)],
+                         {"general.architecture": "gemma2"})
+    args = argparse.Namespace(model="m", base=str(base_dir), basis=str(basis), artifact=None, gguf=[str(level)],
+                              control=[f"F32={control}"], top_k=2)
+    row = build_record(args)["rows"][0]
+    assert row["rms"] == row["control"]["rms"]
