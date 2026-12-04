@@ -116,7 +116,9 @@ def first_token_kl_with_hook(
     for start in range(0, len(prompt_set.prompts), batch_size):
         batch = prompt_set.prompts[start : start + batch_size]
         inputs = _build_inputs(tokenizer, batch, device)
-        base_logits_all.append(_last_position_logits(model, inputs))
+        # The base row is brought to the device the hooked row is brought to: a model split over cards puts its
+        # logits on the last card, and the KL reads both rows on one device (issue #272).
+        base_logits_all.append(_last_position_logits(model, inputs, device))
 
     # Hooked pass.
     from ..hooks import AblationHook
