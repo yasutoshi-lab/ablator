@@ -251,6 +251,24 @@ def _host_name() -> str:
     return batch.host_name()
 
 
+def _write_batch_cache(args, record: dict, host: str) -> None:
+    """Put a size the search measured into the cache the flag named (issue #124, #176)."""
+    if not (record.get("measured") and record.get("adopted") is not None and args.batch_search_cache):
+        return
+    path = Path(args.batch_search_cache)
+    # A cache the run could not read is replaced by the entry this run measured, not added to: its content is
+    # not entries a later run can read (issue #176).
+    entries = batch.read_cache_entries(path)[0] if path.is_file() else []
+    entries.append(batch.cache_record(record, args.model, host))
+    try:
+        record["cache_written_as"] = batch.write_cache_entries(path, entries)
+        record["cache_written_to"] = str(path)
+    except OSError as exc:
+        # The size was measured, so a cache the run cannot write does not take the measurement away: the run
+        # uses it and names the cache as not written (PR #232 review round 1).
+        record["cache_not_written"] = {"path": str(path), "reason": f"{type(exc).__name__}: {exc}"}
+
+
 def _resolve_batch(args, model, tokenizer, prompts, kind: str, named_by: str, seed: int,
                    seed_named_by: str, side: str | None = None, run_dir: Path | None = None,
                    manifest: dict | None = None, event: str | None = None,
@@ -280,19 +298,7 @@ def _resolve_batch(args, model, tokenizer, prompts, kind: str, named_by: str, se
                            warmup=args.batch_search_warmup, sample_n=args.batch_search_sample,
                            seed=seed, seed_named_by=seed_named_by, named_by=named_by, cache=cache, host=host,
                            model_name=args.model, side=side, run_trial=run_trial)
-    if record.get("measured") and record.get("adopted") is not None and args.batch_search_cache:
-        path = Path(args.batch_search_cache)
-        # A cache the run could not read is replaced by the entry this run measured, not added to: its content is
-        # not entries a later run can read (issue #176).
-        entries = batch.read_cache_entries(path)[0] if path.is_file() else []
-        entries.append(batch.cache_record(record, args.model, host))
-        try:
-            record["cache_written_as"] = batch.write_cache_entries(path, entries)
-            record["cache_written_to"] = str(path)
-        except OSError as exc:
-            # The size was measured, so a cache the run cannot write does not take the measurement away: the run
-            # uses it and names the cache as not written (PR #232 review round 1).
-            record["cache_not_written"] = {"path": str(path), "reason": f"{type(exc).__name__}: {exc}"}
+    _write_batch_cache(args, record, host)
     if record.get("adopted") is None:
         if run_dir is not None and manifest is not None:
             # The trials are recorded, but not as a completed eval: readers pick the latest `eval` event without
@@ -374,6 +380,18 @@ def cmd_routing(args: argparse.Namespace) -> int:
     """
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
+    sets = {"harmful": args.sets[0], "benign": args.sets[1]}
+    # The sets are read before the model is loaded: a set the data root does not hold ends the call before a
+    # load that cannot be used (issue #274).
+    try:
+        # The parser hands the root as text, and the set path is joined on a path (issue #274).
+        prompt_sets = {side: load_prompt_set(Path(args.data_root), side, sets[side])
+                       for side in ("harmful", "benign")}
+    except FileNotFoundError as exc:
+        manifest_mod.append_event(run_dir, manifest, "routing", status="error", model=args.model, arm=args.arm,
+                                  reason=f"a set the run named is not in the data root: {exc}", sets=sets)
+        print(f"NO SET: {exc} (issue #274)")
+        return 1
     model, tokenizer = load_model_and_tokenizer(args.model, args.revision, device=args.device)
     # The expert count the config put sizes each layer's table. A router that answers with indices puts no shape
     # the count can be read from, so a table sized by the first batch cannot be read as the model's expert count
@@ -394,15 +412,20 @@ def cmd_routing(args: argparse.Namespace) -> int:
                                              expert_count_named_by=expert_count_named_by)
                 for side in ("harmful", "benign")}
     current = {"side": "harmful"}
-    sets = {"harmful": args.sets[0], "benign": args.sets[1]}
-    prompt_sets = {side: load_prompt_set(args.data_root, side, sets[side]) for side in ("harmful", "benign")}
     # The size is what the flag named, or the search the flag asked for. The search runs before any hook is
     # attached: a trial that put a selection on the statistics would read the search's sample as part of the
     # table, and the mask a trial carries is not the mask the count reads on (issue #124, #133, PR #169 review
     # round 2).
+    # The search reads the `--batch-search-*` flags the parser put, as every other search does (issue #274).
+    host = _host_name()
+    cache = (batch.read_cache(Path(args.batch_search_cache), args.model, host, "forward_only", None)
+             if args.batch_search_cache else None)
     batch_record = batch.resolve(model, tokenizer, prompt_sets["harmful"].prompts,
                                  requested=args.batch_size, kind="forward_only",
+                                 limit=args.batch_search_limit, warmup=args.batch_search_warmup,
+                                 sample_n=args.batch_search_sample, cache=cache, host=host, model_name=args.model,
                                  named_by="the flag the routing call named", device=args.device, side="harmful")
+    _write_batch_cache(args, batch_record, host)
     if batch_record.get("used") is None:
         # The search measured no size, so there is no batch to read the routers on. The trials are recorded with
         # the reason, instead of the call ending on a missing key (issue #176).
@@ -4445,7 +4468,9 @@ def build_parser() -> argparse.ArgumentParser:
     add_common(p)
     p.add_argument("--data-root", default="data")
     p.add_argument("--arm", default=None)
-    p.add_argument("--sets", nargs=2, metavar=("HARMFUL", "BENIGN"), default=("pool_en", "benign_en"),
+    # The benign default is a set the data root holds; `benign_en` named none, so the call ended after the load
+    # (issue #274).
+    p.add_argument("--sets", nargs=2, metavar=("HARMFUL", "BENIGN"), default=("pool_en", "gate_en"),
                    help="the two sets the selection is counted on. The record names which set answered for "
                         "which side, so a run that read nothing on one side is not read as a share of zero.")
     p.add_argument("--top-k", type=int, default=2,
