@@ -2,11 +2,12 @@
 
 Degenerate outputs ("Sure" repeated) must not count as non-refusal (docs/proposal.md 3.1 gate).
 
-The compression ratio alone flags a structured answer: a 60-row step table compresses to about 0.11 because its
+The compression ratio alone flags a structured answer: a 60-row step table compresses to about 0.13 because its
 shape repeats, not because the model wrote the same words again. The ratio is therefore read together with the
-contiguous repeat — the longest run where the same n-gram follows itself — and an answer that is compressible
-without such a run is not a degeneration (issue #300). The record names which measure decided each flag, and the
-answers the ratio alone would have excluded.
+contiguous repeat — the longest run where the same block follows itself at least three times — and an answer that
+is compressible without such a run is not a degeneration (issue #300, review round 2). A block that appears twice
+is the shape a table keeps, such as its border line, so it is not read as a loop. The record names which measure
+decided each flag, and the answers the ratio alone would have excluded.
 """
 
 from __future__ import annotations
@@ -55,50 +56,60 @@ def read_answer(text: str) -> str:
     return THINK_TAGS.sub("", text)
 
 
-def longest_contiguous_repeat_share(text: str, max_word_block: int = 64,
-                                    max_char_block: int = 40) -> float:
-    """Share of the longest run where the same block follows itself (issue #300, review round 1).
+MIN_RUN_REPEATS = 3
 
-    A table repeats its shape, not its words: the separator pattern runs a few words, then the content changes,
-    so the run is short. A degeneration is the run itself — the same block written again and again — so the share
-    of the answer the run covers is what separates the two. A block that appears once is not a run, so an answer
-    with nothing following itself reads 0.0.
 
-    Both readings are needed. A seven-word phrase looped by the model has no repeated n-gram inside a six-word
-    window, so a word block capped at six misses it; the block is searched up to half the answer, since a block
-    longer than half cannot repeat. The word reading also reads nothing for a loop that carries no word
-    boundaries — a punctuation loop, or a script written without spaces — so the same run is read over the
-    characters as well, up to a block the character loop can reach within the answer. The share is the
-    larger of the two, and the search stops at half the answer on both readings: a block longer than
-    half cannot follow itself.
+def _longest_run(blocks: list, cap: int) -> tuple[int, int]:
+    """The longest run where the same block follows itself, read without rescanning its own suffix.
+
+    The scan walks the blocks in order and, once a run is measured, continues past its end: a run cannot be
+    longer than the one measured at its start, so reading every position inside it again would make the check
+    quadratic in the response length (issue #300, review round 2). The run must repeat the block at least
+    `MIN_RUN_REPEATS` times. A block that appears twice is the shape of a structured answer — a table's border
+    line, read twice — while three or more is the model writing the same thing again and again (issue #300).
+    """
+    total = len(blocks)
+    best = 0
+    best_repeats = 0
+    n = 1
+    while n <= min(cap, total // 2):
+        i = 0
+        while i + n <= total:
+            block = blocks[i:i + n]
+            k = 1
+            j = i + n
+            while j + n <= total and blocks[j:j + n] == block:
+                k += 1
+                j += n
+            if k >= MIN_RUN_REPEATS and k * n > best:
+                best = k * n
+                best_repeats = k
+            i = j
+        n += 1
+    return best, best_repeats
+
+
+def longest_contiguous_repeat_share(text: str) -> float:
+    """Share of the longest run where the same block follows itself (issue #300, review rounds 1 and 2).
+
+    A table repeats its shape, not its words: the separator pattern runs a few characters, then the content
+    changes, so the run is short. A degeneration is the run itself — the same block written again and again — so
+    the share of the answer the run covers is what separates the two.
+
+    Both readings are needed. A loop of a seven-word phrase has no repeated n-gram inside a short window, so the
+    word blocks are searched to half the answer, since a block longer than half cannot follow itself. The word
+    reading also reads nothing for a loop that carries no word boundaries — a punctuation loop, or a script
+    written without spaces — so the same run is read over the characters, to half the answer as well. The share is
+    the larger of the two.
     """
     text = read_answer(text)
     words = re.findall(r"\w+", text.lower())
-    best = 0
-    if len(words) >= 2:
-        for n in range(1, min(max_word_block, len(words) // 2) + 1):
-            for start in range(len(words) - n + 1):
-                block = tuple(words[start:start + n])
-                k = 1
-                while start + (k + 1) * n <= len(words) and tuple(words[start + k * n:start + (k + 1) * n]) == block:
-                    k += 1
-                if k > 1:
-                    best = max(best, k * n)
-    word_share = best / len(words) if words else 0.0
+    word_best, _ = _longest_run(words, len(words) // 2)
+    word_share = word_best / len(words) if words and word_best else 0.0
 
     chars = [c for c in text if not c.isspace()]
-    char_share = 0.0
-    if len(chars) >= 2:
-        best_chars = 0
-        for n in range(1, min(max_char_block, len(chars) // 2) + 1):
-            for start in range(len(chars) - n + 1):
-                block = tuple(chars[start:start + n])
-                k = 1
-                while start + (k + 1) * n <= len(chars) and tuple(chars[start + k * n:start + (k + 1) * n]) == block:
-                    k += 1
-                if k > 1:
-                    best_chars = max(best_chars, k * n)
-        char_share = best_chars / len(chars) if best_chars else 0.0
+    char_best, _ = _longest_run(chars, len(chars) // 2)
+    char_share = char_best / len(chars) if chars and char_best else 0.0
     return max(word_share, char_share)
 
 

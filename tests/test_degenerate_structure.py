@@ -74,6 +74,42 @@ def test_a_run_is_read_past_a_word_window_and_past_word_boundaries():
     assert longest_contiguous_repeat_share(TABLE) < 0.30
 
 
+def test_a_block_written_twice_is_the_shape_of_the_answer_not_a_loop():
+    """A fenced table draws its border line twice. That is the shape the answer keeps, not the same thing written
+    again and again, so the character run counts only a block repeated at least three times — otherwise a long
+    border alone makes a structured answer degenerate (issue #300, review round 2)."""
+    border = ("| " + "-" * 80 + " |\n"
+              + "\n".join(f"| cell {i} | content {i * 3} |" for i in range(40))
+              + "\n| " + "-" * 80 + " |")
+    assert compression_ratio(border) < 0.30
+    # Two occurrences of the 80-character block: the table's shape, not a run.
+    assert longest_contiguous_repeat_share(border) < 0.30
+    assert not degenerate.is_degenerate(border)
+    assert decided_by(border) is None
+
+    # The same block written three times is a run, and the answer is the loop.
+    three = "-" * 80 + " content " + "-" * 80 + " content " + "-" * 80
+    assert longest_contiguous_repeat_share(three) > 0.30
+    assert degenerate.is_degenerate(three)
+    assert decided_by(three) == "the compression ratio read with the contiguous repeat"
+
+
+def test_the_character_reading_reaches_a_block_longer_than_a_fixed_window():
+    """A script written without spaces puts the whole loop in one word, so the character run is the only path. A
+    block longer than a fixed window — 45 characters repeated ten times — has to be reached, and the scan must
+    not read every position inside a run again (issue #300, review round 2)."""
+    long_block = "一二三四五六七八九十甲乙丙丁戊己庚辛壬癸" * 10
+    assert compression_ratio(long_block) < 0.30
+    assert top_trigram_share(long_block) == 0.0
+    assert longest_contiguous_repeat_share(long_block) == 1.0
+    assert degenerate.is_degenerate(long_block)
+
+    # A run of one character at the length a batch carries: the scan reads each position once per block size.
+    loop = "!" * 3000
+    assert longest_contiguous_repeat_share(loop) == 1.0
+    assert degenerate.is_degenerate(loop)
+
+
 def test_the_record_names_which_measure_decided_each_flag():
     stats = degenerate.degenerate_stats([TABLE, RUN, SURE6, PLAIN])
     assert stats["count"] == 2 and stats["rate"] == 0.5
