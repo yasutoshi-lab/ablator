@@ -474,21 +474,24 @@ def save_artifact(counters_by_side: dict[str, RouterCounters], scale: dict, out:
 
 def attach_router_counters(model, counters_by_side: dict[str, RouterCounters],
                            current: dict[str, str]) -> tuple[list, list[dict]]:
-    """The hook on the modules the name says are routers, and the names the path looked at (issue #133, #135).
+    """The hook on the modules the name says are routers, and the names the path looked at (issue #133, #135, #208).
 
     A gate is read as a router only when the name puts it on the router side; a module that outputs logits and is
-    named `shared_expert_gate` scales an expert, it does not choose one. The names the hook did not attach to are
-    named apart so a caller cannot read a skipped module as a module that selected nothing.
+    named `shared_expert_gate` scales an expert, it does not choose one. The hook reads the names that put the
+    chooser on the router side — `gate` as issue #135 read it, and `router` as Gemma4 puts its chooser — and the
+    record names which word read the module, so the two namings are not read as one rule. The names the hook did
+    not attach to are named apart so a caller cannot read a skipped module as a module that selected nothing.
     """
-    from ..edit.weights import _layer_index, classify_expert, is_gate
+    from ..edit.weights import _layer_index, classify_expert, router_side_word
 
     handles, named = [], []
     for name, module in model.named_modules():
-        if not is_gate(name):
+        word = router_side_word(name)
+        if word is None:
             continue
         if classify_expert(name) == "shared":
-            named.append({"module": name, "read_as": "the name puts this gate on the shared side, so it scales an "
-                                                    "expert instead of choosing one. The hook did not count it"})
+            named.append({"module": name, "read_as": f"the name puts this {word} on the shared side, so it scales "
+                                                    "an expert instead of choosing one. The hook did not count it"})
             continue
         layer = _layer_index(name)
 
@@ -499,8 +502,27 @@ def attach_router_counters(model, counters_by_side: dict[str, RouterCounters],
             counters.record(layer, output, counters.pending_mask)
 
         handles.append(module.register_forward_hook(hook))
-        named.append({"module": name, "layer": layer, "read_as": "the hook counted the selection this module put"})
+        named.append({"module": name, "layer": layer, "attached_by": word,
+                      "read_as": f"the hook counted the selection this module put, named on the router side by the "
+                                 f"word `{word}`"})
     return handles, named
+
+
+def no_router_reason(config) -> str:
+    """The error names apart the side the hook read no name on, and the side the model names no router (issue #208).
+
+    A config that put an expert count names a model that chooses experts: when the hook attached nothing, the run
+    read no module by the names it knows, and that is not the same as a model with no routers. A config that put
+    no count names nothing as a router, so the run can only say that no name put a router on the side the hook
+    reads.
+    """
+    from ..edit.weights import expert_count_from
+
+    count = expert_count_from(config)
+    if count is not None:
+        return (f"the hook read no module by the names it knows for routers (`gate` or `router`), but the config "
+                f"put {count} experts, so the model names routers the hook did not look at")
+    return "the model names no router the hook can count on, so no selection was read"
 
 
 def scoring_function_from(config) -> tuple[str | None, str | None]:

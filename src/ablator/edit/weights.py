@@ -60,6 +60,27 @@ def is_gate(name: str) -> bool:
     return any(part == "gate" or part.endswith("_gate") for part in name.split("."))
 
 
+# The words that put a module on the router side for the hook (issue #208). `gate` names the module the families
+# put as the chooser as of issue #135; `router` names it the other way, as Gemma4 puts
+# `model.language_model.layers.N.router`. The record names which word read the module, so a run that read one
+# naming is not read as a run that covered both.
+ROUTER_SIDE_WORDS = ("gate", "router")
+
+
+def router_side_word(name: str) -> str | None:
+    """The word that puts a module on the router side, or nothing when the name puts it nowhere (issue #208).
+
+    `is_gate` names the gate the edit writes no weight on, which is the naming the edit path uses. The hook counts
+    the selection, so it reads the names the families put the chooser on. A name that puts the module nowhere
+    answers None, which is not the module the hook skipped because its output was not a selection.
+    """
+    parts = name.split(".")
+    for word in ROUTER_SIDE_WORDS:
+        if any(part == word or part.endswith(f"_{word}") for part in parts):
+            return word
+    return None
+
+
 def reaches(kind: str, scope: str) -> bool:
     """Whether the edit reaches a module of that kind under the scope the run named (issue #132).
 
