@@ -28,6 +28,7 @@ from .edit.weights import (
     ATTENTION_SUFFIXES,
     MLP_SUFFIXES,
     POSTNORM_ARCHS,
+    TEXT_DECODER_PATHS,
     norm_gain,
     _layer_index,
     classify_expert,
@@ -90,6 +91,31 @@ def kind_of(tensor_name: str, moe_experts: str = "shared") -> str | None:
     return None
 
 
+def decoder_prefix(names) -> str | None:
+    """The name the text decoder's layers sit under in the checkpoint, read from the names it holds (issue #260).
+
+    The paths are the ones the whole-model path reads (`edit.weights.TEXT_DECODER_PATHS`), in the same order, so
+    a vision tower's `encoder.layers.N` or a `visual.blocks.N` is not read as a decoder layer. None when no path
+    holds a numbered layer.
+    """
+    names = list(names)
+    for path in TEXT_DECODER_PATHS:
+        head = f"{path}."
+        for name in names:
+            if name.startswith(head) and name[len(head):].split(".", 1)[0].isdigit():
+                return path
+    return None
+
+
+def decoder_layer_of(tensor_name: str, prefix: str) -> int | None:
+    """The decoder layer a tensor belongs to, or None when it does not sit under the decoder's layers."""
+    head = f"{prefix}."
+    if not tensor_name.startswith(head):
+        return None
+    number = tensor_name[len(head):].split(".", 1)[0]
+    return int(number) if number.isdigit() else None
+
+
 def gain_name(tensor_name: str, names: set[str], kind: str) -> str | None:
     """The gain vector the update passes through, read from the names the checkpoint holds (issue #151).
 
@@ -126,13 +152,20 @@ def is_floating_dtype(name: str) -> bool:
 def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                     attn_alphas: dict[int, float], mlp_alphas: dict[int, float],
                     norm_mode: str, model_type: str, moe_experts: str = "shared",
-                    expert_count: int | None = None, expert_count_named_by: str | None = None) -> dict[str, Any]:
+                    expert_count: int | None = None, expert_count_named_by: str | None = None,
+                    layer_count: int | None = None) -> dict[str, Any]:
     """Write the edited weights one shard at a time and name what the run read from where (issue #151).
 
     A shard is read, edited and released one at a time. Only the gain vectors a later shard needs stay held,
     because keeping every loaded shard would leave nearly the whole model resident and defeat the path. A shard
     that holds no tensor the edit lands on is copied, and its content is named as a copy the run made, not as a
     content it read.
+
+    Only the text decoder's layers are edited, the ones the whole-model path loads and edits: a vision tower's
+    projections, and a layer past `layer_count` (a multi-token-prediction layer the loader does not read) are not
+    edited (issue #260). They take the dtype every tensor of the shard they sit in takes: a shard the run reads is
+    written with its floating tensors in BF16, the dtype the whole-model path loads and writes, and a shard it
+    copies keeps the source's (issue #182, PR #328 review round 1).
     """
     artifact, out = Path(artifact), Path(out)
     mapping, index_name, pickle_shards = shard_map(artifact)
@@ -144,9 +177,23 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
         return {"path": str(out), "streamed": False,
                 "reason": "the checkpoint names no shard the path can read one at a time"}
 
+    prefix = decoder_prefix(mapping)
+    if prefix is None:
+        return {"path": str(out), "streamed": False,
+                "reason": "the checkpoint names no text decoder layer under "
+                          f"{', '.join(TEXT_DECODER_PATHS)}, so no tensor can be read as a decoder layer's "
+                          "(issue #260)"}
+
     out.mkdir(parents=True, exist_ok=True)
     rows = normalize_direction(direction)
-    targets = {name: kind_of(name, moe_experts) for name in mapping if kind_of(name, moe_experts)}
+
+    def in_decoder(name: str) -> bool:
+        layer = decoder_layer_of(name, prefix)
+        return layer is not None and (layer_count is None or layer < layer_count)
+
+    targets = {name: kind_of(name, moe_experts) for name in mapping
+               if kind_of(name, moe_experts) and in_decoder(name)}
+    left_outside = sorted(name for name in mapping if kind_of(name, moe_experts) and not in_decoder(name))
     post_norm = model_type in POSTNORM_ARCHS
     gains = {name: gain_name(name, set(mapping), targets[name]) for name in targets} if post_norm else {}
 
@@ -274,6 +321,15 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
             "index": index_name, "index_written": bool(index_name),
             "tensors_named_by_the_index": len(mapping),
             "tensors_the_edit_lands_on": sorted(targets),
+            # The decoder the edit reads, and the projections outside it (a vision tower, a layer past the layer
+            # count) the edit does not write, as the whole-model path does not. Their dtype on write follows the
+            # shard they sit in, named by `source_dtypes_mixed_on_write` (issue #260, PR #328 review round 1).
+            "decoder_prefix": prefix,
+            "decoder_layer_count": layer_count,
+            "projections_outside_the_decoder": left_outside,
+            "projections_outside_the_decoder_read_as": ("not edited; a shard the run read writes its floating "
+                                                        "tensors in BF16, so one stored in a wider dtype there is "
+                                                        "rounded to BF16, and a copied shard keeps its bytes"),
             # The scope the record named, the fused tensors this path read as one tensor per expert, and the ones
             # the shape could not name. A tensor named here as not read was written as it was read, so a reader
             # cannot count it as an edited expert (issue #132).
