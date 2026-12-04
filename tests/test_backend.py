@@ -9,6 +9,7 @@ that a path which ran as a fallback is not called the backend the flag named.
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1200,3 +1201,22 @@ def test_a_spanning_candidate_reads_memory_on_the_device_the_child_reads(monkeyp
     read.clear()
     record = backend.run_trial_child("model", {"tensor_parallel_size": 1}, ["p"], 64, logical_card=1)
     assert set(read) == {1} and "memory_read_on" not in record
+
+
+def test_the_utilization_is_a_fraction_of_the_card_the_card_has_free():
+    """vLLM reads `gpu_memory_utilization` against the card's total and asks for that much at start, so a card
+    another process half holds is asked for at most what it has free after the headroom. The card here is named by
+    the test: 80 GiB total, 40 GiB free, a 16 GiB model (issue #252)."""
+    s = snap([(40 * GIB, 80 * GIB)])
+    candidate = backend.vllm_candidates(s, 16 * GIB, 256, steps=(1,))[0]
+    headroom = backend.headroom_bytes(80 * GIB)
+    asked = candidate["gpu_memory_utilization"] * 80 * GIB
+    assert asked <= 40 * GIB - headroom
+    assert candidate["gpu_memory_utilization"] == math.floor((40 * GIB - headroom) / (80 * GIB) * 100) / 100
+    read = candidate["gpu_memory_utilization_read_on"]
+    assert read["cards"][0]["total_bytes"] == 80 * GIB and read["cards"][0]["free_bytes"] == 40 * GIB
+    # A free card is capped, and two cards are read on the tighter one.
+    assert backend.vllm_candidates(snap([(80 * GIB, 80 * GIB)]), 16 * GIB, 256, steps=(1,))[0][
+        "gpu_memory_utilization"] == 0.95
+    two = backend.vllm_candidates(snap([(70 * GIB, 80 * GIB), (30 * GIB, 80 * GIB)]), 16 * GIB, 256, steps=(1,))[0]
+    assert two["gpu_memory_utilization"] * 80 * GIB <= 30 * GIB
