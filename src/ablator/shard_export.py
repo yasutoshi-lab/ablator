@@ -34,6 +34,8 @@ from .edit.weights import (
     classify_expert,
     edit_one_tensor,
     expert_axis,
+    fused_output_side,
+    fused_slice_output_mismatch,
     normalize_direction,
     reaches,
 )
@@ -195,6 +197,8 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                if kind_of(name, moe_experts) and in_decoder(name)}
     left_outside = sorted(name for name in mapping if kind_of(name, moe_experts) and not in_decoder(name))
     post_norm = model_type in POSTNORM_ARCHS
+    # The family names which axis of a fused slice is its output side, as on the whole-model path (issue #261).
+    side, side_named_by = fused_output_side([model_type])
     gains = {name: gain_name(name, set(mapping), targets[name]) for name in targets} if post_norm else {}
 
     by_shard: dict[str, list[str]] = {}
@@ -254,13 +258,21 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                 if axis is None:
                     experts_not_read[name] = note["read_as"]
                     continue
+                mismatch = fused_slice_output_mismatch([s for i, s in enumerate(tensor.shape) if i != axis],
+                                                       rows.shape[-1], side)
+                if mismatch is not None:
+                    experts_not_read[name] = mismatch
+                    continue
                 moved = torch.moveaxis(tensor, axis, 0)
                 for i in range(moved.shape[0]):
-                    new, _, _, _ = edit_one_tensor(moved[i], rows.to(torch.bfloat16), alpha_of(name), gamma,
+                    # A slice stored output-last is read transposed, so the rows are its output side (issue #261).
+                    piece = moved[i].T.contiguous() if side == "last" else moved[i]
+                    new, _, _, _ = edit_one_tensor(piece, rows.to(torch.bfloat16), alpha_of(name), gamma,
                                                    norm_mode)
-                    moved[i].copy_(new)
+                    moved[i].copy_(new.T if side == "last" else new)
                 tensors[name] = torch.moveaxis(moved, 0, axis).contiguous()
                 experts_read[name] = {"axis_named_by": note["named_by"], "experts": int(moved.shape[0]),
+                                      "output_side": side, "output_side_named_by": side_named_by,
                                       "gain_read_on": ("the sublayer gain, read on the sum the router weights "
                                                        "scale, not on this expert alone" if gamma is not None
                                                        else "no gain: the architecture is pre-norm")}
