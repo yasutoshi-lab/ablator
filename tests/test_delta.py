@@ -429,8 +429,18 @@ def test_the_script_reads_a_stack_when_the_rows_are_the_layers_plus_one(tmp_path
     save_file({"model.layers.0.mlp.down_proj.weight": torch.zeros(4, 2)}, base / "model.safetensors")
     (base / "config.json").write_text('{"num_hidden_layers": 2}', encoding="utf-8")
     checkpoint = Checkpoint(str(base / "model.safetensors"))
+    import pytest
+
     args = argparse.Namespace(basis_layout="auto")
-    assert basis_layout(args, torch.zeros(3, 4), checkpoint)[0] == "per_layer"
+    # Three rows on a two-layer base is a stack or a rank-3 basis: the shape does not decide, so the flag is asked
+    # for (PR #235 review round 1).
+    with pytest.raises(SystemExit, match="--basis-layout"):
+        basis_layout(args, torch.zeros(3, 4), checkpoint)
     assert basis_layout(args, torch.zeros(1, 4), checkpoint)[0] == "basis"
-    assert basis_layout(argparse.Namespace(basis_layout="basis"), torch.zeros(3, 4), checkpoint) == (
-        "basis", "the flag named it")
+    assert basis_layout(args, torch.zeros(2, 4), checkpoint)[0] == "basis"
+    assert basis_layout(argparse.Namespace(basis_layout="per_layer"), torch.zeros(3, 4), checkpoint) == (
+        "per_layer", "the flag named it")
+    # A base that names no layer count (a gguf base has no config.json) cannot tell a stack from a basis.
+    gguf_like = argparse.Namespace(dir=None)
+    with pytest.raises(SystemExit, match="names no layer count"):
+        basis_layout(args, torch.zeros(2, 4), gguf_like)

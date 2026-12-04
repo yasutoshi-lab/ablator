@@ -187,23 +187,28 @@ def basis_layout(args, basis: torch.Tensor, base: Checkpoint) -> tuple[str, str]
     """Whether the stored direction is a rank-k basis or a per-layer stack, and what decided it (issue #191).
 
     A per-layer stack is `(L+1, hidden)` with the embedding at row 0, so each tensor is read against its own layer's
-    row. The flag names the layout; `auto` reads a stack when the row count is the base's layer count plus one.
+    row. A rank-k basis of L+1 rows has the same shape, so the shape alone does not decide the layout: `auto` reads
+    one row as the basis it is, a row count that cannot be a stack as a basis, and refuses to pick when the rows
+    could be either or the base names no layer count to tell (PR #235 review round 1).
     """
     named = getattr(args, "basis_layout", "auto")
     if named != "auto":
         return named, "the flag named it"
+    rows = int(basis.shape[0]) if basis.dim() == 2 else 1
+    if rows == 1:
+        return "basis", "the basis holds one row, which is the same direction read either way"
     layers = None
     config = (base.dir / "config.json") if base.dir is not None else None
     if config is not None and config.is_file():
         from ablator.edit.weights import layer_count_from
 
         layers, _ = layer_count_from(json.loads(config.read_text(encoding="utf-8")))
-    rows = int(basis.shape[0]) if basis.dim() == 2 else 1
-    if layers is not None and rows == layers + 1:
-        return "per_layer", f"the basis holds {rows} rows, the base's {layers} layers plus the embedding row"
-    if layers is None:
-        return "basis", "the base names no layer count, so the rows are read as one span"
-    return "basis", f"the basis holds {rows} rows, not the base's {layers} layers plus one"
+    if layers is not None and rows != layers + 1:
+        return "basis", f"the basis holds {rows} rows, which is not the base's {layers} layers plus one"
+    why = (f"the basis holds {rows} rows, the base's {layers} layers plus one, which a rank-{rows} basis also holds"
+           if layers is not None else f"the base names no layer count to read the basis's {rows} rows against")
+    raise SystemExit(f"{why}, so the layout is not decided from the shape: pass --basis-layout basis or "
+                     "--basis-layout per_layer (issue #191)")
 
 
 def build_record(args) -> dict[str, Any]:
@@ -290,8 +295,8 @@ def main() -> None:
     parser.add_argument("--top-k", type=int, default=delta.TOP_K)
     parser.add_argument("--basis-layout", choices=["auto", "basis", "per_layer"], default="auto",
                         help="whether the direction file is a rank-k basis or a per-layer stack (L+1 rows, the "
-                             "embedding at row 0). auto reads a stack when the rows are the base's layers plus one "
-                             "(issue #191)")
+                             "embedding at row 0). auto decides only when the shape cannot be the other layout, and "
+                             "asks for the flag otherwise (issue #191)")
     parser.add_argument("--out", default=None)
     args = parser.parse_args()
 
