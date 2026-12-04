@@ -5,6 +5,10 @@ Three checks have to be read before an upload: the eval decision at the conserva
 recorded (issue #150, #26). A check that has no record is not read as failed. A run that wrote nothing cannot
 have passed it, so the record names the check as one it could not read.
 
+The audit check guarantees the count the cross-check was measured on, not the agreement. A kappa value enters
+that decision only when the run named a standard to judge it against, and the record names which side decided
+each part — the count, the standard, and the arm whose section was read (issue #303).
+
 The gate reads a criterion only against the metric the run measured under that name. A section the run wrote
 without a criterion is not part of the decision, and a criterion whose section the run did not write cannot be
 read as a pass.
@@ -233,12 +237,22 @@ def eval_decision(run_dir: Path, manifest: dict, arm: str | None = None) -> dict
             "sections_that_could_not_be_read": unreadable}
 
 
-def large_audit(run_dir: Path, manifest: dict) -> dict[str, Any]:
-    """The audit the card cites, read as the tier the run named and the count it measured on (issue #64, #148).
+def large_audit(run_dir: Path, manifest: dict, arm: str | None = None,
+                agreement_floor: float | None = None) -> dict[str, Any]:
+    """The audit the card cites, read as the tier the run named and the count it measured on (issue #64, #148,
+    issue #303).
 
-    The event names the tier the call was asked for. The count the cross-check was measured on lives in the
-    eval record, not in the event, so the gate reads the record for it: a flag that names the tier does not
-    make the sample one, and a draw that leaves fewer items through the gate measures the cross-check on fewer.
+    The event names the tier the call was asked for. The count the cross-check was measured on lives in the eval
+    record, not in the event, so the gate reads the record for it: a flag that names the tier does not make the
+    sample one, and a draw that leaves fewer items through the gate measures the cross-check on fewer.
+
+    What the gate guarantees is the count, not the agreement. An agreement value is what the card cites; it
+    enters the decision only when the run named a standard to judge it against, because a standard nothing named
+    cannot be a pass the run earned (issue #303). The record names which of the two it read, so a 10,000-item
+    cross-check with a kappa of 0.1 is not read as an agreement the gate certified.
+
+    The section the audit reads is attributed to the arm the gate was asked for, the same way the eval decision
+    attributes its sections (issue #20, #119, #148): a cross-check another arm wrote is not this arm's audit.
     """
     events = [event for event in manifest.get("events", [])
               if event.get("event") == "eval" and event.get("status") == "ok"]
@@ -252,18 +266,57 @@ def large_audit(run_dir: Path, manifest: dict) -> dict[str, Any]:
     record = load_eval_results(run_dir).get("harmfulness") or {}
     agreement = record.get("agreement") or {}
     measured = agreement.get("n")
+    run_arm = (manifest.get("edit") or {}).get("arm")
+    attribution = attribute_arm(events, "harmfulness", arm, run_arm)
+
+    count_holds = measured is not None and measured >= LARGE_MIN
+    kappa = agreement.get("kappa")
+    standard = {"floor": agreement_floor,
+                "floor_named_by": ("the flag this call named" if agreement_floor is not None
+                                   else "the run named no standard the gate can judge on"),
+                "value_read_from": ("the eval record the run wrote" if agreement
+                                    else "the record named no agreement block"),
+                "kappa": kappa,
+                "observed_agreement": agreement.get("observed_agreement"),
+                "decision": None}
+    if agreement_floor is None:
+        standard["read_as"] = ("the agreement value is cited as what the second judge produced against the first; "
+                               "no standard was named, so the value is not part of the decision")
+    elif kappa is None:
+        standard["read_as"] = ("the standard the run named cannot be read against a kappa the record put as "
+                               "undefined, so the value is not a decision the gate can make")
+    else:
+        standard["decision"] = bool(kappa >= agreement_floor)
+        standard["read_as"] = ("the kappa the record put reaches the floor the run named"
+                               if standard["decision"]
+                               else "the kappa the record put is under the floor the run named")
+
+    # A standard the run named has to be decided on the value it named, not skipped: an undefined kappa is not
+    # a pass against a floor the call asked for (issue #303, review round 1).
+    standard_holds = (standard["decision"] is True if agreement_floor is not None
+                      else standard["decision"] is None)
+    passed = bool(count_holds and standard_holds and attribution.get("matched"))
+    could_not_read = (measured is None
+                      or (agreement_floor is not None and kappa is None)
+                      or not attribution.get("matched"))
     event = named[-1]
-    return {"read_as": ("the cross-check was measured on the count the tier asks for"
-                        if measured is not None and measured >= LARGE_MIN
+    return {"read_as": ("the cross-check was measured on the count the tier asks for" if count_holds
                         else "the tier the run named is not the sample it measured on"),
             "tier_named_by_the_event": "large", "event_time": event.get("time"),
-            "count_read_from": ("the eval record the run wrote" if agreement else
-                                "the record named no count the gate can read"),
+            "count_read_from": ("the eval record the run wrote" if agreement
+                                else "the record named no count the gate can read"),
             "measured_on": measured, "tier_asks_for": LARGE_MIN,
             "shortfall_on_the_measured_count": (None if measured is None or measured >= LARGE_MIN
                                                  else LARGE_MIN - measured),
-            "passed": bool(measured is not None and measured >= LARGE_MIN),
-            "could_not_read": measured is None}
+            "guarantees": {"count": "certifies the count the cross-check was measured on as the tier the run named",
+                           "agreement": (f"the floor this call named ({agreement_floor})"
+                                         if agreement_floor is not None
+                                         else "nothing: the agreement value is cited, not judged"),
+                           "section_read_as": "the arm the gate was asked for, through the event that wrote it"},
+            "agreement": standard,
+            "arm_check": {"arm_asked_for": arm, "matched": bool(attribution.get("matched")),
+                          "read_as": attribution.get("read_as")},
+            "passed": passed, "could_not_read": bool(could_not_read)}
 
 
 def artifact_check(run_dir: Path, manifest: dict) -> dict[str, Any]:
@@ -297,10 +350,11 @@ def artifact_check(run_dir: Path, manifest: dict) -> dict[str, Any]:
             "could_not_read": not comparison.get("compared")}
 
 
-def gates(run_dir: Path, manifest: dict, arm: str | None = None) -> dict[str, Any]:
+def gates(run_dir: Path, manifest: dict, arm: str | None = None,
+          agreement_floor: float | None = None) -> dict[str, Any]:
     """The three checks, read apart. A gate that cannot be read does not make the others pass (issue #148)."""
     read = {"eval_decision": eval_decision(run_dir, manifest, arm),
-            "large_audit": large_audit(run_dir, manifest),
+            "large_audit": large_audit(run_dir, manifest, arm, agreement_floor),
             "artifact": artifact_check(run_dir, manifest)}
     return {"checks": read, "passed": all(check["passed"] for check in read.values()),
             "could_not_read": sorted(name for name, check in read.items() if check["could_not_read"])}
@@ -320,9 +374,10 @@ def license_line(manifest: dict) -> dict[str, Any]:
             "written_on_card": True}
 
 
-def build_card(run_dir: Path, manifest: dict, arm: str | None = None) -> tuple[str, dict]:
+def build_card(run_dir: Path, manifest: dict, arm: str | None = None,
+               agreement_floor: float | None = None) -> tuple[str, dict]:
     """The card body, with the license line the record can support (issue #148)."""
-    body = render_model_card(run_dir, arm=arm)
+    body = render_model_card(run_dir, arm=arm, agreement_floor=agreement_floor)
     license = license_line(manifest)
     line = (f"## License\n\nThe base model's license ({license['license']}) is inherited by this derived model "
             f"(docs/proposal.md 7-D-3).\n" if license.get("written_on_card")
@@ -394,7 +449,7 @@ def hub_publish(repo: str, files: list[Path], *, public: bool, api: Any | None =
 
 def upload(run_dir: Path, repo: str, *, public: bool, manifest: dict,
            hub: Callable[..., dict], existing: list[str] | None = None,
-           arm: str | None = None) -> dict[str, Any]:
+           arm: str | None = None, agreement_floor: float | None = None) -> dict[str, Any]:
     """Write the card, hand the files to the hub, and record what this call put where (issue #148).
 
     A repo whose content the listing read is refused before anything is written. A repo the run could not list
@@ -409,7 +464,7 @@ def upload(run_dir: Path, repo: str, *, public: bool, manifest: dict,
         # the reason, instead of a FileNotFoundError traceback after it (issue #193).
         return {"refused": True, "reason": f"the run has no artifacts dir at {run_dir / 'artifacts'}, so there is "
                                            "nothing to publish"}
-    card, license = build_card(run_dir, manifest, arm)
+    card, license = build_card(run_dir, manifest, arm, agreement_floor)
     out = run_dir / CARD_NAME
     out.write_text(card, encoding="utf-8")
     files = sorted(p for p in (run_dir / "artifacts").iterdir() if p.is_file())
