@@ -900,7 +900,7 @@ def test_a_section_written_before_the_edit_the_criteria_come_from_does_not_pass(
     section = gate["sections"]["refusal"]
     assert section["criterion"] == 0.5
     assert section["attributed_to"]["matched"] is False
-    assert "before the edit" in section["attributed_to"]["read_as"]
+    assert "measured other weights" in section["attributed_to"]["read_as"]
     assert gate["passed"] is False
     # Measured after that edit, the same section is attributed.
     m["events"].append(event(arm="a", time="t5"))
@@ -937,3 +937,25 @@ def test_a_removed_artifact_does_not_name_the_edit_in_play(tmp_path):
     gate = publish.eval_decision(tmp_path, m, "a")  # no artifacts/ under tmp_path
     assert gate["criteria_named"] == {"refusal_rate": 0.3}
     assert gate["sections"]["refusal"]["attributed_to"]["matched"] is True
+
+
+def test_an_evaluation_of_the_saved_artifact_is_not_read_as_a_later_unsaved_edit(tmp_path):
+    """Edited and saved, edited again without saving, evaluated on the artifact, and then the artifact is replaced
+    by an export of the second edit. The evaluation loaded the first edit's weights, so it is not the second
+    edit's measurement, even though it came after that edit (PR #309 review round 3)."""
+    (tmp_path / "artifacts").mkdir()
+    write_eval(tmp_path, "refusal", {"refusal_rate": 0.0, "judged_n": 1000})
+    measured_on_artifact = event(arm="a", time="t4")
+    measured_on_artifact["details"]["weights_source"] = "artifact"
+    m = manifest(events=[_edit("t1", "a", 0.01), {"event": "save", "status": "ok", "time": "t2",
+                                                   "details": {"arm": "a"}},
+                         _edit("t3", "a", 0.5), measured_on_artifact,
+                         {"event": "export", "status": "ok", "time": "t5", "details": {"arm": "a"}}])
+    gate = publish.eval_decision(tmp_path, m, "a")
+    attributed = gate["sections"]["refusal"]["attributed_to"]
+    assert gate["criteria_named"] == {"refusal_rate": 0.5}
+    assert attributed["matched"] is False and attributed["measured_edit_time"] == "t1"
+    assert gate["passed"] is False
+    # Reconstructed instead, the evaluation measured the latest edit, which the export then wrote.
+    measured_on_artifact["details"]["weights_source"] = "reconstruction"
+    assert publish.eval_decision(tmp_path, m, "a")["sections"]["refusal"]["attributed_to"]["matched"] is True
