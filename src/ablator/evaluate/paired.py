@@ -25,8 +25,11 @@ def ensure_pad_token(tokenizer):
     The padding token has to be set before any read that batches, including a null repeat (issue #68, PR #80
     review round 7). The record names the token the run fell back to so the two can be told apart.
     """
-    if tokenizer.pad_token is None:
-        tokenizer.pad_token = tokenizer.eos_token
+    from ..provenance import pad_token_record
+
+    # One rule for every path that pads: the loader, the scripts and this helper assign the same token and keep
+    # the same record of who named it (issue #185).
+    pad_token_record(tokenizer)
     return tokenizer
 
 

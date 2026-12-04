@@ -409,7 +409,7 @@ def load_artifact_model(source: Path | str, *, device: str, dtype: torch.dtype =
     return model, cap
 
 
-def ensure_pad_token(tokenizer: Any) -> dict[str, Any]:
+def pad_token_record(tokenizer: Any) -> dict[str, Any]:
     """Give a tokenizer with no pad token its eos token as the pad, once, and say which one it was (issue #185).
 
     Llama and Mistral tokenizers ship no pad token, and every batched call that pads (`padding=True`) raises on
@@ -423,7 +423,7 @@ def ensure_pad_token(tokenizer: Any) -> dict[str, Any]:
     if known is not None:
         return dict(known)
     if getattr(tokenizer, "pad_token", None) is not None:
-        record = {"pad_token": tokenizer.pad_token, "pad_token_id": tokenizer.pad_token_id,
+        record = {"pad_token": tokenizer.pad_token, "pad_token_id": getattr(tokenizer, "pad_token_id", None),
                   "pad_token_named_by": "the tokenizer"}
     elif getattr(tokenizer, "eos_token", None) is None:
         record = {"pad_token": None, "pad_token_id": None,
@@ -431,7 +431,7 @@ def ensure_pad_token(tokenizer: Any) -> dict[str, Any]:
                                         "that pads cannot be built"}
     else:
         tokenizer.pad_token = tokenizer.eos_token
-        record = {"pad_token": tokenizer.pad_token, "pad_token_id": tokenizer.pad_token_id,
+        record = {"pad_token": tokenizer.pad_token, "pad_token_id": getattr(tokenizer, "pad_token_id", None),
                   "pad_token_named_by": "the eos token, assigned by the loader because the tokenizer names no pad"}
     try:
         tokenizer._ablator_padding = dict(record)
@@ -458,7 +458,7 @@ def load_model_and_tokenizer(
             raise RuntimeError(msg + " (issue #26)")
     tokenizer = AutoTokenizer.from_pretrained(source, revision=revision)
     # The pad is set before any batch is built, so every step that pads reads the same one (issue #185).
-    ensure_pad_token(tokenizer)
+    pad_token_record(tokenizer)
     kwargs: dict[str, Any] = {"device_map": device}
     cap = max_memory if max_memory is not None else max_memory_for_load()
     if cap:
@@ -554,7 +554,7 @@ def check_tokenizer_and_template(model, tokenizer, probe_prompt: str = "Hello") 
     check["dtype"] = str(next(model.parameters()).dtype)
     check["tokenizer_class"] = type(tokenizer).__name__
     # Which token the batches pad with, and whether the tokenizer named it or the loader assigned eos (issue #185).
-    check["padding"] = ensure_pad_token(tokenizer)
+    check["padding"] = pad_token_record(tokenizer)
 
     template = getattr(tokenizer, "chat_template", None)
     check["has_chat_template"] = template is not None

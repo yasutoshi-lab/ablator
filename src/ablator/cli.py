@@ -88,7 +88,6 @@ from .extract.probe import (
 )
 from .provenance import (
     cap_record,
-    ensure_pad_token,
     judge_identity,
     largest_shard_file,
     load_artifact_model,

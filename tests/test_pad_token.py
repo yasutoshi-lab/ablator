@@ -47,3 +47,15 @@ def test_a_tokenizer_with_its_own_pad_keeps_it(tiny_model_and_tokenizer):
     model, tokenizer = load_model_and_tokenizer(str(tiny_model_and_tokenizer), device="cpu")
     padding = check_tokenizer_and_template(model, tokenizer)["padding"]
     assert padding == {"pad_token": "<pad>", "pad_token_id": 0, "pad_token_named_by": "the tokenizer"}
+
+
+def test_the_helper_the_scripts_call_returns_the_tokenizer_and_keeps_the_record(tiny_model_and_tokenizer, tmp_path):
+    """PR #225 review round 1: `evaluate.paired.ensure_pad_token` returns the tokenizer (the sufficiency command and
+    the scripts assign its result), and it reads the same rule the loader does."""
+    from ablator.evaluate.paired import ensure_pad_token
+    from ablator.provenance import pad_token_record
+
+    tokenizer = AutoTokenizer.from_pretrained(without_pad(tiny_model_and_tokenizer, tmp_path / "no-pad"))
+    assert ensure_pad_token(tokenizer) is tokenizer
+    assert tokenizer.pad_token == "<unk>"
+    assert pad_token_record(tokenizer)["pad_token_named_by"].startswith("the eos token")
