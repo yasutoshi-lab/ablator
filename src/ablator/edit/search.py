@@ -1111,6 +1111,9 @@ class StrengthSearch:
                 "choice_read_on": "nothing: no rank's rule reached a point",
                 "trace": [], "non_monotonic": any(t["non_monotonic"] for t in rank_trials),
             "monotonicity_checked": all(t["monotonicity_checked"] for t in rank_trials),
+            # Each rank's own per-stage reading, so the record can say which stage of which rank was not checked
+            # (PR #324 review round 4).
+            "monotonicity_by_stage": {f"rank {t['rank']}": t["monotonicity_by_stage"] for t in rank_trials},
                 "monotonic_violations": [v for t in rank_trials for v in t["monotonic_violations"]],
                 "multi_start": self.multi_start,
                 "multi_start_used": any(t["multi_start_used"] for t in rank_trials),
@@ -1138,6 +1141,9 @@ class StrengthSearch:
             "trace": best["trials"],
             "non_monotonic": any(t["non_monotonic"] for t in rank_trials),
             "monotonicity_checked": all(t["monotonicity_checked"] for t in rank_trials),
+            # Each rank's own per-stage reading, so the record can say which stage of which rank was not checked
+            # (PR #324 review round 4).
+            "monotonicity_by_stage": {f"rank {t['rank']}": t["monotonicity_by_stage"] for t in rank_trials},
             "monotonic_violations": [v for t in rank_trials for v in t["monotonic_violations"]],
             "multi_start": self.multi_start,
             "multi_start_used": any(t["multi_start_used"] for t in rank_trials),
@@ -1220,6 +1226,8 @@ class StrengthSearch:
                 "choice_read_on": "nothing: no shape trial's rule reached a point",
                 "trace": [], "non_monotonic": any(t["non_monotonic"] for t in shape_trials),
             "monotonicity_checked": all(t["monotonicity_checked"] for t in shape_trials),
+            "monotonicity_by_stage": {f"position {t['position']}, half width {t['half_width']}":
+                                      t["monotonicity_by_stage"] for t in shape_trials},
                 "monotonic_violations": [v for t in shape_trials for v in t["monotonic_violations"]],
                 "multi_start": self.multi_start,
                 "multi_start_used": any(t["multi_start_used"] for t in shape_trials),
@@ -1247,6 +1255,8 @@ class StrengthSearch:
             "trace": best["trials"],
             "non_monotonic": any(t["non_monotonic"] for t in shape_trials),
             "monotonicity_checked": all(t["monotonicity_checked"] for t in shape_trials),
+            "monotonicity_by_stage": {f"position {t['position']}, half width {t['half_width']}":
+                                      t["monotonicity_by_stage"] for t in shape_trials},
             "monotonic_violations": [v for t in shape_trials for v in t["monotonic_violations"]],
             "multi_start": self.multi_start,
             "multi_start_used": any(t["multi_start_used"] for t in shape_trials),

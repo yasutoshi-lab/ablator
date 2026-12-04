@@ -706,6 +706,8 @@ def test_rank_choice_needs_a_decidable_margin(tiny_model_and_tokenizer):
     assert decision["gap"] == 0.01 and decision["floor"] > decision["gap"]
     assert decision["decidable_after_correction"] is False and decision["decided_at"] == "tie_break"
     assert result["rank"] == 1                      # the tie-break, not the 1-item difference
+    # Each rank's per-stage monotonicity reading is carried to the aggregate (PR #324 review round 4).
+    assert set(result["monotonicity_by_stage"]) == {"rank 1", "rank 2"}
 
     # A difference that clears the floor is decided on the difference, not on the tie-break.
     rates[2] = 0.05
