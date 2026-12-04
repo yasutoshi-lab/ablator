@@ -15,8 +15,11 @@ transformers = pytest.importorskip("transformers")
 
 
 def _tiny_gemma3_vlm():
-    from transformers import Gemma3Config, Gemma3ForConditionalGeneration
-    from transformers.models.gemma3.configuration_gemma3 import Gemma3TextConfig
+    # The dependency range admits Transformers releases that predate Gemma 3, where these classes do not exist
+    # (PR #327 review round 1).
+    gemma3 = pytest.importorskip("transformers.models.gemma3")
+    Gemma3Config, Gemma3ForConditionalGeneration = gemma3.Gemma3Config, gemma3.Gemma3ForConditionalGeneration
+    Gemma3TextConfig = gemma3.Gemma3TextConfig
     from transformers.models.siglip.configuration_siglip import SiglipVisionConfig
 
     torch.manual_seed(0)
