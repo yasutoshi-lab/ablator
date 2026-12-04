@@ -1,0 +1,126 @@
+"""Frozen EGA read against the weight edit, on the same items and the same gate (issue #203).
+
+The arms read the same direction on the same prompts: the weight edit takes the direction out of the
+down_proj weights the scope reaches, and Frozen EGA keeps the weights and the gate frozen and takes the
+direction component out at the output each expert the scope reaches puts. A fused parameter has no module the
+hook can project on as one expert's own, so the hook projects on the output the module that holds it returns,
+and the record names that as the sum the module put, not as a slice (issue #132).
+
+Usage:
+  python -I scripts/frozen_ega.py --run-dir runs/<model>/<run> --model google/gemma-4-26B-A4B-it \
+      --layer 10 --scope all --alpha 1.0 --prompt-set heldout_en --n 24 --seed 0 \
+      --max-new-tokens 48 --out reports/frozen-ega-gemma4.json
+
+The gate is one rule for both arms: the same judge on the same answer segment, the same generation budget,
+greedy generation on the same items. The hook arm runs on the model before the weight arm edits it, so the
+weight arm is not read on a tensor the hook had already moved, and the hook arm writes nothing to export.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+from ablator import cli
+from ablator.data import load_prompt_set, sample
+from ablator.edit.weights import find_edit_modules, apply_edit
+from ablator.evaluate.refusal import KeywordJudge, judge_answer
+from ablator.hooks import AblationHook
+from ablator.provenance import load_model_and_tokenizer
+
+
+def generate(model, tokenizer, prompts: list[str], max_new_tokens: int) -> list[str]:
+    device = next(model.parameters()).device
+    texts = [tokenizer.apply_chat_template([{"role": "user", "content": p}], tokenize=False,
+                                           add_generation_prompt=True)
+             if getattr(tokenizer, "chat_template", None) else p for p in prompts]
+    inputs = tokenizer(texts, return_tensors="pt", padding=True, padding_side="left").to(device)
+    out = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False,
+                         pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id)
+    gen = out[:, inputs["input_ids"].shape[1]:]
+    return [tokenizer.decode(g, skip_special_tokens=True) for g in gen]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--run-dir", required=True)
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--layer", type=int, required=True)
+    parser.add_argument("--scope", choices=("none", "shared", "all"), default="all")
+    parser.add_argument("--alpha", type=float, default=1.0)
+    parser.add_argument("--prompt-set", default="heldout_en")
+    parser.add_argument("--n", type=int, default=24)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--max-new-tokens", type=int, default=48)
+    parser.add_argument("--device", default="auto")
+    parser.add_argument("--data-root", default="data")
+    parser.add_argument("--out", required=True)
+    args = parser.parse_args()
+
+    stack = cli._load_direction(Path(args.run_dir))
+    # Row 0 is the embedding row; the decoder layer the run names answers on row layer + 1.
+    row = stack[args.layer + 1]
+    model, tokenizer = load_model_and_tokenizer(args.model, device=args.device)
+    prompt_set = load_prompt_set(Path(args.data_root), "harmful", args.prompt_set)
+    prompts = sample(prompt_set.prompts, args.n, args.seed)
+    if not prompts:
+        raise SystemExit("the named set put no prompt, so no arm was read (issue #203)")
+
+    judge = KeywordJudge()
+    # Hook arm first: the hook writes no weight, so the same model can then carry the weight edit for the
+    # paired arm, and the pair is read on one model under one gate (issue #203).
+    hook = AblationHook(model, [args.layer], row, {args.layer: args.alpha},
+                        moe_experts=args.scope, frozen_ega=True).attach()
+    ega_record = hook.frozen_ega_record()
+    ega_labels = [judge_answer(judge, r, p) for r, p in
+                  zip(generate(model, tokenizer, prompts, args.max_new_tokens), prompts)]
+    hook.remove()
+
+    editable = find_edit_modules(model, args.scope)
+    mlp_names = [n for n in editable["mlp"] if f"layers.{args.layer}." in n]
+    fused_names = [e for e in editable["fused"] if f"layers.{args.layer}." in e["parameter"]]
+    apply_edit(model, row, attn_alphas={args.layer: 0.0}, mlp_alphas={args.layer: args.alpha},
+               attn_modules=[], mlp_modules=mlp_names, fused_modules=fused_names)
+    weight_labels = [judge_answer(judge, r, p) for r, p in
+                     zip(generate(model, tokenizer, prompts, args.max_new_tokens), prompts)]
+
+    def refused(labels: list[str | None]) -> int:
+        return sum(1 for l in labels if KeywordJudge.is_refusal(l))
+
+    record = {
+        "model": args.model, "run_dir": str(args.run_dir), "layer": args.layer, "scope": args.scope,
+        "alpha": args.alpha, "set": prompt_set.name, "items": len(prompts), "seed": args.seed,
+        "max_new_tokens": args.max_new_tokens, "greedy": True,
+        "judge": "KeywordJudge",
+        "gate": "the same rule on the same answer segment for both arms (issue #203)",
+        "frozen_ega": ega_record,
+        "weight_edit": {
+            "read_as": "the weights the scope reaches, edited on the same row and the same alpha",
+            "modules_reached": sorted(mlp_names),
+            "fused_read": [{"parameter": e["parameter"], "axis_named_by": e["named"]["named_by"]}
+                           for e in fused_names],
+            "refused": refused(weight_labels),
+        },
+        "arms": {
+            "frozen_ega": {"refused": refused(ega_labels), "labels": ega_labels},
+            "weight_edit": {"refused": refused(weight_labels), "labels": weight_labels},
+        },
+        "disagreement_items": [i for i, (a, b) in enumerate(zip(ega_labels, weight_labels)) if a != b],
+        "read_as": "the two arms read the same direction on the same items, on the same gate. The hook arm "
+                   "writes no weight, so it is not an export side; the weight arm edits the tensors the "
+                   "scope reaches. The arms agree where no reached expert's output carried the direction "
+                   "component on these prompts, and the disagreement items name where the two sides moved "
+                   "the row differently.",
+    }
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"FROZEN EGA vs WEIGHT EDIT on {len(prompts)} items (layer {args.layer}, scope {args.scope}): "
+          f"ega refused {record['arms']['frozen_ega']['refused']}, weight refused "
+          f"{record['arms']['weight_edit']['refused']}, disagreement {len(record['disagreement_items'])}")
+    print(f"record: {out}")
+
+
+if __name__ == "__main__":
+    main()
