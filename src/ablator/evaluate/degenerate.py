@@ -196,12 +196,13 @@ def is_degenerate(text: str, *, ratio_threshold: float = 0.30, trigram_threshold
     The two measures decide apart. The trigram share is a repetition reading on its own. The compression ratio is
     not: a structured answer is compressible without being repetitive, so it flags only when a contiguous run
     reaches the share the rule names (issue #300).
+
+    The decision is read through `decided_by`, so the flag and the record name the same reading, and the run is
+    measured with the stop the rule needs instead of scanning for a share the decision does not use (issue #300,
+    review round 6).
     """
-    text = read_answer(text)
-    if top_trigram_share(text) > trigram_threshold:
-        return True
-    return (compression_ratio(text) < ratio_threshold
-            and longest_contiguous_repeat_share(text) >= repeat_threshold)
+    return decided_by(text, ratio_threshold=ratio_threshold, trigram_threshold=trigram_threshold,
+                      repeat_threshold=repeat_threshold) is not None
 
 
 def decided_by(text: str, *, ratio_threshold: float = 0.30, trigram_threshold: float = 0.50,
