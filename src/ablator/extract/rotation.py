@@ -34,24 +34,25 @@ def procrustes_rotation(x: torch.Tensor, y: torch.Tensor) -> tuple[torch.Tensor,
     cross = x.double().T @ y.double()
     u, s, vt = torch.linalg.svd(cross, full_matrices=False)
     tol = (s.max() if s.numel() else torch.tensor(0.0)) * 1e-9
-    rank = int((s > tol).sum())
+    keep = s > tol
+    rank = int(keep.sum())
+    basis = u.T[keep]  # columns of the left singular basis that the cross product decided
     report = {"cross_product_rank": rank, "observations": int(x.shape[0]), "dimension": int(x.shape[-1]),
               "read_as": ("the mapping is decided on the rows the run matched" if rank == int(x.shape[-1])
                           else f"the rank the rows decided is {rank}, and the rest of the mapping is the SVD "
                                "basis completion, not a reading the matched activations decided")}
-    return u @ vt, report
+    return u @ vt, report, basis
 
 
-def identifiable_share(x: torch.Tensor, vector: torch.Tensor) -> float:
-    """The share of a direction that sits in the subspace the matched rows decide (issue #202, PR #215
-    review round 1).
+def identifiable_share(basis: torch.Tensor, vector: torch.Tensor) -> float:
+    """The share of a row vector that sits in the subspace the same cross product decided (issue #202, PR
+    #215 review rounds 1 and 2).
 
-    A direction with weight outside that subspace is moved by the SVD completion, not by the observations, so
-    the record keeps the share apart instead of reading the whole transferred vector as measured.
+    The basis is the nonzero left-singular subspace of the cross product the rotation was fit on. A row space
+    of x alone is not enough: x can be full rank while y is rank one, and the cross product decides only the
+    dimensions it actually pairs. A direction outside the basis is moved by the completion, not by the
+    observations, so the record keeps the share apart instead of reading the whole transferred vector as
+    measured.
     """
-    # The row space of x is spanned by the right singular vectors, not the left ones: with fewer observations
-    # than the dimension, the left basis spans the observations and the right basis spans the space the rotation
-    # can actually be decided on.
-    v = torch.linalg.svd(x.double(), full_matrices=False)[2]  # rows are the right singular vectors
     unit = vector.double() / vector.double().norm().clamp_min(1e-12)
-    return float((v.T @ (v @ unit)).norm().item())
+    return float((basis.T @ (basis @ unit)).norm().item())

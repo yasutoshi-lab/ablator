@@ -18,14 +18,14 @@ def test_the_rotation_answers_the_mapping_that_moved_the_rows():
     x = torch.randn(64, 8, dtype=torch.float64, generator=g)
     q, _ = torch.linalg.qr(torch.randn(8, 8, dtype=torch.float64, generator=g))
     y = x @ q
-    r, report = procrustes_rotation(x, y)
+    r, report, basis = procrustes_rotation(x, y)
     assert report["cross_product_rank"] == 8
     assert torch.allclose(r, q, atol=1e-9)
     # A row-vector direction goes through `d @ R`, not through `R @ d`: the second is the inverse mapping.
     d = torch.randn(8, dtype=torch.float64, generator=g)
     assert torch.allclose(d @ r, d @ q, atol=1e-9)
     # With more observations than the dimension, the rows decide the whole mapping.
-    assert identifiable_share(x, d) == pytest.approx(1.0)
+    assert identifiable_share(basis, d) == pytest.approx(1.0)
 
 
 def test_a_pair_that_names_no_orthogonal_mapping_between_its_dimensions_is_named_as_not_rotated():
@@ -43,13 +43,20 @@ def test_fewer_rows_than_the_dimension_names_the_undecided_part_as_completion():
     g = torch.Generator().manual_seed(2)
     x = torch.randn(8, 16, dtype=torch.float64, generator=g)  # 8 rows cannot span 16 dimensions
     y = torch.randn(8, 16, dtype=torch.float64, generator=g)
-    _, report = procrustes_rotation(x, y)
+    _, report, basis = procrustes_rotation(x, y)
     assert report["cross_product_rank"] == 8
     assert "completion" in report["read_as"]
-    # A direction inside the row space the rows decided is read as measured; one pointing into the completion
-    # is not.
-    in_space = torch.linalg.svd(x, full_matrices=False)[2][0]
-    assert identifiable_share(x, in_space) == pytest.approx(1.0)
-    # A generic direction in a 16-dimension space is not inside the 8-dimension row space: the record has to
-    # name the share it cannot read as decided by the rows.
-    assert identifiable_share(x, torch.randn(16, dtype=torch.float64, generator=g)) < 1.0
+    # A direction inside the subspace the cross product decided is read as measured; the rest is completion.
+    u = torch.randn(16, dtype=torch.float64, generator=g)
+    inside = basis.T @ (basis @ u)
+    outside = u - inside
+    assert inside.norm() > 0 and outside.norm() > 0
+    assert identifiable_share(basis, inside) == pytest.approx(1.0)
+    assert identifiable_share(basis, outside) == pytest.approx(0.0, abs=1e-9)
+    # x alone being full rank does not make the whole mapping decided: if y is rank one, the cross product
+    # pairs one dimension, and a direction outside it is not read as measured (issue #202, PR #215 review
+    # round 2).
+    y1 = torch.ones(8, 16, dtype=torch.float64) * torch.randn(1, 16, dtype=torch.float64, generator=g)
+    _, report1, basis1 = procrustes_rotation(x, y1)
+    assert report1["cross_product_rank"] == 1
+    assert identifiable_share(basis1, u) < 1.0

@@ -120,7 +120,7 @@ def main():
     # The directions the transfer compares are the rows the extractions measured at hidden_states row
     # layer + 1, so the rotation is fitted on that same row, not on the residual entering the layer
     # (issue #202, PR #215 review round 1).
-    rotation, rank_report = procrustes_rotation(states_a[args.layer + 1], states_b[args.layer + 1])
+    rotation, rank_report, basis = procrustes_rotation(states_a[args.layer + 1], states_b[args.layer + 1])
 
     da, da_read_from = read_direction(Path(args.run_a), args.layer)
     db, db_read_from = read_direction(Path(args.run_b), args.layer)
@@ -128,7 +128,7 @@ def main():
     # non-symmetric rotation (issue #202, PR #215 review round 1).
     transferred = da.double() @ rotation
     transferred = transferred / transferred.norm().clamp_min(1e-12)
-    share = identifiable_share(states_a[args.layer + 1], da.double())
+    share = identifiable_share(basis, da.double())
     cosine = float(transferred @ (db.double() / db.double().norm().clamp_min(1e-12)))
 
     judge = KeywordJudge()
