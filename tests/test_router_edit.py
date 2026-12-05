@@ -82,9 +82,12 @@ def test_the_reflection_factor_is_read_on_the_floor_when_the_strength_runs_past_
     direction = torch.tensor([1.0, 0.0, 0.0])
     # The factor is the share of the component along the direction that stays, so a strength of 1 takes the
     # component out and a strength past the floor puts it back with the sign the floor decided.
-    arm = edit_router(rows, None, "reflect", 1, 1.0, direction=direction, scale_record=scale_record([]))
-    assert arm["targets"] == [1] and arm["factor"] == 0.0
-    assert torch.allclose(arm["hook_rows"][1], torch.tensor([0.0, 0.0, 0.0]))
+    # A row with no component along the direction is not written by the reflection: the factor reads the part
+    # inside the direction, so the part outside it stays as the model put it.
+    arm = edit_router(rows, None, "reflect", 2, 1.0, direction=direction, scale_record=scale_record([]))
+    assert arm["targets"] == [1, 0] and arm["factor"] == 0.0
+    assert torch.allclose(arm["hook_rows"][1], rows[1])
+    assert torch.allclose(arm["hook_rows"][0], torch.tensor([0.0, 0.0, 0.0]))
 
     arm = edit_router(rows, None, "reflect", 2, 1.6, direction=direction, scale_record=scale_record([]))
     assert arm["targets"] == [1, 0] and arm["factor"] == -0.5
