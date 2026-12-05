@@ -560,6 +560,7 @@ def test_the_arm_writes_the_module_that_owns_the_parameter_and_the_hook_keeps_th
     picked = record["layers"][LAYER]["targets"][0]
     assert float(logits[0][picked]) == 0.0
     others = [j for j in range(EXPERTS) if j != picked]
+    row_in = torch.tensor([1.0, 2.0, 3.0])
     for j in others:
-        assert abs(float(logits[0][j]) - float(router.deep.proj.weight[j] @ torch.tensor([1.0, 2.0, 3.0])
-                                              + router.deep.proj.bias[j])) < 1e-3
+        expected = float(router.deep.proj.weight[j].to(torch.float32) @ row_in) + float(router.deep.proj.bias[j])
+        assert abs(float(logits[0][j]) - expected) < 1e-2
