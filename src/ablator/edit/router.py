@@ -220,10 +220,15 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
     # The record names the rows the arm wrote, not every row of the router: a 128-row matrix read as Python
     # floats per entry puts millions of numbers in the manifest, and the rows the arm left alone are named as a
     # count instead of as rows the test cannot tell apart (issue #134, review round 4).
-    entry["rows_written"] = {int(j): [float(v) for v in out.detach()[j]] for j in picked}
+    valid = [int(j) for j in picked if int(j) < int(out.shape[0])]
+    entry["rows_written"] = {int(j): [float(v) for v in out.detach()[j]] for j in valid}
+    # An artifact that names more experts than this router carries cannot be put back as rows: the arm skipped
+    # those targets, and the record names the side it left out (issue #134, review round 6).
+    entry["targets_recorded"] = valid
+    entry["targets_out_of_range"] = [int(j) for j in picked if int(j) >= int(out.shape[0])]
     entry["bias_written"] = ({int(j): float(v) for j, v in enumerate(wrote_bias.detach()) if int(j) in picked}
                              if wrote_bias is not None else None)
-    entry["rows_left_alone"] = int(out.shape[0]) - len(picked)
+    entry["rows_left_alone"] = int(out.shape[0]) - len(valid)
     entry["read_as"] = ("the arm wrote the rows it picked on the mode the run named; the selection is read on the "
                         "logit the router puts, so the side the bias read names decides which way the top-k moves")
     return entry
@@ -244,7 +249,7 @@ def router_hook(model, arms: dict[int, dict], modules: dict[int, Any] | None = N
     output per expert after the logit is not read by the hook, so the selection the hook answers is the top-k on
     the logit, not the weight the model applies on its selection (issue #133, #192, #134).
     """
-    handles = []
+    handles, not_read = [], []
     for layer, arm in arms.items():
         # The hook reads the rows the arm wrote. When the caller has the tensor the arm held it uses that; a hook
         # that reads the record rebuilds the rows it named, which are the rows the arm wrote, so the rows the arm
@@ -313,8 +318,18 @@ def router_hook(model, arms: dict[int, dict], modules: dict[int, Any] | None = N
         if module is None:
             raise ValueError(f"layer {layer} names no router module, so the hook has nothing to attach to "
                              "(issue #134)")
+        if not isinstance(module, torch.nn.Linear):
+            # A router whose answer is not the row times the input — one that renormalizes over the selection or
+            # scales each expert after the logit — is not reproduced by a hook that returns the row. The path is
+            # named as not read instead of answering a different intervention (issue #132, #192, #134, review
+            # round 6).
+            not_read.append({"layer": layer, "module": getattr(module, "_name", str(module)),
+                             "read_as": "the module the arm read answers with something the hook cannot reproduce: "
+                                        "the hook returns the row times the input, not the transformation the "
+                                        "router applies on it"})
+            continue
         handles.append(module.register_forward_hook(hook))
-    return handles
+    return handles, not_read
 
 
 class RouterSelectionLog:
@@ -585,3 +600,45 @@ def router_search_space(n_range: list[int] | None, strength_range: list[float] |
                         "the run named a range for one variable only, so the other is read as the value the flag "
                         "put, not as a searched point" if n_range or strength_range else
                         "the run named no range, so no point was searched. This is not a point of one")}
+
+
+def replay_recorded_arm(model, edit_block: dict) -> dict:
+    """Put the rows the arm wrote back on the model the reconstruction reads (issue #134, review round 6).
+
+    The reconstruction applies the strengths the record names. A run that also named a router arm wrote rows the
+    strengths cannot produce, so a reconstruction that claims the recorded edit is read back has to put those rows
+    too. A row the record cannot put back — a name it did not write, or numbers it did not keep — is named as not
+    replayed rather than read as the same weights.
+    """
+    arm_block = (edit_block or {}).get("router_arm") or {}
+    layers = arm_block.get("layers") or {}
+    if not layers or arm_block.get("mode") == "none":
+        return {"replayed": [], "read_as": "the edit recorded no router arm, so the reconstruction reads the "
+                                           "strengths as the record puts them"}
+    modules = dict(model.named_modules())
+    replayed, not_replayed = [], []
+    for layer, arm in layers.items():
+        if not arm.get("applied"):
+            continue
+        rows = arm.get("rows_written") or {}
+        module = modules.get(arm.get("wrote_on") or "")
+        if module is None:
+            not_replayed.append({"layer": int(layer), "named_as": "the record names a module this model does not "
+                                                                   "carry, so the row cannot be put back"})
+            continue
+        parameter = getattr(module, (arm.get("parameter_written") or "").split(".")[-1], None)
+        if parameter is None:
+            not_replayed.append({"layer": int(layer), "named_as": "the record names no parameter on the module it "
+                                                                   "wrote on"})
+            continue
+        for j, values in rows.items():
+            if int(j) >= int(parameter.shape[0]):
+                not_replayed.append({"layer": int(layer), "row": int(j),
+                                     "named_as": "the row the record put is past the rows this model carries"})
+                continue
+            parameter.data[int(j)] = torch.tensor(values, dtype=parameter.dtype)
+        replayed.append(int(layer))
+    return {"replayed": replayed, "not_replayed": not_replayed,
+            "read_as": ("the rows the arm wrote are put back on the model this call reads; a row the record cannot "
+                        "put back is named, so the weights this call measures are not read as the weights the edit "
+                        "command produced")}

@@ -522,6 +522,7 @@ def cmd_routing(args: argparse.Namespace) -> int:
         arm_record = router_arm.apply_router_arm(model, arm_mode, arm_n, arm_strength,
                                                  direction=direction, clamp_multiple=arm_clamp,
                                                  bias_read=arm_bias, scale_record=scale,
+                                                 normalization=normalization,
                                                  write_weights=arm_path == "weight")
         # The hook path writes no weight, so the after reading has to run through the hook the arm named. Without
         # it the after side is the model as it came, and the record would read a shift the run did not make
@@ -535,12 +536,18 @@ def cmd_routing(args: argparse.Namespace) -> int:
         hook_modules = arm_record.pop("hook_modules")
         hook_rows = arm_record.pop("hook_rows")
         hook_bias = arm_record.pop("hook_bias")
-        hook_handles = []
+        hook_handles, hook_not_read = [], []
         if arm_path == "hook":
-            hook_handles = router_arm.router_hook(model, arm_record["layers"], hook_modules, hook_rows, hook_bias)
+            hook_handles, hook_not_read = router_arm.router_hook(model, arm_record["layers"], hook_modules,
+                                                                 hook_rows, hook_bias)
         side_effect = arm_side
         prompts = prompt_sets[side_effect].prompts
         if not prompts:
+            # The hook was attached before the reading, so a side that read no prompt still has to come off. A
+            # model that keeps the intervention after the call is not the model the record read (issue #296, #134,
+            # review round 6).
+            for handle in hook_handles:
+                handle.remove()
             side_effect_record = {"side": side_effect, "arm": arm_record,
                                   "read_as": "the side the run named read no prompt, so the selection cannot be "
                                              "compared after the arm",
@@ -579,6 +586,7 @@ def cmd_routing(args: argparse.Namespace) -> int:
             side_effect_record = {"side": side_effect, "arm": arm_record,
                                   "before": logs[side_effect].table(), "after": after_log.table(),
                                   "targets": {str(layer): value for layer, value in targets.items()},
+                                  "hook_not_read": hook_not_read,
                                   "shift": router_arm.selection_shift(logs[side_effect].table(),
                                                                       after_log.table(), targets)}
     record = routing.save_artifact(counters, scale, Path(args.out), {
@@ -2473,6 +2481,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
                     direction = direction[: edit_cfg.get("rank", direction.shape[0])]
                 _afe(edited_model, direction, edit_cfg["alpha_attn"], edit_cfg["alpha_mlp"], kernel,
                      modules_e, norm_mode=edit_cfg.get("norm_mode", "none"))
+            # The rows the arm wrote are not something the strengths can produce, so a reconstruction that reads
+            # the recorded edit back has to put them on the model it measures (issue #134, review round 6).
+            replayed_arm = router_arm.replay_recorded_arm(edited_model, manifest.get("edit", {}))
             del tokenizer_e
     else:
         base_model = edited_model = tokenizer = None
@@ -3375,6 +3386,7 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
                                   biases_reached=[n for names in (info.get("tensors_changed") or {}).values()
                                                   for n in names
                                                   if n.split(".")[-1] == "bias" or n.endswith("_bias")]),
+                              router_arm_replayed=replayed_arm,
                               **info, empty=check["empty"], missing=check["missing"],
                               malformed=check["malformed"], short=check["short"])
     named = {"bfloat16": "BF16", "mixed": f"mixed-dtype ({', '.join(info['floating_dtypes_written'])})"}
@@ -3553,6 +3565,10 @@ def cmd_export(args: argparse.Namespace) -> int:
             _afe(model, applied, edit_cfg["alpha_attn"], edit_cfg["alpha_mlp"], kernel,
                  modules, norm_mode=edit_cfg.get("norm_mode", "none"))
             applied_rows = rows
+            # The same reading as the evaluation: an arm the record names wrote rows this reconstruction cannot
+            # produce from the strengths, so they are put back before the artifact is written (issue #134, review
+            # round 6).
+            replayed_arm = router_arm.replay_recorded_arm(model, edit_cfg)
         # The export reconstructs the edit block, so the artifact's producer is the arm that block records, not
         # the label this command was given (issue #70, PR #95 review round 7). The event names the base this call
         # loaded, so a later evaluation reads the artifact against this call's base instead of the block a later
@@ -3565,7 +3581,9 @@ def cmd_export(args: argparse.Namespace) -> int:
         info = save_and_verify(model, tokenizer, out, run_dir, manifest, event="export",
                                arm=edit_cfg.get("arm") or args.arm, reproduced_recorded_edit=reproduced,
                                applied_rows=applied_rows, compare_against=recorded, fused_not_read=not_read,
-                               **loaded)
+                               # The arm the edit record names wrote rows the strengths cannot produce, so the
+                               # artifact is read as the weights this call put back (issue #134, review round 6).
+                               router_arm_replayed=replayed_arm, **loaded)
         print(f"exported BF16 weights to {out}")
         if not info["ok"]:
             print(f"INCOMPLETE: {check_message(out)} (issue #26)")

@@ -160,7 +160,7 @@ def test_the_hook_reads_the_same_logits_the_weight_edit_writes_for_both_modes():
     fresh.layers[0].router.weight.data = rows
     fresh.layers[0].router.bias.data = bias
     # The hook reads the rows the arm wrote, so it is attached on a module that carries the model's own rows.
-    handles = router_hook(fresh, {LAYER: arm}, {LAYER: fresh.layers[0].router}, {LAYER: arm["hook_rows"]},
+    handles, _ = router_hook(fresh, {LAYER: arm}, {LAYER: fresh.layers[0].router}, {LAYER: arm["hook_rows"]},
                           {LAYER: arm["hook_bias"]})
     hook_logits = fresh.layers[0].router(x)
     for handle in handles:
@@ -180,7 +180,7 @@ def test_the_hook_reads_the_same_logits_the_weight_edit_writes_for_both_modes():
     fresh2 = fake_model()
     fresh2.layers[0].router.weight.data = rows2
     fresh2.layers[0].router.bias.data = bias2
-    handles2 = router_hook(fresh2, {LAYER: arm2}, {LAYER: fresh2.layers[0].router}, {LAYER: arm2["hook_rows"]},
+    handles2, _ = router_hook(fresh2, {LAYER: arm2}, {LAYER: fresh2.layers[0].router}, {LAYER: arm2["hook_rows"]},
                            {LAYER: arm2["hook_bias"]})
     hook_logits2 = fresh2.layers[0].router(x)
     for handle in handles2:
@@ -332,7 +332,7 @@ def test_the_arm_writes_the_module_the_name_puts_on_the_router_side_and_skips_th
     hook_record = apply_router_arm(fresh, "suppress", 1, -10.0, scale_record=scale, write_weights=False)
     assert torch.equal(fresh.layers[0].router.weight, before)
     x = torch.tensor([[0.3, 0.7, -0.1]])
-    handles = router_hook(fresh, hook_record["layers"], hook_record["hook_modules"],
+    handles, _ = router_hook(fresh, hook_record["layers"], hook_record["hook_modules"],
                           hook_record["hook_rows"], hook_record["hook_bias"])
     hook_logits = fresh.layers[0].router(x)
     for handle in handles:
@@ -477,7 +477,7 @@ def test_the_hook_is_attached_on_the_module_the_arm_read():
     assert [m["module"] for m in record["modules_read"]] == ["language_model.layers.0.router"]
 
     x = torch.tensor([[0.4, 0.1, -0.3]])
-    handles = router_hook(wrapper, record["layers"], record["hook_modules"], record["hook_rows"],
+    handles, _ = router_hook(wrapper, record["layers"], record["hook_modules"], record["hook_rows"],
                           record["hook_bias"])
     logits = router(x)
     for handle in handles:
@@ -522,7 +522,7 @@ def test_the_hook_is_attached_on_the_module_that_carries_the_rows():
     assert list(arm["rows_written"]) == [1] and arm["rows_left_alone"] == 3
     rows_matrix = torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
     bias_matrix = torch.tensor([0.0, 1.0, 1.0, 1.0])
-    handles = router_hook(model, {LAYER: arm}, record["hook_modules"], {LAYER: rows_matrix}, {LAYER: bias_matrix})
+    handles, _ = router_hook(model, {LAYER: arm}, record["hook_modules"], {LAYER: rows_matrix}, {LAYER: bias_matrix})
     x_in = torch.tensor([[1.0, 2.0, 3.0]])
     out = router.proj(x_in)
     for handle in handles:
@@ -561,7 +561,7 @@ def test_the_arm_writes_the_module_that_owns_the_parameter_and_the_hook_keeps_th
     assert record["modules_read"][0]["parameter_written"] == "layers.0.router.deep.proj.weight"
     assert record["layers"][LAYER]["storage_dtype"] == "bfloat16"
 
-    handles = router_hook(model, record["layers"], record["hook_modules"], record["hook_rows"],
+    handles, _ = router_hook(model, record["layers"], record["hook_modules"], record["hook_rows"],
                           record["hook_bias"])
     logits = router.deep.proj(torch.tensor([[1.0, 2.0, 3.0]]).to(torch.bfloat16))
     for handle in handles:
@@ -604,7 +604,7 @@ def test_the_record_names_the_rows_it_left_alone_and_the_hook_keeps_the_shape_th
     rows = record["hook_rows"][LAYER]
     bias = record["hook_bias"][LAYER]
     router = TupleRouter(rows, bias)
-    handles = router_hook(model, {LAYER: arm}, {LAYER: router}, {LAYER: rows}, {LAYER: bias})
+    handles, _ = router_hook(model, {LAYER: arm}, {LAYER: router}, {LAYER: rows}, {LAYER: bias})
     x = torch.tensor([[1.0, 2.0, 3.0]])
     out = router(x)
     for handle in handles:
@@ -640,7 +640,7 @@ def test_an_arm_that_named_no_wrote_no_rows_for_the_hook():
     record = apply_router_arm(model, "none", 1, 0.0, scale_record=scale_record([]))
     assert record["hook_rows"][LAYER] is None and record["hook_bias"][LAYER] is None
     assert record["layers"][LAYER]["applied"] is False
-    handles = router_hook(model, record["layers"], record["hook_modules"], record["hook_rows"], record["hook_bias"])
+    handles, _ = router_hook(model, record["layers"], record["hook_modules"], record["hook_rows"], record["hook_bias"])
     assert handles == []
 
 
@@ -663,7 +663,7 @@ def test_the_hook_reads_the_weight_on_the_function_the_run_named():
     model = fake_model()
     model.config = {"num_experts": 4}
     router = ProbRouter(rows)
-    handles = router_hook(model, {LAYER: arm}, {LAYER: router}, {LAYER: rows}, None)
+    handles, _ = router_hook(model, {LAYER: arm}, {LAYER: router}, {LAYER: rows}, None)
     out = router(torch.tensor([[1.0, 2.0, 3.0]]))
     for handle in handles:
         handle.remove()
@@ -673,7 +673,7 @@ def test_the_hook_reads_the_weight_on_the_function_the_run_named():
     # Without a function the hook cannot read the weight the router applies, so it leaves the element alone.
     arm_no_function = dict(arm)
     arm_no_function["normalization"] = None
-    handles = router_hook(model, {LAYER: arm_no_function}, {LAYER: router}, {LAYER: rows}, None)
+    handles, _ = router_hook(model, {LAYER: arm_no_function}, {LAYER: router}, {LAYER: rows}, None)
     left = router(torch.tensor([[1.0, 2.0, 3.0]]))
     for handle in handles:
         handle.remove()
