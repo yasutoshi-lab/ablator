@@ -160,7 +160,8 @@ def test_the_hook_reads_the_same_logits_the_weight_edit_writes_for_both_modes():
     fresh.layers[0].router.weight.data = rows
     fresh.layers[0].router.bias.data = bias
     # The hook reads the rows the arm wrote, so it is attached on a module that carries the model's own rows.
-    handles = router_hook(fresh, {LAYER: arm}, {LAYER: fresh.layers[0].router})
+    handles = router_hook(fresh, {LAYER: arm}, {LAYER: fresh.layers[0].router}, {LAYER: arm["hook_rows"]},
+                          {LAYER: arm["hook_bias"]})
     hook_logits = fresh.layers[0].router(x)
     for handle in handles:
         handle.remove()
@@ -179,7 +180,8 @@ def test_the_hook_reads_the_same_logits_the_weight_edit_writes_for_both_modes():
     fresh2 = fake_model()
     fresh2.layers[0].router.weight.data = rows2
     fresh2.layers[0].router.bias.data = bias2
-    handles2 = router_hook(fresh2, {LAYER: arm2})
+    handles2 = router_hook(fresh2, {LAYER: arm2}, {LAYER: fresh2.layers[0].router}, {LAYER: arm2["hook_rows"]},
+                           {LAYER: arm2["hook_bias"]})
     hook_logits2 = fresh2.layers[0].router(x)
     for handle in handles2:
         handle.remove()
@@ -550,7 +552,8 @@ def test_the_arm_writes_the_module_that_owns_the_parameter_and_the_hook_keeps_th
     assert record["modules_read"][0]["parameter_written"] == "layers.0.router.deep.proj.weight"
     assert record["layers"][LAYER]["storage_dtype"] == "bfloat16"
 
-    handles = router_hook(model, record["layers"], record["hook_modules"])
+    handles = router_hook(model, record["layers"], record["hook_modules"], record["hook_rows"],
+                          record["hook_bias"])
     logits = router.deep.proj(torch.tensor([[1.0, 2.0, 3.0]]).to(torch.bfloat16))
     for handle in handles:
         handle.remove()

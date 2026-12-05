@@ -247,10 +247,10 @@ def router_hook(model, arms: dict[int, dict], modules: dict[int, Any] | None = N
         # The hook reads the rows the arm wrote. When the caller has the tensor the arm held it uses that; a hook
         # that reads the record rebuilds the rows it named, which are the rows the arm wrote, so the rows the arm
         # left alone are read as the module put them (issue #134, review round 4).
-        rows = (rows_by_layer or {}).get(layer)
+        rows = (rows_by_layer or {}).get(layer) or arm.get("hook_rows")
         if rows is None:
             continue
-        bias = (bias_by_layer or {}).get(layer)
+        bias = (bias_by_layer or {}).get(layer) or arm.get("hook_bias")
 
         def hook(_module, _inputs, output, rows=rows, bias=bias, storage_dtype=arm.get("storage_dtype")):
             x = _inputs[0]
