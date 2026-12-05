@@ -517,9 +517,12 @@ def test_the_hook_is_attached_on_the_module_that_carries_the_rows():
     # The record keeps the arm's numbers as lists, so a hook that rebuilds them has to put them on the device the
     # forward reads. The test reads the device the input carries, not the device the record came from.
     arm = record["layers"][LAYER]
-    arm["rows_written"] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
-    arm["bias_written"] = [0.0, 1.0, 1.0, 1.0]
-    handles = router_hook(model, {LAYER: arm}, record["hook_modules"], record["hook_rows"], record["hook_bias"])
+    # The record names the rows the arm wrote, not the whole matrix, so the hook is handed the matrix as the
+    # module carries it.
+    assert list(arm["rows_written"]) == [1] and arm["rows_left_alone"] == 3
+    rows_matrix = torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+    bias_matrix = torch.tensor([0.0, 1.0, 1.0, 1.0])
+    handles = router_hook(model, {LAYER: arm}, record["hook_modules"], {LAYER: rows_matrix}, {LAYER: bias_matrix})
     x_in = torch.tensor([[1.0, 2.0, 3.0]])
     out = router.proj(x_in)
     for handle in handles:
