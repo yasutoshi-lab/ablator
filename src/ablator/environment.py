@@ -17,7 +17,9 @@ from typing import Any
 
 from . import __version__
 
-CHANGES_THE_READING = ("torch", "cuda_available", "gpu", "gpu_count", "transformers")
+# The CUDA build torch runs on and the vLLM version decide the kernels a judge or a generation reads through, so a
+# difference there is two readings (issue #291).
+CHANGES_THE_READING = ("torch", "torch_cuda", "cuda_available", "gpu", "gpu_count", "transformers", "vllm")
 NAMES_ONLY = ("python", "ablator", "lm_eval")
 SEVERITIES = ("changes_the_reading", "names_only", "same", "not_judged")
 
@@ -41,6 +43,9 @@ def collect() -> dict[str, Any]:
         torch = None
     info["torch"] = str(torch.__version__) if torch is not None else "not-installed"
     info["cuda_available"] = bool(torch.cuda.is_available()) if torch is not None else False
+    # The CUDA build torch was compiled against; None for a CPU build (issue #291).
+    cuda_build = getattr(getattr(torch, "version", None), "cuda", None) if torch is not None else None
+    info["torch_cuda"] = str(cuda_build) if cuda_build else "not-built-with-cuda"
     if torch is not None and torch.cuda.is_available():
         info["gpu"] = str(torch.cuda.get_device_name(0))
         info["gpu_count"] = int(torch.cuda.device_count())
@@ -49,6 +54,14 @@ def collect() -> dict[str, Any]:
             info[module] = str(__import__(module).__version__)
         except (ImportError, AttributeError):
             info[module] = "not-installed"
+    # vLLM is read from its installed metadata: importing it starts its own setup, and the version is all the record
+    # needs (issue #291).
+    from importlib import metadata
+
+    try:
+        info["vllm"] = str(metadata.version("vllm"))
+    except metadata.PackageNotFoundError:
+        info["vllm"] = "not-installed"
     return info
 
 
