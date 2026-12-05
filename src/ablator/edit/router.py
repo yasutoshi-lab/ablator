@@ -603,12 +603,12 @@ def router_search_space(n_range: list[int] | None, strength_range: list[float] |
 
 
 def replay_recorded_arm(model, edit_block: dict) -> dict:
-    """Put the rows the arm wrote back on the model the reconstruction reads (issue #134, review round 6).
+    """Put the rows and the bias entries the arm recorded back on the model the reconstruction reads (issue #134,
+    review rounds 6 and 7).
 
-    The reconstruction applies the strengths the record names. A run that also named a router arm wrote rows the
-    strengths cannot produce, so a reconstruction that claims the recorded edit is read back has to put those rows
-    too. A row the record cannot put back — a name it did not write, or numbers it did not keep — is named as not
-    replayed rather than read as the same weights.
+    The reconstruction applies the strengths the record names, which cannot produce a row the arm wrote or an entry
+    the arm read as following the row. A record that names a module this model does not carry, or a row past the
+    rows it carries, is named as not put back rather than read as the same weights.
     """
     arm_block = (edit_block or {}).get("router_arm") or {}
     layers = arm_block.get("layers") or {}
@@ -626,7 +626,8 @@ def replay_recorded_arm(model, edit_block: dict) -> dict:
             not_replayed.append({"layer": int(layer), "named_as": "the record names a module this model does not "
                                                                    "carry, so the row cannot be put back"})
             continue
-        parameter = getattr(module, (arm.get("parameter_written") or "").split(".")[-1], None)
+        parameter_name = (arm.get("parameter_written") or "").split(".")[-1]
+        parameter = getattr(module, parameter_name, None)
         if parameter is None:
             not_replayed.append({"layer": int(layer), "named_as": "the record names no parameter on the module it "
                                                                    "wrote on"})
@@ -639,10 +640,20 @@ def replay_recorded_arm(model, edit_block: dict) -> dict:
                 continue
             parameter.data[int(j)] = torch.tensor(values, dtype=parameter.dtype)
             put.append(int(j))
-        # A layer whose every row the record named is past the rows this model carries put nothing back, so it is
-        # not counted as replayed (issue #134, review round 6).
-        if put:
-            replayed.append({"layer": int(layer), "rows": put})
+        # The arm's reading of the bias entry is part of the edit it made, so the replay puts the entries it named
+        # as well. A record that named the entry as untouched put nothing there (issue #134, review round 7).
+        entries = arm.get("bias_written") or {}
+        bias = getattr(module, "bias", None)
+        put_entries = []
+        for j, value in entries.items():
+            if bias is None or int(j) >= int(bias.shape[0]):
+                not_replayed.append({"layer": int(layer), "entry": int(j),
+                                     "named_as": "the record names a bias entry this model does not carry"})
+                continue
+            bias.data[int(j)] = torch.tensor(float(value), dtype=bias.dtype)
+            put_entries.append(int(j))
+        if put or put_entries:
+            replayed.append({"layer": int(layer), "rows": put, "bias_entries": put_entries})
     return {"replayed": replayed, "not_replayed": not_replayed,
             "read_as": ("the rows the arm wrote are put back on the model this call reads; a row the record cannot "
                         "put back is named, so the weights this call measures are not read as the weights the edit "

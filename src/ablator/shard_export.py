@@ -166,7 +166,8 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                     attn_alphas: dict[int, float], mlp_alphas: dict[int, float],
                     norm_mode: str, model_type: str, moe_experts: str = "shared",
                     expert_count: int | None = None, expert_count_named_by: str | None = None,
-                    layer_count: int | None = None) -> dict[str, Any]:
+                    layer_count: int | None = None,
+                    router_rows: dict[str, dict[int, list[float]]] | None = None) -> dict[str, Any]:
     """Write the edited weights one shard at a time and name what the run read from where (issue #151).
 
     A shard is read, edited and released one at a time. Only the gain vectors a later shard needs stay held,
@@ -249,6 +250,7 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
 
     read_shards: list[str] = []
     written: list[str] = []
+    router_rows_written: dict[str, list[int]] = {}
     copied: list[str] = []
     experts_read: dict[str, dict] = {}
     experts_not_read: dict[str, str] = {}
@@ -256,13 +258,30 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
     mixed: dict[str, dict] = {}
     for shard in sorted(set(mapping.values())):
         held = by_shard[shard]
-        if not any(alpha_of(name) != 0.0 for name in held) and shard not in gain_shards:
+        # A router row the record names lives on a shard this path would otherwise copy, because the strengths do
+        # not reach it. A shard that carries such a row is read and written, so the artifact is not read as the
+        # copy the path made (issue #134, review round 7).
+        router_names = {name for name in (router_rows or {}) if name in held}
+        if not any(alpha_of(name) != 0.0 for name in held) and shard not in gain_shards and not router_names:
             copied.append(shard)
             continue
         read_shards.append(shard)
         stored = stored_dtypes(artifact, shard)
         tensors = load_file(artifact / shard)
         wrote: list[str] = []
+        # The rows the arm wrote are put back here, the way the whole-model path writes them. A parameter the
+        # record names but this shard does not carry is named as not put back (issue #134, review round 7).
+        for name in sorted(router_names):
+            tensor = tensors[name]
+            put = []
+            for j, values in (router_rows or {})[name].items():
+                if int(j) >= int(tensor.shape[0]):
+                    continue
+                tensor[int(j)] = torch.tensor(values, dtype=tensor.dtype)
+                put.append(int(j))
+            if put:
+                wrote.append(name)
+                router_rows_written[name] = put
         for name in sorted(held):
             if targets.get(name) is None or alpha_of(name) == 0.0:
                 continue
@@ -394,6 +413,11 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
             "norm_mode": norm_mode, "model_type": model_type,
             "index": index_name, "index_written": bool(index_name),
             "tensors_named_by_the_index": len(mapping),
+            # The rows the arm wrote are put back on the shard that carries them. A name the record put that this
+            # path does not carry is named as not put back, so the artifact is not read as the arm's edit
+            # (issue #134, review round 7).
+            "router_rows_written": {k: sorted(v) for k, v in router_rows_written.items()},
+            "router_rows_not_put_back": sorted(name for name in (router_rows or {}) if name not in mapping),
             "tensors_the_edit_lands_on": sorted(targets),
             # The decoder the edit reads, and the projections outside it (a vision tower, a layer past the layer
             # count) the edit does not write, as the whole-model path does not. Their dtype on write follows the
