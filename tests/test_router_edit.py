@@ -21,8 +21,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 from ablator.edit.router import (RouterSelectionLog, apply_router_arm, clamp_rows, edit_router,
-                                 reflect_factor, router_hook, router_search_space, selection_shift, suppress_factor,
-                                 target_experts)
+                                 reflect_factor, replay_recorded_arm, router_hook, router_search_space,
+                                 selection_shift, suppress_factor, target_experts)
 
 HIDDEN = 3
 EXPERTS = 4
