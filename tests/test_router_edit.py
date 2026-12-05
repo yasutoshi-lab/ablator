@@ -753,10 +753,11 @@ def test_an_edit_that_named_no_arm_does_not_look_at_the_routers():
 
     # A router named outside a layer path is read as a name, not as a layer number, so an arm that runs on it
     # names the case instead of raising.
-    odd = fake_model()
-    odd.config = {"num_experts": 4}
     # A chooser named `router` with no layer number in its name cannot be read as a layer.
+    odd = nn.Module()
+    odd.config = {"num_experts": 4}
     odd.model = nn.Module()
+    odd.model.layers = nn.ModuleList([])
     odd.model.router = nn.Linear(HIDDEN, EXPERTS)
     record = apply_router_arm(odd, "suppress", 1, -10.0, scale_record=scale_record([]))
     assert record["layers"] == {}
