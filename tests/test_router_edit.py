@@ -1,0 +1,221 @@
+"""The router arm, read as the two modes the tools put, with the side effect measured (issue #134).
+
+The edit path names the router as a module it writes no weight on, so the arm has to name what it wrote: which
+rows, with which factor, which side decided the factor, and which side of the logit the bias enters on. The
+default is off, and a run that named `none` is not a run that scaled a row by 1.
+
+The tests put a router the shape can name: a `nn.Linear` with one row per expert. The reading is about which side
+decided each number, not about a model the test did not load.
+
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import torch
+from torch import nn
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT / "src"))
+
+from ablator.edit.router import (RouterSelectionLog, clamp_rows, edit_router, reflect_factor,
+                                 router_hook, selection_shift, suppress_factor, target_experts)
+
+HIDDEN = 3
+EXPERTS = 4
+LAYER = 0
+
+
+def fake_model():
+    """A model whose router is one row per expert, so the hook has a module to attach to (issue #134)."""
+    model = nn.Module()
+    layer = nn.Module()
+    layer.router = nn.Linear(HIDDEN, EXPERTS)
+    model.layers = nn.ModuleList([layer])
+    return model
+
+
+def scale_record(excluded: list[int]) -> dict:
+    return {"mapping": "difference",
+            "per_layer": {LAYER: {"scale": [0.4, 0.9, None, 0.1],
+                                  "excluded": [{"expert": e, "reason": "named as excluded by the statistics"}
+                                               for e in excluded],
+                                  "rows_read": 2, "selected": [[1, 3], [1, 2]]}}}
+
+
+def test_suppress_only_bites_when_the_bias_the_run_named_is_negative():
+    assert suppress_factor(-10.0) == 0.0
+    assert suppress_factor(-5.0) == 0.5
+    # A run that named 0 puts a factor of 1: the row is unchanged, and the record names that as nothing written.
+    assert suppress_factor(0.0) == 1.0
+
+    rows = torch.arange(1, EXPERTS * HIDDEN + 1, dtype=torch.float32).reshape(EXPERTS, HIDDEN)
+    arm = edit_router(rows, torch.tensor([1.0, 2.0, 3.0, 4.0]), "suppress", 2, -5.0,
+                      scale_record=scale_record([2]))
+    # The statistics put 0.9 on expert 1 and 0.4 on expert 0, and expert 2 is named as excluded, so the arm reads
+    # the top two of what it can pick.
+    assert arm["targets"] == [1, 0]
+    assert torch.allclose(arm["hook_rows"][1], rows[1] * 0.5)
+    assert torch.allclose(arm["hook_rows"][0], rows[0] * 0.5)
+    # The row the arm did not pick stays as the model put it.
+    assert torch.equal(arm["hook_rows"][3], rows[3])
+    assert "the bias -5.0 the run named" in arm["factor_decided_by"]
+
+    # A factor of 1 is named as a row the arm wrote nothing on, not as a scaled row.
+    arm = edit_router(rows, None, "suppress", 2, 0.0, scale_record=scale_record([]))
+    assert "the factor is 1" in arm["factor_decided_by"]
+    assert torch.equal(arm["hook_rows"], rows)
+
+
+def test_the_reflection_factor_is_read_on_the_floor_when_the_strength_runs_past_it():
+    assert reflect_factor(0.2) == (0.8, "the strength 0.2 the run named")
+    # A strength over 1 gives a negative factor: the component is put back on the other side of the plane, so the
+    # record names which side decided it. Past the floor, the floor decides.
+    assert reflect_factor(1.5) == (-0.5, "the floor -0.5; the strength 1.5 the run named is past it")
+
+    rows = torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.7, 0.7, 0.0], [0.0, 0.0, 1.0]])
+    direction = torch.tensor([1.0, 0.0, 0.0])
+    arm = edit_router(rows, None, "reflect", 1, 1.5, direction=direction,
+                      scale_record=scale_record([]))
+    assert arm["targets"] == [1]
+    # The row the arm picked is read against the direction: the component along the direction is taken out with a
+    # negative factor, so it comes back on the other side. A row with no component along the direction is not
+    # written.
+    row = rows[1].to(torch.float32)
+    assert torch.allclose(arm["hook_rows"][1], row - (-0.5) * direction * float(direction @ row))
+    assert torch.allclose(arm["hook_rows"][0], rows[0])
+    assert "the floor -0.5" in arm["factor_decided_by"]
+
+
+def test_the_target_list_cannot_pick_an_expert_the_statistics_named_as_excluded():
+    picked = target_experts(scale_record([2]), LAYER, 3)
+    assert picked["experts"] == [1, 0, 3]
+    assert "excluded experts [2] left out" in picked["read_on"]
+
+    # A layer the statistics read nothing on cannot be picked: that is not a pick of no experts.
+    assert target_experts({"mapping": "difference", "per_layer": {}}, LAYER, 3)["experts"] == []
+    assert "read no layer" in target_experts({"mapping": "difference", "per_layer": {}}, LAYER, 3)["read_as"]
+
+    # The statistics put no value for one expert, so the arm's list is shorter than the number the run named.
+    shorter = target_experts({"mapping": "difference", "per_layer": {LAYER: {"scale": [None, 0.5], "excluded": []}}},
+                             LAYER, 3)
+    assert shorter["experts"] == [1] and shorter["shorter_than_n"]
+
+
+def test_the_bias_side_is_named_apart_from_the_row():
+    rows = torch.tensor([[2.0, 0.0], [0.0, 1.0]])
+    bias = torch.tensor([1.0, 1.0])
+    arm = edit_router(rows, bias, "suppress", 1, -10.0, scale_record={"per_layer": {LAYER: {"scale": [1.0],
+                                                                                            "excluded": [],
+                                                                                            "selected": []}}})
+    assert arm["bias_read"] == "follow_the_row"
+    assert torch.allclose(arm["hook_bias"][0], torch.tensor([0.0, 0.0]))
+    held = edit_router(rows, bias, "suppress", 1, -10.0, bias_read="untouched",
+                       scale_record={"per_layer": {LAYER: {"scale": [1.0], "excluded": [], "selected": []}}})
+    assert torch.allclose(held["hook_bias"][0], torch.tensor([1.0, 1.0]))
+    # The two are different logits: the scaled row plus the bias the arm did not write is not the whole logit
+    # scaled.
+    x = torch.tensor([[1.0, 0.0]])
+    scaled_then_added = arm["hook_rows"][0] @ x[0] + held["hook_bias"][0]
+    whole_scaled = arm["hook_rows"][0] @ x[0] + arm["hook_bias"][0]
+    assert scaled_then_added != whole_scaled
+    assert "the bias entry is read as untouched" in held["bias_read_as"]
+
+
+def test_the_hook_reads_the_same_logits_the_weight_edit_writes():
+    """The arm is the same intervention on both paths, so the logit has to be the same number (issue #134)."""
+    model = fake_model()
+    rows = model.layers[0].router.weight.detach().clone()
+    bias = model.layers[0].router.bias.detach().clone()
+    x = torch.tensor([[0.5, -0.2, 0.9]])
+
+    arm = edit_router(rows, bias, "suppress", 2, -6.0, scale_record=scale_record([]))
+    # The weight path: the rows the arm wrote are put on the module.
+    model.layers[0].router.weight.data = arm["hook_rows"]
+    model.layers[0].router.bias.data = arm["hook_bias"]
+    weight_logits = model.layers[0].router(x)
+
+    fresh = fake_model()
+    fresh.layers[0].router.weight.data = rows
+    fresh.layers[0].router.bias.data = bias
+    handles = router_hook(fresh, {LAYER: arm})
+    hook_logits = fresh.layers[0].router(x)
+    for handle in handles:
+        handle.remove()
+    assert torch.allclose(weight_logits, hook_logits, atol=1e-6)
+
+    # A run that named no arm writes nothing, and the record names that as not applied rather than as a factor of
+    # 1 (issue #134).
+    none = edit_router(rows, bias, "none", 2, 0.0)
+    assert none["applied"] is False and "not read as scaled by 1" in none["read_as"]
+
+
+def test_the_clamp_names_the_rows_that_hit_the_bound_and_the_rows_that_did_not():
+    wide = torch.tensor([[10.0, -10.0, 0.0], [0.1, 0.2, 0.3]])
+    out = wide.clone()
+    record = clamp_rows(out, 3.0)
+    # The first row runs past its own bound; the second sits inside it, so the clamp names it as untouched.
+    assert [h["row"] for h in record["rows_hit"]] == [0]
+    assert record["no_bound_read"] == []
+    assert out[0].min() >= record["rows_hit"][0]["bound"][0] and out[0].max() <= record["rows_hit"][0]["bound"][1]
+    assert torch.equal(out[1], wide[1])
+    assert "the run named no clamp" in edit_router(wide, None, "none", 1, 0.0)["clamp"]["named_as"]
+
+    # A row with no spread answers no bound, which is not a bound of zero.
+    flat = torch.tensor([[1.0, 1.0, 1.0]])
+    record = clamp_rows(flat, 3.0)
+    assert record["rows_hit"] == [] and "no spread" in record["no_bound_read"][0]["named_as"]
+    assert torch.equal(flat[0], torch.tensor([1.0, 1.0, 1.0]))
+
+
+def test_the_selection_shift_is_read_on_the_rows_both_sides_put():
+    before = RouterSelectionLog(_counters(2, "softmax"), "before")
+    after = RouterSelectionLog(_counters(2, "softmax"), "after")
+    row_before = torch.tensor([[[0.2, 0.5, 0.1, 0.2], [0.1, 0.4, 0.2, 0.3]]])
+    # After the arm, the row it scaled no longer wins its position: expert 1 stops being selected.
+    row_after = torch.tensor([[[0.2, 0.2, 0.1, 0.5], [0.1, 0.1, 0.4, 0.3]]])
+    mask = torch.ones(1, 2, dtype=torch.long)
+    before.record(LAYER, row_before, mask)
+    after.record(LAYER, row_after, mask)
+
+    shift = selection_shift(before.table(), after.table(), [1])
+    layer = shift["per_layer"][LAYER]
+    assert layer["rows_compared"] == 2
+    assert layer["top_k_agreement"] == 0.5
+    assert layer["targets_selected_before"] == [1] and layer["targets_selected_after"] == []
+    assert layer["targets_moved_off"] == [1]
+    assert layer["l1_share_distance"] > 0
+
+    # A side that read no row cannot be compared, and it is not read as a distribution of zeros.
+    empty = RouterSelectionLog(_counters(2, "softmax"), "after")
+    shift = selection_shift(before.table(), empty.table(), [1])
+    assert shift["per_layer"][LAYER]["named_as"].startswith("the after side read no row")
+
+    # A row one side read alone is not compared, and the record names which side put the shorter list.
+    long_after = RouterSelectionLog(_counters(2, "softmax"), "after")
+    long_after.record(LAYER, row_after, torch.ones(1, 1, dtype=torch.long))
+    short_before = RouterSelectionLog(_counters(2, "softmax"), "before")
+    short_before.record(LAYER, row_before[:, :1], torch.ones(1, 1, dtype=torch.long))
+    layer = selection_shift(short_before.table(), long_after.table(), [1])["per_layer"][LAYER]
+    assert layer["rows_compared"] == 1
+    assert "shorter of the two sides" in layer["rows_named_by"]
+
+
+def test_the_share_names_the_function_that_produced_it():
+    """A row that happens to sum to 1 is not proof the router normalized it, so the share names nothing when no
+    function was named (issue #192, #134)."""
+    log = RouterSelectionLog(_counters(2), "before")
+    log.record(LAYER, torch.tensor([[[0.2, 0.5, 0.1, 0.2]]]), torch.ones(1, 1, dtype=torch.long))
+    table = log.table()["per_layer"][LAYER]
+    assert table["share"] is None
+    assert "no function named the probability" in table["share_named_by"]
+    shift = selection_shift(log.table(), log.table(), [1])
+    assert shift["per_layer"][LAYER]["share_not_read"] == ["before", "after"]
+
+
+def _counters(top_k: int, normalization: str | None = None):
+    from ablator.extract.routing import RouterCounters
+    return RouterCounters(top_k=top_k, position="all_tokens", normalization=normalization,
+                          normalization_named_by=("the test named it" if normalization else None))
