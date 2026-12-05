@@ -1172,6 +1172,19 @@ def cmd_edit(args: argparse.Namespace) -> int:
     if guard:
         return _refuse(args, run_dir, manifest, "edit", guard)
 
+    # A stored basis (a 2-D direction) is searched over its rank, and the taxonomy split runs its own stages, so
+    # neither runs the kernel-shape search. A `--shape-trials` the call named would be dropped without a word, so
+    # the combination is refused before any model is loaded (issue #292).
+    if getattr(args, "shape_trials", 0) > 0 and (run_dir / "direction" / "direction.safetensors").exists():
+        stored = _load_direction(run_dir)
+        if stored.dim() == 2:
+            print(f"REFUSED: --shape-trials {args.shape_trials} names the kernel-shape search, but the stored "
+                  f"direction is a basis of {stored.shape[0]} row(s), which edit searches over its rank (or splits "
+                  "into taxonomy stages) and never over the kernel shape. Run without --shape-trials, or extract a "
+                  "single direction (issue #292)")
+            return 2
+        del stored
+
     # The base this call loads, recorded with the edit. A later reconstruction or export can run on a different
     # model than the one the edit ran on, so a measurement cannot be attributed to an edit whose base is not
     # named (issue #70, PR #95 review round 18). The commit the revision resolves to is recorded next to the name
@@ -4718,7 +4731,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "overwrite the manifest's `edit` block, so the arm name is what makes each "
                         "call's gates readable after the fact (issue #20)")
     p.add_argument("--shape-trials", type=int, default=0,
-                   help=">0: extended search over kernel shape with this many trials (phase 5)")
+                   help=">0: extended search over kernel shape with this many trials (phase 5). A single "
+                        "direction only: a stored basis is searched over its rank, so the flag is refused on "
+                        "one (issue #292)")
     p.add_argument("--iterations", type=int, default=6,
                    help="binary search iterations per stage. Each iteration evaluates one trial "
                         "(KL + refusal + over-refusal), so this is the cost knob: a small value "
