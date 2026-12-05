@@ -92,20 +92,25 @@ def target_experts(scale_record: dict, layer: int, n: int) -> dict:
             "values": {e: round(val, 6) for val, e in usable[:n]}}
 
 
-def clamp_rows(rows: torch.Tensor, multiple: float) -> dict:
+def clamp_rows(rows: torch.Tensor, multiple: float, targeted: list[int] | None = None) -> dict:
     """The stabilization the run named: each row read against its own mean ± multiple σ (issue #134).
 
     The bound is read per row, not over the whole tensor, because the tool clamps each expert's row on its own
-    spread. A row inside the bound is not read as a row the clamp touched, so the record names the rows that hit
-    it and the bound each one hit. A row that carries no spread answers no bound, which is not a bound of zero.
+    spread. Only the rows the arm wrote are read against it: a row the arm did not pick is named as left alone,
+    because clamping it would report a change the arm did not make. A row inside the bound is not read as a row
+    the clamp touched, so the record names the rows that hit it and the bound each one hit. A row that carries no
+    spread answers no bound, which is not a bound of zero.
 
     A row shorter than multiple² + 1 entries cannot run past its own bound: an extreme entry sits at most
     sqrt(n - 1) σ from the mean, so on a row of 10 entries a 3σ bound is reached only exactly. The record names a
     row that touched the bound by nothing more than that as untouched.
     """
     bound = float(multiple)
-    hit_rows, no_bound = [], []
+    hit_rows, no_bound, left_alone = [], [], []
     for j in range(int(rows.shape[0])):
+        if targeted is not None and j not in targeted:
+            left_alone.append(j)
+            continue
         row = rows[j].detach().to(torch.float64)
         mean = float(row.mean())
         spread = float(row.std(unbiased=False))
@@ -118,9 +123,11 @@ def clamp_rows(rows: torch.Tensor, multiple: float) -> dict:
             hit_rows.append({"row": j, "hits": hits, "mean": round(mean, 6), "sigma": round(spread, 6),
                              "bound": [round(low, 6), round(high, 6)]})
         rows[j] = rows[j].clamp(min=low, max=high)
-    return {"multiple": bound, "rows_hit": hit_rows, "rows_read": int(rows.shape[0]), "no_bound_read": no_bound,
-            "read_as": ("each row is read against its own mean ± the multiple σ the run named; a row inside the "
-                        "bound is not named as touched")}
+    return {"multiple": bound, "rows_hit": hit_rows, "rows_read": len(hit_rows) + len(no_bound),
+            "rows_left_alone": left_alone, "no_bound_read": no_bound,
+            "read_as": ("each row the arm wrote is read against its own mean ± the multiple σ the run named; a "
+                        "row inside the bound is not named as touched, and a row the arm did not pick is named as "
+                        "left alone")}
 
 
 def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int, strength: float,
@@ -190,7 +197,7 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
                              if bias_read == "follow_the_row" else
                              "the bias entry is read as untouched, so the logit is read on the row the arm wrote "
                              "plus the bias the arm did not write")
-    entry["clamp"] = (clamp_rows(out, clamp_multiple) if clamp_multiple is not None else
+    entry["clamp"] = (clamp_rows(out, clamp_multiple, picked) if clamp_multiple is not None else
                       {"named_as": "the run named no clamp, so no row was read against a bound"})
     entry["read_as"] = ("the arm wrote the rows it picked on the mode the run named; the selection is read on the "
                         "logit the router puts, so the side the bias read names decides which way the top-k moves")

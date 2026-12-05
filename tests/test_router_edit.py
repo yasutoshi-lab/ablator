@@ -155,6 +155,22 @@ def test_the_hook_reads_the_same_logits_the_weight_edit_writes():
     assert none["applied"] is False and "not a row read as scaled by 1" in none["read_as"]
 
 
+def test_the_clamp_reads_only_the_rows_the_arm_wrote():
+    """A row the arm did not pick cannot be reported as a row the clamp touched (issue #134)."""
+    wide = torch.tensor([[120.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                         [1.0, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.0, 1.0]])
+    out = wide.clone()
+    record = clamp_rows(out, 3.0, targeted=[1])
+    assert record["rows_hit"] == []
+    assert record["rows_left_alone"] == [0]
+    assert torch.equal(out[0], wide[0])
+    # The row the arm wrote is read against its own bound, and an entry inside it is not named as touched.
+    record = clamp_rows(out, 3.0, targeted=[0])
+    assert record["rows_hit"] and record["rows_hit"][0]["row"] == 0
+    assert record["rows_left_alone"] == [1]
+    assert out[0][0] <= record["rows_hit"][0]["bound"][1]
+
+
 def test_the_clamp_names_the_rows_that_hit_the_bound_and_the_rows_that_did_not():
     # The bound is read on the row's own spread, so it only bites when one entry runs past three sigmas of the
     # row it sits in. The first row's outlier is past its own bound; the second row's entries sit inside theirs;
