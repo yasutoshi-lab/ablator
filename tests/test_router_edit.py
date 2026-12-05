@@ -258,9 +258,11 @@ def test_the_arm_writes_the_module_the_name_puts_on_the_router_side_and_skips_th
                                                             "selected": []}}}
     record = apply_router_arm(model, "suppress", 1, -10.0, scale_record=scale)
     assert record["path"] == "the weight the run wrote"
-    # The factor is 0, so the picked row is written as nothing on that row; the row the arm did not pick stays.
-    assert torch.allclose(model.layers[0].router.weight[1], torch.zeros(HIDDEN))
-    assert torch.equal(model.layers[0].router.weight[0], before[0])
+    # The statistics put the largest value on expert 0, so that is the row the arm picked, and the factor 0 writes
+    # nothing on it. The row the arm did not pick stays as the model put it.
+    assert record["layers"][LAYER]["targets"] == [0]
+    assert torch.allclose(model.layers[0].router.weight[0], torch.zeros(HIDDEN))
+    assert torch.equal(model.layers[0].router.weight[1], before[1])
     assert [s["module"] for s in record["modules_skipped"]] == ["layers.0.shared_expert_gate"]
     assert "scales an expert instead of choosing one" in record["modules_skipped"][0]["read_as"]
 
@@ -271,7 +273,10 @@ def test_the_arm_writes_the_module_the_name_puts_on_the_router_side_and_skips_th
     hook_record = apply_router_arm(fresh, "suppress", 1, -10.0, scale_record=scale, write_weights=False)
     assert torch.equal(fresh.layers[0].router.weight, before)
     x = torch.tensor([[0.3, 0.7, -0.1]])
-    hook_logits = router_hook(fresh, hook_record["layers"])(None, ([x],), None)(None, ([x],), None)
+    handles = router_hook(fresh, hook_record["layers"])
+    hook_logits = fresh.layers[0].router(x)
+    for handle in handles:
+        handle.remove()
     weight_logits = model.layers[0].router(x)
     assert torch.allclose(hook_logits, weight_logits, atol=1e-6)
     assert hook_record["path"].startswith("the hook")
