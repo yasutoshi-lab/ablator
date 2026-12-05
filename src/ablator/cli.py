@@ -1714,26 +1714,19 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # (issue #134, review round 11).
         from .evaluate.divergence import first_token_kl
 
-        search._restore()
-        apply_edit(model, edit_direction,
-                   attn_alphas={i: float(search.kernel[i] * result["alpha_attn"]) for i in range(search.num_layers)},
-                   mlp_alphas={i: float(search.kernel[i] * result["alpha_mlp"]) for i in range(search.num_layers)},
-                   attn_modules=search.modules["attn"], mlp_modules=search.modules["mlp"],
-                   fused_modules=search.modules.get("fused"), norm_mode=args.norm_mode, gammas=search.gammas)
-        router_arm.apply_router_arm(model, getattr(args, "router_mode", "none"), getattr(args, "router_n", 3),
-                                    getattr(args, "router_strength", 0.0), direction=edit_direction,
-                                    clamp_multiple=getattr(args, "router_clamp_sigma", None),
-                                    bias_read=getattr(args, "router_bias", "follow_the_row"),
-                                    scale_record=arm_scale)
+        # The model this call already carries is the combined edit: the strength the search chose was applied, and
+        # the arm wrote its rows on top of it. Restoring the search's snapshot would put back only the tensors the
+        # projection path saves, not the rows the arm wrote, and rebuilding the projection would replace the
+        # stages the record names. The recheck reads the model as this call left it (issue #134, review round 12).
         kl_after = first_token_kl(base_model, model, tokenizer, harmless, batch_size=search.batch_size)
         gates_rechecked = {
             "kl_before_the_arm": result.get("chosen", {}).get("kl"),
             "kl_after_the_arm": kl_after,
             "budget": result["kl_budget"],
             "holds_after_the_arm": kl_after <= result["kl_budget"],
-            "read_as": ("the KL was measured on the projection alone, then on the projection with the arm the run "
-                        "named. The choice the search reported is not read as a choice that holds on the combined "
-                        "edit unless this block says it does"),
+            "read_as": ("the KL was measured on the model this call applied: the strength the search chose, then "
+                        "the arm the run named on top of it. The choice the search reported is not read as a "
+                        "choice that holds on the combined edit unless this block says it does"),
         }
         router_record["gates_rechecked"] = gates_rechecked
 
