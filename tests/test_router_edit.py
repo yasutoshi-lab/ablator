@@ -678,3 +678,33 @@ def test_the_hook_reads_the_weight_on_the_function_the_run_named():
     for handle in handles:
         handle.remove()
     assert torch.allclose(left[1], out[1], atol=1e-6)
+
+
+def test_the_reconstruction_puts_the_rows_the_arm_recorded():
+    """The strengths cannot produce a row the arm wrote, so a reconstruction that reads the recorded edit back has
+    to put the rows the record names. A row it cannot match to the model is named as not put back, and a record
+    that named no arm names the side it read nothing on (issue #134, review round 6)."""
+    model = fake_model()
+    model.config = {"num_experts": 4}
+    block = {"router_arm": {"mode": "suppress", "layers": {LAYER: {
+        "applied": True, "wrote_on": "layers.0.router", "parameter_written": "layers.0.router.weight",
+        "rows_written": {1: [0.0, 0.0, 0.0]}}}}}
+    record = replay_recorded_arm(model, block)
+    assert record["replayed"] == [LAYER]
+    assert torch.allclose(model.layers[0].router.weight[1], torch.zeros(HIDDEN))
+
+    other = fake_model()
+    other.config = {"num_experts": 4}
+    past = {"router_arm": {"mode": "suppress", "layers": {LAYER: {
+        "applied": True, "wrote_on": "layers.0.router", "parameter_written": "layers.0.router.weight",
+        "rows_written": {9: [1.0, 2.0, 3.0]}}}}}
+    record = replay_recorded_arm(other, past)
+    assert record["replayed"] == [] and "past the rows" in record["not_replayed"][0]["named_as"]
+
+    missing = {"router_arm": {"mode": "suppress", "layers": {LAYER: {
+        "applied": True, "wrote_on": "layers.7.router", "parameter_written": "layers.7.router.weight",
+        "rows_written": {1: [0.0, 0.0, 0.0]}}}}}
+    record = replay_recorded_arm(other, missing)
+    assert "does not carry" in record["not_replayed"][0]["named_as"]
+
+    assert "recorded no router arm" in replay_recorded_arm(model, {})["read_as"]
