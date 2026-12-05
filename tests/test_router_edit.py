@@ -342,7 +342,8 @@ def test_the_arm_writes_the_module_the_name_puts_on_the_router_side_and_skips_th
     assert hook_record["path"].startswith("the hook")
     # The record carries the numbers as lists, so the arm's record can be read without the tensor it wrote on.
     # The record names the rows the arm wrote by expert number, not the whole matrix.
-    assert hook_record["layers"][LAYER]["rows_written"][1] == [0.0, 0.0, 0.0]
+    picked = hook_record["layers"][LAYER]["targets"][0]
+    assert hook_record["layers"][LAYER]["rows_written"][picked] == [0.0, 0.0, 0.0]
     assert hook_record["layers"][LAYER]["rows_left_alone"] == 3
 
 
