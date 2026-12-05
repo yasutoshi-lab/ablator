@@ -3554,6 +3554,10 @@ def cmd_export(args: argparse.Namespace) -> int:
                   "(issue #289)")
             return 1
         stages = edit_cfg.get("taxonomy_stages")
+        # A call that read nothing from the record wrote no rows back, so the record names the side it did not
+        # read instead of reading an empty list as a replay that found nothing to put (issue #134, review round 6).
+        replayed_arm = {"replayed": [], "read_as": "this call wrote no weights from the record, so no row the arm "
+                                                    "named was put back"}
         if stages:
             for st in stages:
                 _afe(model, direction[st["rows"][0]: st["rows"][1]], st["alpha_attn"], st["alpha_mlp"], kernel,
