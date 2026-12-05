@@ -4168,7 +4168,15 @@ def cmd_sweep(args: argparse.Namespace) -> int:
                 entry["response_shape"] = data.get("response_shape")
             elif name == "divergence":
                 entry["first_token_kl"] = data.get("first_token_kl")
-                entry["teacher_forced_divergence"] = data.get("teacher_forced_divergence")
+                value = data.get("teacher_forced_divergence")
+                entry["teacher_forced_divergence"] = value
+                # The summary pools the metric the record put a number for. Keying the pool on the
+                # criterion alone left a `teacher_forced_divergence` entry that was always null, so the
+                # table showed a spread the sweep never collected (issue #298). A run that put no value
+                # is not put into the pool, and the key reads as nothing measured.
+                if isinstance(value, (int, float)):
+                    info.append({"run": run_dir.name, "key": "teacher_forced_divergence",
+                                 "value": value, "conditions": seed_conditions(manifest, data, payload)})
             else:
                 entry["overrefusal_rate"] = rate_of(payload)
             # The interval next to the number, read against the criterion this run searched

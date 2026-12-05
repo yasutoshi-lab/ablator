@@ -219,6 +219,20 @@ def test_sweep_command_aggregates(tiny_model_and_tokenizer, tmp_path):
         d = run["refusal_decision"]
         assert "interval_95" in d and "two_se_floor" in d and d["n"] > 0
         assert d["criterion"] == 0.05
+    # issue #298: the summary's teacher-forced row is computed from the values the runs measured. Keying
+    # the pool on the criterion alone made this row always null, so the table carried a spread the sweep
+    # never collected.
+    tfd = summary["spread"]["teacher_forced_divergence"]
+    measured = [run["teacher_forced_divergence"] for run in summary["runs"]]
+    assert all(v is not None for v in measured)
+    assert tfd is not None and tfd["n"] == 2
+    assert tfd["min"] == min(measured) and tfd["max"] == max(measured)
+    assert abs(tfd["mean"] - sum(measured) / 2) < 1e-12
+    # The metric is not a proportion, so the spread is named in its own units and no floor the runs did
+    # not measure on this metric is called the bound it was read against.
+    assert tfd["seed_spread"]["key"] == "teacher_forced_divergence"
+    assert tfd["decision_floor"] is None
+
     # Seed-variation plot regenerated from the runs (4.5 contract).
     assert (tmp_path / "reports" / "sweep-t-seed_variation.png").exists()
 
