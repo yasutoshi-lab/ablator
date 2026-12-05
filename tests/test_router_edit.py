@@ -329,7 +329,14 @@ def test_the_arm_names_a_chooser_whose_rows_cannot_be_read_as_one_per_expert():
     bare.config = {"num_experts": 4}
     bare.layers[0].router = nn.Module()
     record = apply_router_arm(bare, "suppress", 1, -10.0, scale_record=scale_record([]))
-    assert "carries no weight the arm can write" in record["modules_skipped"][0]["read_as"]
+    assert "carries no rows that can be matched to the expert count" in record["modules_skipped"][0]["read_as"]
+    assert record["modules_skipped"][0]["parameters_named"] == []
+
+    # A model that put no expert count cannot be matched against a row, so the record names the side that put
+    # nothing rather than reading the first parameter as the expert set.
+    no_count = fake_model()
+    record = apply_router_arm(no_count, "suppress", 1, -10.0, scale_record=scale_record([]))
+    assert "nothing put" in record["modules_skipped"][0]["read_as"]
 
 
 def test_the_arm_writes_the_module_the_router_contains_when_the_rows_match_the_expert_count():
