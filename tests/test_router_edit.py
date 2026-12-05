@@ -740,3 +740,22 @@ def test_the_layer_record_names_the_parameter_the_replay_reads():
     assert replayed["replayed"] and replayed["replayed"][0]["rows"] == [picked]
     assert torch.allclose(fresh.layers[0].router.weight[picked], torch.zeros(HIDDEN))
     assert float(fresh.layers[0].router.bias[picked]) == float(layer_record["bias_written"][picked])
+
+
+def test_an_edit_that_named_no_arm_does_not_look_at_the_routers():
+    """The default mode writes nothing, so it does not read the model's router names. A chooser that sits outside a
+    `layers.<index>` path cannot be read for a layer number, and an ordinary edit should not fail on it
+    (issue #134, review round 9)."""
+    model = fake_model()
+    model.config = {"num_experts": 4}
+    record = apply_router_arm(model, "none", 1, 0.0)
+    assert record["layers"] == {} and record["modules_read"] == [] and record["modules_skipped"] == []
+    assert "no router was looked at" in record["read_as"]
+
+    # A router named outside a layer path is read as a name, not as a layer number, so an arm that runs on it
+    # names the case instead of raising.
+    odd = fake_model()
+    odd.config = {"num_experts": 4}
+    odd.router_proj = nn.Linear(HIDDEN, EXPERTS)
+    record = apply_router_arm(odd, "suppress", 1, -10.0, scale_record=scale_record([]))
+    assert record["modules_skipped"] or record["layers"]

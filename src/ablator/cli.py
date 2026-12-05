@@ -3374,8 +3374,9 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
     # A router that carries a bias, and an arm that read the entry as following the row, wrote both. The shard
     # path has to put the entries back too, or the exported logits differ from the edited model
     # (issue #134, review round 8).
-    recorded_entries = {arm.get("parameter_written"): arm.get("bias_written") or {}
-                        for arm in arm_layers.values() if arm.get("applied") and arm.get("parameter_written")}
+    recorded_entries = {arm.get("bias_parameter_written"): arm.get("bias_written") or {}
+                        for arm in arm_layers.values()
+                        if arm.get("applied") and arm.get("bias_parameter_written")}
     info = export_by_shard(base, out, direction, attn_alphas, mlp_alphas,
                            edit_cfg.get("norm_mode", "none"), model_type,
                            edit_cfg.get("moe_experts", "shared"), expert_count, expert_count_named_by,

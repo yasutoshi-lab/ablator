@@ -492,6 +492,16 @@ def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch
     hook_bias_by_layer: dict[int, torch.Tensor | None] = {}
     looked_at, skipped = [], []
     count, count_named_by = expert_count_from(getattr(model, "config", None))
+    # A run that named no arm wrote no row, so it does not look at the routers at all. A model that puts its
+    # chooser outside a `layers.<index>` path cannot be read for a layer number, and an ordinary edit that asked
+    # for no intervention should not fail on that (issue #134, review round 9).
+    if mode == "none":
+        return {"mode": "none", "path": ("the weight the run wrote" if write_weights else
+                                         "the hook, with no weight written"), "layers": {},
+                "hook_modules": {}, "hook_rows": {}, "hook_bias": {},
+                "modules_read": [], "modules_skipped": [],
+                "read_as": "the run named no router arm, so no row was written and no router was looked at. This "
+                           "is not a row read as scaled by 1 or as projected with a strength of 0"}
     for name, module in model.named_modules():
         if router_side_word(name) is None:
             continue
@@ -554,6 +564,10 @@ def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch
         # arm wrote on, not only the module the arm looked at (issue #134, review round 7).
         entry = {k: v for k, v in arm.items() if not torch.is_tensor(v)}
         entry["wrote_on"], entry["parameter_written"] = wrote_on, wrote_param
+        # The entry the arm named lives on the module's bias parameter, not on the weight. A replay that keys the
+        # entries by the weight name would write a scalar into a row of the weight (issue #134, review round 9).
+        entry["bias_parameter_written"] = (f"{wrote_on}.bias" if wrote_param.endswith(".weight") else
+                                           (arm.get("bias_written") and wrote_param))
         arms[layer] = entry
         # A run that named no arm wrote no rows, so there is nothing for the hook to read. Reading the key as if
         # it were put would fail on an ordinary `edit` call that asked for no intervention (issue #134, review
