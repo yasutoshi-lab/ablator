@@ -523,8 +523,9 @@ HASHED_SIDE_FILES = ("config.json", "generation_config.json", "tokenizer.json", 
                      "special_tokens_map.json", "added_tokens.json", "chat_template.jinja", "chat_template.json",
                      "tokenizer.model", "vocab.json", "merges.txt", "vocab.txt", "spiece.model")
 
-# The checkpoint transformers reads from a dir, in the order it prefers them: an index names its shards, and a
-# safetensors checkpoint is read before a PyTorch one (PR #360 review round 1).
+# The checkpoint transformers reads from a dir, in the order it prefers them: a safetensors checkpoint before a
+# PyTorch one, and within a format the single file before the shards its index names (PR #360 review rounds 1
+# and 2).
 CHECKPOINT_ORDER = (("model.safetensors.index.json", "model.safetensors"),
                     ("pytorch_model.bin.index.json", "pytorch_model.bin"))
 
@@ -537,6 +538,10 @@ def loaded_weight_files(path: Path) -> list[Path]:
     before, every weight file it holds.
     """
     for index_name, single in CHECKPOINT_ORDER:
+        # The single checkpoint is read before its index, as transformers reads a dir that holds both (PR #360
+        # review round 2).
+        if (path / single).is_file():
+            return [path / single]
         index = path / index_name
         if index.is_file():
             try:
@@ -546,8 +551,6 @@ def loaded_weight_files(path: Path) -> list[Path]:
                 shards = []
             if shards:
                 return [path / name for name in shards]
-        if (path / single).is_file():
-            return [path / single]
     return sorted(path.glob("*.safetensors")) + sorted(path.glob("*.bin"))
 
 

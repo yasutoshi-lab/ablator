@@ -98,3 +98,17 @@ def test_a_hash_that_fails_after_the_load_keeps_the_load_in_the_slots(tmp_path, 
     info = provenance.verify("org/model", "main", device="cpu", loader_slot=loader_slot, cap_slot=cap_slot)
     assert loader_slot == {"resolved_class": "X"} and cap_slot["loaded_by_this_call"] is True
     assert info["weight_files"] is None and "could not be read" in info["hashes_read_from"]
+
+
+def test_a_single_checkpoint_is_read_before_its_index():
+    """PR #360 review round 2: transformers loads `model.safetensors` before the shards an index beside it names."""
+    import json
+    import tempfile
+    from pathlib import Path
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp)
+        (path / "model.safetensors").write_bytes(b"single")
+        (path / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {"a": "model-00001-of-00002.safetensors"}}), encoding="utf-8")
+        assert [f.name for f in provenance.loaded_weight_files(path)] == ["model.safetensors"]
