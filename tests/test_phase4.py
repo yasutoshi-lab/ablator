@@ -230,8 +230,12 @@ def test_sweep_command_aggregates(tiny_model_and_tokenizer, tmp_path):
     assert abs(tfd["mean"] - sum(measured) / 2) < 1e-12
     # The metric is not a proportion, so the spread is named in its own units and no floor the runs did
     # not measure on this metric is called the bound it was read against.
-    assert tfd["seed_spread"]["key"] == "teacher_forced_divergence"
+    assert tfd["seed_spread"]["metric"] == "teacher_forced_divergence"
+    assert tfd["seed_spread"]["units"] == "the metric's own units"
+    # The floor a spread is read against is the one each run measured on its own items for that metric. The
+    # sweep measured no floor on teacher-forced divergence, so the record names the bound it did not read.
     assert tfd["decision_floor"] is None
+    assert "no" in tfd["floor_decided_by"] or "not" in tfd["floor_decided_by"]
 
     # Seed-variation plot regenerated from the runs (4.5 contract).
     assert (tmp_path / "reports" / "sweep-t-seed_variation.png").exists()
