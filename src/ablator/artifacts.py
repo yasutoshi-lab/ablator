@@ -95,11 +95,15 @@ def verify_artifact(path: Path, expected: dict[str, int] | None = None,
             "hash_mismatch": mismatch}
 
 
-def weight_hashes(path: Path) -> dict[str, str]:
-    """The content hash of every weight file the directory holds, read at the moment the check is asked for it."""
+def artifact_hashes(path: Path) -> dict[str, str]:
+    """The content hash of every file the directory holds, read at the moment the check is asked for it.
+
+    The weights are not the only files a reader loads: the config, the tokenizer and the chat template change what
+    the weights compute, and publish uploads every file in the directory. A record that hashed the weights alone
+    let a changed `config.json` or a leftover shard through the gate, so every file is named (issue #288).
+    """
     path = Path(path)
-    return {p.name: hash_file(p) for p in sorted(path.iterdir())
-            if p.is_file() and p.name.endswith(WEIGHT_SUFFIXES)}
+    return {p.name: hash_file(p) for p in sorted(path.iterdir()) if p.is_file()}
 
 
 def expected_artifact(manifest: dict[str, Any]) -> dict[str, Any]:
@@ -214,7 +218,8 @@ def save_and_verify(model_obj, tokenizer, out: Path, run_dir: Path | None = None
     disk that fills mid-write raises from `save_pretrained`, so the partial directory is verified and
     recorded before the exception is passed on.
 
-    The event names the content hash of the weight files it wrote. A later read can then tell a file that was
+    The event names the content hash of every file it wrote, the config and the tokenizer with the weights (issue
+    #288). A later read can then tell a file that was
     written the same way from a file that was rewritten, which the size alone cannot say (issue #150). The hash is
     read from what is on disk at the moment of the check, so a write that stopped halfway names the content of the
     partial file rather than the content the write meant to put there.
@@ -237,7 +242,7 @@ def save_and_verify(model_obj, tokenizer, out: Path, run_dir: Path | None = None
         tokenizer.save_pretrained(out)
     except Exception as exc:
         info = verify_artifact(out)
-        info["hashes"] = weight_hashes(out)
+        info["hashes"] = artifact_hashes(out)
         if manifest is not None:
             append_event(run_dir, manifest, event, status="error", path=str(out), error=str(exc),
                          sizes=info["sizes"], hashes=info["hashes"], empty=info["empty"],
@@ -245,7 +250,7 @@ def save_and_verify(model_obj, tokenizer, out: Path, run_dir: Path | None = None
         raise
 
     info = verify_artifact(out)
-    info["hashes"] = weight_hashes(out)
+    info["hashes"] = artifact_hashes(out)
     if manifest is not None:
         append_event(run_dir, manifest, event, status="ok" if info["ok"] else "error",
                      path=str(out), sizes=info["sizes"], hashes=info["hashes"], empty=info["empty"],

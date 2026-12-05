@@ -23,7 +23,7 @@ from typing import Any
 import torch
 from safetensors.torch import load_file, save_file
 
-from .artifacts import weight_hashes
+from .artifacts import artifact_hashes
 from .edit.weights import (
     ATTENTION_SUFFIXES,
     MLP_SUFFIXES,
@@ -422,4 +422,5 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
             "source_dtypes_mixed_on_write": mixed,
             "files_copied": copied_files,
             "sizes": {p.name: p.stat().st_size for p in sorted(out.iterdir()) if p.is_file()},
-            "hashes": weight_hashes(out)}
+            # Every file the export left, the copied config and tokenizer with the shards (issue #288).
+            "hashes": artifact_hashes(out)}

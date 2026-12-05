@@ -70,9 +70,8 @@ def test_the_save_event_names_the_content_hash_of_the_files_it_wrote(tmp_path):
     info = save_and_verify(writer, FakeWriter({}), tmp_path / "artifacts", tmp_path, manifest,
                            event="save", arm="layer-38")
     recorded = manifest_mod.load(tmp_path)["events"][0]["details"]["hashes"]
-    assert recorded == {"model-00001-of-00002.safetensors": sha("x" * 10)}
-    # A tokenizer file is not a weight file, so no content hash is named for it.
-    assert "tokenizer_config.json" not in recorded
+    # Every file the save wrote is named, the tokenizer with the weights: publish uploads all of them (issue #288).
+    assert recorded == {"model-00001-of-00002.safetensors": sha("x" * 10), "tokenizer_config.json": sha("{}")}
     assert info["hashes"] == recorded
 
 
