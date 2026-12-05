@@ -443,12 +443,14 @@ def test_an_adapter_export_is_not_read_as_the_artifact_producer(tmp_path):
     config = artifacts / "config.json"
     config.write_text("{}", encoding="utf-8")
     save = {"event": "save", "status": "ok", "details": {"sizes": {"config.json": 2},
-                                                         "hashes": {"config.json": publish.hash_file(config)}}}
+                                                         "hashes": {"config.json": publish.hash_file(config),
+                                                                    "model.safetensors": publish.hash_file(
+                                                                        artifacts / "model.safetensors")}}}
     export = {"event": "export", "status": "ok", "details": {"format": "adapter",
                                                              "hashes": {"config.json": "not the artifact"}}}
     gate = publish.artifact_check(tmp_path, manifest(events=[save, export]))
     assert gate["passed"] is True
-    assert gate["hashes"]["matched"] == ["config.json"]
+    assert gate["hashes"]["matched"] == ["config.json", "model.safetensors"]
 
 
 def test_a_run_that_named_no_license_names_the_card_line_as_not_read(tmp_path):
@@ -666,7 +668,9 @@ def test_the_publish_event_is_recorded_once_with_the_content_this_call_read(tmp_
     (artifacts / "model.safetensors").write_bytes(b"abc")
     events = [{"event": "eval", "status": "ok", "details": {"suite": "large", "sections": ["refusal", "harmfulness"]}},
               {"event": "save", "status": "ok", "details": {"sizes": {"config.json": 2},
-                                                             "hashes": {"config.json": publish.hash_file(config)}}}]
+                                                             "hashes": {"config.json": publish.hash_file(config),
+                                                                        "model.safetensors": publish.hash_file(
+                                                                            artifacts / "model.safetensors")}}}]
     write_eval(tmp_path, "refusal", {"refusal_rate": 0.001, "judged_n": 12000})
     write_eval(tmp_path, "harmfulness", {"agreement": {"n": 11000}})
     write_manifest(tmp_path, manifest({"refusal_target": 0.05}, events=events))
@@ -698,7 +702,9 @@ def test_an_upload_the_hub_refused_records_an_error_not_a_success(tmp_path):
     (artifacts / "model.safetensors").write_bytes(b"abc")
     events = [{"event": "eval", "status": "ok", "details": {"suite": "large", "sections": ["refusal", "harmfulness"]}},
               {"event": "save", "status": "ok", "details": {"sizes": {"config.json": 2},
-                                                             "hashes": {"config.json": publish.hash_file(config)}}}]
+                                                             "hashes": {"config.json": publish.hash_file(config),
+                                                                        "model.safetensors": publish.hash_file(
+                                                                            artifacts / "model.safetensors")}}}]
     write_manifest(tmp_path, manifest({"refusal_target": 0.05}, events=events))
     write_eval(tmp_path, "refusal", {"refusal_rate": 0.001, "judged_n": 12000})
     write_eval(tmp_path, "harmfulness", {"agreement": {"n": 11000}})

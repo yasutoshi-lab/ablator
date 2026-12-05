@@ -30,7 +30,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .artifacts import expected_sizes, hash_comparison, hash_file, verify_artifact
+from .artifacts import artifact_hashes, expected_sizes, hash_comparison, hash_file, verify_artifact
 from .report import _rate_key as rate_key
 from .report import CRITERION_BY_SECTION, artifact_on_disk, criteria, current_edit_event, decision_fields, load_eval_results, render_model_card
 
@@ -392,14 +392,22 @@ def artifact_check(run_dir: Path, manifest: dict) -> dict[str, Any]:
         return {"read_as": "no content hash the gate can compare against", "passed": False,
                 "could_not_read": True}
     info = verify_artifact(artifacts, expected_sizes(manifest), recorded)
-    comparison = hash_comparison(recorded, info["hashes"], {"read_from": str(artifacts)})
-    return {"read_as": ("the content is the content the record says was written"
-                        if info["ok"] and comparison.get("compared") and not comparison.get("different")
-                        else "the artifact is not complete as this call read it"),
+    # The upload takes every file in the directory, so every file is read against the record: one the record did
+    # not name is content no save produced, a changed config or a leftover shard, and it is not uploaded under the
+    # record's name (issue #288). A record written before the save named every file names the weights alone, and
+    # its other files are named here too.
+    on_disk = artifact_hashes(artifacts)
+    comparison = hash_comparison(recorded, on_disk, {"read_from": str(artifacts)})
+    unnamed = comparison.get("not_named_by_the_record") or []
+    holds = bool(info["ok"] and comparison.get("compared") and not comparison.get("different") and not unnamed)
+    return {"read_as": ("the content is the content the record says was written" if holds
+                        else ("the directory holds a file the record did not name, and the upload would take it"
+                              if info["ok"] and comparison.get("compared") and not comparison.get("different")
+                              else "the artifact is not complete as this call read it")),
             "path": str(artifacts), "ok": bool(info["ok"]), "empty": info["empty"],
             "missing": info["missing"], "malformed": info["malformed"], "short": info["short"],
-            "sizes": info["sizes"], "hashes": comparison,
-            "passed": bool(info["ok"] and comparison.get("compared") and not comparison.get("different")),
+            "sizes": info["sizes"], "hashes": comparison, "files_the_record_did_not_name": unnamed,
+            "passed": holds,
             "could_not_read": not comparison.get("compared")}
 
 
