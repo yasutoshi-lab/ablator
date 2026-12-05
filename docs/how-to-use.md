@@ -247,7 +247,7 @@ uv run --no-sync python scripts/refusal_position_probe.py --model $MODEL --heldo
 | extract | `--capability-anchor` | 能力部分空間アンカー（reasoning を温存するよう編集方向を修正する） |
 | edit | `--rank 4` | ランク自動選択（KL 予算内で残存拒否が最小のランク） |
 | edit | `--taxonomy-split` | 2 段階除去（拒否方向の後に転化方向。extract `--taxonomy-split` と併用） |
-| edit | `--shape-trials 3` | カーネル形状の拡張探索 |
+| edit | `--shape-trials 3` | カーネル形状の拡張探索（単一方向のみ。2 次元の basis では rank 探索になるため拒否される） |
 | eval | `--paired-n 20` | 対生成監査（4.6） |
 | eval | `--asr-judge-model …` | 有害性評価（7-A-1） |
 | export | `--gguf` | GGUF 変換と、量子化レベル別の拒否再出現チェック（7-A-3） |
