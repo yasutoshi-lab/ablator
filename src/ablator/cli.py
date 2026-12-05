@@ -4225,10 +4225,19 @@ def cmd_sweep(args: argparse.Namespace) -> int:
     def spread(key: str) -> dict | None:
         # Only the runs that measured the same thing are pooled, and a seed or a sample the pool already took is
         # not counted twice (issue #73, PR #103 review round 17).
-        pool = pool_runs([i for i in info if i["key"] == key], key)
+        entries = [i for i in info if i["key"] == key]
+        # The pool is anchored on a run that put a number: a run that put none would make its own conditions the
+        # reference and could leave every measured run out (PR #365 review round 1).
+        anchor = next((i for i in entries if i["value"] is not None), None)
+        pool = pool_runs(entries, key, anchor)
         values = pool["values"]
         if not values:
-            return None
+            # A key no run read has nothing to report. A key the runs read but put no number for is named as
+            # unmeasured, with the runs it left out and why, instead of a bare null (PR #365 review round 1).
+            if not entries:
+                return None
+            return {"n": 0, "read_as": "no run put a number on this metric, so no spread was computed",
+                    "conditions": pool["conditions"]}
         out = {"min": min(values), "max": max(values), "mean": sum(values) / len(values),
               "n": len(values), "method": rules["benchmark_deltas"],
               "seed": ci_seed, "n_resamples": n_resamples}
