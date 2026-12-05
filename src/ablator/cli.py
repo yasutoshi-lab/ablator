@@ -3356,6 +3356,16 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
     # expert count the shard path can match a shape against is the one this call read from config.json, not the
     # one the run put in its own record (issue #132).
     expert_count, expert_count_named_by = expert_count_from(config)
+    # The shard path applies the strengths the record names. A router arm wrote rows the strengths cannot
+    # produce, and this path reads a shard as a whole tensor rather than as the module the arm wrote on, so the
+    # rows the record names are not put back here. The record says which side it did not reproduce (issue #134,
+    # review round 6).
+    arm_layers = ((edit_cfg.get("router_arm") or {}).get("layers") or {})
+    wrote = {layer: arm for layer, arm in arm_layers.items() if arm.get("applied")}
+    replayed_arm = {"replayed": [], "read_as": ("the shard path applies the strengths, so no row the arm named was "
+                                                 "put back" if wrote else
+                                                 "the edit recorded no router arm, so the strengths are read as the "
+                                                 "record puts them")}
     info = export_by_shard(base, out, direction, attn_alphas, mlp_alphas,
                            edit_cfg.get("norm_mode", "none"), model_type,
                            edit_cfg.get("moe_experts", "shared"), expert_count, expert_count_named_by,
