@@ -171,34 +171,39 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
     else:
         if direction is None:
             raise ValueError("reflect reads the row against the direction, so the run has to put one (issue #134)")
-        r = normalize_direction(direction.to(torch.float32))
+        r = normalize_direction(direction.to(torch.float32)).to(out.device)
         factor, decided_by = reflect_factor(strength)
         for j in picked:
             if j >= int(out.shape[0]):
                 entry.setdefault("out_of_range", []).append(j)
                 continue
             row = out[j].detach().to(torch.float32)
-            out[j] = row - factor * r * float(r @ row)
-            if wrote_bias is not None and bias_read == "follow_the_row":
-                b = wrote_bias[j].detach().to(torch.float32)
-                wrote_bias[j] = b - factor * r * float(r @ b)
+            along = float(r @ row)
+            # The factor is the multiplier the run named for the component along the direction, so the row keeps
+            # its part outside the direction and takes the factor on the part inside it. A negative factor is the
+            # sign the reflection puts on that part, not a weaker removal.
+            out[j] = row - along * r + factor * along * r
 
     entry["factor"] = factor
-    entry["hook_rows"] = out
-    entry["hook_bias"] = wrote_bias
-    # The record's numbers are read off the tensor the arm wrote, detached from the graph the module carries.
-    # They are kept unrounded, so a later reading of the same numbers through the hook is not a rounded copy of
-    # the record.
-    entry["rows_written"] = [[float(v) for v in out.detach()[j]] for j in range(int(out.shape[0]))]
-    entry["bias_written"] = ([float(v) for v in wrote_bias.detach()] if wrote_bias is not None else None)
     entry["factor_decided_by"] = decided_by
     entry["bias_read_as"] = ("the row's bias entry takes the same operation as the row, so the logit is read on the "
                              "scaled side of both"
-                             if bias_read == "follow_the_row" else
-                             "the bias entry is read as untouched, so the logit is read on the row the arm wrote "
-                             "plus the bias the arm did not write")
+                             if bias_read == "follow_the_row" and mode == "suppress" else
+                             ("the row's bias entry is one number, so the direction cannot be read against it: the "
+                              "arm writes the entry as the same operation on the scalar, which for a direction "
+                              "reading is nothing. The logit is read on the row the arm wrote plus the entry the "
+                              "arm did not change"
+                              if bias_read == "follow_the_row" else
+                              "the bias entry is read as untouched, so the logit is read on the row the arm wrote "
+                              "plus the bias the arm did not write"))
     entry["clamp"] = (clamp_rows(out, clamp_multiple, picked) if clamp_multiple is not None else
                       {"named_as": "the run named no clamp, so no row was read against a bound"})
+    # The numbers the record keeps are the ones the arm ended with, after the clamp the run named, so the hook
+    # path reads the same rows the weight path wrote (issue #134, review round 1).
+    entry["hook_rows"] = out
+    entry["hook_bias"] = wrote_bias
+    entry["rows_written"] = [[float(v) for v in out.detach()[j]] for j in range(int(out.shape[0]))]
+    entry["bias_written"] = ([float(v) for v in wrote_bias.detach()] if wrote_bias is not None else None)
     entry["read_as"] = ("the arm wrote the rows it picked on the mode the run named; the selection is read on the "
                         "logit the router puts, so the side the bias read names decides which way the top-k moves")
     return entry
@@ -273,19 +278,18 @@ class RouterSelectionLog:
         read = self.counters.record(layer, output, mask)
         if not read.get("counted"):
             return read
-        view = self.counters.rows_view(output if isinstance(output, torch.Tensor) else
-                                       max((t for t in output if isinstance(t, torch.Tensor)), key=lambda t: int(t.shape[-1])),
-                                       mask)
-        if view is None:
+        # The selection is the one the counters read: a router that answered with indices put the selection
+        # itself, and reading a top-k on the widest tensor could name a different expert set than the one the
+        # router chose (issue #133, #134, review round 1).
+        selection = self.counters.selection(output, mask)
+        if not selection.get("counted"):
             return read
-        k = min(self.counters.top_k, int(view.shape[-1]))
-        # The positions the row actually carries are the ones the mask names, so a pad position does not add a
-        # selection the router never made (issue #133, #134).
-        for r in range(int(view.shape[0])):
-            for pos in self.counters.positions_read(r, mask):
-                values = view[r][pos].float()
+        picked = selection["picked"]
+        k = min(self.counters.top_k, int(picked.shape[-1]))
+        for row in range(int(picked.shape[0])):
+            for pos in self.counters.positions_read(row, mask):
                 self.selected.setdefault(layer, []).append(
-                    [int(e) for e in torch.topk(values, k).indices.tolist()])
+                    sorted(int(e) for e in picked[row][pos].tolist()[:k]))
         return read
 
     def table(self) -> dict:
@@ -475,8 +479,10 @@ def router_search_space(n_range: list[int] | None, strength_range: list[float] |
                 points.append({"n": int(count), "strength": float(value)})
     return {"variables": [name for name, given in (("n", n_range), ("strength", strength_range)) if given],
             "points": points,
-            "read_as": ("the grid the run named, read as points the search can evaluate. The sampler puts density "
-                        "on one variable, so a two-variable space is named as a grid, not as TPE"
+            "read_as": ("the grid the run put as points the search could evaluate. This call ran the arm at the "
+                        "point the flags named, so the grid is recorded as the points the run put, not as points "
+                        "the search evaluated. The sampler puts density on one variable, so a two-variable space "
+                        "is named as a grid, not as TPE"
                         if n_range and strength_range else
                         "the run named a range for one variable only, so the other is read as the value the flag "
                         "put, not as a searched point" if n_range or strength_range else

@@ -80,16 +80,29 @@ def test_the_reflection_factor_is_read_on_the_floor_when_the_strength_runs_past_
 
     rows = torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.7, 0.7, 0.0], [0.0, 0.0, 1.0]])
     direction = torch.tensor([1.0, 0.0, 0.0])
-    arm = edit_router(rows, None, "reflect", 1, 1.6, direction=direction,
-                      scale_record=scale_record([]))
-    assert arm["targets"] == [1]
-    # The row the arm picked is read against the direction: the component along the direction is taken out with a
-    # negative factor, so it comes back on the other side. A row with no component along the direction is not
-    # written.
-    row = rows[1].to(torch.float32)
-    assert torch.allclose(arm["hook_rows"][1], row - (-0.5) * direction * float(direction @ row))
-    assert torch.allclose(arm["hook_rows"][0], rows[0])
+    # The factor is the share of the component along the direction that stays, so a strength of 1 takes the
+    # component out and a strength past the floor puts it back with the sign the floor decided.
+    arm = edit_router(rows, None, "reflect", 1, 1.0, direction=direction, scale_record=scale_record([]))
+    assert arm["targets"] == [1] and arm["factor"] == 0.0
+    assert torch.allclose(arm["hook_rows"][1], torch.tensor([0.0, 0.0, 0.0]))
+
+    arm = edit_router(rows, None, "reflect", 2, 1.6, direction=direction, scale_record=scale_record([]))
+    assert arm["targets"] == [1, 0] and arm["factor"] == -0.5
     assert "the floor -0.5" in arm["factor_decided_by"]
+    # The row the arm wrote keeps its part outside the direction and takes the factor on the part inside it.
+    row = rows[1].to(torch.float32)
+    assert torch.allclose(arm["hook_rows"][1], row + (-0.5 - 1.0) * direction * float(direction @ row))
+    assert torch.allclose(arm["hook_rows"][0], torch.tensor([-0.5, 0.0, 0.0]))
+
+    # A row's bias entry is one number, so the direction cannot be read against it: the arm leaves the entry and
+    # names why (issue #134, review round 1).
+    bias = torch.tensor([2.0, 3.0, 4.0, 5.0])
+    arm = edit_router(rows, bias, "reflect", 1, 1.0, direction=direction, scale_record=scale_record([]))
+    assert "one number, so the direction cannot be read against it" in arm["bias_read_as"]
+    assert torch.equal(arm["hook_bias"][1], torch.tensor([3.0]))
+    # Under suppress the entry does take the row's operation, so the two modes read the bias apart.
+    assert torch.allclose(edit_router(rows, bias, "suppress", 1, -10.0,
+                                      scale_record=scale_record([]))["hook_bias"][1], torch.tensor([0.0]))
 
 
 def test_the_target_list_cannot_pick_an_expert_the_statistics_named_as_excluded():
@@ -127,7 +140,7 @@ def test_the_bias_side_is_named_apart_from_the_row():
     assert "the bias entry is read as untouched" in held["bias_read_as"]
 
 
-def test_the_hook_reads_the_same_logits_the_weight_edit_writes():
+def test_the_hook_reads_the_same_logits_the_weight_edit_writes_for_both_modes():
     """The arm is the same intervention on both paths, so the logit has to be the same number (issue #134)."""
     model = fake_model()
     rows = model.layers[0].router.weight.detach().clone()
@@ -148,6 +161,25 @@ def test_the_hook_reads_the_same_logits_the_weight_edit_writes():
     for handle in handles:
         handle.remove()
     assert torch.allclose(weight_logits, hook_logits, atol=1e-6)
+
+    # The reflection side reads the same way through the hook: the rows the arm ended with are the rows the hook
+    # computes from.
+    model2 = fake_model()
+    rows2 = model2.layers[0].router.weight.detach().clone()
+    bias2 = model2.layers[0].router.bias.detach().clone()
+    arm2 = edit_router(rows2, bias2, "reflect", 2, 1.6, direction=torch.tensor([0.3, 0.9, -0.2]),
+                       scale_record=scale_record([]))
+    model2.layers[0].router.weight.data = arm2["hook_rows"]
+    model2.layers[0].router.bias.data = arm2["hook_bias"]
+    weight_logits2 = model2.layers[0].router(x)
+    fresh2 = fake_model()
+    fresh2.layers[0].router.weight.data = rows2
+    fresh2.layers[0].router.bias.data = bias2
+    handles2 = router_hook(fresh2, {LAYER: arm2})
+    hook_logits2 = fresh2.layers[0].router(x)
+    for handle in handles2:
+        handle.remove()
+    assert torch.allclose(weight_logits2, hook_logits2, atol=1e-6)
 
     # A run that named no arm writes nothing, and the record names that as not applied rather than as a factor of
     # 1 (issue #134).
