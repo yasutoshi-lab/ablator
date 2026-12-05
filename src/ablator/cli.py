@@ -1687,10 +1687,17 @@ def cmd_edit(args: argparse.Namespace) -> int:
                                                 direction=edit_direction,
                                                 clamp_multiple=getattr(args, "router_clamp_sigma", None),
                                                 bias_read=getattr(args, "router_bias", "follow_the_row"),
-                                                scale_record=arm_scale)
-    # The modules the arm read are kept out of the record: a record that names a module object cannot be written
-    # to the manifest (issue #134, review round 2).
+                                                scale_record=arm_scale,
+                                                normalization=getattr(args, "router_normalization", None))
+    # The modules and the tensors the arm wrote are kept out of the record: a record that names a module object or
+    # a tensor cannot be written to the manifest (issue #134, review rounds 2 and 5).
     router_record.pop("hook_modules", None)
+    router_record.pop("hook_rows", None)
+    router_record.pop("hook_bias", None)
+    router_record["normalization_named_by"] = (
+        "the routing artifact named the function the probability is read with"
+        if arm_scale and arm_scale.get("read_as") and getattr(args, "router_normalization", None) else
+        "no function was named, so the hook cannot read the weight the router applies on its selection")
     router_record["gates_read_before_the_arm"] = (
         "the strength search judged its gates on the edit before the arm wrote the rows, so the KL budget and the "
         "refusal target are not read on the rows the arm wrote. A run that names an arm has to re-evaluate the "
@@ -4908,6 +4915,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the multiple σ the clamp reads each row against. Nothing named means no bound read")
     p.add_argument("--router-bias", choices=list(router_arm.BIAS_READS), default="follow_the_row",
                    help="which side of the logit the row's bias entry enters on (issue #134)")
+    p.add_argument("--router-normalization", choices=list(routing.NORMALIZATIONS), default=None,
+                   help="the function the probability is read with, so the hook path reads the same side the "
+                        "counters read. A run that named nothing cannot read the weight the router applies on its "
+                        "selection (issue #192, #134)")
     p.add_argument("--router-scale-record", default=None,
                    help="the routing artifact the arm reads its experts from (issue #133). An arm that runs "
                         "without one picks nothing, and the record names that as nothing put (issue #134)")

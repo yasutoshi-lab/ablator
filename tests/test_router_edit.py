@@ -616,3 +616,65 @@ def test_the_record_names_the_rows_it_left_alone_and_the_hook_keeps_the_shape_th
     # recomputed, not the whole row.
     assert torch.allclose(out[1], torch.topk(recomputed, 2, dim=-1).values, atol=1e-6)
     assert [int(e) for e in out[0][0].tolist()] == [int(e) for e in torch.topk(recomputed, 2, dim=-1).indices[0].tolist()]
+
+
+def test_a_layer_the_counters_read_but_the_arm_wrote_no_row_on_names_no_targets():
+    """A router can be counted and still be unreadable by the arm, because its rows cannot be matched to the
+    expert count. The shift reads that layer as unchanged, not as a layer whose targets moved (issue #134, review
+    round 5)."""
+    log_before = {"per_layer": {LAYER: {"rows_read": 1, "tokens_read": 1, "share": [0.5, 0.5],
+                                        "selected": [[0, 1]]}}}
+    log_after = {"per_layer": {LAYER: {"rows_read": 1, "tokens_read": 1, "share": [0.5, 0.5],
+                                        "selected": [[0, 1]]}}}
+    shift = selection_shift(log_before, log_after, {})
+    layer = shift["per_layer"][LAYER]
+    assert layer["targets"] == [] and layer["targets_moved_off"] == []
+    assert layer["top_k_agreement"] == 1.0
+
+
+def test_an_arm_that_named_no_wrote_no_rows_for_the_hook():
+    """The default mode returns a record with no rows, so the arm's map for the hook is empty rather than an
+    access to a key the run never put (issue #134, review round 5)."""
+    model = fake_model()
+    model.config = {"num_experts": 4}
+    record = apply_router_arm(model, "none", 1, 0.0, scale_record=scale_record([]))
+    assert record["hook_rows"][LAYER] is None and record["hook_bias"][LAYER] is None
+    assert record["layers"][LAYER]["applied"] is False
+    handles = router_hook(model, record["layers"], record["hook_modules"], record["hook_rows"], record["hook_bias"])
+    assert handles == []
+
+
+def test_the_hook_reads_the_weight_on_the_function_the_run_named():
+    """A router that puts normalized probabilities on its selection cannot be read with raw logits: the hook reads
+    the function the run named, and without one it leaves the element as the module put it (issue #192, #134,
+    review round 5)."""
+    class ProbRouter(nn.Module):
+        def __init__(self, rows):
+            super().__init__()
+            self.rows = rows
+
+        def forward(self, x):
+            row = x @ self.rows.T
+            top = torch.topk(torch.softmax(row, dim=-1), 2, dim=-1)
+            return top.indices, top.values
+
+    rows = torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+    arm = {"storage_dtype": "float32", "normalization": "softmax", "rows_written": {}}
+    model = fake_model()
+    model.config = {"num_experts": 4}
+    router = ProbRouter(rows)
+    handles = router_hook(model, {LAYER: arm}, {LAYER: router}, {LAYER: rows}, None)
+    out = router(torch.tensor([[1.0, 2.0, 3.0]]))
+    for handle in handles:
+        handle.remove()
+    probabilities = torch.softmax(torch.tensor([[1.0, 2.0, 3.0]]) @ rows.T, dim=-1)
+    assert torch.allclose(out[1], torch.topk(probabilities, 2, dim=-1).values, atol=1e-6)
+
+    # Without a function the hook cannot read the weight the router applies, so it leaves the element alone.
+    arm_no_function = dict(arm)
+    arm_no_function["normalization"] = None
+    handles = router_hook(model, {LAYER: arm_no_function}, {LAYER: router}, {LAYER: rows}, None)
+    left = router(torch.tensor([[1.0, 2.0, 3.0]]))
+    for handle in handles:
+        handle.remove()
+    assert torch.allclose(left[1], out[1], atol=1e-6)

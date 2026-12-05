@@ -135,7 +135,8 @@ def clamp_rows(rows: torch.Tensor, multiple: float, targeted: list[int] | None =
 
 def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int, strength: float,
                direction: torch.Tensor | None = None, layer: int = 0, clamp_multiple: float | None = None,
-               bias_read: str = "follow_the_row", scale_record: dict | None = None) -> dict:
+               bias_read: str = "follow_the_row", scale_record: dict | None = None,
+               normalization: str | None = None) -> dict:
     """Apply the router arm to one layer's rows and record what the arm wrote (issue #134).
 
     `mode` is the arm the run named; `none` writes nothing and names the arm as not applied, which is not a row
@@ -198,6 +199,7 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
     # them back in the dtype the router answers with; a hook that returns float32 logits from a bf16 model is a
     # different reading from the weight path (issue #134, review round 3).
     entry["storage_dtype"] = str(rows.dtype).split(".")[-1]
+    entry["normalization"] = normalization
     entry["factor_decided_by"] = decided_by
     entry["bias_read_as"] = ("the row's bias entry takes the same operation as the row, so the logit is read on the "
                              "scaled side of both"
@@ -256,7 +258,8 @@ def router_hook(model, arms: dict[int, dict], modules: dict[int, Any] | None = N
         if bias is None:
             bias = arm.get("hook_bias")
 
-        def hook(_module, _inputs, output, rows=rows, bias=bias, storage_dtype=arm.get("storage_dtype")):
+        def hook(_module, _inputs, output, rows=rows, bias=bias, storage_dtype=arm.get("storage_dtype"),
+                 normalization=arm.get("normalization")):
             x = _inputs[0]
             # The hook reads the rows on the device the forward runs on and in the dtype the module carries
             # (issue #134, review rounds 2 and 3).
@@ -285,7 +288,16 @@ def router_hook(model, arms: dict[int, dict], modules: dict[int, Any] | None = N
                     elif width == int(rows.shape[0]):
                         outs[i] = logits.reshape(element.shape)
                     else:
-                        outs[i] = torch.topk(logits, k=width, dim=-1).values.reshape(element.shape)
+                        # The element that is narrower than the expert set carries the weight on the selection. It
+                        # is read on the function the run named for the probability: a hook that puts raw logits
+                        # there reports a different mixture, and can put a negative weight where the model put a
+                        # probability. Without a function the hook cannot read that side, so it leaves the element
+                        # as the module put it and names that (issue #192, #134, review round 5).
+                        if normalization is None:
+                            continue
+                        values = torch.softmax(logits, dim=-1) if normalization == "softmax" else \
+                            torch.sigmoid(logits)
+                        outs[i] = torch.topk(values, k=width, dim=-1).values.reshape(element.shape)
                 return type(output)(outs) if isinstance(output, tuple) else outs
             if isinstance(output, torch.Tensor):
                 return logits.reshape(output.shape)
@@ -371,8 +383,13 @@ class RouterSelectionLog:
                 "read_as": "the selection is the set the router put on each row it read"}
 
 
-def targets_selected(log_table: dict, layer: int, targets: list[int]) -> list[int]:
-    """The targets this side saw selected, read on the rows it put (issue #134)."""
+def targets_selected(log_table: dict, layer: int, targets: list[int] | None) -> list[int]:
+    """The targets this side saw selected, read on the rows it put (issue #134).
+
+    A layer the counters read but the arm wrote no row on has no targets. That is named as nothing put, not as a
+    layer whose selection changed (issue #134, review round 5).
+    """
+    targets = targets or []
     seen: set[int] = set()
     for row in (log_table.get("per_layer", {}).get(layer) or {}).get("selected", []):
         seen |= set(row)
@@ -426,7 +443,7 @@ def selection_shift(before: dict, after: dict, targets: dict[int, list[int]] | l
                 for e in range(max(len(b["share"]), len(a["share"])))), 6)),
             "share_not_read": share_missing,
             "top_k_agreement": (None if agree is None else round(agree, 6)),
-            "targets": [int(t) for t in (targets.get(layer) if isinstance(targets, dict) else targets)],
+            "targets": [int(t) for t in (targets.get(layer) if isinstance(targets, dict) else targets) or []],
             "targets_selected_before": seen_before,
             "targets_selected_after": seen_after,
             "targets_moved_off": [e for e in seen_before if e not in seen_after],
@@ -444,7 +461,8 @@ def selection_shift(before: dict, after: dict, targets: dict[int, list[int]] | l
 
 def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch.Tensor | None = None,
                      clamp_multiple: float | None = None, bias_read: str = "follow_the_row",
-                     scale_record: dict | None = None, write_weights: bool = True) -> dict:
+                     scale_record: dict | None = None, write_weights: bool = True,
+                     normalization: str | None = None) -> dict:
     """Run the arm on the modules the name puts on the router side, and record what it read (issue #134).
 
     The module is picked by name, the same reading the counters use: a `shared_expert_gate` scales an expert and
@@ -516,10 +534,13 @@ def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch
             continue
         arm = edit_router(rows, getattr(target, "bias", None), mode, n, strength,
                           direction=direction, layer=layer, clamp_multiple=clamp_multiple,
-                          bias_read=bias_read, scale_record=scale_record)
+                          bias_read=bias_read, scale_record=scale_record, normalization=normalization)
         arms[layer] = {k: v for k, v in arm.items() if not torch.is_tensor(v)}
-        hook_rows_by_layer[layer] = arm["hook_rows"]
-        hook_bias_by_layer[layer] = arm["hook_bias"]
+        # A run that named no arm wrote no rows, so there is nothing for the hook to read. Reading the key as if
+        # it were put would fail on an ordinary `edit` call that asked for no intervention (issue #134, review
+        # round 5).
+        hook_rows_by_layer[layer] = arm.get("hook_rows")
+        hook_bias_by_layer[layer] = arm.get("hook_bias")
         # The hook reads the rows, so it is attached on the module that carries them. A router that keeps its
         # projection inside itself is not the module the arm wrote on, and hooking the enclosing module would
         # replace the router's whole output rather than the projection's (issue #134, review round 2).
