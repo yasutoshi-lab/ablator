@@ -20,6 +20,8 @@ def _sweep(tmp_path, monkeypatch, written=None, seeds="0,1,2,3,4", conditions=No
             seed = int(run_dir.name.rsplit("seed", 1)[1])
             section = {"first_token_kl": 0.01, "n": 8}
             value = written[seed]
+            if value == "no file":
+                return 0
             if conditions:
                 section.update(conditions.get(seed, {}))
             if value == "NaN":
@@ -68,3 +70,14 @@ def test_no_number_on_any_seed_keeps_the_runs_left_out(tmp_path, monkeypatch):
     tfd = _sweep(tmp_path, monkeypatch, written={0: None, 1: True}, seeds="0,1")["teacher_forced_divergence"]
     assert tfd["n"] == 0 and "no run put a number" in tfd["read_as"]
     assert {e["run"] for e in tfd["conditions"]["left_out"]} == {"t-seed0", "t-seed1"}
+
+
+def test_a_seed_whose_eval_wrote_no_divergence_section_is_named(tmp_path, monkeypatch):
+    """PR #365 review round 2: an eval that wrote no divergence file still names its seed in `left_out`, and with no
+    file on any seed the record says nothing was measured instead of a bare null."""
+    spread = _sweep(tmp_path, monkeypatch, written={0: 0.10, 1: "no file", 2: 0.30}, seeds="0,1,2")
+    for key in ("teacher_forced_divergence", "first_token_kl"):
+        assert "t-seed1" in {e["run"] for e in spread[key]["seed_spread"]["conditions"]["left_out"]}
+    none = _sweep(tmp_path / "none", monkeypatch, written={0: "no file", 1: "no file"}, seeds="0,1")
+    assert none["teacher_forced_divergence"]["n"] == 0
+    assert {e["run"] for e in none["teacher_forced_divergence"]["conditions"]["left_out"]} == {"t-seed0", "t-seed1"}

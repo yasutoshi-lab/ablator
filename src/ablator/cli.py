@@ -4165,6 +4165,12 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         for name in ("refusal", "divergence", "overrefusal"):
             path = run_dir / "eval" / f"{name}.json"
             if not path.exists():
+                # A seed whose eval wrote no section (a model that answers no logits writes no divergence) is still a
+                # run the sweep read, so it is handed to the pool with no value and named in `left_out` (PR #365
+                # review round 2).
+                for key in (criterion_key[name],) + (("teacher_forced_divergence",) if name == "divergence" else ()):
+                    info.append({"run": run_dir.name, "key": key, "value": None,
+                                 "conditions": seed_conditions(manifest, {}, {})})
                 continue
             data = json.loads(path.read_text(encoding="utf-8"))
             payload = (data.get("edited") or {}) if name == "overrefusal" else data
