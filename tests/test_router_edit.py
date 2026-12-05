@@ -762,3 +762,21 @@ def test_an_edit_that_named_no_arm_does_not_look_at_the_routers():
     record = apply_router_arm(odd, "suppress", 1, -10.0, scale_record=scale_record([]))
     assert record["layers"] == {}
     assert "not on a layer number" in record["modules_skipped"][0]["read_as"]
+
+
+def test_rows_that_are_not_orthogonal_are_read_as_the_span_they_span():
+    """Two identical direction rows would remove the same component twice, which is not the projection the factor
+    reads. The basis is orthogonalized, and a row already inside the span answers no new direction (issue #134,
+    review round 10)."""
+    rows = torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+    basis = torch.tensor([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+    scale = {"mapping": "difference", "per_layer": {LAYER: {"scale": [1.0, 0.0], "excluded": [], "selected": []}}}
+    arm = edit_router(rows, None, "reflect", 1, 1.6, direction=basis, scale_record=scale)
+    assert "row [1] were inside the span" in arm["direction_read_as"] or "orthogonalized" in arm["direction_read_as"]
+    assert torch.allclose(arm["hook_rows"][0], -0.5 * torch.tensor([1.0, 0.0, 0.0]), atol=1e-6)
+
+    # Orthogonal rows both answer, so the span is the two rows the run put.
+    basis2 = torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+    arm = edit_router(rows, None, "reflect", 1, 1.6, direction=basis2, scale_record=scale)
+    assert "the rows as the run put them" in arm["direction_read_as"]
+    assert torch.allclose(arm["hook_rows"][0], -0.5 * basis2, atol=1e-6)
