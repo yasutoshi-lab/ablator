@@ -430,6 +430,19 @@ def stop_ids(model: Any) -> set[int]:
     return set()
 
 
+def forward_token_count(inputs):
+    """The tokens a forward-only trial read and what the count names: the positions the attention mask marks as
+    text, so the left padding a batch carries is not counted (issue #285). Without a mask every position is
+    counted, and the name says the padding is in it."""
+    mask = inputs.get("attention_mask") if hasattr(inputs, "get") else None
+    if mask is not None:
+        return int(mask.sum()), ("input tokens the forward pass read, the positions the attention mask names as "
+                                 "text and not the padding; a forward-only trial generates nothing")
+    return int(inputs["input_ids"].numel()), ("input positions the forward pass read; the tokenizer gave no "
+                                              "attention mask, so the padding is counted; a forward-only trial "
+                                              "generates nothing")
+
+
 def generated_token_count(generated: Any, stops: set[int]) -> int:
     """The tokens a batch generated: each row up to and including its first stop token (issue #190).
 
@@ -495,6 +508,11 @@ def resolve(model, tokenizer, prompts: list[str], *, requested: Any, kind: str,
         inputs = tokenize_rendered(tokenizer, texts[: size], return_tensors="pt", padding=True,
                                    padding_side="left").to(target)
         prompt_len = int(inputs["input_ids"].shape[1])
+        if kind != "generation":
+            # The pad a left-padded batch carries grows with the size, so counting every position would read a
+            # bigger batch as faster than it is: the count is the positions the attention mask names as text (issue
+            # #285). It is read before the timer starts, so reading it to the host is not timed.
+            forward_count, forward_named_as = forward_token_count(inputs)
         sync()
         start = clock()
         with no_grad:
@@ -507,8 +525,8 @@ def resolve(model, tokenizer, prompts: list[str], *, requested: Any, kind: str,
                                   "stop id from the generation config; the fill after a row stopped is not counted")
             else:
                 model(**inputs)
-                count = int(inputs["input_ids"].numel())
-                count_named_as = "input tokens the forward pass read; a forward-only trial generates nothing"
+                count = forward_count
+                count_named_as = forward_named_as
         sync()
         elapsed = clock() - start
         if count is None:
