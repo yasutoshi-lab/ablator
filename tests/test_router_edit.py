@@ -690,8 +690,18 @@ def test_the_reconstruction_puts_the_rows_the_arm_recorded():
         "applied": True, "wrote_on": "layers.0.router", "parameter_written": "layers.0.router.weight",
         "rows_written": {1: [0.0, 0.0, 0.0]}}}}}
     record = replay_recorded_arm(model, block)
-    assert record["replayed"] == [{"layer": LAYER, "rows": [1]}]
+    assert record["replayed"] == [{"layer": LAYER, "rows": [1], "bias_entries": []}]
     assert torch.allclose(model.layers[0].router.weight[1], torch.zeros(HIDDEN))
+
+    # The entry the arm read as following the row is part of the edit it made, so the replay puts it back too.
+    with_entries = {"router_arm": {"mode": "suppress", "layers": {LAYER: {
+        "applied": True, "wrote_on": "layers.0.router", "parameter_written": "layers.0.router.weight",
+        "rows_written": {2: [1.0, 2.0, 3.0]}, "bias_written": {2: 0.0}}}}}
+    other = fake_model()
+    other.config = {"num_experts": 4}
+    record = replay_recorded_arm(other, with_entries)
+    assert record["replayed"] == [{"layer": LAYER, "rows": [2], "bias_entries": [2]}]
+    assert float(other.layers[0].router.bias[2]) == 0.0
 
     other = fake_model()
     other.config = {"num_experts": 4}
