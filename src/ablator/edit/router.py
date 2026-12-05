@@ -106,7 +106,7 @@ def clamp_rows(rows: torch.Tensor, multiple: float) -> dict:
     bound = float(multiple)
     hit_rows, no_bound = [], []
     for j in range(int(rows.shape[0])):
-        row = rows[j].to(torch.float64)
+        row = rows[j].detach().to(torch.float64)
         mean = float(row.mean())
         spread = float(row.std(unbiased=False))
         if spread == 0.0:
