@@ -591,8 +591,11 @@ def project_out_vector(b: torch.Tensor, r: torch.Tensor, alpha: float,
                        gamma: torch.Tensor | None = None) -> torch.Tensor:
     """`D^-1 (I - alpha r r^T) D b`: the projection a bias takes, the arithmetic the weight takes on one column
     (issue #262). The norm modes rescale a weight's input columns, which a bias does not have, so none applies."""
-    # The rows are rounded to the bias's dtype, as the weight path rounds them to the weight's (PR #304 review round 4).
-    return project_out_rows(b.unsqueeze(-1), r.to(b.dtype), alpha, gamma).squeeze(-1)
+    # The row is read at the precision the weight path computes in, so the bias and the weight take the same
+    # projection operator: rounding the row to the bias's dtype here would put a different projection on the bias
+    # than the one the edit applies to the weight, and the bias could put part of the direction back
+    # (issue #299, review round 3). The bias is put back into its own dtype at the write.
+    return project_out_rows(b.unsqueeze(-1), r.to(projection_compute_dtype(b, gamma)), alpha, gamma).squeeze(-1)
 
 
 def bias_energy_by_row(b: torch.Tensor, rows: torch.Tensor, alpha: float, gamma: torch.Tensor | None) -> list[float]:
