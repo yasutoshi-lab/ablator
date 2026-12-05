@@ -131,3 +131,15 @@ def test_an_unreadable_index_is_a_failed_read_and_named_templates_are_hashed(tmp
     (named / "model.safetensors").write_bytes(b"w")
     (named / "chat_templates" / "tool_use.jinja").write_text("{{ x }}", encoding="utf-8")
     assert "chat_templates/tool_use.jinja" in provenance.dir_hashes(named)["file_hashes"]
+
+
+def test_shards_under_one_basename_in_two_subdirs_are_both_named(tmp_path):
+    """PR #360 review round 4."""
+    import json
+
+    for sub in ("a", "b"):
+        (tmp_path / sub).mkdir()
+        (tmp_path / sub / "part.safetensors").write_bytes(sub.encode())
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"x": "a/part.safetensors", "y": "b/part.safetensors"}}), encoding="utf-8")
+    assert sorted(provenance.dir_hashes(tmp_path)["weight_files"]) == ["a/part.safetensors", "b/part.safetensors"]

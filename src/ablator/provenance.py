@@ -564,7 +564,10 @@ def dir_hashes(path: Path, tokenizer: Any = None) -> dict[str, Any]:
     The tokenizer's own vocabulary files (`vocab_files_names`) are named with the fixed list, so a tokenizer read
     from `tokenizer.model` or `vocab.json` and `merges.txt` is identified by those bytes (PR #360 review round 1).
     """
-    out: dict[str, Any] = {"weight_files": {f.name: _hash_file(f) for f in loaded_weight_files(path)}}
+    # Keyed by the path inside the dir, so two shards an index names in different subdirs under one basename are
+    # both named (PR #360 review round 4). A file at the top keeps its bare name.
+    out: dict[str, Any] = {"weight_files": {f.relative_to(path).as_posix(): _hash_file(f)
+                                            for f in loaded_weight_files(path)}}
     names = list(HASHED_SIDE_FILES)
     vocab = getattr(tokenizer, "vocab_files_names", None)
     if isinstance(vocab, dict):
