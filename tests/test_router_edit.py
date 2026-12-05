@@ -520,12 +520,13 @@ def test_the_hook_is_attached_on_the_module_that_carries_the_rows():
     arm["rows_written"] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
     arm["bias_written"] = [0.0, 1.0, 1.0, 1.0]
     handles = router_hook(model, {LAYER: arm}, record["hook_modules"], record["hook_rows"], record["hook_bias"])
-    out = router.proj(torch.tensor([[1.0, 2.0, 3.0]]))
+    x_in = torch.tensor([[1.0, 2.0, 3.0]])
+    out = router.proj(x_in)
     for handle in handles:
         handle.remove()
     # The arm wrote the picked row as nothing and left its bias entry as the number the run named untouched in
     # this record copy, so the logit is the rows the record put plus the bias the record put.
-    assert torch.allclose(out, torch.tensor([[0.0, 2.0, 3.0, 4.0]]), atol=1e-6)
+    assert torch.allclose(out, x_in @ rows_matrix.T + bias_matrix, atol=1e-6)
     assert out.device == torch.tensor([[1.0, 2.0, 3.0]]).device
 
 
