@@ -251,7 +251,8 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
 
     read_shards: list[str] = []
     written: list[str] = []
-    router_rows_written: dict[str, list[int]] = {}
+    router_rows_written: dict[str, dict[str, list[int]]] = {}
+    router_rows_skipped: list[dict] = []
     copied: list[str] = []
     experts_read: dict[str, dict] = {}
     experts_not_read: dict[str, str] = {}
@@ -280,12 +281,20 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
             put = []
             for j, values in (router_rows or {}).get(name, {}).items():
                 if int(j) >= int(tensor.shape[0]):
+                    # The record named a row this tensor does not carry, so the export cannot put it back. It is
+                    # named as skipped, not read as a row the write produced (issue #134, review round 14).
+                    router_rows_skipped.append({"parameter": name, "row": int(j),
+                                                "named_as": "the record named a row past the tensor this shard "
+                                                           "carries"})
                     continue
                 tensor[int(j)] = torch.tensor(values, dtype=tensor.dtype)
                 put.append(int(j))
             put_entries = []
             for j, value in (router_entries or {}).get(name, {}).items():
                 if int(j) >= int(tensor.shape[0]):
+                    router_rows_skipped.append({"parameter": name, "entry": int(j),
+                                                "named_as": "the record named an entry past the tensor this shard "
+                                                           "carries"})
                     continue
                 tensor[int(j)] = torch.tensor(float(value), dtype=tensor.dtype)
                 put_entries.append(int(j))
@@ -428,7 +437,12 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
             # (issue #134, review round 7).
             "router_rows_written": {k: {"rows": sorted(v["rows"]), "entries": sorted(v["entries"])}
                                     for k, v in router_rows_written.items()},
-            "router_rows_not_put_back": sorted(name for name in (router_rows or {}) if name not in mapping),
+            # A name the record put that no shard carries, on either side of the router: the weight rows and the
+            # bias entries are read apart, and each name that could not be put back is named (issue #134, review
+            # round 14).
+            "router_rows_not_put_back": sorted(name for name in list(router_rows or {}) + list(router_entries or {})
+                                               if name not in mapping),
+            "router_rows_skipped": router_rows_skipped,
             "tensors_the_edit_lands_on": sorted(targets),
             # The decoder the edit reads, and the projections outside it (a vision tower, a layer past the layer
             # count) the edit does not write, as the whole-model path does not. Their dtype on write follows the

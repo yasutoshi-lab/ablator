@@ -3412,15 +3412,16 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
                            edit_cfg.get("moe_experts", "shared"), expert_count, expert_count_named_by,
                            layer_count=num_layers, router_rows=recorded_rows,
                            router_entries=recorded_entries)
-    if info.get("router_rows_written") or info.get("router_rows_not_put_back"):
+    if info.get("router_rows_written") or info.get("router_rows_not_put_back") or info.get("router_rows_skipped"):
         # The status the event carries is the one the shard path produced: a name it wrote is named by the shard,
         # and a name the record put that no shard carried is named as not put back (issue #134, review round 10).
         replayed_arm = {
             "replayed": [{"parameter": name, "rows": value["rows"], "entries": value["entries"]}
                          for name, value in info["router_rows_written"].items()],
-            "not_replayed": [{"parameter": name, "named_as": "the record named this parameter, but no shard the "
+            "not_replayed": ([{"parameter": name, "named_as": "the record named this parameter, but no shard the "
                                                               "path read carries it"}
-                             for name in info["router_rows_not_put_back"]],
+                              for name in info["router_rows_not_put_back"]] +
+                             list(info.get("router_rows_skipped") or [])),
             "read_as": ("the shard path put the rows and the entries the record named on the shards that carry "
                         "them"),
         }
@@ -3653,6 +3654,19 @@ def cmd_export(args: argparse.Namespace) -> int:
         # produce from the strengths, so they are put back before the artifact is written, on the staged path as
         # well (issue #134, review rounds 6 and 11).
         replayed_arm = router_arm.replay_recorded_arm(model, edit_cfg)
+        if replayed_arm.get("not_replayed"):
+            # A row the record named that this model does not carry is not a write that reproduced the recorded
+            # edit, so nothing is put where the readers take the edited model from (issue #134, PR #289, review
+            # round 14).
+            manifest_mod.append_event(run_dir, manifest, "export", status="refused",
+                                      arm=edit_cfg.get("arm") or args.arm, path=str(out),
+                                      reproduced_recorded_edit=False, router_arm_replayed=replayed_arm, **loaded,
+                                      reason="the record names a router row or entry this model does not carry, so "
+                                             "the reconstruction could not put it back and wrote no artifact")
+            print(f"REFUSED: {replayed_arm['read_as']}; the rows it could not put back are "
+                  f"{replayed_arm['not_replayed']} (issue #134, review round 14)")
+            return 1
+        reproduced = bool(reproduced)
         # The export reconstructs the edit block, so the artifact's producer is the arm that block records, not
         # the label this command was given (issue #70, PR #95 review round 7). The event names the base this call
         # loaded, so a later evaluation reads the artifact against this call's base instead of the block a later

@@ -184,6 +184,13 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
         # which side decided the shape it read (issue #134, review round 10).
         raw = r if r.dim() == 2 else r.unsqueeze(0)
         basis, basis_named_by = _orthogonalized(raw)
+        if not basis:
+            entry["direction_read_as"] = f"the basis rows the run put answered no direction ({basis_named_by}), so " \
+                                         "the factor wrote nothing on the rows it picked"
+            entry["factor"] = reflect_factor(strength)[0]
+            entry["rows_written"] = {}
+            entry["rows_left_alone"] = int(out.shape[0])
+            return entry
         entry["direction_read_as"] = ((f"the basis rows the run put, orthogonalized on the span they span "
                                        f"({basis_named_by})") if raw.shape[0] > 1 else "the one row the run put")
         factor, decided_by = reflect_factor(strength)
@@ -697,16 +704,23 @@ def _orthogonalized(rows: torch.Tensor) -> tuple[torch.Tensor, str]:
     new direction, so it is named as dropped rather than read as another row that removes the same component
     again.
     """
+    # A row that is dependent on the earlier rows answers no new direction. The residual a floating-point read
+    # leaves is not exactly zero, so the side that says "no new direction" is read on a tolerance: normalizing a
+    # residual would add a direction the run did not put, and the reflection would change a component outside the
+    # span the basis names (issue #134, review round 14).
     out, dropped = [], []
     for i, row in enumerate(rows):
         current = row.to(torch.float32)
         for kept in out:
             current = current - float(kept @ current) * kept
         norm = float(current.norm())
-        if norm == 0.0:
+        if norm <= 1e-9:
             dropped.append(i)
             continue
         out.append(current / norm)
+    if not out:
+        return out, ("the rows the run put answered no direction: every row was inside the span the earlier rows "
+                     "already span, so the basis is empty")
     return torch.stack(out), ("the rows as the run put them" if not dropped and len(out) == rows.shape[0]
                               else f"the rows the run put, orthogonalized; rows {dropped} were inside the span the "
                                    "earlier rows already span, so they answered no new direction")
