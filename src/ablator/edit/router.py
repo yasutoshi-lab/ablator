@@ -344,3 +344,61 @@ def selection_shift(before: dict, after: dict, targets: list[int]) -> dict:
             "per_layer": out,
             "read_as": ("the shift is read on the rows the two sides have in common. A side that read no row is "
                         "named as nothing read, not as a distribution of zeros")}
+
+
+def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch.Tensor | None = None,
+                     clamp_multiple: float | None = None, bias_read: str = "follow_the_row",
+                     scale_record: dict | None = None, write_weights: bool = True) -> dict:
+    """Run the arm on the modules the name puts on the router side, and record what it read (issue #134).
+
+    The module is picked by name, the same reading the counters use: a `shared_expert_gate` scales an expert and
+    is not a chooser, so the arm does not write on it. The arm writes the rows it picked, or keeps the numbers for
+    the hook path when `write_weights` is False; the record names which path the run ran.
+    """
+    from .weights import classify_expert, router_side_word, _layer_index
+
+    arms: dict[int, dict] = {}
+    looked_at, skipped = [], []
+    for name, module in model.named_modules():
+        if router_side_word(name) is None:
+            continue
+        if classify_expert(name) == "shared":
+            skipped.append({"module": name, "read_as": "the name puts this on the shared side, so it scales an "
+                                                       "expert instead of choosing one. The arm did not write on it"})
+            continue
+        layer = _layer_index(name)
+        arm = edit_router(module.weight, getattr(module, "bias", None), mode, n, strength,
+                          direction=direction, layer=layer, clamp_multiple=clamp_multiple,
+                          bias_read=bias_read, scale_record=scale_record)
+        arms[layer] = arm
+        looked_at.append({"module": name, "layer": layer, "row_written": arm["applied"]})
+        if write_weights and arm["applied"]:
+            module.weight.data = arm["hook_rows"]
+            if arm["hook_bias"] is not None and getattr(module, "bias", None) is not None:
+                module.bias.data = arm["hook_bias"]
+    return {"mode": mode, "path": ("the weight the run wrote" if write_weights else "the hook, with no weight "
+                                  "written"), "layers": arms, "modules_read": looked_at, "modules_skipped": skipped,
+            "read_as": ("the arm wrote the rows the name puts on the router side. A module the name puts on the "
+                        "shared side scales an expert and is not a chooser, so it is named as skipped, not as a "
+                        "row with no change")}
+
+
+def router_search_space(n_range: list[int] | None, strength_range: list[float] | None) -> dict:
+    """The points the run named as exploration variables for the arm (issue #134).
+
+    The strength search is one-dimensional, so a space with two variables is read as the grid the run named, not
+    as the density TPE puts on a sample. A run that named no range searched no point, which is not a point of one.
+    """
+    points = []
+    for count in (n_range or [None]):
+        for value in (strength_range or [None]):
+            if count is not None and value is not None:
+                points.append({"n": int(count), "strength": float(value)})
+    return {"variables": [name for name, given in (("n", n_range), ("strength", strength_range)) if given],
+            "points": points,
+            "read_as": ("the grid the run named, read as points the search can evaluate. The sampler puts density "
+                        "on one variable, so a two-variable space is named as a grid, not as TPE"
+                        if n_range and strength_range else
+                        "the run named a range for one variable only, so the other is read as the value the flag "
+                        "put, not as a searched point" if n_range or strength_range else
+                        "the run named no range, so no point was searched. This is not a point of one")}

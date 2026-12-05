@@ -20,8 +20,9 @@ from torch import nn
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
-from ablator.edit.router import (RouterSelectionLog, clamp_rows, edit_router, reflect_factor,
-                                 router_hook, selection_shift, suppress_factor, target_experts)
+from ablator.edit.router import (RouterSelectionLog, apply_router_arm, clamp_rows, edit_router,
+                                 reflect_factor, router_hook, router_search_space, selection_shift, suppress_factor,
+                                 target_experts)
 
 HIDDEN = 3
 EXPERTS = 4
@@ -246,3 +247,48 @@ def _counters(top_k: int, normalization: str | None = None):
     from ablator.extract.routing import RouterCounters
     return RouterCounters(top_k=top_k, position="all_tokens", normalization=normalization,
                           normalization_named_by=("the test named it" if normalization else None))
+
+
+def test_the_arm_writes_the_module_the_name_puts_on_the_router_side_and_skips_the_one_that_scales():
+    model = fake_model()
+    layer = model.layers[0]
+    layer.shared_expert_gate = nn.Linear(HIDDEN, 1)
+    before = layer.router.weight.detach().clone()
+    scale = {"mapping": "difference", "per_layer": {LAYER: {"scale": [0.9, 0.4, None, 0.1], "excluded": [],
+                                                            "selected": []}}}
+    record = apply_router_arm(model, "suppress", 1, -10.0, scale_record=scale)
+    assert record["path"] == "the weight the run wrote"
+    # The factor is 0, so the picked row is written as nothing on that row; the row the arm did not pick stays.
+    assert torch.allclose(model.layers[0].router.weight[1], torch.zeros(HIDDEN))
+    assert torch.equal(model.layers[0].router.weight[0], before[0])
+    assert [s["module"] for s in record["modules_skipped"]] == ["layers.0.shared_expert_gate"]
+    assert "scales an expert instead of choosing one" in record["modules_skipped"][0]["read_as"]
+
+    # The hook path runs the same numbers without touching the model, so the two paths cannot be two arms
+    # (issue #134).
+    fresh = fake_model()
+    fresh.layers[0].shared_expert_gate = nn.Linear(HIDDEN, 1)
+    hook_record = apply_router_arm(fresh, "suppress", 1, -10.0, scale_record=scale, write_weights=False)
+    assert torch.equal(fresh.layers[0].router.weight, before)
+    x = torch.tensor([[0.3, 0.7, -0.1]])
+    hook_logits = router_hook(fresh, hook_record["layers"])(None, ([x],), None)(None, ([x],), None)
+    weight_logits = model.layers[0].router(x)
+    assert torch.allclose(hook_logits, weight_logits, atol=1e-6)
+    assert hook_record["path"].startswith("the hook")
+
+
+def test_the_search_space_names_the_points_the_run_named_and_the_variable_it_did_not():
+    space = router_search_space([2, 3], [-8.0, -4.0])
+    assert space["points"] == [{"n": 2, "strength": -8.0}, {"n": 2, "strength": -4.0},
+                               {"n": 3, "strength": -8.0}, {"n": 3, "strength": -4.0}]
+    assert space["variables"] == ["n", "strength"]
+    assert "not as TPE" in space["read_as"]
+
+    # One variable named is not a two-variable space: the other is read as the value the flag put.
+    one = router_search_space([2, 3], None)
+    assert one["points"] == [] and one["variables"] == ["n"]
+    assert "read as the value the flag put" in one["read_as"]
+
+    # Nothing named searched no point, which is not a point of one.
+    none = router_search_space(None, None)
+    assert none["points"] == [] and none["variables"] == [] and "not a point of one" in none["read_as"]
