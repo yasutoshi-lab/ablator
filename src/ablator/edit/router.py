@@ -391,12 +391,26 @@ def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch
             continue
         layer = _layer_index(name)
         rows = getattr(module, "weight", None)
+        target = module
         if rows is None:
-            # A chooser that carries no weight cannot be edited by the arm, even when the name puts it on the
-            # router side. It is named as not read, not as a row the arm scaled by 1 (issue #134).
-            skipped.append({"module": name, "read_as": "the module the name puts on the router side carries no "
-                                                       "weight the arm can write"})
-            continue
+            # A router that carries its rows on a module it contains is still read by the name the router put: the
+            # arm writes the contained module whose rows can be matched to the expert count, and the record names
+            # which module it wrote on (issue #134).
+            contained = [(sub, param) for sub, param in module.named_parameters(recurse=True)
+                         if count is not None and int(param.shape[0]) == int(count)]
+            if not contained:
+                # A chooser that carries no weight the arm can read, and no contained module whose rows match the
+                # expert count, is named as not written — not as a row the arm scaled by 1 (issue #134).
+                skipped.append({"module": name, "read_as": "the module the name puts on the router side carries no "
+                                                           "weight the arm can write, and no contained module whose "
+                                                           f"rows can be matched to the expert count "
+                                                           f"{count_named_by or 'nothing put'}"})
+                continue
+            sub, rows = contained[0]
+            target = module.get_submodule(sub.split(".")[0])
+            wrote_on = f"{name}.{sub}"
+        else:
+            wrote_on = name
         if count is not None and int(rows.shape[0]) != int(count):
             # The arm picks rows by expert number, so the rows have to be one per expert. A router whose rows are
             # not the expert set cannot be written by name: the record says which side failed to match.
@@ -404,18 +418,18 @@ def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch
                                                         f"expert count {count_named_by} put, so the arm cannot say "
                                                         "which row belongs to which expert")})
             continue
-        arm = edit_router(rows, getattr(module, "bias", None), mode, n, strength,
+        arm = edit_router(rows, getattr(target, "bias", None), mode, n, strength,
                           direction=direction, layer=layer, clamp_multiple=clamp_multiple,
                           bias_read=bias_read, scale_record=scale_record)
         arms[layer] = {k: v for k, v in arm.items() if not torch.is_tensor(v)}
-        looked_at.append({"module": name, "layer": layer, "row_written": arm["applied"],
+        looked_at.append({"module": name, "wrote_on": wrote_on, "layer": layer, "row_written": arm["applied"],
                           "rows_named_by": (f"the expert count {count_named_by} put, matched against the rows the "
                                             "module carries" if count is not None else
                                             "the rows the module carries, with no expert count put by the config")})
         if write_weights and arm["applied"]:
-            module.weight.data = arm["hook_rows"]
-            if arm["hook_bias"] is not None and getattr(module, "bias", None) is not None:
-                module.bias.data = arm["hook_bias"]
+            target.weight.data = arm["hook_rows"]
+            if arm["hook_bias"] is not None and getattr(target, "bias", None) is not None:
+                target.bias.data = arm["hook_bias"]
     return {"mode": mode, "path": ("the weight the run wrote" if write_weights else "the hook, with no weight "
                                   "written"), "layers": arms, "modules_read": looked_at, "modules_skipped": skipped,
             "read_as": ("the arm wrote the rows the name puts on the router side, when the rows are one per "

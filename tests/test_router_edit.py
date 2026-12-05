@@ -330,3 +330,18 @@ def test_the_arm_names_a_chooser_whose_rows_cannot_be_read_as_one_per_expert():
     bare.layers[0].router = nn.Module()
     record = apply_router_arm(bare, "suppress", 1, -10.0, scale_record=scale_record([]))
     assert "carries no weight the arm can write" in record["modules_skipped"][0]["read_as"]
+
+
+def test_the_arm_writes_the_module_the_router_contains_when_the_rows_match_the_expert_count():
+    """Gemma4 puts its rows on `layers.N.router.proj`, which the name reads as a module the router contains. The
+    arm writes that module and names which one it wrote on, so the record cannot be read as the router itself
+    carrying the rows (issue #134, #208)."""
+    model = fake_model()
+    model.config = {"num_experts": 4}
+    model.layers[0].router = nn.Module()
+    model.layers[0].router.proj = nn.Linear(HIDDEN, EXPERTS)
+    before = model.layers[0].router.proj.weight.detach().clone()
+    record = apply_router_arm(model, "suppress", 1, -10.0, scale_record=scale_record([]))
+    assert record["modules_read"][0]["wrote_on"] == "layers.0.router.proj"
+    assert torch.allclose(model.layers[0].router.proj.weight, torch.zeros(1, HIDDEN))
+    assert torch.equal(model.layers[0].router.proj.weight[1], before[1])
