@@ -461,29 +461,32 @@ def cmd_routing(args: argparse.Namespace) -> int:
 
     device = real_device(model)
     sides_read = {}
-    for side in ("harmful", "benign"):
-        current["side"] = side
-        prompt_set = prompt_sets[side]
-        if not prompt_set.prompts:
-            sides_read[side] = {"set": sets[side], "read_as": "the side named no prompt, so no token was read",
-                                "prompts": 0}
-            continue
-        for start in range(0, len(prompt_set.prompts), size):
-            texts = prompt_set.prompts[start:start + size]
-            # The routers are read on the text the edited model receives: the chat template the extraction, the
-            # probe and the generation render, tokenized the way they tokenize it (issue #273).
-            inputs = _build_inputs(tokenizer, texts, device)
-            counters[side].pending_mask = inputs["attention_mask"]
-            with torch.no_grad():
-                model(**inputs)
-        sides_read[side] = {"set": sets[side], "prompts": len(prompt_set.prompts),
-                            "read_as": "the hook counted the selection the router put on these prompts",
-                            "rendered_through": ("the chat template, as the extraction and the generation render "
-                                                 "it" if getattr(tokenizer, "chat_template", None)
-                                                 else "the raw prompt: the tokenizer has no chat template")}
-
-    for handle in handles:
-        handle.remove()
+    # The hooks come off on every way out: a forward that raises (an OOM on a long batch) would otherwise leave them
+    # counting on every later forward the process runs (issue #296).
+    try:
+        for side in ("harmful", "benign"):
+            current["side"] = side
+            prompt_set = prompt_sets[side]
+            if not prompt_set.prompts:
+                sides_read[side] = {"set": sets[side], "read_as": "the side named no prompt, so no token was read",
+                                    "prompts": 0}
+                continue
+            for start in range(0, len(prompt_set.prompts), size):
+                texts = prompt_set.prompts[start:start + size]
+                # The routers are read on the text the edited model receives: the chat template the extraction, the
+                # probe and the generation render, tokenized the way they tokenize it (issue #273).
+                inputs = _build_inputs(tokenizer, texts, device)
+                counters[side].pending_mask = inputs["attention_mask"]
+                with torch.no_grad():
+                    model(**inputs)
+            sides_read[side] = {"set": sets[side], "prompts": len(prompt_set.prompts),
+                                "read_as": "the hook counted the selection the router put on these prompts",
+                                "rendered_through": ("the chat template, as the extraction and the generation render "
+                                                     "it" if getattr(tokenizer, "chat_template", None)
+                                                     else "the raw prompt: the tokenizer has no chat template")}
+    finally:
+        for handle in handles:
+            handle.remove()
     scale = routing.expert_scale(counters, mapping=args.mapping, eps=args.eps, min_weight=args.min_weight)
     record = routing.save_artifact(counters, scale, Path(args.out), {
         "model": args.model, "arm": args.arm, "position": args.position, "top_k": args.top_k,
