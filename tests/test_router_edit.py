@@ -333,10 +333,14 @@ def test_the_arm_names_a_chooser_whose_rows_cannot_be_read_as_one_per_expert():
     assert record["modules_skipped"][0]["parameters_named"] == []
 
     # A model that put no expert count cannot be matched against a row, so the record names the side that put
-    # nothing rather than reading the first parameter as the expert set.
+    # nothing. The rows are still read as the rows the module carries, which is a different reading from a count
+    # the config put and a shape that failed to match it.
     no_count = fake_model()
+    before_no_count = no_count.layers[0].router.weight.detach().clone()
     record = apply_router_arm(no_count, "suppress", 1, -10.0, scale_record=scale_record([]))
-    assert "nothing put" in record["modules_skipped"][0]["read_as"]
+    assert record["modules_skipped"] == []
+    assert "no expert count put by the config" in record["modules_read"][0]["rows_named_by"]
+    assert not torch.equal(no_count.layers[0].router.weight, before_no_count)
 
 
 def test_the_arm_writes_the_module_the_router_contains_when_the_rows_match_the_expert_count():
