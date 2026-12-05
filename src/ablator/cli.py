@@ -3277,7 +3277,8 @@ def _strengths_by_side(edit_cfg: dict, kernel) -> tuple[dict, dict]:
 
 def reproduced_recorded_edit(edit_cfg: dict, provenance: dict, stored_rows: int, loaded: dict,
                              events: list[dict], path: str = "export",
-                             fused_not_written: dict | None = None, biases_reached=None) -> bool:
+                             fused_not_written: dict | None = None, biases_reached=None,
+                             router_arm_written: bool | None = None) -> bool:
     """Whether the call applied the edit the record describes, on the path it took (issue #70, PR #95 review
     rounds 4, 5, 11, 13, 15, 16, 18 and 20).
 
