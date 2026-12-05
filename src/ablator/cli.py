@@ -1670,6 +1670,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
                                                 clamp_multiple=getattr(args, "router_clamp_sigma", None),
                                                 bias_read=getattr(args, "router_bias", "follow_the_row"),
                                                 scale_record=arm_scale)
+    # The modules the arm read are kept out of the record: a record that names a module object cannot be written
+    # to the manifest (issue #134, review round 2).
+    router_record.pop("hook_modules", None)
     router_record["statistics_named_by"] = (
         f"the routing artifact the run named ({args.router_scale_record})"
         if getattr(args, "router_scale_record", None) else

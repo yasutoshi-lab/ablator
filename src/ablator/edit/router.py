@@ -74,7 +74,10 @@ def target_experts(scale_record: dict, layer: int, n: int) -> dict:
     cannot be picked, so the arm's list can be shorter than `n` and the record names the side that shortened it.
     A layer the statistics read nothing on cannot be picked at all, which is not a pick of no experts.
     """
-    layer_read = (scale_record.get("per_layer") or {}).get(layer)
+    # The artifact is read back from JSON, where a layer key is text. The record accepts the key as it was put
+    # in memory and as the file serialized it, so an arm that named a layer is not read as a layer that answered
+    # nothing (issue #133, #134, review round 2).
+    layer_read = (scale_record.get("per_layer") or {}).get(layer) or (scale_record.get("per_layer") or {}).get(str(layer))
     if layer_read is None:
         return {"layer": layer, "experts": [],
                 "read_as": f"the statistics read no layer {layer!r}, so the arm picked nothing there"}
@@ -172,17 +175,23 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
         if direction is None:
             raise ValueError("reflect reads the row against the direction, so the run has to put one (issue #134)")
         r = normalize_direction(direction.to(torch.float32)).to(out.device)
+        # A rank-based edit puts its basis as rows, so the component the factor reads is the part inside the span
+        # the basis puts, not one row. Reading `float(r @ row)` on a two-dimensional basis would fail (issue #134,
+        # review round 2).
+        basis = r if r.dim() == 2 else r.unsqueeze(0)
+        entry["direction_read_as"] = ("the basis rows the run put, so the component is read inside the span they "
+                                      "span" if basis.shape[0] > 1 else "the one row the run put")
         factor, decided_by = reflect_factor(strength)
         for j in picked:
             if j >= int(out.shape[0]):
                 entry.setdefault("out_of_range", []).append(j)
                 continue
             row = out[j].detach().to(torch.float32)
-            along = float(r @ row)
-            # The factor is the multiplier the run named for the component along the direction, so the row keeps
-            # its part outside the direction and takes the factor on the part inside it. A negative factor is the
-            # sign the reflection puts on that part, not a weaker removal.
-            out[j] = row - along * r + factor * along * r
+            inside = sum(float(b @ row) * b for b in basis)
+            # The factor is the multiplier the run named for the component inside the span, so the row keeps its
+            # part outside it and takes the factor on the part inside. A negative factor is the sign the
+            # reflection puts on that part, not a weaker removal.
+            out[j] = row - inside + factor * inside
 
     entry["factor"] = factor
     entry["factor_decided_by"] = decided_by
@@ -236,10 +245,14 @@ def router_hook(model, arms: dict[int, dict], modules: dict[int, Any] | None = N
             bias = torch.tensor(arm["bias_written"])
 
         def hook(_module, _inputs, _output, rows=rows, bias=bias):
-            x = _inputs[0].to(rows.dtype)
+            x = _inputs[0]
+            # The record keeps the arm's numbers as lists, so a hook that rebuilds them has to put them on the
+            # device the forward reads, not on the device the record was written on (issue #134, review round 2).
+            rows = rows.to(device=x.device)
+            x = x.to(rows.dtype)
             logits = x @ rows.T
             if bias is not None:
-                logits = logits + bias.to(rows.dtype)
+                logits = logits + bias.to(device=rows.device).to(rows.dtype)
             return logits
 
         module = (modules or {}).get(layer)
@@ -461,7 +474,10 @@ def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch
                           direction=direction, layer=layer, clamp_multiple=clamp_multiple,
                           bias_read=bias_read, scale_record=scale_record)
         arms[layer] = {k: v for k, v in arm.items() if not torch.is_tensor(v)}
-        hook_modules[layer] = module
+        # The hook reads the rows, so it is attached on the module that carries them. A router that keeps its
+        # projection inside itself is not the module the arm wrote on, and hooking the enclosing module would
+        # replace the router's whole output rather than the projection's (issue #134, review round 2).
+        hook_modules[layer] = target
         looked_at.append({"module": name, "wrote_on": wrote_on, "parameter_written": wrote_param,
                           "layer": layer, "row_written": arm["applied"], "parameters_named": seen,
                           "rows_named_by": (f"the expert count {count_named_by} put, matched against the rows the "

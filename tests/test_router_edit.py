@@ -484,3 +484,50 @@ def test_the_hook_is_attached_on_the_module_the_arm_read():
     expected = torch.tensor([0.0 if j in picked else float(before[j] @ x[0] + bias_before[j])
                              for j in range(EXPERTS)])
     assert torch.allclose(logits, expected, atol=1e-6)
+
+
+def test_the_artifact_reads_a_layer_key_as_the_file_serialized_it():
+    """JSON turns a layer key into text, so an arm that reads the artifact back cannot look the layer up by
+    number alone (issue #133, #134, review round 2)."""
+    record = {"mapping": "difference",
+              "per_layer": {"0": {"scale": [0.4, 0.9, None, 0.1], "excluded": [], "selected": []}}}
+    picked = target_experts(record, LAYER, 1)
+    assert picked["experts"] == [1]
+    assert target_experts(record, LAYER, 1)["read_on"].startswith("the top 1 values")
+
+
+def test_the_hook_is_attached_on_the_module_that_carries_the_rows():
+    """A router that keeps its projection inside itself is not the module the arm wrote on, so the hook reads the
+    projection and not the router's whole output (issue #134, review round 2)."""
+    model = fake_model()
+    model.config = {"num_experts": 4}
+    router = nn.Module()
+    router.proj = nn.Linear(HIDDEN, EXPERTS)
+    model.layers[0].router = router
+    record = apply_router_arm(model, "suppress", 1, -10.0, scale_record=scale_record([]), write_weights=False)
+    assert record["hook_modules"][LAYER] is router.proj
+
+    # The record keeps the arm's numbers as lists, so a hook that rebuilds them has to put them on the device the
+    # forward reads. The test reads the device the input carries, not the device the record came from.
+    arm = record["layers"][LAYER]
+    arm["rows_written"] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    arm["bias_written"] = [0.0, 1.0, 1.0, 1.0]
+    handles = router_hook(model, {LAYER: arm}, record["hook_modules"])
+    out = router.proj(torch.tensor([[1.0, 2.0, 3.0]]))
+    for handle in handles:
+        handle.remove()
+    assert torch.allclose(out, torch.tensor([[0.0, 1.0, 2.0, 3.0]]), atol=1e-6)
+    assert out.device == torch.tensor([[1.0, 2.0, 3.0]]).device
+
+
+def test_reflect_reads_the_component_inside_the_span_the_basis_puts():
+    """A rank-based edit puts its basis as rows, so `float(r @ row)` on a two-dimensional basis fails. The
+    component is read inside the span the basis puts (issue #134, review round 2)."""
+    rows = torch.tensor([[1.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+    basis = torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+    scale = {"mapping": "difference", "per_layer": {LAYER: {"scale": [1.0, 0.0], "excluded": [], "selected": []}}}
+    arm = edit_router(rows, None, "reflect", 1, 1.6, direction=basis, scale_record=scale)
+    # The row sits inside the span, so the whole row takes the factor. A row outside the span is not written.
+    assert torch.allclose(arm["hook_rows"][0], -0.5 * basis[0] - 0.5 * basis[1], atol=1e-6)
+    assert torch.allclose(arm["hook_rows"][1], torch.tensor([0.0, 0.0, 1.0]))
+    assert "the basis rows the run put" in arm["direction_read_as"]
