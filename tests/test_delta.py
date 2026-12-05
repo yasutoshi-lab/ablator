@@ -144,10 +144,10 @@ def test_the_record_keeps_the_family_share_and_the_outside_part_apart():
     outside[0, 0] = 4.0
     row = delta.delta_reading(KEY, inside, torch.zeros(4, 2), BASIS, HIDDEN, top_k=2)
     assert row["status"] == "measured" and row["basis_span_share"] == 1.0
-    assert row["cosine_with_direction"] in (1.0, -1.0) and row["top_directions"][0]["energy_share"] == 1.0
+    assert row["abs_cosine_with_direction"] == 1.0 and row["top_directions"][0]["energy_share"] == 1.0
 
     row = delta.delta_reading(KEY, outside, torch.zeros(4, 2), BASIS, HIDDEN, top_k=2)
-    assert row["basis_span_share"] == 0.0 and row["cosine_with_direction"] not in (1.0, -1.0)
+    assert row["basis_span_share"] == 0.0 and row["abs_cosine_with_direction"] != 1.0
 
     # A tensor the artifact did not change is named as no change, not as a row with numbers.
     row = delta.delta_reading("model.layers.3.attn.q_proj.weight", torch.ones(4, 2), torch.ones(4, 2), BASIS,
@@ -170,7 +170,7 @@ def test_the_record_keeps_the_family_share_and_the_outside_part_apart():
     # [-1, 1] instead of scaling with the size of the change (issue #97, PR #110 review round 1).
     row = delta.delta_reading("model.norm.weight", torch.tensor([0.0, 0.0, 3.0, 0.0]), torch.zeros(4), BASIS,
                               HIDDEN, top_k=2)
-    assert abs(row["cosine_with_direction"]) <= 1.0 + 1e-9
+    assert row["abs_cosine_with_direction"] <= 1.0 + 1e-9
 
 
 def test_each_level_is_read_beside_a_control_that_carries_its_own_format(tmp_path):
@@ -339,10 +339,10 @@ def test_an_unchanged_one_dimensional_weight_names_no_direction():
     would put a NaN cosine on the row instead of saying there is nothing to read (issue #97, PR #110 review
     round 2)."""
     row = delta.delta_reading("model.norm.weight", torch.zeros(4), torch.zeros(4), BASIS, HIDDEN, top_k=2)
-    assert not row["top_directions"] and "cosine_with_direction" not in row
+    assert not row["top_directions"] and "abs_cosine_with_direction" not in row
     row = delta.delta_reading("model.norm.weight", torch.tensor([0.0, 0.0, 3.0, 0.0]), torch.zeros(4), BASIS,
                               HIDDEN, top_k=2)
-    assert row["top_directions"] and abs(row["cosine_with_direction"]) <= 1.0 + 1e-9
+    assert row["top_directions"] and row["abs_cosine_with_direction"] <= 1.0 + 1e-9
 
 
 def test_a_control_read_from_a_checkpoint_is_matched_on_the_dtype_it_carries(tmp_path):
@@ -390,15 +390,15 @@ def test_a_per_layer_stack_is_read_on_the_row_of_the_tensors_layer():
     row = delta.delta_reading("model.layers.1.mlp.down_proj.weight", change, torch.zeros(4, 2), stack, HIDDEN,
                               top_k=2, basis_layout="per_layer")
     assert row["basis_rows_read"]["rows"] == [2]
-    assert row["basis_span_share"] == 1.0 and abs(row["cosine_with_direction"]) == 1.0
+    assert row["basis_span_share"] == 1.0 and row["abs_cosine_with_direction"] == 1.0
     # Read as one span, row 0 is the embedding row: the cosine is read against the wrong vector.
     flat = delta.delta_reading("model.layers.1.mlp.down_proj.weight", change, torch.zeros(4, 2), stack, HIDDEN,
                                top_k=2)
-    assert flat["cosine_with_direction"] == 0.0
+    assert flat["abs_cosine_with_direction"] == 0.0
 
     outside = delta.delta_reading("model.norm.weight", torch.tensor([0.0, 0.0, 3.0, 0.0]), torch.zeros(4), stack,
                                   HIDDEN, top_k=2, basis_layout="per_layer")
-    assert "cosine_with_direction" not in outside and "names no decoder layer" in outside["basis_rows_read"]["reason"]
+    assert "abs_cosine_with_direction" not in outside and "names no decoder layer" in outside["basis_rows_read"]["reason"]
     beyond = delta.delta_reading("model.layers.5.mlp.down_proj.weight", change, torch.zeros(4, 2), stack, HIDDEN,
                                  top_k=2, basis_layout="per_layer")
     assert "has no row 6" in beyond["basis_rows_read"]["reason"]

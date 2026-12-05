@@ -3,8 +3,8 @@
 A GGUF export, a heal merge and a rank-k removal all leave a different kind of change in the weights. The
 removal can only ever move the part of a tensor that lies inside its basis span, while quantization and a trained
 merge add components outside it. This reads, for each tensor the artifact changed: the RMS of the delta, the
-energy share the top-k directions carry, the share that sits inside the edit basis span, and the cosine between
-the top direction and the direction the run extracted.
+energy share the top-k directions carry, the share that sits inside the edit basis span, and the unsigned cosine
+between the top direction and the direction the run extracted.
 
 The numbers are weight-side observations. They are not evidence for a behaviour claim: a small difference in the
 weights is not a small change in refusal, and a concentration in a few directions is not the behaviour being
@@ -433,7 +433,13 @@ def delta_reading(name: str, artifact: torch.Tensor, base: torch.Tensor, basis: 
         share = span_share(oriented, rows)
         entry["basis_span_share"] = round(share, 6) if share is not None else None
         if tops:
-            entry["cosine_with_direction"] = round(float(tops[0]["direction"] @ lens.normalized_rows(rows)[0]), 6)
+            # The top direction comes out of a power iteration and an SVD, whose sign is arbitrary, so a negative
+            # cosine is not an opposite alignment. The record puts the unsigned alignment of the two lines and names
+            # it as that (issue #293).
+            entry["abs_cosine_with_direction"] = round(
+                abs(float(tops[0]["direction"] @ lens.normalized_rows(rows)[0])), 6)
+            entry["abs_cosine_read_as"] = ("the alignment of the two lines, unsigned: the top direction's sign is "
+                                           "arbitrary, so the sign carries nothing")
     entry["status"] = "measured"
     return entry
 
