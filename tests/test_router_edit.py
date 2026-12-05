@@ -332,7 +332,8 @@ def test_the_arm_writes_the_module_the_name_puts_on_the_router_side_and_skips_th
     hook_record = apply_router_arm(fresh, "suppress", 1, -10.0, scale_record=scale, write_weights=False)
     assert torch.equal(fresh.layers[0].router.weight, before)
     x = torch.tensor([[0.3, 0.7, -0.1]])
-    handles = router_hook(fresh, hook_record["layers"])
+    handles = router_hook(fresh, hook_record["layers"], hook_record["hook_modules"],
+                          hook_record["hook_rows"], hook_record["hook_bias"])
     hook_logits = fresh.layers[0].router(x)
     for handle in handles:
         handle.remove()
@@ -473,7 +474,8 @@ def test_the_hook_is_attached_on_the_module_the_arm_read():
     assert [m["module"] for m in record["modules_read"]] == ["language_model.layers.0.router"]
 
     x = torch.tensor([[0.4, 0.1, -0.3]])
-    handles = router_hook(wrapper, record["layers"], record["hook_modules"])
+    handles = router_hook(wrapper, record["layers"], record["hook_modules"], record["hook_rows"],
+                          record["hook_bias"])
     logits = router(x)
     for handle in handles:
         handle.remove()
@@ -514,7 +516,7 @@ def test_the_hook_is_attached_on_the_module_that_carries_the_rows():
     arm = record["layers"][LAYER]
     arm["rows_written"] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
     arm["bias_written"] = [0.0, 1.0, 1.0, 1.0]
-    handles = router_hook(model, {LAYER: arm}, record["hook_modules"])
+    handles = router_hook(model, {LAYER: arm}, record["hook_modules"], record["hook_rows"], record["hook_bias"])
     out = router.proj(torch.tensor([[1.0, 2.0, 3.0]]))
     for handle in handles:
         handle.remove()
