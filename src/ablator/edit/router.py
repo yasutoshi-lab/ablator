@@ -183,14 +183,18 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
         # counted once for each row. The basis is orthogonalized before the factor is applied, and the record says
         # which side decided the shape it read (issue #134, review round 10).
         raw = r if r.dim() == 2 else r.unsqueeze(0)
-        basis, basis_named_by = _orthogonalized(raw)
-        if not basis:
-            entry["direction_read_as"] = f"the basis rows the run put answered no direction ({basis_named_by}), so " \
-                                         "the factor wrote nothing on the rows it picked"
+        # The basis is read as a list of rows, so a run that put rows inside a span the earlier rows already
+        # spanned answers no direction. Checking a tensor's truth would test the whole tensor (issue #134, review
+        # round 14).
+        basis_rows, basis_named_by = _orthogonalized(raw)
+        if not basis_rows:
+            entry["direction_read_as"] = (f"the basis rows the run put answered no direction ({basis_named_by}), "
+                                          "so the factor wrote nothing on the rows it picked")
             entry["factor"] = reflect_factor(strength)[0]
             entry["rows_written"] = {}
             entry["rows_left_alone"] = int(out.shape[0])
             return entry
+        basis = torch.stack(basis_rows)
         entry["direction_read_as"] = ((f"the basis rows the run put, orthogonalized on the span they span "
                                        f"({basis_named_by})") if raw.shape[0] > 1 else "the one row the run put")
         factor, decided_by = reflect_factor(strength)
@@ -721,6 +725,6 @@ def _orthogonalized(rows: torch.Tensor) -> tuple[torch.Tensor, str]:
     if not out:
         return out, ("the rows the run put answered no direction: every row was inside the span the earlier rows "
                      "already span, so the basis is empty")
-    return torch.stack(out), ("the rows as the run put them" if not dropped and len(out) == rows.shape[0]
+    return out, ("the rows as the run put them" if not dropped and len(out) == rows.shape[0]
                               else f"the rows the run put, orthogonalized; rows {dropped} were inside the span the "
                                    "earlier rows already span, so they answered no new direction")
