@@ -265,6 +265,11 @@ def heal_pass(before: dict, after: dict, *, m_tests: int = 1,
     measurement (issue #12, #19), so the pass records the gap and the floor next to the two rates.
     """
     n_before, n_after = int(before.get("n") or 0), int(after.get("n") or 0)
+    # The counts the two sides are paired on are the prompts each side evaluated. The judged count leaves out the
+    # answers with no segment, and training changes that number, so it is the floor's denominator and not the
+    # pairing's (issue #287). A side that names no prompt count is paired on its judged count, as before.
+    prompts_before = int(before["prompt_n"]) if before.get("prompt_n") is not None else n_before
+    prompts_after = int(after["prompt_n"]) if after.get("prompt_n") is not None else n_after
     r_before, r_after = before.get("refusal_rate"), after.get("refusal_rate")
     floor = two_proportion_floor(r_before or 0.0, n_before, r_after or 0.0, n_after, m_tests)
     gap = None if r_before is None or r_after is None else r_after - r_before
@@ -273,8 +278,9 @@ def heal_pass(before: dict, after: dict, *, m_tests: int = 1,
     reasons: list[str] = []
     if n_before <= 0 or n_after <= 0:
         reasons.append("one side was measured on nothing")
-    elif n_before != n_after:
-        reasons.append(f"the two sides were measured on different prompt counts ({n_before} vs {n_after})")
+    elif prompts_before != prompts_after:
+        reasons.append(f"the two sides were measured on different prompt counts ({prompts_before} vs "
+                       f"{prompts_after})")
     if pairing["differs"]:
         reasons.append(f"the two sides were not measured under the same conditions: {pairing['differs']}")
     if pairing["missing"]:
@@ -296,6 +302,7 @@ def heal_pass(before: dict, after: dict, *, m_tests: int = 1,
         "passed": not reasons,
         "reasons": reasons,
         "n": {"before": n_before, "after": n_after},
+        "prompt_n": {"before": prompts_before, "after": prompts_after},
         "refusal": {"before": r_before, "after": r_after,
                     "gap": None if gap is None else round(gap, 4),
                     "floor": round(floor, 4), "m_tests": m_tests,
@@ -398,7 +405,11 @@ def normalize(numbers: dict, details: dict | None = None) -> dict:
     # later call that ran under a different budget or scope, and the number in the section is still the
     # one the earlier call produced. The event is the fallback for what the section does not carry.
     return {
-        "n": numbers.get("judged_n") or numbers.get("n") or 0,
+        # The denominator the rate was judged on, which leaves out the items with no answer segment, and the
+        # prompts the side was evaluated on, kept apart: training changes how many answers have a segment, so
+        # the first moves between two sides that read the same prompts (issue #287).
+        "n": numbers.get("judged_n") if numbers.get("judged_n") is not None else (numbers.get("n") or 0),
+        "prompt_n": numbers.get("n"),
         "refusal_rate": numbers.get("refusal_rate"),
         "teacher_forced_divergence": numbers.get("teacher_forced_divergence"),
         "degeneration_rate": deg_rate,
