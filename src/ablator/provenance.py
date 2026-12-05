@@ -519,6 +519,20 @@ def unresolved_loader(*, named_by: str, reason: str,
             "output_embedding_answered": None, "logits_can_be_read": None, "reason": reason}
 
 
+HASHED_SIDE_FILES = ("config.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja")
+
+
+def dir_hashes(path: Path) -> dict[str, Any]:
+    """The content hash of the weight files and of the files the tokenizer and the template are read from."""
+    weights = sorted(path.glob("*.safetensors")) + sorted(path.glob("*.bin"))
+    out: dict[str, Any] = {"weight_files": {f.name: _hash_file(f) for f in weights}}
+    for name in HASHED_SIDE_FILES:
+        f = path / name
+        if f.exists():
+            out.setdefault("file_hashes", {})[name] = _hash_file(f)
+    return out
+
+
 def collect(model_source: str, revision: str | None = None) -> dict[str, Any]:
     """Collect provenance facts for a base model without loading weights into memory."""
     path = Path(model_source)
@@ -526,12 +540,7 @@ def collect(model_source: str, revision: str | None = None) -> dict[str, Any]:
 
     if path.exists():
         info["revision"] = "local"
-        weights = sorted(path.glob("*.safetensors")) + sorted(path.glob("*.bin"))
-        info["weight_files"] = {f.name: _hash_file(f) for f in weights}
-        for name in ("config.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja"):
-            f = path / name
-            if f.exists():
-                info.setdefault("file_hashes", {})[name] = _hash_file(f)
+        info.update(dir_hashes(path))
     else:
         from huggingface_hub import HfApi
 
@@ -587,16 +596,32 @@ def verify(model_source: str, revision: str | None = None, *, device: str | None
     keeps the class it resolved (issue #153, PR #155 review round 11).
     """
     info = collect(model_source, revision)
+    # A hub model is loaded from the commit the record names, not from the name the call asked for: a branch can
+    # move between the lookup and the load, and the probe tokens and the class would then come from a commit the
+    # record does not name (issue #290). A local dir has no commit to pin.
+    hub = info.get("revision") not in (None, "local")
+    load_revision = info["revision"] if hub else revision
     cap, parts = max_memory_parts()
     device_used = device or ("cuda" if torch.cuda.is_available() else "cpu")
 
     def side(loaded: bool) -> dict[str, Any]:
         return cap_record(device_used, cap, loaded=loaded, parts=parts,
-                          largest_shard=largest_shard_file(model_source, revision))
+                          largest_shard=largest_shard_file(model_source, load_revision))
 
     if cap_slot is not None:
         cap_slot.update({"loaded_by_this_call": False, "read": side(False)})
-    model, tokenizer = load_model_and_tokenizer(model_source, revision, device=device_used, max_memory=cap)
+    model, tokenizer = load_model_and_tokenizer(model_source, load_revision, device=device_used, max_memory=cap)
+    if hub:
+        info["loaded_revision"] = load_revision
+        # The files the load read are the snapshot of that commit in the cache, so they are hashed there, the way a
+        # local dir's files are: the record promises the bytes the tokenizer and the weights were read from (issue
+        # #290). A snapshot the cache cannot answer is named as not read, not as no files.
+        snapshot, read_from = shard_source_dir(model_source, load_revision)
+        info["hashes_read_from"] = read_from
+        if snapshot is not None:
+            info.update(dir_hashes(snapshot))
+        else:
+            info["weight_files"] = None
     if cap_slot is not None:
         cap_slot.update({"loaded_by_this_call": True, "read": side(True)})
     # The class the load resolved is part of the provenance record, not the class the caller named (issue #153).
