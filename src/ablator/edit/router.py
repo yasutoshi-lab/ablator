@@ -393,13 +393,15 @@ def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch
         rows = getattr(module, "weight", None)
         target = module
         seen: list[dict] = []
-        if rows is None:
+        if rows is not None:
+            wrote_on, wrote_param = name, f"{name}.weight"
+            seen.append({"parameter": wrote_param, "read_as": "the weight the module itself carries"})
+        else:
             # A router that carries its rows on a module it contains is still read by the name the router put. The
             # arm writes the contained module whose first axis is the expert count; a one-number-per-expert
             # parameter is the scale the router keeps, not a row, and a parameter whose expert count sits on the
             # other axis is not one row per expert. Each side is named apart (issue #134, #261).
             picked = None
-            seen = []
             for sub, param in module.named_parameters(recurse=True):
                 label = f"{name}.{sub}"
                 if param.dim() == 1 and count is not None and int(param.shape[0]) == int(count):
@@ -409,37 +411,35 @@ def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch
                 if count is None or param.dim() < 2:
                     continue
                 if int(param.shape[0]) == int(count):
-                    picked = (label, param)
+                    picked = (label, sub.split(".")[0], param)
                     break
                 if int(param.shape[-1]) == int(count):
                     seen.append({"parameter": label, "read_as": "the expert count sits on its last axis, so a row "
                                                                  "is not one expert. The arm did not write it"})
             if picked is None:
-                skipped.append({"module": name, "read_as": (f"the module the name puts on the router side carries "
-                                                            f"no rows that can be matched to the expert count "
-                                                            f"{count_named_by or 'nothing put'}")})
+                skipped.append({"module": name, "parameters_named": seen,
+                                "read_as": (f"the module the name puts on the router side carries no rows that can "
+                                            f"be matched to the expert count {count_named_by or 'nothing put'}")})
                 continue
-            wrote_on = picked[0]
-            rows = picked[1]
-            target = module.get_submodule(wrote_on[len(name) + 1:].split(".")[0])
-            seen.append({"parameter": wrote_on, "read_as": "the first axis is the expert count the config put, so "
-                                                            "the arm read this as one row per expert"})
-        else:
-            wrote_on = name
+            wrote_param, holder, rows = picked
+            target = module.get_submodule(holder)
+            wrote_on = f"{name}.{holder}"
+            seen.append({"parameter": wrote_param, "read_as": "the first axis is the expert count the config put, "
+                                                               "so the arm read this as one row per expert"})
         if count is not None and int(rows.shape[0]) != int(count):
             # The arm picks rows by expert number, so the rows have to be one per expert. A router whose rows are
             # not the expert set cannot be written by name: the record says which side failed to match.
-            skipped.append({"module": name, "read_as": (f"the module carries {int(rows.shape[0])} rows, not the "
-                                                        f"expert count {count_named_by} put, so the arm cannot say "
-                                                        "which row belongs to which expert")})
+            skipped.append({"module": name, "parameters_named": seen,
+                            "read_as": (f"the module carries {int(rows.shape[0])} rows, not the expert count "
+                                        f"{count_named_by} put, so the arm cannot say which row belongs to which "
+                                        "expert")})
             continue
         arm = edit_router(rows, getattr(target, "bias", None), mode, n, strength,
                           direction=direction, layer=layer, clamp_multiple=clamp_multiple,
                           bias_read=bias_read, scale_record=scale_record)
         arms[layer] = {k: v for k, v in arm.items() if not torch.is_tensor(v)}
-        looked_at.append({"module": name, "wrote_on": wrote_on, "layer": layer, "row_written": arm["applied"],
-                          "parameters_named": seen or [{"parameter": wrote_on,
-                                                        "read_as": "the weight the module itself carries"}],
+        looked_at.append({"module": name, "wrote_on": wrote_on, "parameter_written": wrote_param,
+                          "layer": layer, "row_written": arm["applied"], "parameters_named": seen,
                           "rows_named_by": (f"the expert count {count_named_by} put, matched against the rows the "
                                             "module carries" if count is not None else
                                             "the rows the module carries, with no expert count put by the config")})

@@ -343,6 +343,7 @@ def test_the_arm_writes_the_module_the_router_contains_when_the_rows_match_the_e
     before = model.layers[0].router.proj.weight.detach().clone()
     record = apply_router_arm(model, "suppress", 1, -10.0, scale_record=scale_record([]))
     assert record["modules_read"][0]["wrote_on"] == "layers.0.router.proj"
+    assert record["modules_read"][0]["parameter_written"] == "layers.0.router.proj.weight"
     # The statistics put the largest value on expert 1, so that is the row the arm wrote; the row it did not pick
     # stays as the model put it.
     assert record["layers"][LAYER]["targets"] == [1]
@@ -363,7 +364,8 @@ def test_a_one_number_per_expert_is_not_read_as_a_row_the_arm_can_write():
     record = apply_router_arm(model, "suppress", 1, -10.0, scale_record=scale_record([]))
     named = record["modules_read"][0]["parameters_named"]
     assert any("one number per expert" in n["read_as"] for n in named)
-    assert record["modules_read"][0]["wrote_on"] == "layers.0.router.proj.weight"
+    assert record["modules_read"][0]["wrote_on"] == "layers.0.router.proj"
+    assert record["modules_read"][0]["parameter_written"] == "layers.0.router.proj.weight"
     assert torch.allclose(bare.proj.weight[1], torch.zeros(HIDDEN))
     assert torch.equal(bare.proj.weight[0], before[0])
 
@@ -376,5 +378,4 @@ def test_a_one_number_per_expert_is_not_read_as_a_row_the_arm_can_write():
     flipped.layers[0].router = chooser
     record = apply_router_arm(flipped, "suppress", 1, -10.0, scale_record=scale_record([]))
     assert record["layers"] == {}
-    assert "last axis" in record["modules_skipped"][0]["read_as"] or any(
-        "last axis" in n.get("read_as", "") for n in record["modules_skipped"][0].get("parameters_named", []))
+    assert any("last axis" in n["read_as"] for n in record["modules_skipped"][0]["parameters_named"])
