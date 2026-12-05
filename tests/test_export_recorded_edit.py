@@ -1,0 +1,84 @@
+"""issue #289: the merged export writes the edit the record describes (the chosen rows, each stage at its own
+strengths), and writes nothing when it cannot.
+
+The model is a fake the test put and the edit call is recorded instead of run, so nothing is loaded and no card
+is needed."""
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from ablator import cli
+from ablator import manifest as manifest_mod
+from ablator.cli import main
+
+
+class FakeWriter:
+    def __init__(self, files):
+        self.files = files
+        self.config = SimpleNamespace(num_hidden_layers=1)
+
+    def save_pretrained(self, out, **kwargs):
+        out = Path(out)
+        out.mkdir(parents=True, exist_ok=True)
+        for name, content in self.files.items():
+            (out / name).write_text(content, encoding="utf-8")
+
+
+@pytest.fixture
+def applied(monkeypatch):
+    calls = []
+    monkeypatch.setattr(cli, "pinned_commit",
+                        lambda edit_cfg, prov, model, revision: ({"loaded_by_this_call": True}, "test-revision"))
+    monkeypatch.setattr(cli, "same_base_as_recorded", lambda loaded, edit_cfg, prov: True)
+    monkeypatch.setattr(cli, "_load_direction", lambda run_dir: torch.arange(16.0).reshape(4, 4))
+    monkeypatch.setattr(cli, "find_edit_modules",
+                        lambda model, moe_experts="shared": {"attn": [], "mlp": [], "fused": [],
+                                                             "moe_experts": moe_experts})
+    monkeypatch.setattr("ablator.edit.search.apply_final_edit",
+                        lambda model, direction, a_attn, a_mlp, *a, **k: calls.append(
+                            (direction.clone(), float(a_attn), float(a_mlp))))
+    monkeypatch.setattr(cli, "load_model_and_tokenizer",
+                        lambda *a, **k: (FakeWriter({"model.safetensors": "w", "config.json": "{}"}),
+                                         FakeWriter({})))
+    return calls
+
+
+def _run(tmp_path, edit):
+    run_dir = tmp_path / "run"
+    manifest = manifest_mod.init_manifest(run_dir, model="test-model", config="test-config", seed=7)
+    manifest_mod.update(manifest, provenance={"source": "test-model", "revision": "test-revision"},
+                        edit={"arm": "test-arm", "alpha_attn": 1.0, "alpha_mlp": 1.0, **edit})
+    manifest_mod.write(run_dir, manifest)
+    status = main(["export", "--run-dir", str(run_dir), "--model", "test-model"])
+    return run_dir, status, manifest_mod.load(run_dir)["events"][-1]
+
+
+def test_the_export_applies_the_rows_the_rank_search_chose(tmp_path, applied):
+    run_dir, status, event = _run(tmp_path, {"rank": 2, "rank_trials": [{"rank": 1}, {"rank": 2}]})
+    assert status == 0
+    assert len(applied) == 1 and applied[0][0].shape == (2, 4)
+    assert torch.equal(applied[0][0], torch.arange(8.0).reshape(2, 4))
+    assert event["details"]["reproduced_recorded_edit"] is True
+    assert event["details"]["applied_rows"] == 2
+
+
+def test_the_export_applies_each_stage_at_its_own_strengths(tmp_path, applied):
+    stages = [{"rows": [0, 1], "alpha_attn": 1.0, "alpha_mlp": 0.5},
+              {"rows": [1, 3], "alpha_attn": 2.0, "alpha_mlp": 3.0}]
+    run_dir, status, event = _run(tmp_path, {"taxonomy_stages": stages})
+    assert status == 0
+    assert [(d.shape[0], a, m) for d, a, m in applied] == [(1, 1.0, 0.5), (2, 2.0, 3.0)]
+    assert event["details"]["reproduced_recorded_edit"] is True
+    assert event["details"]["applied_rows"] == 3
+
+
+def test_an_edit_the_export_cannot_reproduce_writes_no_artifact(tmp_path, applied):
+    # A rank the record defaults to without a search is not a choice the export can read back.
+    run_dir, status, event = _run(tmp_path, {"rank": 1})
+    assert status == 1
+    assert applied == []
+    assert not (run_dir / "artifacts").exists()
+    assert event["event"] == "export" and event["status"] == "refused"
+    assert event["details"]["reproduced_recorded_edit"] is False

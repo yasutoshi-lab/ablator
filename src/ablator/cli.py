@@ -3094,11 +3094,12 @@ def reproduced_recorded_edit(edit_cfg: dict, provenance: dict, stored_rows: int,
 
     The two paths apply different things, so the check is read per path.
 
-    - `export` applies one set of alphas to the whole stored direction in one pass, so it reproduces the
+    - `export` is the shard-by-shard export: it applies one set of alphas to the whole stored direction in one
+      pass, so it reproduces the
       recorded edit only when the record's rank covers the whole stored direction and names no stage split: a
       narrower rank or a stage slice is not what a single pass applies. A one-dimensional direction is a single
       row: its first axis is the hidden size, not a count of basis rows.
-    - `reconstruction` reads the record itself: it applies each recorded stage's rows with the recorded alphas,
+    - `reconstruction` (the evaluation's reconstruction and the merged export, issue #289) reads the record itself: it applies each recorded stage's rows with the recorded alphas,
       or slices the stored direction to the recorded rank. So a staged edit is reproduced by the
       reconstruction, and so is a rank the record names even when the stored basis is wider than the choice.
       What it cannot reproduce is a record that cannot say what the edit applied: an edit that ran without a
@@ -3360,23 +3361,44 @@ def cmd_export(args: argparse.Namespace) -> int:
         # A fused parameter the shape could not name is not edited by this path, so the artifact does not carry
         # the edit the record describes for it. Only the layers the strengths reach count as reached, and the
         # mapping is put in the event: a reader has to be able to tell which parameter decided the failed
-        # reproduction, and on what (issue #132, PR #167 review round 5).
-        mlp_alphas_e = {i: float(k) * float(edit_cfg["alpha_mlp"]) for i, k in enumerate(kernel)}
+        # reproduction, and on what (issue #132, PR #167 review round 5). Every stage's strength counts.
+        attn_alphas_e, mlp_alphas_e = _strengths_by_side(edit_cfg, kernel)
         not_read = fused_not_read(modules, mlp_alphas_e)
-        attn_alphas_e = {i: float(k) * float(edit_cfg["alpha_attn"]) for i, k in enumerate(kernel)}
-        _afe(model, direction, edit_cfg["alpha_attn"], edit_cfg["alpha_mlp"], kernel,
-             modules, norm_mode=edit_cfg.get("norm_mode", "none"))
-        # The export applies the whole stored direction in one pass, so it does not reproduce an edit that ran on
-        # a narrower rank or on a slice of the basis. An artifact written that way is not the weights the report's
-        # edit describes (issue #70, PR #95 review round 4).
-        # A one-dimensional direction is a single row: its first axis is the hidden size, not a count of basis
-        # rows, so a rank-one edit is reproduced by applying it (issue #70, PR #95 review round 5).
         stored_rows = direction.shape[0] if direction.dim() == 2 else 1
+        # The export applies the edit the record describes, the way the evaluation's reconstruction does: each
+        # recorded stage's rows at that stage's strengths, or the rows the rank search chose. One set of alphas on
+        # the whole stored basis wrote a different edit into `artifacts/`, and eval, capability and heal read that
+        # directory before any reconstruction (issue #289).
         reproduced = reproduced_recorded_edit(edit_cfg, provenance, stored_rows, loaded,
-                                              manifest.get("events", []), fused_not_written=not_read,
+                                              manifest.get("events", []), path="reconstruction",
+                                              fused_not_written=not_read,
                                               biases_reached=biases_in_reach(model, modules, attn_alphas_e,
                                                                              mlp_alphas_e,
                                                                              hidden=_direction_width(direction)))
+        if not reproduced:
+            # A write that is not the recorded edit is not put where the readers take the edited model from, so
+            # nothing is written and the event names why (issue #289).
+            manifest_mod.append_event(run_dir, manifest, "export", status="refused",
+                                      arm=edit_cfg.get("arm") or args.arm, path=str(out),
+                                      reproduced_recorded_edit=False, fused_not_read=not_read, **loaded,
+                                      reason="this call cannot apply the edit the record describes, so it wrote "
+                                             "no artifact: eval, capability and heal read `artifacts/` as the "
+                                             "edited model")
+            print(f"REFUSED: the export cannot reproduce the recorded edit, so nothing was written to {out} "
+                  "(issue #289)")
+            return 1
+        stages = edit_cfg.get("taxonomy_stages")
+        if stages:
+            for st in stages:
+                _afe(model, direction[st["rows"][0]: st["rows"][1]], st["alpha_attn"], st["alpha_mlp"], kernel,
+                     modules, norm_mode=edit_cfg.get("norm_mode", "none"))
+            applied_rows = len({r for st in stages for r in range(st["rows"][0], st["rows"][1])})
+        else:
+            rows, _ = _rows_read_from(edit_cfg, stored_rows)
+            applied = direction[:rows] if direction.dim() == 2 else direction
+            _afe(model, applied, edit_cfg["alpha_attn"], edit_cfg["alpha_mlp"], kernel,
+                 modules, norm_mode=edit_cfg.get("norm_mode", "none"))
+            applied_rows = rows
         # The export reconstructs the edit block, so the artifact's producer is the arm that block records, not
         # the label this command was given (issue #70, PR #95 review round 7). The event names the base this call
         # loaded, so a later evaluation reads the artifact against this call's base instead of the block a later
@@ -3388,7 +3410,7 @@ def cmd_export(args: argparse.Namespace) -> int:
         recorded = expected_artifact(manifest)
         info = save_and_verify(model, tokenizer, out, run_dir, manifest, event="export",
                                arm=edit_cfg.get("arm") or args.arm, reproduced_recorded_edit=reproduced,
-                               applied_rows=stored_rows, compare_against=recorded, fused_not_read=not_read,
+                               applied_rows=applied_rows, compare_against=recorded, fused_not_read=not_read,
                                **loaded)
         print(f"exported BF16 weights to {out}")
         if not info["ok"]:
