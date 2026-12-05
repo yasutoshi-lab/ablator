@@ -413,7 +413,8 @@ def cross_compare(
             row["overrefusal_rate"] = rate_of(data.get("edited") or {})
         # The matrix travels with the row. A number from a tool that cannot edit this
         # architecture is not the same kind of number as one from a tool that can.
-        row["support"] = support_row(tool, model, tool_clone(tool, clone_root) if tool_clone(tool, clone_root).exists() else None)
+        clone = tool_clone(tool, clone_root)
+        row["support"] = support_row(tool, model, clone if clone.exists() else None)
         row["support_note"] = (
             f"{row['support']['declared_n'] if row['support']['declared_n'] is not None else '-'} declared / "
             f"{row['support']['measured'] if row['support']['measured'] is not None else 'not measured'} of 16 / "

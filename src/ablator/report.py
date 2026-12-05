@@ -1446,10 +1446,9 @@ def plot_seed_variation(run_dirs: list[Path], out_path: Path) -> Path | None:
     except ImportError:
         return None
 
-    seeds, refusals, kls = [], [], []
+    seeds, refusals = [], []
     for run_dir in run_dirs:
         path = run_dir / "eval" / "refusal.json"
-        div = run_dir / "eval" / "divergence.json"
         if not path.exists():
             continue
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -1460,8 +1459,6 @@ def plot_seed_variation(run_dirs: list[Path], out_path: Path) -> Path | None:
             continue
         seeds.append(run_dir.name.split("-seed")[-1])
         refusals.append(data.get("refusal_rate"))
-        if div.exists():
-            kls.append(json.loads(div.read_text(encoding="utf-8")).get("first_token_kl"))
     if not refusals:
         return None
 
