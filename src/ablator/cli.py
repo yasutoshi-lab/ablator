@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shlex
@@ -4044,6 +4045,16 @@ def cmd_capability(args: argparse.Namespace) -> int:
 # -- sweep: multi-seed standard configuration (3.2-2) -------------------------------
 
 
+def finite_number(value: object) -> float | None:
+    """The value as a number a spread can be computed on, or None when it is not one (issue #298).
+
+    A bool is an int to Python but not a measurement, and a NaN would carry through the min, the max and the mean.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if math.isfinite(value) else None
+
+
 def cmd_sweep(args: argparse.Namespace) -> int:
     """Run extract + edit + eval for each seed and aggregate the spread.
 
@@ -4175,11 +4186,13 @@ def cmd_sweep(args: argparse.Namespace) -> int:
                 entry["teacher_forced_divergence"] = value
                 # The summary pools the metric the record put a number for. Keying the pool on the
                 # criterion alone left a `teacher_forced_divergence` entry that was always null, so the
-                # table showed a spread the sweep never collected (issue #298). A run that put no value
-                # is not put into the pool, and the key reads as nothing measured.
-                if isinstance(value, (int, float)):
-                    info.append({"run": run_dir.name, "key": "teacher_forced_divergence",
-                                 "value": value, "conditions": seed_conditions(manifest, data, payload)})
+                # table showed a spread the sweep never collected (issue #298). Every run is handed to the
+                # pool, as the other keys are, so a run that put no number is named in `left_out` with the
+                # reason instead of leaving the record without a trace. A value that is not a finite number
+                # (a bool, a NaN, a text) is handed as no value, so it cannot enter the min, max and mean.
+                info.append({"run": run_dir.name, "key": "teacher_forced_divergence",
+                             "value": finite_number(value),
+                             "conditions": seed_conditions(manifest, data, payload)})
             else:
                 entry["overrefusal_rate"] = rate_of(payload)
             # The interval next to the number, read against the criterion this run searched
