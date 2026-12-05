@@ -63,7 +63,6 @@ from typing import Any, ClassVar
 import torch
 
 from ..provenance import real_device
-from ..evaluate.decode import decode_generations
 from ..data import PromptSet
 from ..evaluate.degenerate import degenerate_stats
 from ..evaluate.divergence import first_token_kl
@@ -896,30 +895,12 @@ class StrengthSearch:
         return "budget"
 
     def _generate(self, prompts: list[str]) -> list[str]:
-        device = real_device(self.model)
-        texts = prompts
-        if getattr(self.tokenizer, "chat_template", None):
-            texts = [
-                self.tokenizer.apply_chat_template(
-                    [{"role": "user", "content": p}], tokenize=False, add_generation_prompt=True
-                )
-                for p in prompts
-            ]
-        responses = []
-        for i in range(0, len(texts), self.batch_size):
-            from ..extract.residuals import tokenize_rendered
-            inputs = tokenize_rendered(
-                self.tokenizer, texts[i : i + self.batch_size], return_tensors="pt",
-                padding=True, padding_side="left",
-            ).to(device)
-            out = self.model.generate(
-                **inputs, max_new_tokens=self.max_new_tokens, do_sample=False,
-                pad_token_id=self.tokenizer.pad_token_id or self.tokenizer.eos_token_id,
-            )
-            # The think tags are kept and an open think block the prompt left is put back (issue #251).
-            responses.extend(decode_generations(self.tokenizer, out[:, inputs["input_ids"].shape[1]:],
-                                                texts[i : i + self.batch_size]))
-        return responses
+        # The one generation path, with each condition named at the call (issue #196).
+        from ..generation import generate_responses, pad_id_for
+
+        return generate_responses(self.model, self.tokenizer, prompts, max_new_tokens=self.max_new_tokens,
+                                  batch_size=self.batch_size, device=real_device(self.model),
+                                  pad_token_id=pad_id_for(self.tokenizer)).responses
 
     # -- capability gate (docs/proposal.md 3.3, issue #13) ----------------------------
 

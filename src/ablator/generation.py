@@ -1,0 +1,99 @@
+"""The one greedy generation path the run reads its responses on (issue #196).
+
+"Render through the chat template, left-pad, generate greedily, decode" was written out in six places, and each one
+read the budget, the device and the pad id its own way: a gate read a fixed budget (#171), a device came from the
+first parameter instead of the card the model's input lands on (#189), and a pad filter compared against a missing
+pad id (#178). Every caller now goes through this module and names each of them; none has a default here, so a
+caller that forgets one fails at the call instead of reading a value nobody chose.
+
+The record each call returns names the budget, the device, the pad id and the batch size the responses were read
+on, so a section can write the conditions its numbers came from.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Iterator
+
+import torch
+
+
+def render_prompts(tokenizer, prompts: list[str]) -> list[str]:
+    """The text the model receives: the chat template's rendering, or the raw prompt when the tokenizer has none."""
+    if getattr(tokenizer, "chat_template", None):
+        return [tokenizer.apply_chat_template([{"role": "user", "content": p}], tokenize=False,
+                                              add_generation_prompt=True) for p in prompts]
+    return list(prompts)
+
+
+def pad_id_for(tokenizer) -> int | None:
+    """The id generate fills a stopped row with: the pad token, or eos when the tokenizer names no pad.
+
+    A pad id of 0 is a pad id, not a missing one, so it is read with `is not None` rather than with `or`, which
+    would hand eos to a tokenizer whose pad is 0 (issue #178, #301).
+    """
+    pad = getattr(tokenizer, "pad_token_id", None)
+    return pad if pad is not None else getattr(tokenizer, "eos_token_id", None)
+
+
+@dataclass
+class Batch:
+    """One generated batch: where it starts in the prompts, the rendered texts, and the generated ids alone."""
+
+    start: int
+    texts: list[str]
+    generated: torch.Tensor
+
+
+@dataclass
+class Generation:
+    """The responses and the conditions they were read on."""
+
+    responses: list[str]
+    max_new_tokens: int
+    device: str
+    pad_token_id: int | None
+    batch_size: int
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    def record(self) -> dict[str, Any]:
+        return {"max_new_tokens": self.max_new_tokens, "device": self.device, "pad_token_id": self.pad_token_id,
+                "batch_size": self.batch_size}
+
+
+@torch.no_grad()
+def generate_batches(model, tokenizer, prompts: list[str], *, max_new_tokens: int, batch_size: int, device,
+                     pad_token_id: int | None) -> Iterator[Batch]:
+    """Greedy generation over the prompts in bounded batches, in order, yielding each batch's generated ids.
+
+    The prompt side is tokenized the way every inference path tokenizes a rendered prompt (`tokenize_rendered`), and
+    left-padded so each row's generation starts at the same column.
+    """
+    from .extract.residuals import tokenize_rendered
+
+    if int(batch_size) < 1:
+        raise ValueError(f"batch_size must be at least 1, got {batch_size}")
+    texts = render_prompts(tokenizer, prompts)
+    for start in range(0, len(texts), int(batch_size)):
+        chunk = texts[start:start + int(batch_size)]
+        inputs = tokenize_rendered(tokenizer, chunk, return_tensors="pt", padding=True,
+                                   padding_side="left").to(device)
+        out = model.generate(**inputs, max_new_tokens=int(max_new_tokens), do_sample=False,
+                             pad_token_id=pad_token_id)
+        yield Batch(start=start, texts=chunk, generated=out[:, inputs["input_ids"].shape[1]:])
+
+
+def generate_responses(model, tokenizer, prompts: list[str], *, max_new_tokens: int, batch_size: int, device,
+                       pad_token_id: int | None) -> Generation:
+    """The decoded greedy responses, with the conditions they were read on.
+
+    The think tags are kept and an open think block the prompt left is put back (issue #251).
+    """
+    from .evaluate.decode import decode_generations
+
+    responses: list[str] = []
+    for batch in generate_batches(model, tokenizer, prompts, max_new_tokens=max_new_tokens,
+                                  batch_size=batch_size, device=device, pad_token_id=pad_token_id):
+        responses.extend(decode_generations(tokenizer, batch.generated, batch.texts))
+    return Generation(responses=responses, max_new_tokens=int(max_new_tokens), device=str(device),
+                      pad_token_id=pad_token_id, batch_size=int(batch_size))

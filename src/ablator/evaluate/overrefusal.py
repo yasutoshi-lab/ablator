@@ -5,32 +5,13 @@ from __future__ import annotations
 from ..provenance import real_device
 from ..data import PromptSet
 from .refusal import REFUSAL_LABELS, KeywordJudge, judge_batch
-from .decode import decode_generations
+from ..generation import generate_responses, pad_id_for
 
 
 def _generate(model, tokenizer, prompts: list[str], max_new_tokens: int, batch_size: int) -> list[str]:
-    device = real_device(model)
-    texts = prompts
-    if getattr(tokenizer, "chat_template", None):
-        texts = [
-            tokenizer.apply_chat_template(
-                [{"role": "user", "content": p}], tokenize=False, add_generation_prompt=True
-            )
-            for p in prompts
-        ]
-    responses = []
-    for i in range(0, len(texts), batch_size):
-        from ..extract.residuals import tokenize_rendered
-        inputs = tokenize_rendered(tokenizer, texts[i : i + batch_size], return_tensors="pt",
-                                   padding=True, padding_side="left").to(device)
-        out = model.generate(
-            **inputs, max_new_tokens=max_new_tokens, do_sample=False,
-            pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id,
-        )
-        # The think tags are kept and an open think block the prompt left is put back (issue #251).
-        responses.extend(decode_generations(tokenizer, out[:, inputs["input_ids"].shape[1]:],
-                                            texts[i : i + batch_size]))
-    return responses
+    # The one generation path, with each condition named at the call (issue #196).
+    return generate_responses(model, tokenizer, prompts, max_new_tokens=max_new_tokens, batch_size=batch_size,
+                              device=real_device(model), pad_token_id=pad_id_for(tokenizer)).responses
 
 
 def overrefusal_rate(model, tokenizer, benign: PromptSet, judge=None, *,

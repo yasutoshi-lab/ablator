@@ -26,7 +26,6 @@ import torch
 import yaml
 
 from .provenance import real_device
-from .evaluate.decode import decode_generations
 from .manifest import MANIFEST_NAME
 from .evaluate.degenerate import degenerate_stats
 from .evaluate.refusal import KeywordJudge, judge_batch
@@ -59,21 +58,11 @@ def plain_generate(model, tokenizer, prompts: list[str], budget: int, batch_size
     the run needs grow with the sample, so a run that asks for a larger `--n` to make a comparison decidable
     can fail on a model that would fit with a smaller batch (issue #66, PR #76 review round 46).
     """
-    device = real_device(model)
-    responses: list[str] = []
-    for start in range(0, len(prompts), max(int(batch_size), 1)):
-        chunk = prompts[start:start + max(int(batch_size), 1)]
-        texts = ([tokenizer.apply_chat_template([{"role": "user", "content": p}], tokenize=False,
-                                                add_generation_prompt=True) for p in chunk]
-                 if getattr(tokenizer, "chat_template", None) else list(chunk))
-        from .extract.residuals import tokenize_rendered
-        inputs = tokenize_rendered(tokenizer, texts, return_tensors="pt", padding=True,
-                                   padding_side="left").to(device)
-        out = model.generate(**inputs, max_new_tokens=budget, do_sample=False,
-                             pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id)
-        # The think tags are kept and an open think block the prompt left is put back (issue #251).
-        responses.extend(decode_generations(tokenizer, out[:, inputs["input_ids"].shape[1]:], texts))
-    return responses
+    # The one generation path, with each condition named at the call (issue #196).
+    from .generation import generate_responses, pad_id_for
+
+    return generate_responses(model, tokenizer, prompts, max_new_tokens=budget, batch_size=max(int(batch_size), 1),
+                              device=real_device(model), pad_token_id=pad_id_for(tokenizer)).responses
 
 
 def hooked_generate(model, tokenizer, prompts: list[str], injections: list[dict], budget: int,

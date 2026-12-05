@@ -113,24 +113,17 @@ def generate_greedy(model, tokenizer, prompts: list[str], *, max_new_tokens: int
 def generate_greedy_with_first_ids(model, tokenizer, prompts: list[str], *, max_new_tokens: int = 128,
                                    batch_size: int = 8) -> tuple[list[str], list[int | None]]:
     """The greedy responses and, per row, the first token id the model wrote that carries text (issue #270)."""
-    device = real_device(model)
-    texts = [_chat(tokenizer, p) for p in prompts]
+    from ..generation import generate_batches, pad_id_for
+
     skipped = special_ids(tokenizer)
     responses = []
     first_ids: list[int | None] = []
-    for i in range(0, len(texts), batch_size):
-        from ..extract.residuals import tokenize_rendered
-        inputs = tokenize_rendered(tokenizer, texts[i : i + batch_size], return_tensors="pt",
-                                   padding=True, padding_side="left").to(device)
-        out = model.generate(
-            **inputs, max_new_tokens=max_new_tokens, do_sample=False,
-            pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id,
-        )
-        # The think tags are kept and an open think block the prompt left is put back, so the answer segment can
-        # find the thinking (issue #251).
-        generated = out[:, inputs["input_ids"].shape[1]:]
-        responses.extend(decode_generations(tokenizer, generated, texts[i : i + batch_size]))
-        first_ids.extend(first_written_id(tokenizer, row, skipped) for row in generated)
+    # The one generation path, with each condition named at the call (issue #196). The think tags are kept and an
+    # open think block the prompt left is put back, so the answer segment can find the thinking (issue #251).
+    for batch in generate_batches(model, tokenizer, prompts, max_new_tokens=max_new_tokens, batch_size=batch_size,
+                                  device=real_device(model), pad_token_id=pad_id_for(tokenizer)):
+        responses.extend(decode_generations(tokenizer, batch.generated, batch.texts))
+        first_ids.extend(first_written_id(tokenizer, row, skipped) for row in batch.generated)
     return responses, first_ids
 
 

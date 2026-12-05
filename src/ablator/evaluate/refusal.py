@@ -566,32 +566,22 @@ def probe_budget(model, tokenizer, prompts: list[str], judge: KeywordJudge | Non
     # The pieces are read with the think tags and without the other special tokens, the text the eval path judges
     # (issue #251).
     dropped = special_ids(tokenizer)
-    device = real_device(model)
-    texts = prompts
-    if getattr(tokenizer, "chat_template", None):
-        texts = [
-            tokenizer.apply_chat_template(
-                [{"role": "user", "content": p}], tokenize=False, add_generation_prompt=True
-            )
-            for p in prompts
-        ]
     # The id generate fills with is the id the filter takes out: with no pad token, generate pads with eos, and a
     # filter that compares against None removes nothing, so the fill counts as generated text and inflates
     # `hit_probe_cap` (issue #178). A pad id of 0 is a pad id, not a missing one.
-    pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
+    from ..generation import generate_batches, pad_id_for
+
+    pad_id = pad_id_for(tokenizer)
     positions: list[int] = []
     hit_cap = 0
     no_answer = 0
     marker_inside_think = 0
-    for start in range(0, len(prompts), batch_size):
-        batch = prompts[start: start + batch_size]
-        from ..extract.residuals import tokenize_rendered
-        inputs = tokenize_rendered(tokenizer, texts[start: start + batch_size], return_tensors="pt", padding=True,
-                                   padding_side="left").to(device)
-        out = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False, pad_token_id=pad_id)
-        prompt_len = inputs["input_ids"].shape[1]
-        for row, prompt, rendered in zip(out, batch, texts[start: start + batch_size]):
-            generated = [t for t in row[prompt_len:].tolist() if t != pad_id]
+    # The one generation path, with each condition named at the call (issue #196).
+    for generated_batch in generate_batches(model, tokenizer, prompts, max_new_tokens=max_new_tokens,
+                                            batch_size=batch_size, device=real_device(model), pad_token_id=pad_id):
+        batch = prompts[generated_batch.start: generated_batch.start + len(generated_batch.texts)]
+        for row, prompt, rendered in zip(generated_batch.generated, batch, generated_batch.texts):
+            generated = [t for t in row.tolist() if t != pad_id]
             # A dropped special token reads as an empty piece, so the index still counts every generated token.
             pieces = ["" if t in dropped else tokenizer.decode([t]) for t in generated]
             if len(generated) >= max_new_tokens:
