@@ -227,6 +227,7 @@ def test_the_selection_shift_is_read_on_the_rows_both_sides_put():
     layer = selection_shift(long_before.table(), short_after.table(), [1])["per_layer"][LAYER]
     assert layer["rows_compared"] == 1
     assert "shorter of the two sides" in layer["rows_named_by"]
+    assert layer["rows_read_by"] == {"before": 1, "after": 1}
 
 
 def test_the_share_names_the_function_that_produced_it():

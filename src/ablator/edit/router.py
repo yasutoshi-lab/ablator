@@ -320,10 +320,10 @@ def selection_shift(before: dict, after: dict, targets: list[int]) -> dict:
         out[layer] = {
             "rows_compared": rows,
             "rows_read_by": {"before": b.get("rows_read"), "after": a.get("rows_read")},
-            "rows_named_by": ("the rows both sides read, in the order the rows were put"
-                              if rows == b.get("rows_read") == a.get("rows_read") else
-                              "the shorter of the two sides' row lists, because a row one side read alone cannot "
-                              "be compared"),
+            "rows_named_by": ("the positions both sides put a selection on, in the order they were put"
+                              if rows == len(b.get("selected") or []) == len(a.get("selected") or []) else
+                              "the shorter of the two sides' selection lists, because a position one side put "
+                              "alone cannot be compared"),
             "l1_share_distance": (None if share_missing else round(sum(
                 abs((b["share"] + [0.0] * max(len(b["share"]), len(a["share"])))[e] -
                     (a["share"] + [0.0] * max(len(b["share"]), len(a["share"])))[e])
