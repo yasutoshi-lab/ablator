@@ -777,6 +777,9 @@ def test_rows_that_are_not_orthogonal_are_read_as_the_span_they_span():
 
     # Orthogonal rows both answer, so the span is the two rows the run put.
     basis2 = torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
-    arm = edit_router(rows, None, "reflect", 1, 1.6, direction=basis2, scale_record=scale)
+    arm = edit_router(rows, None, "reflect", 2, 1.6, direction=basis2, scale_record=scale)
     assert "the rows as the run put them" in arm["direction_read_as"]
-    assert torch.allclose(arm["hook_rows"][0], -0.5 * basis2, atol=1e-6)
+    # The row sits along the first basis row only, so the part inside the span is that row. A row with no part
+    # inside the span is not written.
+    assert torch.allclose(arm["hook_rows"][0], torch.tensor([-0.5, 0.0, 0.0]), atol=1e-6)
+    assert torch.allclose(arm["hook_rows"][1], torch.tensor([0.0, -0.5, 0.0]), atol=1e-6)
