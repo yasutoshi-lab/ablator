@@ -279,7 +279,9 @@ def router_hook(model, arms: dict[int, dict], modules: dict[int, Any] | None = N
                         continue
                     width = int(element.shape[-1])
                     if not element.is_floating_point():
-                        outs[i] = torch.topk(logits.reshape(element.shape[:-1] + (width,)), k=width, dim=-1).indices
+                        # The element that carries the selection is the set the router put, so the hook reads the
+                        # top-k on the row it recomputed rather than reshaping the row into the selection.
+                        outs[i] = torch.topk(logits, k=width, dim=-1).indices.reshape(element.shape)
                     elif width == int(rows.shape[0]):
                         outs[i] = logits.reshape(element.shape)
                     else:
