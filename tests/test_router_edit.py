@@ -158,9 +158,11 @@ def test_the_clamp_names_the_rows_that_hit_the_bound_and_the_rows_that_did_not()
     # The bound is read on the row's own spread, so it only bites when one entry runs past three sigmas of the
     # row it sits in. The first row's outlier is past its own bound; the second row's entries sit inside theirs;
     # the third carries no spread, so no bound can be read on it.
-    wide = torch.tensor([[120.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-                         [1.0, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0],
-                         [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]])
+    # Twelve entries: an extreme value can sit at most sqrt(n-1) sigmas from its own mean, so a 3σ bound needs a
+    # row longer than ten before any entry can pass it.
+    wide = torch.tensor([[120.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                         [1.0, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.0, 1.0],
+                         [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]])
     out = wide.clone()
     record = clamp_rows(out, 3.0)
     # The first row runs past its own bound; the second sits inside it, so the clamp names it as untouched.
@@ -209,7 +211,8 @@ def test_the_selection_shift_is_read_on_the_rows_both_sides_put():
     # A side that read no row cannot be compared, and it is not read as a distribution of zeros.
     empty = RouterSelectionLog(_counters(2, "softmax"), "after")
     shift = selection_shift(before.table(), empty.table(), [1])
-    assert shift["per_layer"][LAYER]["named_as"].startswith("the after side read no row")
+    # A side that put no table read nothing there, so the layer is named as not comparable rather than dropped.
+    assert "the after side put no table" in shift["per_layer"][LAYER]["named_as"]
 
     # A row one side read alone is not compared, and the record names which side put the shorter list.
     long_after = RouterSelectionLog(_counters(2, "softmax"), "after")

@@ -98,6 +98,10 @@ def clamp_rows(rows: torch.Tensor, multiple: float) -> dict:
     The bound is read per row, not over the whole tensor, because the tool clamps each expert's row on its own
     spread. A row inside the bound is not read as a row the clamp touched, so the record names the rows that hit
     it and the bound each one hit. A row that carries no spread answers no bound, which is not a bound of zero.
+
+    A row shorter than multiple² + 1 entries cannot run past its own bound: an extreme entry sits at most
+    sqrt(n - 1) σ from the mean, so on a row of 10 entries a 3σ bound is reached only exactly. The record names a
+    row that touched the bound by nothing more than that as untouched.
     """
     bound = float(multiple)
     hit_rows, no_bound = [], []
