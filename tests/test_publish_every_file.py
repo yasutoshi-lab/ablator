@@ -53,3 +53,18 @@ def test_a_record_that_hashed_the_weights_alone_does_not_pass_the_other_files(tm
     gate = publish.artifact_check(tmp_path, _manifest(weights_only))
     assert gate["passed"] is False
     assert gate["files_the_record_did_not_name"] == ["config.json", "tokenizer_config.json"]
+
+
+def test_the_gate_reads_each_file_once(tmp_path, monkeypatch):
+    """PR #356 review round 1: a named file is hashed by the check once, and an unnamed file is not hashed."""
+    from ablator import artifacts as artifacts_mod
+
+    artifacts = _artifact(tmp_path)
+    recorded = artifact_hashes(artifacts)
+    (artifacts / "model-extra.safetensors").write_bytes(b"leftover")
+    read = []
+    original = artifacts_mod.hash_file
+    monkeypatch.setattr(artifacts_mod, "hash_file", lambda path: read.append(path.name) or original(path))
+    gate = publish.artifact_check(tmp_path, _manifest(recorded))
+    assert sorted(read) == sorted(recorded)
+    assert gate["files_the_record_did_not_name"] == ["model-extra.safetensors"]
