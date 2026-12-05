@@ -542,8 +542,7 @@ def test_the_arm_writes_the_module_that_owns_the_parameter_and_the_hook_keeps_th
     model.config = {"num_experts": 4}
     router = nn.Module()
     router.deep = nn.Module()
-    router.deep.proj = nn.Linear(HIDDEN, EXPERTS)
-    router.deep.proj.weight.data = router.deep.proj.weight.data.to(torch.bfloat16)
+    router.deep.proj = nn.Linear(HIDDEN, EXPERTS).to(torch.bfloat16)
     model.layers[0].router = router
 
     record = apply_router_arm(model, "suppress", 1, -10.0, scale_record=scale_record([]), write_weights=False)
