@@ -576,10 +576,10 @@ def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch
         # arm wrote on, not only the module the arm looked at (issue #134, review round 7).
         entry = {k: v for k, v in arm.items() if not torch.is_tensor(v)}
         entry["wrote_on"], entry["parameter_written"] = wrote_on, wrote_param
-        # The entry the arm named lives on the module's bias parameter, not on the weight. A replay that keys the
-        # entries by the weight name would write a scalar into a row of the weight (issue #134, review round 9).
-        entry["bias_parameter_written"] = (f"{wrote_on}.bias" if wrote_param.endswith(".weight") else
-                                           (arm.get("bias_written") and wrote_param))
+        # The entries the arm named live on the module's bias parameter, not on the parameter that carries the
+        # rows. A name that is not `weight` still has its own bias on the module that owns it, so the record names
+        # both sides apart (issue #134, review rounds 9 and 13).
+        entry["bias_parameter_written"] = f"{wrote_on}.bias" if wrote_bias is not None else None
         arms[layer] = entry
         # A run that named no arm wrote no rows, so there is nothing for the hook to read. Reading the key as if
         # it were put would fail on an ordinary `edit` call that asked for no intervention (issue #134, review

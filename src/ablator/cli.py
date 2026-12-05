@@ -3317,6 +3317,11 @@ def reproduced_recorded_edit(edit_cfg: dict, provenance: dict, stored_rows: int,
     # as the edit the record describes (issue #132, PR #167 review round 5).
     if fused_not_written:
         return False
+    # A router arm wrote rows the strengths cannot produce. A path that does not put those rows back is not the
+    # edit the record describes, so the write is not read as reproducing it (issue #134, review round 13).
+    arm_layers = ((edit_cfg or {}).get("router_arm") or {}).get("layers") or {}
+    if any(arm.get("applied") for arm in arm_layers.values()) and router_arm_written is False:
+        return False
     edit_index = max((n for n, event in enumerate(events) if event.get("event") == "edit"), default=None)
     if edit_index is not None and any(n > edit_index and event.get("event") == "extract"
                                       for n, event in enumerate(events)):
@@ -3444,7 +3449,11 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
                                   # strengths do not reach is left as stored (PR #330 review round 2).
                                   biases_reached=[n for names in (info.get("tensors_changed") or {}).values()
                                                   for n in names
-                                                  if n.split(".")[-1] == "bias" or n.endswith("_bias")]),
+                                                  if n.split(".")[-1] == "bias" or n.endswith("_bias")],
+                                  # The rows this path put back, not the rows the record named: a name no shard
+                                  # carried is not the edit the record describes (issue #134, review round 13).
+                                  router_arm_written=bool(replayed_arm.get("replayed")) and
+                                  not replayed_arm.get("not_replayed")),
                               router_arm_replayed=replayed_arm,
                               **info, empty=check["empty"], missing=check["missing"],
                               malformed=check["malformed"], short=check["short"])
@@ -3534,7 +3543,10 @@ def export_as_adapter(args: argparse.Namespace, run_dir: Path, manifest: dict) -
                               reproduced_recorded_edit=reproduced_recorded_edit(
                                   edit_cfg, manifest.get("provenance", {}), stored_rows, loaded,
                                   manifest.get("events", []), path="adapter",
-                                  fused_not_written={**omitted, **bias_missing}),
+                                  fused_not_written={**omitted, **bias_missing},
+                                  # The pair form carries the projections the search reached; the arm wrote rows
+                                  # on a router, and no pair holds them (issue #134, review round 13).
+                                  router_arm_written=False),
                                   # The adapter writes pairs for the modules the projection reaches. The rows the
                                   # arm wrote are not something the adapter carries, so an export that recorded an
                                   # arm is named as an adapter that does not hold it (issue #134, review round 8).
