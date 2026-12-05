@@ -477,6 +477,10 @@ def test_the_hook_is_attached_on_the_module_the_arm_read():
         handle.remove()
     # The factor 0 writes nothing on the row the arm picked, so the hook answers that row as nothing and the other
     # rows as the module put them.
+    # The row the arm picked is written as nothing, including its bias entry, which takes the same factor. The
+    # other rows keep the entry the model put.
     picked = record["layers"][LAYER]["targets"]
-    expected = torch.tensor([0.0 if j in picked else float(before[j] @ x[0]) for j in range(EXPERTS)])
+    bias_before = router.bias.detach().clone()
+    expected = torch.tensor([0.0 if j in picked else float(before[j] @ x[0] + bias_before[j])
+                             for j in range(EXPERTS)])
     assert torch.allclose(logits, expected, atol=1e-6)
