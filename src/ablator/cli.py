@@ -1642,6 +1642,18 @@ def cmd_edit(args: argparse.Namespace) -> int:
             find_edit_modules(model, args.moe_experts), norm_mode=args.norm_mode,
         )
 
+    # The router arm is read apart from the projection. The edit path writes no row on the module the name puts on
+    # the router side, so an arm that ran is named as the arm it is, and a run that named nothing is named as no
+    # arm rather than as a row scaled by 1 (issue #134).
+    router_record = router_arm.apply_router_arm(model, getattr(args, "router_mode", "none"),
+                                                getattr(args, "router_n", 3),
+                                                getattr(args, "router_strength", 0.0),
+                                                direction=edit_direction,
+                                                clamp_multiple=getattr(args, "router_clamp_sigma", None),
+                                                bias_read=getattr(args, "router_bias", "follow_the_row"))
+    router_space = router_arm.router_search_space(getattr(args, "router_n_range", None),
+                                                  getattr(args, "router_strength_range", None))
+
     scorer_block = _scorer_block(result)
 
     # A MoE model with no shared expert reaches nothing on the MLP side under `shared`, so the run has to say
@@ -1678,6 +1690,10 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "rank_rule": rule,
         "rank_rule_applied": rule_applied if args.stable_core else None,
         "taxonomy_stages": stages,
+        # The arm the run named on the router rows, read apart from the projection it ran with, and the points the
+        # run put as the arm's exploration variables (issue #134).
+        "router_arm": router_record,
+        "router_search_space": router_space,
         "kernel": kernel_shape,
         "kl_budget": result["kl_budget"], "refusal_target": result.get("refusal_target"),
         # The budget the over-refusal gate's benign set was generated on (issue #171).
@@ -4746,6 +4762,31 @@ def build_parser() -> argparse.ArgumentParser:
                         "nothing reads no probability, because the count cannot call the row it read the "
                         "normalization the model applies (issue #192)")
     p.add_argument("--out", required=True, help="the directory the routing artifact is written to")
+    # The arm is read on the router rows the name puts on the router side, and it is off unless the run names it
+    # (issue #134). The flags name the arm, the experts it picks, and the side the shift is read on.
+    p.add_argument("--router-mode", choices=list(router_arm.MODES), default="none",
+                   help="the arm the run names. `none` wrote no row, and the record names that as no arm rather "
+                        "than as a factor of 1 (issue #134)")
+    p.add_argument("--router-n", type=int, default=3,
+                   help="how many rows the arm picks per layer, read on the statistics this call put. An expert "
+                        "the statistics named as excluded is not picked (issue #133, #134)")
+    p.add_argument("--router-strength", type=float, default=0.0,
+                   help="the variable the arm reads: the bias for suppress (negative only bites), the strength "
+                        "for reflect. A value past the reflection floor is read as the floor deciding")
+    p.add_argument("--router-clamp-sigma", type=float, default=None,
+                   help="the multiple σ the clamp reads each row against. A run that named nothing read no bound, "
+                        "which is not a bound every row sat inside")
+    p.add_argument("--router-bias", choices=list(router_arm.BIAS_READS), default="follow_the_row",
+                   help="which side of the logit the row's bias entry enters on. The two are different numbers, "
+                        "so the top-k moves with the side the run named (issue #134)")
+    p.add_argument("--router-path", choices=["weight", "hook"], default="weight",
+                   help="whether the arm writes the weight or runs as an inference-time hook on the same numbers. "
+                        "The two have to answer with the same logits, so a run that named one is not read as the "
+                        "other (issue #134)")
+    p.add_argument("--router-direction", default=None,
+                   help="the direction file reflect reads the rows against. Reflect cannot run without one")
+    p.add_argument("--router-side", choices=["harmful", "benign"], default="harmful",
+                   help="the side the selection distribution is compared on, before and after the arm")
     add_batch_args(p)
     p.set_defaults(fn=cmd_routing, config="routing")
 
@@ -4806,6 +4847,22 @@ def build_parser() -> argparse.ArgumentParser:
                         "the EGA-style set. A fused parameter is read as one tensor per expert only when its shape "
                         "names which axis the experts sit on; a shape that cannot name the axis is recorded as not "
                         "read instead of picked (issue #132).")
+    p.add_argument("--router-mode", choices=list(router_arm.MODES), default="none",
+                   help="the arm the run names on the router rows. The projection reaches no row on the module "
+                        "the name puts on the router side, so this is a separate arm, and `none` is the default "
+                        "(issue #134)")
+    p.add_argument("--router-n", type=int, default=3, help="how many rows the arm picks per layer")
+    p.add_argument("--router-strength", type=float, default=0.0,
+                   help="the value the arm reads: the bias for suppress, the strength for reflect")
+    p.add_argument("--router-clamp-sigma", type=float, default=None,
+                   help="the multiple σ the clamp reads each row against. Nothing named means no bound read")
+    p.add_argument("--router-bias", choices=list(router_arm.BIAS_READS), default="follow_the_row",
+                   help="which side of the logit the row's bias entry enters on (issue #134)")
+    p.add_argument("--router-n-range", nargs="+", type=int, default=None,
+                   help="the points the run puts as the arm's variable. The strength search is one-dimensional, "
+                        "so a two-variable space is recorded as the grid the run named, not as TPE (issue #134)")
+    p.add_argument("--router-strength-range", nargs="+", type=float, default=None,
+                   help="the points the run puts as the arm's strength variable")
     p.add_argument("--kernel-position", type=float, default=0.6)
     p.add_argument("--kernel-half-width", type=float, default=0.4)
     p.add_argument("--max-new-tokens", type=int, default=48)
