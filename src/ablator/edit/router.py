@@ -209,13 +209,18 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
     return entry
 
 
-def router_hook(model, arms: dict[int, dict]):
+def router_hook(model, arms: dict[int, dict], modules: dict[int, Any] | None = None):
     """The inference-time reading of the same arm: the logit the router puts is computed from the rows the arm
     wrote, with no weight touched (issue #134).
 
-    The hook is attached on the module the name puts on the router side, one arm per layer. A layer the arm put no
-    row on is named as not read rather than hooked with the model's own weights, because that hook would answer a
-    different intervention.
+    The hook is attached on the module the arm read, which is the module the name puts on the router side. Reading
+    the layer by name here would look for a container the model does not have (`model.language_model.layers` is not
+    `model.layers`), so the arm hands the module it read to the hook. A layer the arm put no row on is named as not
+    read rather than hooked with the model's own weights, because that hook would answer a different intervention.
+
+    The hook reads the logit as the rows the arm wrote plus the entry the arm named. A router that scales its
+    output per expert after the logit is not read by the hook, so the selection the hook answers is the top-k on
+    the logit, not the weight the model applies on its selection (issue #133, #192, #134).
     """
     handles = []
     for layer, arm in arms.items():
@@ -237,7 +242,13 @@ def router_hook(model, arms: dict[int, dict]):
                 logits = logits + bias.to(rows.dtype)
             return logits
 
-        module = getattr(model.layers[int(layer)], "router", None) or getattr(model.layers[int(layer)], "gate", None)
+        module = (modules or {}).get(layer)
+        if module is None:
+            layers = getattr(model, "layers", None) or getattr(getattr(model, "language_model", None), "layers", None)
+            if layers is None:
+                raise ValueError(f"layer {layer} names no router module and the model puts no layer container the "
+                                 "hook can read, so the hook has nothing to attach to (issue #134)")
+            module = getattr(layers[int(layer)], "router", None) or getattr(layers[int(layer)], "gate", None)
         if module is None:
             raise ValueError(f"layer {layer} names no router module, so the hook has nothing to attach to "
                              "(issue #134)")
@@ -391,6 +402,7 @@ def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch
     from .weights import classify_expert, expert_count_from, router_side_word, _layer_index
 
     arms: dict[int, dict] = {}
+    hook_modules: dict[int, Any] = {}
     looked_at, skipped = [], []
     count, count_named_by = expert_count_from(getattr(model, "config", None))
     for name, module in model.named_modules():
@@ -449,6 +461,7 @@ def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch
                           direction=direction, layer=layer, clamp_multiple=clamp_multiple,
                           bias_read=bias_read, scale_record=scale_record)
         arms[layer] = {k: v for k, v in arm.items() if not torch.is_tensor(v)}
+        hook_modules[layer] = module
         looked_at.append({"module": name, "wrote_on": wrote_on, "parameter_written": wrote_param,
                           "layer": layer, "row_written": arm["applied"], "parameters_named": seen,
                           "rows_named_by": (f"the expert count {count_named_by} put, matched against the rows the "
@@ -459,7 +472,8 @@ def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch
             if arm["hook_bias"] is not None and getattr(target, "bias", None) is not None:
                 target.bias.data = arm["hook_bias"]
     return {"mode": mode, "path": ("the weight the run wrote" if write_weights else "the hook, with no weight "
-                                  "written"), "layers": arms, "modules_read": looked_at, "modules_skipped": skipped,
+                                  "written"), "layers": arms, "hook_modules": hook_modules,
+            "modules_read": looked_at, "modules_skipped": skipped,
             "read_as": ("the arm wrote the rows the name puts on the router side, when the rows are one per "
                         "expert. A module the name puts on the shared side scales an expert and is not a chooser, "
                         "so it is named as skipped, not as a row with no change. A chooser with no weight, or with "

@@ -150,6 +150,7 @@ def test_the_hook_reads_the_same_logits_the_weight_edit_writes_for_both_modes():
     bias = model.layers[0].router.bias.detach().clone()
     x = torch.tensor([[0.5, -0.2, 0.9]])
 
+    record_hook_modules = {LAYER: model.layers[0].router}
     arm = edit_router(rows, bias, "suppress", 2, -6.0, scale_record=scale_record([]))
     # The weight path: the rows the arm wrote are put on the module.
     model.layers[0].router.weight.data = arm["hook_rows"]
@@ -159,7 +160,7 @@ def test_the_hook_reads_the_same_logits_the_weight_edit_writes_for_both_modes():
     fresh = fake_model()
     fresh.layers[0].router.weight.data = rows
     fresh.layers[0].router.bias.data = bias
-    handles = router_hook(fresh, {LAYER: arm})
+    handles = router_hook(fresh, {LAYER: arm}, record_hook_modules)
     hook_logits = fresh.layers[0].router(x)
     for handle in handles:
         handle.remove()
@@ -453,3 +454,28 @@ def test_an_arm_that_runs_without_statistics_picks_nothing_and_names_it():
     read = record["layers"][LAYER]["picked_by"]
     assert read["experts"] == [] and "read no layer" in read["read_as"]
     assert record["layers"][LAYER]["row_written"] if "row_written" in record["layers"][LAYER] else True
+
+
+def test_the_hook_is_attached_on_the_module_the_arm_read():
+    """A model that puts its layers under a block the hook cannot name by layer number is still hooked on the
+    module the arm read. Reading `model.layers` there would look at a container the model does not put
+    (issue #134, review round 1)."""
+    wrapper = nn.Module()
+    wrapper.language_model = nn.Module()
+    wrapper.language_model.layers = nn.ModuleList([nn.Module()])
+    router = nn.Linear(HIDDEN, EXPERTS)
+    wrapper.language_model.layers[0].router = router
+    wrapper.config = {"num_experts": EXPERTS}
+    before = router.weight.detach().clone()
+    record = apply_router_arm(wrapper, "suppress", 1, -10.0, scale_record=scale_record([]), write_weights=False)
+    assert [m["module"] for m in record["modules_read"]] == ["language_model.layers.0.router"]
+
+    x = torch.tensor([[0.4, 0.1, -0.3]])
+    handles = router_hook(wrapper, record["layers"], record["hook_modules"])
+    logits = router(x)
+    for handle in handles:
+        handle.remove()
+    # The factor 0 writes nothing on the row the arm picked, so the hook answers that row as nothing and the other
+    # rows as the module put them.
+    expected = torch.tensor([0.0] + [float(before[j] @ x[0]) for j in range(1, EXPERTS)])
+    assert torch.allclose(logits, expected, atol=1e-6)

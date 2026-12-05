@@ -524,9 +524,13 @@ def cmd_routing(args: argparse.Namespace) -> int:
         # The hook path writes no weight, so the after reading has to run through the hook the arm named. Without
         # it the after side is the model as it came, and the record would read a shift the run did not make
         # (issue #134, review round 1).
+        # The modules the arm read are kept out of the record: a record that names a module object cannot be
+        # written, and the hook needs the module the name put on the router side, not a lookup by layer number
+        # (issue #134, review round 1).
+        hook_modules = arm_record.pop("hook_modules")
         hook_handles = []
         if arm_path == "hook":
-            hook_handles = router_arm.router_hook(model, arm_record["layers"])
+            hook_handles = router_arm.router_hook(model, arm_record["layers"], hook_modules)
         side_effect = arm_side
         prompts = prompt_sets[side_effect].prompts
         if not prompts:
