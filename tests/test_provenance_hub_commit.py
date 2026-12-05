@@ -57,3 +57,44 @@ def test_a_snapshot_the_cache_cannot_answer_is_named_as_not_read(tmp_path, monke
     info = provenance.verify("org/model", "main", device="cpu")
     assert info["weight_files"] is None
     assert info["hashes_read_from"] == "the cache could not answer"
+
+
+def test_only_the_checkpoint_the_load_reads_and_the_tokenizer_vocabulary_are_hashed(tmp_path, monkeypatch):
+    """PR #360 review round 1: a snapshot holding both formats names the safetensors shards its index names, and a
+    tokenizer read from `tokenizer.model` is identified by that file."""
+    import json
+
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    (snapshot / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"a": "model-00001-of-00002.safetensors", "b": "model-00002-of-00002.safetensors"}}),
+        encoding="utf-8")
+    for name in ("model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors", "pytorch_model.bin",
+                 "stale.safetensors", "tokenizer.model", "custom_vocab.txt"):
+        (snapshot / name).write_bytes(name.encode())
+    _fakes(monkeypatch, tmp_path, snapshot)
+
+    def load(source, revision, **kwargs):
+        return (SimpleNamespace(config=SimpleNamespace(architectures=["X"])),
+                SimpleNamespace(vocab_files_names={"vocab_file": "custom_vocab.txt"}))
+
+    monkeypatch.setattr(provenance, "load_model_and_tokenizer", load)
+    info = provenance.verify("org/model", "main", device="cpu")
+    assert sorted(info["weight_files"]) == ["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"]
+    assert {"tokenizer.model", "custom_vocab.txt"} <= set(info["file_hashes"])
+
+
+def test_a_hash_that_fails_after_the_load_keeps_the_load_in_the_slots(tmp_path, monkeypatch):
+    """PR #360 review round 1: the load succeeded, so the slots name the class and the load before the hashing."""
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    _fakes(monkeypatch, tmp_path, snapshot)
+
+    def unreadable(path, tokenizer=None):
+        raise PermissionError("unreadable")
+
+    monkeypatch.setattr(provenance, "dir_hashes", unreadable)
+    loader_slot, cap_slot = {}, {}
+    info = provenance.verify("org/model", "main", device="cpu", loader_slot=loader_slot, cap_slot=cap_slot)
+    assert loader_slot == {"resolved_class": "X"} and cap_slot["loaded_by_this_call"] is True
+    assert info["weight_files"] is None and "could not be read" in info["hashes_read_from"]

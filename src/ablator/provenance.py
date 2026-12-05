@@ -519,16 +519,53 @@ def unresolved_loader(*, named_by: str, reason: str,
             "output_embedding_answered": None, "logits_can_be_read": None, "reason": reason}
 
 
-HASHED_SIDE_FILES = ("config.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja")
+HASHED_SIDE_FILES = ("config.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json",
+                     "special_tokens_map.json", "added_tokens.json", "chat_template.jinja", "chat_template.json",
+                     "tokenizer.model", "vocab.json", "merges.txt", "vocab.txt", "spiece.model")
+
+# The checkpoint transformers reads from a dir, in the order it prefers them: an index names its shards, and a
+# safetensors checkpoint is read before a PyTorch one (PR #360 review round 1).
+CHECKPOINT_ORDER = (("model.safetensors.index.json", "model.safetensors"),
+                    ("pytorch_model.bin.index.json", "pytorch_model.bin"))
 
 
-def dir_hashes(path: Path) -> dict[str, Any]:
-    """The content hash of the weight files and of the files the tokenizer and the template are read from."""
-    weights = sorted(path.glob("*.safetensors")) + sorted(path.glob("*.bin"))
-    out: dict[str, Any] = {"weight_files": {f.name: _hash_file(f) for f in weights}}
-    for name in HASHED_SIDE_FILES:
+def loaded_weight_files(path: Path) -> list[Path]:
+    """The weight files the load reads from the dir: the shards an index names, or the single checkpoint.
+
+    A cache snapshot can hold both formats, or files an earlier call downloaded, so hashing every weight file would
+    name files the load never read (PR #360 review round 1). A dir that holds neither form is read as it was
+    before, every weight file it holds.
+    """
+    for index_name, single in CHECKPOINT_ORDER:
+        index = path / index_name
+        if index.is_file():
+            try:
+                shards = sorted(set((json.loads(index.read_text(encoding="utf-8")).get("weight_map") or {})
+                                    .values()))
+            except (OSError, ValueError):
+                shards = []
+            if shards:
+                return [path / name for name in shards]
+        if (path / single).is_file():
+            return [path / single]
+    return sorted(path.glob("*.safetensors")) + sorted(path.glob("*.bin"))
+
+
+def dir_hashes(path: Path, tokenizer: Any = None) -> dict[str, Any]:
+    """The content hash of the weight files the load reads and of the files the tokenizer and the template are
+    read from.
+
+    The tokenizer's own vocabulary files (`vocab_files_names`) are named with the fixed list, so a tokenizer read
+    from `tokenizer.model` or `vocab.json` and `merges.txt` is identified by those bytes (PR #360 review round 1).
+    """
+    out: dict[str, Any] = {"weight_files": {f.name: _hash_file(f) for f in loaded_weight_files(path)}}
+    names = list(HASHED_SIDE_FILES)
+    vocab = getattr(tokenizer, "vocab_files_names", None)
+    if isinstance(vocab, dict):
+        names += [str(n) for n in vocab.values() if isinstance(n, str)]
+    for name in dict.fromkeys(names):
         f = path / name
-        if f.exists():
+        if f.is_file():
             out.setdefault("file_hashes", {})[name] = _hash_file(f)
     return out
 
@@ -611,17 +648,6 @@ def verify(model_source: str, revision: str | None = None, *, device: str | None
     if cap_slot is not None:
         cap_slot.update({"loaded_by_this_call": False, "read": side(False)})
     model, tokenizer = load_model_and_tokenizer(model_source, load_revision, device=device_used, max_memory=cap)
-    if hub:
-        info["loaded_revision"] = load_revision
-        # The files the load read are the snapshot of that commit in the cache, so they are hashed there, the way a
-        # local dir's files are: the record promises the bytes the tokenizer and the weights were read from (issue
-        # #290). A snapshot the cache cannot answer is named as not read, not as no files.
-        snapshot, read_from = shard_source_dir(model_source, load_revision)
-        info["hashes_read_from"] = read_from
-        if snapshot is not None:
-            info.update(dir_hashes(snapshot))
-        else:
-            info["weight_files"] = None
     if cap_slot is not None:
         cap_slot.update({"loaded_by_this_call": True, "read": side(True)})
     # The class the load resolved is part of the provenance record, not the class the caller named (issue #153).
@@ -629,6 +655,24 @@ def verify(model_source: str, revision: str | None = None, *, device: str | None
     info["loader"] = loader_record(model, named_by="the mapping the loader read for this model's model_type")
     if loader_slot is not None:
         loader_slot.update(info["loader"])
+    if hub:
+        info["loaded_revision"] = load_revision
+        # The files the load read are the snapshot of that commit in the cache, so they are hashed there, the way a
+        # local dir's files are: the record promises the bytes the tokenizer and the weights were read from (issue
+        # #290). A snapshot the cache cannot answer, or a file in it that cannot be read, is named as not read,
+        # not as no files. The slots above are written first, so a failure here is not read as a failed load (PR
+        # #360 review round 1).
+        snapshot, read_from = shard_source_dir(model_source, load_revision)
+        info["hashes_read_from"] = read_from
+        try:
+            hashed = dir_hashes(snapshot, tokenizer) if snapshot is not None else None
+        except OSError as exc:
+            hashed = None
+            info["hashes_read_from"] = f"{read_from}; a file in it could not be read ({type(exc).__name__}: {exc})"
+        if hashed is not None:
+            info.update(hashed)
+        else:
+            info["weight_files"] = None
     info.update(check_tokenizer_and_template(model, tokenizer))
     info["config_architectures"] = model.config.architectures
     del model
