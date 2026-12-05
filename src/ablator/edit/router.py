@@ -407,8 +407,10 @@ def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch
                                                            f"{count_named_by or 'nothing put'}"})
                 continue
             sub, rows = contained[0]
-            target = module.get_submodule(sub.split(".")[0])
-            wrote_on = f"{name}.{sub}"
+            holder = sub.split(".")[0]
+            target = module.get_submodule(holder)
+            # The name records which module carries the rows the arm wrote, not the parameter inside it.
+            wrote_on = f"{name}.{holder}"
         else:
             wrote_on = name
         if count is not None and int(rows.shape[0]) != int(count):
