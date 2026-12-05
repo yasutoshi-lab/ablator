@@ -150,7 +150,6 @@ def test_the_hook_reads_the_same_logits_the_weight_edit_writes_for_both_modes():
     bias = model.layers[0].router.bias.detach().clone()
     x = torch.tensor([[0.5, -0.2, 0.9]])
 
-    record_hook_modules = {LAYER: model.layers[0].router}
     arm = edit_router(rows, bias, "suppress", 2, -6.0, scale_record=scale_record([]))
     # The weight path: the rows the arm wrote are put on the module.
     model.layers[0].router.weight.data = arm["hook_rows"]
@@ -160,7 +159,8 @@ def test_the_hook_reads_the_same_logits_the_weight_edit_writes_for_both_modes():
     fresh = fake_model()
     fresh.layers[0].router.weight.data = rows
     fresh.layers[0].router.bias.data = bias
-    handles = router_hook(fresh, {LAYER: arm}, record_hook_modules)
+    # The hook reads the rows the arm wrote, so it is attached on a module that carries the model's own rows.
+    handles = router_hook(fresh, {LAYER: arm}, {LAYER: fresh.layers[0].router})
     hook_logits = fresh.layers[0].router(x)
     for handle in handles:
         handle.remove()
@@ -477,5 +477,6 @@ def test_the_hook_is_attached_on_the_module_the_arm_read():
         handle.remove()
     # The factor 0 writes nothing on the row the arm picked, so the hook answers that row as nothing and the other
     # rows as the module put them.
-    expected = torch.tensor([0.0] + [float(before[j] @ x[0]) for j in range(1, EXPERTS)])
+    picked = record["layers"][LAYER]["targets"]
+    expected = torch.tensor([0.0 if j in picked else float(before[j] @ x[0]) for j in range(EXPERTS)])
     assert torch.allclose(logits, expected, atol=1e-6)
