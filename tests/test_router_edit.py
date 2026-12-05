@@ -156,13 +156,16 @@ def test_the_hook_reads_the_same_logits_the_weight_edit_writes():
 
 def test_the_clamp_names_the_rows_that_hit_the_bound_and_the_rows_that_did_not():
     # The bound is read on the row's own spread, so it only bites when one entry runs past three sigmas of the
-    # row it sits in: the outlier here is past its own bound, and the row that carries no outlier is untouched.
-    wide = torch.tensor([[100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [0.1, 0.2, 0.3]])
+    # row it sits in. The first row's outlier is past its own bound; the second row's entries sit inside theirs;
+    # the third carries no spread, so no bound can be read on it.
+    wide = torch.tensor([[100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                         [1.0, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0],
+                         [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]])
     out = wide.clone()
     record = clamp_rows(out, 3.0)
     # The first row runs past its own bound; the second sits inside it, so the clamp names it as untouched.
     assert [h["row"] for h in record["rows_hit"]] == [0]
-    assert record["no_bound_read"] == []
+    assert [n["row"] for n in record["no_bound_read"]] == [2]
     assert out[0].min() >= record["rows_hit"][0]["bound"][0] and out[0].max() <= record["rows_hit"][0]["bound"][1]
     assert torch.equal(out[1], wide[1])
     assert "the run named no clamp" in edit_router(wide, None, "none", 1, 0.0)["clamp"]["named_as"]
@@ -179,7 +182,7 @@ def test_the_selection_shift_is_read_on_the_rows_both_sides_put():
     after = RouterSelectionLog(_counters(2, "softmax"), "after")
     row_before = torch.tensor([[[0.2, 0.5, 0.1, 0.2], [0.1, 0.4, 0.2, 0.3]]])
     # After the arm, the row it scaled no longer wins its position: expert 1 stops being selected.
-    row_after = torch.tensor([[[0.2, 0.2, 0.1, 0.5], [0.1, 0.1, 0.4, 0.3]]])
+    row_after = torch.tensor([[[0.2, 0.1, 0.3, 0.5], [0.1, 0.2, 0.4, 0.3]]])
     mask = torch.ones(1, 2, dtype=torch.long)
     before.record(LAYER, row_before, mask)
     after.record(LAYER, row_after, mask)
@@ -187,10 +190,21 @@ def test_the_selection_shift_is_read_on_the_rows_both_sides_put():
     shift = selection_shift(before.table(), after.table(), [1])
     layer = shift["per_layer"][LAYER]
     assert layer["rows_compared"] == 2
-    assert layer["top_k_agreement"] == 0.5
+    # The arm took the target out of both rows, so no row keeps the same set: the agreement is the share of rows
+    # where the set is unchanged, and here it is 0.
+    assert layer["top_k_agreement"] == 0.0
     assert layer["targets_selected_before"] == [1] and layer["targets_selected_after"] == []
     assert layer["targets_moved_off"] == [1]
     assert layer["l1_share_distance"] > 0
+
+    # A row the arm did not scale keeps its set, so the agreement is read on the rows that changed. The target is
+    # still selected there, so it is not named as moved off: the arm's effect is read apart from the agreement.
+    partial = RouterSelectionLog(_counters(2, "softmax"), "after")
+    partial.record(LAYER, torch.tensor([[[0.2, 0.5, 0.1, 0.2], [0.1, 0.2, 0.4, 0.3]]]), mask)
+    layer = selection_shift(before.table(), partial.table(), [1])["per_layer"][LAYER]
+    assert layer["top_k_agreement"] == 0.5
+    assert layer["targets_selected_before"] == [1] and layer["targets_selected_after"] == [1]
+    assert layer["targets_moved_off"] == []
 
     # A side that read no row cannot be compared, and it is not read as a distribution of zeros.
     empty = RouterSelectionLog(_counters(2, "softmax"), "after")

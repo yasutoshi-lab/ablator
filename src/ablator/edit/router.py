@@ -176,8 +176,7 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
     entry["hook_rows"] = out
     entry["hook_bias"] = wrote_bias
     entry["rows_written"] = [[round(float(v), 6) for v in out[j]] for j in range(int(out.shape[0]))]
-    entry["bias_written"] = ([[round(float(v), 6) for v in wrote_bias[j]] for j in range(int(wrote_bias.shape[0]))]
-                             if wrote_bias is not None else None)
+    entry["bias_written"] = ([round(float(v), 6) for v in wrote_bias] if wrote_bias is not None else None)
     entry["factor_decided_by"] = decided_by
     entry["bias_read_as"] = ("the row's bias entry takes the same operation as the row, so the logit is read on the "
                              "scaled side of both"
