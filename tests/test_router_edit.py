@@ -254,6 +254,7 @@ def test_the_arm_writes_the_module_the_name_puts_on_the_router_side_and_skips_th
     layer = model.layers[0]
     layer.shared_expert_gate = nn.Linear(HIDDEN, 1)
     before = layer.router.weight.detach().clone()
+    model_bias = layer.router.bias.detach().clone()
     scale = {"mapping": "difference", "per_layer": {LAYER: {"scale": [0.9, 0.4, None, 0.1], "excluded": [],
                                                             "selected": []}}}
     record = apply_router_arm(model, "suppress", 1, -10.0, scale_record=scale)
@@ -268,8 +269,12 @@ def test_the_arm_writes_the_module_the_name_puts_on_the_router_side_and_skips_th
 
     # The hook path runs the same numbers without touching the model, so the two paths cannot be two arms
     # (issue #134).
+    # The hook path reads the weights as the model put them, so the model it runs on has to be the same one the
+    # weight path started from.
     fresh = fake_model()
     fresh.layers[0].shared_expert_gate = nn.Linear(HIDDEN, 1)
+    fresh.layers[0].router.weight.data = before
+    fresh.layers[0].router.bias.data = model_bias
     hook_record = apply_router_arm(fresh, "suppress", 1, -10.0, scale_record=scale, write_weights=False)
     assert torch.equal(fresh.layers[0].router.weight, before)
     x = torch.tensor([[0.3, 0.7, -0.1]])
