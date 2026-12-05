@@ -312,15 +312,17 @@ def test_the_arm_names_a_chooser_whose_rows_cannot_be_read_as_one_per_expert():
     model = fake_model()
     model.config = {"num_experts": 4}
     record = apply_router_arm(model, "suppress", 1, -10.0, scale_record=scale_record([]))
-    assert record["modules_read"] and "matched against the expert count" in record["modules_read"][0]["rows_named_by"]
+    assert record["modules_read"] and "matched against the rows the module carries" in \
+        record["modules_read"][0]["rows_named_by"]
 
     wrong = fake_model()
     wrong.config = {"num_experts": 5}
     wrong.layers[0].router = nn.Linear(HIDDEN, 4)
+    kept = wrong.layers[0].router.weight.detach().clone()
     record = apply_router_arm(wrong, "suppress", 1, -10.0, scale_record=scale_record([]))
     assert record["layers"] == {}
     assert "not the expert count" in record["modules_skipped"][0]["read_as"]
-    assert torch.equal(wrong.layers[0].router.weight, wrong.layers[0].router.weight)
+    assert torch.equal(wrong.layers[0].router.weight, kept)
 
     # A chooser that carries no weight cannot be written by the arm at all.
     bare = fake_model()
