@@ -529,16 +529,22 @@ def cmd_routing(args: argparse.Namespace) -> int:
         # The modules the arm read are kept out of the record: a record that names a module object cannot be
         # written, and the hook needs the module the name put on the router side, not a lookup by layer number
         # (issue #134, review round 1).
+        # The modules and the tensors the arm wrote are kept out of the record: a record that names a module or a
+        # tensor cannot be written, and the hook needs the rows the arm ended with, not the rows the record lists
+        # (issue #134, review rounds 2 and 4).
         hook_modules = arm_record.pop("hook_modules")
+        hook_rows = arm_record.pop("hook_rows")
+        hook_bias = arm_record.pop("hook_bias")
         hook_handles = []
         if arm_path == "hook":
-            hook_handles = router_arm.router_hook(model, arm_record["layers"], hook_modules)
+            hook_handles = router_arm.router_hook(model, arm_record["layers"], hook_modules, hook_rows, hook_bias)
         side_effect = arm_side
         prompts = prompt_sets[side_effect].prompts
         if not prompts:
             side_effect_record = {"side": side_effect, "arm": arm_record,
                                   "read_as": "the side the run named read no prompt, so the selection cannot be "
-                                             "compared after the arm"}
+                                             "compared after the arm",
+                                  "hook_removed_on_empty_set": bool(hook_handles)}
         else:
             # The after reading is a separate table: the before rows are the ones the shift compares, so the same
             # counters cannot be reused for both sides.
@@ -547,22 +553,32 @@ def cmd_routing(args: argparse.Namespace) -> int:
                 normalization=normalization, normalization_named_by=normalization_named_by,
                 expert_count_named_by=expert_count_named_by)
             after_log = router_arm.RouterSelectionLog(after_counters, "after")
-            for handle in handles:
-                handle.remove()
-            handles, _ = routing.attach_router_counters(model, {side_effect: after_log}, current)
-            current["side"] = side_effect
-            for start in range(0, len(prompts), size):
-                texts = prompts[start:start + size]
-                inputs = _build_inputs(tokenizer, texts, device)
-                after_counters.pending_mask = inputs["attention_mask"]
-                with torch.no_grad():
-                    model(**inputs)
-            for handle in hook_handles:
-                handle.remove()
-            targets = sorted({int(e) for arm in arm_record["layers"].values() for e in arm.get("targets") or []})
+            try:
+                for handle in handles:
+                    handle.remove()
+                handles, _ = routing.attach_router_counters(model, {side_effect: after_log}, current)
+                current["side"] = side_effect
+                for start in range(0, len(prompts), size):
+                    texts = prompts[start:start + size]
+                    inputs = _build_inputs(tokenizer, texts, device)
+                    after_counters.pending_mask = inputs["attention_mask"]
+                    with torch.no_grad():
+                        model(**inputs)
+            finally:
+                # A forward that raises leaves both the counter hook and the intervention hook on the model, so a
+                # later forward on the same process answers the arm instead of the model (issue #296, #134, review
+                # round 4).
+                for handle in hook_handles:
+                    handle.remove()
+                for handle in handles:
+                    handle.remove()
+            # Each layer is compared against the experts that layer's arm wrote, so a change on an expert the
+            # layer did not target is not named as the arm's effect (issue #134, review round 4).
+            targets = {int(layer): [int(e) for e in arm.get("targets") or []]
+                       for layer, arm in arm_record["layers"].items()}
             side_effect_record = {"side": side_effect, "arm": arm_record,
                                   "before": logs[side_effect].table(), "after": after_log.table(),
-                                  "targets": targets,
+                                  "targets": {str(layer): value for layer, value in targets.items()},
                                   "shift": router_arm.selection_shift(logs[side_effect].table(),
                                                                       after_log.table(), targets)}
     record = routing.save_artifact(counters, scale, Path(args.out), {

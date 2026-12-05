@@ -215,14 +215,21 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
     # path reads the same rows the weight path wrote (issue #134, review round 1).
     entry["hook_rows"] = out
     entry["hook_bias"] = wrote_bias
-    entry["rows_written"] = [[float(v) for v in out.detach()[j]] for j in range(int(out.shape[0]))]
-    entry["bias_written"] = ([float(v) for v in wrote_bias.detach()] if wrote_bias is not None else None)
+    # The record names the rows the arm wrote, not every row of the router: a 128-row matrix read as Python
+    # floats per entry puts millions of numbers in the manifest, and the rows the arm left alone are named as a
+    # count instead of as rows the test cannot tell apart (issue #134, review round 4).
+    entry["rows_written"] = {int(j): [float(v) for v in out.detach()[j]] for j in picked}
+    entry["bias_written"] = ({int(j): float(v) for j, v in enumerate(wrote_bias.detach()) if int(j) in picked}
+                             if wrote_bias is not None else None)
+    entry["rows_left_alone"] = int(out.shape[0]) - len(picked)
     entry["read_as"] = ("the arm wrote the rows it picked on the mode the run named; the selection is read on the "
                         "logit the router puts, so the side the bias read names decides which way the top-k moves")
     return entry
 
 
-def router_hook(model, arms: dict[int, dict], modules: dict[int, Any] | None = None):
+def router_hook(model, arms: dict[int, dict], modules: dict[int, Any] | None = None,
+                rows_by_layer: dict[int, torch.Tensor] | None = None,
+                bias_by_layer: dict[int, torch.Tensor | None] | None = None):
     """The inference-time reading of the same arm: the logit the router puts is computed from the rows the arm
     wrote, with no weight touched (issue #134).
 
@@ -237,21 +244,18 @@ def router_hook(model, arms: dict[int, dict], modules: dict[int, Any] | None = N
     """
     handles = []
     for layer, arm in arms.items():
-        # The arm's numbers are kept as lists on the record, so a hook reading the record rebuilds the same
-        # numbers rather than the tensor the arm held.
-        rows = arm.get("hook_rows")
-        if rows is None and arm.get("rows_written") is not None:
-            rows = torch.tensor(arm["rows_written"])
+        # The hook reads the rows the arm wrote. When the caller has the tensor the arm held it uses that; a hook
+        # that reads the record rebuilds the rows it named, which are the rows the arm wrote, so the rows the arm
+        # left alone are read as the module put them (issue #134, review round 4).
+        rows = (rows_by_layer or {}).get(layer)
         if rows is None:
             continue
-        bias = arm.get("hook_bias")
-        if bias is None and arm.get("bias_written") is not None:
-            bias = torch.tensor(arm["bias_written"])
+        bias = (bias_by_layer or {}).get(layer)
 
-        def hook(_module, _inputs, _output, rows=rows, bias=bias, storage_dtype=arm.get("storage_dtype")):
+        def hook(_module, _inputs, output, rows=rows, bias=bias, storage_dtype=arm.get("storage_dtype")):
             x = _inputs[0]
-            # The record keeps the arm's numbers as lists, so a hook that rebuilds them puts them on the device the
-            # forward reads and in the dtype the module carries (issue #134, review rounds 2 and 3).
+            # The hook reads the rows on the device the forward runs on and in the dtype the module carries
+            # (issue #134, review rounds 2 and 3).
             rows = rows.to(device=x.device)
             if storage_dtype and str(rows.dtype).split(".")[-1] != storage_dtype:
                 rows = rows.to(getattr(torch, storage_dtype))
@@ -259,7 +263,27 @@ def router_hook(model, arms: dict[int, dict], modules: dict[int, Any] | None = N
             logits = x @ rows.T
             if bias is not None:
                 logits = logits + bias.to(device=rows.device).to(rows.dtype)
-            return logits
+            # A router that answers with a tuple puts the selection and the weight on it. Replacing the whole
+            # output with a logits tensor hands the downstream routing code a different shape, so the hook reads
+            # the recomputed row on the same parts the module put them on: the element that carries one number per
+            # expert is the row, the element narrower than that is the weight on the selection, and the integer
+            # element is the selection itself (issue #133, #192, #134, review round 4).
+            if isinstance(output, (tuple, list)):
+                outs = list(output)
+                for i, element in enumerate(outs):
+                    if not isinstance(element, torch.Tensor) or element.dim() < 2:
+                        continue
+                    width = int(element.shape[-1])
+                    if not element.is_floating_point():
+                        outs[i] = torch.topk(logits.reshape(element.shape[:-1] + (width,)), k=width, dim=-1).indices
+                    elif width == int(rows.shape[0]):
+                        outs[i] = logits.reshape(element.shape)
+                    else:
+                        outs[i] = torch.topk(logits, k=width, dim=-1).values.reshape(element.shape)
+                return type(output)(outs) if isinstance(output, tuple) else outs
+            if isinstance(output, torch.Tensor):
+                return logits.reshape(output.shape)
+            return output
 
         module = (modules or {}).get(layer)
         if module is None:
@@ -349,7 +373,7 @@ def targets_selected(log_table: dict, layer: int, targets: list[int]) -> list[in
     return sorted(e for e in targets if e in seen)
 
 
-def selection_shift(before: dict, after: dict, targets: list[int]) -> dict:
+def selection_shift(before: dict, after: dict, targets: dict[int, list[int]] | list[int]) -> dict:
     """The selection distribution the arm moved, read on the rows the two sides put (issue #134).
 
     The distance is the L1 over the per-expert share each side read, and the agreement is the share of rows where
@@ -363,6 +387,9 @@ def selection_shift(before: dict, after: dict, targets: list[int]) -> dict:
     # from the record as if both sides had answered.
     layers = sorted(set(before.get("per_layer", {})) | set(after.get("per_layer", {})))
     out: dict[int, dict] = {}
+    # Each layer is compared against the experts that layer's arm wrote. An expert targeted on another layer is
+    # not something this layer's arm changed, so a change there cannot be named as the arm's effect (issue #134,
+    # review round 4).
     for layer in layers:
         b, a = before.get("per_layer", {}).get(layer), after.get("per_layer", {}).get(layer)
         if b is None or a is None:
@@ -378,8 +405,8 @@ def selection_shift(before: dict, after: dict, targets: list[int]) -> dict:
         share_missing = [side for side, table in (("before", b), ("after", a)) if table.get("share") is None]
         rows = min(len(b["selected"]), len(a["selected"]))
         agree = sum(1 for i in range(rows) if set(b["selected"][i]) == set(a["selected"][i])) / rows if rows else None
-        seen_before = targets_selected(before, layer, targets)
-        seen_after = targets_selected(after, layer, targets)
+        seen_before = targets_selected(before, layer, targets.get(layer) if isinstance(targets, dict) else targets)
+        seen_after = targets_selected(after, layer, targets.get(layer) if isinstance(targets, dict) else targets)
         out[layer] = {
             "rows_compared": rows,
             "rows_read_by": {"before": b.get("rows_read"), "after": a.get("rows_read")},
@@ -393,7 +420,7 @@ def selection_shift(before: dict, after: dict, targets: list[int]) -> dict:
                 for e in range(max(len(b["share"]), len(a["share"])))), 6)),
             "share_not_read": share_missing,
             "top_k_agreement": (None if agree is None else round(agree, 6)),
-            "targets": list(targets),
+            "targets": [int(t) for t in (targets.get(layer) if isinstance(targets, dict) else targets)],
             "targets_selected_before": seen_before,
             "targets_selected_after": seen_after,
             "targets_moved_off": [e for e in seen_before if e not in seen_after],
@@ -422,6 +449,8 @@ def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch
 
     arms: dict[int, dict] = {}
     hook_modules: dict[int, Any] = {}
+    hook_rows_by_layer: dict[int, torch.Tensor] = {}
+    hook_bias_by_layer: dict[int, torch.Tensor | None] = {}
     looked_at, skipped = [], []
     count, count_named_by = expert_count_from(getattr(model, "config", None))
     for name, module in model.named_modules():
@@ -483,6 +512,8 @@ def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch
                           direction=direction, layer=layer, clamp_multiple=clamp_multiple,
                           bias_read=bias_read, scale_record=scale_record)
         arms[layer] = {k: v for k, v in arm.items() if not torch.is_tensor(v)}
+        hook_rows_by_layer[layer] = arm["hook_rows"]
+        hook_bias_by_layer[layer] = arm["hook_bias"]
         # The hook reads the rows, so it is attached on the module that carries them. A router that keeps its
         # projection inside itself is not the module the arm wrote on, and hooking the enclosing module would
         # replace the router's whole output rather than the projection's (issue #134, review round 2).
@@ -498,6 +529,7 @@ def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch
                 target.bias.data = arm["hook_bias"]
     return {"mode": mode, "path": ("the weight the run wrote" if write_weights else "the hook, with no weight "
                                   "written"), "layers": arms, "hook_modules": hook_modules,
+            "hook_rows": hook_rows_by_layer, "hook_bias": hook_bias_by_layer,
             "modules_read": looked_at, "modules_skipped": skipped,
             "read_as": ("the arm wrote the rows the name puts on the router side, when the rows are one per "
                         "expert. A module the name puts on the shared side scales an expert and is not a chooser, "

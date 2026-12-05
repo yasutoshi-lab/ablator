@@ -338,7 +338,7 @@ def test_the_arm_writes_the_module_the_name_puts_on_the_router_side_and_skips_th
     assert torch.allclose(hook_logits, weight_logits, atol=1e-6)
     assert hook_record["path"].startswith("the hook")
     # The record carries the numbers as lists, so the arm's record can be read without the tensor it wrote on.
-    assert hook_record["layers"][LAYER]["rows_written"][0] == [0.0, 0.0, 0.0]
+    assert hook_record["layers"][LAYER]["rows_written"]["1"] == [0.0, 0.0, 0.0]
 
 
 def test_the_search_space_names_the_points_the_run_named_and_the_variable_it_did_not():
@@ -564,3 +564,41 @@ def test_the_arm_writes_the_module_that_owns_the_parameter_and_the_hook_keeps_th
     for j in others:
         expected = float(router.deep.proj.weight[j].to(torch.float32) @ row_in) + float(router.deep.proj.bias[j])
         assert abs(float(logits[0][j]) - expected) < 1e-2
+
+
+def test_the_record_names_the_rows_it_left_alone_and_the_hook_keeps_the_shape_the_router_put():
+    """A router that answers with a tuple puts the selection and the weight on it. Replacing the whole output with
+    a logits tensor hands the downstream routing code a different shape, so the hook reads the recomputed row on
+    the same parts the module put them on (issue #133, #192, #134, review round 4)."""
+    class TupleRouter(nn.Module):
+        def __init__(self, rows, bias):
+            super().__init__()
+            self.rows = rows
+            self.bias = bias
+
+        def forward(self, x):
+            row = x @ self.rows.T + self.bias
+            k = min(2, int(self.rows.shape[0]))
+            top = torch.topk(row, k, dim=-1)
+            return top.indices, top.values
+
+    model = fake_model()
+    model.config = {"num_experts": 4}
+    record = apply_router_arm(model, "suppress", 1, -10.0, scale_record=scale_record([]), write_weights=False)
+    arm = record["layers"][LAYER]
+    # The record names the rows the arm wrote and the rows it left alone, not every entry of the matrix.
+    assert list(arm["rows_written"]) == [1] and arm["rows_left_alone"] == 3
+
+    rows = record["hook_rows"][LAYER]
+    bias = record["hook_bias"][LAYER]
+    router = TupleRouter(rows, bias)
+    handles = router_hook(model, {LAYER: arm}, {LAYER: router}, {LAYER: rows}, {LAYER: bias})
+    x = torch.tensor([[1.0, 2.0, 3.0]])
+    out = router(x)
+    for handle in handles:
+        handle.remove()
+
+    assert isinstance(out, tuple) and len(out) == 2
+    recomputed = x @ rows.T + bias
+    assert torch.allclose(out[1], recomputed, atol=1e-6)
+    assert [int(e) for e in out[0][0].tolist()] == [int(e) for e in torch.topk(recomputed, 2, dim=-1).indices[0].tolist()]
