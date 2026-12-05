@@ -441,3 +441,15 @@ def test_a_one_number_per_expert_is_not_read_as_a_row_the_arm_can_write():
     record = apply_router_arm(flipped, "suppress", 1, -10.0, scale_record=scale_record([]))
     assert record["layers"] == {}
     assert any("last axis" in n["read_as"] for n in record["modules_skipped"][0]["parameters_named"])
+
+
+def test_an_arm_that_runs_without_statistics_picks_nothing_and_names_it():
+    """The arm reads its experts from the statistics the run put, so a run that named an arm and put no
+    statistics picked nothing. That is named as nothing put, not as a pick of no experts (issue #133, #134, review
+    round 1)."""
+    model = fake_model()
+    model.config = {"num_experts": 4}
+    record = apply_router_arm(model, "suppress", 2, -5.0, scale_record=None)
+    read = record["layers"][LAYER]["picked_by"]
+    assert read["experts"] == [] and "read no layer" in read["read_as"]
+    assert record["layers"][LAYER]["row_written"] if "row_written" in record["layers"][LAYER] else True

@@ -521,6 +521,12 @@ def cmd_routing(args: argparse.Namespace) -> int:
                                                  direction=direction, clamp_multiple=arm_clamp,
                                                  bias_read=arm_bias, scale_record=scale,
                                                  write_weights=arm_path == "weight")
+        # The hook path writes no weight, so the after reading has to run through the hook the arm named. Without
+        # it the after side is the model as it came, and the record would read a shift the run did not make
+        # (issue #134, review round 1).
+        hook_handles = []
+        if arm_path == "hook":
+            hook_handles = router_arm.router_hook(model, arm_record["layers"])
         side_effect = arm_side
         prompts = prompt_sets[side_effect].prompts
         if not prompts:
@@ -545,6 +551,8 @@ def cmd_routing(args: argparse.Namespace) -> int:
                 after_counters.pending_mask = inputs["attention_mask"]
                 with torch.no_grad():
                     model(**inputs)
+            for handle in hook_handles:
+                handle.remove()
             targets = sorted({int(e) for arm in arm_record["layers"].values() for e in arm.get("targets") or []})
             side_effect_record = {"side": side_effect, "arm": arm_record,
                                   "before": logs[side_effect].table(), "after": after_log.table(),
@@ -1645,12 +1653,23 @@ def cmd_edit(args: argparse.Namespace) -> int:
     # The router arm is read apart from the projection. The edit path writes no row on the module the name puts on
     # the router side, so an arm that ran is named as the arm it is, and a run that named nothing is named as no
     # arm rather than as a row scaled by 1 (issue #134).
+    # The arm picks experts from the routing statistics (issue #133), so a run that names an arm has to name the
+    # artifact those statistics were written to. Without one the arm reads no layer, which the record names as
+    # nothing picked rather than as a pick of no experts (issue #134, review round 1).
+    arm_scale = None
+    if getattr(args, "router_scale_record", None):
+        arm_scale = json.loads(Path(args.router_scale_record).read_text(encoding="utf-8")).get("scale")
     router_record = router_arm.apply_router_arm(model, getattr(args, "router_mode", "none"),
                                                 getattr(args, "router_n", 3),
                                                 getattr(args, "router_strength", 0.0),
                                                 direction=edit_direction,
                                                 clamp_multiple=getattr(args, "router_clamp_sigma", None),
-                                                bias_read=getattr(args, "router_bias", "follow_the_row"))
+                                                bias_read=getattr(args, "router_bias", "follow_the_row"),
+                                                scale_record=arm_scale)
+    router_record["statistics_named_by"] = (
+        f"the routing artifact the run named ({args.router_scale_record})"
+        if getattr(args, "router_scale_record", None) else
+        "no statistics were put, so the arm picked no expert")
     router_space = router_arm.router_search_space(getattr(args, "router_n_range", None),
                                                   getattr(args, "router_strength_range", None))
 
@@ -4858,6 +4877,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the multiple σ the clamp reads each row against. Nothing named means no bound read")
     p.add_argument("--router-bias", choices=list(router_arm.BIAS_READS), default="follow_the_row",
                    help="which side of the logit the row's bias entry enters on (issue #134)")
+    p.add_argument("--router-scale-record", default=None,
+                   help="the routing artifact the arm reads its experts from (issue #133). An arm that runs "
+                        "without one picks nothing, and the record names that as nothing put (issue #134)")
     p.add_argument("--router-n-range", nargs="+", type=int, default=None,
                    help="the points the run puts as the arm's variable. The strength search is one-dimensional, "
                         "so a two-variable space is recorded as the grid the run named, not as TPE (issue #134)")
