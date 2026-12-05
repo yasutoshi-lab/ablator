@@ -304,3 +304,27 @@ def test_the_search_space_names_the_points_the_run_named_and_the_variable_it_did
     # Nothing named searched no point, which is not a point of one.
     none = router_search_space(None, None)
     assert none["points"] == [] and none["variables"] == [] and "not a point of one" in none["read_as"]
+
+
+def test_the_arm_names_a_chooser_whose_rows_cannot_be_read_as_one_per_expert():
+    """The arm picks rows by expert number, so a router whose rows are not the expert set is named as not written
+    rather than written by position (issue #134)."""
+    model = fake_model()
+    model.config = {"num_experts": 4}
+    record = apply_router_arm(model, "suppress", 1, -10.0, scale_record=scale_record([]))
+    assert record["modules_read"] and "matched against the expert count" in record["modules_read"][0]["rows_named_by"]
+
+    wrong = fake_model()
+    wrong.config = {"num_experts": 5}
+    wrong.layers[0].router = nn.Linear(HIDDEN, 4)
+    record = apply_router_arm(wrong, "suppress", 1, -10.0, scale_record=scale_record([]))
+    assert record["layers"] == {}
+    assert "not the expert count" in record["modules_skipped"][0]["read_as"]
+    assert torch.equal(wrong.layers[0].router.weight, wrong.layers[0].router.weight)
+
+    # A chooser that carries no weight cannot be written by the arm at all.
+    bare = fake_model()
+    bare.config = {"num_experts": 4}
+    bare.layers[0].router = nn.Module()
+    record = apply_router_arm(bare, "suppress", 1, -10.0, scale_record=scale_record([]))
+    assert "carries no weight the arm can write" in record["modules_skipped"][0]["read_as"]

@@ -377,10 +377,11 @@ def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch
     is not a chooser, so the arm does not write on it. The arm writes the rows it picked, or keeps the numbers for
     the hook path when `write_weights` is False; the record names which path the run ran.
     """
-    from .weights import classify_expert, router_side_word, _layer_index
+    from .weights import classify_expert, expert_count_from, router_side_word, _layer_index
 
     arms: dict[int, dict] = {}
     looked_at, skipped = [], []
+    count, count_named_by = expert_count_from(getattr(model, "config", None))
     for name, module in model.named_modules():
         if router_side_word(name) is None:
             continue
@@ -389,20 +390,38 @@ def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch
                                                        "expert instead of choosing one. The arm did not write on it"})
             continue
         layer = _layer_index(name)
-        arm = edit_router(module.weight, getattr(module, "bias", None), mode, n, strength,
+        rows = getattr(module, "weight", None)
+        if rows is None:
+            # A chooser that carries no weight cannot be edited by the arm, even when the name puts it on the
+            # router side. It is named as not read, not as a row the arm scaled by 1 (issue #134).
+            skipped.append({"module": name, "read_as": "the module the name puts on the router side carries no "
+                                                       "weight the arm can write"})
+            continue
+        if count is not None and int(rows.shape[0]) != int(count):
+            # The arm picks rows by expert number, so the rows have to be one per expert. A router whose rows are
+            # not the expert set cannot be written by name: the record says which side failed to match.
+            skipped.append({"module": name, "read_as": (f"the module carries {int(rows.shape[0])} rows, not the "
+                                                        f"expert count {count_named_by} put, so the arm cannot say "
+                                                        "which row belongs to which expert")})
+            continue
+        arm = edit_router(rows, getattr(module, "bias", None), mode, n, strength,
                           direction=direction, layer=layer, clamp_multiple=clamp_multiple,
                           bias_read=bias_read, scale_record=scale_record)
         arms[layer] = {k: v for k, v in arm.items() if not torch.is_tensor(v)}
-        looked_at.append({"module": name, "layer": layer, "row_written": arm["applied"]})
+        looked_at.append({"module": name, "layer": layer, "row_written": arm["applied"],
+                          "rows_named_by": (f"the expert count {count_named_by} put, matched against the rows the "
+                                            "module carries" if count is not None else
+                                            "the rows the module carries, with no expert count put by the config")})
         if write_weights and arm["applied"]:
             module.weight.data = arm["hook_rows"]
             if arm["hook_bias"] is not None and getattr(module, "bias", None) is not None:
                 module.bias.data = arm["hook_bias"]
     return {"mode": mode, "path": ("the weight the run wrote" if write_weights else "the hook, with no weight "
                                   "written"), "layers": arms, "modules_read": looked_at, "modules_skipped": skipped,
-            "read_as": ("the arm wrote the rows the name puts on the router side. A module the name puts on the "
-                        "shared side scales an expert and is not a chooser, so it is named as skipped, not as a "
-                        "row with no change")}
+            "read_as": ("the arm wrote the rows the name puts on the router side, when the rows are one per "
+                        "expert. A module the name puts on the shared side scales an expert and is not a chooser, "
+                        "so it is named as skipped, not as a row with no change. A chooser with no weight, or with "
+                        "rows that cannot be matched to the expert count, is named as not written")}
 
 
 def router_search_space(n_range: list[int] | None, strength_range: list[float] | None) -> dict:
