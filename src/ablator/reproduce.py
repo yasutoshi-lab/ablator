@@ -228,8 +228,14 @@ def resolve(manifest: dict[str, Any], step: str, caller: dict[str, Any],
 
 
 def last_event(manifest: dict[str, Any], step: str) -> dict[str, Any]:
+    """The details of the step's last event that succeeded.
+
+    A later call that was refused or failed did not take the reading, so its event does not stand in for the one
+    that did: a refused export or a failed eval would otherwise be the side a comparison reads (issue #291). A
+    record that put no status is read as the record it is.
+    """
     for event in reversed(manifest.get("events") or []):
-        if event.get("event") == step:
+        if event.get("event") == step and event.get("status", "ok") == "ok":
             return event.get("details") or {}
     return {}
 
@@ -237,8 +243,9 @@ def last_event(manifest: dict[str, Any], step: str) -> dict[str, Any]:
 def compare(original: dict[str, Any], reproduced: dict[str, Any], severity: str) -> dict[str, Any]:
     """The values the two records named for the same step, kept apart by what the reading can be called.
 
-    A step the reproduce run did not run has no reading on one side, so nothing is compared for it. A difference
-    named under an environment that changes the reading is not a failed reproduction.
+    A step the reproduce run did not run has no reading on one side, so nothing is compared for it, and a field only
+    one side put is named as not compared rather than counted as matched (issue #291). A difference named under an
+    environment that changes the reading is not a failed reproduction.
     """
     steps: dict[str, Any] = {}
     for step in PIPELINE_STEPS:
@@ -249,8 +256,13 @@ def compare(original: dict[str, Any], reproduced: dict[str, Any], severity: str)
         fields = sorted((set(a) & set(b)) - set(NOT_COMPARED))
         matched = [f for f in fields if a[f] == b[f]]
         different = [f for f in fields if a[f] != b[f]]
+        # A field one side named and the other did not is not a match: a reproduced eval that wrote no `asr` did not
+        # reproduce it. Each is named with the side that put it (issue #291).
+        only_original = sorted(set(a) - set(b) - set(NOT_COMPARED))
+        only_reproduce = sorted(set(b) - set(a) - set(NOT_COMPARED))
         steps[step] = {"compared": True, "matched": matched, "different": different,
                        "values": {f: [a[f], b[f]] for f in different},
+                       "not_compared": {"only_in_original": only_original, "only_in_reproduce": only_reproduce},
                        "judged": "not judged" if severity == "changes_the_reading" else "judged"}
     return steps
 
