@@ -247,6 +247,21 @@ class RouterSelectionLog:
         self.side = side
         self.selected: dict[int, list[list[int]]] = {}
 
+    @property
+    def pending_mask(self):
+        """The mask the counters read, so the hook can be attached on the log instead of on the table (issue #134).
+
+        The hook writes the mask before the forward, so the log has to hand the same mask to the reading it
+        shares with the counters.
+        """
+        return self.counters.pending_mask
+
+    @pending_mask.setter
+    def pending_mask(self, mask):
+        # The caller sets the mask the next forward carries, so the log has to hand it to the reading it shares
+        # with the counters rather than keep its own copy (issue #134).
+        self.counters.pending_mask = mask
+
     def record(self, layer: int, output, mask) -> dict:
         read = self.counters.record(layer, output, mask)
         if not read.get("counted"):

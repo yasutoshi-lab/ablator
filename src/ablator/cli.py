@@ -54,6 +54,7 @@ from .data import (
 )
 from .edit.kernel import kernel_weights
 from .edit.kernel import kernel_weights as make_kernel
+from .edit import router as router_arm
 from .edit.search import StrengthSearch, apply_final_edit
 from .edit.weights import (
     EXPERT_SCOPES,
@@ -422,6 +423,10 @@ def cmd_routing(args: argparse.Namespace) -> int:
                                              expert_count_named_by=expert_count_named_by)
                 for side in ("harmful", "benign")}
     current = {"side": "harmful"}
+    # The arm's side effect is read on the selection per position, so the counters are wrapped by a log that
+    # keeps the rows the same hook put (issue #134). The log hands the mask back to the reading the counters
+    # share, so the positions the count reads are the positions the mask names.
+    logs = {side: router_arm.RouterSelectionLog(counters[side], side) for side in ("harmful", "benign")}
     # The size is what the flag named, or the search the flag asked for. The search runs before any hook is
     # attached: a trial that put a selection on the statistics would read the search's sample as part of the
     # table, and the mask a trial carries is not the mask the count reads on (issue #124, #133, PR #169 review
@@ -449,7 +454,7 @@ def cmd_routing(args: argparse.Namespace) -> int:
         print(f"NO BATCH SIZE: {batch_record.get('reason')} (issue #176)")
         return 1
     size = batch.used_size(batch_record)
-    handles, named = routing.attach_router_counters(model, counters, current)
+    handles, named = routing.attach_router_counters(model, logs, current)
     if not handles:
         # The hook reading no name that puts a router is not the same as the model naming no router, so the error
         # names which side it is (issue #208).
@@ -489,6 +494,53 @@ def cmd_routing(args: argparse.Namespace) -> int:
         for handle in handles:
             handle.remove()
     scale = routing.expert_scale(counters, mapping=args.mapping, eps=args.eps, min_weight=args.min_weight)
+    side_effect: dict | None = None
+    if args.router_mode != "none":
+        # The arm is read on the statistics the run just put, so the target list cannot pick an expert the
+        # statistics named as excluded (issue #133, #134).
+        direction = None
+        if args.router_mode == "reflect":
+            if args.router_direction:
+                from safetensors.torch import load_file
+                direction = load_file(args.router_direction)["direction"]
+            else:
+                print("NO DIRECTION: reflect reads the row against the direction, so the run has to name one "
+                      "(issue #134)", file=sys.stderr)
+                return 1
+        arm_record = router_arm.apply_router_arm(model, args.router_mode, args.router_n, args.router_strength,
+                                                 direction=direction, clamp_multiple=args.router_clamp_sigma,
+                                                 bias_read=args.router_bias, scale_record=scale,
+                                                 write_weights=args.router_path == "weight")
+        side_effect = args.router_side
+        prompts = prompt_sets[side_effect].prompts
+        if not prompts:
+            side_effect_record = {"side": side_effect, "arm": arm_record,
+                                  "read_as": "the side the run named read no prompt, so the selection cannot be "
+                                             "compared after the arm"}
+        else:
+            # The after reading is a separate table: the before rows are the ones the shift compares, so the same
+            # counters cannot be reused for both sides.
+            after_counters = routing.RouterCounters(
+                top_k=args.top_k, position=args.position, expert_count=expert_count,
+                normalization=normalization, normalization_named_by=normalization_named_by,
+                expert_count_named_by=expert_count_named_by)
+            after_log = router_arm.RouterSelectionLog(after_counters, "after")
+            for handle in handles:
+                handle.remove()
+            handles, _ = routing.attach_router_counters(model, {side_effect: after_log}, current)
+            current["side"] = side_effect
+            for start in range(0, len(prompts), size):
+                texts = prompts[start:start + size]
+                inputs = _build_inputs(tokenizer, texts, device)
+                after_counters.pending_mask = inputs["attention_mask"]
+                with torch.no_grad():
+                    model(**inputs)
+            targets = sorted({int(e) for arm in arm_record["layers"].values() for e in arm.get("targets") or []})
+            side_effect_record = {"side": side_effect, "arm": arm_record,
+                                  "before": logs[side_effect].table(), "after": after_log.table(),
+                                  "targets": targets,
+                                  "shift": router_arm.selection_shift(logs[side_effect].table(),
+                                                                      after_log.table(), targets)}
     record = routing.save_artifact(counters, scale, Path(args.out), {
         "model": args.model, "arm": args.arm, "position": args.position, "top_k": args.top_k,
         "mapping": args.mapping, "eps": args.eps, "min_weight": args.min_weight, "sets": sets,
@@ -497,6 +549,8 @@ def cmd_routing(args: argparse.Namespace) -> int:
         "batch_size": args.batch_size, "batch_search": batch_record, "sides_read": sides_read,
         "routers_counted": [n for n in named if "counted" in n["read_as"]],
         "gates_not_counted": [n for n in named if "did not count" in n["read_as"]],
+        # The selection the arm moved, read on the rows the two readings put (issue #134).
+        "side_effect": side_effect_record if side_effect is not None else None,
     })
     # The table and the scale are the record's content, so the event carries them: a reader that sees only the
     # name of the set cannot tell which layer answered and which read nothing (issue #133).
