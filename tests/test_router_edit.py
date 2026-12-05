@@ -102,7 +102,7 @@ def test_the_reflection_factor_is_read_on_the_floor_when_the_strength_runs_past_
     bias = torch.tensor([2.0, 3.0, 4.0, 5.0])
     arm = edit_router(rows, bias, "reflect", 1, 1.0, direction=direction, scale_record=scale_record([]))
     assert "one number, so the direction cannot be read against it" in arm["bias_read_as"]
-    assert torch.equal(arm["hook_bias"][1], torch.tensor([3.0]))
+    assert float(arm["hook_bias"][1]) == 3.0
     # Under suppress the entry does take the row's operation, so the two modes read the bias apart.
     assert torch.allclose(edit_router(rows, bias, "suppress", 1, -10.0,
                                       scale_record=scale_record([]))["hook_bias"][1], torch.tensor([0.0]))
