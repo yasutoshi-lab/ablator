@@ -544,13 +544,16 @@ def loaded_weight_files(path: Path) -> list[Path]:
             return [path / single]
         index = path / index_name
         if index.is_file():
+            # An index that cannot be read names no shard set, and another checkpoint in the dir is not the one the
+            # load read, so the read fails here instead of falling through to it (PR #360 review round 3).
             try:
                 shards = sorted(set((json.loads(index.read_text(encoding="utf-8")).get("weight_map") or {})
                                     .values()))
-            except (OSError, ValueError):
-                shards = []
-            if shards:
-                return [path / name for name in shards]
+            except ValueError as exc:
+                raise OSError(f"the index {index_name} could not be parsed ({exc})") from exc
+            if not shards:
+                raise OSError(f"the index {index_name} names no shard")
+            return [path / name for name in shards]
     return sorted(path.glob("*.safetensors")) + sorted(path.glob("*.bin"))
 
 
@@ -566,6 +569,8 @@ def dir_hashes(path: Path, tokenizer: Any = None) -> dict[str, Any]:
     vocab = getattr(tokenizer, "vocab_files_names", None)
     if isinstance(vocab, dict):
         names += [str(n) for n in vocab.values() if isinstance(n, str)]
+    # A tokenizer with named templates reads each from `chat_templates/` (PR #360 review round 3).
+    names += [f"chat_templates/{f.name}" for f in sorted((path / "chat_templates").glob("*.jinja"))]
     for name in dict.fromkeys(names):
         f = path / name
         if f.is_file():

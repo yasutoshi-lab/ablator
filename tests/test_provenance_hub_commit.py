@@ -112,3 +112,22 @@ def test_a_single_checkpoint_is_read_before_its_index():
         (path / "model.safetensors.index.json").write_text(
             json.dumps({"weight_map": {"a": "model-00001-of-00002.safetensors"}}), encoding="utf-8")
         assert [f.name for f in provenance.loaded_weight_files(path)] == ["model.safetensors"]
+
+
+def test_an_unreadable_index_is_a_failed_read_and_named_templates_are_hashed(tmp_path):
+    """PR #360 review round 3: an index that cannot be parsed does not fall through to another checkpoint, and the
+    templates under `chat_templates/` are hashed."""
+    import pytest
+
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    (broken / "model.safetensors.index.json").write_text("{not json", encoding="utf-8")
+    (broken / "pytorch_model.bin").write_bytes(b"stale")
+    with pytest.raises(OSError, match="could not be parsed"):
+        provenance.loaded_weight_files(broken)
+
+    named = tmp_path / "named"
+    (named / "chat_templates").mkdir(parents=True)
+    (named / "model.safetensors").write_bytes(b"w")
+    (named / "chat_templates" / "tool_use.jinja").write_text("{{ x }}", encoding="utf-8")
+    assert "chat_templates/tool_use.jinja" in provenance.dir_hashes(named)["file_hashes"]
