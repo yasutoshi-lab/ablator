@@ -550,7 +550,11 @@ def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch
         arm = edit_router(rows, getattr(target, "bias", None), mode, n, strength,
                           direction=direction, layer=layer, clamp_multiple=clamp_multiple,
                           bias_read=bias_read, scale_record=scale_record, normalization=normalization)
-        arms[layer] = {k: v for k, v in arm.items() if not torch.is_tensor(v)}
+        # The replay reads the location from the record, so the layer entry names the module and the parameter the
+        # arm wrote on, not only the module the arm looked at (issue #134, review round 7).
+        entry = {k: v for k, v in arm.items() if not torch.is_tensor(v)}
+        entry["wrote_on"], entry["parameter_written"] = wrote_on, wrote_param
+        arms[layer] = entry
         # A run that named no arm wrote no rows, so there is nothing for the hook to read. Reading the key as if
         # it were put would fail on an ordinary `edit` call that asked for no intervention (issue #134, review
         # round 5).

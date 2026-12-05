@@ -718,3 +718,25 @@ def test_the_reconstruction_puts_the_rows_the_arm_recorded():
     assert "does not carry" in record["not_replayed"][0]["named_as"]
 
     assert "recorded no router arm" in replay_recorded_arm(model, {})["read_as"]
+
+
+def test_the_layer_record_names_the_parameter_the_replay_reads():
+    """The manifest keeps the layer record, so the location the arm wrote on has to live in it. A replay that
+    reads only the modules the arm looked at cannot find the parameter on a model it loads again
+    (issue #134, review round 7)."""
+    model = fake_model()
+    model.config = {"num_experts": 4}
+    record = apply_router_arm(model, "suppress", 1, -10.0, scale_record=scale_record([]))
+    layer_record = record["layers"][LAYER]
+    assert layer_record["wrote_on"] == "layers.0.router"
+    assert layer_record["parameter_written"] == "layers.0.router.weight"
+
+    fresh = fake_model()
+    fresh.config = {"num_experts": 4}
+    fresh.layers[0].router.weight.data = torch.ones(EXPERTS, HIDDEN)
+    fresh.layers[0].router.bias.data = torch.ones(EXPERTS)
+    replayed = replay_recorded_arm(fresh, {"router_arm": record})
+    picked = layer_record["targets"][0]
+    assert replayed["replayed"] and replayed["replayed"][0]["rows"] == [picked]
+    assert torch.allclose(fresh.layers[0].router.weight[picked], torch.zeros(HIDDEN))
+    assert float(fresh.layers[0].router.bias[picked]) == float(layer_record["bias_written"][picked])

@@ -3371,10 +3371,16 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
     arm_layers = ((edit_cfg.get("router_arm") or {}).get("layers") or {})
     recorded_rows = {arm.get("parameter_written"): arm.get("rows_written") or {}
                      for arm in arm_layers.values() if arm.get("applied") and arm.get("parameter_written")}
+    # A router that carries a bias, and an arm that read the entry as following the row, wrote both. The shard
+    # path has to put the entries back too, or the exported logits differ from the edited model
+    # (issue #134, review round 8).
+    recorded_entries = {arm.get("parameter_written"): arm.get("bias_written") or {}
+                        for arm in arm_layers.values() if arm.get("applied") and arm.get("parameter_written")}
     info = export_by_shard(base, out, direction, attn_alphas, mlp_alphas,
                            edit_cfg.get("norm_mode", "none"), model_type,
                            edit_cfg.get("moe_experts", "shared"), expert_count, expert_count_named_by,
-                           layer_count=num_layers, router_rows=recorded_rows)
+                           layer_count=num_layers, router_rows=recorded_rows,
+                           router_entries=recorded_entries)
     if not info.get("streamed"):
         manifest_mod.append_event(run_dir, manifest, "export", status="error", arm=arm, path=str(out),
                                   method="shard by shard", loaded_by_this_call=False, reason=info["reason"])
@@ -3490,13 +3496,14 @@ def export_as_adapter(args: argparse.Namespace, run_dir: Path, manifest: dict) -
                               reproduced_recorded_edit=reproduced_recorded_edit(
                                   edit_cfg, manifest.get("provenance", {}), stored_rows, loaded,
                                   manifest.get("events", []), path="adapter",
+                                  fused_not_written={**omitted, **bias_missing}),
                                   # The adapter writes pairs for the modules the projection reaches. The rows the
                                   # arm wrote are not something the adapter carries, so an export that recorded an
-                                  # arm is named as an adapter that does not hold it (issue #134, review round 7).
+                                  # arm is named as an adapter that does not hold it (issue #134, review round 8).
                                   router_rows_not_in_adapter={str(layer): arm.get("parameter_written")
                                                               for layer, arm in
                                                               ((edit_cfg.get("router_arm") or {}).get("layers") or
-                                                               {}).items() if arm.get("applied")}), **record)
+                                                               {}).items() if arm.get("applied")}, **record)
     if not record["written"]:
         # A run whose alphas reach no module wrote no pair, so no dir was created. The record names the case as
         # nothing written, not as an adapter the next call would read (issue #149, PR #165 review round 2).

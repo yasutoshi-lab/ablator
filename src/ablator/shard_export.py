@@ -167,7 +167,8 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                     norm_mode: str, model_type: str, moe_experts: str = "shared",
                     expert_count: int | None = None, expert_count_named_by: str | None = None,
                     layer_count: int | None = None,
-                    router_rows: dict[str, dict[int, list[float]]] | None = None) -> dict[str, Any]:
+                    router_rows: dict[str, dict[int, list[float]]] | None = None,
+                    router_entries: dict[str, dict[int, float]] | None = None) -> dict[str, Any]:
     """Write the edited weights one shard at a time and name what the run read from where (issue #151).
 
     A shard is read, edited and released one at a time. Only the gain vectors a later shard needs stay held,
@@ -261,7 +262,7 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
         # A router row the record names lives on a shard this path would otherwise copy, because the strengths do
         # not reach it. A shard that carries such a row is read and written, so the artifact is not read as the
         # copy the path made (issue #134, review round 7).
-        router_names = {name for name in (router_rows or {}) if name in held}
+        router_names = {name for name in list(router_rows or {}) + list(router_entries or {}) if name in held}
         if not any(alpha_of(name) != 0.0 for name in held) and shard not in gain_shards and not router_names:
             copied.append(shard)
             continue
@@ -279,9 +280,15 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                     continue
                 tensor[int(j)] = torch.tensor(values, dtype=tensor.dtype)
                 put.append(int(j))
-            if put:
+            put_entries = []
+            for j, value in (router_entries or {}).get(name, {}).items():
+                if int(j) >= int(tensor.shape[0]):
+                    continue
+                tensor[int(j)] = torch.tensor(float(value), dtype=tensor.dtype)
+                put_entries.append(int(j))
+            if put or put_entries:
                 wrote.append(name)
-                router_rows_written[name] = put
+                router_rows_written[name] = {"rows": put, "entries": put_entries}
         for name in sorted(held):
             if targets.get(name) is None or alpha_of(name) == 0.0:
                 continue
