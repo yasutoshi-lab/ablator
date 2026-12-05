@@ -164,8 +164,21 @@ def rule_key(trial: dict[str, Any], rule: dict[str, Any],
             key.append((1, 0.0))
             continue
         key.append((0, -value if entry.get("direction") == "max" else value))
-    key.append((2, str(trial.get("trial_id"))))
+    key.append((2, trial_order(trial.get("trial_id"))))
     return tuple(key)
+
+
+def trial_order(trial_id: Any) -> tuple:
+    """The trial's place in the order the trials ran: a number is read as a number, so trial 10 follows trial 9
+    (issue #294). An id that is not a number orders behind every numbered one, by its text."""
+    if isinstance(trial_id, bool):
+        return (1, str(trial_id))
+    if isinstance(trial_id, int):
+        return (0, trial_id, "")
+    text = str(trial_id)
+    if text.strip().lstrip("-").isdigit():
+        return (0, int(text), "")
+    return (1, text)
 
 
 def pareto_front(trials: list[dict[str, Any]], objectives: list[dict[str, Any]],
