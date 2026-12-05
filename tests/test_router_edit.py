@@ -170,7 +170,12 @@ def test_the_clamp_names_the_rows_that_hit_the_bound_and_the_rows_that_did_not()
     assert [n["row"] for n in record["no_bound_read"]] == [2]
     assert out[0].min() >= record["rows_hit"][0]["bound"][0] and out[0].max() <= record["rows_hit"][0]["bound"][1]
     assert torch.equal(out[1], wide[1])
-    assert "the run named no clamp" in edit_router(wide, None, "none", 1, 0.0)["clamp"]["named_as"]
+    # The arm ran, but no bound was named for it, so the record names the clamp as not read rather than as a
+    # bound every row sat inside.
+    assert "the run named no clamp" in edit_router(wide, None, "suppress", 1, -10.0,
+                                                   scale_record={"per_layer": {LAYER: {"scale": [1.0],
+                                                                                      "excluded": [],
+                                                                                      "selected": []}}})["clamp"]["named_as"]
 
     # A row with no spread answers no bound, which is not a bound of zero.
     flat = torch.tensor([[1.0, 1.0, 1.0]])
@@ -215,11 +220,11 @@ def test_the_selection_shift_is_read_on_the_rows_both_sides_put():
     assert "the after side put no table" in shift["per_layer"][LAYER]["named_as"]
 
     # A row one side read alone is not compared, and the record names which side put the shorter list.
-    long_after = RouterSelectionLog(_counters(2, "softmax"), "after")
-    long_after.record(LAYER, row_after, torch.ones(1, 1, dtype=torch.long))
-    short_before = RouterSelectionLog(_counters(2, "softmax"), "before")
-    short_before.record(LAYER, row_before[:, :1], torch.ones(1, 1, dtype=torch.long))
-    layer = selection_shift(short_before.table(), long_after.table(), [1])["per_layer"][LAYER]
+    long_before = RouterSelectionLog(_counters(2, "softmax"), "before")
+    long_before.record(LAYER, row_before, mask)
+    short_after = RouterSelectionLog(_counters(2, "softmax"), "after")
+    short_after.record(LAYER, row_after, torch.ones(1, 1, dtype=torch.long))
+    layer = selection_shift(long_before.table(), short_after.table(), [1])["per_layer"][LAYER]
     assert layer["rows_compared"] == 1
     assert "shorter of the two sides" in layer["rows_named_by"]
 
