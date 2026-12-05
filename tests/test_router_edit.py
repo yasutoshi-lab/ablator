@@ -341,7 +341,9 @@ def test_the_arm_writes_the_module_the_name_puts_on_the_router_side_and_skips_th
     assert torch.allclose(hook_logits, weight_logits, atol=1e-6)
     assert hook_record["path"].startswith("the hook")
     # The record carries the numbers as lists, so the arm's record can be read without the tensor it wrote on.
-    assert hook_record["layers"][LAYER]["rows_written"]["1"] == [0.0, 0.0, 0.0]
+    # The record names the rows the arm wrote by expert number, not the whole matrix.
+    assert hook_record["layers"][LAYER]["rows_written"][1] == [0.0, 0.0, 0.0]
+    assert hook_record["layers"][LAYER]["rows_left_alone"] == 3
 
 
 def test_the_search_space_names_the_points_the_run_named_and_the_variable_it_did_not():
@@ -605,5 +607,7 @@ def test_the_record_names_the_rows_it_left_alone_and_the_hook_keeps_the_shape_th
 
     assert isinstance(out, tuple) and len(out) == 2
     recomputed = x @ rows.T + bias
-    assert torch.allclose(out[1], recomputed, atol=1e-6)
+    # The element the module put is the weight on its selection, so the hook reads the top-k values on the row it
+    # recomputed, not the whole row.
+    assert torch.allclose(out[1], torch.topk(recomputed, 2, dim=-1).values, atol=1e-6)
     assert [int(e) for e in out[0][0].tolist()] == [int(e) for e in torch.topk(recomputed, 2, dim=-1).indices[0].tolist()]
