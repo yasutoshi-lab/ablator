@@ -60,10 +60,13 @@ def lora_pair(W: torch.Tensor, segments: list[dict], gamma: torch.Tensor | None,
     for `A`. A strength is a python number, so it does not widen the storage dtype: the pair is read at the
     precision the weight is stored at, the same way the merged path multiplies a row by its alpha (issue #97).
     """
-    # The gain is read at the wider of its own precision and the weight's, as the merged path reads it: a float32
-    # Gemma gain rounded to bf16 drops the offset the forward applies (PR #304 review round 1). Without a gain the
-    # pair is read at the weight's own precision, as before.
-    compute = torch.promote_types(W.dtype, gamma.dtype) if gamma is not None else W.dtype
+    # The pair is read at the precision the merged path computes the projection in — float32 for a bf16 weight
+    # (issue #299) — and the gain at its own precision, since a float32 Gemma gain rounded to bf16 drops the
+    # offset the forward applies (PR #304 review round 1). The pair is handed back in the weight's dtype, the
+    # precision the storage keeps.
+    from .edit.weights import projection_compute_dtype
+
+    compute = projection_compute_dtype(W, gamma)
     gamma_cast = gamma.to(compute) if gamma is not None else None
     a_rows, b_cols, per_row, factors = [], [], [], []
     current = W
@@ -71,9 +74,12 @@ def lora_pair(W: torch.Tensor, segments: list[dict], gamma: torch.Tensor | None,
     for n, seg in enumerate(segments):
         rows = seg["rows"]
         rows = rows if rows.dim() == 2 else rows.unsqueeze(0)
-        # The rows are rounded to the weight's dtype first, as the merged path rounds them, and only then widened
-        # for the gain (PR #304 review round 2).
-        rows = normalize_direction(rows).to(W.dtype).to(compute)
+        # The rows are read in the precision the merged path computes in, not rounded to the weight's dtype
+        # first: the merged path rounds once at the write, so rounding here would hold a pair for an edit the run
+        # did not make (PR #304 review round 2, issue #299). The normalization is read there too, because the
+        # basis the run stored was normalized at that precision; normalizing in the row's own dtype would put a
+        # different row in the pair.
+        rows = normalize_direction(rows.to(compute))
         alpha = float(seg["alpha"])
         if alpha == 0.0:
             # The merged path skips a module whose layer alpha is zero, so this pass ran no term on it. The rows
@@ -89,7 +95,10 @@ def lora_pair(W: torch.Tensor, segments: list[dict], gamma: torch.Tensor | None,
         # The base this pass read. `pre` normalizes each column and restores its norm, which commutes with the
         # row-side projection, so the base is the weight as it is (issue #258).
         W_base = current
-        read_on = gamma_cast.unsqueeze(-1) * W_base.to(compute) if gamma_cast is not None else W_base
+        # The arithmetic runs at `compute`, so the weight is widened to meet the rows here as well:
+        # a float32 row against a bf16 weight is a mixed-dtype matmul, which torch rejects (issue #299).
+        read_on = (gamma_cast.unsqueeze(-1) * W_base.to(compute) if gamma_cast is not None
+                  else W_base.to(compute))
         projected = read_on.clone()
         for row in rows:
             a_rows.append(row @ read_on)
@@ -127,7 +136,10 @@ def lora_pair(W: torch.Tensor, segments: list[dict], gamma: torch.Tensor | None,
     stored = PRECISION.get(str(W.dtype).split(".")[-1], 1e-6)
     # The weight arrives as a registered Parameter, so the read has to detach before it becomes a number: a
     # reduction on a tensor that still carries grad is not the value the record names (issue #132).
-    error = float((current - (W + delta)).abs().max().detach())
+    # The pair is read at the precision the projection runs in and handed back at the storage
+    # precision, so the comparison is made there — the number the record names is the weight the
+    # run writes (issue #299).
+    error = float((current.to(W.dtype) - (W + delta)).abs().max().detach())
     exact = error <= stored * max(1.0, float(W.abs().max().detach()))
 
     out: dict[str, Any] = {"module_dtype": str(W.dtype), "rank": len(a_rows), "exact": exact,

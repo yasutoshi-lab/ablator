@@ -157,12 +157,14 @@ def test_the_adapter_pair_holds_the_merged_edit_under_the_float32_gemma_gain():
     W = torch.randn(6, 5).to(torch.bfloat16)
     r = torch.randn(6)
     gain = norm_gain(torch.linspace(-0.4, 0.4, 6).to(torch.bfloat16), "gemma2")
-    merged = edit_one_tensor(W, normalize_direction(r).to(torch.bfloat16), 1.0, gain, "none")[0]
+    # The merged path computes in float32 and casts once at the write, so the row it projects on is the float32
+    # row, not the bf16 copy the caller handed it (issue #299).
+    merged = edit_one_tensor(W, normalize_direction(r), 1.0, gain, "none")[0]
     pair = lora_pair(W, [{"rows": r, "alpha": 1.0, "label": "one"}], gain, "none")
-    # The pair is read on the rows the merged path reads (rounded to the weight's dtype first, PR #304 review
-    # round 2), so W + BA is the merged weight to the storage precision.
+    # The pair is read on the rows the merged path reads, in the precision the merged path computes in, so
+    # W + BA is the merged weight to the storage precision.
     assert pair["exact"]
-    rounded_row = normalize_direction(r).to(torch.bfloat16).to(torch.float32)
+    rounded_row = normalize_direction(r)
     expected_a = (rounded_row @ (gain.unsqueeze(-1) * W.to(torch.float32))).to(torch.bfloat16)
     assert torch.equal(pair["lora_A"][0], expected_a)
     applied = W.float() + pair["lora_B"].float() @ pair["lora_A"].float()
@@ -191,7 +193,9 @@ def test_a_float32_checkpoint_norm_is_read_as_the_gain_of_the_bf16_model(tmp_pat
     loaded_gain = norm_gain(stored.to(torch.bfloat16), "gemma2")
     from ablator.edit.weights import edit_one_tensor, normalize_direction
 
-    expected = edit_one_tensor(W, normalize_direction(r).to(torch.bfloat16), 1.0, loaded_gain, "none")[0]
+    # The row is read at the precision the projection computes in (float32 for this bf16 weight), so the shard
+    # path and the whole-model path write the same numbers for the same basis (issue #151, issue #299).
+    expected = edit_one_tensor(W, normalize_direction(r), 1.0, loaded_gain, "none")[0]
     assert torch.equal(written, expected)
 
 
@@ -237,9 +241,10 @@ def test_a_gain_corrected_edit_widens_the_weight_one_block_of_columns_at_a_time(
     assert widened and all(shape[1] <= 3 for shape in widened)
 
 
-def test_the_recorded_energy_reads_the_rows_the_edit_rounded():
-    """The record reads the rows rounded to the weight's dtype, as the edit projects on them (PR #304 review
-    round 4)."""
+def test_the_recorded_energy_reads_the_rows_at_the_precision_the_edit_computes_in():
+    """The record reads the rows in the precision the projection runs in, not rounded to the weight's dtype:
+    the edit rounds once at the write, so a rounded row measures a projection the edit did not make (PR #304
+    review round 4, issue #299)."""
     from transformers import Gemma2Config, Gemma2ForCausalLM
 
     cfg = Gemma2Config(vocab_size=32, hidden_size=8, intermediate_size=16, num_hidden_layers=1,
@@ -255,6 +260,6 @@ def test_the_recorded_energy_reads_the_rows_the_edit_rounded():
                        mlp_modules=modules["mlp"], gammas=gammas)
     g = gammas["mlp"][0]
     left = r / g
-    proj = (g * r.to(torch.bfloat16).to(torch.float32)) @ W.to(torch.float32)
+    proj = (g * r) @ W.to(torch.float32)
     expected = float((left ** 2).sum()) * float((proj ** 2).sum())
     assert abs(stats["by_row"]["mlp"][0] - expected) <= 1e-6 * max(expected, 1.0)
