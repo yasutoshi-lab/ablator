@@ -372,9 +372,9 @@ def supported_context(model: str | Path, revision: str | None = None) -> tuple[i
     if path is None:
         return None, f"no context named ({resolved_from})"
     config = json_loads(path / "config.json") or {}
-    for key in ("n_positions", "max_position_embeddings", "max_window_layers"):
+    for key in ("n_positions", "max_position_embeddings"):
         value = config.get(key)
-        if isinstance(value, int) and value > 0 and key != "max_window_layers":
+        if isinstance(value, int) and value > 0:
             return value, f"the config key {key}, read through {resolved_from}"
     tokenizer = json_loads(path / "tokenizer_config.json") or {}
     value = tokenizer.get("model_max_length")
@@ -788,8 +788,7 @@ def _record_file() -> str:
         return handle.name
 
 
-def build_vllm_engine(settings: dict[str, Any], model: str, device_index: int | None = None,
-                        revision: str | None = None):
+def build_vllm_engine(settings: dict[str, Any], model: str, revision: str | None = None):
     """Build one vLLM engine from the settings a candidate named (issue #125, PR #127 review round 8).
 
     The dtype is bf16 on both paths and no quantization is passed, so an engine built here reads the same weights
@@ -797,10 +796,9 @@ def build_vllm_engine(settings: dict[str, Any], model: str, device_index: int | 
     differently: `gpu_memory_utilization` is the fraction of the card's total the card had free, less the margin,
     at that moment (issue #252).
 
-    The engine that decided a candidate and the engine that answers the labels have to be given the same device.
-    Changing `CUDA_VISIBLE_DEVICES` after CUDA has already been initialised in the process does not remap that
-    process's device indices, and a narrowed mapping the child inherits reads the same number differently, so the
-    logical device the run named is what both are given.
+    The engine that decided a candidate and the engine that answers the labels have to read the same card. This
+    function takes no device: vLLM picks its card from the visible-device mapping the process has when CUDA is
+    first initialised, so the caller establishes that mapping before the engine is built (issue #125, issue #197).
     """
     from vllm import LLM  # lazy: a host without vLLM still runs the HF path
 

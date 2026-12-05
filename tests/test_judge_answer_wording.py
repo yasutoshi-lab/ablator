@@ -547,13 +547,13 @@ def test_the_engine_is_pinned_to_the_revision_the_run_resolved(monkeypatch):
     fake.LLM = FakeLLM
     monkeypatch.setitem(sys.modules, "vllm", fake)
 
-    backend.build_vllm_engine({"max_model_len": 2048}, "judge-a", device_index=0, revision="c0ffee")
+    backend.build_vllm_engine({"max_model_len": 2048}, "judge-a", revision="c0ffee")
     assert captured.get("revision") == "c0ffee" and captured.get("tokenizer_revision") == "c0ffee"
 
     # Without a resolved revision, nothing is pinned. The engine reads by the name it was given, and the record
     # cannot claim a revision it did not read.
     captured.clear()
-    backend.build_vllm_engine({"max_model_len": 2048}, "judge-b", device_index=0)
+    backend.build_vllm_engine({"max_model_len": 2048}, "judge-b")
     assert "revision" not in captured and "tokenizer_revision" not in captured
 
 

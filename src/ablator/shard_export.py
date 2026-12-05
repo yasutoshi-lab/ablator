@@ -43,10 +43,6 @@ from .edit.weights import (
 
 WEIGHT_SUFFIXES = (".safetensors", ".bin")
 INDEX_NAMES = ("model.safetensors.index.json", "pytorch_model.bin.index.json")
-# The pickled checkpoint is read whole, so the shard path cannot run on it. The record names that as the case the
-# path did not run, not as a shard it copied (issue #151).
-COPY_NAMES = ("config.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja",
-             "generation_config.json", "special_tokens_map.json", "vocab.json", "merges.txt")
 
 
 def shard_map(artifact: Path) -> tuple[dict[str, str], str | None, list[str]]:

@@ -597,26 +597,6 @@ def effective_rank(vector: torch.Tensor | None) -> int | None:
     return 1 if vector.dim() == 1 or int(vector.shape[0]) == 1 else int(vector.shape[0])
 
 
-def common_items(sides: dict[str, dict[str, Any]]) -> int | None:
-    """The items every measured side could label, which is the population the joint claim reads on (issue #66,
-    PR #76 review round 43).
-
-    Each pairwise comparison uses the items the two sides in that pair could label. When answer segments are
-    missing on different sides, those intersections are different populations, so an arm-versus-base effect and
-    an arm-versus-control separation can both clear the floor without a single prompt being judged on all sides.
-    A positive claim is read on the intersection every side shares, and stays undecided when that intersection
-    is below the minimum the record can decide on.
-    """
-    lists = [side.get("labels") for side in sides.values() if side.get("labels")]
-    if not lists:
-        return None
-    shared = 0
-    for index in range(min(len(labels) for labels in lists)):
-        if all(labels[index] is not None for labels in lists):
-            shared += 1
-    return shared
-
-
 def _pair(left: dict[str, Any], right: dict[str, Any], m_tests: int, alpha: float,
          basis: str | None = None, noise: dict[str, Any] | None = None,
          run: dict[str, Any] | None = None,

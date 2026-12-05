@@ -345,9 +345,6 @@ def cap_record(device: Any, cap: dict[Any, Any] | None, *, loaded: bool,
         # devices or none, and the placement is not read here. The enforcement flag stays the device map's own
         # reading, and the two numbers are named apart (issue #154, PR #156 review round 1).
         if loaded and inferred and parts and parts.get("per_device"):
-            smaller = sorted(str(k) for k, entry in parts.get("per_device", {}).items()
-                             if isinstance(entry.get("weight_budget_used"), int) and
-                             entry["weight_budget_used"] < largest_shard["size_bytes"])
             smaller, bigger, equal, not_compared = [], [], [], []
             for k, entry in parts.get("per_device", {}).items():
                 budget = entry.get("weight_budget_used")
