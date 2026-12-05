@@ -783,3 +783,16 @@ def test_rows_that_are_not_orthogonal_are_read_as_the_span_they_span():
     # inside the span is not written.
     assert torch.allclose(arm["hook_rows"][0], torch.tensor([-0.5, 0.0, 0.0]), atol=1e-6)
     assert torch.allclose(arm["hook_rows"][1], torch.tensor([0.0, -0.5, 0.0]), atol=1e-6)
+
+
+def test_the_reproduction_check_names_an_arm_the_pair_form_cannot_carry():
+    """The adapter holds the projections the search reached. An arm that wrote rows is not something a pair can
+    carry, so a write that omits it is not read as the edit the record describes (issue #134, review round 13)."""
+    from ablator import cli
+
+    edit_cfg = {"router_arm": {"mode": "suppress", "layers": {"0": {"applied": True,
+                                                                   "parameter_written": "layers.0.router.weight"}}}}
+    assert cli.reproduced_recorded_edit(edit_cfg, {}, 1, {}, [], path="adapter", router_arm_written=False) is False
+    # A record that named no arm is not an adapter that omitted one.
+    empty = {"router_arm": {"mode": "none", "layers": {}}}
+    assert cli.reproduced_recorded_edit(empty, {}, 1, {}, [], path="adapter", router_arm_written=False) is True
