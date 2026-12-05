@@ -194,6 +194,10 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
             out[j] = row - inside + factor * inside
 
     entry["factor"] = factor
+    # The rows are stored in the dtype the module carries. The hook reads the numbers as lists, so it has to put
+    # them back in the dtype the router answers with; a hook that returns float32 logits from a bf16 model is a
+    # different reading from the weight path (issue #134, review round 3).
+    entry["storage_dtype"] = str(rows.dtype).split(".")[-1]
     entry["factor_decided_by"] = decided_by
     entry["bias_read_as"] = ("the row's bias entry takes the same operation as the row, so the logit is read on the "
                              "scaled side of both"
@@ -244,11 +248,13 @@ def router_hook(model, arms: dict[int, dict], modules: dict[int, Any] | None = N
         if bias is None and arm.get("bias_written") is not None:
             bias = torch.tensor(arm["bias_written"])
 
-        def hook(_module, _inputs, _output, rows=rows, bias=bias):
+        def hook(_module, _inputs, _output, rows=rows, bias=bias, storage_dtype=arm.get("storage_dtype")):
             x = _inputs[0]
-            # The record keeps the arm's numbers as lists, so a hook that rebuilds them has to put them on the
-            # device the forward reads, not on the device the record was written on (issue #134, review round 2).
+            # The record keeps the arm's numbers as lists, so a hook that rebuilds them puts them on the device the
+            # forward reads and in the dtype the module carries (issue #134, review rounds 2 and 3).
             rows = rows.to(device=x.device)
+            if storage_dtype and str(rows.dtype).split(".")[-1] != storage_dtype:
+                rows = rows.to(getattr(torch, storage_dtype))
             x = x.to(rows.dtype)
             logits = x @ rows.T
             if bias is not None:
@@ -430,7 +436,7 @@ def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch
         target = module
         seen: list[dict] = []
         if rows is not None:
-            wrote_on, wrote_param = name, f"{name}.weight"
+            wrote_on, wrote_param, param_name_on_target = name, f"{name}.weight", "weight"
             seen.append({"parameter": wrote_param, "read_as": "the weight the module itself carries"})
         else:
             # A router that carries its rows on a module it contains is still read by the name the router put. The
@@ -447,7 +453,7 @@ def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch
                 if count is None or param.dim() < 2:
                     continue
                 if int(param.shape[0]) == int(count):
-                    picked = (label, sub.split(".")[0], param)
+                    picked = (label, ".".join(sub.split(".")[:-1]), sub.split(".")[-1], param)
                     break
                 if int(param.shape[-1]) == int(count):
                     seen.append({"parameter": label, "read_as": "the expert count sits on its last axis, so a row "
@@ -457,9 +463,12 @@ def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch
                                 "read_as": (f"the module the name puts on the router side carries no rows that can "
                                             f"be matched to the expert count {count_named_by or 'nothing put'}")})
                 continue
-            wrote_param, holder, rows = picked
-            target = module.get_submodule(holder)
-            wrote_on = f"{name}.{holder}"
+            wrote_param, holder, param_name, rows = picked
+            # The parameter's owner is the module that holds it, not the first ancestor of the name. A parameter
+            # directly on the router is read on the router itself (issue #134, review round 3).
+            target = module.get_submodule(holder) if holder else module
+            wrote_on = f"{name}.{holder}" if holder else name
+            param_name_on_target = param_name
             seen.append({"parameter": wrote_param, "read_as": "the first axis is the expert count the config put, "
                                                                "so the arm read this as one row per expert"})
         if count is not None and int(rows.shape[0]) != int(count):
@@ -484,7 +493,7 @@ def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch
                                             "module carries" if count is not None else
                                             "the rows the module carries, with no expert count put by the config")})
         if write_weights and arm["applied"]:
-            target.weight.data = arm["hook_rows"]
+            getattr(target, param_name_on_target).data = arm["hook_rows"]
             if arm["hook_bias"] is not None and getattr(target, "bias", None) is not None:
                 target.bias.data = arm["hook_bias"]
     return {"mode": mode, "path": ("the weight the run wrote" if write_weights else "the hook, with no weight "

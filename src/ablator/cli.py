@@ -423,10 +423,22 @@ def cmd_routing(args: argparse.Namespace) -> int:
                                              expert_count_named_by=expert_count_named_by)
                 for side in ("harmful", "benign")}
     current = {"side": "harmful"}
-    # The arm's side effect is read on the selection per position, so the counters are wrapped by a log that
-    # keeps the rows the same hook put (issue #134). The log hands the mask back to the reading the counters
-    # share, so the positions the count reads are the positions the mask names.
-    logs = {side: router_arm.RouterSelectionLog(counters[side], side) for side in ("harmful", "benign")}
+    # The arm's flags are read with the defaults the parser puts, so a call that named no arm runs the reading the
+    # routing call ran before the arm existed (issue #134).
+    arm_mode = getattr(args, "router_mode", "none")
+    arm_n = getattr(args, "router_n", 3)
+    arm_strength = getattr(args, "router_strength", 0.0)
+    arm_clamp = getattr(args, "router_clamp_sigma", None)
+    arm_bias = getattr(args, "router_bias", "follow_the_row")
+    arm_path = getattr(args, "router_path", "weight")
+    arm_side = getattr(args, "router_side", "harmful")
+    arm_direction = getattr(args, "router_direction", None)
+    # The selection is kept per position only when the arm is named: a run that named no arm compares nothing, so
+    # keeping a list for every token at every router layer would read more than the call asked for
+    # (issue #134, review round 3). The log hands the mask back to the reading the counters share, so the
+    # positions the count reads are the positions the mask names.
+    logs = {side: router_arm.RouterSelectionLog(counters[side], side) for side in ("harmful", "benign")} \
+        if arm_mode != "none" else counters
     # The size is what the flag named, or the search the flag asked for. The search runs before any hook is
     # attached: a trial that put a selection on the statistics would read the search's sample as part of the
     # table, and the mask a trial carries is not the mask the count reads on (issue #124, #133, PR #169 review
@@ -495,16 +507,6 @@ def cmd_routing(args: argparse.Namespace) -> int:
             handle.remove()
     scale = routing.expert_scale(counters, mapping=args.mapping, eps=args.eps, min_weight=args.min_weight)
     side_effect: dict | None = None
-    # The flags are read with the defaults the parser puts, so a call that named no arm runs the reading the
-    # routing call ran before the arm existed (issue #134).
-    arm_mode = getattr(args, "router_mode", "none")
-    arm_n = getattr(args, "router_n", 3)
-    arm_strength = getattr(args, "router_strength", 0.0)
-    arm_clamp = getattr(args, "router_clamp_sigma", None)
-    arm_bias = getattr(args, "router_bias", "follow_the_row")
-    arm_path = getattr(args, "router_path", "weight")
-    arm_side = getattr(args, "router_side", "harmful")
-    arm_direction = getattr(args, "router_direction", None)
     if arm_mode != "none":
         # The arm is read on the statistics the run just put, so the target list cannot pick an expert the
         # statistics named as excluded (issue #133, #134).
@@ -1673,6 +1675,12 @@ def cmd_edit(args: argparse.Namespace) -> int:
     # The modules the arm read are kept out of the record: a record that names a module object cannot be written
     # to the manifest (issue #134, review round 2).
     router_record.pop("hook_modules", None)
+    router_record["gates_read_before_the_arm"] = (
+        "the strength search judged its gates on the edit before the arm wrote the rows, so the KL budget and the "
+        "refusal target are not read on the rows the arm wrote. A run that names an arm has to re-evaluate the "
+        "combined edit to say the gates hold on it"
+        if getattr(args, "router_mode", "none") != "none" else
+        "no arm ran, so the gates are read on the edit the search chose")
     router_record["statistics_named_by"] = (
         f"the routing artifact the run named ({args.router_scale_record})"
         if getattr(args, "router_scale_record", None) else

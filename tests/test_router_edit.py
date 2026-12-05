@@ -533,3 +533,29 @@ def test_reflect_reads_the_component_inside_the_span_the_basis_puts():
     assert torch.allclose(arm["hook_rows"][0], -0.5 * basis[0] - 0.5 * basis[1], atol=1e-6)
     assert torch.allclose(arm["hook_rows"][1], torch.tensor([0.0, 0.0, 1.0]))
     assert "the basis rows the run put" in arm["direction_read_as"]
+
+
+def test_the_arm_writes_the_module_that_owns_the_parameter_and_the_hook_keeps_the_dtype():
+    """A parameter deeper than one module is not the first ancestor of its name, and a hook that rebuilds the
+    record's lists answers in the dtype the module carries (issue #134, review round 3)."""
+    model = fake_model()
+    model.config = {"num_experts": 4}
+    router = nn.Module()
+    router.deep = nn.Module()
+    router.deep.proj = nn.Linear(HIDDEN, EXPERTS)
+    router.deep.proj.weight.data = router.deep.proj.weight.data.to(torch.bfloat16)
+    model.layers[0].router = router
+
+    record = apply_router_arm(model, "suppress", 1, -10.0, scale_record=scale_record([]), write_weights=False)
+    assert record["modules_read"][0]["wrote_on"] == "layers.0.router.deep.proj"
+    assert record["modules_read"][0]["parameter_written"] == "layers.0.router.deep.proj.weight"
+    assert record["layers"][LAYER]["storage_dtype"] == "bfloat16"
+
+    handles = router_hook(model, record["layers"], record["hook_modules"])
+    logits = router.deep.proj(torch.tensor([[1.0, 2.0, 3.0]]).to(torch.bfloat16))
+    for handle in handles:
+        handle.remove()
+    assert logits.dtype == torch.bfloat16
+    # The factor 0 writes the picked row as nothing, so the logit there is the bias the module carries.
+    picked = record["layers"][LAYER]["targets"][0]
+    assert float(logits[0][picked]) == float(router.deep.proj.bias[picked])
