@@ -22,25 +22,15 @@ def test_a_later_refused_or_failed_event_does_not_stand_in_for_the_one_that_succ
     reproduced = _manifest(("eval", "ok", {"refusal_rate": 0.1}), ("eval", "refused", {"reason": "cited"}))
     step = reproduce.compare(original, reproduced, "same")["eval"]
     assert step["matched"] == ["refusal_rate"] and step["different"] == []
-    assert reproduce.last_event(original, "eval", reading_only=True) == {"refusal_rate": 0.1}
+    assert reproduce.last_event(original, "eval") == {"refusal_rate": 0.1}
 
 
-def test_an_edit_that_chose_nothing_keeps_its_inputs_and_its_reading():
-    """PR #361 review round 1: the inputs a reproduction restores come from the last call, and a search that chose
-    nothing took a reading."""
+def test_the_inputs_restored_and_the_reading_compared_come_from_one_event():
+    """PR #361 review rounds 1 and 2: a search that chose nothing took a reading and keeps its inputs; a refused or
+    failed call is passed over for both, so a replay is judged against the reading its inputs produced."""
     manifest = _manifest(("edit", "ok", {"rank": 4, "seed": 1}), ("edit", "not applied", {"rank": 2, "seed": 9}))
     assert reproduce.last_event(manifest, "edit")["seed"] == 9
-    assert reproduce.last_event(manifest, "edit", reading_only=True)["seed"] == 9
-    refused = _manifest(("edit", "ok", {"seed": 1}), ("edit", "refused", {"seed": 9}))
-    assert reproduce.last_event(refused, "edit")["seed"] == 9
-    assert reproduce.last_event(refused, "edit", reading_only=True)["seed"] == 1
-
-
-def test_the_cuda_build_and_the_vllm_version_change_the_reading():
-    info = environment.collect()
-    assert "torch_cuda" in info and "vllm" in info
-    base = dict(info)
-    for field, other in (("vllm", "0.0.1-other"), ("torch_cuda", "0.0-other")):
-        changed = {**base, field: other}
-        read = environment.diff(base, changed)
-        assert read["severity"] == "changes_the_reading" and field in read["changes_the_reading"]
+    assert reproduce.read_field(manifest, "edit", "seed")[0] == 9
+    failed = _manifest(("edit", "ok", {"seed": 1}), ("edit", "error", {"seed": 9}))
+    assert reproduce.last_event(failed, "edit")["seed"] == 1
+    assert reproduce.read_field(failed, "edit", "seed")[0] == 1

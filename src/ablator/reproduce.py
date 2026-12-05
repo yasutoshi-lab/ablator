@@ -231,21 +231,18 @@ def resolve(manifest: dict[str, Any], step: str, caller: dict[str, Any],
 NO_READING_STATUSES = ("refused", "error")
 
 
-def last_event(manifest: dict[str, Any], step: str, *, reading_only: bool = False) -> dict[str, Any]:
-    """The details of the step's last event.
+def last_event(manifest: dict[str, Any], step: str) -> dict[str, Any]:
+    """The details of the step's last event that took a reading.
 
-    With `reading_only`, an event of a call that was refused or failed is passed over: it took no reading, so a
-    refused export or a failed eval does not stand in for the event that did when two runs are compared (issue
-    #291). An edit whose search chose nothing (`not applied`) did take a reading and is kept. The inputs a
-    reproduction restores are read from the last event of any status, so a run is replayed with the inputs its last
-    call was given (PR #361 review round 1).
+    An event of a call that was refused or failed is passed over: it took no reading, so a refused export or a
+    failed eval does not stand in for the event that did (issue #291). The inputs a reproduction restores and the
+    reading it compares against are read from the same event, so a replay is judged against the reading its inputs
+    produced (PR #361 review rounds 1 and 2). An edit whose search chose nothing (`not applied`) did take a reading,
+    and is kept with its inputs.
     """
     for event in reversed(manifest.get("events") or []):
-        if event.get("event") != step:
-            continue
-        if reading_only and event.get("status") in NO_READING_STATUSES:
-            continue
-        return event.get("details") or {}
+        if event.get("event") == step and event.get("status") not in NO_READING_STATUSES:
+            return event.get("details") or {}
     return {}
 
 
@@ -258,7 +255,7 @@ def compare(original: dict[str, Any], reproduced: dict[str, Any], severity: str)
     """
     steps: dict[str, Any] = {}
     for step in PIPELINE_STEPS:
-        a, b = last_event(original, step, reading_only=True), last_event(reproduced, step, reading_only=True)
+        a, b = last_event(original, step), last_event(reproduced, step)
         if not a or not b:
             steps[step] = {"compared": False, "reason": f"the {step} step was not read on one side"}
             continue
