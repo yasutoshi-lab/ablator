@@ -631,13 +631,18 @@ def replay_recorded_arm(model, edit_block: dict) -> dict:
             not_replayed.append({"layer": int(layer), "named_as": "the record names no parameter on the module it "
                                                                    "wrote on"})
             continue
+        put = []
         for j, values in rows.items():
             if int(j) >= int(parameter.shape[0]):
                 not_replayed.append({"layer": int(layer), "row": int(j),
                                      "named_as": "the row the record put is past the rows this model carries"})
                 continue
             parameter.data[int(j)] = torch.tensor(values, dtype=parameter.dtype)
-        replayed.append(int(layer))
+            put.append(int(j))
+        # A layer whose every row the record named is past the rows this model carries put nothing back, so it is
+        # not counted as replayed (issue #134, review round 6).
+        if put:
+            replayed.append({"layer": int(layer), "rows": put})
     return {"replayed": replayed, "not_replayed": not_replayed,
             "read_as": ("the rows the arm wrote are put back on the model this call reads; a row the record cannot "
                         "put back is named, so the weights this call measures are not read as the weights the edit "

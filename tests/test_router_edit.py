@@ -690,7 +690,7 @@ def test_the_reconstruction_puts_the_rows_the_arm_recorded():
         "applied": True, "wrote_on": "layers.0.router", "parameter_written": "layers.0.router.weight",
         "rows_written": {1: [0.0, 0.0, 0.0]}}}}}
     record = replay_recorded_arm(model, block)
-    assert record["replayed"] == [LAYER]
+    assert record["replayed"] == [{"layer": LAYER, "rows": [1]}]
     assert torch.allclose(model.layers[0].router.weight[1], torch.zeros(HIDDEN))
 
     other = fake_model()
