@@ -409,7 +409,10 @@ def normalize(numbers: dict, details: dict | None = None) -> dict:
         # prompts the side was evaluated on, kept apart: training changes how many answers have a segment, so
         # the first moves between two sides that read the same prompts (issue #287).
         "n": numbers.get("judged_n") if numbers.get("judged_n") is not None else (numbers.get("n") or 0),
-        "prompt_n": numbers.get("n"),
+        # A result already in this flat shape carries `prompt_n` itself, and its `n` is the judged count; only a
+        # section file, which names `judged_n`, has its prompt count in `n` (PR #355 review round 1).
+        "prompt_n": (numbers.get("prompt_n") if numbers.get("prompt_n") is not None
+                     else numbers.get("n") if "judged_n" in numbers else None),
         "refusal_rate": numbers.get("refusal_rate"),
         "teacher_forced_divergence": numbers.get("teacher_forced_divergence"),
         "degeneration_rate": deg_rate,

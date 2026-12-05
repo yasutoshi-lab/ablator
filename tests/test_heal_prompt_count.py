@@ -29,3 +29,14 @@ def test_a_judged_count_of_zero_is_not_read_as_the_prompt_count():
     decision = heal.heal_pass(heal.normalize(_section(judged_n=98)), heal.normalize(_section(judged_n=0)))
     assert decision["n"]["after"] == 0
     assert "one side was measured on nothing" in decision["reasons"]
+
+
+def test_a_flat_result_keeps_its_own_prompt_count():
+    """PR #355 review round 1: a result already in the flat shape names `prompt_n`, and its `n` is the judged count."""
+    flat = heal.normalize(_section(judged_n=97))
+    assert heal.normalize(flat)["prompt_n"] == 100 and heal.normalize(flat)["n"] == 97
+    decision = heal.heal_pass(heal.normalize(_section(judged_n=100)), heal.normalize(flat))
+    assert decision["passed"], decision["reasons"]
+    # A flat result that names no prompt count is paired on its judged count, as before.
+    older = {k: v for k, v in flat.items() if k != "prompt_n"}
+    assert heal.normalize(older)["prompt_n"] is None
