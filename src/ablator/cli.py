@@ -495,23 +495,33 @@ def cmd_routing(args: argparse.Namespace) -> int:
             handle.remove()
     scale = routing.expert_scale(counters, mapping=args.mapping, eps=args.eps, min_weight=args.min_weight)
     side_effect: dict | None = None
-    if args.router_mode != "none":
+    # The flags are read with the defaults the parser puts, so a call that named no arm runs the reading the
+    # routing call ran before the arm existed (issue #134).
+    arm_mode = getattr(args, "router_mode", "none")
+    arm_n = getattr(args, "router_n", 3)
+    arm_strength = getattr(args, "router_strength", 0.0)
+    arm_clamp = getattr(args, "router_clamp_sigma", None)
+    arm_bias = getattr(args, "router_bias", "follow_the_row")
+    arm_path = getattr(args, "router_path", "weight")
+    arm_side = getattr(args, "router_side", "harmful")
+    arm_direction = getattr(args, "router_direction", None)
+    if arm_mode != "none":
         # The arm is read on the statistics the run just put, so the target list cannot pick an expert the
         # statistics named as excluded (issue #133, #134).
         direction = None
-        if args.router_mode == "reflect":
-            if args.router_direction:
+        if arm_mode == "reflect":
+            if arm_direction:
                 from safetensors.torch import load_file
-                direction = load_file(args.router_direction)["direction"]
+                direction = load_file(arm_direction)["direction"]
             else:
                 print("NO DIRECTION: reflect reads the row against the direction, so the run has to name one "
                       "(issue #134)", file=sys.stderr)
                 return 1
-        arm_record = router_arm.apply_router_arm(model, args.router_mode, args.router_n, args.router_strength,
-                                                 direction=direction, clamp_multiple=args.router_clamp_sigma,
-                                                 bias_read=args.router_bias, scale_record=scale,
-                                                 write_weights=args.router_path == "weight")
-        side_effect = args.router_side
+        arm_record = router_arm.apply_router_arm(model, arm_mode, arm_n, arm_strength,
+                                                 direction=direction, clamp_multiple=arm_clamp,
+                                                 bias_read=arm_bias, scale_record=scale,
+                                                 write_weights=arm_path == "weight")
+        side_effect = arm_side
         prompts = prompt_sets[side_effect].prompts
         if not prompts:
             side_effect_record = {"side": side_effect, "arm": arm_record,
