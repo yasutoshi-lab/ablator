@@ -274,8 +274,11 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
         # record names but this shard does not carry is named as not put back (issue #134, review round 7).
         for name in sorted(router_names):
             tensor = tensors[name]
+            # A router that carries a bias names its entries on the bias parameter, so a name can appear in one
+            # mapping and not the other. Reading the missing side as nothing put is not reading it as a row
+            # (issue #134, review round 10).
             put = []
-            for j, values in (router_rows or {})[name].items():
+            for j, values in (router_rows or {}).get(name, {}).items():
                 if int(j) >= int(tensor.shape[0]):
                     continue
                 tensor[int(j)] = torch.tensor(values, dtype=tensor.dtype)
@@ -423,7 +426,8 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
             # The rows the arm wrote are put back on the shard that carries them. A name the record put that this
             # path does not carry is named as not put back, so the artifact is not read as the arm's edit
             # (issue #134, review round 7).
-            "router_rows_written": {k: sorted(v) for k, v in router_rows_written.items()},
+            "router_rows_written": {k: {"rows": sorted(v["rows"]), "entries": sorted(v["entries"])}
+                                    for k, v in router_rows_written.items()},
             "router_rows_not_put_back": sorted(name for name in (router_rows or {}) if name not in mapping),
             "tensors_the_edit_lands_on": sorted(targets),
             # The decoder the edit reads, and the projections outside it (a vision tower, a layer past the layer

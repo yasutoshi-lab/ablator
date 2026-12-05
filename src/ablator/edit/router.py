@@ -179,9 +179,13 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
         # A rank-based edit puts its basis as rows, so the component the factor reads is the part inside the span
         # the basis puts, not one row. Reading `float(r @ row)` on a two-dimensional basis would fail (issue #134,
         # review round 2).
-        basis = r if r.dim() == 2 else r.unsqueeze(0)
-        entry["direction_read_as"] = ("the basis rows the run put, so the component is read inside the span they "
-                                      "span" if basis.shape[0] > 1 else "the one row the run put")
+        # Rows that are not orthogonal to each other cannot be read as a span: a component they share would be
+        # counted once for each row. The basis is orthogonalized before the factor is applied, and the record says
+        # which side decided the shape it read (issue #134, review round 10).
+        raw = r if r.dim() == 2 else r.unsqueeze(0)
+        basis, basis_named_by = _orthogonalized(raw)
+        entry["direction_read_as"] = ((f"the basis rows the run put, orthogonalized on the span they span "
+                                       f"({basis_named_by})") if raw.shape[0] > 1 else "the one row the run put")
         factor, decided_by = reflect_factor(strength)
         for j in picked:
             if j >= int(out.shape[0]):
@@ -684,3 +688,25 @@ def replay_recorded_arm(model, edit_block: dict) -> dict:
             "read_as": ("the rows the arm wrote are put back on the model this call reads; a row the record cannot "
                         "put back is named, so the weights this call measures are not read as the weights the edit "
                         "command produced")}
+
+
+def _orthogonalized(rows: torch.Tensor) -> tuple[torch.Tensor, str]:
+    """The rows read as a span, with the side that decided the shape (issue #134, review round 10).
+
+    Gram-Schmidt on the rows the run put: a row that is already inside the span the earlier rows span answers no
+    new direction, so it is named as dropped rather than read as another row that removes the same component
+    again.
+    """
+    out, dropped = [], []
+    for i, row in enumerate(rows):
+        current = row.to(torch.float32)
+        for kept in out:
+            current = current - float(kept @ current) * kept
+        norm = float(current.norm())
+        if norm == 0.0:
+            dropped.append(i)
+            continue
+        out.append(current / norm)
+    return torch.stack(out), ("the rows as the run put them" if not dropped and len(out) == rows.shape[0]
+                              else f"the rows the run put, orthogonalized; rows {dropped} were inside the span the "
+                                   "earlier rows already span, so they answered no new direction")

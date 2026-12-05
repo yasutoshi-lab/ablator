@@ -3382,6 +3382,19 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
                            edit_cfg.get("moe_experts", "shared"), expert_count, expert_count_named_by,
                            layer_count=num_layers, router_rows=recorded_rows,
                            router_entries=recorded_entries)
+    if info.get("router_rows_written") or info.get("router_rows_not_put_back"):
+        # The status the event carries is the one the shard path produced: a name it wrote is named by the shard,
+        # and a name the record put that no shard carried is named as not put back (issue #134, review round 10).
+        replayed_arm = {
+            "replayed": [{"parameter": name, "rows": value["rows"], "entries": value["entries"]}
+                         for name, value in info["router_rows_written"].items()],
+            "not_replayed": [{"parameter": name, "named_as": "the record named this parameter, but no shard the "
+                                                              "path read carries it"}
+                             for name in info["router_rows_not_put_back"]],
+            "read_as": ("the shard path put the rows and the entries the record named on the shards that carry "
+                        "them"),
+        }
+
     if not info.get("streamed"):
         manifest_mod.append_event(run_dir, manifest, "export", status="error", arm=arm, path=str(out),
                                   method="shard by shard", loaded_by_this_call=False, reason=info["reason"])
