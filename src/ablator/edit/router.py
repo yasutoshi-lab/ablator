@@ -509,7 +509,15 @@ def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch
             skipped.append({"module": name, "read_as": "the name puts this on the shared side, so it scales an "
                                                        "expert instead of choosing one. The arm did not write on it"})
             continue
-        layer = _layer_index(name)
+        try:
+            layer = _layer_index(name)
+        except ValueError as exc:
+            # A chooser the name puts on the router side but outside a `layers.<index>` path cannot be read for a
+            # layer number, so the arm names the name it looked at instead of failing on it (issue #134, #208,
+            # review round 9).
+            skipped.append({"module": name, "read_as": f"the name puts this on the router side but not on a layer "
+                                                       f"number the arm can read: {exc}"})
+            continue
         rows = getattr(module, "weight", None)
         target = module
         seen: list[dict] = []

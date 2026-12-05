@@ -638,8 +638,7 @@ def test_an_arm_that_named_no_wrote_no_rows_for_the_hook():
     model = fake_model()
     model.config = {"num_experts": 4}
     record = apply_router_arm(model, "none", 1, 0.0, scale_record=scale_record([]))
-    assert record["hook_rows"][LAYER] is None and record["hook_bias"][LAYER] is None
-    assert record["layers"][LAYER]["applied"] is False
+    assert record["hook_rows"] == {} and record["hook_bias"] == {} and record["layers"] == {}
     handles, _ = router_hook(model, record["layers"], record["hook_modules"], record["hook_rows"], record["hook_bias"])
     assert handles == []
 
@@ -756,6 +755,9 @@ def test_an_edit_that_named_no_arm_does_not_look_at_the_routers():
     # names the case instead of raising.
     odd = fake_model()
     odd.config = {"num_experts": 4}
-    odd.router_proj = nn.Linear(HIDDEN, EXPERTS)
+    # A chooser named `router` with no layer number in its name cannot be read as a layer.
+    odd.model = nn.Module()
+    odd.model.router = nn.Linear(HIDDEN, EXPERTS)
     record = apply_router_arm(odd, "suppress", 1, -10.0, scale_record=scale_record([]))
-    assert record["modules_skipped"] or record["layers"]
+    assert record["layers"] == {}
+    assert "not on a layer number" in record["modules_skipped"][0]["read_as"]
