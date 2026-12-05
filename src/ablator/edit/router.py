@@ -180,8 +180,10 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
     entry["hook_rows"] = out
     entry["hook_bias"] = wrote_bias
     # The record's numbers are read off the tensor the arm wrote, detached from the graph the module carries.
-    entry["rows_written"] = [[round(float(v), 6) for v in out.detach()[j]] for j in range(int(out.shape[0]))]
-    entry["bias_written"] = ([round(float(v), 6) for v in wrote_bias.detach()] if wrote_bias is not None else None)
+    # They are kept unrounded, so a later reading of the same numbers through the hook is not a rounded copy of
+    # the record.
+    entry["rows_written"] = [[float(v) for v in out.detach()[j]] for j in range(int(out.shape[0]))]
+    entry["bias_written"] = ([float(v) for v in wrote_bias.detach()] if wrote_bias is not None else None)
     entry["factor_decided_by"] = decided_by
     entry["bias_read_as"] = ("the row's bias entry takes the same operation as the row, so the logit is read on the "
                              "scaled side of both"
@@ -190,8 +192,6 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
                              "plus the bias the arm did not write")
     entry["clamp"] = (clamp_rows(out, clamp_multiple) if clamp_multiple is not None else
                       {"named_as": "the run named no clamp, so no row was read against a bound"})
-    entry["rows_written"] = out
-    entry["bias_written"] = wrote_bias
     entry["read_as"] = ("the arm wrote the rows it picked on the mode the run named; the selection is read on the "
                         "logit the router puts, so the side the bias read names decides which way the top-k moves")
     return entry
@@ -207,10 +207,16 @@ def router_hook(model, arms: dict[int, dict]):
     """
     handles = []
     for layer, arm in arms.items():
+        # The arm's numbers are kept as lists on the record, so a hook reading the record rebuilds the same
+        # numbers rather than the tensor the arm held.
         rows = arm.get("hook_rows")
+        if rows is None and arm.get("rows_written") is not None:
+            rows = torch.tensor(arm["rows_written"])
         if rows is None:
             continue
         bias = arm.get("hook_bias")
+        if bias is None and arm.get("bias_written") is not None:
+            bias = torch.tensor(arm["bias_written"])
 
         def hook(_module, _inputs, _output, rows=rows, bias=bias):
             x = _inputs[0].to(rows.dtype)
@@ -371,7 +377,7 @@ def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch
         arm = edit_router(module.weight, getattr(module, "bias", None), mode, n, strength,
                           direction=direction, layer=layer, clamp_multiple=clamp_multiple,
                           bias_read=bias_read, scale_record=scale_record)
-        arms[layer] = arm
+        arms[layer] = {k: v for k, v in arm.items() if not torch.is_tensor(v)}
         looked_at.append({"module": name, "layer": layer, "row_written": arm["applied"]})
         if write_weights and arm["applied"]:
             module.weight.data = arm["hook_rows"]

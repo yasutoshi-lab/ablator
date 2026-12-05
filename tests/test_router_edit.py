@@ -285,6 +285,8 @@ def test_the_arm_writes_the_module_the_name_puts_on_the_router_side_and_skips_th
     weight_logits = model.layers[0].router(x)
     assert torch.allclose(hook_logits, weight_logits, atol=1e-6)
     assert hook_record["path"].startswith("the hook")
+    # The record carries the numbers as lists, so the arm's record can be read without the tensor it wrote on.
+    assert hook_record["layers"][LAYER]["rows_written"][0] == [0.0, 0.0, 0.0]
 
 
 def test_the_search_space_names_the_points_the_run_named_and_the_variable_it_did_not():
