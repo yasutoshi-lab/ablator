@@ -151,14 +151,14 @@ def test_the_hook_reads_the_same_logits_the_weight_edit_writes():
     # A run that named no arm writes nothing, and the record names that as not applied rather than as a factor of
     # 1 (issue #134).
     none = edit_router(rows, bias, "none", 2, 0.0)
-    assert none["applied"] is False and "not read as scaled by 1" in none["read_as"]
+    assert none["applied"] is False and "not a row read as scaled by 1" in none["read_as"]
 
 
 def test_the_clamp_names_the_rows_that_hit_the_bound_and_the_rows_that_did_not():
     # The bound is read on the row's own spread, so it only bites when one entry runs past three sigmas of the
     # row it sits in. The first row's outlier is past its own bound; the second row's entries sit inside theirs;
     # the third carries no spread, so no bound can be read on it.
-    wide = torch.tensor([[100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    wide = torch.tensor([[120.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
                          [1.0, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0],
                          [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]])
     out = wide.clone()

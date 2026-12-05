@@ -292,10 +292,17 @@ def selection_shift(before: dict, after: dict, targets: list[int]) -> dict:
     The targets are named apart, because the arm's own effect is that they stop being selected: a target that was
     selected before and not after is the arm working, not a side effect on another expert.
     """
-    layers = sorted(set(before.get("per_layer", {})) & set(after.get("per_layer", {})))
+    # A side that put no table for a layer read nothing there, so the layer is still named: it is not dropped
+    # from the record as if both sides had answered.
+    layers = sorted(set(before.get("per_layer", {})) | set(after.get("per_layer", {})))
     out: dict[int, dict] = {}
     for layer in layers:
-        b, a = before["per_layer"][layer], after["per_layer"][layer]
+        b, a = before.get("per_layer", {}).get(layer), after.get("per_layer", {}).get(layer)
+        if b is None or a is None:
+            missing = "before" if b is None else "after"
+            out[layer] = {"named_as": f"the {missing} side put no table for layer {layer}, so the distribution "
+                                      "cannot be compared there"}
+            continue
         if not b.get("rows_read") or not a.get("rows_read"):
             missing = "before" if not b.get("rows_read") else "after"
             out[layer] = {"named_as": f"the {missing} side read no row on layer {layer}, so the distribution "
