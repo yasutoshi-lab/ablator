@@ -579,7 +579,7 @@ def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch
         # The entries the arm named live on the module's bias parameter, not on the parameter that carries the
         # rows. A name that is not `weight` still has its own bias on the module that owns it, so the record names
         # both sides apart (issue #134, review rounds 9 and 13).
-        entry["bias_parameter_written"] = f"{wrote_on}.bias" if wrote_bias is not None else None
+        entry["bias_parameter_written"] = f"{wrote_on}.bias" if arm.get("bias_written") else None
         arms[layer] = entry
         # A run that named no arm wrote no rows, so there is nothing for the hook to read. Reading the key as if
         # it were put would fail on an ordinary `edit` call that asked for no intervention (issue #134, review
