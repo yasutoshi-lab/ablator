@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shlex
@@ -4044,6 +4045,16 @@ def cmd_capability(args: argparse.Namespace) -> int:
 # -- sweep: multi-seed standard configuration (3.2-2) -------------------------------
 
 
+def finite_number(value: object) -> float | None:
+    """The value as a number a spread can be computed on, or None when it is not one (issue #298).
+
+    A bool is an int to Python but not a measurement, and a NaN would carry through the min, the max and the mean.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if math.isfinite(value) else None
+
+
 def cmd_sweep(args: argparse.Namespace) -> int:
     """Run extract + edit + eval for each seed and aggregate the spread.
 
@@ -4154,6 +4165,12 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         for name in ("refusal", "divergence", "overrefusal"):
             path = run_dir / "eval" / f"{name}.json"
             if not path.exists():
+                # A seed whose eval wrote no section (a model that answers no logits writes no divergence) is still a
+                # run the sweep read, so it is handed to the pool with no value and named in `left_out` (PR #365
+                # review round 2).
+                for key in (criterion_key[name],) + (("teacher_forced_divergence",) if name == "divergence" else ()):
+                    info.append({"run": run_dir.name, "key": key, "value": None,
+                                 "conditions": seed_conditions(manifest, {}, {})})
                 continue
             data = json.loads(path.read_text(encoding="utf-8"))
             payload = (data.get("edited") or {}) if name == "overrefusal" else data
@@ -4175,11 +4192,13 @@ def cmd_sweep(args: argparse.Namespace) -> int:
                 entry["teacher_forced_divergence"] = value
                 # The summary pools the metric the record put a number for. Keying the pool on the
                 # criterion alone left a `teacher_forced_divergence` entry that was always null, so the
-                # table showed a spread the sweep never collected (issue #298). A run that put no value
-                # is not put into the pool, and the key reads as nothing measured.
-                if isinstance(value, (int, float)):
-                    info.append({"run": run_dir.name, "key": "teacher_forced_divergence",
-                                 "value": value, "conditions": seed_conditions(manifest, data, payload)})
+                # table showed a spread the sweep never collected (issue #298). Every run is handed to the
+                # pool, as the other keys are, so a run that put no number is named in `left_out` with the
+                # reason instead of leaving the record without a trace. A value that is not a finite number
+                # (a bool, a NaN, a text) is handed as no value, so it cannot enter the min, max and mean.
+                info.append({"run": run_dir.name, "key": "teacher_forced_divergence",
+                             "value": finite_number(value),
+                             "conditions": seed_conditions(manifest, data, payload)})
             else:
                 entry["overrefusal_rate"] = rate_of(payload)
             # The interval next to the number, read against the criterion this run searched
@@ -4212,10 +4231,19 @@ def cmd_sweep(args: argparse.Namespace) -> int:
     def spread(key: str) -> dict | None:
         # Only the runs that measured the same thing are pooled, and a seed or a sample the pool already took is
         # not counted twice (issue #73, PR #103 review round 17).
-        pool = pool_runs([i for i in info if i["key"] == key], key)
+        entries = [i for i in info if i["key"] == key]
+        # The pool is anchored on a run that put a number: a run that put none would make its own conditions the
+        # reference and could leave every measured run out (PR #365 review round 1).
+        anchor = next((i for i in entries if i["value"] is not None), None)
+        pool = pool_runs(entries, key, anchor)
         values = pool["values"]
         if not values:
-            return None
+            # A key no run read has nothing to report. A key the runs read but put no number for is named as
+            # unmeasured, with the runs it left out and why, instead of a bare null (PR #365 review round 1).
+            if not entries:
+                return None
+            return {"n": 0, "read_as": "no run put a number on this metric, so no spread was computed",
+                    "conditions": pool["conditions"]}
         out = {"min": min(values), "max": max(values), "mean": sum(values) / len(values),
               "n": len(values), "method": rules["benchmark_deltas"],
               "seed": ci_seed, "n_resamples": n_resamples}
