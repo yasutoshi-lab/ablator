@@ -250,6 +250,15 @@ def cache_conditions(*, limit: int, trial_model=None, resident_models: tuple = (
             "visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"), "max_memory": max_memory}
 
 
+# How each kind's trial counts its tokens. A cache entry names the method its size was chosen on, and an entry that
+# names another, or none, is measured again: a forward-only size written before issue #285 was chosen on a count that
+# included the left padding (PR #353 review round 1).
+COUNT_METHODS = {
+    "generation": "generated tokens up to and including each row's first stop id (issue #190)",
+    "forward_only": "input positions the attention mask names as text, the padding left out (issue #285)",
+}
+
+
 def cache_record(result: dict[str, Any], model: str, host: str,
                  conditions: dict[str, Any] | None = None) -> dict[str, Any]:
     """The entry a search writes so another run on the same host can read it (issue #124).
@@ -261,6 +270,7 @@ def cache_record(result: dict[str, Any], model: str, host: str,
     return {"model": model, "host": host, "kind": result.get("kind"),
             "max_new_tokens": result.get("max_new_tokens"), "adopted": result.get("adopted"),
             "read_from": result.get("read_from"), "trials_measured": len(measured),
+            "count_method": COUNT_METHODS.get(result.get("kind")),
             # The conditions the size was measured under, so a later run reuses it only under the same ones
             # (issue #284).
             "conditions": conditions}
@@ -364,7 +374,10 @@ def read_cache(path: Path | None, model: str, host: str, kind: str, max_new_toke
                 and entry.get("max_new_tokens") == max_new_tokens and entry.get("adopted") is not None
                 # An entry measured under other conditions, or one that names none, is not this run's reading
                 # (issue #284).
-                and (conditions is None or entry.get("conditions") == conditions)):
+                and (conditions is None or entry.get("conditions") == conditions)
+                # An entry whose size was chosen on another count is not this run's reading (PR #353 review
+                # round 1).
+                and entry.get("count_method") == COUNT_METHODS.get(kind)):
             return entry
     return None
 
@@ -428,6 +441,19 @@ def stop_ids(model: Any) -> set[int]:
     if isinstance(configured, (list, tuple)):
         return {int(v) for v in configured}
     return set()
+
+
+def forward_token_count(inputs):
+    """The tokens a forward-only trial read and what the count names: the positions the attention mask marks as
+    text, so the left padding a batch carries is not counted (issue #285). Without a mask every position is
+    counted, and the name says the padding is in it."""
+    mask = inputs.get("attention_mask") if hasattr(inputs, "get") else None
+    if mask is not None:
+        return int(mask.sum()), ("input tokens the forward pass read, the positions the attention mask names as "
+                                 "text and not the padding; a forward-only trial generates nothing")
+    return int(inputs["input_ids"].numel()), ("input positions the forward pass read; the tokenizer gave no "
+                                              "attention mask, so the padding is counted; a forward-only trial "
+                                              "generates nothing")
 
 
 def generated_token_count(generated: Any, stops: set[int]) -> int:
@@ -495,6 +521,11 @@ def resolve(model, tokenizer, prompts: list[str], *, requested: Any, kind: str,
         inputs = tokenize_rendered(tokenizer, texts[: size], return_tensors="pt", padding=True,
                                    padding_side="left").to(target)
         prompt_len = int(inputs["input_ids"].shape[1])
+        if kind != "generation":
+            # The pad a left-padded batch carries grows with the size, so counting every position would read a
+            # bigger batch as faster than it is: the count is the positions the attention mask names as text (issue
+            # #285). It is read before the timer starts, so reading it to the host is not timed.
+            forward_count, forward_named_as = forward_token_count(inputs)
         sync()
         start = clock()
         with no_grad:
@@ -507,8 +538,8 @@ def resolve(model, tokenizer, prompts: list[str], *, requested: Any, kind: str,
                                   "stop id from the generation config; the fill after a row stopped is not counted")
             else:
                 model(**inputs)
-                count = int(inputs["input_ids"].numel())
-                count_named_as = "input tokens the forward pass read; a forward-only trial generates nothing"
+                count = forward_count
+                count_named_as = forward_named_as
         sync()
         elapsed = clock() - start
         if count is None:

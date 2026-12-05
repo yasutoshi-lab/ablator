@@ -276,8 +276,8 @@ def test_the_eval_event_records_the_size_the_search_measured(tiny_model_and_toke
     # The two kinds get their own reading, so a size measured on a forward pass is not read as the size the
     # generations ran at.
     assert block["forward_only"]["kind"] == "forward_only"
-    assert block["forward_only"]["trials"][0]["count_named_as"] == (
-        "input tokens the forward pass read; a forward-only trial generates nothing")
+    assert block["forward_only"]["trials"][0]["count_named_as"].startswith(
+        "input tokens the forward pass read, the positions the attention mask names as text")
     assert block["generation"]["trials"][0]["count_named_as"].startswith("tokens the trial generated")
     # The section record carries the size as a condition, so a later read can compare it (issue #124).
     asr = json.loads((run_dir / "eval" / "harmfulness.json").read_text(encoding="utf-8"))
