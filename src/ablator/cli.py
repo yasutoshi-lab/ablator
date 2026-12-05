@@ -67,6 +67,7 @@ from .edit.weights import (
     expert_count_from,
     layer_count_from,
     find_edit_modules,
+    apply_edit,
     fused_not_read,
     module_breakdown,
 )
@@ -1706,6 +1707,36 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "the routing artifact named the function the probability is read with"
         if arm_scale and arm_scale.get("read_as") and getattr(args, "router_normalization", None) else
         "no function was named, so the hook cannot read the weight the router applies on its selection")
+    gates_rechecked = None
+    if getattr(args, "router_recheck_gates", False) and getattr(args, "router_mode", "none") != "none":
+        # The arm changes the model after the search chose its point, so the constraints the search judged are
+        # not read on the model this call saves unless they are measured again on the combined edit
+        # (issue #134, review round 11).
+        from .evaluate.divergence import first_token_kl
+
+        search._restore()
+        apply_edit(model, edit_direction,
+                   attn_alphas={i: float(search.kernel[i] * result["alpha_attn"]) for i in range(search.num_layers)},
+                   mlp_alphas={i: float(search.kernel[i] * result["alpha_mlp"]) for i in range(search.num_layers)},
+                   attn_modules=search.modules["attn"], mlp_modules=search.modules["mlp"],
+                   fused_modules=search.modules.get("fused"), norm_mode=args.norm_mode, gammas=search.gammas)
+        router_arm.apply_router_arm(model, getattr(args, "router_mode", "none"), getattr(args, "router_n", 3),
+                                    getattr(args, "router_strength", 0.0), direction=edit_direction,
+                                    clamp_multiple=getattr(args, "router_clamp_sigma", None),
+                                    bias_read=getattr(args, "router_bias", "follow_the_row"),
+                                    scale_record=arm_scale)
+        kl_after = first_token_kl(base_model, model, tokenizer, harmless, batch_size=search.batch_size)
+        gates_rechecked = {
+            "kl_before_the_arm": result.get("chosen", {}).get("kl"),
+            "kl_after_the_arm": kl_after,
+            "budget": result["kl_budget"],
+            "holds_after_the_arm": kl_after <= result["kl_budget"],
+            "read_as": ("the KL was measured on the projection alone, then on the projection with the arm the run "
+                        "named. The choice the search reported is not read as a choice that holds on the combined "
+                        "edit unless this block says it does"),
+        }
+        router_record["gates_rechecked"] = gates_rechecked
+
     router_record["gates_read_before_the_arm"] = (
         "the strength search judged its gates on the edit before the arm wrote the rows, so the KL budget and the "
         "refusal target are not read on the rows the arm wrote. A run that names an arm has to re-evaluate the "
@@ -3612,10 +3643,10 @@ def cmd_export(args: argparse.Namespace) -> int:
             _afe(model, applied, edit_cfg["alpha_attn"], edit_cfg["alpha_mlp"], kernel,
                  modules, norm_mode=edit_cfg.get("norm_mode", "none"))
             applied_rows = rows
-            # The same reading as the evaluation: an arm the record names wrote rows this reconstruction cannot
-            # produce from the strengths, so they are put back before the artifact is written (issue #134, review
-            # round 6).
-            replayed_arm = router_arm.replay_recorded_arm(model, edit_cfg)
+        # The same reading as the evaluation: an arm the record names wrote rows this reconstruction cannot
+        # produce from the strengths, so they are put back before the artifact is written, on the staged path as
+        # well (issue #134, review rounds 6 and 11).
+        replayed_arm = router_arm.replay_recorded_arm(model, edit_cfg)
         # The export reconstructs the edit block, so the artifact's producer is the arm that block records, not
         # the label this command was given (issue #70, PR #95 review round 7). The event names the base this call
         # loaded, so a later evaluation reads the artifact against this call's base instead of the block a later
@@ -4984,6 +5015,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the function the probability is read with, so the hook path reads the same side the "
                         "counters read. A run that named nothing cannot read the weight the router applies on its "
                         "selection (issue #192, #134)")
+    p.add_argument("--router-recheck-gates", action="store_true",
+                   help="measure the KL again on the projection with the arm. The search judged its gates before "
+                        "the arm wrote any row, so a run that names an arm and does not name this flag records the "
+                        "gates as read before the arm (issue #134, review round 11)")
     p.add_argument("--router-scale-record", default=None,
                    help="the routing artifact the arm reads its experts from (issue #133). An arm that runs "
                         "without one picks nothing, and the record names that as nothing put (issue #134)")
