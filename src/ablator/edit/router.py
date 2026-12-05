@@ -165,7 +165,7 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
             if j >= int(out.shape[0]):
                 entry.setdefault("out_of_range", []).append(j)
                 continue
-            out[j] = out[j] * factor
+            out[j] = out[j].detach() * factor
             if wrote_bias is not None and bias_read == "follow_the_row":
                 wrote_bias[j] = wrote_bias[j] * factor
     else:
@@ -177,10 +177,10 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
             if j >= int(out.shape[0]):
                 entry.setdefault("out_of_range", []).append(j)
                 continue
-            row = out[j].to(torch.float32)
+            row = out[j].detach().to(torch.float32)
             out[j] = row - factor * r * float(r @ row)
             if wrote_bias is not None and bias_read == "follow_the_row":
-                b = wrote_bias[j].to(torch.float32)
+                b = wrote_bias[j].detach().to(torch.float32)
                 wrote_bias[j] = b - factor * r * float(r @ b)
 
     entry["factor"] = factor
