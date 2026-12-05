@@ -146,8 +146,10 @@ def search(run_trial: Callable[[int], dict[str, Any]], *, kind: str, max_new_tok
         record["cache_unreadable"] = cache["cache_unreadable"]
     # An entry is read as this run's only when it names the same kind and the same budget: a forward-only reading
     # holds a different amount, and a different budget changes what a generation trial holds.
+    # A size above the limit this run named is not one its search could adopt, so it is not reused whatever the
+    # entry says it was measured under (issue #284).
     if (cache is not None and cache.get("adopted") is not None and cache.get("kind") == kind
-            and cache.get("max_new_tokens") == max_new_tokens):
+            and cache.get("max_new_tokens") == max_new_tokens and int(cache["adopted"]) <= int(limit)):
         # A reused value is not a measurement this run made. The record names the earlier run that measured it.
         record["adopted"] = int(cache["adopted"])
         record["read_from"] = "reused from the cache the run named"
@@ -220,7 +222,36 @@ def trial_rate(tokens: int, seconds: float) -> dict[str, Any]:
             "tokens_per_s": round(tokens / seconds, 3) if seconds else None}
 
 
-def cache_record(result: dict[str, Any], model: str, host: str) -> dict[str, Any]:
+def cache_conditions(*, limit: int, trial_model=None, resident_models: tuple = (),
+                     max_memory: str | None = None) -> dict[str, Any]:
+    """The conditions a size was measured under, beyond the model, the host, the kind and the budget (issue #284).
+
+    A size measured with one model resident does not hold with two, a size measured on one card does not hold on
+    another, a size measured under one memory cap does not hold under another, and a size above the search limit
+    is not one a run that capped the search would have adopted. An entry is reused only under the same conditions.
+    """
+    from .provenance import devices_used
+
+    def devices(model) -> list[str] | None:
+        try:
+            return devices_used(model)
+        except (AttributeError, TypeError):
+            return None
+
+    import os
+
+    resident = [m for m in resident_models if m is not None]
+    # Each resident model's cards are kept apart, in the order the caller named the models: a union reads a base on
+    # card 0 and a base on card 1 beside a trial that spans both as the same placement (PR #352 review round 1).
+    # The visibility mapping is named too, because `cuda:0` is a different physical card under another mapping (PR
+    # #352 review round 1).
+    return {"limit": int(limit), "trial_devices": devices(trial_model) if trial_model is not None else None,
+            "resident_models": len(resident), "resident_devices": [devices(m) for m in resident],
+            "visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"), "max_memory": max_memory}
+
+
+def cache_record(result: dict[str, Any], model: str, host: str,
+                 conditions: dict[str, Any] | None = None) -> dict[str, Any]:
     """The entry a search writes so another run on the same host can read it (issue #124).
 
     A cached value is written with the reading that produced it. A run that reads the cache reuses the number and
@@ -229,7 +260,10 @@ def cache_record(result: dict[str, Any], model: str, host: str) -> dict[str, Any
     measured = [t for t in result.get("trials") or [] if t.get("status") == "measured"]
     return {"model": model, "host": host, "kind": result.get("kind"),
             "max_new_tokens": result.get("max_new_tokens"), "adopted": result.get("adopted"),
-            "read_from": result.get("read_from"), "trials_measured": len(measured)}
+            "read_from": result.get("read_from"), "trials_measured": len(measured),
+            # The conditions the size was measured under, so a later run reuses it only under the same ones
+            # (issue #284).
+            "conditions": conditions}
 
 
 def used_size(record: dict[str, Any]) -> int:
@@ -309,7 +343,8 @@ def write_cache_entries(path: Path, entries: list[Any]) -> str:
     return "through a temporary file and a rename"
 
 
-def read_cache(path: Path | None, model: str, host: str, kind: str, max_new_tokens: int | None) -> dict[str, Any] | None:
+def read_cache(path: Path | None, model: str, host: str, kind: str, max_new_tokens: int | None,
+               conditions: dict[str, Any] | None = None) -> dict[str, Any] | None:
     """The cache entry for the same host, model, kind and budget (issue #124).
 
     An entry measured under another budget is not this run's reading: the budget changes what a generation trial
@@ -326,7 +361,10 @@ def read_cache(path: Path | None, model: str, host: str, kind: str, max_new_toke
         if not isinstance(entry, dict):
             continue
         if (entry.get("model") == model and entry.get("host") == host and entry.get("kind") == kind
-                and entry.get("max_new_tokens") == max_new_tokens and entry.get("adopted") is not None):
+                and entry.get("max_new_tokens") == max_new_tokens and entry.get("adopted") is not None
+                # An entry measured under other conditions, or one that names none, is not this run's reading
+                # (issue #284).
+                and (conditions is None or entry.get("conditions") == conditions)):
             return entry
     return None
 
