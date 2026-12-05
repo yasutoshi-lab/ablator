@@ -3492,6 +3492,11 @@ def cmd_export(args: argparse.Namespace) -> int:
     if getattr(args, "format", "merged") == "adapter":
         return export_as_adapter(args, run_dir, manifest)
     out = run_dir / "artifacts"
+    # The arm the edit record named wrote rows the strengths cannot produce. A call that wrote no weights from the
+    # record put no row back, so the record names the side it did not read instead of reading an empty list as a
+    # replay that found nothing (issue #134, review round 6).
+    replayed_arm = {"replayed": [], "read_as": "this call wrote no weights from the record, so no row the arm "
+                                                "named was put back"}
     if args.streaming:
         # A dir that already holds files is not written into. An old checkpoint can be picked up by a loader
         # instead of the weights this run wrote, and an old tokenizer file can be read as this run's tokenizer
@@ -3554,10 +3559,6 @@ def cmd_export(args: argparse.Namespace) -> int:
                   "(issue #289)")
             return 1
         stages = edit_cfg.get("taxonomy_stages")
-        # A call that read nothing from the record wrote no rows back, so the record names the side it did not
-        # read instead of reading an empty list as a replay that found nothing to put (issue #134, review round 6).
-        replayed_arm = {"replayed": [], "read_as": "this call wrote no weights from the record, so no row the arm "
-                                                    "named was put back"}
         if stages:
             for st in stages:
                 _afe(model, direction[st["rows"][0]: st["rows"][1]], st["alpha_attn"], st["alpha_mlp"], kernel,
