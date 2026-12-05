@@ -343,5 +343,5 @@ def test_the_arm_writes_the_module_the_router_contains_when_the_rows_match_the_e
     before = model.layers[0].router.proj.weight.detach().clone()
     record = apply_router_arm(model, "suppress", 1, -10.0, scale_record=scale_record([]))
     assert record["modules_read"][0]["wrote_on"] == "layers.0.router.proj"
-    assert torch.allclose(model.layers[0].router.proj.weight, torch.zeros(1, HIDDEN))
+    assert torch.allclose(model.layers[0].router.proj.weight[0], torch.zeros(HIDDEN))
     assert torch.equal(model.layers[0].router.proj.weight[1], before[1])
