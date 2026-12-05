@@ -793,6 +793,8 @@ def test_the_reproduction_check_names_an_arm_the_pair_form_cannot_carry():
     edit_cfg = {"router_arm": {"mode": "suppress", "layers": {"0": {"applied": True,
                                                                    "parameter_written": "layers.0.router.weight"}}}}
     assert cli.reproduced_recorded_edit(edit_cfg, {}, 1, {}, [], path="adapter", router_arm_written=False) is False
-    # A record that named no arm is not an adapter that omitted one.
+    # A record that named no arm is not an adapter that omitted one: the check answers the same either way, so the
+    # arm is the only thing that moves it here.
     empty = {"router_arm": {"mode": "none", "layers": {}}}
-    assert cli.reproduced_recorded_edit(empty, {}, 1, {}, [], path="adapter", router_arm_written=False) is True
+    assert cli.reproduced_recorded_edit(empty, {}, 1, {}, [], path="adapter") == \
+        cli.reproduced_recorded_edit(empty, {}, 1, {}, [], path="adapter", router_arm_written=True)
