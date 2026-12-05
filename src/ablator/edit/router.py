@@ -89,7 +89,7 @@ def target_experts(scale_record: dict, layer: int, n: int) -> dict:
             "shorter_than_n": (len(picked) < n and
                                 f"the statistics put no value for the rest, so the arm read {len(picked)} of {n}")
             or None,
-            "values": {e: round(v, 6) for _, e in usable[:n]}}
+            "values": {e: round(val, 6) for val, e in usable[:n]}}
 
 
 def clamp_rows(rows: torch.Tensor, multiple: float) -> dict:
@@ -247,8 +247,13 @@ class RouterSelectionLog:
         if view is None:
             return read
         k = min(self.counters.top_k, int(view.shape[-1]))
-        for row in view:
-            self.selected.setdefault(layer, []).append([int(e) for e in torch.topk(row.float(), k).indices.tolist()])
+        # The positions the row actually carries are the ones the mask names, so a pad position does not add a
+        # selection the router never made (issue #133, #134).
+        for r in range(int(view.shape[0])):
+            for pos in self.counters.positions_read(r, mask):
+                values = view[r][pos].float()
+                self.selected.setdefault(layer, []).append(
+                    [int(e) for e in torch.topk(values, k).indices.tolist()])
         return read
 
     def table(self) -> dict:

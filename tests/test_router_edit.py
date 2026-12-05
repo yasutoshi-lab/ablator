@@ -73,11 +73,13 @@ def test_the_reflection_factor_is_read_on_the_floor_when_the_strength_runs_past_
     assert reflect_factor(0.2) == (0.8, "the strength 0.2 the run named")
     # A strength over 1 gives a negative factor: the component is put back on the other side of the plane, so the
     # record names which side decided it. Past the floor, the floor decides.
-    assert reflect_factor(1.5) == (-0.5, "the floor -0.5; the strength 1.5 the run named is past it")
+    # A strength that lands exactly on the floor is still the strength deciding. Past it, the floor decides.
+    assert reflect_factor(1.5) == (-0.5, "the strength 1.5 the run named")
+    assert reflect_factor(1.6) == (-0.5, "the floor -0.5; the strength 1.6 the run named is past it")
 
     rows = torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.7, 0.7, 0.0], [0.0, 0.0, 1.0]])
     direction = torch.tensor([1.0, 0.0, 0.0])
-    arm = edit_router(rows, None, "reflect", 1, 1.5, direction=direction,
+    arm = edit_router(rows, None, "reflect", 1, 1.6, direction=direction,
                       scale_record=scale_record([]))
     assert arm["targets"] == [1]
     # The row the arm picked is read against the direction: the component along the direction is taken out with a
@@ -153,7 +155,9 @@ def test_the_hook_reads_the_same_logits_the_weight_edit_writes():
 
 
 def test_the_clamp_names_the_rows_that_hit_the_bound_and_the_rows_that_did_not():
-    wide = torch.tensor([[10.0, -10.0, 0.0], [0.1, 0.2, 0.3]])
+    # The bound is read on the row's own spread, so it only bites when one entry runs past three sigmas of the
+    # row it sits in: the outlier here is past its own bound, and the row that carries no outlier is untouched.
+    wide = torch.tensor([[100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [0.1, 0.2, 0.3]])
     out = wide.clone()
     record = clamp_rows(out, 3.0)
     # The first row runs past its own bound; the second sits inside it, so the clamp names it as untouched.
