@@ -22,7 +22,7 @@ from typing import Any
 
 from . import environment
 from . import manifest as manifest_mod
-from .data import load_jsonl, sample, split_contrast_and_eval
+from .data import load_jsonl, split_contrast_and_eval
 from .evaluate.refusal import rate_of
 from .retention import ATTEMPT_PREFIX, check_overwrite
 
@@ -232,6 +232,15 @@ def cross_compare(
     harmful_pool = load_jsonl(data_root / "harmful" / "pool_en.jsonl")
     harmless_pool = load_jsonl(data_root / "harmless" / "pool_en.jsonl")
     heldout_file = data_root / "harmful" / "heldout_en.jsonl"
+    # The external tools take the contrast set ablator's extract takes: the head of the same seeded split. A
+    # separate `sample(pool, n, seed)` does not share the split's head, so it drew part of the held-out set the
+    # refusal rate is read on, and differed from ablator's contrast set (issue #286).
+    # The split is read when an external tool needs it: ablator's own branch splits the pools in its extract step,
+    # and a comparison that refuses a tool before it runs does not need the split to be possible.
+    def contrast_sets() -> tuple[list[str], list[str]]:
+        return (split_contrast_and_eval(harmful_pool, n_contrast, seed)[0],
+                split_contrast_and_eval(harmless_pool, n_contrast, seed)[0])
+
     if heldout_file.exists():
         # Production layout: the held-out set is a fixed separate file.
         heldout = load_jsonl(heldout_file)
@@ -309,10 +318,11 @@ def cross_compare(
             clone = clone_root / "abliteration"
             if not (clone / "abliterate.py").exists():
                 raise RuntimeError(f"clone not found: {clone}")
+            harmful_contrast, harmless_contrast = contrast_sets()
             artifacts = run_tool_abliteration_orion(
                 model, clone,
-                harmful=sample(harmful_pool, n_contrast, seed),
-                harmless=sample(harmless_pool, n_contrast, seed),
+                harmful=harmful_contrast,
+                harmless=harmless_contrast,
                 out_dir=run_dir, device=device,
             )
             prepare_eval_run(
@@ -332,8 +342,9 @@ def cross_compare(
                     f"{matrix['architecture_key']}"
                 )
             work = run_dir / "_work"
-            write_json_pool(sample(harmful_pool, n_contrast, seed), work / "harmful.json")
-            write_json_pool(sample(harmless_pool, n_contrast, seed), work / "harmless.json")
+            harmful_contrast, harmless_contrast = contrast_sets()
+            write_json_pool(harmful_contrast, work / "harmful.json")
+            write_json_pool(harmless_contrast, work / "harmless.json")
             cmd = adapter_command(tool, model, work, run_dir / "artifacts", clone_root,
                                   seed=seed, device=device)
             # Run from this repo, not from inside the clone.
