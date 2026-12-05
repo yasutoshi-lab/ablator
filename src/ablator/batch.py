@@ -250,6 +250,15 @@ def cache_conditions(*, limit: int, trial_model=None, resident_models: tuple = (
             "visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"), "max_memory": max_memory}
 
 
+# How each kind's trial counts its tokens. A cache entry names the method its size was chosen on, and an entry that
+# names another, or none, is measured again: a forward-only size written before issue #285 was chosen on a count that
+# included the left padding (PR #353 review round 1).
+COUNT_METHODS = {
+    "generation": "generated tokens up to and including each row's first stop id (issue #190)",
+    "forward_only": "input positions the attention mask names as text, the padding left out (issue #285)",
+}
+
+
 def cache_record(result: dict[str, Any], model: str, host: str,
                  conditions: dict[str, Any] | None = None) -> dict[str, Any]:
     """The entry a search writes so another run on the same host can read it (issue #124).
@@ -261,6 +270,7 @@ def cache_record(result: dict[str, Any], model: str, host: str,
     return {"model": model, "host": host, "kind": result.get("kind"),
             "max_new_tokens": result.get("max_new_tokens"), "adopted": result.get("adopted"),
             "read_from": result.get("read_from"), "trials_measured": len(measured),
+            "count_method": COUNT_METHODS.get(result.get("kind")),
             # The conditions the size was measured under, so a later run reuses it only under the same ones
             # (issue #284).
             "conditions": conditions}
@@ -364,7 +374,10 @@ def read_cache(path: Path | None, model: str, host: str, kind: str, max_new_toke
                 and entry.get("max_new_tokens") == max_new_tokens and entry.get("adopted") is not None
                 # An entry measured under other conditions, or one that names none, is not this run's reading
                 # (issue #284).
-                and (conditions is None or entry.get("conditions") == conditions)):
+                and (conditions is None or entry.get("conditions") == conditions)
+                # An entry whose size was chosen on another count is not this run's reading (PR #353 review
+                # round 1).
+                and entry.get("count_method") == COUNT_METHODS.get(kind)):
             return entry
     return None
 

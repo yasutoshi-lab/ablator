@@ -55,3 +55,19 @@ def test_without_a_mask_every_position_is_counted_and_the_name_says_so():
     count, named = batch.forward_token_count(SimpleNamespace(input_ids=torch.ones(2, 5)).__dict__)
     assert count == 10
     assert "padding is counted" in named
+
+
+def test_a_forward_entry_chosen_on_the_padded_count_is_measured_again(tmp_path):
+    """PR #353 review round 1: a cache entry written before the count left the padding out names no count method,
+    so its size is not reused."""
+    import json
+
+    conditions = batch.cache_conditions(limit=8)
+    old = {"model": "m", "host": "h", "kind": "forward_only", "max_new_tokens": None, "adopted": 8,
+           "read_from": "the measured trials", "conditions": conditions}
+    path = tmp_path / "cache.json"
+    path.write_text(json.dumps([old]), encoding="utf-8")
+    assert batch.read_cache(path, "m", "h", "forward_only", None, conditions) is None
+    new = batch.cache_record({"kind": "forward_only", "adopted": 8, "trials": []}, "m", "h", conditions)
+    path.write_text(json.dumps([new]), encoding="utf-8")
+    assert batch.read_cache(path, "m", "h", "forward_only", None, conditions)["adopted"] == 8

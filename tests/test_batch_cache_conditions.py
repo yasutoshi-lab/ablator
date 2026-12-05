@@ -22,7 +22,8 @@ class OnDevice(torch.nn.Module):
 
 def _entry(conditions, adopted=64):
     return {"model": "m", "host": "h", "kind": "forward_only", "max_new_tokens": None, "adopted": adopted,
-            "read_from": "the measured trials", "conditions": conditions}
+            "read_from": "the measured trials", "conditions": conditions,
+            "count_method": batch.COUNT_METHODS["forward_only"]}
 
 
 def test_an_entry_is_read_only_under_the_same_conditions(tmp_path):
