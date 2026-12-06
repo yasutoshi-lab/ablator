@@ -42,3 +42,29 @@ def test_the_last_row_is_the_residual_before_the_final_norm(tiny_model_and_token
     assert not torch.allclose(before[-1], after[-1], atol=1e-3)
     # The hook is removed after the read; transformers keeps its own hooks on the layers.
     assert [len(layer._forward_hooks) for layer in model.model.layers] == hooks
+
+
+class OffsetRMSNorm(torch.nn.Module):
+    """A norm that stores an offset from one, as Qwen3.5's final norm does (`output * (1.0 + weight)`)."""
+
+    def __init__(self, dim, eps=1e-6):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.zeros(dim))
+        self.eps = eps
+
+    def forward(self, x):
+        out = x.float() * torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + self.eps)
+        return (out * (1.0 + self.weight.float())).type_as(x)
+
+
+def test_a_final_norm_that_applies_one_plus_its_weight_is_read_off_its_forward():
+    """PR #420 review round 1: the gain is what the norm's forward applies, whatever the family is named."""
+    from types import SimpleNamespace
+
+    norm = OffsetRMSNorm(4)
+    with torch.no_grad():
+        norm.weight.copy_(torch.tensor([0.5, -0.25, 0.0, 1.0]))
+    model = SimpleNamespace(norm=norm, config=SimpleNamespace(model_type="qwen3_5_text"))
+    gain, named_by = final_gain(model)
+    assert torch.equal(gain, 1.0 + norm.weight.detach().float())
+    assert "one plus the key weight" in named_by

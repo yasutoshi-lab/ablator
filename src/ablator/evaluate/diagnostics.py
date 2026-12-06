@@ -140,6 +140,25 @@ def efficacy(model, direction: torch.Tensor, states: list[torch.Tensor],
                                  "moved": moved, "states": len(states)}
 
 
+def _applied_rms_gain(norm, weight: torch.Tensor) -> torch.Tensor | None:
+    """The gain an RMSNorm module applies, read by running it on a vector of ones, or None when it cannot be.
+
+    An RMSNorm hands back `x / sqrt(mean(x^2) + eps) * g`, so a vector of ones comes back as `g / sqrt(1 + eps)`.
+    A module that is not an RMSNorm (a LayerNorm subtracts the mean, which takes a vector of ones to zero), one
+    whose epsilon is not named, or one whose weight is not held is not read this way (PR #420 review round 1).
+    """
+    if not isinstance(norm, torch.nn.Module) or "rmsnorm" not in type(norm).__name__.lower():
+        return None
+    eps = next((getattr(norm, name) for name in ("eps", "variance_epsilon", "epsilon")
+                if isinstance(getattr(norm, name, None), (int, float))), None)
+    if eps is None or weight.device.type == "meta" or weight.dim() != 1:
+        return None
+    with torch.no_grad():
+        out = norm(torch.ones(1, weight.shape[0], dtype=torch.float32, device=weight.device))
+    return (out.reshape(-1).to(torch.float32) * (1.0 + float(eps)) ** 0.5).cpu() if out.numel() == weight.numel() \
+        else None
+
+
 def final_gain(model) -> tuple[torch.Tensor | None, str]:
     """The final RMSNorm's diagonal gain, and what the model named (issue #201).
 
@@ -161,6 +180,19 @@ def final_gain(model) -> tuple[torch.Tensor | None, str]:
     from ..edit.weights import UNIT_OFFSET_NORM_ARCHS, norm_gain
 
     model_type = getattr(getattr(model, "config", None), "model_type", None)
+    applied = _applied_rms_gain(norm, weight)
+    if applied is not None:
+        # The norm's own forward says whether it applies the weight or one plus it: Qwen3.5's final norm stores an
+        # offset as Gemma's does, and a family list would have to name every such family (PR #420 review round 1).
+        offset = 1.0 + weight.to(torch.float32)
+        if torch.allclose(applied, offset, rtol=1e-3, atol=1e-3):
+            return offset, (f"one plus the key weight on the final norm the model put ({type(norm).__name__}), "
+                            "the gain its forward applies, read off the forward")
+        if torch.allclose(applied, weight.to(torch.float32), rtol=1e-3, atol=1e-3):
+            return weight, (f"the key weight on the final norm the model put ({type(norm).__name__}), the gain "
+                            "its forward applies, read off the forward")
+        return applied, (f"the gain the final norm the model put ({type(norm).__name__}) applies in its forward, "
+                         "which is neither its weight nor one plus it")
     if (model_type or "").lower() in UNIT_OFFSET_NORM_ARCHS:
         # Gemma's norm multiplies by `1 + weight`, so the gain is read as that sum, not as the stored offset
         # (issue #243).
