@@ -2099,10 +2099,12 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # The direction the winning trial acquired, not the one the call started from: a run that searched the
         # acquisition has to save the intervention the gates were measured on (issue #140, review round 1).
         edit_stats = apply_final_edit(
-            model, result.get("direction_acquired") or edit_direction,
+            model, (result["direction_acquired"] if result.get("direction_acquired") is not None
+                    else edit_direction),
             result["alpha_attn"], result["alpha_mlp"], kernel,
             find_edit_modules(model, args.moe_experts), norm_mode=args.norm_mode,
-            excluded=search.excluded["excluded"], rows_by_layer=search.rows_by_layer,
+            excluded=search.excluded["excluded"],
+            rows_by_layer=result.get("rows_by_layer_of_winner") or search.rows_by_layer,
         )
 
     # The router arm is read apart from the projection. The edit path writes no row on the module the name puts on
