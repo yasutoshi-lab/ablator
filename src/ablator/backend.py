@@ -323,14 +323,30 @@ def split_plan(snapshot: dict[str, Any], model_bytes: int, ram_reserve_bytes: in
     no card can hold is put in RAM, and the RAM a candidate asks for is capped by what the kernel could give. A
     candidate decided on a number the environment could not give is not the same measurement as one the run read.
     """
-    cards = snapshot["gpus"]
+    host_cards = snapshot["gpus"]
+    # A card with no room after the headroom, or with less free than the engine's own margin, holds no share and
+    # would put the engine's memory fraction at zero, so it is left out of the split (issue #397).
+    left_out = [{"index": c["index"],
+                 "reason": ("no capacity after the activation headroom" if card_capacity(c) <= 0 else
+                            "too little free memory above the engine's own margin: its fraction of the card rounds "
+                            "down to zero")}
+                for c in host_cards if card_capacity(c) <= 0 or card_fraction(c) <= 0]
+    cards = [c for c in host_cards if c["index"] not in {e["index"] for e in left_out}]
     caps = [card_capacity(c) for c in cards]
     tp = 1
     for n in range(len(cards), 1, -1):
         if all(cap >= model_bytes / n for cap in caps[:n]):
             tp = n
             break
-    pp = len(cards) if tp == 1 and len(cards) > 1 and sum(caps) > 0 else 1
+    # A model one card holds is not split over cards that have to pipeline it: the card with the most room takes
+    # it alone (issue #397).
+    alone = (max(range(len(cards)), key=lambda i: caps[i])
+             if tp == 1 and cards and max(caps) >= model_bytes else None)
+    pp = len(cards) if tp == 1 and alone is None and len(cards) > 1 else 1
+    if alone is not None:
+        cards, caps = [cards[alone]], [caps[alone]]
+    elif tp > 1:
+        cards, caps = cards[:tp], caps[:tp]
     capacity = sum(caps)
     ram_cap = max(snapshot.get("ram_available_bytes", 0) - ram_reserve_bytes, 0)
     # vLLM reads `cpu_offload_gb` per card: each worker puts up to that much of its own share in RAM, and the
@@ -348,8 +364,12 @@ def split_plan(snapshot: dict[str, Any], model_bytes: int, ram_reserve_bytes: in
     per_card = int(per_card_gb * GIB)
     ram_taken = world * min(per_card, math.ceil(share))
     return {"tensor_parallel_size": tp, "pipeline_parallel_size": pp,
-            "cards_used": [c["index"] for c in cards if card_capacity(c) > 0],
-            "cards_that_cannot_hold_the_equal_share": [c["index"] for c in cards if card_capacity(c) < model_bytes / tp],
+            # The cards the engine is given, in the order it is given them; the child's mapping is narrowed to
+            # them, so a card the split left out is not one of the devices the engine counts (issue #397).
+            "cards_used": [c["index"] for c in cards],
+            "cards_left_out": left_out,
+            "cards_that_cannot_hold_the_equal_share": [c["index"] for c in host_cards
+                                                       if card_capacity(c) < model_bytes / tp],
             "capacity_bytes": int(capacity),
             "offload_per_card_bytes": int(per_card), "offload_per_card_gb": per_card_gb, "offload_cards": world,
             "offload_bytes": int(ram_taken),
@@ -400,6 +420,14 @@ UTILIZATION_CAP = 0.95
 UTILIZATION_MARGIN = 1 * GIB
 
 
+def card_fraction(card: dict) -> float:
+    """The memory fraction one card can give the engine, read the way `utilization_for` reads it: `(free - margin)
+    / total`, capped and rounded down to hundredths (issue #252, issue #397)."""
+    total = int(card["total_bytes"])
+    left = max(int(card["free_bytes"]) - UTILIZATION_MARGIN, 0)
+    return math.floor(min(UTILIZATION_CAP, left / total if total > 0 else 0.0) * 100) / 100
+
+
 def utilization_for(snapshot: dict[str, Any], plan: dict[str, Any]) -> tuple[float, dict[str, Any]]:
     """The `gpu_memory_utilization` the cards can give, and the reading it was decided on (issue #252).
 
@@ -410,7 +438,11 @@ def utilization_for(snapshot: dict[str, Any], plan: dict[str, Any]) -> tuple[flo
     model's size is not a fraction of the card, and on a card another process holds it asked for more than was
     free, so every candidate failed alike.
     """
-    used = snapshot["gpus"][: max(plan["tensor_parallel_size"] * plan["pipeline_parallel_size"], 1)]
+    # The cards the plan gives the engine, read by index; a plan that names none is read on the leading cards, as
+    # it was before the plan named its cards (issue #397).
+    named = plan.get("cards_used")
+    used = ([c for c in snapshot["gpus"] if c["index"] in named] if isinstance(named, list) else
+            snapshot["gpus"][: max(plan["tensor_parallel_size"] * plan["pipeline_parallel_size"], 1)])
     per_card = []
     for card in used:
         total = int(card["total_bytes"])
@@ -439,6 +471,9 @@ def vllm_candidates(snapshot: dict[str, Any], model_bytes: int | None, budget: i
         return []
     plan = split_plan(snapshot, model_bytes)
     utilization, utilization_read = utilization_for(snapshot, plan)
+    if not plan["cards_used"] or utilization <= 0:
+        # A fraction of zero is not a setting the engine can start on, so no candidate is built (issue #397).
+        return []
     out = []
     for step in steps:
         wanted = budget + prompt_room
@@ -859,6 +894,16 @@ def child_mapping(logical_card: int | None, settings: dict[str, Any]) -> tuple[i
     engine did not run on alone.
     """
     spanned = cards_spanned(settings)
+    named = settings.get("cards_used")
+    if (logical_card is None and isinstance(named, list) and named and len(named) == spanned
+            and named != list(range(len(named)))):
+        # The plan names the cards it gives the engine, which need not be the leading ones once a card with no room
+        # is left out, so the child sees those cards and no other. Leading cards are what the engine takes from the
+        # inherited mapping anyway, so that mapping is kept (issue #397).
+        physical = [physical_card(index) for index in named]
+        if all(card is not None for card in physical):
+            return (",".join(str(card) for card in physical) if len(physical) > 1 else physical[0],
+                    f"narrowed to the {len(physical)} card(s) the plan gives the engine")
     if spanned > 1:
         return None, (f"not narrowed: the candidate spans {spanned} cards, so the child keeps the mapping the run "
                       f"inherited")
@@ -867,6 +912,20 @@ def child_mapping(logical_card: int | None, settings: dict[str, Any]) -> tuple[i
         return None, ("not narrowed: the run named no card" if logical_card is None else
                       "not narrowed: the inherited mapping does not hold the card the run named")
     return card, "narrowed to the one card the run named"
+
+
+def trial_view(card, logical_card: int | None, settings: dict[str, Any]) -> int:
+    """The device index the parent reads a trial's memory on: the one the child's device 0 is (issue #173, #397).
+
+    A child narrowed to the card the run named reads that card; one narrowed to the cards the plan named reads the
+    first of them; a child that keeps the inherited mapping reads device 0 of it, as the parent does.
+    """
+    if card is None:
+        return 0
+    if logical_card is not None:
+        return logical_card
+    named = settings.get("cards_used")
+    return int(named[0]) if isinstance(named, list) and named else 0
 
 
 def plan_snapshot(snapshot: dict[str, Any], logical_card: int | None) -> dict[str, Any]:
@@ -926,7 +985,7 @@ def run_trial_child(model: str, settings: dict[str, Any], prompts: list[str], bu
     # A child whose mapping was not narrowed reads its memory on device 0 of the mapping it inherited, so the parent
     # reads the same index; reading the named card there would subtract readings of two different cards (issue
     # #173, PR #239 review round 1). A candidate that spans cards is read on that one device, and the record says so.
-    view = logical_card if card is not None and logical_card is not None else 0
+    view = trial_view(card, logical_card, settings)
     record = {"settings": dict(settings), "command": cmd, "device_index_named": logical_card,
               "mapping_resolved_for_the_child": card, "child_mapping": mapping_note,
               "device_read_by_the_parent": view, "free_before_child_bytes": card_free(view)}
@@ -1266,6 +1325,11 @@ def derive_settings(requested: str, model: str, budget: int,
     chosen = candidates[0] if candidates else None
     backend_name = "vllm" if chosen and requested in ("vllm", "auto") and vllm_available() else "hf"
     no_card = logical_card is not None and not planned["gpus"] and snap.get("gpus")
+    # Cards the snapshot holds but the split could give no share or no memory fraction to (issue #397).
+    no_room_on_cards = (not candidates and not no_room and budget is not None and size is not None
+                        and bool(planned.get("gpus"))
+                        and (not (plan := split_plan(planned, size))["cards_used"]
+                             or utilization_for(planned, plan)[0] <= 0))
     return {"requested": requested, "backend": backend_name, "chosen": chosen,
             "cards_planned_on": planned.get("cards_planned_on"), "native_context": native_context,
             "read_from": "the environment numbers, not a measured rate",
@@ -1281,6 +1345,8 @@ def derive_settings(requested: str, model: str, budget: int,
              if no_room else
              f"the card the run named ({logical_card}) is not in the snapshot, so no candidate could be planned on "
              "it" if no_card else
+             "no card has free memory above the engine's margin, so a vLLM candidate would start with a memory "
+             "fraction of zero (issue #397)" if no_room_on_cards else
              f"no candidate could be built from a model size named {size_from}")}
 
 
