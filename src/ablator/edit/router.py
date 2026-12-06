@@ -271,11 +271,13 @@ def router_hook(model, arms: dict[int, dict], modules: dict[int, Any] | None = N
     the logit, not the weight the model applies on its selection (issue #133, #192, #134).
     """
     handles, not_read = [], []
-    for layer, arm in arms.items():
+    for key, arm in arms.items():
         # The hook reads the rows the arm wrote. When the caller has the tensor the arm held it uses that; a hook
         # that reads the record rebuilds the rows it named, which are the rows the arm wrote, so the rows the arm
         # left alone are read as the module put them (issue #134, review round 4).
-        rows = (rows_by_layer or {}).get(layer)
+        # The record and the hook state are keyed by the module the arm wrote on, because a layer can hold more
+        # than one module the name puts on the router side (issue #134, review round 18).
+        rows = (rows_by_layer or {}).get(key)
         if rows is None:
             rows = arm.get("hook_rows")
         if rows is None:
@@ -317,13 +319,14 @@ def router_hook(model, arms: dict[int, dict], modules: dict[int, Any] | None = N
                 return logits.reshape(output.shape)
             return output
 
-        module = (modules or {}).get(layer)
+        module = (modules or {}).get(key)
         if module is None:
             layers = getattr(model, "layers", None) or getattr(getattr(model, "language_model", None), "layers", None)
             if layers is None:
-                raise ValueError(f"layer {layer} names no router module and the model puts no layer container the "
-                                 "hook can read, so the hook has nothing to attach to (issue #134)")
-            module = getattr(layers[int(layer)], "router", None) or getattr(layers[int(layer)], "gate", None)
+                raise ValueError(f"the record names `{key}`, and the model puts no layer container the hook can "
+                                 "read, so the hook has nothing to attach to (issue #134)")
+            module = getattr(layers[int(arm.get("layer", 0))], "router", None) or \
+                getattr(layers[int(arm.get("layer", 0))], "gate", None)
         if module is None:
             raise ValueError(f"the record names `{key}`, but the model has no module the hook can attach to "
                              "(issue #134)")
