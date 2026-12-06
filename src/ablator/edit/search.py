@@ -1353,7 +1353,7 @@ class StrengthSearch:
                 "alpha_attn": None, "alpha_mlp": None, "kernel": None, "shape_trials": shape_trials,
                 "chosen": None, "edit_applied": False,
                 "choice_read_on": "nothing: no shape trial's rule reached a point",
-                "trace": [], "non_monotonic": any(t["non_monotonic"] for t in shape_trials),
+                "trace": [], "non_monotonic": any(t.get("non_monotonic", False) for t in shape_trials),
                 "monotonicity_checked": all(t.get("monotonicity_checked", False) for t in shape_trials),
                 "monotonicity_by_stage": {f"trial {t['trial_number']}": t.get("monotonicity_by_stage", {})
                                           for t in shape_trials},
