@@ -49,7 +49,14 @@ def test_the_shapes_read_their_parameters_differently():
 
     for kernel in KERNELS:
         floor = kernel_weights(10, {"position": 0.6, "half_width": 0.4, "min_weight": 0.2}, kernel=kernel)
-        assert floor.min() >= 0.2, f"{kernel} fell below the floor the config put"
+        centre, window = 0.6 * 9, 0.4 / 2.0 * 10
+        inside = [i for i in range(10) if abs(i - centre) <= window]
+        assert all(floor[i] >= 0.2 - 1e-12 for i in inside), f"{kernel} fell below the floor inside its window"
+        if kernel == "gaussian":
+            # A gaussian carries the floor outside the window as well, so its reading is not a window.
+            assert all(floor[i] >= 0.2 for i in range(10))
+        else:
+            assert all(floor[i] == 0.0 for i in range(10) if i not in inside)
         assert "floor" in shape_reading(kernel, {"half_width": 0.4})["min_weight_named_by"]
 
     try:
