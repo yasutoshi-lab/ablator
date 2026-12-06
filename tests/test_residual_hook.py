@@ -233,5 +233,5 @@ def test_the_run_refuses_a_residual_reading_that_fired_nowhere(monkeypatch):
     records2: list[dict] = []
     sufficiency._generate_side(model, None, ["p"], dense_arm, "addition", None, 1, 1, residual_hook=True,
                                hook_records=records2)
-    assert "scale, not a direction" in records2[-1]["record"]["dense_control"]
+    assert "is a scale, so no component on a direction was read on the residual" in records2[-1]["record"]["dense_control"]
     assert records2[-1]["record"]["not_read"]
