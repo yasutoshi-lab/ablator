@@ -597,10 +597,13 @@ def test_the_capability_path_hands_the_harness_only_settings_its_backend_reads(m
     auto = backend.derive_settings("auto", "model", 256, snapshot=s, size=8 * GIB)
     args, backend_name = backend.harness_args(auto, "model")
     assert backend_name == "vllm"
-    assert "max_num_seqs" in args and "dtype=bfloat16" in args
+    # No trial measured a concurrency on this path, so the harness is handed none and vLLM sizes its own
+    # (issue #399).
+    assert "max_num_seqs" not in args and "max_num_batched_tokens" not in args and "dtype=bfloat16" in args
     record = backend.backend_record(auto)
     # The record names the concurrency the harness was handed, not only the fact that a backend was named.
-    assert record["model_loading"]["max_num_seqs"] == auto["chosen"]["max_num_seqs"]
+    assert record["model_loading"]["max_num_seqs"] is None
+    assert "vLLM's own default" in auto["chosen"]["concurrency_named_by"]
 
     monkeypatch.setattr(backend, "vllm_available", lambda: False)
     fell_back = backend.derive_settings("vllm", "model", 256, snapshot=s, size=8 * GIB)
