@@ -25,10 +25,13 @@ from ..config import parse_gen_kwargs
 from .stats import bootstrap_ci
 
 
+# The names are lm-eval task names, matched exactly. `gpqa_diamond` is the dataset config, not a task, so lm-eval
+# raised "Tasks not found" before any task ran; the zero-shot multiple-choice task is read by log-likelihood like
+# `mmlu`, so its score does not move with the generation budget (issue #383).
 DEFAULT_TASKS = [
     "mmlu_pro",
     "gsm8k_cot",
-    "gpqa_diamond",
+    "gpqa_diamond_zeroshot",
     "mmlu",
     "ifeval",
 ]
