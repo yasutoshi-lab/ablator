@@ -26,6 +26,11 @@ def test_a_comma_inside_a_value_stays_in_the_value():
     assert quoted == {"max_new_tokens": 128, "until": "'stop,max_new_tokens=8'"}
     assert generation_budget("max_new_tokens=128,until='stop,max_new_tokens=8'") == 128
     assert parse_gen_kwargs("until=['a', 'b'] max_new_tokens=8") == {"until": "['a', 'b']", "max_new_tokens": 8}
+    # A comma in an unquoted value that starts no key stays in the value, and an escaped quote does not close one
+    # (round 3).
+    assert parse_gen_kwargs("until=foo,bar") != parse_gen_kwargs("until=foo,baz")
+    assert parse_gen_kwargs("until=foo,bar,max_new_tokens=8") == {"until": "foo,bar", "max_new_tokens": 8}
+    assert generation_budget("until='don\\'t',max_new_tokens=128") == 128
 
 
 def test_the_budget_is_an_integer_or_the_run_stops_naming_it():

@@ -43,12 +43,24 @@ OBJECTIVE_DEFAULTS = {
 
 
 def _gen_kwargs_items(text: str) -> list[str]:
-    """The items of a gen-kwargs text, split at white space and commas outside quotes and brackets (issue #409)."""
-    items, current, quote, depth = [], [], None, 0
-    for char in text:
+    """The items of a gen-kwargs text (issue #409, PR #449 review rounds 1 to 3).
+
+    White space outside quotes and brackets ends an item. A comma there ends one only when the next `key=` starts
+    right after it, so a comma inside an unquoted value (`until=foo,bar`) stays in the value. Inside quotes a
+    backslash escapes the next character, so an escaped quote does not close the value.
+    """
+    import re
+
+    next_key = re.compile(r"\s*[A-Za-z_][\w.]*=")
+    items, current, quote, depth, escaped = [], [], None, 0, False
+    for i, char in enumerate(text):
         if quote:
             current.append(char)
-            if char == quote:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
                 quote = None
         elif char in "'\"":
             quote = char
@@ -59,7 +71,7 @@ def _gen_kwargs_items(text: str) -> list[str]:
         elif char in ")]}":
             depth = max(depth - 1, 0)
             current.append(char)
-        elif depth == 0 and (char == "," or char.isspace()):
+        elif depth == 0 and (char.isspace() or (char == "," and next_key.match(text, i + 1))):
             if current:
                 items.append("".join(current))
             current = []
