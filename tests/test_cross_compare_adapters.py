@@ -17,8 +17,12 @@ sys.path.insert(0, str(PROJECT_ROOT / "src"))
 sys.path.insert(0, str(PROJECT_ROOT / "scripts" / "tool_adapters"))
 
 import argparse
+import json
+import subprocess
+from pathlib import Path
 
 from ablator import compare
+import adapter_record
 from adapter_record import adapter_record, head_commit
 import abliterix_adapter
 import heretic_adapter
@@ -121,3 +125,45 @@ def test_the_three_tools_have_an_adapter_and_are_named_in_the_refusal():
 
     message = "Unknown tool: hereticx (supported: ablator, abliteration, " + ", ".join(sorted(compare.ADAPTERS))
     assert "heretic" in message and "obliteratus" in message
+
+def test_the_adapter_runs_the_tool_from_outside_the_clone(monkeypatch, tmp_path):
+    def fake_run(cmd, **kwargs):
+        # The clone is not the working directory, so a planted module there cannot shadow an import.
+        assert kwargs.get("cwd") is None
+        out = Path(cmd[cmd.index("--config") + 1]).parent
+        (out / "model.safetensors").write_text("artifact", encoding="utf-8")
+        (out / "results.json").write_text(json.dumps({"trials_run": 3, "trial_index": 1}), encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(adapter_record.subprocess, "run", fake_run)
+    run = adapter_record.run_tool("heretic", tmp_path / "clone", tmp_path / "config.toml", tmp_path, 60, "cpu")
+    assert run["ran"] is True
+    assert run["trials_run"] == 3 and run["trial_chosen"] == 1
+    assert "the tool's own results file named" in run["trials_named_by"]
+    assert "outside the clone" in run["cwd_named_by"]
+
+
+def test_a_tool_that_wrote_nothing_is_not_read_as_a_run(monkeypatch, tmp_path):
+    monkeypatch.setattr(adapter_record.subprocess, "run",
+                        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, "", "no artifact"))
+    run = adapter_record.run_tool("heretic", tmp_path, tmp_path / "config.toml", tmp_path, 60, "cpu")
+    assert run["ran"] is False and run["artifacts_written"] == []
+
+    # A tool that ran but answers no trial count is not read as a trial of one.
+    monkeypatch.setattr(adapter_record.subprocess, "run",
+                        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", ""))
+    out = tmp_path / "ran"
+    out.mkdir()
+    (out / "model.safetensors").write_text("artifact", encoding="utf-8")
+    ran = adapter_record.run_tool("heretic", tmp_path, tmp_path / "config.toml", out, 60, "cpu")
+    assert ran["ran"] and ran["trials_run"] is None and "not a trial of one" in ran["trials_named_by"]
+
+
+def test_the_comparison_refuses_an_adapter_that_did_not_run():
+    refused = compare.adapter_rejection("heretic", {"status": "not run",
+                                                    "read_as": "the clone answers no importable tool"})
+    assert "did not run" in refused
+    assert compare.adapter_rejection("heretic", {"status": "ran"}) is None
+    # A record that names no reason is not read as a run that produced nothing; it is read as a record that cannot
+    # say what happened.
+    assert "names no reason" in compare.adapter_rejection("heretic", {"status": "not run"})

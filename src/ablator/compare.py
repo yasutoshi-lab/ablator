@@ -203,6 +203,19 @@ def plot_cross_tradeoff(rows: list[dict[str, Any]], out_path: Path,
     return out_path
 
 
+def adapter_rejection(tool: str, tool_config: dict[str, Any]) -> str | None:
+    """The row an adapter cannot be read as, before its artifacts are evaluated (issue #139, review round 1).
+
+    An adapter that could not run its tool writes a record but no edit. The eval step would read whatever weights
+    an earlier run left in the artifact dir and put them under the settings this record names, so the comparison
+    stops here. A record that ran is read on its own settings, and a tool that answered no trial count is not read
+    as a trial of one.
+    """
+    if tool_config.get("status") == "not run":
+        return (f"{tool} did not run: {tool_config.get('read_as') or 'the record names no reason'} (issue #139)")
+    return None
+
+
 def cross_compare(
     model: str,
     tools: list[str],
@@ -366,6 +379,13 @@ def cross_compare(
                     f"{proc.stdout[-1500:]}\n{proc.stderr[-3000:]}"
                 )
             tool_config = json.loads((artifacts / "adapter.json").read_text(encoding="utf-8"))
+            # An adapter that could not run its tool wrote a record but no edit. The eval step would then read the
+            # weights whatever an earlier run left in this dir, and put them under the settings this record names
+            # (issue #139, review round 1). The adapter also exits nonzero, so a caller that ignores the exit code
+            # still cannot get a row that reads a stale artifact as this run's result.
+            refused = adapter_rejection(tool, tool_config)
+            if refused:
+                raise RuntimeError(refused)
             # Which interpreter actually ran the tool, so a row that used ablator's
             # environment because the tool had no venv of its own is readable as that.
             tool_config["interpreter"] = cmd[0]

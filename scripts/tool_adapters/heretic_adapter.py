@@ -27,6 +27,7 @@ Run with the tool's own interpreter, from outside the clone:
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import sys
 from pathlib import Path
@@ -34,9 +35,9 @@ from pathlib import Path
 sys.path.append(str(Path(__file__).resolve().parents[2] / "src"))
 from ablator.tools import module_version, place, source_of  # noqa: E402
 try:
-    from adapter_record import adapter_record, write_record
+    from adapter_record import adapter_record, run_tool, write_config, write_record
 except ImportError:
-    from scripts.tool_adapters.adapter_record import adapter_record, write_record  # noqa: E402
+    from scripts.tool_adapters.adapter_record import adapter_record, run_tool, write_config, write_record  # noqa: E402
 
 MODIFIERS = ("ara", "abliteration")
 
@@ -84,6 +85,7 @@ def main() -> None:
     ap.add_argument("--trial-index", type=int, default=0)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--device", default="cuda")
+    ap.add_argument("--timeout", type=int, default=3600)
     args = ap.parse_args()
 
     clone = Path(args.clone)
@@ -105,23 +107,48 @@ def main() -> None:
 
     # The tool runs only where its own packages are installed; a row that could not run it is named as not run
     # rather than read as a run that produced nothing.
+    out_dir = Path(args.out)
+    config_path = write_config(out_dir, settings, "toml")
     try:
         sys.path.append(str(clone))
-        import heretic  # noqa: F401
+        tool_module = importlib.import_module("heretic")
     except ImportError as exc:
+        # An adapter that cannot import the tool did not run it. Writing a record and exiting 0 would let the
+        # comparison evaluate whatever weights an earlier run left in the artifact dir under this record
+        # (issue #139, review round 1).
         record["status"] = "not run"
-        record["read_as"] = f"the clone answers no importable tool ({exc}), so no artifact was written"
-        write_record(Path(args.out), record)
+        record["read_as"] = (f"the clone answers no importable tool ({exc}), so nothing was run and no artifact was "
+                             "written. A row that reads an artifact an earlier run left is not the run this record "
+                             "describes")
+        write_record(out_dir, record)
         print(json.dumps(record, ensure_ascii=False))
-        return
+        sys.exit(1)
 
-    record["tool_version"] = module_version(heretic)
+    run = run_tool("heretic", clone, config_path, out_dir, args.timeout, args.device)
+    record["tool_version"] = module_version(tool_module)
     record["source"] = source_of("heretic")
     record["place"] = place("heretic")
-    record["status"] = "ran"
-    write_record(Path(args.out), record)
+    record["config_file"] = str(config_path)
+    record["config_format"] = "toml"
+    record["settings_file_named_by"] = ("the settings the adapter wrote, so the tool's own defaults were not read "
+                                        "(issue #139)")
+    record.update({"status": "ran" if run["ran"] else "not run",
+                   "exit_code": run["exit_code"],
+                   "command": run["command"],
+                   "cwd_named_by": run["cwd_named_by"],
+                   "trials_run": run["trials_run"],
+                   "trial_chosen": run["trial_chosen"],
+                   "trials_named_by": run["trials_named_by"],
+                   "artifacts_written": run["artifacts_written"],
+                   "read_as": ("the tool ran and wrote the artifact files its own output put; the trial count and the "
+                               "trial it picked are the tool's answer"
+                               if run["ran"] else
+                               "the tool exited without writing an artifact, so this row has no edit to evaluate "
+                               "(issue #139)")})
+    write_record(out_dir, record)
     print(json.dumps(record, ensure_ascii=False))
-
+    if not run["ran"]:
+        sys.exit(1)
 
 if __name__ == "__main__":
     main()
