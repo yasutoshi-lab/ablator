@@ -124,6 +124,34 @@ def expected_artifact(manifest: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
+def edit_after_artifact(manifest: dict[str, Any]) -> dict[str, Any]:
+    """The last applied edit that ran after the save or export that wrote the artifact, or {} (issue #386).
+
+    An edit without `--save` replaces the record's `edit` block and leaves `artifacts/` as an earlier call wrote
+    it, so a reader that takes the directory as the run's edited model reads weights the record no longer
+    describes. The writer is the one `expected_artifact` reads; an edit that applied nothing (`not applied`)
+    changed no weight, so it does not make the artifact stale.
+    """
+    events = manifest.get("events") or []
+    writer = expected_artifact(manifest)
+    if not writer:
+        return {}
+    at = max(n for n, event in enumerate(events) if event is writer)
+    return next((event for event in reversed(events[at + 1:])
+                 if event.get("event") == "edit" and event.get("status", "ok") == "ok"), {})
+
+
+def stale_artifact_reason(manifest: dict[str, Any]) -> str | None:
+    """The sentence a reader prints for an artifact an edit ran after, or None (issue #386)."""
+    later = edit_after_artifact(manifest)
+    if not later:
+        return None
+    writer = expected_artifact(manifest)
+    return (f"artifacts/ was written by the {writer.get('event')} at {writer.get('time')}, and an edit ran after it "
+            f"at {later.get('time')} (arm {(later.get('details') or {}).get('arm')!r}) without saving, so the "
+            "directory is not the edit the record describes")
+
+
 def failed_write_after_record(manifest: dict[str, Any]) -> dict[str, Any]:
     """The failed save or export that came after the last successful one, or {} (issue #254).
 

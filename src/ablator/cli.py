@@ -40,6 +40,7 @@ from .artifacts import (
     check_message,
     expected_artifact,
     failed_write_after_record,
+    stale_artifact_reason,
     expected_hashes,
     expected_sizes,
     save_and_verify,
@@ -1905,8 +1906,17 @@ def cmd_edit(args: argparse.Namespace) -> int:
     # The event is the per-call record. `update()` writes the `edit` block at a fixed key, so
     # a second edit in the same run dir replaces the first one's block and its gate values
     # (issue #20). Everything needed to read the decision back is carried here.
+    # An edit that does not save leaves an earlier call's artifact in place, and the readers take that directory as
+    # the edited model, so the event says so (issue #386).
+    left_artifact = run_dir / "artifacts"
+    artifact_left = (("artifacts/ holds an earlier call's weights and this edit did not save, so eval, export, "
+                      "capability and heal would read that artifact, not this edit")
+                     if not args.save and left_artifact.is_dir() and any(left_artifact.iterdir()) else None)
+    if artifact_left:
+        print(f"WARNING: {artifact_left} (issue #386)", file=sys.stderr)
     manifest_mod.append_event(
         run_dir, manifest, "edit", arm=args.arm, seed=args.seed,
+        artifact_left_from_an_earlier_call=artifact_left,
         # The cap the call named on the rank search, apart from the rank the search chose: a reproduce run puts the
         # cap back as an input, so `--rank 1` replays as a search at rank 1 (issue #256, PR #323 review round 1).
         rank_cap_requested=args.rank,
@@ -2451,6 +2461,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
     artifacts = run_dir / "artifacts"
     producer = _artifact_producer(manifest.get("events", []))
     read_record = producer if artifacts.exists() else manifest.get("edit", {})
+    stale_read = stale_artifact_reason(manifest) if artifacts.exists() else None
+    if stale_read:
+        print(f"WARNING: {stale_read}; the edited side is read from the artifact as it stands (issue #386)",
+              file=sys.stderr)
     # The base this call reads is pinned before the load, so the record names the commit the weights came from
     # rather than one the reference moved to while the model was being read (issue #70, PR #95 review round 20).
     loaded, load_revision = pinned_commit(read_record, manifest.get("provenance", {}), args.model, args.revision)
@@ -2770,6 +2784,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
             "measured_by": {
                 "arm": args.arm,
                 "weights_source": weights_source,
+                # An artifact an edit ran after measures the weights it holds, not the latest edit (issue #386).
+                "artifact_older_than_the_latest_edit": stale_read,
                 "events_before": len(manifest.get("events", [])),
                 # A failed write is not evidence of the artifact's producer: it can have left a partial directory,
                 # or the directory can still carry an older write's weights (issue #70, PR #95 review round 14).
@@ -3163,6 +3179,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # The source the edited side was read from, so a rate is not attributed to an artifact this call did not
         # load (issue #70, review round 11).
         weights_source=weights_source,
+        # An artifact an edit ran after is read as the weights it holds, and the record says it is not the latest
+        # edit, so the rate is not attributed to the block that edit wrote (issue #386).
+        artifact_older_than_the_latest_edit=stale_read,
         # What the adapter path read, when this call read one: the modules the pair resolved, the ones its keys
         # could not, and the base the pair was applied to (issue #149).
         adapter=adapter_read,
@@ -3804,6 +3823,14 @@ def cmd_export(args: argparse.Namespace) -> int:
             print(f"the last {failed.get('event')} into the artifacts failed (status {failed.get('status')}), so "
                   f"{out} is not the artifact the record names; remove it and export again (issue #254)")
             return 1
+        # An edit that ran after the artifact was written is the edit the record describes, so the export would
+        # write an earlier edit's weights under it (issue #386).
+        stale = stale_artifact_reason(manifest)
+        if stale:
+            manifest_mod.append_event(run_dir, manifest, "export", status="refused", path=str(out),
+                                      arm=manifest.get("edit", {}).get("arm") or args.arm, reason=stale)
+            print(f"REFUSED: {stale}; remove it or run `ablator edit --save` (issue #386)")
+            return 1
         msg = check_message(out, expected_sizes(manifest), expected_hashes(manifest))
         if msg:
             print(msg + " (issue #26)")
@@ -4152,6 +4179,13 @@ def cmd_heal(args: argparse.Namespace) -> int:
         # selected device fail before training even starts. The artifact is read under the cap this load
         # can be read under, not without one (issue #83).
         artifacts = run_dir / "artifacts"
+        # Training on an artifact an edit ran after repairs weights the record no longer describes (issue #386).
+        stale = stale_artifact_reason(manifest)
+        if stale:
+            print(f"heal: {stale}; remove it or run `ablator edit --save` (issue #386)", file=sys.stderr)
+            manifest_mod.append_event(run_dir, manifest, "heal", status="refused", trigger=t, pairs=len(pairs),
+                                      error=stale, mixing=mixing, policy=policy, trained=False)
+            return 1
         # The cap is named at the moment of the load, and the parts are named with it, so a record that trained
         # nothing names no cap (issue #83, issue #154).
         heal_cap, heal_parts = max_memory_parts()
@@ -4287,6 +4321,13 @@ def cmd_capability(args: argparse.Namespace) -> int:
     # not known to come from that record, so no commit is read from it and the base is left as the call named it
     # (PR #347 review round 2).
     own_artifacts = Path(edited_path).resolve() == (run_dir / "artifacts").resolve()
+    # The run's own artifact is scored as the edit the record describes, so one an edit ran after is not scored
+    # under it (issue #386).
+    stale = stale_artifact_reason(manifest) if own_artifacts else None
+    if stale:
+        print(f"{stale}; remove it, run `ablator edit --save`, or name the weights with --edited-path "
+              "(issue #386)", file=sys.stderr)
+        return 1
     producer = _artifact_producer(manifest.get("events", [])) if own_artifacts else {}
     # An export streamed shard by shard names the directory it read, not a model and a commit, so the record does
     # not say which commit the artifact was made from and the run's provenance is not read in its place (PR #347
