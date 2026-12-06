@@ -144,6 +144,14 @@ def pinned_commit(record: dict, provenance: dict, model: str, revision: str | No
     and is loaded as it was given.
     """
     recorded = record.get("resolved_revision") if record.get("model") else provenance.get("revision")
+    base = record.get("model") if record.get("model") else provenance.get("source")
+    if revision is None and recorded not in (None, "local") and base == model:
+        # A call that names no revision reads the commit the record was made from, not the commit the branch head
+        # resolves to now: a branch that moved between two steps would otherwise put the direction, the edit and the
+        # provenance on different commits with nothing to say so (issue #413, the rule capability reads by, PR #347
+        # review round 1).
+        return {"model": model, "requested_revision": None, "resolved_revision": recorded,
+                "read_from": "the commit the record names, since the call named no revision"}, recorded
     commit = revision if recorded and revision == recorded else resolved_commit(model, revision)
     return {"model": model, "requested_revision": revision, "resolved_revision": commit}, (
         commit if commit not in (None, "local") else revision)
