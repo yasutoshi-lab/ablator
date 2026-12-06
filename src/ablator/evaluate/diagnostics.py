@@ -141,8 +141,20 @@ def efficacy(model, direction: torch.Tensor, states: list[torch.Tensor],
 
 
 def final_gain(model) -> tuple[torch.Tensor | None, str]:
-    """The final RMSNorm's diagonal gain, and what the model named (issue #201)."""
+    """The final RMSNorm's diagonal gain, and what the model named (issue #201).
+
+    A causal LM holds its final norm on the decoder (`model.model.norm`), not on itself, so the decoder is read
+    when the model puts no `norm` of its own; reading only the top level read no gain on every real run
+    (issue #382).
+    """
     norm = getattr(model, "norm", None)
+    if norm is None:
+        decoder = model.get_decoder() if callable(getattr(model, "get_decoder", None)) else None
+        for holder in (decoder, getattr(model, "model", None), getattr(getattr(model, "model", None),
+                                                                        "language_model", None)):
+            norm = getattr(holder, "norm", None) if holder is not None else None
+            if norm is not None:
+                break
     weight = getattr(norm, "weight", None) if norm is not None else None
     if weight is None:
         return None, "the model put no final norm gain, so the footprint is read without a gain (issue #201)"

@@ -68,28 +68,51 @@ def collect_hidden_states(
     batch_size: int = 8,
     device: str | None = None,
     progress: Callable[[int, int], None] | None = None,
+    last_row_before_norm: bool = False,
 ) -> torch.Tensor:
     """Collect per-layer residual vectors at the final token position.
 
     Returns a tensor of shape (num_layers + 1, num_prompts, hidden_size):
-    index l is the residual stream entering layer l (hidden_states[l][..., -1, :]).
+    index l < L is the residual stream entering layer l (hidden_states[l][..., -1, :]). Index L is what
+    transformers puts last in `hidden_states`: the state after the final norm, not a residual (issue #249,
+    issue #382). `last_row_before_norm` puts the last decoder layer's own output there instead, the residual the
+    final norm reads, taken by a hook on that layer.
     """
     device = device or real_device(model)
     prompts = prompt_set.prompts
     all_states: list[torch.Tensor] = []
+    captured: list[torch.Tensor] = []
+    handle = None
+    if last_row_before_norm:
+        from ..edit.weights import _decoder_layer_list
 
-    for start in range(0, len(prompts), batch_size):
-        batch = prompts[start : start + batch_size]
-        inputs = _build_inputs(tokenizer, batch, device)
-        outputs = model(**inputs, output_hidden_states=True)
-        # hidden_states: tuple of (L+1) tensors [batch, seq, hidden]
-        last_token = [
-            h[:, -1, :].to(torch.float32).cpu() for h in outputs.hidden_states
-        ]
-        # (L+1, batch, hidden)
-        all_states.append(torch.stack(last_token))
-        if progress is not None:
-            progress(min(start + batch_size, len(prompts)), len(prompts))
+        def keep(module, args, output):
+            captured.append((output[0] if isinstance(output, (tuple, list)) else output)[:, -1, :])
+
+        handle = _decoder_layer_list(model)[-1].register_forward_hook(keep)
+
+    try:
+        for start in range(0, len(prompts), batch_size):
+            batch = prompts[start : start + batch_size]
+            inputs = _build_inputs(tokenizer, batch, device)
+            captured.clear()
+            outputs = model(**inputs, output_hidden_states=True)
+            # hidden_states: tuple of (L+1) tensors [batch, seq, hidden]
+            last_token = [
+                h[:, -1, :].to(torch.float32).cpu() for h in outputs.hidden_states
+            ]
+            if last_row_before_norm:
+                if len(captured) != 1:
+                    raise ValueError(f"the last decoder layer ran {len(captured)} times in one forward, so its "
+                                     "output cannot be read as the residual the final norm reads (issue #382)")
+                last_token[-1] = captured[0].to(torch.float32).cpu()
+            # (L+1, batch, hidden)
+            all_states.append(torch.stack(last_token))
+            if progress is not None:
+                progress(min(start + batch_size, len(prompts)), len(prompts))
+    finally:
+        if handle is not None:
+            handle.remove()
 
     if not all_states:
         # An empty prompt set reads no residual. It is answered as a stack with no prompts in it, the shape a
