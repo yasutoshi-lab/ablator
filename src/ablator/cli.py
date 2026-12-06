@@ -777,8 +777,9 @@ def cmd_routing(args: argparse.Namespace) -> int:
                 counted_layers=list(logs[side_effect].table().get("per_layer") or {}),
                 reached_elsewhere=transplanted_layers,
                 # The transplant's record names the layers it wrote on, but an expert parameter shared across layers
-                # carries the write further, so its reach is not known from the record (PR #444 review round 7).
-                weights_written_elsewhere=bool(transplanted_layers))
+                # carries the write further, so its reach is not known from the record (PR #444 review round 7). A
+                # write whose module path names no layer counts too: it is still a write (PR #444 review round 9).
+                weights_written_elsewhere=transplant_wrote)
                 if arm_record is not None and arm_path == "hook" else {})
             side_effect_record = {"side": side_effect, "arm": arm_record, "transplant_arm": transplant_record,
                                   "arms_named": [name for name, ran in (("router", arm_mode != "none"),
