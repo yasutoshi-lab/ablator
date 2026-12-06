@@ -112,11 +112,15 @@ def resolve_rule(named: dict[str, Any] | None, measures: list[dict[str, Any]], *
             chosen = next((m for m in measures if m.get("direction") != "none"), None)
             if chosen is None:
                 return dict(measures[0], then=[], named_by_the_config=False, read_as_the_default=False,
-                            read_as_the_first_measure_named=False, measures_passed_over_as_none=passed_over,
+                            read_as_the_first_measure_named=False, read_as_the_first_measure_not_none=False,
+                            measures_passed_over_as_none=passed_over,
                             read_as="every measure the config named is `none`, so the rule chooses nothing")
-            return dict(chosen, then=[DEFAULT_TIE], named_by_the_config=False,
-                        read_as_the_default=False, read_as_the_first_measure_named=True,
-                        measures_passed_over_as_none=passed_over)
+            # A measure the config set to `none` does not enter the choice, so the KL tie is left off when the
+            # config disabled KL (PR #443 review round 1).
+            then = [] if DEFAULT_TIE["name"] in passed_over else [DEFAULT_TIE]
+            return dict(chosen, then=then, named_by_the_config=False, read_as_the_default=False,
+                        read_as_the_first_measure_named=chosen is measures[0],
+                        read_as_the_first_measure_not_none=True, measures_passed_over_as_none=passed_over)
         rule = DEFAULT_RULE_WITH_ENERGY_BUDGET if energy_budget is not None else DEFAULT_RULE
         return dict(rule, named_by_the_config=False, read_as_the_default=True)
     name = str(named.get("name") or "")

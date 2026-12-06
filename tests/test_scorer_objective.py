@@ -572,9 +572,25 @@ def test_a_none_measure_named_first_does_not_become_the_rule():
                              measures_read_as_the_default=o["read_as_the_default"])
     assert (r["name"], r["direction"]) == ("keyword_refusal", "min")
     assert r["measures_passed_over_as_none"] == ["response_length"]
+    # The rule reads the second measure named, and the record says so (PR #443 review round 1).
+    assert r["read_as_the_first_measure_named"] is False and r["read_as_the_first_measure_not_none"] is True
     trials = [{"trial_id": 0, "refusal_rate": 0.5, "kl": 0.01, "mean_response_length": 10},
               {"trial_id": 1, "refusal_rate": 0.1, "kl": 0.02, "mean_response_length": 12}]
     assert scorers.choose(trials, r, lambda t: True)[0]["trial_id"] == 1
+
+
+def test_a_kl_measure_set_to_none_is_not_the_tie_break():
+    """PR #443 review round 1: KL set to `none` does not break the tie on the measure the choice reads."""
+    o = scorers.resolve_objectives([{"name": "first_token_kl", "direction": "none"},
+                                    {"name": "keyword_refusal"}], named_by_config=True)
+    r = scorers.resolve_rule(None, o["objectives"], energy_budget=None,
+                             measures_read_as_the_default=o["read_as_the_default"])
+    assert r["name"] == "keyword_refusal" and r["then"] == []
+    kept = scorers.resolve_rule(None, scorers.resolve_objectives([{"name": "keyword_refusal"}],
+                                                                 named_by_config=True)["objectives"],
+                                energy_budget=None)
+    assert [t["name"] for t in kept["then"]] == ["first_token_kl"]
+    assert kept["read_as_the_first_measure_named"] is True
 
 
 def test_only_a_config_whose_every_measure_is_none_chooses_nothing():
