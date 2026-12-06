@@ -1919,11 +1919,16 @@ def cmd_edit(args: argparse.Namespace) -> int:
         f"the routing artifact the run named ({args.transplant_scale_record})"
         if getattr(args, "transplant_scale_record", None) else
         "no statistics were put, so the arm classified nothing on the statistics side")
+    # The arm name is not the same thing as the projection running: a call can apply a strength without naming an
+    # arm, and then the delta is read on the tensors the projection left. The record names which of the two ran
+    # (issue #136, review round 5).
     transplant_record["read_on_the_model_as_this_call_left_it"] = (
-        "the projection this call applied ran before the arm, so the mean and the weight difference are read on the "
-        "tensors as the projection left them. The two arms are named apart: a run that named only the transplant "
-        "is not read as a projection run with a blend"
-        if getattr(args, "arm", None) else "no projection arm was named, so the arm is read alone")
+        f"the projection this call applied (alpha_attn={result['alpha_attn']}, alpha_mlp={result['alpha_mlp']}) ran "
+        "before the operation, so the mean and the weight difference are read on the tensors as the projection left "
+        "them. The two are named apart: a run that named only the transplant is not read as a projection run with a "
+        "blend"
+        if (result.get("alpha_attn") or result.get("alpha_mlp")) else
+        "no projection ran on this call, so the operation is read alone")
     transplant_record["weight_lens_read_as"] = (
         "the weight lens reads the exported artifact against the base, so the arm's change is read as the "
         "transplant's only on the path that puts the recorded tensors back. A path that applies the strengths "
