@@ -487,7 +487,7 @@ def test_the_hook_is_attached_on_the_module_the_arm_read():
     # rows as the module put them.
     # The row the arm picked is written as nothing, including its bias entry, which takes the same factor. The
     # other rows keep the entry the model put.
-    picked = record["layers"]["layers.0.router"]["targets"]
+    picked = record["layers"]["language_model.layers.0.router"]["targets"]
     bias_before = router.bias.detach().clone()
     expected = torch.tensor([0.0 if j in picked else float(before[j] @ x[0] + bias_before[j])
                              for j in range(EXPERTS)])
@@ -517,8 +517,8 @@ def test_the_hook_is_attached_on_the_module_that_carries_the_rows():
 
     # The record keeps the arm's numbers as lists, so a hook that rebuilds them has to put them on the device the
     # forward reads. The test reads the device the input carries, not the device the record came from.
-    arm = record["layers"]["layers.0.router"]
-    arm_key = "layers.0.router"
+    arm_key = "layers.0.router.proj"
+    arm = record["layers"][arm_key]
     # The record names the rows the arm wrote, not the whole matrix, so the hook is handed the matrix as the
     # module carries it.
     assert list(arm["rows_written"]) == [1] and arm["rows_left_alone"] == 3
