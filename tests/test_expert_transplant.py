@@ -268,6 +268,28 @@ def test_the_static_classification_on_the_model_scores_the_router_rows():
     assert read["layers"]["0"]["classified_by"]["safety"] == [] and "read no row" in \
         read["layers"]["0"]["classified_by"]["read_as"]
 
+    # A chooser that keeps its rows on a projection it owns is read through that module, and the record names which
+    # one answered. The arm writes nothing on the chooser: it is not a projection the edit reaches.
+    proj_model = model_with_experts(2, 4)
+    proj_model.layers[0].mlp.router = nn.Module()
+    proj_model.layers[0].mlp.router.proj = nn.Linear(4, 2)
+    with torch.no_grad():
+        for e in range(2):
+            proj_model.layers[0].mlp.router.proj.weight[e] = torch.tensor([float(e + 1), 0.0, 0.0, 0.0])
+    read = apply_transplant(proj_model, 0.5, "static_projection", direction=torch.ones(4), write_weights=False)
+    entry = read["layers"]["0"]
+    assert entry["classified_by"]["safety"] == [1] and entry["classified_by"]["capability"] == [0]
+    assert "`layers.0.mlp.router.proj`" in entry["classified_by"]["scored_on"]
+
+    # A chooser that puts no weight answers no row, and the arm names the module instead of reading the layer as
+    # scored on nothing.
+    headless = model_with_experts(2, 4)
+    headless.layers[0].mlp.router = nn.Module()
+    headless.layers[0].mlp.router.per_expert_scale = nn.Parameter(torch.ones(2))
+    read = apply_transplant(headless, 0.5, "static_projection", direction=torch.ones(4), write_weights=False)
+    assert read["layers"]["0"]["classified_by"]["safety"] == [] and "no weight the arm can read" in \
+        next(e for e in read["parameters_not_read"] if e.get("module"))["read_as"]
+
 
 def test_a_fused_shape_that_cannot_name_the_axis_is_not_read_by_the_arm():
     ambiguous = nn.Module()

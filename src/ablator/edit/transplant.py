@@ -95,7 +95,7 @@ def classify_experts(scale_record: dict, expert_count: int | None, direction: to
                      method: str, tensors: dict[int, torch.Tensor],
                      safety_count: int | None = None, layer: int | None = None,
                      layer_named_by: str | None = None, rows: dict[int, torch.Tensor] | None = None,
-                     direction_source: str | None = None) -> dict:
+                     direction_source: str | None = None, rows_named_by: str | None = None) -> dict:
     """Which experts are safety and which are capability, and the reading that decided it (issue #133, #136).
 
     `routing_statistics` reads the two sides the run named: the experts the harmful side put more weight on are
@@ -143,7 +143,8 @@ def classify_experts(scale_record: dict, expert_count: int | None, direction: to
         capability = [e for e in sorted(scored) if e not in safety]
         return {"method": method, "safety": [int(e) for e in safety], "capability": [int(e) for e in capability],
                 "not_scored": unscored,
-                "scored_on": "the router row the name puts for each expert, read against the direction",
+                "scored_on": ((rows_named_by or "the router row the name puts for each expert") +
+                              ", read against the direction"),
                 # A direction that read nothing answers no score, so every row ties at 0 and the set the count takes
                 # is decided by the order the arm read the experts, not by the direction. The record names that as
                 # the side that decided it (issue #136, review round 5).
@@ -340,6 +341,7 @@ def apply_transplant(model, blend: float, classification: str, direction: torch.
     down: dict[int | None, dict[int, dict]] = {}
     router_rows: dict[int | None, dict[int, dict]] = {}
     not_read: list[dict] = []
+    rows_by: dict[str, str] = {}
 
     for name, param in model.named_parameters():
         if classify_expert(name) != "routed":
@@ -387,10 +389,24 @@ def apply_transplant(model, blend: float, classification: str, direction: torch.
         # weight edit. The arm scores its rows against the direction but writes nothing on them (issue #134, #136).
         if last not in ("router", "gate"):
             continue
+        # The chooser puts its rows on its own weight or on the projection it holds (`router.proj`), so the arm
+        # reads whichever the model puts, and names which one answered. A chooser that puts no weight answers no
+        # row, which the record reports instead of reading the layer as scored on nothing (issue #134, #136, review
+        # round 5).
         weight = getattr(module, "weight", None)
-        if weight is None or weight.dim() != 2:
+        put_by = mod_name
+        if weight is None:
+            proj = getattr(module, "proj", None)
+            weight = getattr(proj, "weight", None)
+            if weight is None:
+                not_read.append({"module": mod_name, "read_as": "the chooser puts no weight the arm can read as "
+                                                                 "rows per expert", "named_by": "the name", "shape": None})
+                continue
+            put_by = f"{mod_name}.proj"
+        if weight.dim() != 2:
             continue
         layer = names_in_path(mod_name)["layer"]
+        rows_by[layer] = f"the rows on `{put_by}`, the module the name puts on the chooser side"
         axis, note = expert_axis(weight, count, f"the shape the module carries against the expert count "
                                                 f"{count_named_by or 'nothing put'}")
         if axis is None:
@@ -415,7 +431,7 @@ def apply_transplant(model, blend: float, classification: str, direction: torch.
                                 {int(e): tensors[int(e)]["tensor"] for e in sorted(tensors)},
                                 safety_count=safety_count, layer=layer, layer_named_by=holder["layer_named_by"],
                                 rows={int(e): rows_for_layer[int(e)]["row"] for e in sorted(rows_for_layer)},
-                                direction_source=direction_source)
+                                direction_source=direction_source, rows_named_by=rows_by.get(layer))
         mean, mean_named = mean_of({int(e): tensors[int(e)]["tensor"] for e in sorted(tensors)}, read["capability"])
         entry = {"layer": layer, "layer_named_by": holder["layer_named_by"],
                  "read_on": sorted(tensors),
