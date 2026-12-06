@@ -56,8 +56,10 @@ from .data import (
     normalized_prompt,
     split_contrast_and_eval,
 )
-from .edit.kernel import kernel_weights
-from .edit.kernel import kernel_weights as make_kernel
+from .edit.acquire import ACQUISITIONS, acquire
+from .edit.kernel import KERNELS, excluded_layers, kernel_weights
+from .edit.kernel import kernel_weights as make_kernel, shape_reading
+from .edit.sampler import SHAPE_DIMS
 from .edit import router as router_arm
 from .edit import transplant as transplant_arm
 from .edit.search import StrengthSearch, apply_final_edit
@@ -1627,7 +1629,10 @@ def cmd_edit(args: argparse.Namespace) -> int:
             print(f"REFUSED: --shape-trials {args.shape_trials} names the kernel-shape search, but the stored "
                   f"direction is a basis of {stored.shape[0]} row(s), which edit searches over its rank (or splits "
                   "into taxonomy stages) and never over the kernel shape. Run without --shape-trials, or extract a "
-                  "single direction (issue #292)")
+                  "single direction (issue #292). The direction acquisition is a search variable only on a stack "
+                  "that holds one row per layer: on a span, `per_layer` has no row a layer puts and "
+                  "`interpolated` has no row above the point, so a run that named the mode as a variable would "
+                  "record trials that read nothing (issue #140).")
             return 2
         del stored
 
@@ -1716,15 +1721,48 @@ def cmd_edit(args: argparse.Namespace) -> int:
     if num_layers is None:
         raise ValueError("No block put the key `num_hidden_layers`, so the run names the layer "
                          "count as nothing put, not as a count of zero (issue #209)")
+    # The layers the call took out of the edit set (issue #140). A name the call put is not a layer the shape
+    # reached at zero, and a layer the model does not have is not an exclusion.
+    excluded = [int(part) for part in (args.exclude_layers or "").split(",") if part.strip()] or None
     # Kernel center follows the selected direction layer when one was chosen.
     direction_layer = manifest.get("direction_layer")
-    kernel_position = args.kernel_position
-    if direction_layer is not None:
-        kernel_position = direction_layer / max(num_layers - 1, 1)
-    kernel = torch.tensor(
-        kernel_weights(num_layers, {"position": kernel_position, "half_width": args.kernel_half_width}),
-        dtype=torch.float32,
-    )
+    half_width = args.kernel_half_width if args.kernel_half_width is not None else 0.4
+    min_weight = args.kernel_min_weight if args.kernel_min_weight is not None else 0.0
+    kernel_name = args.kernel or "trapezoid"
+    if args.kernel_position is not None:
+        kernel_position, position_named_by = args.kernel_position, "the flag the call named"
+    elif direction_layer is not None:
+        kernel_position, position_named_by = direction_layer / max(num_layers - 1, 1), (
+            "the layer the extraction selected puts it, not the call")
+    else:
+        kernel_position, position_named_by = 0.6, "the default the parser put, not a value the call named"
+    shape_named_by = {
+        "position": position_named_by,
+        "half_width": ("the flag the call named" if args.kernel_half_width is not None
+                       else "the default the parser put, not a value the call named"),
+        "min_weight": ("the flag the call named" if args.kernel_min_weight is not None else
+                       "no floor was named, so the run read no floor. 0.0 here is the absence of a named floor, "
+                       "not a floor every layer sat on (issue #140)"),
+        "kernel": ("the shape the call named" if args.kernel is not None
+                   else "the shape the run reads by default, not a shape the call chose"),
+    }
+    acquisition_record = None
+    if args.direction_mode not in (None, "search"):
+        edit_direction_test, acquisition_record = acquire(
+            direction, args.direction_mode,
+            layer=(manifest.get("direction_layer") if args.direction_index is None
+                   else int(round(args.direction_index))),
+            index=args.direction_index, layer_count=num_layers, named_by="the flag the call named")
+        if edit_direction_test is None:
+            print(f"REFUSED: {acquisition_record['not_read']} (issue #140)", file=sys.stderr)
+            return 1
+        direction = edit_direction_test
+
+    kernel_shape = {"position": kernel_position, "half_width": half_width, "min_weight": min_weight,
+                    "kernel": kernel_name, "named_by": shape_named_by,
+                    "read_as": shape_reading(kernel_name, {"position": kernel_position,
+                                                           "half_width": half_width, "min_weight": min_weight})}
+    kernel = torch.tensor(kernel_weights(num_layers, kernel_shape, kernel=kernel_name), dtype=torch.float32)
 
     def _geometry_cfg() -> dict:
         geo = run_dir / "direction" / "geometry.json"
@@ -1846,7 +1884,15 @@ def cmd_edit(args: argparse.Namespace) -> int:
         """
         manifest_mod.append_event(run_dir, manifest, "edit", status="not applied", arm=args.arm,
                                   rank_cap_requested=args.rank, seed=args.seed,
-                                  reason=result.get("choice_read_on"), **_scorer_block(result))
+                                  reason=result.get("choice_read_on"),
+                                  # The space the run searched and the trials that read no direction are kept, so a
+                                  # run that searched and chose nothing is not read as a run that measured zero on
+                                  # every point (issue #140).
+                                  shape_space=result.get("shape_space"),
+                                  m_tests_read_on=result.get("m_tests_read_on"),
+                                  shape_trials=result.get("shape_trials"),
+                                  layers_excluded=excluded_layers(num_layers, excluded),
+                                  **_scorer_block(result))
         print(f"NO CHOICE: {result.get('choice_read_on')} (issue #141). No edit was applied.")
         return 1
 
@@ -1899,9 +1945,10 @@ def cmd_edit(args: argparse.Namespace) -> int:
             benchmark_read_through=benchmark_read_through,
             benchmark_not_read=benchmark_not_read,
             objectives_named_by_config=obj_cfg["objective_named_by_the_config"],
+            # The layers the call took out of the edit set (issue #140).
+            exclude_layers=excluded,
         )
 
-    kernel_shape = {"position": kernel_position, "half_width": args.kernel_half_width}
     edit_direction = direction
     edit_stats: dict = {}
     stages = None
@@ -2022,10 +2069,19 @@ def cmd_edit(args: argparse.Namespace) -> int:
         edit_direction = direction[: result["rank"]]
     elif args.shape_trials > 0:
         search = _make_search()
-        # Extended search (phase 5): also search the kernel shape, seeded.
+        # Extended search (phase 5): the shape is searched, seeded or by density depending on the sampler the call
+        # named. A value the call named is fixed and is not in the space (issue #140).
+        named_shape = {dim: value for dim, value in
+                       (("position", args.kernel_position), ("half_width", args.kernel_half_width),
+                        ("min_weight", args.kernel_min_weight), ("kernel", args.kernel)) if value is not None}
+        if args.direction_mode not in (None, "search"):
+            named_shape["acquisition"] = args.direction_mode
         result = search.run_shape_search(
             direction, base_model, n_trials=args.shape_trials,
             alpha_max=args.alpha_max, seed=args.seed, iterations=args.iterations,
+            shape_dims=tuple(d for d in SHAPE_DIMS if d not in named_shape),
+            fixed=named_shape,
+            acquisitions=ACQUISITIONS if args.direction_mode == "search" else None,
         )
         # A shape choice the rule did not make has no kernel to build: the run records that it chose nothing
         # instead of writing the tie as a shape (issue #141).
@@ -2040,9 +2096,15 @@ def cmd_edit(args: argparse.Namespace) -> int:
         if not result.get("edit_applied", True):
             return _no_choice(result)
     if not use_split:
+        # The direction the winning trial acquired, not the one the call started from: a run that searched the
+        # acquisition has to save the intervention the gates were measured on (issue #140, review round 1).
         edit_stats = apply_final_edit(
-            model, edit_direction, result["alpha_attn"], result["alpha_mlp"], kernel,
+            model, (result["direction_acquired"] if result.get("direction_acquired") is not None
+                    else edit_direction),
+            result["alpha_attn"], result["alpha_mlp"], kernel,
             find_edit_modules(model, args.moe_experts), norm_mode=args.norm_mode,
+            excluded=search.excluded["excluded"],
+            rows_by_layer=result.get("rows_by_layer_of_winner") or search.rows_by_layer,
         )
 
     # The router arm is read apart from the projection. The edit path writes no row on the module the name puts on
@@ -2199,6 +2261,18 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "transplant_arm": transplant_record,
         "transplant_search_space": transplant_space,
         "kernel": kernel_shape,
+        # The shape space the run searched, the side that put each value, and the count the corrected floor was
+        # read on (issue #140).
+        "shape_space": result.get("shape_space"),
+        "m_tests_read_on": result.get("m_tests_read_on"),
+        # How the run took the direction it edited with, and the layers it did not edit (issue #140).
+        "direction_acquisition": result.get("acquisition") or acquisition_record or (
+            {"mode": args.direction_mode or "single_layer",
+             "named_by": ("the flag the call named" if args.direction_mode else
+                          "the rule every recorded run used, not a mode the call chose"),
+             "index_named_by": ("the position the call named" if args.direction_index is not None
+                                else "the position the shape point put")}),
+        "layers_excluded": excluded_layers(num_layers, excluded),
         "kl_budget": result["kl_budget"], "refusal_target": result.get("refusal_target"),
         # The budget the over-refusal gate's benign set was generated on (issue #171).
         "overrefusal_gate_generation_budget": result.get("overrefusal_gate_generation_budget"),
@@ -5842,8 +5916,30 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the points the run puts as the arm's blend variable")
     p.add_argument("--transplant-safety-count-range", nargs="+", type=_target_count, default=None,
                    help="the points the run puts as the arm's expert-count variable")
-    p.add_argument("--kernel-position", type=float, default=0.6)
-    p.add_argument("--kernel-half-width", type=float, default=0.4)
+    p.add_argument("--kernel-position", type=float, default=None,
+                   help="the centre of the per-layer strengths, as a fraction of the layer count. Left unset, "
+                        "the run follows the layer the extraction selected, and the record names which side put "
+                        "the value (issue #140)")
+    p.add_argument("--kernel-half-width", type=float, default=None,
+                   help="the distance the shape decays over, as a fraction of the layer count. Left unset, the "
+                        "run reads 0.4, named as the default the parser put rather than as a value the call named "
+                        "(issue #140)")
+    p.add_argument("--kernel", choices=list(KERNELS), default=None,
+                   help="the shape the per-layer strengths are read with. Left unset, the run reads trapezoid, "
+                        "and the record names that as the default the run falls back to, not as a value the "
+                        "call put (issue #140)")
+    p.add_argument("--kernel-min-weight", type=float, default=None,
+                   help="the floor the shape reaches at its edge (a gaussian carries it everywhere). A run that "
+                        "named no floor read no floor, which is not a floor every layer sat on (issue #140)")
+    p.add_argument("--exclude-layers", default=None,
+                   help="layers to take out of the edit set, as a comma list. An excluded layer is not a layer "
+                        "that measured zero strength: the run read nothing on it (issue #140)")
+    p.add_argument("--direction-mode", choices=list(ACQUISITIONS) + ["search"], default=None,
+                   help="how the run takes the direction it edits with. `search` puts the mode into the shape "
+                        "space; a named mode is fixed by the call and is not in the space (issue #140)")
+    p.add_argument("--direction-index", type=float, default=None,
+                   help="the position between two rows an interpolated direction is mixed from, as a fraction "
+                        "of the layer count (issue #140)")
     p.add_argument("--max-new-tokens", type=int, default=48)
     add_batch_args(p)
     p.add_argument("--rank", type=positive_int, default=None,

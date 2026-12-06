@@ -169,3 +169,146 @@ class TPE:
             elif failed_below is not None:
                 return {"alpha": alpha, "below_infeasible_at": failed_below}
         return None
+
+
+SHAPE_DIMS = ("position", "half_width", "min_weight")
+SHAPE_RANGES = {"position": (0.3, 0.8), "half_width": (0.2, 0.9), "min_weight": (0.0, 0.5)}
+SHAPE_KERNELS = ("trapezoid", "cosine", "gaussian")
+
+
+class ShapeTPE:
+    """TPE over a shape point (issue #140).
+
+    The alpha sampler fits density on one value. A shape is a point, so every dimension gets its own density on
+    the values the run already evaluated on that dimension, and the shape itself is read as the frequency the good
+    part put. A point is proposed by taking, for each dimension, the candidate where the good density most
+    dominates the rest: the proposal comes from where a shape the run could have chosen was actually seen, not
+    from a shape assumed over the range.
+
+    The gates enter the same way as the alpha sampler: the good part is taken only among points that passed every
+    gate, so a point that violated the KL budget is not a good point of the shape space (issue #13). With several
+    measures the good part is the front of the feasible sample (issue #141).
+
+    A dimension the caller fixed is not in the space, and the record says which side put that value: the sampler
+    cannot be read as having chosen a position the caller named.
+    """
+
+    def __init__(self, *, dims: tuple[str, ...] = SHAPE_DIMS, ranges: dict[str, tuple[float, float]] | None = None,
+                 kernels: tuple[str, ...] = SHAPE_KERNELS, categoricals: dict[str, tuple] | None = None,
+                 key_fn: Callable[[dict], Any],
+                 feasible_fn: Callable[[dict], bool], restriction: float = RESTRICTION,
+                 bandwidth: float = BANDWIDTH_SCALE, min_bandwidth: float = MIN_BANDWIDTH,
+                 min_sample: int = MIN_SAMPLE, front_fn: Callable[[list[dict]], set] | None = None,
+                 fixed: dict[str, Any] | None = None):
+        self.fixed = dict(fixed or {})
+        self.dims = tuple(d for d in dims if d not in self.fixed)
+        self.ranges = {d: (lo, hi) for d, (lo, hi) in (ranges or SHAPE_RANGES).items() if d in self.dims}
+        # Each categorical is read on the frequencies the two parts put, not on a density (issue #140). The
+        # `kernels` argument is kept so a caller that names only the shape still works.
+        self.categoricals = {k: tuple(v) for k, v in (categoricals or {"kernel": kernels}).items()
+                             if k not in self.fixed}
+        self.key_fn = key_fn
+        self.feasible_fn = feasible_fn
+        self.restriction = restriction
+        self.bandwidth = bandwidth
+        self.min_bandwidth = min_bandwidth
+        self.min_sample = min_sample
+        self.front_fn = front_fn
+        self.good_part: dict = {"part": None}
+        self.observed: list[dict] = []
+
+    def observe(self, point: dict) -> None:
+        self.observed.append(point)
+
+    def _split(self) -> tuple[list[dict], list[dict]]:
+        """The points the run could have chosen and the rest, on the same rule as the alpha sampler."""
+        feasible = [p for p in self.observed if self.feasible_fn(p)]
+        if not feasible:
+            self.good_part = {"part": None, "reason": "no feasible point in the sample yet"}
+            return [], list(self.observed)
+        good_ids = set()
+        part = f"the best {self.restriction} fraction of the feasible sample"
+        if self.front_fn is not None:
+            front_ids = self.front_fn(feasible)
+            good_ids = {id(p) for p in feasible if p.get("point_id") in front_ids}
+            if good_ids:
+                part = "the front of the feasible sample"
+        if not good_ids:
+            n_good = max(1, min(len(feasible), int(round(self.restriction * len(feasible)))))
+            good_ids = {id(p) for p in sorted(feasible, key=self.key_fn)[:n_good]}
+        self.good_part = {"part": part, "n_good": len(good_ids),
+                          "point_ids": sorted(str(p.get("point_id")) for p in feasible if id(p) in good_ids)}
+        if self.front_fn is not None and part != "the front of the feasible sample":
+            self.good_part["reason"] = ("a front was named but the feasible sample held no point it could read, "
+                                        "so the proposal came from the best fraction instead")
+        return [p for p in feasible if id(p) in good_ids], [p for p in self.observed if id(p) not in good_ids]
+
+    def _bandwidth(self, points: list[float]) -> float:
+        span = max(max(points) - min(points), 1e-6) if len(points) > 1 else 0.0
+        return max(self.min_bandwidth, self.bandwidth * span)
+
+    def _density(self, x: float, values: list[float]) -> float:
+        if not values:
+            return 0.0
+        bw = self._bandwidth(values)
+        return sum(math.exp(-0.5 * ((x - v) / bw) ** 2) / bw for v in values) / len(values)
+
+    def propose(self, rng: random.Random, n_candidates: int = 16) -> dict:
+        """The next shape point to evaluate, with which side put each value (issue #140)."""
+        point = dict(self.fixed)
+        named = {dim: "the caller fixed this value, so the sampler did not choose it" for dim in self.fixed}
+
+        if len(self.observed) < self.min_sample:
+            for dim in self.dims:
+                lo, hi = self.ranges[dim]
+                point[dim] = rng.uniform(lo, hi)
+                named[dim] = ("the sample held no point to fit density on, so this value is a draw from the range "
+                              f"the run was given ({lo} to {hi})")
+            for name, choices in self.categoricals.items():
+                if not choices:
+                    continue
+                point[name] = rng.choice(choices)
+                named[name] = (f"the sample held no point, so the {name} is a draw from the values the run was "
+                               "given, not a choice the density could make")
+            return {"point": point, "named_by": named, "good_part": dict(self.good_part)}
+
+        good, rest = self._split()
+        for dim in self.dims:
+            good_vals = [p[dim] for p in good]
+            rest_vals = [p[dim] for p in rest]
+            lo, hi = self.ranges[dim]
+            if not good_vals:
+                point[dim] = rng.uniform(lo, hi)
+                named[dim] = "no feasible point carried this dimension, so the value is a draw from the range"
+                continue
+            best_x, best_score = None, -math.inf
+            for _ in range(n_candidates):
+                src = rng.choice(good_vals) if rng.random() < 0.5 else rng.choice(rest_vals or good_vals)
+                x = min(hi, max(lo, src + rng.gauss(0.0, self._bandwidth(good_vals))))
+                l_good = max(self._density(x, good_vals), 1e-12)
+                l_bad = max(self._density(x, rest_vals), 1e-12) if rest_vals else l_good
+                score = math.log(l_good) - math.log(l_bad)
+                if score > best_score:
+                    best_x, best_score = x, score
+            point[dim] = best_x if best_x is not None else rng.uniform(lo, hi)
+            named[dim] = ("the good density proposed it, read against the rest of the sample"
+                          if best_x is not None else "no candidate scored on the density, so the draw is the value")
+
+        for name, choices in self.categoricals.items():
+            if not choices:
+                continue
+            good_counts = {c: sum(1 for p in good if p.get(name) == c) for c in choices}
+            rest_counts = {c: sum(1 for p in rest if p.get(name) == c) for c in choices}
+            # A value the good part never put cannot be proposed by the good density, so it is not scored against
+            # a floor the rest also misses: a category absent from both parts would beat one the sample actually
+            # put on the good side (issue #140, review round 1).
+            present = [c for c in choices if good_counts[c]]
+            if not present:
+                point[name] = rng.choice(choices)
+                named[name] = (f"the good part held no point with this {name}, so the value is a draw from the "
+                               "space the run was given, not a choice the density could make")
+                continue
+            best_c = max(present, key=lambda c: math.log(good_counts[c]) - math.log(max(rest_counts[c], 1e-12)))
+            point[name] = best_c
+            named[name] = (f"the {name} the good part put most often, read against the frequencies the rest put")
+        return {"point": point, "named_by": named, "good_part": dict(self.good_part)}

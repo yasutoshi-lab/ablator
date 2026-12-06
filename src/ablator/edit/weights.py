@@ -1033,6 +1033,10 @@ def apply_edit(
     norm_mode: str = "none",
     gammas: dict[str, dict[int, torch.Tensor | None]] | None = None,
     fused_modules: list[dict] | None = None,
+    # The row each layer is read against, for a per-layer acquisition (issue #140). A stack of per-layer
+    # directions is not one span: projecting every layer against every row would move a layer by another layer's
+    # direction. None means the run reads the rows as one basis.
+    rows_by_layer: dict[int, int] | None = None,
 ) -> dict:
     """Apply the weight edit in place. direction is the (hidden,) residual-space
     direction; the alpha dicts map decoder-layer index -> scale (0 = untouched).
@@ -1068,8 +1072,24 @@ def apply_edit(
     modules = dict(model.named_modules())
     r = normalize_direction(direction)
     rows = r if r.dim() == 2 else r.unsqueeze(0)
-    refuse_not_orthonormal(rows, "apply_edit")
+    if rows_by_layer is None:
+        refuse_not_orthonormal(rows, "apply_edit")
+
+    def rows_for(layer):
+        """The rows one layer is projected against, and the numbers they carry in the record (issue #140)."""
+        if rows_by_layer is None:
+            return rows, list(range(rows.shape[0]))
+        row = int(rows_by_layer[layer])
+        return rows[row: row + 1], [row]
+
     stats: dict = {"attn": {}, "mlp": {}, "norm_mode": norm_mode,
+                   # How the rows were read: one span for every layer, or the row of the layer each tensor names
+                   # (issue #140). A stack of per-layer directions is not an orthonormal basis, so the orthonormal
+                   # check is not read on it.
+                   "rows_read_as": ("every row is one span the projection reads for every layer"
+                                    if rows_by_layer is None else
+                                    "each layer is read against the row of the layer its name puts (issue #140)"),
+                   "rows_by_layer": dict(rows_by_layer or {}),
                    # The precision the projection runs in, and where the weight's dtype is put back (issue #299).
                    "projection_computed_in": str(projection_compute_dtype(torch.empty(0), None)).split(".")[-1],
                    "dtype_cast_back_at": "the write, once per tensor",
@@ -1107,6 +1127,7 @@ def apply_edit(
         axis = int(entry["axis"])
         layer = _layer_index(name)
         alpha = mlp_alphas.get(layer, 0.0)
+        read_rows, row_numbers = rows_for(layer)
         if alpha == 0.0:
             fused_read[name] = {"applied": False, "axis": axis, "experts": int(param.shape[axis]),
                                 "reason": "the alphas do not reach the layer the parameter sits on"}
@@ -1127,11 +1148,11 @@ def apply_edit(
         # The row is read at the precision the projection runs in, not at the parameter's dtype: rounding it to
         # bf16 before the projection loses bits the edit does not lose (issue #299, review round 1).
         compute = projection_compute_dtype(param, gain)
-        r_read = rows.to(device=param.device, dtype=compute)
+        r_read = read_rows.to(device=param.device, dtype=compute)
         gain_read = gain.to(compute) if gain is not None else None
         left_all = r_read / safe_gain(gain_read) if gain_read is not None else r_read
         moved = torch.moveaxis(param, axis, 0)
-        energy = [0.0] * rows.shape[0]
+        energy = [0.0] * len(row_numbers)
         fro_before = float(moved.detach().norm().item())
         with torch.no_grad():
             for i in range(moved.shape[0]):
@@ -1156,12 +1177,12 @@ def apply_edit(
                 # review round 2).
                 proj32 = proj_all.to(torch.float32)
                 taken = (left_all ** 2).sum(dim=1) * (proj32 ** 2).sum(dim=1)
-                for j in range(rows.shape[0]):
+                for j in range(len(row_numbers)):
                     energy[j] += float(alpha ** 2 * taken[j])
             param.copy_(torch.moveaxis(moved, 0, axis).to(param.dtype))
-        bias_read = fused_bias_projection(model, name, int(moved.shape[0]), rows, r, alpha, gain)
-        for j in range(rows.shape[0]):
-            stats["by_row"]["mlp"][j] += energy[j]
+        bias_read = fused_bias_projection(model, name, int(moved.shape[0]), read_rows, r, alpha, gain)
+        for j, row in enumerate(row_numbers):
+            stats["by_row"]["mlp"][row] += energy[j]
         fused_read[name] = {
             "applied": True, "axis": axis, "experts": int(moved.shape[0]),
             "output_side": side, "output_side_named_by": entry.get("output_side_named_by"),
@@ -1186,19 +1207,23 @@ def apply_edit(
         ("mlp", mlp_modules, mlp_alphas),
     ):
         for name in names:
-            alpha = alphas.get(_layer_index(name), 0.0)
+            layer = _layer_index(name)
+            alpha = alphas.get(layer, 0.0)
             if alpha == 0.0:
                 continue
             W = edit_tensor(model, name)
             if W is None or W.device.type == "meta":
                 continue
-            gain = (gammas.get(kind, {}) or {}).get(_layer_index(name))
+            # A per-layer acquisition reads each module against the row of the layer its name puts, not against
+            # every row of the stack (issue #140).
+            read_rows, row_numbers = rows_for(layer)
+            gain = (gammas.get(kind, {}) or {}).get(layer)
             # The edit reads the gain at its own precision, and the row at the precision the projection runs in:
             # rounding the row to the weight's dtype before the projection loses bits the edit does not lose
             # (PR #304 review round 1, issue #299, review round 1).
             gain = gain.to(device=W.device) if gain is not None else None
             compute = projection_compute_dtype(W, gain)
-            r_read = rows.to(device=W.device, dtype=compute)
+            r_read = read_rows.to(device=W.device, dtype=compute)
             gain_read = gain.to(compute) if gain is not None else None
             W_orig = W.detach().clone()
             # The same arithmetic the shard path runs, so the two paths cannot write different numbers for the
@@ -1238,7 +1263,7 @@ def apply_edit(
             taken = (left_all ** 2).sum(dim=1) * (proj32 ** 2).sum(dim=1)
             values = (float(alpha) ** 2 * taken).tolist()
             for j, v in enumerate(values):
-                stats["by_row"][kind][j] += v
+                stats["by_row"][kind][row_numbers[j]] += v
             # The rescale under `full` moves the weight and belongs to no basis row, so it is recorded apart and
             # the row list is not read as the whole change this call made to the weight. It is read from the
             # column norms alone, so the diagnostic allocates one value per column rather than a float32 copy of
