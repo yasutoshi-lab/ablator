@@ -75,13 +75,17 @@ def puts_down_proj(name: str) -> dict:
     taking whichever projection the parameter order happened to answer with first.
     """
     parts = name.split(".")
-    if parts[-1] != "weight":
-        return {"read_as": "the name puts no weight", "written": False}
-    for part in parts[:-1]:
+    last = parts[-1]
+    if not (last == "weight" or last.endswith("_weight")):
+        # A bias on the down side is not the tensor the tool mixes into, and a name that ends on neither is no
+        # weight at all (issue #136, review round 4).
+        return {"read_as": f"the name ends on `{last}`, which is no weight the arm can write on", "written": False}
+    for part in parts:
         if part.startswith("down_proj"):
             return {"read_as": f"the part `{part}` puts the down projection the tool mixes into", "written": True}
-    return {"read_as": f"the part before `weight` names `{parts[-2]}`, which is not the down projection the arm "
-                       "writes on", "written": False}
+    near = parts[-2] if last == "weight" else last[: -len("_weight")]
+    return {"read_as": f"the part `{near}` names a projection that is not the down side the arm writes on",
+            "written": False}
 
 
 def classify_experts(scale_record: dict, expert_count: int | None, direction: torch.Tensor | None,
@@ -212,7 +216,9 @@ def transplant(tensors: dict[int, torch.Tensor], mean: torch.Tensor, blend: floa
     if not safety:
         return {"blended": False, "read_as": "the classification named no safety expert, so the arm wrote nothing"}
     out = {int(e): tensors[int(e)].clone() for e in safety if int(e) in tensors}
-    delta: dict[int, float] = {}
+    # An expert the arm has no tensor for answers no delta, and is named apart from a tensor it wrote nothing on
+    # (issue #136, review round 4).
+    delta: dict[int, float] = {int(e): None for e in safety}
     for expert in sorted(out):
         # The difference is read against the tensor as the arm found it, not as the tensor after the write
         # (issue #136, review round 1).
@@ -326,8 +332,11 @@ def apply_transplant(model, blend: float, classification: str, direction: torch.
             continue
         writes = puts_down_proj(name)
         if not writes["written"]:
+            # Every entry of `parameters_not_read` is read the same way: the parameter, the reading, the side that
+            # decided it, and the shape the arm looked at (issue #132, #136, review rounds 2 and 4).
             not_read.append({"parameter": name, "read_as": writes["read_as"],
-                             "named_by": f"the name, against the expert count {count_named_by or 'nothing put'}"})
+                             "named_by": f"the name, against the expert count {count_named_by or 'nothing put'}",
+                             "shape": [int(s) for s in param.shape]})
             continue
         path = names_in_path(name)
         if path["expert"] is not None:

@@ -209,9 +209,12 @@ def test_the_arm_writes_on_the_down_side_and_names_the_projections_it_did_not():
                                                    1: "layers.0.mlp.experts.1.down_proj.weight"}
     # The gate and up sides are named as not read, so the change is not attributed to a projection the tool does
     # not mix into (issue #136, review round 4).
-    refused = {e["parameter"] for e in record["parameters_not_read"]}
+    refused = {e["parameter"]: e for e in record["parameters_not_read"]}
     assert "layers.0.mlp.experts.0.gate_proj.weight" in refused
-    assert all("not the down projection" in e["read_as"] for e in record["parameters_not_read"])
+    assert "names `gate_proj`" in refused["layers.0.mlp.experts.0.gate_proj.weight"]["read_as"]
+    assert all("shape" in e and "named_by" in e for e in refused.values())
+    # The bias on the down side is not the tensor the tool mixes into, and is named as no weight to write on.
+    assert "no weight" in refused["layers.0.mlp.experts.0.down_proj.bias"]["read_as"]
 
     # Written on the model, the arm puts the mean into the safety expert's matrix and leaves the sides it did not
     # read as they came.
@@ -227,8 +230,9 @@ def test_the_arm_writes_on_the_down_side_and_names_the_projections_it_did_not():
 def test_the_static_classification_on_the_model_scores_the_router_rows():
     model = model_with_experts(3, 3)
     direction = torch.tensor([1.0, 0.0, 0.0])
-    for e in range(3):
-        model.layers[0].mlp.router.weight[e] = torch.tensor([float(e + 1), 0.0, 0.0])
+    with torch.no_grad():
+        for e in range(3):
+            model.layers[0].mlp.router.weight[e] = torch.tensor([float(e + 1), 0.0, 0.0])
     record = apply_transplant(model, 0.5, "static_projection", direction=direction, write_weights=False)
     entry = record["layers"]["0"]
     # `3 // 3` is one expert: the router row for expert 2 carries the largest inner product.
