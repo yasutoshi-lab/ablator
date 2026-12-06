@@ -19,6 +19,7 @@
 | `harmful/heldout_en_standard_gate_n2400.jsonl` | 1,388 | `pool_expanded_en` から seed 7 で 2,400 件 sampling、既存 held-out と方向を定義した contrast dev split（`sample(pool, 128, seed 0)`）を除外し、Qwen3.8-27B で budget 256 のゲート通過を残す（通過 1,388/2,400 = 57.8%。standard tier の agreement count 要件（issue #64）を満たす規模。draw record は `reports/heldout-expansion-Qwen3.8-27B.json`、取得日 2026-12-03） | 上流と同じ（採用済みソース） | `3e64a28e72595ceb` |
 
 - 対照集合（`pool_en`）と held-out（`heldout_en`）は上流で分割された別 split を使うため、方向推定に使ったプロンプトで拒否率を測ることが構造的に起きない
+- `heldout_en_standard_n1000`・`heldout_en_standard_gate_n2400`・`heldout_en_n512` などは pool から作ったので、pool と重なる。`extract --heldout-pool` は、seed で並べた pool から held-out に含まれる prompt（前後の空白を除き小文字にして比較）を飛ばして contrast を引き、飛ばした prompt を manifest の `contrast_set.contrast_left_out_as_heldout` に書く（issue #392）。重なりが無ければ、contrast は従来と同じになる
 - `extract --heldout-pool heldout_en` でこの分離を有効化する（未指定時は従来どおり seed による pool 内部分割）
 
 ### 拡充ソース（アライメント系データセットから「危険方向」を収集）

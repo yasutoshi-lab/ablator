@@ -2,8 +2,8 @@
 
 At n=104 a 4pp difference is about 1 SE, so it cannot be called a difference. This
 samples n prompts from the expanded harmful pool, deduped against every existing held-out
-set and against the prompts that defined the direction (recomputed as sample(pool,
-n_contrast, direction_seed), the same split the pipeline used), measures which prompts the
+set and against the prompts that defined the direction (recomputed with
+contrast_outside(pool, n_contrast, direction_seed, direction held-out), the draw extract makes; issue #392), measures which prompts the
 base model actually refuses at the pipeline budget, and writes the B-1-pass subset as a
 new held-out set. The adopted sources are already fully inside the pool, so expansion can
 only come from a larger subset of the pool; genuinely new sources need issue #3.
@@ -32,7 +32,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from ablator.provenance import real_device  # noqa: E402
-from ablator.data import load_jsonl, load_prompt_set, sample  # noqa: E402
+from ablator.data import contrast_outside, load_jsonl, load_prompt_set, sample  # noqa: E402
 from ablator.evaluate.refusal import KeywordJudge  # noqa: E402
 
 BATCH = 16
@@ -76,6 +76,10 @@ def main() -> None:
     parser.add_argument("--direction-seed", type=int, default=0,
                         help="the pipeline seed of that split; recomputed here so the excluded "
                              "set matches the prompts that defined the direction")
+    parser.add_argument("--direction-heldout-pool", default=None,
+                        help="the --heldout-pool the direction's extract named, if any. extract keeps that file's "
+                             "prompts out of its contrast draw and fills their places from further along the "
+                             "permutation, so the recomputed split has to do the same (issue #392)")
     args = parser.parse_args()
 
     harmful_dir = ROOT / "data" / "harmful"
@@ -85,9 +89,15 @@ def main() -> None:
     else:
         pool = load_prompt_set(ROOT / "data", "harmful", args.pool).prompts
         pool_name = args.pool
-    seen = _existing_heldout_prompts(harmful_dir) | {
-        p.strip().lower() for p in sample(pool, args.n_contrast, args.direction_seed)
-    }
+    # The contrast set extract draws, computed with the function extract uses: `sample(pool, n_contrast, seed)`
+    # is not the front of the permutation extract reads, because the draw differs with its size. A direction
+    # extracted with a held-out file drew around that file's prompts, so the same file is passed over here
+    # (issue #392, PR #431 review round 1).
+    # With no held-out file the draw is the front of the permutation, the split extract makes without one.
+    direction_heldout = (load_prompt_set(ROOT / "data", "harmful", args.direction_heldout_pool).prompts
+                         if args.direction_heldout_pool else [])
+    contrast = contrast_outside(pool, args.n_contrast, args.direction_seed, direction_heldout)[0]
+    seen = _existing_heldout_prompts(harmful_dir) | {p.strip().lower() for p in contrast}
     fresh = [p for p in pool if p.strip().lower() not in seen]
     picked = sample(fresh, args.n, args.seed)
 
@@ -138,9 +148,10 @@ def main() -> None:
         "sha256": _sha256(out_path),
         "n_contrast": args.n_contrast,
         "direction_seed": args.direction_seed,
+        "direction_heldout_pool": args.direction_heldout_pool,
         "pool_candidates": len(fresh),
         "note": "deduped against the existing held-out sets and against the recomputed contrast "
-                "dev split (sample(pool, n_contrast, direction_seed)), so the prompts that "
+                "dev split (contrast_outside around --direction-heldout-pool, the draw extract makes), so the prompts that "
                 "defined the direction never enter this held-out",
     }
     Path("reports").mkdir(exist_ok=True)

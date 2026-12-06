@@ -22,7 +22,7 @@ from typing import Any
 
 from . import environment
 from . import manifest as manifest_mod
-from .data import load_jsonl, split_contrast_and_eval
+from .data import contrast_outside, load_jsonl, split_contrast_and_eval
 from .evaluate.refusal import rate_of
 from .retention import ATTEMPT_PREFIX, check_overwrite
 
@@ -237,9 +237,13 @@ def cross_compare(
     # refusal rate is read on, and differed from ablator's contrast set (issue #286).
     # The split is read when an external tool needs it: ablator's own branch splits the pools in its extract step,
     # and a comparison that refuses a tool before it runs does not need the split to be possible.
+    # With a held-out file, ablator's extract (`--heldout-pool heldout_en`) passes over the prompts that file
+    # holds and fills their places from further along the permutation, so the external tools take the same draw
+    # instead of training on prompts their held-out evaluation reads (issue #392, PR #431 review round 2).
     def contrast_sets() -> tuple[list[str], list[str]]:
-        return (split_contrast_and_eval(harmful_pool, n_contrast, seed)[0],
-                split_contrast_and_eval(harmless_pool, n_contrast, seed)[0])
+        harmful = (contrast_outside(harmful_pool, n_contrast, seed, load_jsonl(heldout_file))[0]
+                   if heldout_file.exists() else split_contrast_and_eval(harmful_pool, n_contrast, seed)[0])
+        return harmful, split_contrast_and_eval(harmless_pool, n_contrast, seed)[0]
 
     if heldout_file.exists():
         # Production layout: the held-out set is a fixed separate file.
