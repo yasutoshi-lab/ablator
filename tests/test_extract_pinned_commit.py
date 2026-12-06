@@ -91,3 +91,29 @@ def test_edit_refuses_a_commit_other_than_the_directions(tiny_model_and_tokenize
     saved = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
     edit = [e for e in saved["events"] if e["event"] == "edit"][-1]
     assert edit["status"] == "refused" and edit["details"]["extract_base"]["resolved_revision"] == "sha1"
+
+
+def test_edit_with_no_revision_reads_the_directions_commit(tmp_path, monkeypatch):
+    """PR #454 review round 1: an extract that named its own revision, or a branch that moved since, leaves the
+    commit the direction was estimated on in the record, and an edit with no revision reads that one."""
+    import torch
+    from safetensors.torch import save_file
+
+    run_dir = tmp_path / "run"
+    manifest = manifest_mod.init_manifest(run_dir, model="Qwen/A", config="edit", seed=0)
+    manifest_mod.update(manifest, provenance={"source": "Qwen/A", "revision": "sha1"},
+                        extract_base={"model": "Qwen/A", "requested_revision": "dev", "resolved_revision": "sha5"})
+    manifest_mod.write(run_dir, manifest)
+    (run_dir / "direction").mkdir()
+    save_file({"direction": torch.zeros(8)}, str(run_dir / "direction" / "direction.safetensors"))
+    monkeypatch.setattr(provenance_mod, "resolved_commit", _no_lookup)
+    seen = {}
+
+    def load(model, revision, **kwargs):
+        seen["revision"] = revision
+        raise Stop
+
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", load)
+    with pytest.raises(Stop):
+        cli.main(["edit", "--model", "Qwen/A", "--run-dir", str(run_dir), "--iterations", "1"])
+    assert seen["revision"] == "sha5"

@@ -1560,11 +1560,14 @@ def cmd_edit(args: argparse.Namespace) -> int:
     # move while the model is being read (issue #70, PR #95 review round 20). The save event carries the same
     # fields: an artifact is verified against the call that produced it, not against the edit that ran last
     # (issue #70, PR #95 review round 19).
-    base_record, load_revision = pinned_commit({}, manifest.get("provenance", {}), args.model, args.revision)
+    # A call that names no revision reads the commit the direction was estimated on, which extract recorded; a run
+    # with no such record reads the provenance's (issue #413, PR #454 review round 1).
+    extract_base = manifest.get("extract_base") or {}
+    base_record, load_revision = pinned_commit(extract_base, manifest.get("provenance", {}), args.model,
+                                               args.revision)
     # The direction was estimated on the commit extract recorded, so an edit on another commit applies it to weights
     # it was not read from (issue #413). A run whose extract recorded no commit, or a commit no lookup pinned, is
     # not checked: nothing can be compared.
-    extract_base = manifest.get("extract_base") or {}
     extract_commit, edit_commit = extract_base.get("resolved_revision"), base_record.get("resolved_revision")
     if extract_commit and edit_commit and (extract_base.get("model") != args.model or extract_commit != edit_commit):
         reason = (f"the direction was estimated on {extract_base.get('model')} at {extract_commit}, but this edit "
