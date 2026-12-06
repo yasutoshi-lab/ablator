@@ -3816,7 +3816,11 @@ def reproduced_recorded_edit(edit_cfg: dict, provenance: dict, stored_rows: int,
     transplant_layers = ((edit_cfg or {}).get("transplant_arm") or {}).get("layers") or {}
     if any(entry.get("blended") for entry in transplant_layers.values()) and transplant_written is False:
         return False
-    edit_index = max((n for n, event in enumerate(events) if event.get("event") == "edit"), default=None)
+    # An edit that was refused or failed changed no weight, so it does not stand for the edit the record describes:
+    # an extraction after the last edit that ran still replaced the direction that edit read (PR #454 review
+    # round 3).
+    edit_index = max((n for n, event in enumerate(events)
+                      if event.get("event") == "edit" and event.get("status", "ok") == "ok"), default=None)
     if edit_index is not None and any(n > edit_index and event.get("event") == "extract"
                                       for n, event in enumerate(events)):
         return False

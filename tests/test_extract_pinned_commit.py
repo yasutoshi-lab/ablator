@@ -127,3 +127,20 @@ def test_two_spellings_of_one_local_directory_are_one_base(tmp_path, monkeypatch
     assert not cli._same_extract_base("./model", "local", str(tmp_path / "other"), "local")
     assert not cli._same_extract_base("Qwen/A", "local", "Qwen/A", "sha1")
     assert cli._same_extract_base("Qwen/A", "sha1", "Qwen/A", "sha1")
+
+
+def test_a_refused_edit_does_not_hide_a_later_extraction():
+    """PR #454 review round 3: an edit refused for another commit changed no weight, so an extraction after the last
+    edit that ran still replaced the direction that edit read."""
+    from ablator.cli import reproduced_recorded_edit
+
+    edit_cfg = {"arm": "ours", "rank": 4, "energy_at_choice_rows": [0, 1, 2, 3], "rank_trials": [4],
+                "model": "Qwen/A", "resolved_revision": "sha1"}
+    provenance = {"source": "Qwen/A", "revision": "sha1"}
+    read = {"model": "Qwen/A", "resolved_revision": "sha1"}
+    ran = {"event": "edit", "status": "ok", "details": {"arm": "ours"}}
+    events = [ran, {"event": "extract", "status": "ok", "details": {}}]
+    assert not reproduced_recorded_edit(edit_cfg, provenance, 4, read, events, path="reconstruction")
+    refused = {"event": "edit", "status": "refused", "details": {}}
+    assert not reproduced_recorded_edit(edit_cfg, provenance, 4, read, [*events, refused], path="reconstruction")
+    assert reproduced_recorded_edit(edit_cfg, provenance, 4, read, [ran], path="reconstruction")
