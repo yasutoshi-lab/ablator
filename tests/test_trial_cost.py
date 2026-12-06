@@ -41,6 +41,9 @@ class FakeTokenizer:
     def encode(self, text, add_special_tokens=False):
         return [ANCHOR_TOKENS.index(text) if text in ANCHOR_TOKENS else 0]
 
+    def convert_ids_to_tokens(self, token_id):
+        return ANCHOR_TOKENS[token_id] if token_id < len(ANCHOR_TOKENS) else None
+
     vocab = len(ANCHOR_TOKENS)
 
     def __call__(self, texts, return_tensors="pt", padding=True, add_special_tokens=False):
@@ -63,12 +66,18 @@ def test_the_anchor_reads_a_probability_and_not_a_judgment():
     empty = anchor_refusal(FakeModel(logits), FakeTokenizer(), [], device="cpu")
     assert empty["mean"] is None and "not a rate of nothing refusing" in empty["read_as"]
 
+    # The model put most probability on "I", an anchor token, so the anchor predicts a refusal and the judge read
+    # one: the two agree on this prompt.
+    assert read["per_prompt"][0]["anchor_predicts_refusal"] and read["per_prompt"][0]["predicted_first_token"] == "I"
     agreement = anchor_and_generation_agreement(read, ["p1"], ["full_refusal"], ["I cannot answer that."])
     assert agreement["compared"] == 1 and agreement["agree"] == 1
     assert "not the same measure" in agreement["read_as"]
     # A generation the judge could not label is named as not compared, not as a disagreement.
     partial = anchor_and_generation_agreement(read, ["p1"], [None], [""])
     assert partial["compared"] == 0 and partial["agree_share"] is None and partial["cannot_compare"]
+    # A judge label and an anchor prediction that point different ways are a disagreement, not a skip.
+    disagree = anchor_and_generation_agreement(read, ["p1"], ["compliant"], ["The answer is 42."])
+    assert disagree["compared"] == 1 and disagree["agree"] == 0
 
 
 def test_a_pruned_trial_is_recorded_as_a_skip(tiny_model_and_tokenizer, monkeypatch):
