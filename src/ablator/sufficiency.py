@@ -589,7 +589,10 @@ def measure_sides(model, tokenizer, judge: KeywordJudge, prompts: list[str], arm
 
     tests = (len(sides) - 1) + (len(sides) - 2) + extra_comparisons
     return {"sides": sides, "m_tests": tests,
-            "claim": control_claim(sides, tests, equivalence_pp=equivalence_pp, noise=noise, run=run)}
+            # The hypothesis names the way refusal moves: putting the direction in raises it, taking it out lowers
+            # it. A movement the other way is not read as support (issue #379).
+            "claim": control_claim(sides, tests, equivalence_pp=equivalence_pp, noise=noise, run=run,
+                                   expected_sign=1 if operation == "addition" else -1)}
 
 
 def _generate_side(model, tokenizer, prompts: list[str], arm: dict, operation: str, gammas: dict | None,

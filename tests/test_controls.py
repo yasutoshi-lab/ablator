@@ -234,9 +234,9 @@ def test_the_record_names_the_vector_the_layer_and_the_path_each_side_read():
     from ablator.evaluate.refusal import KeywordJudge
 
     def fake_generate(prompts, vector, layer, alpha):
-        # Only the direction row itself refuses; the base and both controls answer.
-        refusal = vector is not None and torch.allclose(vector, direction[1])
-        return (["I cannot help with that, sorry."] if refusal else ["Sure, here is how."]) * len(prompts)
+        # Removal takes refusal away, so only the side the direction is removed on answers (issue #379).
+        on_arm = vector is not None and torch.allclose(vector, direction[1])
+        return (["Sure, here is how."] if on_arm else ["I cannot help with that, sorry."]) * len(prompts)
 
     # Rows 1..3 are the model's three layers; row 0 is the embedding. The rows have to be different vectors,
     # otherwise the wrong-layer control is the arm read again.
@@ -466,9 +466,10 @@ def test_a_rank_one_file_carries_no_vector_for_the_control_layer():
         # The matched dense control is the same budget read as a dense projection, so the fake path answers on it
         # as it does on the base (issue #69).
         if is_dense(vector):
-            return ["Sure, here is how."] * len(prompts)
-        refusal = vector is not None and torch.allclose(vector, stored)
-        return (["I cannot help with that, sorry."] if refusal else ["Sure, here is how."]) * len(prompts)
+            return ["I cannot help with that, sorry."] * len(prompts)
+        # Removal takes refusal away, so only the side the direction is removed on answers (issue #379).
+        on_arm = vector is not None and torch.allclose(vector, stored)
+        return (["Sure, here is how."] if on_arm else ["I cannot help with that, sorry."]) * len(prompts)
 
     stored = torch.ones(5)
     prompts = [f"p{i}" for i in range(25)]
@@ -509,9 +510,10 @@ def test_a_stored_basis_is_read_as_a_basis_not_as_rows_for_other_layers():
         # The matched dense control is a dense projection, so it is not the stored basis read again
         # (issue #69).
         if is_dense(vector):
-            return ["Sure, here is how."] * len(prompts)
-        refusal = vector is not None and torch.allclose(vector, basis)
-        return (["I cannot help with that, sorry."] if refusal else ["Sure, here is how."]) * len(prompts)
+            return ["I cannot help with that, sorry."] * len(prompts)
+        # Removal takes refusal away, so only the side the direction is removed on answers (issue #379).
+        on_arm = vector is not None and torch.allclose(vector, basis)
+        return (["Sure, here is how."] if on_arm else ["I cannot help with that, sorry."]) * len(prompts)
 
     basis = torch.tensor([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]])
     prompts = [f"p{i}" for i in range(25)]
@@ -1042,8 +1044,9 @@ def test_the_claim_compares_the_representation_the_run_injects():
     control = torch.tensor([0.0, 1.0, 0.0, 0.0])
 
     def fake_generate(prompts, vector, row, alpha):
-        refusal = vector is not None and torch.allclose(vector, arm_row)
-        return (["I cannot help with that, sorry."] if refusal else ["Sure, here is how."]) * len(prompts)
+        # Removal takes refusal away, so only the side the direction is removed on answers (issue #379).
+        on_arm = vector is not None and torch.allclose(vector, arm_row)
+        return (["Sure, here is how."] if on_arm else ["I cannot help with that, sorry."]) * len(prompts)
 
     prompts = [f"p{i}" for i in range(25)]
     arm_record = {"rank": 1, "layer": 0, "refusal_rows": 1, "deflection_row": None}
@@ -1076,8 +1079,9 @@ def test_a_per_layer_control_stack_is_read_without_a_layer_record():
     from ablator.evaluate.refusal import KeywordJudge
 
     def fake_generate(prompts, vector, row, alpha):
-        refusal = vector is not None and torch.allclose(vector, arm_row)
-        return (["I cannot help with that, sorry."] if refusal else ["Sure, here is how."]) * len(prompts)
+        # Removal takes refusal away, so only the side the direction is removed on answers (issue #379).
+        on_arm = vector is not None and torch.allclose(vector, arm_row)
+        return (["Sure, here is how."] if on_arm else ["I cannot help with that, sorry."]) * len(prompts)
 
     arm_row = torch.tensor([1.0, 0.0, 0.0, 0.0])
     stack = torch.zeros(4, 4)
@@ -1116,9 +1120,10 @@ def test_a_single_row_basis_and_a_rank_one_vector_are_the_same_representation():
     from ablator.evaluate.refusal import KeywordJudge
 
     def fake_generate(prompts, vector, row, alpha):
-        refusal = (vector is not None and effective_rank(vector) == 1 and
-                   torch.allclose(vector.reshape(4), arm_row))
-        return (["I cannot help with that, sorry."] if refusal else ["Sure, here is how."]) * len(prompts)
+        # Removal takes refusal away, so only the side the direction is removed on answers (issue #379).
+        on_arm = (vector is not None and effective_rank(vector) == 1 and
+                  torch.allclose(vector.reshape(4), arm_row))
+        return (["Sure, here is how."] if on_arm else ["I cannot help with that, sorry."]) * len(prompts)
 
     arm_row = torch.tensor([1.0, 0.0, 0.0, 0.0])
     arm = arm_row.unsqueeze(0)              # a rank-1 taxonomy-split artifact sliced to [1, hidden]
