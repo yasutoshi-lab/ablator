@@ -91,8 +91,6 @@ def test_the_hook_on_the_input_side_projects_the_input(tiny_model_and_tokenizer)
     hook = AblationHook(model, [0], r, {0: 0.5}, targets="in", input_alphas={0: 0.5})
     hook.attach()
     before = model.get_submodule("model.layers.0.self_attn.q_proj").weight.detach().clone()
-    out = model(**{"input_ids": torch.tensor([[1, 2, 3]]),
-                   "attention_mask": torch.ones((1, 3), dtype=torch.long)}).last_hidden_state
     hook.remove()
 
     # The hook changed what the module read, not what the weight holds.
