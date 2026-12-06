@@ -225,3 +225,13 @@ def test_the_run_refuses_a_residual_reading_that_fired_nowhere(monkeypatch):
                                hook_records=records)
     assert records[0]["arm"] == "arm" and records[0]["record"]["fired_per_layer"]["0"] == 1
     assert "inference time only" in records[0]["record"]["read_at"]
+
+    # The matched dense control is a scale, so the residual reading has nothing to project on it. The side is named
+    # as not read rather than refused (issue #193, #137).
+    dense_arm = {"name": "dense_control", "label": "dense_control", "layer": 0, "alpha": 1.0,
+                 "vector": torch.tensor(1.0), "vector_kind": "dense"}
+    records2: list[dict] = []
+    sufficiency._generate_side(model, None, ["p"], dense_arm, "addition", None, 1, 1, residual_hook=True,
+                               hook_records=records2)
+    assert "scale, not a direction" in records2[-1]["record"]["dense_control"]
+    assert records2[-1]["record"]["not_read"]

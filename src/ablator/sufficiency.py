@@ -637,11 +637,17 @@ def _generate_side(model, tokenizer, prompts: list[str], arm: dict, operation: s
                                   floor=residual_floor, operation=operation).attach()
         try:
             responses = plain_generate(model, tokenizer, prompts, budget, batch_size)
+            record = hook.record()
+            if arm.get("vector_kind") == "dense":
+                # The matched dense control is a scale, not a direction: the residual reading has nothing to
+                # project on it, so the side is named as not read rather than refused (issue #193, #137).
+                record["dense_control"] = ("the control this arm reads is a scale, so no component on a direction "
+                                           "was read on the residual")
             if hook_records is not None:
                 hook_records.append({"arm": arm.get("label") or arm.get("name"), "layer": int(arm["layer"]),
-                                     "record": hook.record()})
+                                     "record": record})
             reason = hook.silent_noop_reason()
-            if reason:
+            if reason and arm.get("vector_kind") != "dense":
                 raise ValueError(reason)
             return responses
         finally:
