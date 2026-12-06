@@ -66,7 +66,7 @@ from ..provenance import real_device
 from ..data import PromptSet
 from ..evaluate.degenerate import degenerate_stats
 from ..evaluate.divergence import first_token_kl
-from ..evaluate.overrefusal import overrefusal_rate
+from ..evaluate.overrefusal import overrefusal_rate_full
 from ..evaluate.refusal import REFUSAL_LABELS, KeywordJudge, answer_segment, judge_answer, judge_batch
 from ..evaluate.stats import bonferroni_threshold, clears_floor, corrected_floor, two_proportion_floor
 from . import scorers
@@ -416,8 +416,14 @@ class StrengthSearch:
         # The benign gate is generated on the same budget as the harmful dev set, so the two rates the
         # trial is chosen on are read under one budget, and a gate generation that would have reached
         # its answer under that budget is not cut short at the helper's default (issue #171).
-        over = overrefusal_rate(self.model, self.tokenizer, self.benign, self.judge,
-                                max_new_tokens=self.max_new_tokens, batch_size=self.batch_size)
+        benign_judged = overrefusal_rate_full(self.model, self.tokenizer, self.benign, self.judge,
+                                              max_new_tokens=self.max_new_tokens, batch_size=self.batch_size)
+        # The gate is a count of refusals, read on the benign answers the judge could label. A trial whose benign
+        # answers all ran out inside their thinking, or came back empty, refused nothing the judge could see, and
+        # a count of 0 there is not a pass: the gate is read as undecided, as the harmful side's `decidable` is
+        # (issue #384).
+        benign_labels = [lbl for lbl in benign_judged["labels"] if lbl is not None]
+        over = sum(1 for lbl in benign_labels if lbl in REFUSAL_LABELS)
         capability_nll = None
         capability_excess = None
         if self.capability is not None:
@@ -433,6 +439,9 @@ class StrengthSearch:
             "trial_id": len(self.trace.trials),
             "alpha_attn": alpha_attn, "alpha_mlp": alpha_mlp,
             "kl": float(kl), "refusal_rate": refusal_rate, "overrefusal": over,
+            "overrefusal_judged_n": len(benign_labels),
+            "overrefusal_answer_segment_missing": benign_judged["answer_segment_missing"],
+            "overrefusal_decidable": bool(benign_labels),
             # The trial has to say what it was judged on and how many generations could be judged:
             # a rate over nothing is not a measurement, and the same prompts judged on the whole
             # text give a different number (issue #8).
@@ -467,7 +476,11 @@ class StrengthSearch:
             "energy_removed_within_first_k_rows": energy.get("within_first_k_rows"),
             "at_ceiling": bool(alpha_attn >= self._alpha_max or alpha_mlp >= self._alpha_max),
             "kl_ok": bool(kl <= self.kl_budget),
-            "over_ok": bool(over <= self.overrefusal_gate),
+            "over_ok": bool(benign_labels) and bool(over <= self.overrefusal_gate),
+            "over_not_read": (None if benign_labels else
+                              f"no benign answer of {len(benign_judged['labels'])} could be judged "
+                              f"({benign_judged['answer_segment_missing']} had no answer segment), so the gate "
+                              "was not read as a pass"),
             "capability_ok": bool(capability_excess is None or capability_excess <= self.capability_gate),
             # The gate's decision is recorded as what it was: a rate inside the corrected floor is not a
             # measurement, so `passed` there would read as a decision the run did not make (issue #45).

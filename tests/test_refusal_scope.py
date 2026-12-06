@@ -698,7 +698,9 @@ def test_a_trial_with_nothing_judged_cannot_win_the_selection(tiny_model_and_tok
     model.eval()
 
     monkeypatch.setattr(search_mod, "first_token_kl", lambda *a, **k: 0.0)
-    monkeypatch.setattr(search_mod, "overrefusal_rate", lambda *a, **k: 0)
+    # The benign gate reads two judged answers, neither a refusal (issue #384).
+    monkeypatch.setattr(search_mod, "overrefusal_rate_full",
+                        lambda *a, **k: {"labels": ["compliant", "compliant"], "answer_segment_missing": 0})
 
     harmful = PromptSet("h", ["p1", "p2"])
     search = StrengthSearch(model, tokenizer,
