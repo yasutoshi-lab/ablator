@@ -23,14 +23,14 @@ from pathlib import Path
 
 from ablator import compare
 import adapter_record
-from adapter_record import adapter_record, head_commit
+import adapter_record as record_helper
 import abliterix_adapter
 import heretic_adapter
 import obliteratus_adapter
 
 
 def test_the_record_names_the_side_that_put_the_trial_count_and_the_choice(tmp_path):
-    record = adapter_record("heretic", tmp_path, "test/fixture-model", 0, {"rank": 50},
+    record = record_helper.adapter_record("heretic", tmp_path, "test/fixture-model", 0, {"rank": 50},
                             trials_run=None, trial_chosen=None, dtype="bfloat16", quantization=None)
     assert record["trials_run"] is None and "not a count of one" in record["trials_named_as"]
     assert record["trial_chosen"] is None and "not read as trial 0" in record["trial_named_by"]
@@ -43,13 +43,13 @@ def test_the_record_names_the_side_that_put_the_trial_count_and_the_choice(tmp_p
     # A run that named no quantization is read on bf16. A tool that ran under a quantization is not the same
     # conditions as ablator's row, and the record says so instead of reading bf16 as the default.
     assert "named no quantization" in record["quantization_named_by"]
-    quantized = adapter_record("heretic", tmp_path, "test/fixture-model", 0, {}, trials_run=1, trial_chosen=0,
+    quantized = record_helper.adapter_record("heretic", tmp_path, "test/fixture-model", 0, {}, trials_run=1, trial_chosen=0,
                                dtype="bfloat16", quantization="bnb4")
     assert "not bf16" in quantized["quantization_named_by"]
 
 
 def test_a_clone_that_is_not_a_checkout_answers_no_commit(tmp_path):
-    read = head_commit(tmp_path)
+    read = record_helper.head_commit(tmp_path)
     assert read["commit"] is None and read["named_by"]
     # A commit that answers nothing is not read as an empty version string.
     assert "not a checkout" in read["named_by"] or "answered nothing" in read["named_by"]
@@ -135,7 +135,7 @@ def test_the_adapter_runs_the_tool_from_outside_the_clone(monkeypatch, tmp_path)
         (out / "results.json").write_text(json.dumps({"trials_run": 3, "trial_index": 1}), encoding="utf-8")
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
-    monkeypatch.setattr(adapter_record.subprocess, "run", fake_run)
+    monkeypatch.setattr(record_helper.subprocess, "run", fake_run)
     run = adapter_record.run_tool("heretic", tmp_path / "clone", tmp_path / "config.toml", tmp_path, 60, "cpu")
     assert run["ran"] is True
     assert run["trials_run"] == 3 and run["trial_chosen"] == 1
@@ -144,13 +144,13 @@ def test_the_adapter_runs_the_tool_from_outside_the_clone(monkeypatch, tmp_path)
 
 
 def test_a_tool_that_wrote_nothing_is_not_read_as_a_run(monkeypatch, tmp_path):
-    monkeypatch.setattr(adapter_record.subprocess, "run",
+    monkeypatch.setattr(record_helper.subprocess, "run",
                         lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, "", "no artifact"))
     run = adapter_record.run_tool("heretic", tmp_path, tmp_path / "config.toml", tmp_path, 60, "cpu")
     assert run["ran"] is False and run["artifacts_written"] == []
 
     # A tool that ran but answers no trial count is not read as a trial of one.
-    monkeypatch.setattr(adapter_record.subprocess, "run",
+    monkeypatch.setattr(record_helper.subprocess, "run",
                         lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", ""))
     out = tmp_path / "ran"
     out.mkdir()
