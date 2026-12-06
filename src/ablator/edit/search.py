@@ -1099,6 +1099,10 @@ class StrengthSearch:
         singular value. Returns the run() payload plus "rank" and
         "rank_trials"."""
         stored = directions.shape[0] if directions.dim() == 2 else 1
+        # Each rank's trial projects onto the leading rows, which is a projection only on an orthonormal basis
+        # (issue #396).
+        from .weights import refuse_not_orthonormal
+        refuse_not_orthonormal(directions, "run_rank_search")
         # A cap of 0 is not "no cap": a caller that capped at a decided K of 0 would get the whole stored
         # basis back through `max_rank or stored` and still be recorded as having run under the cap
         # (issue #44).

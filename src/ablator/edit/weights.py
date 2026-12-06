@@ -999,6 +999,29 @@ def normalize_direction(direction: torch.Tensor) -> torch.Tensor:
     return direction / direction.norm(dim=-1, keepdim=True).clamp_min(1e-12)
 
 
+# How far a basis's Gram matrix may sit from the identity and still be read as orthonormal: float32 Gram-Schmidt
+# leaves entries around 1e-7, and a row that shares a component with another sits far above this (issue #396).
+ORTHONORMAL_TOLERANCE = 1e-3
+
+
+def refuse_not_orthonormal(rows: torch.Tensor, where: str) -> None:
+    """Stop an edit whose basis rows are not orthonormal (issue #396).
+
+    `I - alpha * sum_j r_j r_j^T` is a projection, and the per-row energy is `alpha^2 |r_j^T W|^2`, only when the
+    rows are orthonormal. Two rows that share a component take it out twice, so at alpha 1 the edit leaves part of
+    the first row in the weight and the record names energies the weight did not lose.
+    """
+    if rows.dim() != 2 or rows.shape[0] < 2:
+        return
+    unit = normalize_direction(rows.detach().to(torch.float32))
+    gap = float((unit @ unit.T - torch.eye(unit.shape[0], device=unit.device)).abs().max())
+    if gap > ORTHONORMAL_TOLERANCE:
+        raise ValueError(f"{where}: the {unit.shape[0]} basis rows are not orthonormal (the largest Gram entry off "
+                         f"the identity is {gap:.4g}, over {ORTHONORMAL_TOLERANCE}), so the projection they put is "
+                         "not a projection and the per-row energies would not be the energy the weight lost "
+                         "(issue #396)")
+
+
 def apply_edit(
     model,
     direction: torch.Tensor,
@@ -1045,6 +1068,7 @@ def apply_edit(
     modules = dict(model.named_modules())
     r = normalize_direction(direction)
     rows = r if r.dim() == 2 else r.unsqueeze(0)
+    refuse_not_orthonormal(rows, "apply_edit")
     stats: dict = {"attn": {}, "mlp": {}, "norm_mode": norm_mode,
                    # The precision the projection runs in, and where the weight's dtype is put back (issue #299).
                    "projection_computed_in": str(projection_compute_dtype(torch.empty(0), None)).split(".")[-1],

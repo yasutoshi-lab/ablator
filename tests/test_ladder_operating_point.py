@@ -348,7 +348,8 @@ def test_the_ladder_records_the_rank_next_to_the_decided_k(tiny_model_and_tokeni
                    "--budget", "8", "--degeneration-gate", "0.02", "--device", "cpu"]
 
     direction = tmp_path / "direction.safetensors"
-    save_file({"direction": torch.ones(3, 32, dtype=torch.float64)}, str(direction))
+    # Three orthonormal rows: the edit refuses a basis whose rows share a component (issue #396).
+    save_file({"direction": torch.eye(32, dtype=torch.float64)[:3].contiguous()}, str(direction))
     stability = tmp_path / "stability.json"
     stability.write_text(json.dumps({"model": "m", "pool": "pool_gsm8k_n100", "layer": 38,
                                      "components": 3, "component_energy_share": [0.6, 0.25, 0.15],

@@ -97,7 +97,9 @@ def test_taxonomy_split_two_stage_edit(tiny_model_and_tokenizer, tmp_path):
     from ablator.cli import _load_direction
     d0 = _load_direction(run_dir)
     torch.manual_seed(3)
-    d1 = torch.nn.functional.normalize(torch.randn_like(d0), dim=0)
+    d1 = torch.randn_like(d0)
+    # The deflection row is orthogonal to the refusal row, as extract now puts it (issue #396).
+    d1 = torch.nn.functional.normalize(d1 - (d1 @ d0) / (d0 @ d0) * d0, dim=0)
     safetensors.torch.save_file({"direction": torch.stack([d0, d1]).contiguous()},
                                 run_dir / "direction" / "direction.safetensors")
     geo_path = run_dir / "direction" / "geometry.json"
