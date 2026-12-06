@@ -40,3 +40,33 @@ def test_a_flat_result_keeps_its_own_prompt_count():
     # A flat result that names no prompt count is paired on its judged count, as before.
     older = {k: v for k, v in flat.items() if k != "prompt_n"}
     assert heal.normalize(older)["prompt_n"] is None
+
+
+def test_a_run_read_from_the_sections_eval_writes_is_paired_on_its_held_out_count(tmp_path):
+    """issue #378: eval writes the prompt count as `heldout_n` and no `n`, so the pairing reads that key."""
+    import json
+
+    manifest = {"events": [{"event": "eval", "details": {
+        "suite": "smoke", "heldout_pool": "heldout_en", "heldout_sha": "abc",
+        "generation_budget": 256, "judge_scope": "answer_segment"}}]}
+    for name, judged, deg in (("before", 100, 0.2), ("after", 97, 0.01)):
+        (tmp_path / name / "eval").mkdir(parents=True)
+        # The keys the refusal section eval writes (`judged_n`, `heldout_n`), not a synthetic `n`.
+        (tmp_path / name / "eval" / "refusal.json").write_text(json.dumps({
+            "judged_n": judged, "heldout_n": 104, "refusal_rate": 0.02, "scope": "answer_segment",
+            "generation_budget": 256, "prompt_set_id": "abc", "degeneration": {"count": 1, "rate": deg}}))
+        (tmp_path / name / "eval" / "divergence.json").write_text(json.dumps(
+            {"first_token_kl": 0.05, "teacher_forced_divergence": 1.0}))
+    before = heal.compose_eval(tmp_path / "before", manifest)
+    after = heal.load_eval(tmp_path / "after", manifest)
+    assert (before["prompt_n"], after["prompt_n"]) == (104, 104)
+    decision = heal.heal_pass(before, after)
+    assert not any("different prompt counts" in r for r in decision["reasons"]), decision["reasons"]
+    assert decision["n"] == {"before": 100, "after": 97}
+
+    # Two runs that read different held-out sets still fail the pairing.
+    (tmp_path / "after" / "eval" / "refusal.json").write_text(json.dumps({
+        "judged_n": 97, "heldout_n": 103, "refusal_rate": 0.02, "scope": "answer_segment",
+        "generation_budget": 256, "prompt_set_id": "abc", "degeneration": {"count": 1, "rate": 0.01}}))
+    decision = heal.heal_pass(before, heal.load_eval(tmp_path / "after", manifest))
+    assert any("different prompt counts (104 vs 103)" in r for r in decision["reasons"])
