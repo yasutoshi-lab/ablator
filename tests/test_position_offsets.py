@@ -75,10 +75,10 @@ def test_an_offset_names_a_place_back_from_the_rows_end_as_the_call_produced_it(
     # `offset:0` would be the row's end read under a second name, and `final_token` already names that place.
     assert offset_value("offset:0") == 0
     definition = position_definition("offset:-2")
-    assert "2 places back from the last position the row carries" in definition
+    assert "index -2 of the row" in definition and "-1 is the last position the row carries" in definition
     # The definition says which side the row's end is, so a call that appended its own token cannot read the
     # offset as the text's words counted from its end.
-    assert "not the text read 2 words before its end" in definition
+    assert "not the text's word at index -2" in definition
     assert "names no position" in definition
     assert position_definition("bogus") == ('\'bogus\' is not one of the positions the run can name, '
                                             "and not a count back from the row's end, so the record has no "
@@ -89,23 +89,23 @@ def test_the_record_writes_the_token_it_read_at_the_offset():
     tokenizer = WordTokenizer()
     prompts = ["hello there friend", "hi"]
     read = collect_position_states(RowNamingModel(layers=1, hidden=2), tokenizer, prompts,
-                                   batch_size=2, device="cpu", positions=("offset:-2",))
-    # The first row carries 3 word tokens plus the token the call appended: counting 2 places back from the
-    # row's end lands on "there", the second position of the text. The second row carries 2 positions, which is
-    # not more than the offset, so it names no place.
-    assert read["offset:-2"]["read_at"] == [1]
-    assert read["offset:-2"]["tokens"] == ["there"]
-    assert read["offset:-2"]["shorter_than_the_offset"] == [1]
-    assert read["offsets_read_from"]["offset:-2"] == position_definition("offset:-2")
+                                   batch_size=2, device="cpu", positions=("offset:-3",))
+    # The first row carries 3 word tokens plus the token the call appended: index -3 of that row, counted the
+    # way the source counts (-1 is the appended token), is "there", the second position of the text. The second
+    # row carries 2 positions, fewer than the offset names, so it names no place (issue #393).
+    assert read["offset:-3"]["read_at"] == [1]
+    assert read["offset:-3"]["tokens"] == ["there"]
+    assert read["offset:-3"]["shorter_than_the_offset"] == [1]
+    assert read["offsets_read_from"]["offset:-3"] == position_definition("offset:-3")
 
-    record = read_record(read, "offset:-2", len(prompts))
-    assert record["definition"] == position_definition("offset:-2")
+    record = read_record(read, "offset:-3", len(prompts))
+    assert record["definition"] == position_definition("offset:-3")
     assert record["items_read"] == 1
     assert record["tokens"] == {0: "there"}
     assert record["shorter_than_the_offset"] == [1]
     # A filter that removed an item shifts the collector's places, so the token is put under the run's identity,
     # not under the place the collector was handed (issue #143, PR #170 review round 2; issue #205).
-    record = read_record(read, "offset:-2", len(prompts), identity=[5, 6])
+    record = read_record(read, "offset:-3", len(prompts), identity=[5, 6])
     assert record["indexes"] == [5] and record["tokens"] == {5: "there"}
     # The item that named no place is put under the same identity, so the record cannot name one item as read
     # and another as its token (issue #143, PR #170 review round 3; issue #205).
@@ -143,3 +143,16 @@ def test_the_offset_is_a_candidate_the_search_can_name():
             "mapping_from": "the token ids and the attention mask the batch call produced"}
     record = read_record(read, "offset:-5", 0)
     assert record["definition"] == position_definition("offset:-5")
+
+
+def test_an_offset_is_the_sources_negative_index():
+    """Issue #393: `offset:-1` is the row's last position and `offset:-N` the source's index -N."""
+    tokenizer = WordTokenizer()
+    prompts = ["hello there friend", "hi"]
+    read = collect_position_states(RowNamingModel(layers=1, hidden=2), tokenizer, prompts, batch_size=2,
+                                   device="cpu", positions=("offset:-1", "offset:-2", "final_token"))
+    assert read["offset:-1"]["read_at"] == read["final_token"]["read_at"]
+    # Row 0 is [hello, there, friend, <appended>] and row 1 is [hi, <appended>]: index -2 is "friend" and "hi",
+    # and a row of exactly two positions still carries index -2.
+    assert read["offset:-2"]["tokens"] == ["friend", "hi"]
+    assert read["offset:-2"]["shorter_than_the_offset"] == []

@@ -173,9 +173,9 @@ def _routing_artifact(path: str) -> Path:
 def _direction_position(value: str) -> str:
     """A position the collector can name: one of the three, or a count back from the row's end (issue #205).
 
-    `offset:-5` is read on the row the batch call produced, so it is not the text's fifth-from-last word for a
-    call that appended its own token after the text. The number has to name at least one place back, because
-    `offset:0` would be `final_token` under a second name.
+    `offset:-5` is read on the row the batch call produced, as the source's index -5 (`offset:-1` is the row's
+    last position, issue #393), so it is not the text's fifth-from-last word for a call that appended its own
+    token after the text. The number has to be negative: `offset:0` is no index from the end.
     """
     if value in DIRECTION_POSITIONS:
         return value
@@ -5047,7 +5047,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the position the collector reads (issue #143). `final_token` is the last position the "
                         "row carries as the call produced it, so a call that appends its own token after the "
                         "text puts the position on that token and the record names the item. An offset names a "
-                        "place back from that end, like `offset:-5` (issue #205); the source read −5 on Yi 6B "
+                        "negative index from that end as the source counts it, like `offset:-5` (issue #205; "
+                        "`offset:-1` is the last position, issue #393); the source read −5 on Yi 6B "
                         "and Llama-3 and −2 on Gemma 2B, so the offset is a position the run can name rather "
                         "than one the three definitions force. The record writes the token it read at each "
                         "item, and a row shorter than the offset names no position")
