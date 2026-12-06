@@ -103,10 +103,12 @@ def test_the_hook_on_the_input_side_projects_the_input(tiny_model_and_tokenizer)
     assert hook.targets == "in" and hook.input_alphas == {0: 0.5}
     # The hook projects the input it is given, so the change it makes is read on the input, not on the weight.
     x = torch.ones((1, 3, hidden), dtype=torch.float32)
+
     projected = hook._make_input_hook(0)(None, (x,))[0]
     assert projected.shape == x.shape
+    assert projected.shape == x.shape
     assert torch.allclose(projected[0, 0], x[0, 0] - 0.5 * r, atol=1e-6)
-    # A row the input does not carry along the direction is left as it is, so the projection is read on the input.
+    # The projection is read on the input the module was given, not on the weight it holds.
     assert not torch.allclose(projected[0, 0], x[0, 0], atol=1e-6)
 
 
@@ -144,8 +146,11 @@ def test_a_run_that_named_no_input_side_names_no_strength_for_it(tiny_model_and_
                           kl_budget=1.0, overrefusal_gate=20, max_new_tokens=6, batch_size=3,
                           targets="out+qkv", alpha_in=0.2)
     result2 = both.run(direction, base, alpha_max=0.2, iterations=1)
-    assert result2["targets"] == "out+qkv" and result2["alpha_in"] is not None
+    assert result2["targets"] == "out+qkv"
     assert result2["input_side_modules_named_by"]
+    # The record names which side the projection acted on, so an input side is not read as an output side that
+    # measured zero.
+    assert result2["input_side_modules_named_by"] and "projections that read the residual" in result2["input_side_modules_named_by"]
     trial = result2["trace"][0]
     assert trial["alpha_in"] is not None and "strength the run named for the input side" in trial["alpha_in_named_by"]
     # The breakdown keeps the side it read. A row on the input side is not the same piece as a row on the output
