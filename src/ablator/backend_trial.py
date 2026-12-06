@@ -76,8 +76,7 @@ def main(argv: list[str] | None = None) -> int:
               "device_index_in_the_child": args.device_index,
               "free_before_bytes": backend.card_free(args.device_index)}
     try:
-        engine = backend.build_vllm_engine(settings, args.model, device_index=args.device_index,
-                                     revision=args.revision)
+        engine = backend.build_vllm_engine(settings, args.model, revision=args.revision)
         # The engine answers which tokenizer it reads through `get_tokenizer()`. The record names that path,
         # because the parent's tokenizer was loaded for the length count and is not the path the labels came from
         # (issue #159, PR #160 review round 1). An engine that answers nothing is named as not read, so a missing

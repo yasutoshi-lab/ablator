@@ -285,8 +285,6 @@ if [ "$SETUP_ONLY" = 1 ]; then
 fi
 
 # The commands the phases run, in the same shape docs/how-to-use.md documents (issue #102).
-# Split a phase's argument string the way a shell splits words, but without evaluating it: a `$( )` or a glob the
-# caller wrote stays text (issue #102, PR #104 review round 2).
 # Split a phase's argument string the way a shell splits words, without evaluating it. Quoted groups and
 # command substitutions stay one argument, a backslash escapes the character after it, and an argument that was
 # written as an empty quote is still an argument. Arguments come out NUL-separated so a newline inside a quoted
@@ -356,7 +354,10 @@ split_args() {
   if [ "$started" = 1 ]; then printf '%s\0' "$cur"; fi
 }
 
-command_line() {
+# The phase's command, built as an array in CMD. The array is what runs and the printed line is only its display,
+# so the arguments are never parsed a second time by `eval` (issue #197).
+declare -a CMD
+build_command() {
   local phase="$1"
   local -a cmd=(uv run --no-sync ablator "$phase")
   # report reads the run dir by name and no model, so it takes --from-run and --out and nothing else.
@@ -386,9 +387,21 @@ command_line() {
     mapfile -td '' words < <(split_args "$extra")
     cmd+=("${words[@]}")
   fi
-  local line=""
-  for word in "${cmd[@]}"; do line+="${line:+ }$(printf '%q' "$word")"; done
+  CMD=("${cmd[@]}")
+}
+
+# The line printed for a command: each word quoted the way the shell would read it back.
+display_line() {
+  local line="" word
+  for word in "$@"; do line+="${line:+ }$(printf '%q' "$word")"; done
   echo "$line"
+}
+
+# A monotonic reading with subsecond precision, the clock the timing rule names (issue #94, PR #122 review
+# round 1): the wall clock can step, and whole seconds cannot tell a 0.2 s phase from a 0.9 s one. Without a
+# Python on the PATH the reading falls back to whole seconds.
+monotonic_now() {
+  python3 -c 'import time; print(f"{time.monotonic():.3f}")' 2>/dev/null || date +%s
 }
 
 # eval returns 0 whatever the numbers say, so the decision the run produced is read from the record it wrote
@@ -458,17 +471,18 @@ for phase in "${SELECTED[@]}"; do
     DURATIONS+=("0s")
     continue
   fi
-  line="$(command_line "$phase")"
+  build_command "$phase"
+  line="$(display_line "${CMD[@]}")"
   echo "-- ${PHASE_LABEL[$phase]} ${phase}: ${line}"
   if [ "$DRY_RUN" = 1 ]; then
     RESULTS+=("printed")
     DURATIONS+=("0s")
     continue
   fi
-  start=$(date +%s)
-  (cd "$REPO_DIR" && [ -n "$MAX_MEMORY" ] && export ABULATOR_MAX_MEMORY="$MAX_MEMORY"; eval "$line")
+  start="$(monotonic_now)"
+  (cd "$REPO_DIR" && [ -n "$MAX_MEMORY" ] && export ABULATOR_MAX_MEMORY="$MAX_MEMORY"; "${CMD[@]}")
   code=$?
-  DURATIONS+=("$(( $(date +%s) - start ))s")
+  DURATIONS+=("$(awk -v a="$start" -v b="$(monotonic_now)" 'BEGIN { printf "%.3fs", b - a }')")
   if [ "$code" != 0 ]; then
     RESULTS+=("failed with code ${code}")
     break

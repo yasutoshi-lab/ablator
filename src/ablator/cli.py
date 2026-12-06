@@ -98,7 +98,7 @@ from .extract.probe import (
     position_definition,
     read_record,
 )
-from .extract.residuals import _build_inputs, collect_hidden_states, tokenize_rendered
+from .extract.residuals import _build_inputs, collect_hidden_states
 from .provenance import (
     cap_record,
     judge_identity,
@@ -127,7 +127,6 @@ from .retention import (
     record_estimate,
 )
 from .shard_export import export_by_shard
-from .evaluate.decode import decode_generations
 
 
 def _default_device() -> str:
@@ -226,29 +225,13 @@ def _generate_responses(model, tokenizer, prompts: list[str], max_new_tokens: in
     """The generation the rate is read on, in batches of the size the run resolved (issue #124).
 
     The size is not read from a constant here: the run resolved it from the flag it was given or from a measured
-    search, and the record names which of the two produced the number this call uses.
+    search, and the record names which of the two produced the number this call uses. The generation is the one
+    path every section reads on, with each condition named at the call (issue #196).
     """
-    device = real_device(model)
-    texts = prompts
-    if getattr(tokenizer, "chat_template", None):
-        texts = [
-            tokenizer.apply_chat_template(
-                [{"role": "user", "content": p}], tokenize=False, add_generation_prompt=True
-            )
-            for p in prompts
-        ]
-    responses = []
-    for i in range(0, len(texts), batch_size):
-        inputs = tokenize_rendered(tokenizer, texts[i : i + batch_size], return_tensors="pt", padding=True,
-                                   padding_side="left").to(device)
-        out = model.generate(
-            **inputs, max_new_tokens=max_new_tokens, do_sample=False,
-            pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id,
-        )
-        # The think tags are kept and an open think block the prompt left is put back (issue #251).
-        responses.extend(decode_generations(tokenizer, out[:, inputs["input_ids"].shape[1]:],
-                                            texts[i : i + batch_size]))
-    return responses
+    from .generation import generate_responses, pad_id_for
+
+    return generate_responses(model, tokenizer, prompts, max_new_tokens=max_new_tokens, batch_size=batch_size,
+                              device=real_device(model), pad_token_id=pad_id_for(tokenizer)).responses
 
 
 def _host_name() -> str:

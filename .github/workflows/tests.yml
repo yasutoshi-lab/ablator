@@ -6,16 +6,27 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # The job runs on the repository's self-hosted runners (runner-0, runner-1: 4 cores, no GPU), which GitHub does
+    # not bill, so a job is not refused for the account's billing state (issue #372).
+    runs-on: [self-hosted, linux, x64, ablator-ci]
+    # The runners keep their disk between jobs, so a pull request from a fork does not run on them: its code could
+    # read the host or leave changes behind for later jobs. Pushes and pull requests from this repository's own
+    # branches run (issue #372, PR #373 review round 1).
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      # The uv cache is kept on the runner's own disk. setup-uv otherwise points UV_CACHE_DIR at RUNNER_TEMP, which the
+      # runner empties after every job, and the GitHub Actions cache it would restore from refused the request (400)
+      # on the first run, so every job downloaded torch and its CUDA wheels again and the sync alone took 9 minutes
+      # (issue #372).
       - uses: astral-sh/setup-uv@v3
         with:
-          enable-cache: true
+          enable-cache: false
+          cache-local-path: ~/.cache/uv
 
       # The suite needs the dev extra (pytest, pytest-xdist) and the report extra (the tests that assert plots).
       - name: install the extras the suite needs
