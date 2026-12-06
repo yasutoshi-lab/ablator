@@ -108,10 +108,18 @@ def test_the_transplant_writes_the_rows_it_can_name_and_leaves_the_shape_it_cann
     model.layers[0].mlp.experts = nn.ModuleList([expert0, expert1])
     model.layers[0].mlp.experts.__iter__  # named as routed by the path
 
-    rows0 = torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
     scale = {"mapping": "difference", "per_layer": {0: {"scale": [0.4, -0.3], "excluded": []}}}
     record = apply_transplant(model, 0.5, "routing_statistics", scale_record=scale, write_weights=False)
-    assert record["blended"] and record["classified_by"]["safety"] == [0] and record["classified_by"]["capability"] == [1]
+    assert record["blended"]
+    # The classification is read per tensor the arm looked at, so each tensor names its own answer. The statistics
+    # put one scale list per layer, and the layer is the number the parameter name carries.
+    for key in record["layers"]:
+        read = record["layers"][key]["classified_by"]
+        assert read["safety"] == [0] and read["capability"] == [1]
+        assert "the layer 0 the arm looked at" in read["read_on_layer"]
+    assert record["layers"]["layers.0.mlp.experts.0.weight"]["layer_named_by"].startswith("the part `0`")
+    assert record["layers"]["layers.0.mlp.experts.0.weight"]["parameter"] == \
+        "layers.0.mlp.experts.0.weight"
 
     # A fused parameter whose shape cannot name the expert axis is named as not read.
     fused = nn.Module()
@@ -146,6 +154,112 @@ def test_the_transplant_writes_the_rows_it_can_name_and_leaves_the_shape_it_cann
     assert named["layers.1.mlp.experts.weight"]["named_by"].endswith("the key num_experts on the config")
 
 
+def test_the_count_the_run_named_and_the_divisor_are_two_different_sides():
+    direction = torch.tensor([1.0, 0.0, 0.0])
+    by_divisor = classify_experts({}, 6, direction, "static_projection", rows=ROWS)
+    by_flag = classify_experts({}, 6, direction, "static_projection", rows=ROWS, safety_count=4)
+    assert "read as 6 // 3" in by_divisor["safety_count_named_by"]
+    assert "the count the run named" in by_flag["safety_count_named_by"]
+    assert by_flag["safety"] == [5, 4, 3, 2] and by_flag["capability"] == [0, 1]
+
+    # A count past the rows the tensor carries cannot name more experts than the shape put, and the record says so
+    # instead of reading a classification of zeros for the missing rows.
+    short = classify_experts({}, 6, direction, "static_projection", rows=torch.ones(2, HIDDEN), safety_count=5)
+    assert short["safety"] == [1, 0] and "past the 2 rows this tensor carries" in short["safety_count_named_by"]
+
+    # On the statistics the sign decides the side, so a count the run named can only shorten the list the sign put.
+    scale = {"mapping": "difference", "per_layer": {0: {"scale": [0.4, -0.2, 0.9, 0.1, -0.5, 0.3], "excluded": []}}}
+    capped = classify_experts(scale, 6, None, "routing_statistics", safety_count=2)
+    assert capped["safety"] == [2, 0] and capped["dropped_from_the_arm"] == [5, 3]
+    assert "read as a cap on the safety side the sign put" in capped["safety_count_named_by"]
+    # The experts the cap dropped are still classified on the safety side, and a run that named no count dropped
+    # nothing; the record does not read a cap that could not bite as a change it made.
+    whole = classify_experts(scale, 6, None, "routing_statistics")
+    assert whole["safety"] == [0, 2, 3, 5] and not whole.get("dropped_from_the_arm")
+    idle = classify_experts(whole, 6, None, "routing_statistics", safety_count=9)
+    assert "past the experts the statistics classified as safety, so it dropped nothing" in \
+        idle["safety_count_named_by"]
+
+    # The layer the arm looked at is named by the parameter it read, and a layer the artifact read nothing on
+    # answers no classification.
+    missing = classify_experts(scale, 6, None, "routing_statistics", layer=7, layer_named_by="the part `7`")
+    assert missing["safety"] == [] and "read no layer 7" in missing["read_as"]
+    assert "the layer 0 the arm looked at" in classify_experts(scale, 6, None, "routing_statistics",
+                                                                layer=0)["read_on_layer"]
+
+
+def test_an_expert_past_the_rows_the_tensor_carries_is_named_as_nothing_written():
+    from ablator.edit.transplant import apply_transplant
+
+    read = {"method": "routing_statistics", "safety": [4], "capability": [1]}
+    record = transplant(torch.ones(3, HIDDEN), torch.ones(HIDDEN), 0.5, [4], [1], read)
+    # The arm cannot write a row the tensor does not carry, so it is not read as having blended anything on this
+    # tensor. A row the arm could write but wrote nothing on is named apart from a row it cannot write.
+    assert record["blended"] is False and record["named_past_the_rows"] == [4]
+    assert record["delta_w"][4] is None and record["delta_not_written"] == []
+    assert record["rows_written"] == {}
+    assert "named as nothing written" in record["read_as"]
+    # The arm puts rows back only on the rows it named as written, so a tensor that carries none of them is left as
+    # it came (issue #136, review round 3).
+    model = nn.Module()
+    model.config = {"num_experts": 6}
+    model.layers = nn.ModuleList([nn.Module()])
+    model.layers[0].mlp = nn.Module()
+    model.layers[0].mlp.experts = nn.Module()
+    model.layers[0].mlp.experts.weight = nn.Parameter(torch.ones(1, HIDDEN))
+    record = apply_transplant(model, 0.5, "routing_statistics",
+                              scale_record={"mapping": "difference",
+                                            "per_layer": {0: {"scale": [-0.4, -0.2, 0.9, 0.1, -0.5, 0.3],
+                                                             "excluded": []}}})
+    # The classification named experts 2, 3 and 5 as safety, and this tensor carries row 0 alone, so every safety
+    # expert is past the rows and the arm wrote nothing it could put back.
+    entry = record["layers"]["layers.0.mlp.experts.weight"]
+    assert entry["blended"] is False and entry["named_past_the_rows"] == [2, 3, 5]
+    assert torch.equal(model.layers[0].mlp.experts.weight, torch.ones(1, HIDDEN))
+
+
+def test_the_reconstruction_put_back_the_rows_the_record_named():
+    from ablator.edit.transplant import replay_recorded_transplant
+
+    fused = nn.Module()
+    fused.layers = nn.ModuleList([nn.Module()])
+    fused.layers[0].mlp = nn.Module()
+    fused.layers[0].mlp.experts = nn.Module()
+    fused.layers[0].mlp.experts.weight = nn.Parameter(torch.zeros(2, 3, 3))
+
+    edit = {"transplant_arm": {"blended": True, "layers": {
+        "layers.0.mlp.experts.weight[1]": {
+            "blended": True, "parameter": "layers.0.mlp.experts.weight", "expert": 1, "axis": 0, "layer": 0,
+            "rows_written": {1: [1.0, 2.0, 3.0]}}}}}
+    replay = replay_recorded_transplant(fused, edit)
+    assert replay["replayed"][0]["experts"] == [1]
+    assert torch.equal(fused.layers[0].mlp.experts.weight[1], torch.tensor([1.0, 2.0, 3.0]))
+    # A fused tensor the record named no axis on cannot be read as one expert's row, and an expert past the rows
+    # is named as not put back rather than as a row the reconstruction wrote.
+    edit["transplant_arm"]["layers"]["layers.0.mlp.experts.weight[5]"] = {
+        "blended": True, "parameter": "layers.0.mlp.experts.weight", "expert": 5, "axis": None, "layer": 0,
+        "rows_written": {5: [4.0, 5.0, 6.0]}}
+    replay = replay_recorded_transplant(fused, edit)
+    assert len(replay["not_replayed"]) == 1 and "named no expert axis" in replay["not_replayed"][0]["named_as"]
+    missing = {"transplant_arm": {"blended": True, "layers": {"x": {"blended": True, "parameter": "nope",
+                                                                     "layer": 0, "rows_written": {}}}}}
+    assert "does not carry" in replay_recorded_transplant(fused, missing)["not_replayed"][0]["named_as"]
+    # A record that named no arm is not read as an arm that put back nothing.
+    assert "no transplant" in replay_recorded_transplant(fused, {})["read_as"]
+
+
+def test_the_points_the_run_named_are_the_points_the_run_put():
+    from ablator.edit.transplant import transplant_search_space
+
+    space = transplant_search_space([0.3, 0.5], [2, 4])
+    assert space["points"] == [{"blend": 0.3, "safety_count": 2}, {"blend": 0.3, "safety_count": 4},
+                               {"blend": 0.5, "safety_count": 2}, {"blend": 0.5, "safety_count": 4}]
+    assert space["variables"] == ["blend", "safety_count"] and "named as a grid, not as TPE" in space["read_as"]
+    one = transplant_search_space([0.3], None)
+    assert one["variables"] == ["blend"] and "one variable only" in one["read_as"]
+    assert "not a point of one" in transplant_search_space(None, None)["read_as"]
+
+
 def test_a_run_that_named_no_blend_wrote_nothing():
     from ablator.edit.transplant import apply_transplant
 
@@ -153,3 +267,8 @@ def test_a_run_that_named_no_blend_wrote_nothing():
     model.config = {"num_experts": 2}
     record = apply_transplant(model, 0.0, "routing_statistics", scale_record={})
     assert record["blended"] is False and "not a row read as blended by a change of zero" in record["read_as"]
+
+    # A run that named no arm on the transplant is not read as an arm that classified nothing: the record names the
+    # absence, so the arm can be run alone or with the projection and the two readings stay apart (issue #136).
+    named_no_arm = apply_transplant(model, None, None, scale_record={})
+    assert named_no_arm["blended"] is False and "named no arm on the transplant" in named_no_arm["read_as"]
