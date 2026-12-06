@@ -56,3 +56,21 @@ def test_the_shard_export_does_not_copy_the_base_card(tmp_path):
     assert publish.CARD_NAME in info["base_card_left_out"]
     assert "README.md" not in info["files_copied"] and "README.md" not in info["hashes"]
     assert not (tmp_path / "out" / "README.md").exists()
+
+
+def test_the_card_carries_the_hub_metadata_the_record_names(tmp_path):
+    """PR #430 review round 3: the card replaces the base's README.md, so it writes the hub fields itself."""
+    import yaml
+
+    meta = lambda m, lic: yaml.safe_load(publish.card_metadata(m, lic).split("---")[1])
+    read = {"license": "apache-2.0", "written_on_card": True}
+    assert meta({"model": "org/base"}, read) == {"library_name": "transformers", "license": "apache-2.0",
+                                                 "base_model": "org/base"}
+    # A license the run did not read and a base loaded from a local path are not written.
+    local = tmp_path / "org" / "base"
+    local.mkdir(parents=True)
+    assert meta({"model": str(local)}, {"written_on_card": False}) == {"library_name": "transformers"}
+    m = manifest(license="mit")
+    write_manifest(tmp_path, m)
+    card, _ = publish.build_card(tmp_path, m)
+    assert card.startswith("---\n") and "license: mit" in card.split("---")[1]

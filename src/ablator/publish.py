@@ -26,9 +26,12 @@ and an upload that answered nothing is not reported as a successful write (issue
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+
+import yaml
 
 from .artifacts import expected_sizes, hash_comparison, hash_file, verify_artifact
 from .report import _rate_key as rate_key
@@ -505,7 +508,28 @@ def build_card(run_dir: Path, manifest: dict, arm: str | None = None,
     line = (f"## License\n\nThe base model's license ({license['license']}) is inherited by this derived model "
             f"(docs/proposal.md 7-D-3).\n" if license.get("written_on_card")
             else f"## License\n\n{license['read_as']}. The card writes no license term the run did not read.\n")
-    return f"{body}\n{line}", license
+    return f"{card_metadata(manifest, license)}{body}\n{line}", license
+
+
+# A hub repo id: an owner and a name. A local path the run loaded from is not a model the hub can link to.
+HUB_ID = re.compile(r"^[A-Za-z0-9][\w.-]*/[\w.-]+$")
+
+
+def card_metadata(manifest: dict, license: dict) -> str:
+    """The YAML block the hub reads a card's metadata from, built from what the record names (issue #391).
+
+    The card replaces the base's README.md, so the hub fields the base's card carried (license, base model,
+    library) would be gone from the derived repo. They are written from the record rather than carried over from
+    the base's card: a license the run did not read is not written, and a base the run loaded from a local path
+    is not named as a hub model (PR #430 review round 3).
+    """
+    meta: dict[str, Any] = {"library_name": "transformers"}
+    if license.get("written_on_card"):
+        meta["license"] = str(license["license"])
+    base = manifest.get("model") or (manifest.get("provenance") or {}).get("source")
+    if isinstance(base, str) and HUB_ID.match(base) and not Path(base).exists():
+        meta["base_model"] = base
+    return "---\n" + yaml.safe_dump(meta, sort_keys=True, allow_unicode=True) + "---\n\n"
 
 
 def hub_publish(repo: str, files: list[Path], *, public: bool, api: Any | None = None) -> dict[str, Any]:
