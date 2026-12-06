@@ -26,6 +26,8 @@ def test_the_heal_adapter_is_its_own_record_part():
     # A run named `heal` still holds edited weights the direction rebuilds (PR #451 review round 1).
     assert record_part("runs/m/heal/artifacts/model.safetensors") == "weight_artifact"
     assert record_part("runs/heal/heal/adapter/adapter_model.safetensors") == "heal_adapter"
+    # A runs root or a model id holding `heal/adapter` does not make the run's edited weights an adapter (round 2).
+    assert record_part("runs/heal/adapter/seed0/artifacts/model.safetensors") == "weight_artifact"
 
 
 def test_a_cited_adapter_that_is_gone_is_named(tmp_path):
