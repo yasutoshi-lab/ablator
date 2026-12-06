@@ -44,3 +44,25 @@ def test_the_record_keeps_the_mode_it_had(tmp_path):
     os.chmod(tmp_path / m.MANIFEST_NAME, 0o600)
     m.append_event(tmp_path, man, "a", v=1)
     assert stat.S_IMODE((tmp_path / m.MANIFEST_NAME).stat().st_mode) == 0o600
+
+
+def test_the_staged_file_is_created_for_its_owner_alone(tmp_path, monkeypatch):
+    """PR #439 review round 2: the staged copy is not readable by others while it is written."""
+    import os
+    import stat
+
+    man = m.init_manifest(tmp_path, model="x", config="c")
+    modes = []
+    real_fsync = os.fsync
+
+    def look(fd):
+        modes.append(stat.S_IMODE(os.fstat(fd).st_mode))
+        return real_fsync(fd)
+
+    monkeypatch.setattr(m.os, "fsync", look)
+    old = os.umask(0o002)
+    try:
+        m.append_event(tmp_path, man, "a", v=1)
+    finally:
+        os.umask(old)
+    assert modes == [0o600]

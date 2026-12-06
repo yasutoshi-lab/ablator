@@ -68,6 +68,13 @@ def load(run_dir: Path) -> dict[str, Any]:
         return yaml.safe_load(f)
 
 
+def _new_file_mode() -> int:
+    """The mode a new record takes: what `open(..., "w")` gives under the process's umask."""
+    mask = os.umask(0)
+    os.umask(mask)
+    return 0o666 & ~mask
+
+
 def write(run_dir: Path, manifest: dict[str, Any]) -> None:
     """Persist the manifest so a failed write leaves the one before it (issue #400).
 
@@ -80,14 +87,15 @@ def write(run_dir: Path, manifest: dict[str, Any]) -> None:
     target = run_dir / MANIFEST_NAME
     staged = run_dir / f".{MANIFEST_NAME}.{os.getpid()}.tmp"
     try:
-        with open(staged, "w", encoding="utf-8") as f:
+        # The staged file holds the whole record, so it is created readable by its owner alone and is given the
+        # record's mode only before it replaces it: a file created under the umask would show a record someone
+        # narrowed to other users while it is written, or after a kill (PR #439 review rounds 1 and 2).
+        fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
-        # The record keeps the mode it had: a file created under the umask would widen a record someone narrowed
-        # (PR #439 review round 1).
-        if target.exists():
-            os.chmod(staged, stat.S_IMODE(target.stat().st_mode))
+        os.chmod(staged, stat.S_IMODE(target.stat().st_mode) if target.exists() else _new_file_mode())
         os.replace(staged, target)
     except BaseException:
         staged.unlink(missing_ok=True)
