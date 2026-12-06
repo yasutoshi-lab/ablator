@@ -693,7 +693,23 @@ def cmd_routing(args: argparse.Namespace) -> int:
                                                                  hook_rows, hook_bias)
         side_effect = arm_side
         prompts = prompt_sets[side_effect].prompts
-        if not prompts:
+        # A transplant record is kept even when the transplant wrote no tensor (its classification found no expert
+        # to mix into), so whether another arm edited the model is read on what it wrote, not on whether its record
+        # exists (PR #444 review round 8).
+        transplant_wrote = any((entry or {}).get("tensors_written")
+                               for entry in ((transplant_record or {}).get("layers") or {}).values())
+        if arm_record is not None and arm_path == "hook" and not hook_handles and not transplant_wrote:
+            # No hook attached on any router and no other arm wrote, so an after reading would read the model as it
+            # came and its shift would name the unedited model agreeing with itself as an edit without side effect
+            # (issue #405).
+            side_effect_record = {"side": side_effect, "arm": arm_record, "transplant_arm": transplant_record,
+                                  "arms_named": [name for name, ran in (("router", arm_mode != "none"),
+                                                                        ("transplant", t_class is not None)) if ran],
+                                  "hook_not_read": hook_not_read,
+                                  "shift": None,
+                                  "read_as": ("the hook attached on no router and no other arm wrote a weight, so "
+                                              "the after side would be the unedited model and no shift is read")}
+        elif not prompts:
             # The hook was attached before the reading, so a side that read no prompt still has to come off. A
             # model that keeps the intervention after the call is not the model the record read (issue #296, #134,
             # review round 6).
@@ -742,9 +758,29 @@ def cmd_routing(args: argparse.Namespace) -> int:
             # The transplant writes on the safety side only, so its targets are the experts it wrote on, read on
             # the layer number the record puts. The tensors the arm looked at but did not write are not read as the
             # arm's effect (issue #136, review round 3).
+            transplanted_layers = []
             for entry in (transplant_record or {}).get("layers", {}).values():
                 targets.setdefault(entry.get("layer"), []).extend(
                     int(e) for e in (entry.get("tensors_written") or {}))
+                if entry.get("tensors_written") and entry.get("layer") is not None:
+                    transplanted_layers.append(entry.get("layer"))
+            # A layer none of whose routers the hook reached (not attached, or a tuple answer left as the module
+            # put it) carries no edit of its own. The record keys the routers by module, and a layer can hold more
+            # than one, so a layer is named only when every router on it went unread, and whether an earlier layer
+            # was edited is passed along: its edit still reaches this layer's input (issue #405, PR #444 review
+            # round 1). Only the hook path is classified: a hook acts on the module it was attached to, so a router
+            # it did not attach to carries no edit. A weight edit acts on the parameter, and routers on other layers
+            # can share it, so a layer the record does not name may still carry the edit (PR #444 review round 4).
+            # A layer the transplant wrote on carries that arm's edit, so it is not named as unreached (issue #136).
+            not_applied = (router_arm.layers_the_edit_did_not_reach(
+                arm_record["layers"], hook_not_read,
+                counted_layers=list(logs[side_effect].table().get("per_layer") or {}),
+                reached_elsewhere=transplanted_layers,
+                # The transplant's record names the layers it wrote on, but an expert parameter shared across layers
+                # carries the write further, so its reach is not known from the record (PR #444 review round 7). A
+                # write whose module path names no layer counts too: it is still a write (PR #444 review round 9).
+                weights_written_elsewhere=transplant_wrote)
+                if arm_record is not None and arm_path == "hook" else {})
             side_effect_record = {"side": side_effect, "arm": arm_record, "transplant_arm": transplant_record,
                                   "arms_named": [name for name, ran in (("router", arm_mode != "none"),
                                                                         ("transplant", t_class is not None)) if ran],
@@ -756,7 +792,8 @@ def cmd_routing(args: argparse.Namespace) -> int:
                                                        "effect (issue #136)"),
                                   "hook_not_read": hook_not_read,
                                   "shift": router_arm.selection_shift(logs[side_effect].table(),
-                                                                      after_log.table(), targets)}
+                                                                      after_log.table(), targets,
+                                                                      not_applied=not_applied)}
     record = routing.save_artifact(counters, scale, Path(args.out), {
         "model": args.model, "arm": args.arm, "position": args.position, "top_k": args.top_k,
         "mapping": args.mapping, "eps": args.eps, "min_weight": args.min_weight, "sets": sets,

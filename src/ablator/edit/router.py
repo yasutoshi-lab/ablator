@@ -460,8 +460,65 @@ def targets_selected(log_table: dict, layer: int, targets: list[int] | None) -> 
     return sorted(e for e in targets if e in seen)
 
 
-def selection_shift(before: dict, after: dict, targets: dict[int, list[int]] | list[int]) -> dict:
+def layers_the_edit_did_not_reach(arm_layers: dict, hook_not_read: list[dict], counted_layers=(),
+                                  reached_elsewhere=(), weights_written_elsewhere: bool = False) -> dict:
+    """The layers none of whose routers the edit reached, each with the reason and whether an earlier layer was
+    edited (issue #405, PR #444 review rounds 1 and 3).
+
+    The record keys the routers by module and a layer can hold more than one, so a layer is named only when every
+    router the arm wrote on it went unread by the hook. A layer the counters read but the arm wrote no router on
+    (it skipped one whose rows it could not match) carries no edit either. A layer below one the edit reached still
+    reads hidden states that edit changed, so the entry says so instead of naming the layer as the unedited model.
+
+    This reads the hook path only: a weight edit acts on a parameter that routers on other layers can share, so
+    a layer the record does not name may still carry it (PR #444 review round 4). For the same reason, when another
+    arm wrote weights in the same run (`weights_written_elsewhere`, the transplant), the layers its record names are
+    not every layer the write reached: an expert parameter shared across layers carries it to a layer the record
+    does not name. Each layer is then named with its reach unknown, so its shift is read and annotated rather than
+    suppressed (PR #444 review round 7).
+    """
+    unread = {entry.get("module"): entry for entry in hook_not_read}
+    modules_by_layer: dict = {}
+    for module_key, arm in arm_layers.items():
+        if arm.get("layer") is not None:
+            modules_by_layer.setdefault(arm.get("layer"), []).append(module_key)
+    # A layer another arm wrote on (the transplant, issue #136) carries that edit, so it is reached too.
+    elsewhere = {str(layer) for layer in reached_elsewhere}
+    reached = [layer for layer, keys in modules_by_layer.items() if any(k not in unread for k in keys)]
+    reached += [int(layer) for layer in elsewhere if str(layer).lstrip("-").isdigit()]
+    out = {layer: {"reason": unread[keys[0]].get("named_as") or "the hook did not read it",
+                   "edited_upstream": any(r < layer for r in reached)}
+           for layer, keys in modules_by_layer.items()
+           if all(k in unread for k in keys) and str(layer) not in elsewhere}
+    for layer in counted_layers:
+        if str(layer) in elsewhere:
+            continue
+        if layer not in modules_by_layer and str(layer) not in {str(k) for k in modules_by_layer}:
+            # The record names no router on this layer, but a projection module two layers share runs the hook for
+            # both while the record names it once, so the record cannot say the hook did not run here. The shift is
+            # read and named as one whose reach is unknown, not suppressed (PR #444 review round 6).
+            out[layer] = {"reason": "the arm's record names no router on this layer, so whether the hook ran there "
+                                    "is not known (a module two layers share is named once)",
+                          "edited_upstream": any(int(r) < int(layer) for r in reached), "reach_unknown": True}
+    if weights_written_elsewhere:
+        for entry in out.values():
+            if not entry.get("reach_unknown"):
+                entry["reach_unknown"] = True
+                entry["reason"] = (f"{entry['reason']}; another arm wrote weights in this run, and a parameter "
+                                   "layers share carries that write to layers its record does not name")
+    return out
+
+
+def selection_shift(before: dict, after: dict, targets: dict[int, list[int]] | list[int],
+                    not_applied: dict[int, dict] | None = None) -> dict:
     """The selection distribution the arm moved, read on the rows the two sides put (issue #134).
+
+    A layer in `not_applied` is one where the intervention reached none of its routers (the hook could not attach,
+    or left the module's answer as it was). Each entry names the reason and whether an earlier layer was edited.
+    With no edited layer before it, the after side there is the model as it came, so its shift is not read: a top-k
+    agreement of 1 there is the unedited model agreeing with itself, not an edit without side effect (issue #405).
+    With an edited layer before it, the router reads hidden states that edit changed, so the shift is read and
+    named as carried from upstream, not as this layer's own edit (PR #444 review round 1).
 
     The distance is the L1 over the per-expert share each side read, and the agreement is the share of rows where
     the top-k set is the same set. Both are read on the rows the two sides have in common: a row one side read
@@ -477,7 +534,17 @@ def selection_shift(before: dict, after: dict, targets: dict[int, list[int]] | l
     # Each layer is compared against the experts that layer's arm wrote. An expert targeted on another layer is
     # not something this layer's arm changed, so a change there cannot be named as the arm's effect (issue #134,
     # review round 4).
+    not_applied = {str(k): v for k, v in (not_applied or {}).items()}
+    unread = {key for key, entry in not_applied.items()
+              if not entry.get("edited_upstream") and not entry.get("reach_unknown")}
     for layer in layers:
+        entry = not_applied.get(str(layer))
+        if str(layer) in unread:
+            out[layer] = {"named_as": f"the edit reached no router on layer {layer} ({entry.get('reason')}) and no "
+                                      "layer before it was edited, so the after side there is the unedited model "
+                                      "and no shift is read",
+                          "edit_not_applied": True}
+            continue
         b, a = before.get("per_layer", {}).get(layer), after.get("per_layer", {}).get(layer)
         if b is None or a is None:
             missing = "before" if b is None else "after"
@@ -516,7 +583,24 @@ def selection_shift(before: dict, after: dict, targets: dict[int, list[int]] | l
                         "targets stop being selected, so that part is named apart from the effect on the other "
                         "experts"),
         }
-    return {"layers_read": layers,
+        if entry is not None and entry.get("reach_unknown"):
+            # Whether the hook ran on this layer is not known, so the shift is kept and named that way rather than
+            # as the edit's own effect or as carried from upstream (PR #444 review round 6).
+            out[layer].update({"edit_reach_unknown": True, "edit_reach_reason": entry.get("reason")})
+        elif entry is not None:
+            # The edit did not reach this layer's routers, so what moved here is what the earlier layers' edit
+            # carried down, not this layer's own (PR #444 review round 1). A target that left the selection here
+            # left it because the input changed, so it is named apart from the arm's own effect (PR #444 review
+            # round 3).
+            out[layer].update({"edit_not_applied": True, "shift_carried_from_upstream": True,
+                               "edit_not_applied_reason": entry.get("reason"),
+                               "targets_moved_off_by_upstream": out[layer]["targets_moved_off"],
+                               "targets_moved_off": []})
+    return {"layers_read": [layer for layer in layers if str(layer) not in unread],
+            "layers_edit_not_applied": [layer for layer in layers if str(layer) in not_applied
+                                        and not not_applied[str(layer)].get("reach_unknown")],
+            "layers_edit_reach_unknown": [layer for layer in layers if str(layer) in not_applied
+                                          and not_applied[str(layer)].get("reach_unknown")],
             "layers_left_out": sorted(set(before.get("per_layer", {})) ^ set(after.get("per_layer", {}))),
             "per_layer": out,
             "read_as": ("the shift is read on the rows the two sides have in common. A side that read no row is "
