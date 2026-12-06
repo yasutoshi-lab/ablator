@@ -302,6 +302,17 @@ def router_hook(model, arms: dict[int, dict], modules: dict[int, Any] | None = N
             # expert is the row, the element narrower than that is the weight on the selection, and the integer
             # element is the selection itself (issue #133, #192, #134, review round 4).
             if isinstance(output, (tuple, list)):
+                # A router that puts its selection and its weights in a tuple has to be read together: replacing
+                # the selection while leaving the weights the module put on the old selection mixes a new expert
+                # set with old weights, which is not the same intervention the weight path made. Without the
+                # function the module applies, the hook reads nothing on this layer and names it as not read
+                # (issue #192, #134, review round 16).
+                if normalization is None:
+                    not_read.append({"layer": layer, "named_as": "the router answered with a selection and the "
+                                                                 "weights on it; no function was named, so the hook "
+                                                                 "cannot read both sides and left the answer as the "
+                                                                 "module put it"})
+                    return output
                 outs = list(output)
                 for i, element in enumerate(outs):
                     if not isinstance(element, torch.Tensor) or element.dim() < 2:

@@ -2508,6 +2508,17 @@ def cmd_eval(args: argparse.Namespace) -> int:
             # The rows the arm wrote are not something the strengths can produce, so a reconstruction that reads
             # the recorded edit back has to put them on the model it measures (issue #134, review round 6).
             replayed_arm = router_arm.replay_recorded_arm(edited_model, manifest.get("edit", {}))
+            if replayed_arm.get("not_replayed"):
+                # A record that names a router row this model does not carry is not the edit the record describes,
+                # so the call stops before it reads rates off a different model (issue #134, review round 16).
+                manifest_mod.append_event(run_dir, manifest, "eval", status="error", arm=args.arm,
+                                          reason="the record names a router row or entry this model does not "
+                                                "carry, so the edited side was not the edit the record describes",
+                                          router_arm_replayed=replayed_arm, loaded_by_this_call=True,
+                                          read_from=str(load_revision))
+                print(f"REFUSED: {replayed_arm['read_as']}; the rows it could not put back are "
+                      f"{replayed_arm['not_replayed']} (issue #134, review round 16)")
+                return 1
             del tokenizer_e
     else:
         base_model = edited_model = tokenizer = None
@@ -3471,6 +3482,10 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
         return False
     if unreadable:
         print(f"INCOMPLETE: the header of {', '.join(unreadable)} could not be read back (issue #182)")
+        return False
+    if arm_incomplete:
+        print(f"INCOMPLETE: the shard path wrote an artifact without rows the record named: "
+              f"{replayed_arm['not_replayed']} (issue #134, review round 16)")
         return False
     return True
 
