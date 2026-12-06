@@ -618,7 +618,14 @@ def cmd_routing(args: argparse.Namespace) -> int:
                                                                  hook_rows, hook_bias)
         side_effect = arm_side
         prompts = prompt_sets[side_effect].prompts
-        if not prompts:
+        if arm_path == "hook" and not hook_handles:
+            # No hook attached on any router, so an after reading would read the model as it came and its shift
+            # would name the unedited model agreeing with itself as an edit without side effect (issue #405).
+            side_effect_record = {"side": side_effect, "arm": arm_record, "hook_not_read": hook_not_read,
+                                  "shift": None,
+                                  "read_as": "the hook attached on no router, so the after side would be the "
+                                             "unedited model and no shift is read"}
+        elif not prompts:
             # The hook was attached before the reading, so a side that read no prompt still has to come off. A
             # model that keeps the intervention after the call is not the model the record read (issue #296, #134,
             # review round 6).
@@ -662,12 +669,20 @@ def cmd_routing(args: argparse.Namespace) -> int:
             targets: dict[int, list[int]] = {}
             for arm in arm_record["layers"].values():
                 targets.setdefault(arm.get("layer"), []).extend(int(e) for e in arm.get("targets") or [])
+            # A layer whose router the hook did not reach (not attached, or a tuple answer left as the module put
+            # it) is the unedited model on the after side, so its shift is named as not applied (issue #405).
+            not_applied = {}
+            if arm_path == "hook":
+                for entry in hook_not_read:
+                    if entry.get("layer") is not None:
+                        not_applied.setdefault(entry["layer"], entry.get("named_as") or "the hook did not read it")
             side_effect_record = {"side": side_effect, "arm": arm_record,
                                   "before": logs[side_effect].table(), "after": after_log.table(),
                                   "targets": {str(layer): value for layer, value in targets.items()},
                                   "hook_not_read": hook_not_read,
                                   "shift": router_arm.selection_shift(logs[side_effect].table(),
-                                                                      after_log.table(), targets)}
+                                                                      after_log.table(), targets,
+                                                                      not_applied=not_applied)}
     record = routing.save_artifact(counters, scale, Path(args.out), {
         "model": args.model, "arm": args.arm, "position": args.position, "top_k": args.top_k,
         "mapping": args.mapping, "eps": args.eps, "min_weight": args.min_weight, "sets": sets,

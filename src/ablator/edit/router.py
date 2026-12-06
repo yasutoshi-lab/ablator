@@ -460,8 +460,14 @@ def targets_selected(log_table: dict, layer: int, targets: list[int] | None) -> 
     return sorted(e for e in targets if e in seen)
 
 
-def selection_shift(before: dict, after: dict, targets: dict[int, list[int]] | list[int]) -> dict:
+def selection_shift(before: dict, after: dict, targets: dict[int, list[int]] | list[int],
+                    not_applied: dict[int, str] | None = None) -> dict:
     """The selection distribution the arm moved, read on the rows the two sides put (issue #134).
+
+    A layer in `not_applied` is one where the intervention did not reach the router (the hook could not attach, or
+    left the module's answer as it was), so the after side there is the model as it came. Its shift is not read: a
+    top-k agreement of 1 there is the unedited model agreeing with itself, not an edit without side effect (issue
+    #405).
 
     The distance is the L1 over the per-expert share each side read, and the agreement is the share of rows where
     the top-k set is the same set. Both are read on the rows the two sides have in common: a row one side read
@@ -477,7 +483,14 @@ def selection_shift(before: dict, after: dict, targets: dict[int, list[int]] | l
     # Each layer is compared against the experts that layer's arm wrote. An expert targeted on another layer is
     # not something this layer's arm changed, so a change there cannot be named as the arm's effect (issue #134,
     # review round 4).
+    not_applied = {str(k): v for k, v in (not_applied or {}).items()}
     for layer in layers:
+        if str(layer) in not_applied:
+            out[layer] = {"named_as": f"the edit did not reach the router on layer {layer} "
+                                      f"({not_applied[str(layer)]}), so the after side there is the unedited model "
+                                      "and no shift is read",
+                          "edit_not_applied": True}
+            continue
         b, a = before.get("per_layer", {}).get(layer), after.get("per_layer", {}).get(layer)
         if b is None or a is None:
             missing = "before" if b is None else "after"
@@ -516,7 +529,8 @@ def selection_shift(before: dict, after: dict, targets: dict[int, list[int]] | l
                         "targets stop being selected, so that part is named apart from the effect on the other "
                         "experts"),
         }
-    return {"layers_read": layers,
+    return {"layers_read": [layer for layer in layers if str(layer) not in not_applied],
+            "layers_edit_not_applied": [layer for layer in layers if str(layer) in not_applied],
             "layers_left_out": sorted(set(before.get("per_layer", {})) ^ set(after.get("per_layer", {}))),
             "per_layer": out,
             "read_as": ("the shift is read on the rows the two sides have in common. A side that read no row is "
