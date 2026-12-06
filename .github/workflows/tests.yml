@@ -9,6 +9,10 @@ jobs:
     # The job runs on the repository's self-hosted runners (runner-0, runner-1: 4 cores, no GPU), which GitHub does
     # not bill, so a job is not refused for the account's billing state (issue #372).
     runs-on: [self-hosted, linux, x64, ablator-ci]
+    # The runners keep their disk between jobs, so a pull request from a fork does not run on them: its code could
+    # read the host or leave changes behind for later jobs. Pushes and pull requests from this repository's own
+    # branches run (issue #372, PR #373 review round 1).
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
