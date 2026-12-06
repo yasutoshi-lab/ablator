@@ -1938,7 +1938,6 @@ def cmd_edit(args: argparse.Namespace) -> int:
             exclude_layers=excluded,
         )
 
-    kernel_shape = {"position": kernel_position, "half_width": args.kernel_half_width}
     edit_direction = direction
     edit_stats: dict = {}
     stages = None
@@ -2999,7 +2998,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             if num_layers is None:
                 raise ValueError("No block put the key `num_hidden_layers`, so the run names the layer "
                                  "count as nothing put, not as a count of zero (issue #209)")
-            kernel = torch.tensor(kernel_weights(num_layers, edit_cfg.get("kernel", {})), dtype=torch.float32)
+            kernel = torch.tensor(kernel_weights(num_layers, edit_cfg.get("kernel", {}), kernel=(edit_cfg.get("kernel") or {}).get("kernel") or "trapezoid"), dtype=torch.float32)
             # The reconstruction is the edit's weights only when it applied what the edit applied — the rank the
             # record names, or the stages it names — from the base the record it is attributed to was made from
             # (issue #70, PR #95 review rounds 16, 18 and 20).
@@ -4054,7 +4053,7 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
         return False
     direction = _load_direction(run_dir)
     stored_rows = direction.shape[0] if direction.dim() == 2 else 1
-    kernel = kernel_weights(num_layers, edit_cfg.get("kernel", {}))
+    kernel = kernel_weights(num_layers, edit_cfg.get("kernel", {}), kernel=(edit_cfg.get("kernel") or {}).get("kernel") or "trapezoid")
 
     def by_layer(alpha) -> dict[int, float]:
         return {i: float(k) * float(alpha or 0.0) for i, k in enumerate(kernel)}
@@ -4272,7 +4271,7 @@ def export_as_adapter(args: argparse.Namespace, run_dir: Path, manifest: dict) -
     if layers is None:
         raise ValueError("No block put the key `num_hidden_layers`, so the run names the layer "
                          "count as nothing put, not as a count of zero (issue #209)")
-    kernel = torch.tensor(kernel_weights(layers, edit_cfg.get("kernel", {})),
+    kernel = torch.tensor(kernel_weights(layers, edit_cfg.get("kernel", {}), kernel=(edit_cfg.get("kernel") or {}).get("kernel") or "trapezoid"),
                           dtype=torch.float32)
     stages = edit_cfg.get("taxonomy_stages")
     if stages:
@@ -4378,7 +4377,7 @@ def cmd_export(args: argparse.Namespace) -> int:
         if num_layers is None:
             raise ValueError("No block put the key `num_hidden_layers`, so the run names the layer "
                              "count as nothing put, not as a count of zero (issue #209)")
-        kernel = torch.tensor(kernel_weights(num_layers, edit_cfg.get("kernel", {})), dtype=torch.float32)
+        kernel = torch.tensor(kernel_weights(num_layers, edit_cfg.get("kernel", {}), kernel=(edit_cfg.get("kernel") or {}).get("kernel") or "trapezoid"), dtype=torch.float32)
         modules = find_edit_modules(model, edit_cfg.get("moe_experts", "shared"))
         # A fused parameter the shape could not name is not edited by this path, so the artifact does not carry
         # the edit the record describes for it. Only the layers the strengths reach count as reached, and the
