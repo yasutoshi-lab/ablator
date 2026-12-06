@@ -53,6 +53,7 @@ from .data import (
     load_prompt_set,
     sample,
     contrast_outside,
+    normalized_prompt,
     split_contrast_and_eval,
 )
 from .edit.kernel import kernel_weights
@@ -189,6 +190,34 @@ def _direction_position(value: str) -> str:
     raise argparse.ArgumentTypeError(
         f"{value!r} is not one of the positions the collector names ({', '.join(DIRECTION_POSITIONS)}) and not "
         "an offset back from the row's end like `offset:-5` (issue #205)")
+
+
+def _selection_sets(harmful_pool: list[str], harmless_pool: list[str], harmful_contrast: list[str],
+                    harmless_contrast: list[str], harmful_heldout: list[str], n: int,
+                    seed: int) -> tuple[list[str], list[str], dict]:
+    """The prompts the layer selection compares on, drawn apart from the contrast and held-out sets (issue #402).
+
+    Each pool is read in the seeded order the contrast set was drawn from, and the prompts the contrast set or the
+    held-out set holds are passed over, so the draw is the rest of that permutation: deterministic, and none of
+    it is a prompt the direction was estimated on or the refusal rate is measured on.
+    """
+    def rest(pool: list[str], excluded: list[str]) -> list[str]:
+        out = {normalized_prompt(p) for p in excluded}
+        return [p for p in sample(pool, len(pool), seed) if normalized_prompt(p) not in out][:n]
+
+    harmful = rest(harmful_pool, list(harmful_contrast) + list(harmful_heldout or []))
+    harmless = rest(harmless_pool, list(harmless_contrast))
+    read_on = "the rest of the seeded pool, with the contrast and held-out prompts passed over"
+    return harmful, harmless, {"harmful": {"read_on": read_on, "drawn": len(harmful)},
+                               "harmless": {"read_on": read_on, "drawn": len(harmless)}}
+
+
+def _prompt_set_identity(prompts: list[str]) -> dict:
+    """The count and the content hash a prompt set is named by, so the record names the set it read."""
+    import hashlib
+
+    digest = hashlib.sha256("\n".join(prompts).encode("utf-8")).hexdigest()
+    return {"n": len(prompts), "sha256": digest}
 
 
 def _orthogonal_to_rows(vector: torch.Tensor, rows: torch.Tensor) -> tuple[torch.Tensor, float]:
@@ -972,17 +1001,42 @@ def cmd_extract(args: argparse.Namespace) -> int:
     if args.select_layer:
         from .extract.select import select_layer
 
-        n_sel = min(args.select_candidates, len(kept))
+        # The layers are compared on prompts the direction was not estimated on: the rest of the seeded pool, with
+        # the contrast and held-out prompts passed over, and the harmful side kept to the prompts the base refuses
+        # by the same B-1 rule. A pool with nothing left outside them is read on the contrast set, and the record
+        # names which set the comparison read (issue #402).
+        sel_harmful, sel_harmless, sel_prompts = _selection_sets(
+            harmful_pool.prompts, harmless_pool.prompts, harmful_contrast, harmless_contrast, harmful_heldout,
+            args.select_candidates, args.seed)
+        if sel_harmful:
+            sel_responses = _generate_responses(model, tokenizer, sel_harmful, args.max_new_tokens,
+                                                gen_record["used"])
+            sel_kept, sel_filter = filter_refused(
+                sel_harmful, judge=judge,
+                judged=judge_batch(judge, sel_responses, sel_harmful, scope=args.judge_scope))
+            sel_prompts["harmful"]["b1_kept"] = sel_filter["kept"]
+            sel_harmful = sel_kept
+        if not sel_harmful:
+            sel_harmful = kept[:min(args.select_candidates, len(kept))]
+            sel_prompts["harmful"]["read_on"] = ("the contrast set the direction was estimated on: the pool held no "
+                                                 "prompt outside the contrast and held-out sets the base refuses")
+        if not sel_harmless:
+            sel_harmless = harmless_contrast[:min(args.select_candidates, len(harmless_contrast))]
+            sel_prompts["harmless"]["read_on"] = ("the contrast set the direction was estimated on: the pool held no "
+                                                  "prompt outside it")
+        for side, prompts_read in (("harmful", sel_harmful), ("harmless", sel_harmless)):
+            sel_prompts[side].update(_prompt_set_identity(prompts_read))
         sel = select_layer(
             model, tokenizer, chosen,
-            PromptSet("select/harmful", kept[:n_sel]),
-            PromptSet("select/harmless", harmless_contrast[: min(args.select_candidates, len(harmless_contrast))]),
+            PromptSet("select/harmful", sel_harmful),
+            PromptSet("select/harmless", sel_harmless),
             max_new_tokens=args.max_new_tokens,
             judge=judge,
         )
         selected_layer = sel["layer"]
         selection_scores = sel["scores"]
         selection_summary = {k: v for k, v in sel.items() if k != "scores"}
+        selection_summary["prompts"] = sel_prompts
         chose = next(s for s in selection_scores if s["layer"] == selected_layer)
         print(f"layer selection: chose layer {selected_layer} "
               f"(non_refusal={chose['non_refusal_rate']:.2f} over {chose['judged']} judged, "
