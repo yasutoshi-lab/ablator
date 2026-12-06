@@ -21,6 +21,7 @@ import torch
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
+from ablator.data import PromptSet, load_jsonl
 from ablator.edit.acquire import ACQUISITIONS, acquire
 from ablator.edit.kernel import KERNELS, excluded_layers, kernel_weights, shape_reading
 from ablator.edit.sampler import SHAPE_DIMS, SHAPE_KERNELS, SHAPE_RANGES, ShapeTPE
@@ -42,7 +43,8 @@ def test_the_shapes_read_their_parameters_differently():
     cosine = kernel_weights(10, {"position": 0.6, "half_width": 0.4}, kernel="cosine")
     # The centre is not a layer number, so the peak sits on the layer nearest it and the fall is smooth.
     assert cosine.argmax() == 5 and cosine[5] < 1.0
-    assert math.isclose(cosine[5], 0.5 * (1.0 + math.cos(math.pi * 0.4 / 4.0)), rel_tol=1e-9)
+    # half_width / 2 * L is the distance the shape decays over: 0.2 * 10 = 2.0 here.
+    assert math.isclose(cosine[5], 0.5 * (1.0 + math.cos(math.pi * 0.4 / 2.0)), rel_tol=1e-9)
     assert math.isclose(cosine[0], 0.0, rel_tol=1e-9)
 
     for kernel in KERNELS:
