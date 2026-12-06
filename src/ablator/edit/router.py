@@ -460,13 +460,14 @@ def targets_selected(log_table: dict, layer: int, targets: list[int] | None) -> 
     return sorted(e for e in targets if e in seen)
 
 
-def layers_the_hook_did_not_reach(arm_layers: dict, hook_not_read: list[dict]) -> dict:
-    """The layers none of whose routers the hook reached, each with the reason and whether an earlier layer was
-    edited (issue #405, PR #444 review round 1).
+def layers_the_edit_did_not_reach(arm_layers: dict, hook_not_read: list[dict], counted_layers=()) -> dict:
+    """The layers none of whose routers the edit reached, each with the reason and whether an earlier layer was
+    edited (issue #405, PR #444 review rounds 1 and 3).
 
     The record keys the routers by module and a layer can hold more than one, so a layer is named only when every
-    router the arm wrote on it went unread. A layer below one the hook reached still reads hidden states that edit
-    changed, so the entry says so instead of naming the layer as the unedited model.
+    router the arm wrote on it went unread by the hook. A layer the counters read but the arm wrote no router on
+    (it skipped one whose rows it could not match) carries no edit either. A layer below one the edit reached still
+    reads hidden states that edit changed, so the entry says so instead of naming the layer as the unedited model.
     """
     unread = {entry.get("module"): entry for entry in hook_not_read}
     modules_by_layer: dict = {}
@@ -474,9 +475,14 @@ def layers_the_hook_did_not_reach(arm_layers: dict, hook_not_read: list[dict]) -
         if arm.get("layer") is not None:
             modules_by_layer.setdefault(arm.get("layer"), []).append(module_key)
     reached = [layer for layer, keys in modules_by_layer.items() if any(k not in unread for k in keys)]
-    return {layer: {"reason": unread[keys[0]].get("named_as") or "the hook did not read it",
-                    "edited_upstream": any(r < layer for r in reached)}
-            for layer, keys in modules_by_layer.items() if all(k in unread for k in keys)}
+    out = {layer: {"reason": unread[keys[0]].get("named_as") or "the hook did not read it",
+                   "edited_upstream": any(r < layer for r in reached)}
+           for layer, keys in modules_by_layer.items() if all(k in unread for k in keys)}
+    for layer in counted_layers:
+        if layer not in modules_by_layer and str(layer) not in {str(k) for k in modules_by_layer}:
+            out[layer] = {"reason": "the arm wrote no router on this layer",
+                          "edited_upstream": any(int(r) < int(layer) for r in reached)}
+    return out
 
 
 def selection_shift(before: dict, after: dict, targets: dict[int, list[int]] | list[int],
@@ -554,9 +560,13 @@ def selection_shift(before: dict, after: dict, targets: dict[int, list[int]] | l
         }
         if entry is not None:
             # The edit did not reach this layer's routers, so what moved here is what the earlier layers' edit
-            # carried down, not this layer's own (PR #444 review round 1).
+            # carried down, not this layer's own (PR #444 review round 1). A target that left the selection here
+            # left it because the input changed, so it is named apart from the arm's own effect (PR #444 review
+            # round 3).
             out[layer].update({"edit_not_applied": True, "shift_carried_from_upstream": True,
-                               "edit_not_applied_reason": entry.get("reason")})
+                               "edit_not_applied_reason": entry.get("reason"),
+                               "targets_moved_off_by_upstream": out[layer]["targets_moved_off"],
+                               "targets_moved_off": []})
     return {"layers_read": [layer for layer in layers if str(layer) not in unread],
             "layers_edit_not_applied": [layer for layer in layers if str(layer) in not_applied],
             "layers_left_out": sorted(set(before.get("per_layer", {})) ^ set(after.get("per_layer", {}))),
