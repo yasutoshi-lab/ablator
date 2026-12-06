@@ -15,9 +15,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      # The uv cache is kept on the runner's own disk. setup-uv otherwise points UV_CACHE_DIR at RUNNER_TEMP, which the
+      # runner empties after every job, and the GitHub Actions cache it would restore from refused the request (400)
+      # on the first run, so every job downloaded torch and its CUDA wheels again and the sync alone took 9 minutes
+      # (issue #372).
       - uses: astral-sh/setup-uv@v3
         with:
-          enable-cache: true
+          enable-cache: false
+          cache-local-path: ~/.cache/uv
 
       # The suite needs the dev extra (pytest, pytest-xdist) and the report extra (the tests that assert plots).
       - name: install the extras the suite needs
