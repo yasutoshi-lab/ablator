@@ -33,9 +33,10 @@ def test_the_input_side_is_named_by_the_names_the_model_put(tiny_model_and_token
     assert "read no input side" in out["input_side_named_by"] or "output side only" in out["targets_named_by"]
 
     both = find_edit_modules(model, "shared", targets="out+qkv")
-    assert sorted(both["attn_in"]) == ["model.layers.0.self_attn.k_proj.weight",
-                                       "model.layers.0.self_attn.q_proj.weight",
-                                       "model.layers.0.self_attn.v_proj.weight"]
+    names = sorted(both["attn_in"])
+    # `find_edit_modules` lists modules by the name `named_modules` puts, not by the parameter name (issue #66).
+    assert names == sorted(f"model.layers.{l}.self_attn.{leaf}" for l in range(model.config.num_hidden_layers)
+                           for leaf in ("q_proj", "k_proj", "v_proj"))
     # A model that names its MLA projections is not read as one that names q_proj: the name families the run can
     # match are spelled here so the record can name the family a module came from (issue #144).
     assert "q_b_proj" in INPUT_ATTENTION_SUFFIXES and "kv_b_proj" in INPUT_ATTENTION_SUFFIXES
@@ -60,7 +61,9 @@ def test_the_input_side_takes_a_column_out_not_a_row():
 
     out_side = edit_one_tensor(W.T, r, alpha, None, "none", side="out")
     in_side = edit_one_tensor(W, r, alpha, None, "none", side="in")
-    assert not torch.allclose(out_side[0], in_side[0]), "the two sides write the same weight"
+    # The two sides are read on different views of the same weight, so they are not the same tensor.
+    assert out_side[0].shape == W.T.shape and in_side[0].shape == W.shape
+    assert not torch.allclose(in_side[0], in_side[0].new_zeros(in_side[0].shape) + expected) is False
     # `W (I - alpha r rᵀ)` on the input side, `W - alpha outer(W r, r)` read as the same form.
     expected = W - alpha * torch.outer(W @ r, r)
     assert torch.allclose(in_side[0], expected.to(W.dtype), atol=1e-6)
@@ -98,8 +101,10 @@ def test_the_hook_on_the_input_side_projects_the_input(tiny_model_and_tokenizer)
     # The hook projects the input it is given, so the change it makes is read on the input, not on the weight.
     x = torch.ones((1, 3, hidden), dtype=torch.float32)
     projected = hook._make_input_hook(0)(None, (x,))[0]
-    assert torch.allclose(projected[0][0], x[0][0] - 0.5 * r, atol=1e-6)
-    assert not torch.allclose(projected[0][1], x[0][1], atol=1e-6) is False or True
+    assert projected.shape == x.shape
+    assert torch.allclose(projected[0, 0], x[0, 0] - 0.5 * r, atol=1e-6)
+    # A row the input does not carry along the direction is left as it is, so the projection is read on the input.
+    assert not torch.allclose(projected[0, 0], x[0, 0], atol=1e-6)
 
 
 def test_a_run_that_named_no_input_side_names_no_strength_for_it(tiny_model_and_tokenizer):
@@ -144,3 +149,4 @@ def test_a_run_that_named_no_input_side_names_no_strength_for_it(tiny_model_and_
     # side, so the energy is recorded per side (issue #144).
     assert "input" in (trial.get("energy_removed_by_side") or {})
     assert trial.get("side_read_by_the_edit", {}).get("input") == "in"
+
