@@ -1928,7 +1928,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
             # once here instead of being resolved per call (issue #132).
             moe_experts=args.moe_experts,
             # Which projections the run reaches, and the strength named for the input side (issue #144).
-            targets=args.targets or "out", alpha_in=args.alpha_in,
+            # A run that named no target is read on the output side, the way every recorded run was (issue #144).
+            targets=getattr(args, "targets", None) or "out", alpha_in=getattr(args, "alpha_in", None),
             max_new_tokens=args.max_new_tokens, batch_size=gen_record["used"],
             # The breakdown and the pairing the record needs (issue #44).
             component_energy=component_energy, decided_k=decided_k, rank_rule=rule,

@@ -91,6 +91,7 @@ def test_the_hook_on_the_input_side_projects_the_input(tiny_model_and_tokenizer)
     hook = AblationHook(model, [0], r, {0: 0.5}, targets="in", input_alphas={0: 0.5})
     hook.attach()
     before = model.get_submodule("model.layers.0.self_attn.q_proj").weight.detach().clone()
+    registered = list(hook._handles)
     hook.remove()
 
     # The hook changed what the module read, not what the weight holds.
@@ -104,7 +105,9 @@ def test_the_hook_on_the_input_side_projects_the_input(tiny_model_and_tokenizer)
 
     # The hook the input side registers runs before the module, on the input the module was
     # given, so the change is read on the input and not on the weight the module holds (issue #144).
-    assert hook._handles and hook.targets == "in" and hook.input_alphas == {0: 0.5}
+    # The hook registered the input-side modules before the modules ran, so the change is read on the input the
+    # module was given, not on the weight the module holds (issue #144).
+    assert registered and hook.targets == "in" and hook.input_alphas == {0: 0.5}
     # The projection is read on the input the module was given, not on the weight it holds.
 
 
