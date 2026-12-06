@@ -133,6 +133,28 @@ def _default_device() -> str:
     return "cuda" if torch.cuda.is_available() else "cpu"
 
 
+def _target_count(text: str) -> int:
+    """A count of router rows the arm picks: 0 or more (issue #134, review round 21).
+
+    A negative count would reach the pick as a slice, and `usable[:-1]` picks every expert but the last, so an
+    invalid count is refused at the flag instead of editing almost every row.
+    """
+    value = int(text)
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"the arm picks 0 or more rows per layer, not {value}")
+    return value
+
+
+def _routing_artifact(path: str) -> Path:
+    """The routing statistics file a `--router-scale-record` names (issue #134, review round 21).
+
+    `routing --out DIR` writes the artifact to DIR/routing.json, so a run that names the directory is read as
+    naming the file the routing command put in it.
+    """
+    named = Path(path)
+    return named / "routing.json" if named.is_dir() else named
+
+
 def _direction_position(value: str) -> str:
     """A position the collector can name: one of the three, or a count back from the row's end (issue #205).
 
@@ -1265,6 +1287,13 @@ def cmd_edit(args: argparse.Namespace) -> int:
     if guard:
         return _refuse(args, run_dir, manifest, "edit", guard)
 
+    # The routing artifact is read after the search, so a path that holds no artifact is refused before any model
+    # is loaded rather than after the search has run (issue #134, review round 21).
+    if getattr(args, "router_scale_record", None) and not _routing_artifact(args.router_scale_record).is_file():
+        print(f"REFUSED: --router-scale-record {args.router_scale_record} names no routing artifact "
+              f"(looked for {_routing_artifact(args.router_scale_record)})")
+        return 2
+
     # A stored basis (a 2-D direction) is searched over its rank, and the taxonomy split runs its own stages, so
     # neither runs the kernel-shape search. A `--shape-trials` the call named would be dropped without a word, so
     # the combination is refused before any model is loaded (issue #292).
@@ -1675,7 +1704,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
     # nothing picked rather than as a pick of no experts (issue #134, review round 1).
     arm_scale = None
     if getattr(args, "router_scale_record", None):
-        arm_scale = json.loads(Path(args.router_scale_record).read_text(encoding="utf-8")).get("scale")
+        arm_scale = json.loads(_routing_artifact(args.router_scale_record).read_text(encoding="utf-8")).get("scale")
     router_record = router_arm.apply_router_arm(model, getattr(args, "router_mode", "none"),
                                                 getattr(args, "router_n", 3),
                                                 getattr(args, "router_strength", 0.0),
@@ -4946,7 +4975,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--router-mode", choices=list(router_arm.MODES), default="none",
                    help="the arm the run names. `none` wrote no row, and the record names that as no arm rather "
                         "than as a factor of 1 (issue #134)")
-    p.add_argument("--router-n", type=int, default=3,
+    p.add_argument("--router-n", type=_target_count, default=3,
                    help="how many rows the arm picks per layer, read on the statistics this call put. An expert "
                         "the statistics named as excluded is not picked (issue #133, #134)")
     p.add_argument("--router-strength", type=float, default=0.0,
@@ -5030,7 +5059,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the arm the run names on the router rows. The projection reaches no row on the module "
                         "the name puts on the router side, so this is a separate arm, and `none` is the default "
                         "(issue #134)")
-    p.add_argument("--router-n", type=int, default=3, help="how many rows the arm picks per layer")
+    p.add_argument("--router-n", type=_target_count, default=3, help="how many rows the arm picks per layer")
     p.add_argument("--router-strength", type=float, default=0.0,
                    help="the value the arm reads: the bias for suppress, the strength for reflect")
     p.add_argument("--router-clamp-sigma", type=float, default=None,

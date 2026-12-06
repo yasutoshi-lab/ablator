@@ -663,3 +663,33 @@ def test_a_duplicate_row_in_float32_answers_no_new_direction():
     basis, named = _orthogonalized(rows)
     assert len(basis) == 2
     assert "rows [2, 3]" in named
+
+
+def test_a_negative_target_count_is_refused_rather_than_read_as_a_slice():
+    # `usable[:-1]` would pick every expert but the last, so a negative count is refused at the flag and at the
+    # pick (issue #134, review round 21).
+    import argparse
+
+    import pytest
+
+    from ablator.cli import _target_count
+    from ablator.edit.router import target_experts
+
+    record = {"mapping": "m", "per_layer": {"0": {"scale": [0.4, 0.3, 0.2, 0.1], "excluded": []}}}
+    assert target_experts(record, 0, 0)["experts"] == []
+    with pytest.raises(ValueError):
+        target_experts(record, 0, -1)
+    assert _target_count("2") == 2
+    with pytest.raises(argparse.ArgumentTypeError):
+        _target_count("-1")
+
+
+def test_the_routing_artifact_is_read_from_the_directory_routing_writes(tmp_path):
+    # `routing --out DIR` writes DIR/routing.json, so naming the directory reads the file inside it, and a file
+    # named directly is read as it is (issue #134, review round 21).
+    from ablator.cli import _routing_artifact
+
+    (tmp_path / "routing.json").write_text("{}", encoding="utf-8")
+    assert _routing_artifact(str(tmp_path)) == tmp_path / "routing.json"
+    other = tmp_path / "stats.json"
+    assert _routing_artifact(str(other)) == other

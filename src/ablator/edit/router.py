@@ -77,6 +77,10 @@ def target_experts(scale_record: dict, layer: int, n: int) -> dict:
     # The artifact is read back from JSON, where a layer key is text. The record accepts the key as it was put
     # in memory and as the file serialized it, so an arm that named a layer is not read as a layer that answered
     # nothing (issue #133, #134, review round 2).
+    # A negative count reaches the slice below as "all but the last", which edits almost every row; it is refused
+    # here as well as at the flag (issue #134, review round 21).
+    if n < 0:
+        raise ValueError(f"the arm picks 0 or more rows per layer, not {n}")
     layer_read = (scale_record.get("per_layer") or {}).get(layer) or (scale_record.get("per_layer") or {}).get(str(layer))
     if layer_read is None:
         return {"layer": layer, "experts": [],
