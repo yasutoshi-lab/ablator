@@ -188,11 +188,17 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
         # round 14).
         basis_rows, basis_named_by = _orthogonalized(raw)
         if not basis_rows:
+            # A direction that answers no direction writes nothing, so the arm is named as not applied rather than
+            # as a row read with a factor the run named. The hook still reads the rows as the model put them
+            # (issue #134, review round 15).
+            entry["applied"] = False
             entry["direction_read_as"] = (f"the basis rows the run put answered no direction ({basis_named_by}), "
                                           "so the factor wrote nothing on the rows it picked")
             entry["factor"] = reflect_factor(strength)[0]
             entry["rows_written"] = {}
             entry["rows_left_alone"] = int(out.shape[0])
+            entry["hook_rows"] = out
+            entry["hook_bias"] = wrote_bias
             return entry
         basis = torch.stack(basis_rows)
         entry["direction_read_as"] = ((f"the basis rows the run put, orthogonalized on the span they span "
@@ -333,16 +339,6 @@ def router_hook(model, arms: dict[int, dict], modules: dict[int, Any] | None = N
         if module is None:
             raise ValueError(f"layer {layer} names no router module, so the hook has nothing to attach to "
                              "(issue #134)")
-        if not isinstance(module, torch.nn.Linear):
-            # A router whose answer is not the row times the input — one that renormalizes over the selection or
-            # scales each expert after the logit — is not reproduced by a hook that returns the row. The path is
-            # named as not read instead of answering a different intervention (issue #132, #192, #134, review
-            # round 6).
-            not_read.append({"layer": layer, "module": getattr(module, "_name", str(module)),
-                             "read_as": "the module the arm read answers with something the hook cannot reproduce: "
-                                        "the hook returns the row times the input, not the transformation the "
-                                        "router applies on it"})
-            continue
         handles.append(module.register_forward_hook(hook))
     return handles, not_read
 

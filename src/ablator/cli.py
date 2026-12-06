@@ -3437,9 +3437,14 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
     # read back is not a shard a loader can open, so the export is not recorded as complete (issue #182, PR #223
     # review round 2).
     unreadable = sorted(info.get("shard_dtypes_not_read") or {})
-    complete = check["ok"] and not unreadable
+    # A row the record named that this path could not put back leaves an artifact that is not the edit the record
+    # describes, so the sizes alone cannot call the write complete (issue #134, review round 15).
+    arm_incomplete = bool(replayed_arm.get("not_replayed"))
+    complete = check["ok"] and not unreadable and not arm_incomplete
     manifest_mod.append_event(run_dir, manifest, "export", status="ok" if complete else "error", arm=arm,
                               loaded_by_this_call=False, read_from=str(base),
+                              reason=("the shard path could not put back rows the record named: "
+                                      f"{replayed_arm['not_replayed']}") if arm_incomplete else None,
                               # The layer count the alphas were read over, and the block that put it (issue #209).
                               layers_named_by=layers_named_by,
                               applied_rows=stored_rows,
