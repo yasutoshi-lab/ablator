@@ -246,6 +246,15 @@ def write_record(out: Path, record: dict) -> Path:
     return path
 
 
+def answers_nothing(value) -> bool:
+    """A value the tool was not given, so the file cannot carry it (issue #139, review round 2).
+
+    TOML has no null, and a list whose end answers nothing is not a range the tool can read. The value stays in the
+    record as one that answered nothing instead of being written as a null.
+    """
+    return value is None or (isinstance(value, (list, tuple)) and any(answers_nothing(v) for v in value))
+
+
 def write_config(out: Path, settings: dict, fmt: str) -> dict:
     """The settings file the tool reads, in the format the adapter wrote it in (issue #139).
 
@@ -263,14 +272,14 @@ def write_config(out: Path, settings: dict, fmt: str) -> dict:
     skipped: list[str] = []
     lines: list[str] = []
     for key, value in plain.items():
-        if value is None:
+        if answers_nothing(value):
             skipped.append(key)
             continue
         written.append(key)
         lines.append(f"{key} = {json.dumps(value)}")
     for name, table in tables.items():
-        entries = {k: v for k, v in table.items() if v is not None}
-        skipped.extend(k for k, v in table.items() if v is None)
+        entries = {k: v for k, v in table.items() if not answers_nothing(v)}
+        skipped.extend(k for k, v in table.items() if answers_nothing(v))
         if not entries:
             continue
         lines.append(f"[{name}]")
@@ -280,8 +289,8 @@ def write_config(out: Path, settings: dict, fmt: str) -> dict:
     if fmt == "toml":
         path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     else:
-        body = {k: v for k, v in plain.items() if v is not None}
-        body.update({k: {kk: vv for kk, vv in t.items() if vv is not None} for k, t in tables.items()})
+        body = {k: v for k, v in plain.items() if not answers_nothing(v)}
+        body.update({k: {kk: vv for kk, vv in t.items() if not answers_nothing(vv)} for k, t in tables.items()})
         path.write_text(json.dumps(body, ensure_ascii=False, indent=2), encoding="utf-8")
     return {"path": path, "written_keys": written, "answered_nothing_and_were_not_written": skipped,
             "key_order_named_by": ("top-level keys first, then the tables they belong to, so a table header cannot "

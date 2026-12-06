@@ -150,13 +150,17 @@ def test_a_tool_that_wrote_nothing_is_not_read_as_a_run(monkeypatch, tmp_path):
     assert run["ran"] is False and run["artifacts_written"] == []
 
     # A tool that ran but answers no trial count is not read as a trial of one.
-    monkeypatch.setattr(record_helper.subprocess, "run",
-                        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", ""))
+    def fake_write(cmd, **kw):
+        out = Path(cmd[cmd.index("--config") + 1]).parent
+        (out / "model.safetensors").write_text("this run wrote it", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(record_helper.subprocess, "run", fake_write)
     out = tmp_path / "ran"
     out.mkdir()
-    (out / "model.safetensors").write_text("artifact", encoding="utf-8")
     ran = record_helper.run_tool("heretic", tmp_path, out / "config.toml", out, 60, "cpu")
-    assert ran["ran"] and ran["trials_run"] is None and "not a count of one" in ran["trials_named_by"]
+    assert ran["ran"] and ran["artifacts_written"] == ["model.safetensors"]
+    assert ran["trials_run"] is None and "not a count of one" in ran["trials_named_by"]
 
 
 def test_an_artifact_an_earlier_run_left_is_not_read_as_this_runs_output(monkeypatch, tmp_path):
