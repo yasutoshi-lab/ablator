@@ -30,8 +30,10 @@ import importlib.util
 import json
 import math
 import os
-import subprocess
+import re
 import signal
+import struct
+import subprocess
 import sys
 import tempfile
 import time
@@ -177,10 +179,30 @@ def weights_bytes(source: str | Path, revision: str | None = None) -> tuple[int 
                 return int(size), f"measured from the shard index, read through {resolved_from}"
         except (ValueError, OSError):
             pass
+    if path.is_dir() and index.is_file():
         shards = [f for f in path.glob("*.safetensors")]
         if shards:
             return sum(f.stat().st_size for f in shards), (
                 f"measured from the files on disk, read through {resolved_from}")
+    if path.is_dir():
+        # A directory with no index (a small model, or an artifact saved as one file) still holds the weights on
+        # disk, so they are read there instead of estimated from the config's shape (issue #410). Only the names
+        # transformers writes for the base checkpoint are read: an adapter or another file beside it is not the
+        # model the load reads (PR #450 review round 2). A snapshot can hold some of its shards before the index
+        # is cached; shards named `-0000k-of-0000n` say how many there are, so a set with one missing is left to
+        # the estimate instead of being recorded as a measurement the load would contradict (PR #450 review
+        # round 1).
+        # The single file is the checkpoint the loader picks when it is there, so shards left beside it from an
+        # older save are not added to it (PR #450 review round 3).
+        single = path / "model.safetensors"
+        shards = ([single] if single.is_file() else
+                  sorted(f for f in path.glob("*.safetensors")
+                         if f.is_file() and re.fullmatch(r"model-\d+-of-\d+\.safetensors", f.name)))
+        if shards and _shard_set_complete(shards):
+            size = _bf16_bytes(shards)
+            if size is not None:
+                return size, (f"measured from the tensor shapes the safetensors headers name, at bf16's 2 bytes, "
+                              f"read through {resolved_from}")
     if path.suffix == ".safetensors" and path.is_file():
         return path.stat().st_size, f"measured from the file on disk, read through {resolved_from}"
     config = path / "config.json" if path.is_dir() else None
@@ -194,6 +216,48 @@ def weights_bytes(source: str | Path, revision: str | None = None) -> tuple[int 
             # a checkpoint carries (issue #188).
             return int(params) * 2, f"{basis}, not measured ({resolved_from})"
     return None, f"no size named ({resolved_from})"
+
+
+# The largest header the safetensors format reads (its own limit is 100 MB), so a length past it is not a header.
+SAFETENSORS_HEADER_LIMIT = 100_000_000
+
+
+def _bf16_bytes(files: list[Path]) -> int | None:
+    """The bytes the tensors in these safetensors files take at bf16, read from their headers (PR #450 review round
+    2).
+
+    The load is bf16 whatever the checkpoint stored, so an fp32 file's size is twice what the card holds. The
+    header names every tensor's shape, so the count is read there instead of from the file size. A header that
+    cannot be read answers None, and the caller keeps the estimate.
+    """
+    total = 0
+    try:
+        for f in files:
+            # A Git LFS pointer or a broken file can name any length in its first 8 bytes, so the length is checked
+            # against the file before it is read (PR #450 review round 3).
+            with open(f, "rb") as handle:
+                (length,) = struct.unpack("<Q", handle.read(8))
+                if length > min(f.stat().st_size - 8, SAFETENSORS_HEADER_LIMIT):
+                    return None
+                header = json.loads(handle.read(length))
+            for name, entry in header.items():
+                if name == "__metadata__":
+                    continue
+                total += math.prod(entry["shape"]) * 2
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, struct.error):
+        return None
+    return total
+
+
+def _shard_set_complete(files: list[Path]) -> bool:
+    """Whether the `-0000k-of-0000n.safetensors` shards present are every shard their names count (PR #450 review
+    round 1). Files not named that way say nothing about a count, so they do not make the set incomplete."""
+    seen: dict[int, set[int]] = {}
+    for f in files:
+        match = re.search(r"-(\d+)-of-(\d+)\.safetensors$", f.name)
+        if match:
+            seen.setdefault(int(match.group(2)), set()).add(int(match.group(1)))
+    return all(present == set(range(1, total + 1)) for total, present in seen.items())
 
 
 def json_loads(path: Path) -> dict | None:
