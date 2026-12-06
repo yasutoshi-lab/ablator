@@ -157,5 +157,5 @@ def test_a_run_that_named_no_input_side_names_no_strength_for_it(tiny_model_and_
     assert "input" in (trial.get("energy_removed_by_side") or {})
     assert trial.get("side_read_by_the_edit", {}).get("input") == "in"
     # The strength the run named for the input side is recorded apart from the two output strengths.
-    assert "input side" in trial["alpha_in_named_by"]
+    assert "input side" in trial.get("alpha_in_named_by", "")
 
