@@ -3440,7 +3440,7 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
     # The shard path loads nothing, so the base it read is named by the directory: the repository and commit of a
     # hub cache snapshot, or the local sentinel. A dict without a base cannot match any record, so every streaming
     # export was read as not reproducing its edit (issue #376).
-    loaded = {"loaded_by_this_call": False, "read_from": str(base), **shard_dir_identity(str(base))}
+    loaded = {"loaded_by_this_call": False, "read_from": str(base), **shard_dir_identity(args.model, edit_cfg, manifest.get("provenance", {}))}
     if not reproduced_recorded_edit(edit_cfg, manifest.get("provenance", {}), stored_rows, loaded,
                                     manifest.get("events", []), path="reconstruction"):
         # A write that is not the recorded edit is not put where the readers take the edited model from, so

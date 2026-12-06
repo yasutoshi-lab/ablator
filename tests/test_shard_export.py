@@ -639,3 +639,24 @@ def test_a_hub_cache_snapshot_is_read_as_the_repository_and_commit_its_path_name
     assert (named["model"], named["resolved_revision"]) == ("test-org/test-model", "b" * 40)
     other = shard_dir_identity(str(tmp_path))
     assert (other["model"], other["resolved_revision"]) == (str(tmp_path), "local")
+    # A repository with no namespace is cached as `models--<name>` (PR #414 review round 1).
+    bare = tmp_path / "models--gpt2" / "snapshots" / ("c" * 40)
+    bare.mkdir(parents=True)
+    assert shard_dir_identity(str(bare))["model"] == "gpt2"
+    # A record made from the snapshot path itself is read back as that local path, not as the hub id.
+    local = shard_dir_identity(str(snapshot), {}, {"source": str(snapshot), "revision": "local"})
+    assert (local["model"], local["resolved_revision"]) == (str(snapshot), "local")
+
+
+def test_another_spelling_of_the_recorded_local_path_is_the_same_base(tmp_path, monkeypatch):
+    """PR #414 review round 1: `./base/` and `base` name one directory, so the streaming export reads it back."""
+    from ablator.cli import main
+
+    _, _, run_dir = _streaming_run(tmp_path, {"alpha_attn": 1.0, "alpha_mlp": 0.5, "rank": 4}, BASIS)
+    monkeypatch.chdir(tmp_path)
+    manifest = manifest_mod.load(run_dir)
+    manifest_mod.update(manifest, provenance={"source": "./base", "revision": "local"})
+    manifest_mod.write(run_dir, manifest)
+    assert main(["export", "--run-dir", str(run_dir), "--model", "base/", "--streaming"]) == 0
+    details = manifest_mod.load(run_dir)["events"][-1]["details"]
+    assert details["reproduced_recorded_edit"] is True and details["model"] == "./base"
