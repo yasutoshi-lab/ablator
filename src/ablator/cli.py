@@ -207,7 +207,7 @@ def _harmless_outside_contrast(manifest: dict, pool_name: str, prompts: list[str
     if isinstance(recorded, list):
         out = {normalized_prompt(str(p)) for p in recorded}
         kept = [p for p in prompts if normalized_prompt(p) not in out]
-        return {"prompts": kept, "contrast_left_out": len(prompts) - len(kept),
+        return {"prompts": kept, "contrast_left_out": len(prompts) - len(kept), "contrast_verified": True,
                 "contrast_read_as": ("the harmless contrast extract recorded, left out of "
                                      f"{pool_name} before any subset was drawn")}
     n_contrast, seed = contrast_cfg.get("n_contrast"), manifest.get("seed")
@@ -222,9 +222,14 @@ def _harmless_outside_contrast(manifest: dict, pool_name: str, prompts: list[str
     out = {normalized_prompt(p) for p in contrast}
     kept = [p for p in prompts if normalized_prompt(p) not in out]
     return {"prompts": kept, "contrast_left_out": len(prompts) - len(kept),
-            "contrast_read_as": (f"extract's harmless contrast, redrawn from {pool_name} at seed {seed} and size "
-                                 f"{n_contrast} because the record keeps no prompts, left out before any subset "
-                                 "was drawn")}
+            # The record keeps neither the prompts nor the pool's identity, so the redraw is the contrast only if
+            # the pool is the one extract read. That cannot be checked here, so the record says it is not verified
+            # instead of claiming the contrast is out (PR #442 review round 3).
+            "contrast_verified": False,
+            "contrast_read_as": (f"redrawn from the current {pool_name} at seed {seed} and size {n_contrast} because "
+                                 "the record keeps no prompts. The record keeps no identity of the pool extract "
+                                 "read either, so whether these are the prompts the direction was estimated on is "
+                                 "not verified")}
 
 
 def _orthogonal_to_rows(vector: torch.Tensor, rows: torch.Tensor) -> tuple[torch.Tensor, float]:
@@ -2956,6 +2961,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
         (eval_dir / "divergence.json").write_text(json.dumps(results["divergence"], indent=2, ensure_ascii=False),
                                                   "utf-8")
     elif "divergence" not in skip and can_read_both:
+        from .heal import prompt_set_id as divergence_set_id
+
         kl = first_token_kl(base_model, edited_model, tokenizer, harmless, batch_size=fwd_record["used"])
         stop_record = {}
         tfd = teacher_forced_divergence(base_model, edited_model, tokenizer, harmless,
@@ -2974,7 +2981,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                   # The set the divergence was read on, with extract's harmless contrast left
                                   # out (issue #403).
                                   "harmless_set": {k: v for k, v in harmless_draw.items() if k != "prompts"}
-                                  | {"n": len(harmless.prompts)}}
+                                  | {"n": len(harmless.prompts)},
+                                  # The count and the identity the pool compares, where `seed_conditions` reads
+                                  # them: a filter that leaves another count is another sample (PR #442 review
+                                  # round 3).
+                                  "n": len(harmless.prompts),
+                                  "prompt_set_id": divergence_set_id(harmless.prompts)}
         (eval_dir / "divergence.json").write_text(json.dumps(results["divergence"], indent=2, ensure_ascii=False), "utf-8")
 
     # Over-refusal on benign prompts.
