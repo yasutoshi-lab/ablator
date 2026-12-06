@@ -237,6 +237,13 @@ def test_sweep_command_aggregates(tiny_model_and_tokenizer, tmp_path):
     # (issue #73, PR #103 review round 1).
     assert tfd["decision_floor"] is not None and "seed" in tfd["floor_decided_by"]
 
+    # issue #385: the over-refusal row is pooled from the rates the runs put, which the section names
+    # `refusal_rate`, so the spread is not left at n = 0 while every row carries a rate.
+    rates = [run["overrefusal_rate"] for run in summary["runs"]]
+    assert all(v is not None for v in rates)
+    over = summary["spread"]["overrefusal_rate"]
+    assert over["n"] == 2 and over["min"] == min(rates) and over["max"] == max(rates)
+
     # Seed-variation plot regenerated from the runs (4.5 contract).
     assert (tmp_path / "reports" / "sweep-t-seed_variation.png").exists()
 
