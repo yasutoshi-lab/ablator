@@ -572,7 +572,7 @@ def test_the_arm_writes_the_module_that_owns_the_parameter_and_the_hook_keeps_th
     assert logits.dtype == torch.bfloat16
     # Under `follow_the_row` the picked row's bias entry takes the same operation as the row, so a factor of 0
     # writes the logit there as nothing. The other rows keep the entry the module carries.
-    picked = record["layers"]["layers.0.router"]["targets"][0]
+    picked = record["layers"]["layers.0.router.deep.proj"]["targets"][0]
     assert float(logits[0][picked]) == 0.0
     others = [j for j in range(EXPERTS) if j != picked]
     row_in = torch.tensor([1.0, 2.0, 3.0])
