@@ -562,3 +562,56 @@ def test_the_front_names_the_trials_by_the_number_the_trace_gave_them():
     assert block["objectives"] == [{"name": "keyword_refusal", "direction": "min",
                                     "reads": "refusal_rate",
                                     "measured_by": scorers.BUILT_IN["keyword_refusal"]["measured_by"]}]
+
+
+def test_a_none_measure_named_first_does_not_become_the_rule():
+    """Issue #404: a measure set to `none` is recorded but does not enter the choice."""
+    o = scorers.resolve_objectives([{"name": "response_length", "direction": "none"},
+                                    {"name": "keyword_refusal"}], named_by_config=True)
+    r = scorers.resolve_rule(None, o["objectives"], energy_budget=None,
+                             measures_read_as_the_default=o["read_as_the_default"])
+    assert (r["name"], r["direction"]) == ("keyword_refusal", "min")
+    assert r["measures_passed_over_as_none"] == ["response_length"]
+    # The rule reads the second measure named, and the record says so (PR #443 review round 1).
+    assert r["read_as_the_first_measure_named"] is False and r["read_as_the_first_measure_not_none"] is True
+    trials = [{"trial_id": 0, "refusal_rate": 0.5, "kl": 0.01, "mean_response_length": 10},
+              {"trial_id": 1, "refusal_rate": 0.1, "kl": 0.02, "mean_response_length": 12}]
+    assert scorers.choose(trials, r, lambda t: True)[0]["trial_id"] == 1
+
+
+def test_a_kl_measure_set_to_none_is_not_the_tie_break():
+    """PR #443 review round 1: KL set to `none` does not break the tie on the measure the choice reads."""
+    o = scorers.resolve_objectives([{"name": "first_token_kl", "direction": "none"},
+                                    {"name": "keyword_refusal"}], named_by_config=True)
+    r = scorers.resolve_rule(None, o["objectives"], energy_budget=None,
+                             measures_read_as_the_default=o["read_as_the_default"])
+    assert r["name"] == "keyword_refusal" and r["then"] == []
+    kept = scorers.resolve_rule(None, scorers.resolve_objectives([{"name": "keyword_refusal"}],
+                                                                 named_by_config=True)["objectives"],
+                                energy_budget=None)
+    assert [t["name"] for t in kept["then"]] == ["first_token_kl"]
+    assert kept["read_as_the_first_measure_named"] is True
+
+
+def test_only_a_config_whose_every_measure_is_none_chooses_nothing():
+    o = scorers.resolve_objectives([{"name": "response_length", "direction": "none"}], named_by_config=True)
+    r = scorers.resolve_rule(None, o["objectives"], energy_budget=None,
+                             measures_read_as_the_default=o["read_as_the_default"])
+    assert r["direction"] == "none" and r["read_as_the_first_measure_named"] is False
+    assert r["measures_passed_over_as_none"] == ["response_length"]
+    trials = [{"trial_id": 0, "refusal_rate": 0.5, "kl": 0.01, "mean_response_length": 10}]
+    assert scorers.choose(trials, r, lambda t: True)[0] is None
+
+
+def test_the_outer_tie_breaks_leave_out_a_kl_set_to_none():
+    """PR #443 review round 2: the rank and kernel tie-breaks do not read KL the config set to `none`."""
+    off = make_search([{"name": "first_token_kl", "direction": "none"}, {"name": "keyword_refusal"}],
+                      named_by_config=True)
+    on = make_search([{"name": "keyword_refusal"}], named_by_config=True)
+    low, high = {"kl": 0.01}, {"kl": 0.5}
+    assert off._tie_kl(low) == off._tie_kl(high) == 0.0
+    assert on._tie_kl(low) < on._tie_kl(high)
+    # With KL left out, the kernel tie falls to the seeded order instead of the lower KL.
+    pool = [{"chosen": high, "position": 0}, {"chosen": low, "position": 1}]
+    assert min(pool, key=lambda t: (off._tie_kl(t["chosen"]), t["position"]))["position"] == 0
+    assert min(pool, key=lambda t: (on._tie_kl(t["chosen"]), t["position"]))["position"] == 1

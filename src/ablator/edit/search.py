@@ -651,6 +651,13 @@ class StrengthSearch:
                                       rule=self.rank_rule, provenance=self.stability_provenance,
                                       row_offset=self.row_offset)
 
+    def _tie_kl(self, trial: dict) -> float:
+        """The KL the outer tie-breaks read: none when the config set `first_token_kl` to `none`, because a measure
+        set to `none` does not enter the choice at any level (issue #404, PR #443 review round 2)."""
+        if "first_token_kl" in (self.selection_rule.get("measures_passed_over_as_none") or []):
+            return 0.0
+        return trial["kl"]
+
     def _margin_decision(self, pool: list[dict], trial_of, tie_key, m_tests: int) -> dict:
         """Whether the difference between candidates is a decision, and what is chosen (issue #18).
 
@@ -1167,7 +1174,7 @@ class StrengthSearch:
         # corrected floor and the threshold are recorded, and an undecided choice falls back to the
         # tie-break (lowest rank, then lowest KL).
         decision = self._margin_decision(pool, lambda t: t["chosen"],
-                                         lambda t: (t["rank"], t["chosen"]["kl"]), len(pool))
+                                         lambda t: (t["rank"], self._tie_kl(t["chosen"])), len(pool))
         best = decision["picked"]
         return {
             "alpha_attn": best["alpha_attn"], "alpha_mlp": best["alpha_mlp"],
@@ -1192,7 +1199,7 @@ class StrengthSearch:
             "no_feasible_trial": not feasible,
             # The counterfactual is read with the rank tie-break, so an undecided difference is
             # compared against the choice the run's own rule would have made (issue #46).
-            **self._gate_record(rank_trials, best, lambda t: (t["rank"], t["chosen"]["kl"])),
+            **self._gate_record(rank_trials, best, lambda t: (t["rank"], self._tie_kl(t["chosen"]))),
             "binding": self._binding(best["chosen"]),
             # The rank the run chose, recorded next to the K the split-half rule decided (issue #44).
             # Being past the core is a fact about the setting, not a judgment about the subspace.
@@ -1281,7 +1288,7 @@ class StrengthSearch:
         # Same rule as the rank choice: an undecided difference falls back to the tie-break
         # (lowest KL, then the seeded order) instead of being reported as a result (issue #18).
         decision = self._margin_decision(pool, lambda t: t["chosen"],
-                                         lambda t: (t["chosen"]["kl"], t["position"]), len(pool))
+                                         lambda t: (self._tie_kl(t["chosen"]), t["position"]), len(pool))
         best = decision["picked"]
         self._restore()
         return {
@@ -1305,7 +1312,7 @@ class StrengthSearch:
             "tpe_trials": self.tpe_trials,
             "no_feasible_trial": not feasible,
             # Same as the rank case: the counterfactual has to apply the shape tie-break too (issue #46).
-            **self._gate_record(shape_trials, best, lambda t: (t["chosen"]["kl"], t["position"])),
+            **self._gate_record(shape_trials, best, lambda t: (self._tie_kl(t["chosen"]), t["position"])),
             "binding": self._binding(best["chosen"]),
             # The same pairing as the rank case (issue #44); the shape search does not choose a rank, so
             # the rank here is the width of the basis it was given.
