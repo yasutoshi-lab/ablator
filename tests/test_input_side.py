@@ -147,14 +147,15 @@ def test_a_run_that_named_no_input_side_names_no_strength_for_it(tiny_model_and_
                           targets="out+qkv", alpha_in=0.2)
     result2 = both.run(direction, base, alpha_max=0.2, iterations=1)
     assert result2["targets"] == "out+qkv"
-    assert result2["input_side_modules_named_by"]
     # The record names which side the projection acted on, so an input side is not read as an output side that
     # measured zero.
-    assert result2["input_side_modules_named_by"] and "projections that read the residual" in result2["input_side_modules_named_by"]
+    assert "projections that read the residual" in result2["input_side_modules_named_by"]
     trial = result2["trace"][0]
     assert trial["alpha_in"] is not None and "strength the run named for the input side" in trial["alpha_in_named_by"]
     # The breakdown keeps the side it read. A row on the input side is not the same piece as a row on the output
     # side, so the energy is recorded per side (issue #144).
     assert "input" in (trial.get("energy_removed_by_side") or {})
     assert trial.get("side_read_by_the_edit", {}).get("input") == "in"
+    # The strength the run named for the input side is recorded apart from the two output strengths.
+    assert "input side" in trial["alpha_in_named_by"]
 
