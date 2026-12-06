@@ -99,3 +99,25 @@ def test_a_counted_layer_the_arm_skipped_is_named_unreached():
     arm_layers = {"layers.0.mlp.gate": {"layer": 0}}
     out = R.layers_the_edit_did_not_reach(arm_layers, [], counted_layers=[0, 1])
     assert out == {1: {"reason": "the arm wrote no router on this layer", "edited_upstream": True}}
+
+
+def test_the_weight_path_names_no_layer_unreached(tmp_path, monkeypatch):
+    """PR #444 review round 4: a weight edit acts on a parameter routers can share, so the weight path is not
+    classified by the modules the record names."""
+    model = _tiny_qwen3_moe()
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", lambda *a, **k: (model, object()))
+    monkeypatch.setattr(batch, "resolve", lambda *a, **k: {"used": 2, "adopted": 2})
+    monkeypatch.setattr(cli, "real_device", lambda m: "cpu")
+    monkeypatch.setattr(cli, "_build_inputs",
+                        lambda tokenizer, texts, device: {"input_ids": torch.ones(len(texts), 3, dtype=torch.long),
+                                                          "attention_mask": torch.ones(len(texts), 3,
+                                                                                       dtype=torch.long)})
+    run_dir = tmp_path / "run"
+    manifest_mod.init_manifest(run_dir, model="test/fixture-base", config="routing", seed=0)
+    out = tmp_path / "out"
+    assert cli.main(["routing", "--run-dir", str(run_dir), "--model", "test/fixture-base", "--out", str(out),
+                     "--data-root", str(DATA), "--batch-size", "64", "--router-mode", "suppress", "--router-n", "1",
+                     "--router-strength", "-10", "--router-path", "weight"]) == 0
+    record = json.loads((out / "routing.json").read_text(encoding="utf-8"))
+    side = record["named_by_the_run"]["side_effect"] if "named_by_the_run" in record else record["side_effect"]
+    assert side["shift"]["layers_edit_not_applied"] == []

@@ -674,9 +674,13 @@ def cmd_routing(args: argparse.Namespace) -> int:
             # than one, so a layer is named only when every router on it went unread, and whether an earlier layer
             # was edited is passed along: its edit still reaches this layer's input (issue #405, PR #444 review
             # round 1).
-            not_applied = router_arm.layers_the_edit_did_not_reach(
-                arm_record["layers"], hook_not_read if arm_path == "hook" else [],
+            # Only the hook path is classified: a hook acts on the module it was attached to, so a router it did
+            # not attach to carries no edit. A weight edit acts on the parameter, and routers on other layers can
+            # share it, so a layer the record does not name may still carry the edit (PR #444 review round 4).
+            not_applied = (router_arm.layers_the_edit_did_not_reach(
+                arm_record["layers"], hook_not_read,
                 counted_layers=list((logs[side_effect].table().get("per_layer") or {})))
+                if arm_path == "hook" else {})
             side_effect_record = {"side": side_effect, "arm": arm_record,
                                   "before": logs[side_effect].table(), "after": after_log.table(),
                                   "targets": {str(layer): value for layer, value in targets.items()},

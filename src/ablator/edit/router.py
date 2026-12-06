@@ -468,6 +468,9 @@ def layers_the_edit_did_not_reach(arm_layers: dict, hook_not_read: list[dict], c
     router the arm wrote on it went unread by the hook. A layer the counters read but the arm wrote no router on
     (it skipped one whose rows it could not match) carries no edit either. A layer below one the edit reached still
     reads hidden states that edit changed, so the entry says so instead of naming the layer as the unedited model.
+
+    This reads the hook path only: a weight edit acts on a parameter that routers on other layers can share, so
+    a layer the record does not name may still carry it (PR #444 review round 4).
     """
     unread = {entry.get("module"): entry for entry in hook_not_read}
     modules_by_layer: dict = {}
