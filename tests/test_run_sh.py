@@ -266,3 +266,26 @@ def test_run_sh_reads_only_a_record_that_succeeded(tmp_path):
     append_event(run_dir, manifest, "edit", status="ok")
     assert phase_names(run_sh("--dry-run", MODEL, "--from", "eval", "--until", "eval",
                               "--run-dir", str(run_dir))) == ["eval"]
+
+
+def test_run_sh_prints_the_whole_summary_after_a_phase_failed(tmp_path):
+    """Issue #406: the phases after a failed one put no result, and the summary names them as not run instead of
+    stopping on an unset element under `set -u`."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_uv = bin_dir / "uv"
+    # The environment check asks uv whether it takes --torch-backend and where its Python is; the edit phase
+    # fails, and every other call passes without doing anything.
+    fake_uv.write_text('#!/bin/sh\ncase "$*" in\n  *"pip install --help"*) echo "--torch-backend" ;;\n'
+                       '  *"python find"*) command -v python3 ;;\n'
+                       '  *"ablator edit"*) exit 3 ;;\nesac\nexit 0\n', encoding="utf-8")
+    fake_uv.chmod(0o755)
+    run_dir = records_dir(tmp_path, missing=("edit", "eval"))
+    env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}")
+    proc = run_sh(MODEL, "--from", "edit", "--run-dir", run_dir, env=env)
+    assert proc.returncode == 1
+    assert "unbound variable" not in proc.stderr
+    summary = proc.stdout.split("== summary ==", 1)[1]
+    assert "edit: failed with code 3" in summary
+    assert "eval: not run, an earlier phase failed (0s)" in summary
+    assert f"run dir: {run_dir}" in summary

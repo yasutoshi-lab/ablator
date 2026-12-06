@@ -203,6 +203,7 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                     layer_count: int | None = None,
                     router_rows: dict[str, dict[int, list[float]]] | None = None,
                     router_entries: dict[str, dict[int, float]] | None = None,
+                    transplant_tensors: dict[str, dict] | None = None,
                     stages: list[tuple[torch.Tensor, dict[int, float], dict[int, float]]] | None = None
                     ) -> dict[str, Any]:
     """Write the edited weights one shard at a time and name what the run read from where (issue #151).
@@ -329,6 +330,8 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
     written: list[str] = []
     router_rows_written: dict[str, dict[str, list[int]]] = {}
     router_rows_skipped: list[dict] = []
+    transplant_written: dict[str, dict[str, Any]] = {}
+    transplant_skipped: list[dict] = []
     copied: list[str] = []
     experts_read: dict[str, dict] = {}
     experts_not_read: dict[str, str] = {}
@@ -340,7 +343,11 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
         # not reach it. A shard that carries such a row is read and written, so the artifact is not read as the
         # copy the path made (issue #134, review round 7).
         router_names = {name for name in list(router_rows or {}) + list(router_entries or {}) if name in held}
-        if not any(passes_on(name) for name in held) and shard not in gain_shards and not router_names:
+        # The transplant wrote whole tensors, and the strengths cannot produce them, so a shard that carries such a
+        # tensor is read and written too (issue #136, review round 3).
+        transplant_names = {name for name in (transplant_tensors or {}) if name in held}
+        if not any(passes_on(name) for name in held) and shard not in gain_shards and not router_names \
+                and not transplant_names:
             copied.append(shard)
             continue
         read_shards.append(shard)
@@ -464,6 +471,32 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                 new, _, _, _ = edit_one_tensor(new, r, alpha, gamma, norm_mode)
             tensors[name] = new
             wrote.append(name)
+        # The recorded tensors are put back after the projection, because the record's tensor is the mean mixed
+        # into the tensor as the arm found it: putting it back before the projection would project the arm's own
+        # write a second time (issue #136, review round 3).
+        for name in sorted(transplant_names):
+            block = (transplant_tensors or {}).get(name) or {}
+            axis = block.get("axis")
+            tensor = tensors[name]
+            put = []
+            for expert, values in sorted((block.get("experts") or {}).items(), key=lambda item: int(item[0])):
+                number = int(expert)
+                if axis is not None and number >= int(tensor.shape[int(axis)]):
+                    transplant_skipped.append({"parameter": name, "expert": number,
+                                               "named_as": "the record named an expert past the axis the shape "
+                                                          "names, so no slice of this tensor carries it"})
+                    continue
+                view = torch.moveaxis(tensor, int(axis), 0)[number] if axis is not None else tensor
+                if int(view.numel()) != int(len(values)):
+                    transplant_skipped.append({"parameter": name, "expert": number,
+                                               "named_as": f"the record puts {len(values)} values, not the "
+                                                          f"{int(view.numel())} the shape this shard carries"})
+                    continue
+                view[:] = torch.tensor(values, dtype=tensor.dtype).reshape(view.shape)
+                put.append(number)
+            if put:
+                wrote.append(name)
+                transplant_written[name] = {"experts": put, "axis_named_by": block.get("axis_named_by")}
         written.append(shard)
         if wrote:
             changed[shard] = wrote
@@ -531,6 +564,14 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
             "router_rows_not_put_back": sorted(name for name in list(router_rows or {}) + list(router_entries or {})
                                                if name not in mapping),
             "router_rows_skipped": router_rows_skipped,
+            # The tensors the transplant wrote are put back after the projection this path applies, because the
+            # record's tensor is the mean mixed into the tensor as the arm found it. A name the record put that no
+            # shard carries, and an expert past the axis the record named, are named as not put back (issue #136,
+            # review round 3).
+            "transplant_written": {k: {"experts": sorted(v["experts"]), "axis_named_by": v.get("axis_named_by")}
+                                   for k, v in transplant_written.items()},
+            "transplant_not_put_back": sorted(name for name in (transplant_tensors or {}) if name not in mapping),
+            "transplant_skipped": transplant_skipped,
             "tensors_the_edit_lands_on": sorted(targets),
             # The decoder the edit reads, and the projections outside it (a vision tower, a layer past the layer
             # count) the edit does not write, as the whole-model path does not. Their dtype on write follows the
