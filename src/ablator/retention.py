@@ -139,7 +139,11 @@ def record_part(relpath: str) -> str | None:
     # A weight file under `heal/` is the adapter the heal trained (`heal/adapter/adapter_model.safetensors`), read
     # before the weight suffixes: the suffix alone would file it with the edited weights the manifest and the
     # direction rebuild (issue #411).
-    if name.endswith(WEIGHT_SUFFIXES) and "heal" in path.parts:
+    # The adapter is read on the `heal/adapter` pair the heal writes, not on a `heal` component anywhere in the
+    # path: a run or a parent directory named `heal` holds edited weights the direction still rebuilds (PR #451
+    # review round 1).
+    if name.endswith(WEIGHT_SUFFIXES) and any(path.parts[i:i + 2] == ("heal", "adapter")
+                                              for i in range(len(path.parts) - 1)):
         return "heal_adapter"
     if name.endswith(WEIGHT_SUFFIXES):
         return "weight_artifact"
