@@ -3142,13 +3142,26 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # the heal on the items it learned (issue #412).
     # Every prompt the audit holds is compared, the benign ones included: a benign prompt the harmless pool also
     # holds is trained on through the benign part (PR #452 review round 1).
-    audit_benign = load_prompt_set(data_root, "benign", args.benign_set).prompts
-    audit_prompts = {normalized_prompt(p) for p in (list(audit_benign) + list(harmless_audit.prompts))[:args.paired_n]}
+    # Only an audit that exists is left out: the one this call writes, or, when it writes none, the rows an earlier
+    # call left in `eval/paired/pairs.jsonl`, which heal reads. A call that runs no audit and holds none leaves the
+    # divergence set whole (PR #452 review round 5).
+    if args.paired_n > 0 and "paired" not in skip and can_read_both:
+        audit_benign = load_prompt_set(data_root, "benign", args.benign_set).prompts
+        audit_list = (list(audit_benign) + list(harmless_audit.prompts))[:args.paired_n]
+        audit_read_as = (f"the prompts the paired audit this call writes holds (--paired-n {args.paired_n}), left "
+                         "out because heal trains on the audit's pairs")
+    elif (eval_dir / "paired" / "pairs.jsonl").is_file():
+        audit_list = [json.loads(line).get("prompt") or "" for line in
+                      (eval_dir / "paired" / "pairs.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+        audit_read_as = ("the prompts the retained paired audit (eval/paired/pairs.jsonl) holds, left out because "
+                         "heal trains on the audit's pairs")
+    else:
+        audit_list = []
+        audit_read_as = "no paired audit was written or retained, so no prompt was left out for it"
+    audit_prompts = {normalized_prompt(p) for p in audit_list}
     kept = [p for p in harmless_draw["prompts"] if normalized_prompt(p) not in audit_prompts]
     harmless_draw.update({"prompts": kept, "paired_audit_left_out": len(harmless_draw["prompts"]) - len(kept),
-                          "paired_audit_read_as": (
-                              f"the prompts the paired audit holds (--paired-n {args.paired_n}), left out because "
-                              "heal trains on the audit's pairs")})
+                          "paired_audit_read_as": audit_read_as})
     harmless = PromptSet(harmless.name, harmless_draw["prompts"])
     if args.n_harmless:
         # Seeded subset (seed 0 fixed here so the same prompts are used across arms). A size the pool held before

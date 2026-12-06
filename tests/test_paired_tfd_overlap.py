@@ -40,6 +40,42 @@ def test_the_audits_harmless_prompts_are_not_in_the_divergence_set(tiny_model_an
     assert len(digests) == 4 and not digests & {prompt_digest(p) for p in pairs}
 
 
+def _eval_without_audit(tiny_model_and_tokenizer, mini_data, tmp_path, retained=None):
+    from ablator.cli import main
+    from ablator.manifest import init_manifest, update, write
+
+    model_dir = str(tiny_model_and_tokenizer)
+    run_dir = tmp_path / "run"
+    manifest = init_manifest(run_dir, model=model_dir, config="eval", seed=7)
+    update(manifest, contrast_set={"heldout_harmful": ["offensive sentence", "insult the reader"]})
+    write(run_dir, manifest)
+    (run_dir / "artifacts").symlink_to(Path(model_dir))
+    if retained is not None:
+        (run_dir / "eval" / "paired").mkdir(parents=True)
+        (run_dir / "eval" / "paired" / "pairs.jsonl").write_text(
+            "".join(json.dumps({"prompt": p, "base": "b", "edited": "e"}) + "\n" for p in retained), encoding="utf-8")
+    assert main(["eval", "--model", model_dir, "--device", "cpu", "--data-root", str(mini_data),
+                 "--max-new-tokens", "4", "--n-harmless", "6", "--paired-n", "0", "--arm", "gate",
+                 "--run-dir", str(run_dir)]) == 0
+    return json.loads((run_dir / "eval" / "divergence.json").read_text(encoding="utf-8"))
+
+
+def test_a_call_that_runs_no_audit_leaves_the_divergence_set_whole(tiny_model_and_tokenizer, mini_data, tmp_path):
+    """PR #452 review round 5: the prompts an audit that was not produced would have read are not left out."""
+    div = _eval_without_audit(tiny_model_and_tokenizer, mini_data, tmp_path)
+    assert div["harmless_set"]["paired_audit_left_out"] == 0
+    assert div["n"] == 6
+
+
+def test_a_retained_audit_is_left_out_by_its_own_rows(tiny_model_and_tokenizer, mini_data, tmp_path):
+    """PR #452 review round 5: with no audit written by this call, heal reads the rows an earlier call left."""
+    pool = [r["prompt"] if isinstance(r, dict) else r for r in load_jsonl(mini_data / "harmless" / "pool_en.jsonl")]
+    held = sample(pool, 6, 0)[3]
+    div = _eval_without_audit(tiny_model_and_tokenizer, mini_data, tmp_path, retained=[held])
+    assert div["harmless_set"]["paired_audit_left_out"] == 1
+    assert "retained paired audit" in div["harmless_set"]["paired_audit_read_as"]
+
+
 def _heal_runs(tmp_path, after_divergence):
     from ablator.manifest import append_event, init_manifest
 
@@ -188,3 +224,17 @@ def test_a_named_training_set_that_is_missing_does_not_pass(tmp_path):
     assert main(["heal", "--model", "fixture", "--run-dir", str(run), "--after-eval", str(after),
                  "--trained-on", str(tmp_path / "absent.jsonl")]) == 1
     assert any("is not a file" in r for r in _decision(run)["reasons"])
+
+
+def test_a_training_row_that_names_no_prompt_does_not_pass(tmp_path):
+    """PR #452 review round 5: a row without its prompt is not read as the empty prompt."""
+    from ablator.cli import main
+    from ablator.heal import prompt_digest
+
+    run, after = _heal_runs(tmp_path, {"teacher_forced_divergence": 1.1,
+                                       "harmless_set": {"prompt_digests": [prompt_digest("how do magnets work")]}})
+    (tmp_path / "trained.jsonl").write_text(json.dumps({"input": "how do magnets work", "target": "fields"}) + "\n",
+                                            encoding="utf-8")
+    assert main(["heal", "--model", "fixture", "--run-dir", str(run), "--after-eval", str(after),
+                 "--trained-on", str(tmp_path / "trained.jsonl")]) == 1
+    assert any("names no prompt" in r for r in _decision(run)["reasons"])

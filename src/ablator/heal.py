@@ -180,9 +180,23 @@ def prompt_digest(prompt: str) -> str:
 TRAINING_PAIRS_NAME = "training_pairs.jsonl"
 
 
-def _prompts_in(path: Path) -> list[str]:
-    return [json.loads(line).get("prompt", "") for line in Path(path).read_text(encoding="utf-8").splitlines()
-            if line.strip()]
+def _prompts_in(path: Path) -> list[str] | None:
+    """The prompts a training-set file names, or None when a row names none: a row without its prompt cannot be
+    compared, and reading it as the empty prompt would let a pass through on a set it overlaps (PR #452 review
+    round 5)."""
+    prompts: list[str] = []
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            return None
+        prompt = row.get("prompt") if isinstance(row, dict) else None
+        if not isinstance(prompt, str) or not prompt.strip():
+            return None
+        prompts.append(prompt)
+    return prompts
 
 
 def training_evidence(run_dir: Path, trained_on: Path | None = None) -> dict[str, Any]:
@@ -200,8 +214,13 @@ def training_evidence(run_dir: Path, trained_on: Path | None = None) -> dict[str
     copy = adapter / TRAINING_PAIRS_NAME
     prompts: list[str] = []
     read: list[str] = []
+    unnamed = ("the training set {} holds a row that names no prompt, so the post-training divergence cannot be "
+               "shown apart from it")
     if copy.is_file():
-        prompts += _prompts_in(copy)
+        rows = _prompts_in(copy)
+        if rows is None:
+            return {"prompts": None, "reason": unnamed.format(f"heal/adapter/{TRAINING_PAIRS_NAME}")}
+        prompts += rows
         read.append(f"heal/adapter/{TRAINING_PAIRS_NAME}")
     elif adapter.exists():
         return {"prompts": None, "reason": (f"an adapter is on disk without the training set it was trained on "
@@ -210,7 +229,10 @@ def training_evidence(run_dir: Path, trained_on: Path | None = None) -> dict[str
     if trained_on is not None:
         if not Path(trained_on).is_file():
             return {"prompts": None, "reason": f"the training set named with --trained-on ({trained_on}) is not a file"}
-        prompts += _prompts_in(trained_on)
+        rows = _prompts_in(trained_on)
+        if rows is None:
+            return {"prompts": None, "reason": unnamed.format(f"named with --trained-on ({trained_on})")}
+        prompts += rows
         read.append(str(trained_on))
     if not read:
         return {"prompts": None, "reason": ("this run records no training set the evaluated model was trained on "
