@@ -177,7 +177,14 @@ def weights_bytes(source: str | Path, revision: str | None = None) -> tuple[int 
                 return int(size), f"measured from the shard index, read through {resolved_from}"
         except (ValueError, OSError):
             pass
-        shards = [f for f in path.glob("*.safetensors")]
+    if path.is_dir():
+        # A directory with no index (a small model, or an artifact saved as one file) still holds the weights on
+        # disk, so the size is measured there instead of estimated from the config's shape (issue #410). With no
+        # index, the single `model.safetensors` transformers writes is the checkpoint the load reads; otherwise every
+        # safetensors file is counted, which can only overstate the size, not understate it.
+        single = path / "model.safetensors"
+        shards = ([single] if not index.is_file() and single.is_file()
+                  else sorted(f for f in path.glob("*.safetensors") if f.is_file()))
         if shards:
             return sum(f.stat().st_size for f in shards), (
                 f"measured from the files on disk, read through {resolved_from}")
