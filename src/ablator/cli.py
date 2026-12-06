@@ -1922,13 +1922,11 @@ def cmd_edit(args: argparse.Namespace) -> int:
     # The arm name is not the same thing as the projection running: a call can apply a strength without naming an
     # arm, and then the delta is read on the tensors the projection left. The record names which of the two ran
     # (issue #136, review round 5).
-    transplant_record["read_on_the_model_as_this_call_left_it"] = (
-        f"the projection this call applied (alpha_attn={result['alpha_attn']}, alpha_mlp={result['alpha_mlp']}) ran "
-        "before the operation, so the mean and the weight difference are read on the tensors as the projection left "
-        "them. The two are named apart: a run that named only the transplant is not read as a projection run with a "
-        "blend"
-        if (result.get("alpha_attn") or result.get("alpha_mlp")) else
-        "no projection ran on this call, so the operation is read alone")
+    # The arm name is not the same thing as the projection running: a call can apply a strength without naming an
+    # arm, and then the delta is read on the tensors the projection left. The record names which of the two ran, and
+    # names every stage that ran when the split put them: the last stage's choice is not the whole projection
+    # (issue #136, review rounds 5 and 6).
+    transplant_record["read_on_the_model_as_this_call_left_it"] = transplant_provenance(stages, result)
     transplant_record["weight_lens_read_as"] = (
         "the weight lens reads the exported artifact against the base, so the arm's change is read as the "
         "transplant's only on the path that puts the recorded tensors back. A path that applies the strengths "
@@ -3540,6 +3538,30 @@ def _strengths_by_side(edit_cfg: dict, kernel) -> tuple[dict, dict]:
     attn = {i: sum(abs(float(st["alpha_attn"]) * float(k)) for st in stages) for i, k in enumerate(kernel)}
     mlp = {i: sum(abs(float(st["alpha_mlp"]) * float(k)) for st in stages) for i, k in enumerate(kernel)}
     return attn, mlp
+
+
+def transplant_provenance(stages: list[dict] | None, result: dict) -> str:
+    """The projection this call applied, as the record names it (issue #136, review round 6).
+
+    A call can apply a strength without naming an operation, so the record names the strengths rather than the name
+    the run left out. When the split put stages, every stage that ran is named: the last stage's choice is not the
+    whole projection, and a stage that chose zero strengths wrote nothing on its side without making the projection
+    as a whole do nothing.
+    """
+    if stages:
+        named = "; ".join(f"stage {i} ({st.get('role')}, alpha_attn={st.get('alpha_attn')}, "
+                          f"alpha_mlp={st.get('alpha_mlp')})" for i, st in enumerate(stages))
+        return (f"the projection this call applied ran per stage: {named}. The mean and the weight difference are "
+                "read on the tensors as the stages left them. A stage that chose zero strengths wrote nothing on "
+                "its side, which is not read as the whole projection doing nothing"
+                if any(st.get("alpha_attn") or st.get("alpha_mlp") for st in stages) else
+                "no stage applied a strength, so the operation is read alone")
+    if result.get("alpha_attn") or result.get("alpha_mlp"):
+        return (f"the projection this call applied (alpha_attn={result['alpha_attn']}, "
+                f"alpha_mlp={result['alpha_mlp']}) ran before the operation, so the mean and the weight difference "
+                "are read on the tensors as the projection left them. The two are named apart: a run that named "
+                "only the transplant is not read as a projection run with a blend")
+    return "no projection ran on this call, so the operation is read alone"
 
 
 def reproduced_recorded_edit(edit_cfg: dict, provenance: dict, stored_rows: int, loaded: dict,

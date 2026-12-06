@@ -385,6 +385,28 @@ def test_the_export_refuses_to_call_a_transplant_it_cannot_put_back():
                                         transplant_written=False) is False
 
 
+def test_the_record_names_every_stage_that_ran_not_the_last_choice():
+    from ablator import cli
+
+    two = [{"role": "refusal", "alpha_attn": 0.4, "alpha_mlp": 0.0},
+           {"role": "deflection", "alpha_attn": 0.0, "alpha_mlp": 0.0}]
+    phrase = cli.transplant_provenance(two, {"alpha_attn": 0.0, "alpha_mlp": 0.0})
+    # The last stage's zero choice does not read as the whole projection doing nothing: the stage that ran is named.
+    assert "ran per stage" in phrase and "stage 0 (refusal, alpha_attn=0.4" in phrase and "stage 1" in phrase
+
+    only_second = [{"role": "refusal", "alpha_attn": 0.0, "alpha_mlp": 0.0},
+                   {"role": "deflection", "alpha_attn": 0.6, "alpha_mlp": 0.0}]
+    assert "stage 1 (deflection, alpha_attn=0.6" in cli.transplant_provenance(only_second,
+                                                                             {"alpha_attn": 0.6, "alpha_mlp": 0.0})
+    assert "no stage applied a strength" in cli.transplant_provenance(
+        [{"role": "refusal", "alpha_attn": 0.0, "alpha_mlp": 0.0}], {"alpha_attn": 0.0, "alpha_mlp": 0.0})
+
+    # A call that applied a strength without naming an operation names the strength, not the missing name.
+    named = cli.transplant_provenance(None, {"alpha_attn": 1.0, "alpha_mlp": 0.0})
+    assert "alpha_attn=1.0" in named and "not read as a projection run with a blend" in named
+    assert "read alone" in cli.transplant_provenance(None, {"alpha_attn": 0.0, "alpha_mlp": 0.0})
+
+
 def test_the_points_the_run_named_are_the_points_the_run_put():
     space = transplant_search_space([0.3, 0.5], [2, 4])
     assert space["points"] == [{"blend": 0.3, "safety_count": 2}, {"blend": 0.3, "safety_count": 4},
