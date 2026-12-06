@@ -91,6 +91,23 @@ def _gen_kwargs_json(text: str) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
+def _integer_literal(value: str) -> Any:
+    """An integer written as a Python literal (`0x400`, `0o2000`, `0b10000000000`) read as the integer, else the text.
+
+    The harness CLI reads a value that neither `int` nor `float` takes through `ast.literal_eval`
+    (`handle_cli_value_string`), so `max_new_tokens=0x400` reaches it as 1024. The budget the run plans and records
+    has to be that number, not the text (PR #449 review round 10). Only integers are taken this way: the other values
+    are read as before.
+    """
+    import ast
+
+    try:
+        parsed = ast.literal_eval(value)
+    except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
+        return value
+    return parsed if isinstance(parsed, int) and not isinstance(parsed, bool) else value
+
+
 def parse_gen_kwargs(text: str) -> dict[str, Any]:
     """`max_new_tokens=1024 do_sample=False` -> {max_new_tokens: 1024, do_sample: False}.
 
@@ -120,7 +137,7 @@ def parse_gen_kwargs(text: str) -> dict[str, Any]:
         try:
             number = float(value)
         except ValueError:
-            out[key] = value
+            out[key] = _integer_literal(value)
             continue
         # "nan" and "inf" parse as floats but are not settings a run names on purpose, so they stay text.
         out[key] = number if number == number and abs(number) != float("inf") else value

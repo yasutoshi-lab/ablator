@@ -98,3 +98,11 @@ def test_a_budget_named_as_null_stops_the_run():
     with pytest.raises(ValueError, match="null"):
         generation_budget('{"max_new_tokens":null}')
     assert generation_budget('{"do_sample":false}') is None
+
+
+def test_an_integer_literal_is_read_as_the_harness_cli_reads_it():
+    """PR #449 review round 10: the harness reads `0x400` through `ast.literal_eval` as 1024."""
+    assert generation_budget("max_new_tokens=0x400") == 1024
+    assert parse_gen_kwargs("max_new_tokens=0b10,stop=abc") == {"max_new_tokens": 2, "stop": "abc"}
+    with pytest.raises(ValueError, match="max_new_tokens="):
+        generation_budget("max_new_tokens=[1024]")
