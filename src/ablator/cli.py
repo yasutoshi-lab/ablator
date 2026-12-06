@@ -582,8 +582,11 @@ def cmd_routing(args: argparse.Namespace) -> int:
                     handle.remove()
             # Each layer is compared against the experts that layer's arm wrote, so a change on an expert the
             # layer did not target is not named as the arm's effect (issue #134, review round 4).
-            targets = {int(layer): [int(e) for e in arm.get("targets") or []]
-                       for layer, arm in arm_record["layers"].items()}
+            # A layer can hold more than one module the arm wrote on, so the targets are read on the layer number
+            # the record puts, not on the name the record is keyed by (issue #134, review round 19).
+            targets: dict[int, list[int]] = {}
+            for arm in arm_record["layers"].values():
+                targets.setdefault(arm.get("layer"), []).extend(int(e) for e in arm.get("targets") or [])
             side_effect_record = {"side": side_effect, "arm": arm_record,
                                   "before": logs[side_effect].table(), "after": after_log.table(),
                                   "targets": {str(layer): value for layer, value in targets.items()},

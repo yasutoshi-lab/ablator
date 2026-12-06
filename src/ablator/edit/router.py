@@ -658,25 +658,29 @@ def replay_recorded_arm(model, edit_block: dict) -> dict:
                                            "strengths as the record puts them"}
     modules = dict(model.named_modules())
     replayed, not_replayed = [], []
-    for layer, arm in layers.items():
+    # The record is keyed by the module the arm wrote on, because a layer can hold more than one. The layer number
+    # the arm recorded is read from the entry, so a key like `layers.0.router` is not turned into a number
+    # (issue #134, review round 19).
+    for key, arm in layers.items():
         if not arm.get("applied"):
             continue
+        layer = arm.get("layer")
         rows = arm.get("rows_written") or {}
         module = modules.get(arm.get("wrote_on") or "")
         if module is None:
-            not_replayed.append({"layer": int(layer), "named_as": "the record names a module this model does not "
-                                                                   "carry, so the row cannot be put back"})
+            not_replayed.append({"layer": layer, "named_as": "the record names a module this model does not "
+                                                             "carry, so the row cannot be put back"})
             continue
         parameter_name = (arm.get("parameter_written") or "").split(".")[-1]
         parameter = getattr(module, parameter_name, None)
         if parameter is None:
-            not_replayed.append({"layer": int(layer), "named_as": "the record names no parameter on the module it "
-                                                                   "wrote on"})
+            not_replayed.append({"layer": layer, "named_as": "the record names no parameter on the module it "
+                                                             "wrote on"})
             continue
         put = []
         for j, values in rows.items():
             if int(j) >= int(parameter.shape[0]):
-                not_replayed.append({"layer": int(layer), "row": int(j),
+                not_replayed.append({"layer": layer, "row": int(j),
                                      "named_as": "the row the record put is past the rows this model carries"})
                 continue
             parameter.data[int(j)] = torch.tensor(values, dtype=parameter.dtype)
@@ -688,13 +692,13 @@ def replay_recorded_arm(model, edit_block: dict) -> dict:
         put_entries = []
         for j, value in entries.items():
             if bias is None or int(j) >= int(bias.shape[0]):
-                not_replayed.append({"layer": int(layer), "entry": int(j),
+                not_replayed.append({"layer": layer, "entry": int(j),
                                      "named_as": "the record names a bias entry this model does not carry"})
                 continue
             bias.data[int(j)] = torch.tensor(float(value), dtype=bias.dtype)
             put_entries.append(int(j))
         if put or put_entries:
-            replayed.append({"layer": int(layer), "rows": put, "bias_entries": put_entries})
+            replayed.append({"layer": layer, "key": key, "rows": put, "bias_entries": put_entries})
     return {"replayed": replayed, "not_replayed": not_replayed,
             "read_as": ("the rows the arm wrote are put back on the model this call reads; a row the record cannot "
                         "put back is named, so the weights this call measures are not read as the weights the edit "
