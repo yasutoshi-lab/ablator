@@ -47,6 +47,10 @@ from .edit.weights import (
 
 WEIGHT_SUFFIXES = (".safetensors", ".bin")
 INDEX_NAMES = ("model.safetensors.index.json", "pytorch_model.bin.index.json")
+# The names a card takes: the one the hub reads a repo's card from (huggingface_hub's REPOCARD_NAME) and the one
+# publish writes its card to on disk (`publish.CARD_NAME`). publish refuses an artifact that holds either, so the
+# export does not copy one (issue #391, PR #430 review round 1).
+BASE_CARD_NAMES = ("README.md", "model_card.md")
 
 
 def shard_map(artifact: Path) -> tuple[dict[str, str], str | None, list[str]]:
@@ -495,8 +499,11 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
     else:
         dtype_named = "bfloat16"
     left_out = checkpoint_files_left_out(artifact, mapping, index_name)
+    # The base's own card describes the base, and the hub shows a repo's README.md as its card, so a copied one
+    # would be published as the edited model's card in place of the one publish writes (issue #391).
+    card_left_out = sorted(p.name for p in artifact.iterdir() if p.is_file() and p.name in BASE_CARD_NAMES)
     copied_files = sorted(n for n in (p.name for p in artifact.iterdir() if p.is_file())
-                          if n not in weights and n not in left_out)
+                          if n not in weights and n not in left_out and n not in card_left_out)
     for name in copied_files:
         shutil.copy2(artifact / name, out / name)
 
@@ -552,6 +559,8 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
             # The other checkpoint the dir held, which the edit did not read and the output does not carry
             # (issue #390).
             "checkpoint_files_left_out": left_out,
+            # The base's card, which describes the base and is not copied (issue #391).
+            "base_card_left_out": card_left_out,
             "sizes": {p.name: p.stat().st_size for p in sorted(out.iterdir()) if p.is_file()},
             # Every file the export left, the copied config and tokenizer with the shards (issue #288).
             "hashes": artifact_hashes(out)}
