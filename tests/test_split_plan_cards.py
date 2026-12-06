@@ -39,3 +39,18 @@ def test_no_card_with_room_builds_no_candidate_and_names_why(monkeypatch):
     assert b.vllm_candidates(snap, 8 * G, 256) == []
     decision = b.derive_settings("vllm", "model", 256, snapshot=snap, size=8 * G, native_context=4096)
     assert decision["backend"] == "hf" and "memory fraction of zero" in decision["fallback_reason"]
+
+
+def test_a_card_whose_fraction_rounds_to_zero_is_left_out():
+    """PR #436 review round 1: a card just over the margin gives a fraction under one hundredth."""
+    snap = _snap((40, 48), (1.05, 8))
+    plan = b.split_plan(snap, 60 * G)
+    assert plan["cards_used"] == [0] and [e["index"] for e in plan["cards_left_out"]] == [1]
+    assert b.vllm_candidates(snap, 60 * G, 256)
+
+
+def test_the_parent_reads_the_trials_memory_on_the_childs_device_zero():
+    """PR #436 review round 1: a child narrowed to the planned cards is read on the first of them."""
+    assert b.trial_view("1,2", None, {"cards_used": [1, 2]}) == 1
+    assert b.trial_view(3, 3, {"cards_used": [3]}) == 3
+    assert b.trial_view(None, None, {"cards_used": [0, 1]}) == 0

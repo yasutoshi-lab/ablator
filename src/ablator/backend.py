@@ -328,8 +328,9 @@ def split_plan(snapshot: dict[str, Any], model_bytes: int, ram_reserve_bytes: in
     # would put the engine's memory fraction at zero, so it is left out of the split (issue #397).
     left_out = [{"index": c["index"],
                  "reason": ("no capacity after the activation headroom" if card_capacity(c) <= 0 else
-                            "less free memory than the engine's own margin, so its fraction of the card is zero")}
-                for c in host_cards if card_capacity(c) <= 0 or int(c["free_bytes"]) <= UTILIZATION_MARGIN]
+                            "too little free memory above the engine's own margin: its fraction of the card rounds "
+                            "down to zero")}
+                for c in host_cards if card_capacity(c) <= 0 or card_fraction(c) <= 0]
     cards = [c for c in host_cards if c["index"] not in {e["index"] for e in left_out}]
     caps = [card_capacity(c) for c in cards]
     tp = 1
@@ -417,6 +418,14 @@ UTILIZATION_CAP = 0.95
 # activation headroom is not left out: vLLM fits weights, activations and the KV cache inside the fraction
 # (PR #319 review round 1).
 UTILIZATION_MARGIN = 1 * GIB
+
+
+def card_fraction(card: dict) -> float:
+    """The memory fraction one card can give the engine, read the way `utilization_for` reads it: `(free - margin)
+    / total`, capped and rounded down to hundredths (issue #252, issue #397)."""
+    total = int(card["total_bytes"])
+    left = max(int(card["free_bytes"]) - UTILIZATION_MARGIN, 0)
+    return math.floor(min(UTILIZATION_CAP, left / total if total > 0 else 0.0) * 100) / 100
 
 
 def utilization_for(snapshot: dict[str, Any], plan: dict[str, Any]) -> tuple[float, dict[str, Any]]:
@@ -905,6 +914,20 @@ def child_mapping(logical_card: int | None, settings: dict[str, Any]) -> tuple[i
     return card, "narrowed to the one card the run named"
 
 
+def trial_view(card, logical_card: int | None, settings: dict[str, Any]) -> int:
+    """The device index the parent reads a trial's memory on: the one the child's device 0 is (issue #173, #397).
+
+    A child narrowed to the card the run named reads that card; one narrowed to the cards the plan named reads the
+    first of them; a child that keeps the inherited mapping reads device 0 of it, as the parent does.
+    """
+    if card is None:
+        return 0
+    if logical_card is not None:
+        return logical_card
+    named = settings.get("cards_used")
+    return int(named[0]) if isinstance(named, list) and named else 0
+
+
 def plan_snapshot(snapshot: dict[str, Any], logical_card: int | None) -> dict[str, Any]:
     """The snapshot the candidates are planned on: only the card the run named, when it named one (issue #173).
 
@@ -962,7 +985,7 @@ def run_trial_child(model: str, settings: dict[str, Any], prompts: list[str], bu
     # A child whose mapping was not narrowed reads its memory on device 0 of the mapping it inherited, so the parent
     # reads the same index; reading the named card there would subtract readings of two different cards (issue
     # #173, PR #239 review round 1). A candidate that spans cards is read on that one device, and the record says so.
-    view = logical_card if card is not None and logical_card is not None else 0
+    view = trial_view(card, logical_card, settings)
     record = {"settings": dict(settings), "command": cmd, "device_index_named": logical_card,
               "mapping_resolved_for_the_child": card, "child_mapping": mapping_note,
               "device_read_by_the_parent": view, "free_before_child_bytes": card_free(view)}
