@@ -1,0 +1,93 @@
+"""Issue #413: a call that names no revision reads the commit the provenance recorded, extract pins and records the
+commit it read, and edit refuses a commit other than the one the direction was estimated on.
+
+The hub lookups are replaced, and the model loads either run the tiny CPU fixture or are stopped before any weight
+is read, so no network and no card are needed."""
+from __future__ import annotations
+
+import pytest
+import yaml
+
+from ablator import cli
+from ablator import manifest as manifest_mod
+from ablator import provenance as provenance_mod
+from ablator.provenance import pinned_commit
+
+
+class Stop(Exception):
+    pass
+
+
+def _no_lookup(*a, **k):
+    raise AssertionError("the branch head is not resolved again when the record names a commit")
+
+
+def test_no_revision_reads_the_recorded_commit(monkeypatch):
+    monkeypatch.setattr(provenance_mod, "resolved_commit", _no_lookup)
+    loaded, load_revision = pinned_commit({}, {"source": "Qwen/A", "revision": "sha1"}, "Qwen/A", None)
+    assert load_revision == "sha1" and loaded["resolved_revision"] == "sha1"
+    assert loaded["requested_revision"] is None and "record names" in loaded["read_from"]
+
+
+def test_a_named_revision_another_model_or_a_local_record_is_resolved(monkeypatch):
+    monkeypatch.setattr(provenance_mod, "resolved_commit", lambda model, revision: "sha9")
+    # A revision the call names is read as named.
+    assert pinned_commit({}, {"source": "Qwen/A", "revision": "sha1"}, "Qwen/A", "main")[1] == "sha9"
+    # A record of another model says nothing about this one.
+    assert pinned_commit({}, {"source": "Qwen/B", "revision": "sha1"}, "Qwen/A", None)[1] == "sha9"
+    # The local sentinel is not a commit to load by.
+    assert pinned_commit({}, {"source": "Qwen/A", "revision": "local"}, "Qwen/A", None)[0]["resolved_revision"] == \
+        "sha9"
+
+
+def test_extract_loads_and_records_the_recorded_commit(tmp_path, monkeypatch, mini_data):
+    run_dir = tmp_path / "run"
+    manifest = manifest_mod.init_manifest(run_dir, model="Qwen/A", config="extract", seed=0)
+    manifest_mod.update(manifest, provenance={"source": "Qwen/A", "revision": "sha1"})
+    manifest_mod.write(run_dir, manifest)
+    monkeypatch.setattr(provenance_mod, "resolved_commit", _no_lookup)
+    seen = {}
+
+    def load(model, revision, **kwargs):
+        seen["revision"] = revision
+        raise Stop
+
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", load)
+    with pytest.raises(Stop):
+        cli.main(["extract", "--model", "Qwen/A", "--run-dir", str(run_dir), "--data-root", str(mini_data)])
+    assert seen["revision"] == "sha1"
+
+
+def test_extract_records_the_base_it_read(tiny_model_and_tokenizer, mini_data, tmp_path):
+    run_dir = tmp_path / "run"
+    common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
+    assert cli.main(["provenance", *common]) == 0
+    assert cli.main(["extract", *common, "--data-root", str(mini_data), "--max-new-tokens", "8",
+                     "--n-contrast", "4", "--seed", "0", "--layer", "1"]) == 0
+    saved = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
+    event = [e for e in saved["events"] if e["event"] == "extract"][-1]["details"]
+    assert event["base"]["model"] == str(tiny_model_and_tokenizer)
+    assert event["base"]["resolved_revision"] == "local"
+    assert saved["extract_base"] == event["base"]
+
+
+def test_edit_refuses_a_commit_other_than_the_directions(tiny_model_and_tokenizer, mini_data, tmp_path,
+                                                          monkeypatch, capsys):
+    run_dir = tmp_path / "run"
+    common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
+    assert cli.main(["provenance", *common]) == 0
+    assert cli.main(["extract", *common, "--data-root", str(mini_data), "--max-new-tokens", "8",
+                     "--n-contrast", "4", "--seed", "0", "--layer", "1"]) == 0
+    manifest = manifest_mod.load(run_dir)
+    manifest_mod.update(manifest, extract_base={"model": str(tiny_model_and_tokenizer), "requested_revision": None,
+                                                "resolved_revision": "sha1"})
+    manifest_mod.write(run_dir, manifest)
+    monkeypatch.setattr(cli, "pinned_commit", lambda record, provenance, model, revision: (
+        {"model": model, "requested_revision": revision, "resolved_revision": "sha2"}, "sha2"))
+    monkeypatch.setattr(cli, "load_model_and_tokenizer",
+                        lambda *a, **k: pytest.fail("the refusal comes before any model is loaded"))
+    assert cli.main(["edit", *common, "--data-root", str(mini_data), "--iterations", "1"]) == 1
+    assert "at sha1" in capsys.readouterr().err
+    saved = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
+    edit = [e for e in saved["events"] if e["event"] == "edit"][-1]
+    assert edit["status"] == "refused" and edit["details"]["extract_base"]["resolved_revision"] == "sha1"

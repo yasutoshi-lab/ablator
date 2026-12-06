@@ -853,7 +853,11 @@ def cmd_extract(args: argparse.Namespace) -> int:
     if guard:
         return _refuse(args, run_dir, manifest, "extract", guard)
 
-    model, tokenizer = load_model_and_tokenizer(args.model, args.revision, device=args.device)
+    # The base is pinned to a commit before the load, and the commit is recorded, so the edit can check it reads
+    # the commit the direction was estimated on. A call that names no revision reads the commit the provenance
+    # recorded, not the branch head as it stands now (issue #413).
+    extract_base, extract_revision = pinned_commit({}, manifest.get("provenance", {}), args.model, args.revision)
+    model, tokenizer = load_model_and_tokenizer(args.model, extract_revision, device=args.device)
     num_layers, layers_named_by = layer_count_from(model.config)
     if num_layers is None:
         raise ValueError("No block put the key `num_hidden_layers`, so the run names the layer "
@@ -1399,9 +1403,12 @@ def cmd_extract(args: argparse.Namespace) -> int:
             # redraw of whatever pool it reads (issue #403, PR #442 review round 2).
             "harmless_contrast": list(harmless_contrast),
         },
+        # The model and the commit the direction was estimated on (issue #413).
+        extract_base=extract_base,
     )
     manifest_mod.append_event(
         run_dir, manifest, "extract",
+        base=extract_base,
         num_layers=num_layers, b1_kept=filter_stats["kept"],
         # The block that put the layer count, named as the side the reading took it from (issue #209).
         layers_named_by=layers_named_by,
@@ -1554,6 +1561,19 @@ def cmd_edit(args: argparse.Namespace) -> int:
     # fields: an artifact is verified against the call that produced it, not against the edit that ran last
     # (issue #70, PR #95 review round 19).
     base_record, load_revision = pinned_commit({}, manifest.get("provenance", {}), args.model, args.revision)
+    # The direction was estimated on the commit extract recorded, so an edit on another commit applies it to weights
+    # it was not read from (issue #413). A run whose extract recorded no commit, or a commit no lookup pinned, is
+    # not checked: nothing can be compared.
+    extract_base = manifest.get("extract_base") or {}
+    extract_commit, edit_commit = extract_base.get("resolved_revision"), base_record.get("resolved_revision")
+    if extract_commit and edit_commit and (extract_base.get("model") != args.model or extract_commit != edit_commit):
+        reason = (f"the direction was estimated on {extract_base.get('model')} at {extract_commit}, but this edit "
+                  f"would read {args.model} at {edit_commit}; run extract again on this base, or name "
+                  f"--revision {extract_commit}")
+        print(f"edit: {reason} (issue #413)", file=sys.stderr)
+        manifest_mod.append_event(run_dir, manifest, "edit", status="refused", error=reason, base=base_record,
+                                  extract_base=extract_base)
+        return 1
 
     base_model, tokenizer = load_model_and_tokenizer(args.model, load_revision, device=args.device)
     model, _ = load_model_and_tokenizer(args.model, load_revision,
