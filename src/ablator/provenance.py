@@ -149,6 +149,32 @@ def pinned_commit(record: dict, provenance: dict, model: str, revision: str | No
         commit if commit not in (None, "local") else revision)
 
 
+def shard_dir_identity(path: str, record: dict | None = None, provenance: dict | None = None) -> dict[str, str]:
+    """The base a directory of shard files names, for a call that reads files instead of loading (issue #376).
+
+    A directory can be named two ways. As a local path it is the sentinel `local`, and two spellings of the same
+    directory (`./model`, `model/`) are the same base. A hub cache snapshot, `models--<org>--<name>/snapshots/
+    <commit>` (or `models--<name>/...` for a repository with no namespace), also names the repository and the commit
+    its files came from, the identity a record made from the hub id carries. The reading that matches the record
+    is taken, so a run made from the snapshot path and a run made from the hub id are both read back. When neither
+    matches, a snapshot is named by its repository and commit, and any other directory by its path.
+    """
+    record, provenance = record or {}, provenance or {}
+    base = record.get("model") or provenance.get("source")
+    recorded = record.get("resolved_revision") if record.get("model") else provenance.get("revision")
+    p = Path(path).resolve()
+    if recorded == "local" and base and Path(base).resolve() == p:
+        # The recorded spelling is kept, so the comparison that follows reads the same string.
+        return {"model": base, "resolved_revision": "local",
+                "base_identity_read_as": "a local directory: the path the record names, read to the same directory"}
+    repo_dir = p.parent.parent.name
+    if p.parent.name == "snapshots" and repo_dir.startswith("models--") and len(repo_dir) > len("models--"):
+        return {"model": repo_dir[len("models--"):].replace("--", "/"), "resolved_revision": p.name,
+                "base_identity_read_as": "a hub cache snapshot: the repository and the commit its path names"}
+    return {"model": path, "resolved_revision": "local",
+            "base_identity_read_as": "a local directory: the sentinel a record made from the same path carries"}
+
+
 def same_base_as_recorded(loaded: dict, record: dict, provenance: dict) -> bool:
     """Whether the base the measurement read is the base the record it is attributed to was made from (issue #70,
     PR #95 review rounds 17, 18, 19 and 20).

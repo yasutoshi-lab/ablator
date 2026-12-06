@@ -22,6 +22,7 @@ import math
 import os
 import re
 import shlex
+import shutil
 import sys
 from pathlib import Path
 
@@ -110,6 +111,7 @@ from .provenance import (
     pinned_commit,
     real_device,
     same_base_as_recorded,
+    shard_dir_identity,
     unresolved_loader,
 )
 from .report import (
@@ -3322,12 +3324,12 @@ def reproduced_recorded_edit(edit_cfg: dict, provenance: dict, stored_rows: int,
 
     The two paths apply different things, so the check is read per path.
 
-    - `export` is the shard-by-shard export: it applies one set of alphas to the whole stored direction in one
-      pass, so it reproduces the
+    - `export` reads a write that applies one set of alphas to the whole stored direction in one pass (the shard
+      path did this until issue #376, and now takes the `reconstruction` reading), so it reproduces the
       recorded edit only when the record's rank covers the whole stored direction and names no stage split: a
       narrower rank or a stage slice is not what a single pass applies. A one-dimensional direction is a single
       row: its first axis is the hidden size, not a count of basis rows.
-    - `reconstruction` (the evaluation's reconstruction and the merged export, issue #289) reads the record itself: it applies each recorded stage's rows with the recorded alphas,
+    - `reconstruction` (the evaluation's reconstruction, the merged export, issue #289, and the shard export, issue #376) reads the record itself: it applies each recorded stage's rows with the recorded alphas,
       or slices the stored direction to the recorded rank. So a staged edit is reproduced by the
       reconstruction, and so is a rank the record names even when the stored basis is wider than the choice.
       What it cannot reproduce is a record that cannot say what the edit applied: an edit that ran without a
@@ -3417,8 +3419,40 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
     direction = _load_direction(run_dir)
     stored_rows = direction.shape[0] if direction.dim() == 2 else 1
     kernel = kernel_weights(num_layers, edit_cfg.get("kernel", {}))
-    attn_alphas = {i: float(k) * float(edit_cfg.get("alpha_attn") or 0.0) for i, k in enumerate(kernel)}
-    mlp_alphas = {i: float(k) * float(edit_cfg.get("alpha_mlp") or 0.0) for i, k in enumerate(kernel)}
+
+    def by_layer(alpha) -> dict[int, float]:
+        return {i: float(k) * float(alpha or 0.0) for i, k in enumerate(kernel)}
+
+    # The shard path applies the edit the record describes, the way the merged export's reconstruction does: each
+    # recorded stage's rows at that stage's strengths, or the rows the rank search chose. One set of alphas on the
+    # whole stored basis wrote a different edit into `artifacts/`, which eval, capability, heal and publish read
+    # as the edited model (issue #376, the shard side of issue #289).
+    recorded_stages = edit_cfg.get("taxonomy_stages")
+    if recorded_stages:
+        passes = [(direction[st["rows"][0]: st["rows"][1]], by_layer(st["alpha_attn"]), by_layer(st["alpha_mlp"]))
+                  for st in recorded_stages]
+        applied_rows = len({r for st in recorded_stages for r in range(st["rows"][0], st["rows"][1])})
+    else:
+        applied_rows, _ = _rows_read_from(edit_cfg, stored_rows)
+        passes = [(direction[:applied_rows] if direction.dim() == 2 else direction,
+                   by_layer(edit_cfg.get("alpha_attn")), by_layer(edit_cfg.get("alpha_mlp")))]
+    attn_alphas, mlp_alphas = passes[0][1], passes[0][2]
+    # The shard path loads nothing, so the base it read is named by the directory: the repository and commit of a
+    # hub cache snapshot, or the local sentinel. A dict without a base cannot match any record, so every streaming
+    # export was read as not reproducing its edit (issue #376).
+    loaded = {"loaded_by_this_call": False, "read_from": str(base), **shard_dir_identity(args.model, edit_cfg, manifest.get("provenance", {}))}
+    if not reproduced_recorded_edit(edit_cfg, manifest.get("provenance", {}), stored_rows, loaded,
+                                    manifest.get("events", []), path="reconstruction"):
+        # A write that is not the recorded edit is not put where the readers take the edited model from, so
+        # nothing is written and the event names why, as on the merged path (issue #376, issue #289).
+        manifest_mod.append_event(run_dir, manifest, "export", status="refused", arm=arm, path=str(out),
+                                  method="shard by shard", **loaded, reproduced_recorded_edit=False,
+                                  reason="this call cannot apply the edit the record describes, so it wrote no "
+                                         "artifact: eval, capability and heal read `artifacts/` as the edited "
+                                         "model")
+        print(f"REFUSED: the shard path cannot reproduce the recorded edit, so nothing was written to {out} "
+              "(issue #376)")
+        return False
 
     # The export follows the scope the record named. A run that named `all` reaches the routed experts, and the
     # expert count the shard path can match a shape against is the one this call read from config.json, not the
@@ -3449,7 +3483,7 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
                            edit_cfg.get("norm_mode", "none"), model_type,
                            edit_cfg.get("moe_experts", "shared"), expert_count, expert_count_named_by,
                            layer_count=num_layers, router_rows=recorded_rows,
-                           router_entries=recorded_entries)
+                           router_entries=recorded_entries, stages=passes)
     if info.get("router_rows_written") or info.get("router_rows_not_put_back") or info.get("router_rows_skipped"):
         # The status the event carries is the one the shard path produced: a name it wrote is named by the shard,
         # and a name the record put that no shard carried is named as not put back (issue #134, review round 10).
@@ -3478,27 +3512,39 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
     # A row the record named that this path could not put back leaves an artifact that is not the edit the record
     # describes, so the sizes alone cannot call the write complete (issue #134, review round 15).
     arm_incomplete = bool(replayed_arm.get("not_replayed"))
+    reproduced = reproduced_recorded_edit(
+        edit_cfg, manifest.get("provenance", {}), stored_rows, loaded,
+        manifest.get("events", []), path="reconstruction",
+        # The biases this call wrote, not every bias it named: a bias on a layer the strengths do not reach is
+        # left as stored (PR #330 review round 2).
+        biases_reached=[n for names in (info.get("tensors_changed") or {}).values() for n in names
+                        if n.split(".")[-1] == "bias" or n.endswith("_bias")],
+        # The rows this path put back, not the rows the record named: a name no shard carried is not the edit the
+        # record describes (issue #134, review round 13).
+        router_arm_written=bool(replayed_arm.get("replayed")) and not replayed_arm.get("not_replayed"))
+    if not reproduced and not arm_incomplete:
+        # What the write found (a bias the record left as stored) makes it a different edit. The dir held nothing
+        # before this call (checked in `cmd_export`), so it is removed rather than left for the readers to take as
+        # the edited model (issue #376).
+        shutil.rmtree(out, ignore_errors=True)
+        manifest_mod.append_event(run_dir, manifest, "export", status="refused", arm=arm, path=str(out),
+                                  method="shard by shard", **loaded, reproduced_recorded_edit=False,
+                                  applied_rows=applied_rows,
+                                  reason="the weights this call wrote are not the edit the record describes, so "
+                                         "the artifact was removed: eval, capability and heal read `artifacts/` "
+                                         "as the edited model")
+        print(f"REFUSED: the shard path wrote weights that are not the recorded edit, so {out} was removed "
+              "(issue #376)")
+        return False
     complete = check["ok"] and not unreadable and not arm_incomplete
     manifest_mod.append_event(run_dir, manifest, "export", status="ok" if complete else "error", arm=arm,
-                              loaded_by_this_call=False, read_from=str(base),
+                              **loaded,
                               reason=("the shard path could not put back rows the record named: "
                                       f"{replayed_arm['not_replayed']}") if arm_incomplete else None,
                               # The layer count the alphas were read over, and the block that put it (issue #209).
                               layers_named_by=layers_named_by,
-                              applied_rows=stored_rows,
-                              reproduced_recorded_edit=reproduced_recorded_edit(
-                                  edit_cfg, manifest.get("provenance", {}), stored_rows,
-                                  {"loaded_by_this_call": False, "read_from": str(base)},
-                                  manifest.get("events", []), path="export",
-                                  # The biases this call wrote, not every bias it named: a bias on a layer the
-                                  # strengths do not reach is left as stored (PR #330 review round 2).
-                                  biases_reached=[n for names in (info.get("tensors_changed") or {}).values()
-                                                  for n in names
-                                                  if n.split(".")[-1] == "bias" or n.endswith("_bias")],
-                                  # The rows this path put back, not the rows the record named: a name no shard
-                                  # carried is not the edit the record describes (issue #134, review round 13).
-                                  router_arm_written=bool(replayed_arm.get("replayed")) and
-                                  not replayed_arm.get("not_replayed")),
+                              applied_rows=applied_rows,
+                              reproduced_recorded_edit=bool(reproduced),
                               router_arm_replayed=replayed_arm,
                               **info, empty=check["empty"], missing=check["missing"],
                               malformed=check["malformed"], short=check["short"])
