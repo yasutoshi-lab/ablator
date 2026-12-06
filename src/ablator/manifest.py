@@ -9,6 +9,7 @@ from __future__ import annotations
 import datetime
 import os
 import stat
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -68,13 +69,6 @@ def load(run_dir: Path) -> dict[str, Any]:
         return yaml.safe_load(f)
 
 
-def _new_file_mode() -> int:
-    """The mode a new record takes: what `open(..., "w")` gives under the process's umask."""
-    mask = os.umask(0)
-    os.umask(mask)
-    return 0o666 & ~mask
-
-
 def write(run_dir: Path, manifest: dict[str, Any]) -> None:
     """Persist the manifest so a failed write leaves the one before it (issue #400).
 
@@ -85,17 +79,22 @@ def write(run_dir: Path, manifest: dict[str, Any]) -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
     text = yaml.safe_dump(manifest, allow_unicode=True, sort_keys=False)
     target = run_dir / MANIFEST_NAME
-    staged = run_dir / f".{MANIFEST_NAME}.{os.getpid()}.tmp"
+    # One staged file per write, created exclusively, so two writers in the same process do not write into the
+    # same file and rename it while the other is still writing (PR #439 review round 3).
+    staged = run_dir / f".{MANIFEST_NAME}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    existing_mode = stat.S_IMODE(target.stat().st_mode) if target.exists() else None
     try:
-        # The staged file holds the whole record, so it is created readable by its owner alone and is given the
-        # record's mode only before it replaces it: a file created under the umask would show a record someone
-        # narrowed to other users while it is written, or after a kill (PR #439 review rounds 1 and 2).
-        fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        # The staged file holds the whole record. Replacing a record, it is created readable by its owner alone and
+        # given the record's mode only before the rename, so a record someone narrowed is not shown to other users
+        # while it is written or after a kill. A new record is created as `open(..., "w")` creates one, the
+        # process's umask applied by the system without the mask being read or changed (PR #439 review rounds 1-3).
+        fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600 if existing_mode is not None else 0o666)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
-        os.chmod(staged, stat.S_IMODE(target.stat().st_mode) if target.exists() else _new_file_mode())
+        if existing_mode is not None:
+            os.chmod(staged, existing_mode)
         os.replace(staged, target)
     except BaseException:
         staged.unlink(missing_ok=True)

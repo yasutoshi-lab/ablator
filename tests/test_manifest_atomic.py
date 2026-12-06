@@ -66,3 +66,29 @@ def test_the_staged_file_is_created_for_its_owner_alone(tmp_path, monkeypatch):
     finally:
         os.umask(old)
     assert modes == [0o600]
+
+
+def test_a_new_record_takes_the_umask_and_each_write_stages_its_own_file(tmp_path, monkeypatch):
+    """PR #439 review round 3: the umask is not cleared, and two writes do not share a staged file."""
+    import os
+    import stat
+
+    old = os.umask(0o027)
+    try:
+        m.init_manifest(tmp_path / "new", model="x", config="c")
+    finally:
+        os.umask(old)
+    assert stat.S_IMODE((tmp_path / "new" / m.MANIFEST_NAME).stat().st_mode) == 0o640
+
+    man = m.load(tmp_path / "new")
+    staged = []
+    real_replace = os.replace
+
+    def seen(src, dst):
+        staged.append(str(src))
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(m.os, "replace", seen)
+    m.append_event(tmp_path / "new", man, "a", v=1)
+    m.append_event(tmp_path / "new", man, "b", v=1)
+    assert len(set(staged)) == 2
