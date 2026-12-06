@@ -192,8 +192,12 @@ def weights_bytes(source: str | Path, revision: str | None = None) -> tuple[int 
         # is cached; shards named `-0000k-of-0000n` say how many there are, so a set with one missing is left to
         # the estimate instead of being recorded as a measurement the load would contradict (PR #450 review
         # round 1).
-        shards = sorted(f for f in path.glob("*.safetensors")
-                        if f.is_file() and re.fullmatch(r"model(-\d+-of-\d+)?\.safetensors", f.name))
+        # The single file is the checkpoint the loader picks when it is there, so shards left beside it from an
+        # older save are not added to it (PR #450 review round 3).
+        single = path / "model.safetensors"
+        shards = ([single] if single.is_file() else
+                  sorted(f for f in path.glob("*.safetensors")
+                         if f.is_file() and re.fullmatch(r"model-\d+-of-\d+\.safetensors", f.name)))
         if shards and _shard_set_complete(shards):
             size = _bf16_bytes(shards)
             if size is not None:
@@ -214,6 +218,10 @@ def weights_bytes(source: str | Path, revision: str | None = None) -> tuple[int 
     return None, f"no size named ({resolved_from})"
 
 
+# The largest header the safetensors format reads (its own limit is 100 MB), so a length past it is not a header.
+SAFETENSORS_HEADER_LIMIT = 100_000_000
+
+
 def _bf16_bytes(files: list[Path]) -> int | None:
     """The bytes the tensors in these safetensors files take at bf16, read from their headers (PR #450 review round
     2).
@@ -225,14 +233,18 @@ def _bf16_bytes(files: list[Path]) -> int | None:
     total = 0
     try:
         for f in files:
+            # A Git LFS pointer or a broken file can name any length in its first 8 bytes, so the length is checked
+            # against the file before it is read (PR #450 review round 3).
             with open(f, "rb") as handle:
                 (length,) = struct.unpack("<Q", handle.read(8))
+                if length > min(f.stat().st_size - 8, SAFETENSORS_HEADER_LIMIT):
+                    return None
                 header = json.loads(handle.read(length))
             for name, entry in header.items():
                 if name == "__metadata__":
                     continue
                 total += math.prod(entry["shape"]) * 2
-    except (OSError, ValueError, KeyError, TypeError, struct.error):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, struct.error):
         return None
     return total
 

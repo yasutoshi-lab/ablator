@@ -59,3 +59,22 @@ def test_a_directory_with_no_weights_is_still_estimated(tmp_path):
     _config(tmp_path)
     size, source = backend.weights_bytes(tmp_path)
     assert size and "not measured" in source
+
+
+def test_the_single_file_is_read_alone_when_old_shards_sit_beside_it(tmp_path):
+    """PR #450 review round 3: the loader picks the single file, so leftover shards are not added to it."""
+    save_file({"w": torch.zeros(100, dtype=torch.bfloat16)}, str(tmp_path / "model.safetensors"))
+    for k in (1, 2):
+        save_file({f"w{k}": torch.zeros(1000, dtype=torch.bfloat16)},
+                  str(tmp_path / f"model-0000{k}-of-00002.safetensors"))
+    _config(tmp_path)
+    assert backend.weights_bytes(tmp_path)[0] == 200
+
+
+def test_a_pointer_file_falls_back_to_the_estimate(tmp_path):
+    """PR #450 review round 3: a Git LFS pointer names no header, so the size is estimated, not read."""
+    (tmp_path / "model.safetensors").write_text("version https://git-lfs.github.com/spec/v1\noid sha256:ab\n",
+                                                encoding="utf-8")
+    _config(tmp_path)
+    size, source = backend.weights_bytes(tmp_path)
+    assert size and "not measured" in source
