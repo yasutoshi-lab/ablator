@@ -176,9 +176,10 @@ def apply_transplant(model, blend: float, classification: str, direction: torch.
 
     rows_by_layer = list(per_layer.values())
     if not rows_by_layer:
-        return {"blended": False, "classification": classification, "read_as": "no routed expert the arm can read "
-                                                                               "as rows was found, so nothing was "
-                                                                               "classified"}
+        # The arm looked at the parameters and named each shape it could not read as one tensor per expert. That
+        # side has to be reported even when nothing was classified (issue #132, #136, review round 1).
+        return {"blended": False, "classification": classification, "parameters_not_read": not_read,
+                "read_as": "no routed expert the arm can read as rows was found, so nothing was classified"}
     sample = rows_by_layer[0]["rows"]
     read = classify_experts(scale_record or {}, count, direction, classification, rows=sample)
     mean, mean_named = mean_of(sample, read["capability"])
