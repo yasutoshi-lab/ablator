@@ -334,7 +334,7 @@ class ResidualStreamHook:
     """
 
     def __init__(self, model, layer_indices: list[int], direction: torch.Tensor, alphas: dict[int, float],
-                 floor: float | None = None, operation: str = "removal"):
+                 floor: float | None = None, operation: str = "removal", normalize: bool = True):
         if operation not in OPERATIONS:
             raise ValueError(f"the hook names {operation!r} as an operation, which is neither of the two the "
                              f"engine names ({', '.join(OPERATIONS)}), so the run cannot say which side of the "
@@ -349,8 +349,17 @@ class ResidualStreamHook:
         self.alphas = {int(l): float(a) for l, a in alphas.items()}
         self.floor = float(floor) if floor is not None else None
         self.operation = operation
+        self.normalize = normalize
+        # `normalize` is the projection path the caller asked for. The sufficiency side injects the stored vector
+        # without renormalizing so the control's magnitude stays matched; a run that renormalized there would read
+        # the control as the same size as the vector (issue #66, #193, #137).
+        self.normalize_named_by = ("the run asked for the unit direction, so the vector was renormalized"
+                                   if normalize else
+                                   "the run asked the magnitude to be kept, so the vector is used as the stored "
+                                   "vector (issue #66, #137)")
         self.fired: dict[int, int] = {}
         self.rows_read: dict[int, list[int]] = {}
+        self.read_kind: dict[int, str] = {}
         self.not_read: list[dict] = []
         self._handles: list[torch.nn.modules.module.RemovableHandle] = []
         self._layers: dict[int, torch.nn.Module] = {}
@@ -387,31 +396,53 @@ class ResidualStreamHook:
 
     def _make_hook(self, layer: int):
         d = self.direction
-        if d.dim() == 1:
+        # The sufficiency path injects the stored vector without renormalizing, so the magnitude the control was
+        # matched on is kept: renormalizing here would make every control the same size as the vector and read the
+        # control as the same thing as the arm (issue #66, #137, review round 2).
+        if self.normalize and d.dim() == 1:
             d = d / d.norm().clamp_min(1e-12)
         r = d.to(torch.float32)
 
         def hook(_module, _inputs, output):
             first = output[0] if isinstance(output, tuple) else output
-            if int(first.shape[-1]) != int(r.numel()):
+            if r.dim() == 0:
+                # The matched dense control is a scale, not a direction, and the sublayer path reads it as the
+                # scaled identity. The residual path keeps that reading so the same control holds the same thing
+                # constant on both sides (issue #69, #193, #137, review round 2).
+                self.fired[layer] = self.fired.get(layer, 0) + 1
+                self.rows_read.setdefault(layer, []).append(int(first.shape[-2]))
+                self.read_kind.setdefault(layer, "the scalar control, read as the scaled identity (issue #69, #193)")
+                y = first.float()
+                delta = self.alphas[layer] * (r * r) * y
+                out = y - delta if self.operation == "removal" else y + delta
+                return (out.to(first.dtype), *output[1:]) if isinstance(output, tuple) else out.to(first.dtype)
+            width = int(r.shape[-1]) if r.dim() == 2 else int(r.numel())
+            if int(first.shape[-1]) != width:
                 # The residual is read on the axis the direction was read on. A layer that returns a tensor of
                 # another length answers no component, so the row is named as not read instead of padded.
                 self.not_read.append({"layer": layer, "read_as": f"the output this layer put has last dim "
-                                      f"{int(first.shape[-1])}, not the direction's length {int(r.numel())}, so no "
-                                      "component on the direction was read here"})
+                                      f"{int(first.shape[-1])}, not the direction's width {width}, so no component "
+                                      "on the direction was read here"})
                 return output
             self.fired[layer] = self.fired.get(layer, 0) + 1
             self.rows_read.setdefault(layer, []).append(int(first.shape[-2]))
             r_local = r.to(first.device)
-            component = first.float() @ r_local
+            y = first.float()
+            # A multi-row basis is read on its rows, not as one long vector: the projection is the sum the basis
+            # spans, and the width that has to match is the basis's last dim (issue #137, #143, review round 2).
+            self.read_kind.setdefault(layer, ("the component on each row of the basis the vector was read on"
+                                              if r_local.dim() == 2 else
+                                              "the component on the direction the vector was read on"))
+            component = (y @ r_local.T) if r_local.dim() == 2 else (y @ r_local)
             if self.floor is not None:
                 # The part past the floor is what AbliteratedOutTheBox takes out. A row under the floor is not read
                 # as a negative removal: it wrote nothing on that row.
                 taken = (component - self.floor).clamp_min(0.0)
             else:
                 taken = component
-            delta = self.alphas[layer] * taken.unsqueeze(-1) * r_local
-            out = first.float() - delta if self.operation == "removal" else first.float() + delta
+            delta = self.alphas[layer] * ((taken @ r_local) if r_local.dim() == 2
+                                          else (taken.unsqueeze(-1) * r_local))
+            out = y - delta if self.operation == "removal" else y + delta
             if isinstance(output, tuple):
                 return (out.to(output[0].dtype), *output[1:])
             return out.to(output.dtype)
@@ -444,6 +475,8 @@ class ResidualStreamHook:
                 "floor_named_by": ("the floor the run named, so only the part past it was taken out"
                                    if self.floor is not None else
                                    "the run named no floor, so the whole component on the direction was taken out"),
+                "normalize_named_by": self.normalize_named_by,
+                "read_kind_per_layer": {str(l): self.read_kind.get(l) for l in sorted(self.layer_indices)},
                 "layers_read_through": self.container_named_by,
                 "layers_reached": sorted(self.fired) or sorted(self.layer_indices),
                 "fired_per_layer": {str(l): int(self.fired.get(l, 0)) for l in sorted(self.layer_indices)},

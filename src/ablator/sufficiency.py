@@ -633,16 +633,20 @@ def _generate_side(model, tokenizer, prompts: list[str], arm: dict, operation: s
     if arm.get("vector") is None:
         return plain_generate(model, tokenizer, prompts, budget, batch_size)
     if residual_hook:
+        # The sufficiency reading keeps the magnitude the control was matched on, so the residual path runs without
+        # renormalizing, the same way the sublayer path does (issue #66, #137, review round 2).
         hook = ResidualStreamHook(model, [arm["layer"]], arm["vector"], {arm["layer"]: arm["alpha"]},
-                                  floor=residual_floor, operation=operation).attach()
+                                  floor=residual_floor, operation=operation, normalize=False).attach()
         try:
             responses = plain_generate(model, tokenizer, prompts, budget, batch_size)
             record = hook.record()
             if arm.get("vector_kind") == "dense":
-                # The matched dense control is a scale, not a direction: the residual reading has nothing to
-                # project on it, so the side is named as not read rather than refused (issue #193, #137).
-                record["dense_control"] = ("the control this arm reads is a scale, so no component on a direction "
-                                           "was read on the residual")
+                # The matched dense control is a scale, not a direction, so it runs as the scaled identity on the
+                # residual, the same side the sublayer path reads it on. The record names which side ran
+                # (issue #69, #193, #137, review round 2).
+                record["dense_control"] = ("the scalar control ran as the scaled identity on the residual, the way "
+                                           "the sublayer path reads it, so the control holds the same thing "
+                                           "constant on both sides")
             if hook_records is not None:
                 hook_records.append({"arm": arm.get("label") or arm.get("name"), "layer": int(arm["layer"]),
                                      "record": record})

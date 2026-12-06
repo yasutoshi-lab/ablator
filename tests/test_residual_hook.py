@@ -226,12 +226,59 @@ def test_the_run_refuses_a_residual_reading_that_fired_nowhere(monkeypatch):
     assert records[0]["arm"] == "arm" and records[0]["record"]["fired_per_layer"]["0"] == 1
     assert "inference time only" in records[0]["record"]["read_at"]
 
-    # The matched dense control is a scale, so the residual reading has nothing to project on it. The side is named
-    # as not read rather than refused (issue #193, #137).
+    # The matched dense control is a scale, not a direction, so it runs as the scaled identity on the residual, the
+    # same side the sublayer path reads it on. The record names which side ran, and the control fires rather than
+    # being read as a side that answered nothing (issue #69, #193, #137, review round 2).
     dense_arm = {"name": "dense_control", "label": "dense_control", "layer": 0, "alpha": 1.0,
                  "vector": torch.tensor(1.0), "vector_kind": "dense"}
     records2: list[dict] = []
     sufficiency._generate_side(model, None, ["p"], dense_arm, "addition", None, 1, 1, residual_hook=True,
                                hook_records=records2)
-    assert "is a scale, so no component on a direction was read on the residual" in records2[-1]["record"]["dense_control"]
-    assert records2[-1]["record"]["not_read"]
+    assert "the scalar control ran as the scaled identity on the residual" in \
+        records2[-1]["record"]["dense_control"]
+    assert records2[-1]["record"]["fired_per_layer"]["0"] == 1
+    assert "scaled identity" in records2[-1]["record"]["read_kind_per_layer"]["0"]
+    assert "the magnitude to be kept" in records2[-1]["record"]["normalize_named_by"]
+
+
+def test_the_magnitude_of_the_vector_is_kept_when_the_run_asked_for_it():
+    model = TinyModel(HIDDEN, 1)
+    with torch.no_grad():
+        for param in model.parameters():
+            param.zero_()
+        x = torch.tensor([[1.0, 0.0, 0.0, 0.0]])
+        unit = ResidualStreamHook(model, [0], torch.tensor([1.0, 0.0, 0.0, 0.0]), {0: 1.0}).attach()
+        renormalized = model(x)
+        unit.remove()
+
+        kept = ResidualStreamHook(model, [0], torch.tensor([2.0, 0.0, 0.0, 0.0]), {0: 1.0},
+                                  normalize=False).attach()
+        magnitude = model(x)
+        kept.remove()
+
+    # The stored vector's magnitude is what the sufficiency control was matched on, so the residual reading keeps
+    # it: the same alpha gives a different amount when the vector is renormalized (issue #66, #193, #137).
+    assert float(renormalized[0][0]) == pytest.approx(0.0)
+    assert float(magnitude[0][0]) == pytest.approx(-3.0)
+    assert "the magnitude to be kept" in kept.record()["normalize_named_by"]
+    assert "the unit direction" in unit.record()["normalize_named_by"]
+
+
+def test_a_basis_is_projected_on_its_rows_not_as_one_long_vector():
+    model = TinyModel(HIDDEN, 1)
+    basis = torch.tensor([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]])
+    with torch.no_grad():
+        for param in model.parameters():
+            param.zero_()
+        hook = ResidualStreamHook(model, [0], basis, {0: 1.0}, normalize=False).attach()
+        out = model(torch.tensor([[1.0, 2.0, 3.0, 4.0]]))
+        hook.remove()
+        floored = ResidualStreamHook(model, [0], basis, {0: 1.0}, floor=0.5, normalize=False).attach()
+        past = model(torch.tensor([[1.0, 2.0, 3.0, 4.0]]))
+        floored.remove()
+
+    # The projection is the sum the basis spans: the dims the basis covers are taken out, the rest is left as it
+    # came. Only the part past the floor is taken out, read per row of the basis (issue #137, #143).
+    assert [round(float(v), 6) for v in out[0][0]] == [0.0, 0.0, 3.0, 4.0]
+    assert [round(float(v), 6) for v in past[0][0]] == [0.5, 1.5, 3.0, 4.0]
+    assert "on each row of the basis" in hook.record()["read_kind_per_layer"]["0"]
