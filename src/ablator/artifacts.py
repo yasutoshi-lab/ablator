@@ -124,6 +124,50 @@ def expected_artifact(manifest: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
+def edit_after_artifact(manifest: dict[str, Any]) -> dict[str, Any]:
+    """The last applied edit that ran after the save or export that wrote the artifact, or {} (issue #386).
+
+    An edit without `--save` replaces the record's `edit` block and leaves `artifacts/` as an earlier call wrote
+    it, so a reader that takes the directory as the run's edited model reads weights the record no longer
+    describes. The writer is the last save or export that succeeded and wrote merged weights, whether or not it
+    recorded sizes and hashes: the order of the writes is what decides which weights are on disk (PR #426 review
+    round 1). An edit that applied nothing (`not applied`) changed no weight, so it does not make the artifact
+    stale.
+    """
+    events = manifest.get("events") or []
+    at = next((n for n in range(len(events) - 1, -1, -1) if _merged_write(events[n])), None)
+    if at is None:
+        # An artifact copied or restored into the run has no writer in the record. An edit that found it on disk
+        # and did not save named it as left from an earlier call, so that edit is the one it is older than (PR #426
+        # review round 2).
+        return next((event for event in reversed(events)
+                     if event.get("event") == "edit" and event.get("status", "ok") == "ok"
+                     and (event.get("details") or {}).get("artifact_left_from_an_earlier_call")), {})
+    return next((event for event in reversed(events[at + 1:])
+                 if event.get("event") == "edit" and event.get("status", "ok") == "ok"), {})
+
+
+def _merged_write(event: dict[str, Any]) -> bool:
+    """A save or export that succeeded and wrote the merged weights, not an adapter (issue #386)."""
+    return (event.get("event") in ("save", "export") and event.get("status") == "ok"
+            and (event.get("details") or {}).get("format") != "adapter")
+
+
+def stale_artifact_reason(manifest: dict[str, Any]) -> str | None:
+    """The sentence a reader prints for an artifact an edit ran after, or None (issue #386)."""
+    later = edit_after_artifact(manifest)
+    if not later:
+        return None
+    writer = next((event for event in reversed(manifest.get("events") or []) if _merged_write(event)), None)
+    if writer is None:
+        return (f"artifacts/ was put in the run by no save or export the record holds, and the edit at "
+                f"{later.get('time')} (arm {(later.get('details') or {}).get('arm')!r}) found it and did not save, "
+                "so the directory is not the edit the record describes")
+    return (f"artifacts/ was written by the {writer.get('event')} at {writer.get('time')}, and an edit ran after it "
+            f"at {later.get('time')} (arm {(later.get('details') or {}).get('arm')!r}) without saving, so the "
+            "directory is not the edit the record describes")
+
+
 def failed_write_after_record(manifest: dict[str, Any]) -> dict[str, Any]:
     """The failed save or export that came after the last successful one, or {} (issue #254).
 
