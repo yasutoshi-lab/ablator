@@ -4564,8 +4564,10 @@ def cmd_sweep(args: argparse.Namespace) -> int:
             # The interval next to the number, read against the criterion this run searched
             # against (7-A-5). A spread of point estimates is what issue #12 is about: with the
             # interval the reader can see that a 2-item difference on 8 prompts decides nothing.
+            # The value pooled is the one the row put, read the way each section names it: the over-refusal
+            # block names its rate `refusal_rate`, so reading `overrefusal_rate` off it pooled nothing (issue #385).
             info.append({"run": run_dir.name, "key": criterion_key[name],
-                         "value": payload.get(criterion_key[name]),
+                         "value": entry.get(criterion_key[name]),
                          "conditions": seed_conditions(manifest, data, payload)})
             rows.append((entry, name, payload, crit.get(criterion_key[name]), run_dir.name))
         summary["runs"].append(entry)

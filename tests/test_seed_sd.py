@@ -752,7 +752,8 @@ def test_the_sweep_pools_the_over_refusal_metric_on_the_set_it_reported(tmp_path
                                          ("sweep-seed1", 1, "xstest_en", "bbb")):
         make_run(runs, name, "sweep", seed, "overrefusal",
                  {"benign_set": benign, "prompt_set_id": identity,
-                  "edited": {"overrefusal_rate": 0.05, "judged_n": 200,
+                  # The block eval writes names its rate `refusal_rate` (issue #385).
+                  "edited": {"refusal_rate": 0.05, "judged_n": 200,
                              "generation_budget": 256, "scope": "answer_segment"},
                   "generation_budget": 256, "scope": "answer_segment"})
     # The sweep pins the base once before its steps; the lookup is stood in for, so the test reads no hub
