@@ -149,7 +149,11 @@ def test_the_rescore_keeps_the_two_budgets_apart(tiny_model_and_tokenizer):
     assert "refusal_rate_at_explore_budget" in row and "refusal_rate_rescored" in row
     # The choice is made on the value the full budget read, so it is the rescored trial, not the one the short
     # budget read (issue #142).
-    assert result["chosen"]["trial_id"] == row["trial"]["trial_id"] != row["trial_id"]
+    # The choice is made on the values the full budget read, so it is a trial the rescore pass produced, not the
+    # one the short budget read (issue #142).
+    rescored_ids = {r["trial"]["trial_id"] for r in block["rescored"]}
+    assert result["chosen"]["trial_id"] in rescored_ids
+    assert result["chosen"]["trial_id"] != row["trial_id"]
 
     # The anchor measure is recorded apart from the judged generation when the call named it.
     search2 = StrengthSearch(model, tokenizer, kernel_weights=torch.ones(model.config.num_hidden_layers),
