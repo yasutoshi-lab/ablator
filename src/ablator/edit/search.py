@@ -1249,6 +1249,10 @@ class StrengthSearch:
         from .weights import normalize_direction
 
         stack = direction if direction.dim() == 2 else direction.reshape(1, -1)
+        # Row-wise, the way every other entry point normalizes: a (rank, hidden) basis divided by its Frobenius
+        # norm reads as a scaled basis to whoever reads this line (issue #193). Each trial normalizes the rows it
+        # actually acquired.
+        self.direction = normalize_direction(stack)
         fixed_values = dict(fixed or {})
         dims = tuple(d for d in shape_dims if d not in fixed_values)
         rng = random.Random(seed)
