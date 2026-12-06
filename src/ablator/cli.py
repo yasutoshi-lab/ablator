@@ -53,6 +53,7 @@ from .data import (
     load_prompt_set,
     sample,
     contrast_outside,
+    normalized_prompt,
     split_contrast_and_eval,
 )
 from .edit.kernel import kernel_weights
@@ -189,6 +190,30 @@ def _direction_position(value: str) -> str:
     raise argparse.ArgumentTypeError(
         f"{value!r} is not one of the positions the collector names ({', '.join(DIRECTION_POSITIONS)}) and not "
         "an offset back from the row's end like `offset:-5` (issue #205)")
+
+
+def _harmless_outside_contrast(manifest: dict, pool_name: str, prompts: list[str]) -> dict:
+    """The harmless pool with the contrast extract drew from it left out, and how that contrast was read (issue
+    #403).
+
+    The contrast is redrawn the way extract drew it: `split_contrast_and_eval` on the same pool at the seed and size
+    the record names. A record that names a different pool, or no size or seed, leaves nothing out and says so.
+    """
+    contrast_cfg = manifest.get("contrast_set") or {}
+    n_contrast, seed = contrast_cfg.get("n_contrast"), manifest.get("seed")
+    if contrast_cfg.get("harmless_pool") != pool_name or not isinstance(n_contrast, int) or seed is None:
+        return {"prompts": list(prompts), "contrast_left_out": 0,
+                "contrast_read_as": "not left out: the record names no harmless contrast drawn from this pool"}
+    try:
+        contrast = split_contrast_and_eval(list(prompts), n_contrast, int(seed))[0]
+    except ValueError as exc:
+        return {"prompts": list(prompts), "contrast_left_out": 0,
+                "contrast_read_as": f"not left out: the contrast could not be redrawn ({exc})"}
+    out = {normalized_prompt(p) for p in contrast}
+    kept = [p for p in prompts if normalized_prompt(p) not in out]
+    return {"prompts": kept, "contrast_left_out": len(prompts) - len(kept),
+            "contrast_read_as": (f"extract's harmless contrast, redrawn from {pool_name} at seed {seed} and size "
+                                 f"{n_contrast}, left out before any subset was drawn")}
 
 
 def _orthogonal_to_rows(vector: torch.Tensor, rows: torch.Tensor) -> tuple[torch.Tensor, float]:
@@ -2868,6 +2893,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
     # Divergence on harmless prompts.
     harmless = load_prompt_set(data_root, "harmless", args.harmless_pool)
+    # The harmless contrast extract estimated and orthogonalized the direction on is kept out of the set the
+    # divergence is read on: with both drawn at seed 0, a subset at seed 0 is the front of the same permutation and
+    # held the contrast whole (issue #403).
+    harmless_draw = _harmless_outside_contrast(manifest, args.harmless_pool, harmless.prompts)
+    harmless = PromptSet(harmless.name, harmless_draw["prompts"])
     if args.n_harmless:
         # Seeded subset (seed 0 fixed here so the same prompts are used across arms).
         harmless = PromptSet(harmless.name, sample(harmless.prompts, args.n_harmless, 0))
@@ -2904,7 +2934,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                   # the fill that follows a row which stopped earlier (issue #301). The
                                   # boundary is the generation config reading, not the document EOS the
                                   # tokenizer names, and a pad id of 0 is read as an id the tokenizer put.
-                                  "scored_stop": stop_record}
+                                  "scored_stop": stop_record,
+                                  # The set the divergence was read on, with extract's harmless contrast left
+                                  # out (issue #403).
+                                  "harmless_set": {k: v for k, v in harmless_draw.items() if k != "prompts"}
+                                  | {"n": len(harmless.prompts)}}
         (eval_dir / "divergence.json").write_text(json.dumps(results["divergence"], indent=2, ensure_ascii=False), "utf-8")
 
     # Over-refusal on benign prompts.
