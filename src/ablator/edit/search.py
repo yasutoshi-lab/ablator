@@ -462,6 +462,12 @@ class StrengthSearch:
             # (issue #141). A choice that names a value cannot be read back without the number.
             "trial_id": len(self.trace.trials),
             "alpha_attn": alpha_attn, "alpha_mlp": alpha_mlp,
+            # The strength the run named for the input side is kept apart from the two output strengths,
+            # so the record can say how much of the change came from reading the residual (issue #144).
+            "alpha_in": (float(alpha_in or 0.0) if self.targets == "out+qkv" else None),
+            "alpha_in_named_by": ("the strength the run named for the input side" if self.targets == "out+qkv"
+                                   else "the run read no input side, so no strength is named for it "
+                                        "(issue #144)"),
             # The layers this trial did not edit, named as excluded by the caller rather than as layers the shape
             # put at zero (issue #140).
             "layers_excluded": self.excluded["excluded"],
