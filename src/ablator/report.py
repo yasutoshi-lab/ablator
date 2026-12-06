@@ -493,6 +493,12 @@ def _sufficiency_reading(event: dict, arm_name: str | None) -> tuple[dict | None
     if entry.get("movement_pp") is None or arm_side.get("rate") is None or base_side.get("rate") is None:
         return None, entry.get("reason") or ("the sufficiency event recorded no comparison the card could read, "
                                              "so the hypothesis stays unanswered")
+    # The movement the claim was decided on is the one on the items every side shares; the pair's own reading can
+    # cover other items and even move the other way, so the note prints the shared one when the claim read it
+    # (issue #379, PR #417 review round 1).
+    common = ((claim.get("on_common") or {}).get("against_base") or {}).get("arm") or {}
+    shown, shown_on = ((common, "on the items every side shares") if common.get("movement_pp") is not None
+                       else (entry, "on the items the arm and the base both labeled"))
     return ({"arm": details.get("arm") or arm_name or "the arm", "rate": arm_side["rate"],
             "judged_n": arm_side.get("judged_n"), "base_rate": base_side["rate"],
             "base_judged_n": base_side.get("judged_n"),
@@ -500,8 +506,8 @@ def _sufficiency_reading(event: dict, arm_name: str | None) -> tuple[dict | None
             # The sign is printed with the movement, so a claim read against the hypothesis is not taken for one
             # read with it (issue #379). A False claim is printed as False, not as undecided.
             "note": (f"the claim read {claim.get('claim') if claim.get('claim') is not None else 'undecided'}; "
-                     f"the arm's movement against the base is {_signed(entry.get('movement_pp'))} pp "
-                     f"(refusal {_moved(entry.get('movement_pp'))}) against the floor {entry.get('floor_pp')}"
+                     f"the arm's movement against the base {shown_on} is {_signed(shown.get('movement_pp'))} pp "
+                     f"(refusal {_moved(shown.get('movement_pp'))}) against the floor {shown.get('floor_pp')}"
                      + (f"; {claim['reason']}" if claim.get("claim") is False and claim.get("reason") else ""))},
             "the sufficiency event this run wrote")
 

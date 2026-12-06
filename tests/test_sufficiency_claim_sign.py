@@ -56,3 +56,14 @@ def test_a_removal_reads_the_opposite_way():
     assert _measure(arm_refuses=False, operation="removal")["claim"]["claim"] is True
     removal_up = _measure(arm_refuses=True, operation="removal")["claim"]
     assert removal_up["claim"] is False and removal_up["expected_sign"] == -1
+
+
+def test_the_note_prints_the_movement_the_claim_was_decided_on():
+    """PR #417 review round 1: the pair's own reading can move the other way from the shared one."""
+    rec = _measure(arm_refuses=False)
+    claim = rec["claim"]
+    # The pair's own reading says refusal went up; the shared items, which decided the claim, say it went down.
+    claim["against_base"]["arm"] = dict(claim["against_base"]["arm"], movement_pp=12.0, floor_pp=3.0)
+    reading, _ = _sufficiency_reading({"details": {"claim": claim, "sides": rec["sides"]}}, "arm")
+    assert "on the items every side shares" in reading["note"] and "(refusal down)" in reading["note"]
+    assert "+12.0" not in reading["note"]
