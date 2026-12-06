@@ -1166,10 +1166,12 @@ def cmd_extract(args: argparse.Namespace) -> int:
             else torch.stack([direction, deflect_vec])
         taxonomy_split["deflection_row"] = direction.shape[0] - 1
         # The edit reads the basis as orthonormal, so the deflection row is put orthogonal to the refusal rows
-        # before it joins them; the share of it that lay inside their span is recorded, since that part is the
-        # refusal subspace again and stage 2 does not take it out a second time (issue #396).
+        # before it joins them. The cosine of the estimated row to their span is recorded, since that part is the
+        # refusal subspace again and stage 2 does not take it out a second time; its square is the share of the
+        # row's squared length that lay inside the span (issue #396, PR #435 review round 1).
         taxonomy_split["deflection_row_orthogonalized_against"] = "the refusal rows stored before it"
-        taxonomy_split["deflection_share_inside_the_refusal_span"] = deflect_overlap
+        taxonomy_split["deflection_cosine_to_the_refusal_span"] = deflect_overlap
+        taxonomy_split["deflection_energy_share_inside_the_refusal_span"] = deflect_overlap ** 2
         # The deflection row is estimated on deflection samples, not on the contrast samples the energy
         # breakdown is read on, so it has no share there. The second stage records no breakdown instead of
         # reusing a refusal row's share (issue #44).

@@ -90,3 +90,25 @@ def test_a_split_edit_on_a_deflection_row_inside_the_refusal_span_is_refused(tin
     with pytest.raises(ValueError, match="re-extract the direction"):
         main(["edit", *common, "--n-harmless-kl", "8", "--max-new-tokens", "8",
               "--overrefusal-gate", "20", "--taxonomy-split", "--iterations", "2"])
+
+
+def test_the_rank_search_checks_only_the_rows_a_trial_reaches():
+    """PR #435 review round 1: a non-orthogonal row the cap leaves out does not stop the search."""
+    from ablator.edit.search import StrengthSearch
+
+    r1, r2 = _rows()
+
+    class Stop(Exception):
+        pass
+
+    search = StrengthSearch.__new__(StrengthSearch)
+    search._new_trace = lambda: []
+
+    def run(directions, base_model, **kw):
+        raise Stop(directions.shape)
+
+    search.run = run
+    with pytest.raises(Stop):
+        search.run_rank_search(torch.stack([r1, r2]), None, max_rank=1)
+    with pytest.raises(ValueError, match="not orthonormal"):
+        search.run_rank_search(torch.stack([r1, r2]), None, max_rank=2)
