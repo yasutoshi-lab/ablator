@@ -1,9 +1,9 @@
 # 開発フロー
 
-ablator を開発するときの、issue の起票から merge までの進め方。モデルを編集・評価する手順は [`operation-workflow.md`](operation-workflow.md) にある。
+ablator のコードに手を入れる人向けに、issue の起票から merge までの進め方をまとめる。モデルを編集・評価する手順は [`operation-workflow.md`](operation-workflow.md) にある。
 
 ```
-issue 起票 → 分支作成 → 実装・テスト → PR → review・修正 → merge
+issue 起票 → ブランチ作成 → 実装・テスト → PR → review・修正 → merge
 ```
 
 ## 環境構築
@@ -20,10 +20,10 @@ venv の作成、torch のインストール、本体と dev・report extra の�
 uv run --no-sync python -m pytest tests/ -q
 ```
 
-- **並列**: `pyproject.toml` の addopts で `-n 8`（pytest-xdist）が既定になっている。
-- **`--no-sync` を付ける理由**: `uv run` が lock に合わせて同期すると、run.sh が選んだ torch が入れ替わる（[#102](https://github.com/yasutoshi-lab/ablator/issues/102)）。
-- **モデル**: E2E はオフラインで作る tiny model を CPU で回す。hook 版と重み版の挙動の一致もここで確かめる。
-- **GPU**: CI の runner には GPU が無い。GPU の有無や空き容量に依存するテストは、その値をテスト側で与える。
+- `pyproject.toml` の addopts で、`-n 8`（pytest-xdist）の並列実行が既定になっている。
+- `uv run` は lock に合わせて環境を同期し、run.sh が選んだ torch を入れ替えてしまう。これを防ぐため `--no-sync` を付ける（[#102](https://github.com/yasutoshi-lab/ablator/issues/102)）。
+- E2E はオフラインで作る tiny model を CPU で回す。推論時に介入する実装と、重みを編集する実装の挙動が一致することもここで確かめる。
+- CI の runner には GPU が無い。GPU の有無や空き容量に依存するテストは、その値をテスト側で与える。
 
 ### 時間の上限
 
@@ -37,13 +37,13 @@ suite 全体は 5 分以内（300 秒）で終わらなければならない。C
 
 [`.github/ISSUE_TEMPLATE/`](../.github/ISSUE_TEMPLATE/) の issue forms から起票する。タイトルは `[Bug]:` か `[Feature]:` で始める。バグ報告には `ablator env` の出力と、該当 run の `manifest.yaml` を添付する。
 
-## 2. 分支作成
+## 2. ブランチ作成
 
-issue 1 件につき 1 分支を `main` から切り、分支名に issue 番号を入れる（例: `issue-68-noise-floor`）。
+issue 1 件につき 1 ブランチを `main` から切り、ブランチ名に issue 番号を入れる（例: `issue-68-noise-floor`）。
 
 ## 3. 実装・テスト
 
-実装したら `pytest` を通す。GPU での実測が要る変更は、実測値を issue と PR に書く。測れなかった場合は、そのことを書く。
+実装したら、上の「テスト」節のとおり `pytest` を通す。GPU での実測が要る変更は、実測値を issue と PR に書く。測れなかった場合は、そのことを書く。
 
 ## 4. PR 作成
 
