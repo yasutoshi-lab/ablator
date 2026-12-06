@@ -1644,15 +1644,17 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # deflection direction on top, both under the same KL budget. KL and
         # refusal are always measured against the original base model.
         defl_row = int(tax_cfg["deflection_row"])
-        # Stage 2 projects the deflection row on the weights stage 1 wrote, so a row that shares a component with
-        # the refusal rows puts part of what stage 1 took out back. A direction extracted before the deflection
-        # row was put orthogonal to them is stopped here rather than edited (issue #396).
-        refuse_not_orthonormal(normalize_direction(direction[:defl_row + 1]),
-                               "edit --taxonomy-split (re-extract the direction so the deflection row is put "
-                               "orthogonal to the refusal rows)")
         # The cap covers the refusal rows. The deflection row is estimated on deflection samples, so it is
         # not one of the rows the K was decided on and the cap cannot be read as covering it (issue #44).
         refusal_rows = min(defl_row, decided_k) if rule_applied else defl_row
+        # Stage 2 projects the deflection row on the weights stage 1 wrote, so a row that shares a component with
+        # the refusal rows stage 1 took out puts part of it back. A direction extracted before the deflection row
+        # was put orthogonal to them is stopped here rather than edited; the rows a cap leaves out are not checked,
+        # since neither stage edits them (issue #396, PR #435 review round 2).
+        refuse_not_orthonormal(normalize_direction(torch.cat([direction[:refusal_rows],
+                                                              direction[defl_row:defl_row + 1]])),
+                               "edit --taxonomy-split (re-extract the direction so the deflection row is put "
+                               "orthogonal to the refusal rows)")
         search = _make_search(stored_share[:refusal_rows] if stored_share else None)
         result = search.run(direction[:refusal_rows], base_model, alpha_max=args.alpha_max,
                             iterations=args.iterations)

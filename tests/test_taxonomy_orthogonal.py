@@ -102,7 +102,7 @@ def test_the_rank_search_checks_only_the_rows_a_trial_reaches():
         pass
 
     search = StrengthSearch.__new__(StrengthSearch)
-    search._new_trace = lambda: []
+    search._new_trace = list
 
     def run(directions, base_model, **kw):
         raise Stop(directions.shape)
