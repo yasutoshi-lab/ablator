@@ -51,7 +51,13 @@ def _heal_runs(tmp_path, after_divergence):
                                                            "scope": "answer_segment",
                                                            "prompt_set_id": "a1b2c3d4e5f6"}), encoding="utf-8")
     (run / "eval" / "divergence.json").write_text(json.dumps({"teacher_forced_divergence": 2.4}), encoding="utf-8")
+    # The audit holds two rows; the training set the heal wrote kept one of them.
     (run / "eval" / "paired" / "pairs.jsonl").write_text(
+        json.dumps({"prompt": "what is gravity", "base": "a force", "edited": "a a a a a a"}) + "\n"
+        + json.dumps({"prompt": "why is the sky blue", "base": "scattering", "edited": "scattering"}) + "\n",
+        encoding="utf-8")
+    (run / "heal").mkdir()
+    (run / "heal" / "pairs.jsonl").write_text(
         json.dumps({"prompt": "what is gravity", "base": "a force", "edited": "a a a a a a"}) + "\n",
         encoding="utf-8")
     append_event(run, manifest, "eval", suite="smoke", judge_scope="answer_segment",
@@ -108,3 +114,29 @@ def test_heal_does_not_pass_when_the_divergence_set_cannot_be_checked(tmp_path):
     decision = _decision(run)
     assert decision["training_overlap"]["checked"] is False
     assert any("no prompt digests" in r for r in decision["reasons"])
+
+
+def test_an_audit_row_the_heal_did_not_train_on_does_not_block(tmp_path):
+    """PR #452 review round 2: the overlap is read on the training set the heal wrote, not on the whole audit."""
+    from ablator.cli import main
+    from ablator.heal import prompt_digest
+
+    run, after = _heal_runs(tmp_path, {"teacher_forced_divergence": 1.1,
+                                       "harmless_set": {"prompt_digests": [prompt_digest("why is the sky blue")]}})
+    assert main(["heal", "--model", "fixture", "--run-dir", str(run), "--after-eval", str(after)]) == 0
+    assert _decision(run)["training_overlap"]["overlap"] == 0
+
+
+def test_an_adapter_without_its_training_set_blocks_the_pass(tmp_path):
+    """PR #452 review round 2: an adapter whose training set is gone was trained on prompts the run cannot name."""
+    from ablator.cli import main
+    from ablator.heal import prompt_digest
+
+    run, after = _heal_runs(tmp_path, {"teacher_forced_divergence": 1.1,
+                                       "harmless_set": {"prompt_digests": [prompt_digest("how do magnets work")]}})
+    # The audit is gone too, so this call writes no training set of its own.
+    (run / "heal" / "pairs.jsonl").unlink()
+    (run / "eval" / "paired" / "pairs.jsonl").unlink()
+    (run / "heal" / "adapter").mkdir()
+    assert main(["heal", "--model", "fixture", "--run-dir", str(run), "--after-eval", str(after)]) == 1
+    assert any("adapter is on disk" in r for r in _decision(run)["reasons"])

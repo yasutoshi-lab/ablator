@@ -4659,13 +4659,24 @@ def cmd_heal(args: argparse.Namespace) -> int:
         after_run = after_path if after_path.is_dir() else after_path.parent.parent
         after_manifest = manifest_mod.load(after_run) if (after_run / manifest_mod.MANIFEST_NAME).exists() else None
         after = heal_mod.load_eval(after_path, after_manifest)
-        # The prompts in the audit file the heal reads, whichever rows the filter kept: a divergence read on any of
-        # them is read on answers the training could have taught, so the pass counts the overlap on the actual
-        # file rather than on the audit the post-training eval would draw (issue #412, PR #452 review round 1).
-        training_prompts = ([row.get("prompt", "") for row in heal_mod.pairs_from_file(pairs_path,
-                                                                                        only_collapsed=False)]
-                            if pairs_path.exists() else [])
-        overlap = heal_mod.training_overlap(training_prompts, after_path)
+        # The training set the heal wrote (`heal/pairs.jsonl`: the rows the collapse filter and the mixing policy
+        # kept) is what the adapter was trained on, so the overlap is counted on it rather than on the audit the
+        # post-training eval would draw, or on audit rows the filter left out (issue #412, PR #452 review rounds 1
+        # and 2). An adapter with no training set beside it was trained on prompts the run cannot name, so the pass
+        # is not decided on it.
+        training_set = run_dir / "heal" / "pairs.jsonl"
+        if training_set.is_file():
+            training_prompts = [json.loads(line).get("prompt", "")
+                                for line in training_set.read_text(encoding="utf-8").splitlines() if line.strip()]
+            overlap = heal_mod.training_overlap(training_prompts, after_path)
+            overlap["training_set"] = "heal/pairs.jsonl"
+        elif (run_dir / "heal" / "adapter").exists():
+            overlap = {"checked": False, "blocks": True,
+                       "reason": ("an adapter is on disk but the training set it was trained on (heal/pairs.jsonl) "
+                                  "is not, so the post-training divergence cannot be shown apart from it")}
+        else:
+            overlap = heal_mod.training_overlap([], after_path)
+            overlap["reason"] = "this run recorded no training set (heal/pairs.jsonl) and holds no adapter"
         decision = heal_mod.heal_pass(before, after, m_tests=args.m_tests,
                                       tfd_threshold=args.tfd_threshold,
                                       degeneration_threshold=args.degeneration_threshold,
