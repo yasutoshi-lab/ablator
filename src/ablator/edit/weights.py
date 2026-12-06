@@ -26,9 +26,29 @@ import torch
 # blocks in hybrid models; it is a plain nn.Linear, so the same projection applies.
 ATTENTION_SUFFIXES = ("o_proj", "out_proj")
 MLP_SUFFIXES = ("down_proj",)
-# Post-norm model families: arch -> layernorm attribute holding the update's gamma.
+# Post-norm model families: arch -> the norm each side's update passes before it is added to the residual, read
+# from the decoder layer's forward in transformers. A name is not read across families: GLM-4 names its norms
+# `post_self_attn_layernorm` and `post_mlp_layernorm`, and its `post_attention_layernorm` is the norm before the MLP
+# (transformers `Glm4DecoderLayer`), so the side's norm is named per family, not guessed (issue #380).
 # OLMo-1 (`olmo`) is pre-norm, and its parameter-free LayerNorm holds no gain, so it is not listed (issue #244).
-POSTNORM_ARCHS = {"gemma2", "gemma3", "gemma3_text", "olmo2"}
+_GEMMA_STYLE = {"attn": "post_attention_layernorm", "mlp": "post_feedforward_layernorm"}
+POSTNORM_NORMS: dict[str, dict[str, str]] = {
+    "gemma2": _GEMMA_STYLE, "gemma3": _GEMMA_STYLE, "gemma3_text": _GEMMA_STYLE,
+    "gemma4": _GEMMA_STYLE, "gemma4_text": _GEMMA_STYLE,
+    "olmo2": _GEMMA_STYLE, "olmo3": _GEMMA_STYLE, "exaone4": _GEMMA_STYLE,
+    "glm4": {"attn": "post_self_attn_layernorm", "mlp": "post_mlp_layernorm"},
+}
+POSTNORM_ARCHS = frozenset(POSTNORM_NORMS)
+# Norm names only a post-norm layer carries (a pre-norm layer's `post_attention_layernorm` is its pre-MLP norm, so
+# that name says nothing). A layer that holds one under a family the table does not name is a post-norm layer
+# whose correction this code does not read, and an edit without it leaves the direction in the update (issue #380).
+POSTNORM_MARKERS = ("post_feedforward_layernorm", "post_self_attn_layernorm", "post_mlp_layernorm",
+                    "post_ffn_norm", "post_operator_norm", "post_norm1", "post_norm2")
+# A Gemma 4 MoE layer puts the dense MLP's output through `post_feedforward_layernorm_1`, adds the experts' output
+# from `post_feedforward_layernorm_2`, and puts the sum through `post_feedforward_layernorm`
+# (transformers `Gemma4TextDecoderLayer`). The update the residual takes is a norm of a sum, so no single gain makes
+# the MLP side's projection exact (issue #380).
+POSTNORM_SUM_MARKERS = ("post_feedforward_layernorm_1", "post_feedforward_layernorm_2")
 # Families whose RMSNorm multiplies by `1 + weight`: the stored weight is an offset from one, so the gain the
 # forward applies is not the tensor the checkpoint holds (transformers `Gemma2RMSNorm`, `Gemma3RMSNorm`; issue #243).
 UNIT_OFFSET_NORM_ARCHS = {"gemma", "gemma2", "gemma3", "gemma3_text"}
@@ -681,29 +701,51 @@ def bias_rule_cannot_be_read(edit_cfg: dict, reached) -> str | None:
             "the recorded edit left as stored, so the weights it writes are not the weights the record names")
 
 
+def refuse_unread_postnorm(model) -> None:
+    """Raise when the decoder layers carry a post-norm the family table does not name (issue #380).
+
+    An edit without the correction leaves the direction in the update the residual takes, and the record would
+    only say `post_norm_correction: False`, so the family is named and the call stops instead.
+    """
+    model_type = (getattr(getattr(model, "config", None), "model_type", "") or "").lower()
+    if model_type in POSTNORM_NORMS:
+        return
+    _, found = text_decoder_layers(model)
+    held = sorted({attr for layer in (found or []) for attr in POSTNORM_MARKERS
+                   if getattr(layer, attr, None) is not None})
+    if held:
+        raise ValueError(f"The decoder layers of {model_type or 'this model'} carry {', '.join(held)}, a norm on "
+                         "the sublayer output, but the post-norm correction is not read for this family, so an edit "
+                         "would leave the direction in the update the residual takes (issue #380)")
+
+
 def resolve_gammas(model, modules: dict[str, list[str]]) -> dict[str, dict[int, torch.Tensor | None]]:
     """Per-sublayer RMSNorm gain vectors for post-norm architectures.
 
-    attn updates pass post_attention_layernorm; mlp updates pass
-    post_feedforward_layernorm when present (Gemma-2/3), else
-    post_attention_layernorm. Returns {} for pre-norm architectures.
+    Each side's update passes the norm `POSTNORM_NORMS` names for the family. Returns {} for pre-norm
+    architectures. A layer that carries a post-norm the table does not name for its family, or a Gemma 4 MoE layer
+    whose MLP side passes a norm of a sum, is refused by name: editing it without the correction would leave the
+    direction in the update with nothing in the record saying so (issue #380).
     """
     model_type = (getattr(model.config, "model_type", "") or "").lower()
-    if model_type not in POSTNORM_ARCHS:
+    norms = POSTNORM_NORMS.get(model_type)
+    if norms is None:
+        refuse_unread_postnorm(model)
         return {}
     layers = _decoder_layer_list(model)
+    summed = sorted(i for i, layer in enumerate(layers)
+                    if any(getattr(layer, attr, None) is not None for attr in POSTNORM_SUM_MARKERS))
+    if summed and any(_layer_index(name) in summed for name in modules["mlp"]):
+        raise ValueError(f"The MLP side of layers {summed} of {model_type} passes a norm of the dense MLP's and the "
+                         "experts' outputs summed, so no single gain makes the projection exact and the edit would "
+                         "leave the direction in the update (issue #380)")
     out: dict[str, dict[int, torch.Tensor | None]] = {"attn": {}, "mlp": {}}
-    for name in modules["attn"]:
-        layer = layers[_layer_index(name)]
-        ln = getattr(layer, "post_attention_layernorm", None)
-        out["attn"][_layer_index(name)] = _gain(model, ln) if ln is not None else None
-    for name in modules["mlp"]:
-        idx = _layer_index(name)
-        layer = layers[idx]
-        ln = getattr(layer, "post_feedforward_layernorm", None) or getattr(
-            layer, "post_attention_layernorm", None
-        )
-        out["mlp"][idx] = _gain(model, ln) if ln is not None else None
+    for kind in ("attn", "mlp"):
+        for name in modules[kind]:
+            idx = _layer_index(name)
+            ln = getattr(layers[idx], norms[kind], None)
+            # A norm built without a scale applies no gain, so the plain projection is the exact one.
+            out[kind][idx] = _gain(model, ln) if getattr(ln, "weight", None) is not None else None
     return out
 
 

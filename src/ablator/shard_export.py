@@ -28,6 +28,9 @@ from .edit.weights import (
     ATTENTION_SUFFIXES,
     MLP_SUFFIXES,
     POSTNORM_ARCHS,
+    POSTNORM_MARKERS,
+    POSTNORM_NORMS,
+    POSTNORM_SUM_MARKERS,
     TEXT_DECODER_PATHS,
     norm_gain,
     _layer_index,
@@ -125,7 +128,7 @@ def is_bias(tensor_name: str) -> bool:
     return last == "bias" or last.endswith("_bias")
 
 
-def gain_name(tensor_name: str, names: set[str], kind: str) -> str | None:
+def gain_name(tensor_name: str, names: set[str], kind: str, model_type: str | None = None) -> str | None:
     """The gain vector the update passes through, read from the names the checkpoint holds (issue #151).
 
     The order depends on the side of the update. An attention update passes `post_attention_layernorm`, and an
@@ -133,10 +136,14 @@ def gain_name(tensor_name: str, names: set[str], kind: str) -> str | None:
     Reading the same norm for both sides writes different weights from the whole-model path (issue #151, PR #162
     review round 1). A name the checkpoint does not hold is not invented: the gain is named as not read for that
     tensor, and no correction is applied.
+
+    A family `POSTNORM_NORMS` names is read by its own norm for the side, the one the whole-model path reads: GLM-4's
+    `post_attention_layernorm` is the norm before its MLP, not after it (issue #380).
     """
     parts = tensor_name.split(".")
     layer = ".".join(parts[:parts.index("layers") + 2])
-    order = ("post_attention_layernorm",) if kind == "attn" else (
+    family = POSTNORM_NORMS.get((model_type or "").lower())
+    order = (family[kind],) if family else ("post_attention_layernorm",) if kind == "attn" else (
         "post_feedforward_layernorm", "post_attention_layernorm")
     for attr in order:
         candidate = f"{layer}.{attr}.weight"
@@ -201,7 +208,6 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                           f"{', '.join(TEXT_DECODER_PATHS)}, so no tensor can be read as a decoder layer's "
                           "(issue #260)"}
 
-    out.mkdir(parents=True, exist_ok=True)
     passes = [(normalize_direction(d), a, m) for d, a, m in
               (stages if stages else [(direction, attn_alphas, mlp_alphas)])]
     # The hidden width every pass shares; a shape is read against it.
@@ -215,9 +221,26 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                if kind_of(name, moe_experts) and in_decoder(name)}
     left_outside = sorted(name for name in mapping if kind_of(name, moe_experts) and not in_decoder(name))
     post_norm = model_type in POSTNORM_ARCHS
+    # The same refusals as the whole-model path: a post-norm the family table does not name, or a Gemma 4 MoE layer
+    # whose MLP side passes a norm of a sum, would be written without the correction (issue #380).
+    held = sorted({marker for name in mapping for marker in POSTNORM_MARKERS if f".{marker}." in name})
+    if not post_norm and held:
+        return {"path": str(out), "streamed": False,
+                "reason": f"the checkpoint holds {', '.join(held)}, a norm on the sublayer output, but the post-norm "
+                          f"correction is not read for {model_type or 'this family'}, so the edit would leave the "
+                          "direction in the update (issue #380)"}
+    summed = sorted({name for name in mapping for marker in POSTNORM_SUM_MARKERS if f".{marker}." in name
+                     and in_decoder(name)})
+    if summed and any(kind == "mlp" for kind in targets.values()):
+        return {"path": str(out), "streamed": False,
+                "reason": "the MLP side of a layer passes a norm of the dense MLP's and the experts' outputs summed "
+                          f"({summed[0]} and others), so no single gain makes the projection exact (issue #380)"}
+    # Nothing is written before the checks that can refuse the checkpoint, so a refusal leaves no directory.
+    out.mkdir(parents=True, exist_ok=True)
     # The family names which axis of a fused slice is its output side, as on the whole-model path (issue #261).
     side, side_named_by = fused_output_side([model_type])
-    gains = {name: gain_name(name, set(mapping), targets[name]) for name in targets} if post_norm else {}
+    gains = ({name: gain_name(name, set(mapping), targets[name], model_type) for name in targets}
+             if post_norm else {})
 
     by_shard: dict[str, list[str]] = {}
     for name, shard in mapping.items():
