@@ -43,6 +43,12 @@ class TinyModel(nn.Module):
         self.config = {"hidden_size": hidden, "num_hidden_layers": layers}
         self.layers = nn.ModuleList([TinyLayer(hidden) for _ in range(layers)])
 
+    def forward(self, x):
+        for layer in self.layers:
+            out = layer(x)
+            x = out[0] if isinstance(out, tuple) else out
+        return x
+
 
 def test_the_residual_hook_reads_the_residual_the_layer_put_and_writes_no_weight():
     model = TinyModel(HIDDEN, 2)
@@ -74,8 +80,8 @@ def test_the_floor_the_run_named_decides_what_is_taken_out():
             p.zero_()
         direction = torch.tensor([1.0, 0.0, 0.0, 0.0])
         hook = ResidualStreamHook(model, [0], direction, {0: 1.0}, floor=0.5).attach()
-        above = hook(model(torch.tensor([[1.0, 0.0, 0.0, 0.0]])))[0]
-        below = hook(model(torch.tensor([[0.4, 0.0, 0.0, 0.0]])))[0]
+        above = model(torch.tensor([[1.0, 0.0, 0.0, 0.0]]))
+        below = model(torch.tensor([[0.4, 0.0, 0.0, 0.0]]))
         hook.remove()
     # The part past the floor is taken out; a row under the floor keeps its component, so it is not read as a
     # negative removal.
@@ -101,11 +107,11 @@ def test_the_residual_reading_and_the_sublayer_reading_are_different_numbers():
         x = torch.tensor([[1.0, 0.0, 0.0, 0.0]])
 
         sublayer = AblationHook(model, [0], direction, {0: 1.0}, normalize=False).attach()
-        through_sublayer = sublayer(model(x))[0]
+        through_sublayer = model(x)
         sublayer.remove()
 
         residual = ResidualStreamHook(model, [0], direction, {0: 1.0}).attach()
-        through_residual = residual(model(x))[0]
+        through_residual = model(x)
         residual.remove()
 
     # The module put nothing on the direction after the sublayer reading, but the residual it returned still
@@ -129,7 +135,8 @@ def test_a_layer_that_puts_something_other_than_the_residual_first_is_named_as_n
     model.layers = nn.ModuleList([LogitsFirst(HIDDEN)])
     hook = ResidualStreamHook(model, [0], torch.tensor([1.0, 0.0, 0.0, 0.0]), {0: 1.0}).attach()
     with torch.no_grad():
-        hook(model(torch.ones(1, HIDDEN)))
+        # The hook is attached on the layer module, so the layer's own output is what the record reads.
+        model.layers[0](torch.ones(1, HIDDEN))
     hook.remove()
     assert hook.fired.get(0) is None and "last dim" in hook.record()["not_read"][0]["read_as"]
     assert "fired nowhere" in hook.silent_noop_reason()
@@ -161,7 +168,7 @@ def test_a_layer_past_the_model_is_not_read_as_a_layer_the_hook_reached():
     model = TinyModel(HIDDEN, 2)
     hook = ResidualStreamHook(model, [0, 5], torch.ones(HIDDEN), {0: 1.0, 5: 1.0}).attach()
     with torch.no_grad():
-        hook(model(torch.ones(1, HIDDEN)))
+        model.layers[0](torch.ones(1, HIDDEN))
     hook.remove()
     record = hook.record()
     assert record["fired_per_layer"]["0"] == 1 and record["never_fired"] == ["5"]
