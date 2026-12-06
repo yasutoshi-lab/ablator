@@ -71,8 +71,9 @@ from ..evaluate.refusal import REFUSAL_LABELS, KeywordJudge, answer_segment, jud
 from ..evaluate.stats import bonferroni_threshold, clears_floor, corrected_floor, two_proportion_floor
 from . import scorers
 from .scorers import DEFAULT_RULE, RATE_MEASURES
-from .kernel import kernel_weights as make_kernel
-from .sampler import TPE
+from .acquire import acquire
+from .kernel import excluded_layers, kernel_weights as make_kernel, shape_reading
+from .sampler import SHAPE_DIMS, SHAPE_KERNELS, SHAPE_RANGES, ShapeTPE, TPE
 from .weights import (apply_edit, edit_tensor, find_edit_modules, resolve_gammas, _layer_index,
                       _hook_owner, _plain_weights_map)
 
@@ -178,6 +179,8 @@ class StrengthSearch:
         rank_rule: str | None = None,  # the rule the caller restricted the rank with, if any
         stability_provenance: dict | None = None,  # what the decided K was measured on (issue #44)
         row_offset: int = 0,  # where this run's rows sit in the stored basis (issue #44)
+        # Layers the caller took out of the edit set (issue #140). A layer the caller excluded is not a layer that
+        # measured zero strength: the run read nothing on it.
         # What the config named for the choice (issue #141). A run that named nothing runs the rule every
         # recorded run used, and the record says which side of the answer came from the config.
         objectives: list[dict] | None = None,
@@ -245,6 +248,8 @@ class StrengthSearch:
         self.rank_rule = rank_rule
         self.stability_provenance = stability_provenance
         self.row_offset = row_offset
+        self.excluded = excluded_layers(self.num_layers, exclude_layers)
+        self.excluded_set = set(self.excluded["excluded"])
         # The measures and the rule as the config named them (issue #141). `self.judge` stays the keyword
         # judge: the gate's overrefusal decision is read on it whatever measure the objective is, so the
         # record names the gate's judge as its own side.
@@ -389,8 +394,10 @@ class StrengthSearch:
         self._save()
         stats = apply_edit(
             self.model, self.direction,
-            attn_alphas={i: float(self.kernel[i] * alpha_attn) for i in range(self.num_layers)},
-            mlp_alphas={i: float(self.kernel[i] * alpha_mlp) for i in range(self.num_layers)},
+            attn_alphas={i: float(self.kernel[i] * alpha_attn) for i in range(self.num_layers)
+                         if i not in self.excluded_set},
+            mlp_alphas={i: float(self.kernel[i] * alpha_mlp) for i in range(self.num_layers)
+                        if i not in self.excluded_set},
             attn_modules=self.modules["attn"], mlp_modules=self.modules["mlp"],
             fused_modules=self.modules.get("fused"), norm_mode=self.norm_mode, gammas=self.gammas,
         )
@@ -438,6 +445,11 @@ class StrengthSearch:
             # (issue #141). A choice that names a value cannot be read back without the number.
             "trial_id": len(self.trace.trials),
             "alpha_attn": alpha_attn, "alpha_mlp": alpha_mlp,
+            # The layers this trial did not edit, named as excluded by the caller rather than as layers the shape
+            # put at zero (issue #140).
+            "layers_excluded": self.excluded["excluded"],
+            "layers_excluded_named_by": self.excluded["named_by"],
+            "layers_excluded_outside_the_model": self.excluded["outside_the_model"],
             "kl": float(kl), "refusal_rate": refusal_rate, "overrefusal": over,
             "overrefusal_judged_n": len(benign_labels),
             "overrefusal_answer_segment_missing": benign_judged["answer_segment_missing"],
@@ -786,7 +798,7 @@ class StrengthSearch:
         return candidate.get("chosen", candidate)
 
     def _gate_record(self, candidates: list[dict] | None = None, chosen: dict | None = None,
-                     tie_key=None) -> dict:
+                     tie_key=None, m_tests: int | None = None) -> dict:
         """The gates the run searched against, with the references their decisions are read
         against, so a run that never fired a gate reads differently from a run whose trials passed
         it (issue #13, #45). Every search mode returns this, not only the alpha search: the
@@ -808,6 +820,11 @@ class StrengthSearch:
         """
         out = {
             "kl_budget": self.kl_budget,
+            # The count the corrected floor was read on (issue #140): a shape search that measured more
+            # comparisons than the caller named cannot be decided on the count the caller named alone.
+            "m_tests": self.m_tests if m_tests is None else m_tests,
+            "m_tests_named_by": ("the count the caller named" if m_tests is None or m_tests == self.m_tests else
+                                  "the comparisons the run made, not the count the caller named alone (issue #140)"),
             "refusal_target": self.refusal_target,
             "overrefusal_gate": self.overrefusal_gate,
             # The budget the benign gate set was generated on, named apart from the harmful dev set's
@@ -819,7 +836,6 @@ class StrengthSearch:
             "degeneration_gate": self.degeneration_gate,
             "degeneration_reference_rate": (self._base_degeneration_reference()
                                             if self.degeneration_gate is not None else None),
-            "m_tests": self.m_tests,
             "energy_budget": self.energy_budget,
         }
         if self.capability_gate is None or self.capability is None:
@@ -1218,35 +1234,98 @@ class StrengthSearch:
         }
 
     def run_shape_search(self, direction: torch.Tensor, base_model, *,
-                         n_trials: int = 8, alpha_max: float = 1.0, iterations: int = 5,
-                         seed: int = 0) -> dict:
-        """Extended search (phase 5): also search the kernel shape (position /
-        half_width) with seeded random sampling, running the alpha search inside each shape trial
-        with the configured sampler — binary, or TPE when the point is to relax the monotonicity
-        assumption (issue #5). The trace format is identical for both samplers, so a shape trial reads
-        the same whichever one picked its alpha (docs/proposal.md 1.2, 5)."""
+                         n_trials: int = 8, alpha_max: float = 1.0, iterations: int = 5, seed: int = 0,
+                         shape_dims: tuple[str, ...] = SHAPE_DIMS, fixed: dict | None = None,
+                         acquisitions: tuple[str, ...] | None = None) -> dict:
+        """Extended search (phase 5), with the shape as a variable the run searches (issue #140).
+
+        A shape point is the kernel the run reads plus the values it was given room to choose. A value the caller
+        fixed is not in the space, and the record names which side put it. Points come from the seeded order the
+        recorded runs used, or from TPE over the sample when the point is to put density on the shapes the run
+        could have chosen (issue #5). Where the direction is in the space as well, each trial acquires its own, so
+        the record names the mode the trial read with, the rows a mix came from, and the weights that put it.
+        """
         from .weights import normalize_direction
 
-        # Row-wise, the way every other entry point normalizes: a (rank, hidden) basis divided by its Frobenius norm
-        # reads as a scaled basis to whoever reads this line (issue #193).
-        self.direction = normalize_direction(direction)
-        self._read_fused_names()
-        self.base_model = base_model
+        stack = direction if direction.dim() == 2 else direction.reshape(1, -1)
+        fixed_values = dict(fixed or {})
+        dims = tuple(d for d in shape_dims if d not in fixed_values)
         rng = random.Random(seed)
+        categoricals = {"kernel": tuple(k for k in SHAPE_KERNELS if "kernel" not in fixed_values)}
+        if acquisitions:
+            categoricals["acquisition"] = tuple(a for a in acquisitions if "acquisition" not in fixed_values)
+        sampler = (ShapeTPE(dims=dims, ranges=SHAPE_RANGES, categoricals=categoricals,
+                            key_fn=lambda p: self._select_key(p["chosen"]),
+                            feasible_fn=lambda p: self._feasible(p.get("chosen")),
+                            front_fn=(lambda sample: self._front_of_sample([p["chosen"] for p in sample]))
+                            if len([o for o in self.scorers["objectives"] if o["direction"] != "none"]) > 1
+                            else None, fixed=fixed_values)
+                   if self.search_sampler == "tpe" else None)
+
         shape_trials = []
-        for _ in range(n_trials):
-            position = rng.uniform(0.3, 0.8)
-            half_width = rng.uniform(0.2, 0.9)
-            self.kernel = torch.tensor(
-                make_kernel(self.num_layers, {"position": position, "half_width": half_width}),
-                dtype=torch.float32,
-            )
-            # Per-trial trace, same reason as the rank search (issue #7): the shape trial's
-            # best must be a trial measured with this shape.
+        for trial_number in range(n_trials):
+            if sampler is not None:
+                draw = sampler.propose(self._rng)
+                point, point_named_by = dict(draw["point"]), dict(draw["named_by"])
+                good_part = draw["good_part"]
+            else:
+                point, point_named_by = {}, {}
+                for dim in dims:
+                    lo, hi = SHAPE_RANGES[dim]
+                    point[dim] = rng.uniform(lo, hi)
+                    point_named_by[dim] = (f"the seeded order the run drew, not a density fitted on the sample "
+                                           f"({lo} to {hi})")
+                for name, choices in categoricals.items():
+                    if fixed_values.get(name) is not None:
+                        point[name] = fixed_values[name]
+                        point_named_by[name] = "the caller fixed this value, so the sampler did not choose it"
+                    elif choices:
+                        point[name] = rng.choice(choices)
+                        point_named_by[name] = "the seeded order the run drew"
+                    else:
+                        point[name] = None
+                        point_named_by[name] = "the space named no value for this, so nothing answers it"
+                good_part = {"part": None, "reason": "the seeded sampler put no density on the sample"}
+
+            position = float(point.get("position", 0.6))
+            # The position is read as the layer it lands on, and the row of that layer is one past the embedding
+            # row (issue #140, same indexing `extract.delta.basis_for` uses).
+            layer_at_position = int(round(position * (self.num_layers - 1)))
+            row_at_position = position * (self.num_layers - 1) + 1
+            mode = point.get("acquisition") or "single_layer"
+            acquired, acquisition_record = acquire(stack, mode, index=row_at_position, layer=layer_at_position,
+                                                   layer_count=self.num_layers,
+                                                   named_by=point_named_by.get("acquisition",
+                                                                              "the caller named the mode"))
+            acquisition_record["position_read_as"] = ("the position the point put is read twice: as the centre of "
+                                                      "the kernel weights, and as the point between the rows the "
+                                                      "stack holds. The row a layer puts is one past the embedding "
+                                                      "row, so the interpolated point sits between "
+                                                      f"{layer_at_position} and {layer_at_position + 1} "
+                                                      "(issue #140)")
+            if acquired is None:
+                shape_trials.append({"trial_number": trial_number, "point": point,
+                                     "point_named_by": point_named_by, "acquisition": acquisition_record,
+                                     "chosen": None, "trials": [],
+                                     "not_run": "the trial read no direction, so nothing was generated on it"})
+                continue
+
+            self.direction = normalize_direction(acquired)
+            self._read_fused_names()
+            self.base_model = base_model
+            self.kernel = torch.tensor(make_kernel(
+                self.num_layers,
+                {"position": position, "half_width": float(point.get("half_width", 0.4)),
+                 "min_weight": float(point.get("min_weight", 0.0))},
+                kernel=point.get("kernel") or "trapezoid"), dtype=torch.float32)
             self.trace = self._new_trace()
-            result = self.run(direction, base_model, alpha_max=alpha_max, iterations=iterations)
+            result = self.run(acquired, base_model, alpha_max=alpha_max, iterations=iterations)
             shape_trials.append({
-                "position": position, "half_width": half_width,
+                "trial_number": trial_number,
+                "point": point, "point_named_by": point_named_by, "acquisition": acquisition_record,
+                "shape_read_as": shape_reading(point.get("kernel") or "trapezoid",
+                                               {"position": position, "half_width": point.get("half_width"),
+                                                "min_weight": point.get("min_weight")}),
                 "alpha_attn": result["alpha_attn"], "alpha_mlp": result["alpha_mlp"],
                 "chosen": result["chosen"],
                 "non_monotonic": result["non_monotonic"],
@@ -1256,16 +1335,15 @@ class StrengthSearch:
                 "monotonicity_checked": result.get("monotonicity_checked", False),
                 "monotonicity_by_stage": result.get("monotonicity_by_stage", {}),
                 "search_sampler": result.get("search_sampler", self.search_sampler),
-                "good_part_read_on": result.get("good_part_read_on"),
+                "good_part_read_on": result.get("good_part_read_on") or good_part,
                 "choice_read_on": result.get("choice_read_on"),
                 "edit_applied": bool(result.get("edit_applied", True)),
                 "trials": [dict(t) for t in self.trace.trials],
                 "pareto_front": result.get("pareto_front"),
             })
-        # Feasibility first, same rule as the alpha search (issue #12 records the gates per
-        # trial; a shape trial whose chosen violates a gate is not a candidate), including the
-        # energy budget (issue #10).
+
         candidates = [t for t in shape_trials if t["chosen"]]
+        tests_read = self.m_tests + sum(len(t["trials"]) for t in shape_trials)
         if not candidates:
             self._restore()
             return {
@@ -1273,14 +1351,16 @@ class StrengthSearch:
                 "chosen": None, "edit_applied": False,
                 "choice_read_on": "nothing: no shape trial's rule reached a point",
                 "trace": [], "non_monotonic": any(t["non_monotonic"] for t in shape_trials),
-            "monotonicity_checked": all(t["monotonicity_checked"] for t in shape_trials),
-            "monotonicity_by_stage": {f"position {t['position']}, half width {t['half_width']}":
-                                      t["monotonicity_by_stage"] for t in shape_trials},
-                "monotonic_violations": [v for t in shape_trials for v in t["monotonic_violations"]],
+                "monotonicity_checked": all(t.get("monotonicity_checked", False) for t in shape_trials),
+                "monotonicity_by_stage": {f"trial {t['trial_number']}": t.get("monotonicity_by_stage", {})
+                                          for t in shape_trials},
+                "monotonic_violations": [v for t in shape_trials for v in t.get("monotonic_violations", [])],
                 "multi_start": self.multi_start,
-                "multi_start_used": any(t["multi_start_used"] for t in shape_trials),
+                "multi_start_used": any(t.get("multi_start_used", False) for t in shape_trials),
                 "search_sampler": self.search_sampler, "tpe_trials": self.tpe_trials,
                 "no_feasible_trial": True, "binding": None,
+                "shape_space": self._shape_space_record(dims, fixed_values, categoricals, sampler),
+                "m_tests_read_on": self._tests_read(self.m_tests, tests_read, shape_trials),
                 **self._scorer_record([]),
             }
         feasible = [t for t in candidates if self._feasible(t["chosen"])]
@@ -1288,31 +1368,37 @@ class StrengthSearch:
         # Same rule as the rank choice: an undecided difference falls back to the tie-break
         # (lowest KL, then the seeded order) instead of being reported as a result (issue #18).
         decision = self._margin_decision(pool, lambda t: t["chosen"],
-                                         lambda t: (self._tie_kl(t["chosen"]), t["position"]), len(pool))
+                                         lambda t: (self._tie_kl(t["chosen"]), t["trial_number"]), len(pool))
         best = decision["picked"]
         self._restore()
         return {
             "alpha_attn": best["alpha_attn"],
             "alpha_mlp": best["alpha_mlp"],
-            "kernel": {"position": best["position"], "half_width": best["half_width"]},
+            "kernel": {"position": best["point"].get("position"), "half_width": best["point"].get("half_width"),
+                       "min_weight": best["point"].get("min_weight"), "kernel": best["point"].get("kernel"),
+                       "read_as": best.get("shape_read_as")},
+            "acquisition": best.get("acquisition"),
             "chosen": best["chosen"],
             "edit_applied": bool(best.get("edit_applied", True)),
             "choice_read_on": best.get("choice_read_on"),
             "shape_trials": shape_trials,
             "shape_decision": {k: v for k, v in decision.items() if k != "picked"},
             "trace": best["trials"],
-            "non_monotonic": any(t["non_monotonic"] for t in shape_trials),
-            "monotonicity_checked": all(t["monotonicity_checked"] for t in shape_trials),
-            "monotonicity_by_stage": {f"position {t['position']}, half width {t['half_width']}":
-                                      t["monotonicity_by_stage"] for t in shape_trials},
-            "monotonic_violations": [v for t in shape_trials for v in t["monotonic_violations"]],
+            "non_monotonic": any(t.get("non_monotonic", False) for t in shape_trials),
+            "monotonicity_checked": all(t.get("monotonicity_checked", False) for t in shape_trials),
+            "monotonicity_by_stage": {f"trial {t['trial_number']}": t.get("monotonicity_by_stage", {})
+                                      for t in shape_trials},
+            "monotonic_violations": [v for t in shape_trials for v in t.get("monotonic_violations", [])],
             "multi_start": self.multi_start,
-            "multi_start_used": any(t["multi_start_used"] for t in shape_trials),
+            "multi_start_used": any(t.get("multi_start_used", False) for t in shape_trials),
             "search_sampler": self.search_sampler,
             "tpe_trials": self.tpe_trials,
             "no_feasible_trial": not feasible,
+            "shape_space": self._shape_space_record(dims, fixed_values, categoricals, sampler),
+            "m_tests_read_on": self._tests_read(self.m_tests, tests_read, shape_trials),
             # Same as the rank case: the counterfactual has to apply the shape tie-break too (issue #46).
-            **self._gate_record(shape_trials, best, lambda t: (self._tie_kl(t["chosen"]), t["position"])),
+            **self._gate_record(shape_trials, best, lambda t: (self._tie_kl(t["chosen"]), t["trial_number"]),
+                                m_tests=tests_read),
             "binding": self._binding(best["chosen"]),
             # The same pairing as the rank case (issue #44); the shape search does not choose a rank, so
             # the rank here is the width of the basis it was given.
@@ -1323,11 +1409,39 @@ class StrengthSearch:
             # trace, and the shape is the choice the rule reached after the tie-break.
             "candidate_choice": {
                 "level": "kernel shape",
-                "chosen": {"position": best["position"], "half_width": best["half_width"]},
+                "chosen": {"point": best["point"], "acquisition": best.get("acquisition")},
                 "tie_break": "the KL, then the seeded order the run drew",
-                "candidates_read": [{"position": t["position"], "half_width": t["half_width"]}
-                                    for t in pool],
+                "candidates_read": [t["point"] for t in pool],
             },
+        }
+
+    def _shape_space_record(self, dims, fixed_values, categoricals, sampler) -> dict:
+        """The space the shape search ran on, with the side that put each value (issue #140)."""
+        return {
+            "dims_searched": list(dims),
+            "ranges": {d: [SHAPE_RANGES[d][0], SHAPE_RANGES[d][1]] for d in dims},
+            "fixed_by_the_caller": dict(fixed_values),
+            "categoricals": {k: list(v) for k, v in categoricals.items()},
+            "named_by": ("the values the run was given room to choose. A value the caller fixed is not in the "
+                         "space, and the trial record says which side put it"),
+            "chose_by": ("the density fitted on the feasible sample proposed the point" if sampler is not None
+                         else "the seeded order drew the point; no density was fitted on the sample"),
+        }
+
+    def _tests_read(self, named_m_tests: int, tests_read: int, shape_trials: list[dict]) -> dict:
+        """The count the corrected floor was read on (issue #140).
+
+        The caller named a count; the shape trials added comparisons of their own, so the floor the run decided on
+        is the corrected one for both. A run that searched nothing is read on the count the caller named.
+        """
+        return {
+            "m_tests_named_by_caller": named_m_tests,
+            "m_tests_read_on": tests_read,
+            "added_by_the_shape_trials": tests_read - named_m_tests,
+            "named_by": ("the comparisons the run made: the count the caller named, plus one per trial the shape "
+                         "search measured. A trial that generated nothing added no comparison, so a run whose "
+                         "trials read no direction is not corrected for trials it did not measure"),
+            "trials_measured": sum(1 for t in shape_trials if t.get("trials")),
         }
 
     def _grid_check(self, stage: int, alpha_max: float, best: float, grid_fn) -> float:

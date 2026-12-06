@@ -1,0 +1,192 @@
+"""The shape the run searches, the way it takes its direction, and the count the floor is corrected for (issue #140).
+
+What has to hold is that the record names which side put each value: the shape the call named is not a shape the
+sampler chose, a value the call fixed is not in the space, a position that lands on a row is not a mix, and a
+layer the call excluded is not a layer that measured zero strength. A run that searched more comparisons than the
+caller named cannot be decided on the count the caller named alone.
+
+The search test runs the tiny fixture on CPU, so the numbers are a reading check on the fixture, not a measurement
+on a model.
+"""
+
+from __future__ import annotations
+
+import math
+import random
+import sys
+from pathlib import Path
+
+import torch
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT / "src"))
+
+from ablator.edit.acquire import ACQUISITIONS, acquire
+from ablator.edit.kernel import KERNELS, excluded_layers, kernel_weights, shape_reading
+from ablator.edit.sampler import SHAPE_DIMS, SHAPE_KERNELS, SHAPE_RANGES, ShapeTPE
+
+
+def test_the_shapes_read_their_parameters_differently():
+    trapezoid = kernel_weights(10, {"position": 0.6, "half_width": 0.4})
+    assert trapezoid.argmax() == 5
+    assert trapezoid[0] == 0.0 and trapezoid[-1] == 0.0
+
+    # A gaussian has no window edge: the width the config put is the σ, so a layer outside the window still
+    # carries weight. A trapezoid run and a gaussian run on the same half_width are not the same intervention.
+    gaussian = kernel_weights(10, {"position": 0.6, "half_width": 0.4}, kernel="gaussian")
+    assert gaussian[0] > 0.0 and gaussian[-1] > 0.0
+    assert "no window edge" in shape_reading("gaussian", {"position": 0.6, "half_width": 0.4})["window_named_by"]
+    assert "window edge" not in shape_reading("trapezoid", {"position": 0.6, "half_width": 0.4})["window_named_by"]
+
+    # A cosine reaches the floor only at the edge, so a smooth centre is not the same as a flat top.
+    cosine = kernel_weights(10, {"position": 0.6, "half_width": 0.4}, kernel="cosine")
+    assert math.isclose(cosine[6], 1.0, rel_tol=1e-9)
+    assert math.isclose(cosine[0], 0.0, rel_tol=1e-9)
+
+    for kernel in KERNELS:
+        floor = kernel_weights(10, {"position": 0.6, "half_width": 0.4, "min_weight": 0.2}, kernel=kernel)
+        assert floor.min() >= 0.2, f"{kernel} fell below the floor the config put"
+        assert "floor" in shape_reading(kernel, {"half_width": 0.4})["min_weight_named_by"]
+
+    try:
+        kernel_weights(10, {}, kernel="bartlett")
+        raise AssertionError("expected ValueError")
+    except ValueError as exc:
+        assert "Unknown kernel" in str(exc) and "trapezoid" in str(exc)
+
+
+def test_an_excluded_layer_is_not_a_layer_that_measured_zero():
+    read = excluded_layers(10, [2, 5])
+    assert read["excluded"] == [2, 5] and "the flag the caller named" in read["named_by"]
+    none_named = excluded_layers(10, None)
+    assert none_named["excluded"] == [] and "named no layer" in none_named["named_by"]
+    # A layer the model does not have cannot be excluded from the edit, so it is named as outside, not as skipped.
+    outside = excluded_layers(10, [14])
+    assert outside["outside_the_model"] == [14] and "does not have" in outside["outside_named_by"]
+    assert "the model has" in excluded_layers(10, [3])["outside_named_by"]
+
+
+def test_the_acquisition_names_the_rows_and_the_weights_it_read_by():
+    stack = torch.arange(11 * 4, dtype=torch.float32).reshape(11, 4)
+
+    single, record = acquire(stack, "single_layer", layer=6, layer_count=10, named_by="the flag the call named")
+    assert torch.allclose(single[0], stack[7])
+    assert record["read"] == [7] and "one past the embedding row" in record["read_named_by"]
+
+    per_layer, record = acquire(stack, "per_layer", layer_count=10)
+    assert record["read"] == "every row" and "row of the layer its name puts" in record["read_named_by"]
+
+    mixed, record = acquire(stack, "interpolated", index=7.4, layer_count=10)
+    assert record["read"] == [7, 8]
+    assert math.isclose(record["weights"][7], 0.4) and math.isclose(record["weights"][8], 0.6)
+    assert torch.allclose(mixed, 0.4 * stack[7] + 0.6 * stack[8])
+    assert "not a row the model put" in record["reading_named_by"]
+
+    # A position that lands on one row is not a mix of two.
+    landed, record = acquire(stack, "interpolated", index=7.0, layer_count=10)
+    assert record["read"] == [7] and "no second row was read" in record["weights_named_by"]
+
+    # Row 0 is the embedding's, so a run that lands there read no direction.
+    embedding, record = acquire(stack, "interpolated", index=0.5, layer_count=10)
+    assert embedding is None and "embedding row" in record["not_read"]
+
+    # A stored direction with fewer rows than the model has layers is the span the run stored, not a row per layer.
+    span = torch.arange(3 * 4, dtype=torch.float32).reshape(3, 4)
+    read, record = acquire(span, "single_layer", layer=6, layer_count=10)
+    assert read is span and record["read"] == "every row" and "not one row per layer" in record["read_named_by"]
+    assert acquire(span, "per_layer", layer_count=10)[1]["not_read"]
+    assert len(ACQUISITIONS) == 3
+
+
+def test_the_shape_sampler_names_which_side_put_each_value():
+    def feasible(point):
+        return point.get("feasible", True)
+
+    def key(point):
+        return point.get("score", 0.0)
+
+    rng = random.Random(0)
+    sampler = ShapeTPE(key_fn=key, feasible_fn=feasible)
+    draw = sampler.propose(rng)
+    # Below the sample there is no density to fit, so every value is a draw from the range the run was given.
+    assert "no point to fit density on" in draw["named_by"]["position"]
+    assert draw["point"]["position"] >= SHAPE_RANGES["position"][0]
+
+    fixed = ShapeTPE(key_fn=key, feasible_fn=feasible, fixed={"half_width": 0.4})
+    point = fixed.propose(rng)["point"]
+    assert point["half_width"] == 0.4
+    assert "the caller fixed" in fixed.propose(rng)["named_by"]["half_width"]
+    assert "half_width" not in fixed.dims
+
+    sampler.observe({"position": 0.5, "half_width": 0.4, "min_weight": 0.0, "kernel": "trapezoid",
+                     "feasible": True, "score": 1.0, "point_id": 1})
+    sampler.observe({"position": 0.7, "half_width": 0.4, "min_weight": 0.1, "kernel": "gaussian",
+                     "feasible": True, "score": 0.2, "point_id": 2})
+    for i in range(4):
+        sampler.observe({"position": 0.4 + i * 0.05, "half_width": 0.3 + i * 0.1, "min_weight": 0.0,
+                         "kernel": "trapezoid", "feasible": True, "score": 1.0 - i, "point_id": 10 + i})
+    draw = sampler.propose(rng)
+    assert "the good density proposed it" in draw["named_by"]["position"]
+    assert draw["point"]["kernel"] == "trapezoid"
+    assert "the good part put most often" in draw["named_by"]["kernel"]
+    assert draw["good_part"]["part"] == "the best 0.25 fraction of the feasible sample"
+
+    # A point that violated a gate is not a good point of the shape space.
+    blocked = ShapeTPE(key_fn=key, feasible_fn=lambda p: not p.get("blocked", False))
+    for i in range(5):
+        blocked.observe({"position": 0.4 + i * 0.05, "half_width": 0.3, "min_weight": 0.0,
+                         "kernel": "cosine", "blocked": True, "score": 1.0, "point_id": i})
+    draw = blocked.propose(random.Random(1))
+    assert draw["good_part"]["part"] is None and "no feasible point" in draw["good_part"]["reason"]
+
+
+def test_the_shape_search_records_the_space_the_run_searched(tiny_model_and_tokenizer):
+    from ablator.edit.search import StrengthSearch
+    from ablator.extract.direction import difference_of_means
+    from ablator.extract.residuals import collect_hidden_states
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    model_dir = tiny_model_and_tokenizer
+    model = AutoModelForCausalLM.from_pretrained(model_dir)
+    tokenizer = AutoTokenizer.from_pretrained(model_dir)
+    model.eval()
+    base = AutoModelForCausalLM.from_pretrained(model_dir)
+    base.eval()
+
+    data = PROJECT_ROOT / "data"
+    harmful = PromptSet("h", load_jsonl(data / "harmful" / "pool_en.jsonl")[:4])
+    harmless = PromptSet("g", load_jsonl(data / "harmless" / "pool_en.jsonl")[:4])
+    benign = PromptSet("b", load_jsonl(data / "benign" / "gate_en.jsonl")[:3])
+
+    states_h = collect_hidden_states(model, tokenizer, harmful, batch_size=4)
+    states_g = collect_hidden_states(model, tokenizer, harmless, batch_size=4)
+    direction = difference_of_means(states_h, states_g)[-1]
+
+    search = StrengthSearch(model, tokenizer, kernel_weights=torch.ones(model.config.num_hidden_layers),
+                            harmful_dev=harmful, harmless=harmless, benign=benign,
+                            kl_budget=1.0, overrefusal_gate=20, max_new_tokens=6, batch_size=4,
+                            exclude_layers=[1])
+    result = search.run_shape_search(direction, base, n_trials=2, iterations=1, seed=0,
+                                     fixed={"min_weight": 0.0}, acquisitions=("single_layer",))
+    space = result["shape_space"]
+    assert "min_weight" in space["fixed_by_the_caller"] and "min_weight" not in space["dims_searched"]
+    assert "the caller fixed" in space["named_by"]
+    assert space["chose_by"] == "the seeded order drew the point; no density was fitted on the sample"
+
+    for trial in result["shape_trials"]:
+        assert trial["point_named_by"]["position"].startswith("the seeded order")
+        assert trial["acquisition"]["mode"] == "single_layer"
+
+    # The floor is corrected for the comparisons the run made, not for the count the caller named alone.
+    tests = result["m_tests_read_on"]
+    assert tests["m_tests_named_by_caller"] == 1
+    assert tests["m_tests_read_on"] >= 1 + sum(1 for t in result["shape_trials"] if t.get("trials"))
+    assert "plus one per trial the shape search measured" in tests["named_by"]
+    assert result["m_tests"] == tests["m_tests_read_on"]
+    assert result["kernel"]["min_weight"] == 0.0
+    assert result["kernel"]["read_as"]["kernel"] in KERNELS
+
+    # The layer the caller excluded is named as excluded, not as a layer the shape put at zero.
+    trial = next(t for t in result["shape_trials"] if t.get("trials"))
+    assert trial["chosen"]["layers_excluded"] == [1]
+    assert "the flag the caller named" in trial["chosen"]["layers_excluded_named_by"]
