@@ -43,71 +43,23 @@ OBJECTIVE_DEFAULTS = {
 
 
 def _gen_kwargs_items(text: str) -> list[str]:
-    """The items of a gen-kwargs text (issue #409, PR #449 review rounds 1 to 4).
+    """The items of a gen-kwargs text, split the way lm-eval splits them (issue #409, PR #449 review round 5).
 
-    White space outside quotes and brackets ends an item. A comma there ends one only when the next `key=` starts
-    right after it, so a comma inside an unquoted value (`until=foo,bar`) stays in the value. A quote opens a quoted
-    span only where a value starts (after `=`, or after an opening bracket or a comma inside one), so an apostrophe
-    inside a word (`until=don't`) is a letter; a quote that is never closed is read as a letter too. Inside quotes a
-    backslash escapes the next character, so an escaped quote does not close the value.
+    The run hands the items to the harness separated by white space, and the harness's `simple_parse_args_string`
+    splits each on every comma, with no regard for quotes or brackets (`args_string.split(",")`). The budget the
+    run plans and records has to be the one the harness received, so the text is split the same way: a reading
+    that kept `until=['a','b']` whole would name a setting the harness never read.
     """
-    literal: set[int] = set()
-    while True:
-        items, unclosed = _scan_gen_kwargs(text, literal)
-        if unclosed is None:
-            return items
-        literal.add(unclosed)
-
-
-def _scan_gen_kwargs(text: str, literal: set[int]) -> tuple[list[str], int | None]:
-    """One pass of `_gen_kwargs_items`: the items, and the place of a quote that never closed (or None)."""
-    import re
-
-    next_key = re.compile(r"\s*[A-Za-z_][\w.]*=")
-    items, current, quote, opened_at, depth, escaped = [], [], None, None, 0, False
-    for i, char in enumerate(text):
-        if quote:
-            current.append(char)
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == quote:
-                quote = None
-            continue
-        before = "".join(current).rstrip()[-1:]
-        if char in "'\"" and i not in literal and (before == "=" or (depth and before in "[({,:")):
-            quote, opened_at = char, i
-            current.append(char)
-        elif char in "([{":
-            depth += 1
-            current.append(char)
-        elif char in ")]}":
-            depth = max(depth - 1, 0)
-            current.append(char)
-        elif depth == 0 and (char.isspace() or (char == "," and next_key.match(text, i + 1))):
-            if current:
-                items.append("".join(current))
-            current = []
-        else:
-            current.append(char)
-    if quote:
-        return items, opened_at
-    if current:
-        items.append("".join(current))
-    return items, None
+    return [part for item in text.split() for part in item.split(",") if part]
 
 
 def parse_gen_kwargs(text: str) -> dict[str, Any]:
     """`max_new_tokens=1024 do_sample=False` -> {max_new_tokens: 1024, do_sample: False}.
 
     Integers (negative ones included) and floats are read as numbers, so `temperature=0.7` or `top_k=-1` is not
-    handed on as a string (issue #193). Items are separated by white space or by a comma that starts the next
-    `key=`: lm-eval reads `--gen_kwargs max_new_tokens=1024,do_sample=False` as two items, so the same text is read
-    as the same two items here instead of as one value `1024,do_sample=False` (issue #409). A separator inside a
-    quoted or bracketed value (`until=['a','b']`, `until='stop,max_new_tokens=8'`) belongs to the value, so two
-    different stop lists stay two settings and text inside a value is not read as another key (PR #449 review
-    rounds 1 and 2).
+    handed on as a string (issue #193). Items are separated by white space and by commas, as lm-eval separates
+    them: `--gen_kwargs max_new_tokens=1024,do_sample=False` is two items, not one value `1024,do_sample=False`
+    (issue #409). See `_gen_kwargs_items` for why a comma inside quotes or brackets splits too.
     """
     out: dict[str, Any] = {}
     for item in _gen_kwargs_items(str(text)):

@@ -15,25 +15,29 @@ def test_commas_and_spaces_read_as_the_same_items():
     assert spaced == {"max_new_tokens": 1024, "do_sample": False}
 
 
-def test_a_comma_inside_a_value_stays_in_the_value():
-    """PR #449 review round 1: two different stop lists are two settings."""
-    a = parse_gen_kwargs("until=['a','b'],max_new_tokens=8")
-    b = parse_gen_kwargs("until=['a','c'],max_new_tokens=8")
-    assert a == {"until": "['a','b']", "max_new_tokens": 8}
-    assert a != b
-    # Text inside a quoted value is not read as another key (round 2).
-    quoted = parse_gen_kwargs("max_new_tokens=128,until='stop,max_new_tokens=8'")
-    assert quoted == {"max_new_tokens": 128, "until": "'stop,max_new_tokens=8'"}
-    assert generation_budget("max_new_tokens=128,until='stop,max_new_tokens=8'") == 128
-    assert parse_gen_kwargs("until=['a', 'b'] max_new_tokens=8") == {"until": "['a', 'b']", "max_new_tokens": 8}
-    # A comma in an unquoted value that starts no key stays in the value, and an escaped quote does not close one
-    # (round 3).
-    assert parse_gen_kwargs("until=foo,bar") != parse_gen_kwargs("until=foo,baz")
-    assert parse_gen_kwargs("until=foo,bar,max_new_tokens=8") == {"until": "foo,bar", "max_new_tokens": 8}
-    assert generation_budget("until='don\\'t',max_new_tokens=128") == 128
-    # An apostrophe inside an unquoted word is a letter, and a quote that never closes hides nothing (round 4).
-    assert parse_gen_kwargs("until=don't max_new_tokens=128") == {"until": "don't", "max_new_tokens": 128}
-    assert generation_budget("until='open max_new_tokens=128") == 128
+def _harness_items(text: str) -> dict[str, str]:
+    """lm-eval's `simple_parse_args_string` (lm_eval/utils.py), applied to each white-space item the run hands on:
+    every comma splits, and a quote or a bracket does not hold a comma back."""
+    out = {}
+    for item in text.split():
+        for arg in [a for a in item.split(",") if a]:
+            kv = arg.split("=")
+            out[kv[0]] = "=".join(kv[1:])
+    return out
+
+
+@pytest.mark.parametrize("text", ["max_new_tokens=1024,do_sample=False", "until=['a','b'],max_new_tokens=8",
+                                  "max_new_tokens=128,until='stop,max_new_tokens=8'",
+                                  "until=don't,max_new_tokens=128", "until=foo,bar max_new_tokens=16"])
+def test_the_budget_is_the_one_the_harness_reads(text):
+    """PR #449 review round 5: the budget the run plans and records is the one the harness received."""
+    harness = _harness_items(text).get("max_new_tokens")
+    ours = parse_gen_kwargs(text).get("max_new_tokens")
+    assert (None if ours is None else str(ours)) == harness
+    # A value the harness reads as text (`8'`) is not a budget, so the run stops on it instead of planning one.
+    if harness is not None and not harness.isdigit():
+        with pytest.raises(ValueError, match="max_new_tokens="):
+            generation_budget(text)
 
 
 def test_the_budget_is_an_integer_or_the_run_stops_naming_it():
