@@ -506,8 +506,11 @@ if [ "$DRY_RUN" != 1 ] && [ -n "$MODEL" ]; then
 fi
 
 echo "== summary =="
+# A phase that failed stops the loop, so the phases after it put no result. Under `set -u` an unset element stops
+# bash, so those phases are named as not run instead of ending the summary on the line after the failure
+# (issue #406).
 for i in "${!SELECTED[@]}"; do
-  echo "  ${SELECTED[$i]}: ${RESULTS[$i]} (${DURATIONS[$i]})"
+  echo "  ${SELECTED[$i]}: ${RESULTS[$i]:-not run, an earlier phase failed} (${DURATIONS[$i]:-0s})"
 done
 echo "  run dir: ${RUN_DIR}"
 echo "  report out: ${OUT}"

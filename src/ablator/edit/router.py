@@ -460,7 +460,8 @@ def targets_selected(log_table: dict, layer: int, targets: list[int] | None) -> 
     return sorted(e for e in targets if e in seen)
 
 
-def layers_the_edit_did_not_reach(arm_layers: dict, hook_not_read: list[dict], counted_layers=()) -> dict:
+def layers_the_edit_did_not_reach(arm_layers: dict, hook_not_read: list[dict], counted_layers=(),
+                                  reached_elsewhere=()) -> dict:
     """The layers none of whose routers the edit reached, each with the reason and whether an earlier layer was
     edited (issue #405, PR #444 review rounds 1 and 3).
 
@@ -477,11 +478,17 @@ def layers_the_edit_did_not_reach(arm_layers: dict, hook_not_read: list[dict], c
     for module_key, arm in arm_layers.items():
         if arm.get("layer") is not None:
             modules_by_layer.setdefault(arm.get("layer"), []).append(module_key)
+    # A layer another arm wrote on (the transplant, issue #136) carries that edit, so it is reached too.
+    elsewhere = {str(layer) for layer in reached_elsewhere}
     reached = [layer for layer, keys in modules_by_layer.items() if any(k not in unread for k in keys)]
+    reached += [int(layer) for layer in elsewhere if str(layer).lstrip("-").isdigit()]
     out = {layer: {"reason": unread[keys[0]].get("named_as") or "the hook did not read it",
                    "edited_upstream": any(r < layer for r in reached)}
-           for layer, keys in modules_by_layer.items() if all(k in unread for k in keys)}
+           for layer, keys in modules_by_layer.items()
+           if all(k in unread for k in keys) and str(layer) not in elsewhere}
     for layer in counted_layers:
+        if str(layer) in elsewhere:
+            continue
         if layer not in modules_by_layer and str(layer) not in {str(k) for k in modules_by_layer}:
             out[layer] = {"reason": "the arm wrote no router on this layer",
                           "edited_upstream": any(int(r) < int(layer) for r in reached)}

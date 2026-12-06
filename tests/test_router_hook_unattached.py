@@ -121,3 +121,14 @@ def test_the_weight_path_names_no_layer_unreached(tmp_path, monkeypatch):
     record = json.loads((out / "routing.json").read_text(encoding="utf-8"))
     side = record["named_by_the_run"]["side_effect"] if "named_by_the_run" in record else record["side_effect"]
     assert side["shift"]["layers_edit_not_applied"] == []
+
+
+def test_a_layer_another_arm_wrote_on_is_not_named_unreached():
+    """Issue #136 merged beside #405: a layer the transplant wrote on carries that edit."""
+    arm_layers = {"layers.0.mlp.gate": {"layer": 0}, "layers.1.mlp.gate": {"layer": 1}}
+    unread = [{"module": "layers.0.mlp.gate", "layer": 0, "named_as": "x"},
+              {"module": "layers.1.mlp.gate", "layer": 1, "named_as": "x"}]
+    out = R.layers_the_edit_did_not_reach(arm_layers, unread, counted_layers=[0, 1, 2], reached_elsewhere=[0])
+    assert 0 not in out
+    assert out[1] == {"reason": "x", "edited_upstream": True}
+    assert out[2]["edited_upstream"] is True

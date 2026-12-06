@@ -55,7 +55,7 @@ from ablator.extract.controls import (EQUIVALENCE_MARGIN_PP, _pair, norm_matched
 # The side records, the shape rules and the generation path are the engine's (issue #206): the script measures
 # through them so a sufficiency run and a control run leave the same shape, and the sign is the engine's
 # operation, not a flip at the call site.
-from ablator.evaluate.paired import ensure_pad_token  # noqa: E402
+from ablator.evaluate.paired import ensure_pad_token
 from ablator.sufficiency import (VECTORS, file_sha256, gains_for, hooked_generate, measure_controls,
                                  plain_generate, prompt_sample_sha256, side_record, stored_record, stored_vector,
                                  edit_rank, refusal_part, unnamed_shape, layer_mismatch, row_count,

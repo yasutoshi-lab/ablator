@@ -98,16 +98,29 @@ def resolve_rule(named: dict[str, Any] | None, measures: list[dict[str, Any]], *
     A rule the config named is applied as the config put it, including `none`: a rule set to `none` chooses
     nothing, and the record says so instead of falling back to the default rule.
 
-    A config that named measures but named no rule chooses on the first measure it put, in the order the config
-    wrote them. That is not the default rule, so the record says which measure the choice was read on because the
-    config named it, and which the run read as the default.
+    A config that named measures but named no rule chooses on the first measure it put whose direction is not
+    `none`, in the order the config wrote them: a `none` measure is recorded but does not enter the choice. That is
+    not the default rule, so the record says which measure the choice was read on because the config named it, and
+    which the run read as the default. Only when every measure is `none` does the rule choose nothing, and the
+    record names the measures it passed over (issue #404).
     """
     if not named:
         if measures and not measures_read_as_the_default:
             # The config named the measure, so the choice is read on it; the tie the search already had stays
             # behind it. The record names the measure as the config's, not as the default.
-            return dict(measures[0], then=[DEFAULT_TIE], named_by_the_config=False,
-                        read_as_the_default=False, read_as_the_first_measure_named=True)
+            passed_over = [m["name"] for m in measures if m.get("direction") == "none"]
+            chosen = next((m for m in measures if m.get("direction") != "none"), None)
+            if chosen is None:
+                return dict(measures[0], then=[], named_by_the_config=False, read_as_the_default=False,
+                            read_as_the_first_measure_named=False, read_as_the_first_measure_not_none=False,
+                            measures_passed_over_as_none=passed_over,
+                            read_as="every measure the config named is `none`, so the rule chooses nothing")
+            # A measure the config set to `none` does not enter the choice, so the KL tie is left off when the
+            # config disabled KL (PR #443 review round 1).
+            then = [] if DEFAULT_TIE["name"] in passed_over else [DEFAULT_TIE]
+            return dict(chosen, then=then, named_by_the_config=False, read_as_the_default=False,
+                        read_as_the_first_measure_named=chosen is measures[0],
+                        read_as_the_first_measure_not_none=True, measures_passed_over_as_none=passed_over)
         rule = DEFAULT_RULE_WITH_ENERGY_BUDGET if energy_budget is not None else DEFAULT_RULE
         return dict(rule, named_by_the_config=False, read_as_the_default=True)
     name = str(named.get("name") or "")
