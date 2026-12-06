@@ -830,20 +830,31 @@ def _collect_at(model, tokenizer, prompts: list[str], position: str, batch_size:
     return read[position]["states"], read
 
 
-def _pin_to_extract_base(args, manifest, run_dir, event: str):
+def _pin_to_extract_base(args, manifest, run_dir, event: str, direction_path: Path | None = None):
     """The base a call that applies the run's stored direction reads, pinned to the commit the direction was
     estimated on (issue #413, PR #454 review round 5). A call that names no revision reads that commit; a call that
     names another base is refused before the load, and the refusal is recorded under its own event, so it is not
     read as a run of `event`. Returns the base record and the revision to load by, or None when refused."""
-    extract_base = manifest.get("extract_base") or {}
+    # The record describes the direction the run stored. A direction file named from elsewhere was not estimated on
+    # it, so the call is read against the provenance alone (PR #454 review round 6).
+    own = run_dir / "direction" / "direction.safetensors"
+    describes = direction_path is None or Path(direction_path).resolve() == own.resolve()
+    extract_base = (manifest.get("extract_base") or {}) if describes else {}
     base_record, load_revision = pinned_commit(extract_base, manifest.get("provenance", {}), args.model,
                                                args.revision)
     extract_commit, commit = extract_base.get("resolved_revision"), base_record.get("resolved_revision")
-    if extract_commit and commit and not _same_extract_base(extract_base.get("model"), extract_commit,
-                                                            args.model, commit):
+    reason = None
+    if extract_commit and not commit:
+        # A name no lookup could resolve may load cached weights at another commit, so the direction would be
+        # applied to weights nothing verified (PR #454 review round 6).
+        reason = (f"the direction was estimated on {extract_base.get('model')} at {extract_commit}, but the base "
+                  f"this call names ({args.model} at {args.revision}) resolved to no commit, so it cannot be shown "
+                  f"to be that base; name --revision {extract_commit}")
+    elif extract_commit and not _same_extract_base(extract_base.get("model"), extract_commit, args.model, commit):
         reason = (f"the direction was estimated on {extract_base.get('model')} at {extract_commit}, but this call "
                   f"would read {args.model} at {commit}; run extract again on this base, or name "
                   f"--revision {extract_commit}")
+    if reason:
         print(f"{event}: {reason} (issue #413)", file=sys.stderr)
         manifest_mod.append_event(run_dir, manifest, "base_check", status="refused", refuses=event, error=reason,
                                   base=base_record, extract_base=extract_base)
@@ -2487,7 +2498,7 @@ def cmd_sufficiency(args: argparse.Namespace) -> int:
         return 1
     direction = load_file(direction_path)["direction"]
 
-    pinned = _pin_to_extract_base(args, manifest, run_dir, "sufficiency")
+    pinned = _pin_to_extract_base(args, manifest, run_dir, "sufficiency", direction_path)
     if pinned is None:
         return 1
     base_record, load_revision = pinned
@@ -2623,7 +2634,7 @@ def cmd_diagnostics(args: argparse.Namespace) -> int:
         return 1
     direction = load_file(direction_path)["direction"]
 
-    pinned = _pin_to_extract_base(args, manifest, run_dir, "diagnostics")
+    pinned = _pin_to_extract_base(args, manifest, run_dir, "diagnostics", direction_path)
     if pinned is None:
         return 1
     base_record, load_revision = pinned

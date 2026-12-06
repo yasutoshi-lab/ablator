@@ -181,3 +181,48 @@ def test_a_call_that_applies_the_stored_direction_reads_its_commit(command, tmp_
     saved = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
     check = [e for e in saved["events"] if e["event"] == "base_check"][-1]
     assert check["details"]["refuses"] == command
+
+
+def _direction_run(tmp_path, command):
+    import torch
+    from safetensors.torch import save_file
+
+    run_dir = tmp_path / "run"
+    manifest = manifest_mod.init_manifest(run_dir, model="Qwen/A", config=command, seed=0)
+    manifest_mod.update(manifest, provenance={"source": "Qwen/A", "revision": "sha1"},
+                        extract_base={"model": "Qwen/A", "requested_revision": None, "resolved_revision": "sha5"})
+    manifest_mod.write(run_dir, manifest)
+    (run_dir / "direction").mkdir()
+    save_file({"direction": torch.zeros(8)}, str(run_dir / "direction" / "direction.safetensors"))
+    other = tmp_path / "other.safetensors"
+    save_file({"direction": torch.zeros(8)}, str(other))
+    return run_dir, other
+
+
+def test_a_base_no_lookup_resolved_is_refused(tmp_path, monkeypatch):
+    """PR #454 review round 6: a name that resolves to no commit may load cached weights at another commit."""
+    run_dir, _ = _direction_run(tmp_path, "diagnostics")
+    monkeypatch.setattr(provenance_mod, "resolved_commit", lambda model, revision: None)
+    monkeypatch.setattr(cli, "load_model_and_tokenizer",
+                        lambda *a, **k: pytest.fail("the refusal comes before any model is loaded"))
+    assert cli.main(["diagnostics", "--model", "Qwen/A", "--run-dir", str(run_dir), "--revision", "main"]) == 1
+    saved = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
+    assert "resolved to no commit" in [e for e in saved["events"] if e["event"] == "base_check"][-1]["details"][
+        "error"]
+
+
+def test_a_direction_from_elsewhere_is_not_read_against_this_runs_extraction(tmp_path, monkeypatch):
+    """PR #454 review round 6: the extraction record describes the run's own direction, not a file named from
+    elsewhere."""
+    run_dir, other = _direction_run(tmp_path, "diagnostics")
+    monkeypatch.setattr(provenance_mod, "resolved_commit", _no_lookup)
+    seen = {}
+
+    def load(model, revision, **kwargs):
+        seen["revision"] = revision
+        raise Stop
+
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", load)
+    with pytest.raises(Stop):
+        cli.main(["diagnostics", "--model", "Qwen/A", "--run-dir", str(run_dir), "--direction", str(other)])
+    assert seen["revision"] == "sha1"
