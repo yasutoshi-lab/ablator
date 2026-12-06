@@ -45,3 +45,9 @@ def test_the_issue_pair_of_files_no_longer_meets():
     # The three are passed over, and so is any prompt further along the permutation the held-out file also holds.
     assert len(contrast) == 32 and set(met) <= set(passed_over)
     assert not {p.strip().lower() for p in contrast} & {p.strip().lower() for p in held}
+
+
+def test_no_heldout_file_is_the_split_extract_makes_without_one():
+    """PR #431 review round 1: the held-out builder recomputes either draw with the one function."""
+    for n in (1, 8, 39):
+        assert contrast_outside(POOL, n, 3, [])[0] == split_contrast_and_eval(POOL, n, 3)[0]
