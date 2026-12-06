@@ -763,7 +763,7 @@ def claim_types(manifest: dict, arm: str | None = None, evals: dict | None = Non
         return kinds
     details = failed.get("details") or {}
     return {**kinds, "sufficiency": {**kinds["sufficiency"], "failed_call": {
-        "time": failed.get("time"), "status": failed.get("status"),
+        "time": failed.get("time"), "status": failed.get("status"), "arm": details.get("arm"),
         "reason": details.get("reason") or details.get("error")}}}
 
 
@@ -1479,7 +1479,10 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
         failed = entry.get("failed_call")
         if failed:
             # The call the card did not read, named next to the side it was for (issue #388).
-            lines.append(f"  - a later {side} call at {failed['time']} ended with status `{failed['status']}` "
+            # The call names its own arm, so a failure of another arm is not read as a later try at this one
+            # (PR #427 review round 2).
+            lines.append(f"  - the last {side} call for arm `{failed.get('arm') or 'unnamed arm'}` at {failed['time']} "
+                         f"ended with status `{failed['status']}` "
                          f"({failed['reason'] or 'no reason recorded'}); the card does not read it as a "
                          f"measurement")
 

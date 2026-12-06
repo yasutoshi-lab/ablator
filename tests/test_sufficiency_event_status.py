@@ -14,7 +14,7 @@ def test_a_failed_call_does_not_hide_the_measurement_before_it():
     after = claim_types({"events": [OK, ERR]}, "a")["sufficiency"]
     assert alone["status"] == after["status"] == "measured"
     assert after["measurement"] == alone["measurement"]
-    assert after["failed_call"] == {"time": "t2", "status": "error", "reason": "no direction file"}
+    assert after["failed_call"] == {"time": "t2", "status": "error", "arm": "a", "reason": "no direction file"}
     assert "failed_call" not in alone
 
 
@@ -41,3 +41,11 @@ def test_a_failure_with_no_measurement_is_named_on_every_path():
         entry = claim_types({"events": [ERR]}, arm)["sufficiency"]
         assert entry["status"] == "unmeasured"
         assert entry["failed_call"]["reason"] == "no direction file"
+
+
+def test_a_failure_on_the_default_path_names_its_own_arm(tmp_path):
+    """PR #427 review round 2: arm B's failure under arm A's measurement is named as B's."""
+    other = {**ERR, "details": {"arm": "b", "reason": "no layer count"}}
+    entry = claim_types({"events": [OK, other]})["sufficiency"]
+    assert entry["arm"] == "a"
+    assert entry["failed_call"]["arm"] == "b"
