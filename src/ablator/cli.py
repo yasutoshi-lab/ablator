@@ -1119,7 +1119,11 @@ def cmd_extract(args: argparse.Namespace) -> int:
         "basis_source": basis_source,
         "layer_selection": selection_scores,
         "layer_selection_decision": selection_summary,
-        "per_layer_norms": directions.norm(dim=-1).tolist(),
+        # The size of the mean difference before it was normalized, per layer: the separation each layer reads.
+        # `directions` is normalized per layer, so its norm was 1.0 on every layer (issue #401).
+        "per_layer_norms": (harmful_states.float().mean(dim=1) - harmless_states.float().mean(dim=1))
+                           .norm(dim=-1).tolist(),
+        "per_layer_norms_read_as": "the norm of mean(harmful) - mean(harmless) per layer, before normalization",
         # The adjacent mean is read on the rows the method answered, not on the whole stack the selection indexes:
         # row 0 is the embedding row and comes from the baseline reading, and a run that read one row has no
         # adjacent mean to name (issue #143, PR #170 review rounds 2 and 6).
