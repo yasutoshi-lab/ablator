@@ -409,7 +409,11 @@ class ResidualStreamHook:
     """
 
     def __init__(self, model, layer_indices: list[int], direction: torch.Tensor, alphas: dict[int, float],
-                 floor: float | None = None, operation: str = "removal", normalize: bool = True):
+                 floor: float | None = None, operation: str = "removal", normalize: bool = True,
+                 # The module set the run named (issue #144). A residual reading is read on the residual the layer
+                 # returned, so naming the input side names the projections the module reads; it does not move the
+                 # point the hook projects at, and the record says which side the hook ran on.
+                 targets: str = "out", input_alphas: dict[int, float] | None = None):
         if operation not in OPERATIONS:
             raise ValueError(f"the hook names {operation!r} as an operation, which is neither of the two the "
                              f"engine names ({', '.join(OPERATIONS)}), so the run cannot say which side of the "
