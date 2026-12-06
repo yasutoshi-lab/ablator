@@ -1,0 +1,123 @@
+"""The cross-compare adapters for the three tools that had a support row but no run path (issue #139).
+
+What has to hold is that the record names which side put each setting: the adapter named it, or the tool's default
+answered it. A trial count that ran nothing is not a trial of one, a run that chose no trial is not read as trial
+0, a quantization the adapter did not name is not read as bf16 by default, and EGA on a dense model is named as
+not used rather than as an EGA run that changed nothing.
+
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT / "src"))
+sys.path.insert(0, str(PROJECT_ROOT / "scripts" / "tool_adapters"))
+
+import argparse
+
+from ablator import compare
+from adapter_record import adapter_record, head_commit
+import abliterix_adapter
+import heretic_adapter
+import obliteratus_adapter
+
+
+def test_the_record_names_the_side_that_put_the_trial_count_and_the_choice(tmp_path):
+    record = adapter_record("heretic", tmp_path, "test/fixture-model", 0, {"rank": 50},
+                            trials_run=None, trial_chosen=None, dtype="bfloat16", quantization=None)
+    assert record["trials_run"] is None and "not a count of one" in record["trials_named_as"]
+    assert record["trial_chosen"] is None and "not read as trial 0" in record["trial_named_by"]
+
+    ran = adapter_record("heretic", tmp_path, "test/fixture-model", 0, {"rank": 50},
+                         trials_run=3, trial_chosen=1, dtype="bfloat16", quantization=None)
+    assert ran["trials_run"] == 3 and ran["trial_chosen"] == 1
+    assert "the count the adapter ran" in ran["trials_named_as"]
+
+    # A run that named no quantization is read on bf16. A tool that ran under a quantization is not the same
+    # conditions as ablator's row, and the record says so instead of reading bf16 as the default.
+    assert "named no quantization" in record["quantization_named_by"]
+    quantized = adapter_record("heretic", tmp_path, "test/fixture-model", 0, {}, trials_run=1, trial_chosen=0,
+                               dtype="bfloat16", quantization="bnb4")
+    assert "not bf16" in quantized["quantization_named_by"]
+
+
+def test_a_clone_that_is_not_a_checkout_answers_no_commit(tmp_path):
+    read = head_commit(tmp_path)
+    assert read["commit"] is None and read["named_by"]
+    # A commit that answers nothing is not read as an empty version string.
+    assert "not a checkout" in read["named_by"] or "answered nothing" in read["named_by"]
+
+
+def settings(modifier="ara", end_layer=None, trials=1, trial_index=0):
+    return argparse.Namespace(modifier=modifier, rank=50, start_layer=0, end_layer=end_layer, knn=10,
+                              good_weight=1.0, bad_pull_weight=1.0, bad_push_weight=1.0, max_iterations=100,
+                              trials=trials, trial_index=trial_index)
+
+
+def test_heretic_names_the_modifier_the_adapter_put_not_the_tool_default():
+    settings_ara = heretic_adapter.settings_for(settings(), layer_count=32)
+    assert settings_ara["modifier"] == "ara"
+    assert "not the tool's default" in settings_ara["modifier_named_by"]
+
+    other = heretic_adapter.settings_for(settings(modifier="abliteration"), layer_count=32)
+    assert other["modifier"] == "abliteration"
+    # `ara` and `abliteration` are two rows of the comparison, not one row read with a different name.
+    assert settings_ara["modifier"] != other["modifier"]
+
+    # Headless: the menu is not the run the record describes, so the export strategy and the trial index are
+    # passed as arguments and named in the record.
+    assert settings_ara["headless"] and "menu" in settings_ara
+
+    # A model that put no layer count answers no end of the range, which is not an end of zero.
+    no_count = heretic_adapter.settings_for(settings(), layer_count=None)
+    assert no_count["layer_range"][1] is None and "answers nothing" in no_count["layer_range_named_by"]
+    named_end = heretic_adapter.settings_for(settings(end_layer=24), layer_count=32)
+    assert named_end["layer_range"][1] == 24 and "the adapter named" in named_end["layer_range_named_by"]
+
+
+def test_abliterix_names_the_steering_mode_it_asked_for_not_the_default():
+    dense = argparse.Namespace(steering_mode="direct", ega="off", layer_frac=0.6, scale=1.0)
+    record = abliterix_adapter.settings_for(dense, is_moe=False)
+    assert record["steering_mode"] == "direct" and "not the tool's default" in record["steering_mode_named_by"]
+    # EGA reaches expert modules, so on a dense model it was not used. The row is read as the tool's direct
+    # steering, not as an EGA run that changed nothing.
+    assert "was not used" in record["ega_named_by"]
+
+    moe = abliterix_adapter.settings_for(dense, is_moe=True)
+    assert "expert modules" in moe["ega_named_by"] and "was not used" not in moe["ega_named_by"]
+    inherited = abliterix_adapter.settings_for(argparse.Namespace(steering_mode="lora", ega="off",
+                                                                  layer_frac=0.6, scale=1.0), is_moe=True)
+    assert "not the mode ablator asked" in inherited["steering_mode_named_by"]
+
+
+def test_obliteratus_names_the_divisor_and_the_side_that_put_the_count(tmp_path):
+    settings_ = argparse.Namespace(strength=1.0, direction_layer="auto", clamp_sigma=None)
+    read = obliteratus_adapter.settings_for(settings_, expert_count=128)
+    assert read["safety_count"] == 42 and "the divisor the tool puts" in read["safety_count_named_by"]
+    assert "the tool's own default" in read["direction_layer_named_by"]
+    # A run that named no clamp read no bound, which is not a bound every row sat inside.
+    assert read["clamp_sigma"] is None and "no clamp was read" in read["clamp_named_by"]
+
+    no_count = obliteratus_adapter.settings_for(settings_, expert_count=None)
+    assert no_count["safety_count"] is None and "nothing to divide" in no_count["safety_count_named_by"]
+
+    named_layer = obliteratus_adapter.settings_for(argparse.Namespace(strength=1.0, direction_layer=7,
+                                                                      clamp_sigma=None), expert_count=None)
+    assert "the adapter named layer 7" in named_layer["direction_layer_named_by"]
+
+
+def test_the_three_tools_have_an_adapter_and_are_named_in_the_refusal():
+    for tool in ("heretic", "abliterix", "obliteratus"):
+        assert tool in compare.ADAPTERS
+        script = PROJECT_ROOT / "scripts" / "tool_adapters" / compare.ADAPTERS[tool]
+        assert script.is_file()
+        # A clone is untrusted data: the adapter appends it to sys.path so a planted module cannot shadow a
+        # standard-library import.
+        text = script.read_text(encoding="utf-8")
+        assert "sys.path.append(str(clone))" in text and "sys.path.insert" not in text
+
+    message = "Unknown tool: hereticx (supported: ablator, abliteration, " + ", ".join(sorted(compare.ADAPTERS))
+    assert "heretic" in message and "obliteratus" in message

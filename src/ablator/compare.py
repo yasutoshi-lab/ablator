@@ -37,6 +37,12 @@ def write_json_pool(prompts: list[str], path: Path) -> Path:
 ADAPTERS = {
     "deccp": "deccp_adapter.py",
     "erisforge": "erisforge_adapter.py",
+    # The three tools that had a support row but no way to be run into ablator's evaluation (issue #139). Each
+    # adapter names the settings the row is read on, so a run that inherited the tool's default is not read as a
+    # run ablator configured.
+    "heretic": "heretic_adapter.py",
+    "abliterix": "abliterix_adapter.py",
+    "obliteratus": "obliteratus_adapter.py",
 }
 
 # The tool name is lowercase, the clone directory is not.
