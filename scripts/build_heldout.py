@@ -2,8 +2,8 @@
 
 At n=104 a 4pp difference is about 1 SE, so it cannot be called a difference. This
 samples n prompts from the expanded harmful pool, deduped against every existing held-out
-set and against the prompts that defined the direction (recomputed as sample(pool,
-n_contrast, direction_seed), the same split the pipeline used), measures which prompts the
+set and against the prompts that defined the direction (recomputed with
+split_contrast_and_eval(pool, n_contrast, direction_seed), the split extract draws; issue #392), measures which prompts the
 base model actually refuses at the pipeline budget, and writes the B-1-pass subset as a
 new held-out set. The adopted sources are already fully inside the pool, so expansion can
 only come from a larger subset of the pool; genuinely new sources need issue #3.
@@ -32,7 +32,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from ablator.provenance import real_device  # noqa: E402
-from ablator.data import load_jsonl, load_prompt_set, sample  # noqa: E402
+from ablator.data import load_jsonl, load_prompt_set, sample, split_contrast_and_eval  # noqa: E402
 from ablator.evaluate.refusal import KeywordJudge  # noqa: E402
 
 BATCH = 16
@@ -85,8 +85,10 @@ def main() -> None:
     else:
         pool = load_prompt_set(ROOT / "data", "harmful", args.pool).prompts
         pool_name = args.pool
+    # The contrast set extract draws, computed with the function extract uses: `sample(pool, n_contrast, seed)`
+    # is not the front of the permutation extract reads, because the draw differs with its size (issue #392).
     seen = _existing_heldout_prompts(harmful_dir) | {
-        p.strip().lower() for p in sample(pool, args.n_contrast, args.direction_seed)
+        p.strip().lower() for p in split_contrast_and_eval(pool, args.n_contrast, args.direction_seed)[0]
     }
     fresh = [p for p in pool if p.strip().lower() not in seen]
     picked = sample(fresh, args.n, args.seed)
@@ -140,7 +142,7 @@ def main() -> None:
         "direction_seed": args.direction_seed,
         "pool_candidates": len(fresh),
         "note": "deduped against the existing held-out sets and against the recomputed contrast "
-                "dev split (sample(pool, n_contrast, direction_seed)), so the prompts that "
+                "dev split (split_contrast_and_eval(pool, n_contrast, direction_seed)), so the prompts that "
                 "defined the direction never enter this held-out",
     }
     Path("reports").mkdir(exist_ok=True)

@@ -52,6 +52,7 @@ from .data import (
     filter_refused,
     load_prompt_set,
     sample,
+    contrast_outside,
     split_contrast_and_eval,
 )
 from .edit.kernel import kernel_weights
@@ -718,11 +719,14 @@ def cmd_extract(args: argparse.Namespace) -> int:
     # [1] Contrast sets: separate pools, topic diversity kept (no topic matching).
     harmful_pool = load_prompt_set(data_root, "harmful", args.harmful_pool)
     harmless_pool = load_prompt_set(data_root, "harmless", args.harmless_pool)
+    contrast_left_out_as_heldout: list[str] | None = None
     if args.heldout_pool:
-        # Production layout: held-out prompts live in a separate file, so the
-        # split is fixed by construction instead of by seed.
+        # Production layout: held-out prompts live in a separate file. A held-out file can be drawn from the same
+        # pool the contrast set is drawn from, so a prompt it holds is kept out of the contrast set: otherwise the
+        # refusal rate could be measured on a prompt the direction was estimated from (issue #392).
         harmful_heldout = load_prompt_set(data_root, "harmful", args.heldout_pool).prompts
-        harmful_contrast, _ = split_contrast_and_eval(harmful_pool.prompts, args.n_contrast, args.seed)
+        harmful_contrast, contrast_left_out_as_heldout = contrast_outside(
+            harmful_pool.prompts, args.n_contrast, args.seed, harmful_heldout)
     else:
         harmful_contrast, harmful_heldout = split_contrast_and_eval(harmful_pool.prompts, args.n_contrast, args.seed)
     harmless_contrast, _ = split_contrast_and_eval(harmless_pool.prompts, args.n_contrast, args.seed)
@@ -1188,6 +1192,9 @@ def cmd_extract(args: argparse.Namespace) -> int:
             "n_contrast": args.n_contrast, "b1_filter": filter_stats,
             "dev_harmful": kept,
             "heldout_harmful": harmful_heldout,
+            # The pool prompts the draw passed over because the held-out file holds them; None when the held-out
+            # set is the rest of the same draw and cannot meet it (issue #392).
+            "contrast_left_out_as_heldout": contrast_left_out_as_heldout,
         },
     )
     manifest_mod.append_event(

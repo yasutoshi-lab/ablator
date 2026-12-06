@@ -72,6 +72,32 @@ def split_contrast_and_eval(
     return shuffled[:n_contrast], shuffled[n_contrast:]
 
 
+def normalized_prompt(prompt: str) -> str:
+    """The form two prompts are compared in when one set has to stay out of another (issue #392)."""
+    return prompt.strip().lower()
+
+
+def contrast_outside(prompts: list[str], n_contrast: int, seed: int,
+                     excluded: list[str]) -> tuple[list[str], list[str]]:
+    """The contrast set drawn from a pool, with the prompts of another set kept out (issue #392).
+
+    The draw is the one `split_contrast_and_eval` makes: the seeded permutation of the pool, read from the front.
+    A prompt the excluded set holds (compared in `normalized_prompt` form) is passed over and the next one is
+    taken, so a run whose draw met no excluded prompt gets the contrast set it got before. Returns the contrast
+    set and the prompts that were passed over.
+    """
+    out = {normalized_prompt(p) for p in excluded}
+    contrast, passed_over = [], []
+    for prompt in sample(prompts, len(prompts), seed):
+        if len(contrast) == n_contrast:
+            break
+        (passed_over if normalized_prompt(prompt) in out else contrast).append(prompt)
+    if len(contrast) < n_contrast:
+        raise ValueError(f"n_contrast={n_contrast} is more than the {len(contrast)} prompts the pool holds outside "
+                         "the held-out set")
+    return contrast, passed_over
+
+
 def filter_refused(
     prompts: list[str],
     *,
