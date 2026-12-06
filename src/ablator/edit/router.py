@@ -113,6 +113,10 @@ def clamp_rows(rows: torch.Tensor, multiple: float, targeted: list[int] | None =
     row that touched the bound by nothing more than that as untouched.
     """
     bound = float(multiple)
+    # A negative multiple puts the lower bound above the upper one, and torch's clamp then sets every entry of the
+    # row to the upper bound: the row is overwritten, not stabilized (issue #134, review round 24).
+    if not bound >= 0.0:
+        raise ValueError(f"the clamp reads a multiple of 0 or more σ, not {multiple}")
     hit_rows, no_bound, left_alone = [], [], []
     for j in range(int(rows.shape[0])):
         if targeted is not None and j not in targeted:
@@ -340,14 +344,17 @@ def router_hook(model, arms: dict[int, dict], modules: dict[int, Any] | None = N
         if module is None:
             raise ValueError(f"the record names `{key}`, but the model has no module the hook can attach to "
                              "(issue #134)")
-        if not isinstance(module, torch.nn.Linear):
+        # A subclass of nn.Linear can still compute more than the row times the input in its own forward (a scale,
+        # an activation), so the hook is attached only on a module whose forward is the plain linear one (issue
+        # #134, review round 24).
+        if not isinstance(module, torch.nn.Linear) or type(module).forward is not torch.nn.Linear.forward:
             # A router that applies a function after the logit — renormalizing over its selection, or scaling each
             # expert — answers a value the rows alone cannot produce. The hook reads the row times the input, so the
             # module is named as not read rather than hooked with a different answer (issue #192, #134, review
             # round 18).
-            not_read.append({"module": key, "named_as": "the module the arm read computes more than the row times "
-                                                        "the input, so the hook cannot reproduce what it applies "
-                                                        "after the logit"})
+            not_read.append({"module": key, "layer": arm.get("layer"),
+                             "named_as": "the module the arm read computes more than the row times the input, so "
+                                         "the hook cannot reproduce what it applies after the logit"})
             continue
         handles.append(module.register_forward_hook(hook))
     return handles, not_read

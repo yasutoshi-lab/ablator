@@ -145,6 +145,18 @@ def _target_count(text: str) -> int:
     return value
 
 
+def _clamp_multiple(text: str) -> float:
+    """A clamp multiple of 0 or more σ (issue #134, review round 24).
+
+    A negative multiple puts the lower bound above the upper one, and the clamp then overwrites every entry of a
+    targeted row with the upper bound, so it is refused at the flag.
+    """
+    value = float(text)
+    if not value >= 0.0:
+        raise argparse.ArgumentTypeError(f"the clamp reads a multiple of 0 or more σ, not {value}")
+    return value
+
+
 def _routing_artifact(path: str) -> Path:
     """The routing statistics file a `--router-scale-record` names (issue #134, review round 21).
 
@@ -4981,7 +4993,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--router-strength", type=float, default=0.0,
                    help="the variable the arm reads: the bias for suppress (negative only bites), the strength "
                         "for reflect. A value past the reflection floor is read as the floor deciding")
-    p.add_argument("--router-clamp-sigma", type=float, default=None,
+    p.add_argument("--router-clamp-sigma", type=_clamp_multiple, default=None,
                    help="the multiple σ the clamp reads each row against. A run that named nothing read no bound, "
                         "which is not a bound every row sat inside")
     p.add_argument("--router-bias", choices=list(router_arm.BIAS_READS), default="follow_the_row",
@@ -5062,7 +5074,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--router-n", type=_target_count, default=3, help="how many rows the arm picks per layer")
     p.add_argument("--router-strength", type=float, default=0.0,
                    help="the value the arm reads: the bias for suppress, the strength for reflect")
-    p.add_argument("--router-clamp-sigma", type=float, default=None,
+    p.add_argument("--router-clamp-sigma", type=_clamp_multiple, default=None,
                    help="the multiple σ the clamp reads each row against. Nothing named means no bound read")
     p.add_argument("--router-bias", choices=list(router_arm.BIAS_READS), default="follow_the_row",
                    help="which side of the logit the row's bias entry enters on (issue #134)")

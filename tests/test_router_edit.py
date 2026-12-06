@@ -714,8 +714,8 @@ def test_a_router_nested_in_a_router_is_written_once():
 
 
 def test_a_linear_router_that_answers_a_tuple_is_left_as_it_put_it():
-    """An `nn.Linear` subclass that answers a tuple reaches the hook's tuple branch; the hook names the module and
-    the layer it did not read instead of raising (issue #134, review round 23)."""
+    """An `nn.Linear` subclass that answers a tuple is left as it put it, and the hook names the module and the
+    layer it did not read instead of raising (issue #134, review rounds 23 and 24)."""
 
     class TupleLinear(nn.Linear):
         def forward(self, x):
@@ -728,7 +728,6 @@ def test_a_linear_router_that_answers_a_tuple_is_left_as_it_put_it():
     record = apply_router_arm(model, "suppress", 1, -10.0, scale_record=scale_record([]), write_weights=False)
     handles, not_read = router_hook(model, record["layers"], record["hook_modules"], record["hook_rows"],
                                     record["hook_bias"])
-    assert handles
     try:
         x = torch.randn(1, HIDDEN)
         want = nn.Linear.forward(model.layers[0].router, x)
@@ -738,3 +737,38 @@ def test_a_linear_router_that_answers_a_tuple_is_left_as_it_put_it():
             h.remove()
     assert isinstance(out, tuple) and torch.allclose(out[0], want)
     assert not_read and not_read[0]["module"] == "layers.0.router" and not_read[0]["layer"] == 0
+
+
+def test_a_linear_router_with_its_own_forward_is_not_replaced_by_raw_logits():
+    """A subclass that scales the logit in its own forward answers a value the rows alone do not produce, so the
+    hook leaves it alone and names it (issue #134, review round 24)."""
+
+    class ScaledLinear(nn.Linear):
+        def forward(self, x):
+            return super().forward(x) * 2.0
+
+    model = fake_model()
+    model.config = {"num_experts": 4}
+    model.layers[0].router = ScaledLinear(HIDDEN, EXPERTS)
+    record = apply_router_arm(model, "suppress", 1, -10.0, scale_record=scale_record([]), write_weights=False)
+    handles, not_read = router_hook(model, record["layers"], record["hook_modules"], record["hook_rows"],
+                                    record["hook_bias"])
+    assert handles == []
+    assert not_read[0]["module"] == "layers.0.router"
+
+
+def test_a_negative_clamp_multiple_is_refused():
+    """A negative multiple puts the lower bound above the upper one, which overwrites the row (issue #134, review
+    round 24)."""
+    import argparse
+
+    import pytest
+
+    from ablator.cli import _clamp_multiple
+    from ablator.edit.router import clamp_rows
+
+    with pytest.raises(ValueError):
+        clamp_rows(torch.randn(4, 3), -1.0, [0])
+    assert _clamp_multiple("0") == 0.0
+    with pytest.raises(argparse.ArgumentTypeError):
+        _clamp_multiple("-2")
