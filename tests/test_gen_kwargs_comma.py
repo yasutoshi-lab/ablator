@@ -28,7 +28,8 @@ def _harness_items(text: str) -> dict[str, str]:
 
 @pytest.mark.parametrize("text", ["max_new_tokens=1024,do_sample=False", "until=['a','b'],max_new_tokens=8",
                                   "max_new_tokens=128,until='stop,max_new_tokens=8'",
-                                  "until=don't,max_new_tokens=128", "until=foo,bar max_new_tokens=16"])
+                                  "until=don't,max_new_tokens=128", "until=foo,bar max_new_tokens=16",
+                                  "max_new_tokens=128,max_new_tokens"])
 def test_the_budget_is_the_one_the_harness_reads(text):
     """PR #449 review round 5: the budget the run plans and records is the one the harness received."""
     harness = _harness_items(text).get("max_new_tokens")
@@ -36,6 +37,7 @@ def test_the_budget_is_the_one_the_harness_reads(text):
     assert (None if ours is None else str(ours)) == harness
     # A value the harness reads as text (`8'`) is not a budget, so the run stops on it instead of planning one.
     if harness is not None and not harness.isdigit():
+        # An empty value the harness read is a budget it did not get either (round 6).
         with pytest.raises(ValueError, match="max_new_tokens="):
             generation_budget(text)
 

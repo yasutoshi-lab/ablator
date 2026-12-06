@@ -63,9 +63,9 @@ def parse_gen_kwargs(text: str) -> dict[str, Any]:
     """
     out: dict[str, Any] = {}
     for item in _gen_kwargs_items(str(text)):
-        if "=" not in item:
-            continue
-        key, value = item.split("=", 1)
+        # A bare key is read as the harness reads it: an empty value that replaces an earlier one, so a budget the
+        # harness overrode is not planned under (PR #449 review round 6).
+        key, _, value = item.partition("=")
         if value.lower() in ("true", "false"):
             out[key] = value.lower() == "true"
             continue
