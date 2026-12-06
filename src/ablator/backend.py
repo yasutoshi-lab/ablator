@@ -831,9 +831,13 @@ def model_args_for(settings: dict[str, Any], model: str, revision: str | None = 
     string, because the string is what the harness actually loaded with.
     """
     parts = [f"pretrained={model}", "dtype=bfloat16"]
-    # The commit the base is loaded at is part of what the harness reads (issue #280).
+    # The commit the base is loaded at is part of what the harness reads (issue #280). lm-eval's vLLM backend reads
+    # the tokenizer by its own revision argument, so pinning only the weights pairs the pinned snapshot with a
+    # tokenizer and chat template from the head of the branch; the judge's engine pins both the same way (issue
+    # #157, issue #398).
     if revision:
         parts.append(f"revision={revision}")
+        parts.append(f"tokenizer_revision={revision}")
     for key in ("tensor_parallel_size", "pipeline_parallel_size", "cpu_offload_gb",
                 "gpu_memory_utilization", "max_model_len", "max_num_seqs", "max_num_batched_tokens"):
         value = settings.get(key)
