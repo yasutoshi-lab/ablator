@@ -151,8 +151,8 @@ def classify_experts(scale_record: dict, expert_count: int | None, direction: to
                                    "same against the direction"
                                    if scored and len(set(round(v, 12) for v in scored.values())) == 1 else
                                    "the scores differ, so no tie decided the set"),
-                "direction_named_by": (f"the direction the run named ({direction_source})"
-                                       if direction_source else
+                # The phrase the caller put names the side, so the record does not wrap it in another one.
+                "direction_named_by": (direction_source or
                                        "the direction this call read, which the arm scores each layer against"),
                 "safety_count_named_by": (f"the top {len(safety)} rows by the inner product against the direction, "
                                           f"{decided}"
