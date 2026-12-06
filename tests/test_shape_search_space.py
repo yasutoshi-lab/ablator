@@ -205,7 +205,7 @@ def test_the_shape_search_records_the_space_the_run_searched(tiny_model_and_toke
     tests = result["m_tests_read_on"]
     assert tests["m_tests_named_by_caller"] == 1
     assert tests["m_tests_read_on"] >= 1 + sum(1 for t in result["shape_trials"] if t.get("trials"))
-    assert "plus one per trial the shape search measured" in tests["named_by"]
+    assert "plus the trials the shape search measured" in tests["named_by"]
     assert result["m_tests"] == tests["m_tests_read_on"]
     assert result["kernel"]["min_weight"] == 0.0
     assert result["kernel"]["read_as"]["kernel"] in KERNELS
