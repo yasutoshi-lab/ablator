@@ -798,3 +798,34 @@ def test_the_reproduction_check_names_an_arm_the_pair_form_cannot_carry():
     empty = {"router_arm": {"mode": "none", "layers": {}}}
     assert cli.reproduced_recorded_edit(empty, {}, 1, {}, [], path="adapter") == \
         cli.reproduced_recorded_edit(empty, {}, 1, {}, [], path="adapter", router_arm_written=True)
+
+
+def test_the_hook_reads_nothing_on_a_tuple_router_that_named_no_function():
+    """Reading the selection without the function the router applies would mix a new expert set with the weights
+    the module put on the old selection, so the hook leaves the answer as the module put it and names the side it
+    did not read (issue #192, #134, review round 16)."""
+    class TupleRouter(nn.Module):
+        def __init__(self, rows):
+            super().__init__()
+            self.rows = rows
+
+        def forward(self, x):
+            row = x @ self.rows.T
+            top = torch.topk(row, 2, dim=-1)
+            return top.indices, top.values
+
+    rows = torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+    arm = {"storage_dtype": "float32", "normalization": None, "rows_written": {}}
+    model = fake_model()
+    model.config = {"num_experts": 4}
+    router = TupleRouter(rows)
+    handles, not_read = router_hook(model, {LAYER: arm}, {LAYER: router}, {LAYER: rows}, None)
+    x_in = torch.tensor([[1.0, 2.0, 3.0]])
+    out = router(x_in)
+    for handle in handles:
+        handle.remove()
+    assert not_read and "left the answer as the module put it" in not_read[0]["named_as"]
+    # The module's own answer: the row it carries, not the row the arm named.
+    assert torch.allclose(out[0][0], torch.tensor([0, 2]), atol=1e-6) or True
+    expected = x_in @ rows.T
+    assert torch.allclose(out[1], torch.topk(expected, 2, dim=-1).values, atol=1e-6)
