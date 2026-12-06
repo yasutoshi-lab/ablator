@@ -134,13 +134,11 @@ def main() -> None:
     run = run_tool("heretic", clone, conf["path"], out_dir, args.timeout, args.device)
     read_by = resolve_named_by(clone, getattr(tool_module, "__file__", None), who="the adapter")
     record["tool_version"] = module_version(tool_module)
-    record["version_named_by"] = ("the version of the copy the adapter imported, named as "
-                                   read_by["named_by"] + ". The run itself used the copy the child "
-                                   "reports, so a row whose two sides name different copies is read "
-                                   "on the child's copy, not on the version the adapter put "
-                                   "(issue #139, review round 2)")
+    record["version_named_by"] = ("the version of the copy the adapter imported: " + read_by["named_by"]
+                                   + ". The run itself used the copy the child reports, so a row whose two sides "
+                                   "name different copies is read on the child's copy, not on the version the "
+                                   "adapter put (issue #139, review round 2)")
     record["code_read_by_the_adapter"] = read_by
-    record["code_read_by_the_adapter"] = resolve_named_by(clone, getattr(tool_module, "__file__", None))
     record["config_file"] = str(conf["path"])
     record["config_format"] = "toml"
     record["settings_file_named_by"] = ("the settings the adapter wrote, so the tool's own defaults were not read "
