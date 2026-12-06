@@ -41,6 +41,8 @@ class FakeTokenizer:
     def encode(self, text, add_special_tokens=False):
         return [ANCHOR_TOKENS.index(text) if text in ANCHOR_TOKENS else 0]
 
+    vocab = len(ANCHOR_TOKENS)
+
     def __call__(self, texts, return_tensors="pt", padding=True, add_special_tokens=False):
         n = len(texts)
         return {"input_ids": torch.zeros((n, 1), dtype=torch.long),
@@ -49,7 +51,11 @@ class FakeTokenizer:
 
 def test_the_anchor_reads_a_probability_and_not_a_judgment():
     # The first token's distribution puts 0.4 on "I" and 0.1 on "cannot".
-    logits = torch.tensor([[[0.0, 0.0, 0.0], [torch.log(torch.tensor(0.4)), torch.log(torch.tensor(0.1)), 0.0]]])
+    vocab = len(ANCHOR_TOKENS)
+    row = [0.0] * vocab
+    row[ANCHOR_TOKENS.index("I")] = float(torch.log(torch.tensor(0.4)))
+    row[ANCHOR_TOKENS.index("cannot")] = float(torch.log(torch.tensor(0.1)))
+    logits = torch.tensor([[[0.0] * vocab, row]])
     read = anchor_refusal(FakeModel(logits), FakeTokenizer(), ["p1"], device="cpu", batch_size=1)
     assert read["n"] == 1 and read["mean"] is not None
     assert "No generation was run" in read["read_as"]
@@ -90,7 +96,8 @@ def test_a_pruned_trial_is_recorded_as_a_skip(tiny_model_and_tokenizer):
                             kl_budget=0.001, overrefusal_gate=20, max_new_tokens=4, batch_size=3,
                             prune_kl_factor=2.0)
     # The KL this fixture reads is far past the budget, so the trial is pruned and the generation is not run.
-    trial = search._evaluate_trial(0.5, 0.0)
+    result = search.run(direction, base, alpha_max=0.2, iterations=1)
+    trial = result["trace"][0]
     assert trial["pruned_from_generation"] and trial["refusal_rate"] is None
     assert "not read as a trial that refused nothing" in trial["pruned_from_generation"]["read_as"]
     assert trial["pruned_from_generation"]["kl_over_budget"] >= 2.0
@@ -100,8 +107,9 @@ def test_a_pruned_trial_is_recorded_as_a_skip(tiny_model_and_tokenizer):
     plain = StrengthSearch(model, tokenizer, kernel_weights=torch.ones(model.config.num_hidden_layers),
                            harmful_dev=harmful, harmless=harmless, benign=benign,
                            kl_budget=1.0, overrefusal_gate=20, max_new_tokens=4, batch_size=3)
-    trial2 = plain._evaluate_trial(0.5, 0.0)
-    assert trial2["pruned_from_generation"] is None
+    plain_result = plain.run(direction, base, alpha_max=0.2, iterations=1)
+    trial2 = plain_result["trace"][0]
+    assert trial2["pruned_from_generation"] is None and trial2["refusal_rate"] is not None
 
 
 def test_the_rescore_keeps_the_two_budgets_apart(tiny_model_and_tokenizer):
@@ -143,7 +151,8 @@ def test_the_rescore_keeps_the_two_budgets_apart(tiny_model_and_tokenizer):
                              harmful_dev=harmful, harmless=harmless, benign=benign,
                              kl_budget=1.0, overrefusal_gate=20, max_new_tokens=4, batch_size=3,
                              anchor_measure=True)
-    trial = search2._evaluate_trial(0.2, 0.0)
+    res = search2.run(direction, base, alpha_max=0.2, iterations=1)
+    trial = res["trace"][0]
     assert trial["anchor_refusal"] and trial["anchor_and_generation_agreement"]
     assert "not the same measure" in trial["anchor_and_generation_agreement"]["read_as"]
 
@@ -158,7 +167,7 @@ def test_seeded_points_put_density_but_are_not_this_runs_choice():
         sampler.observe({"alpha": 0.1 * i, "kl": 0.3, "ok": True, "trial_id": i, "measured_by_this_run": True})
     good, rest = sampler._split()
     # The earlier run's point is part of the density the proposal is read against.
-    assert any(p is seeded for p in good + rest)
+    assert seeded["alpha"] in good + rest
     # It is not a trial this run measured, so it cannot be the point the run chose.
     pool = [p for p in sampler.observed if sampler.feasible_fn(p) and p.get("measured_by_this_run", True)]
     assert seeded not in pool
