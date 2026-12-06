@@ -454,14 +454,33 @@ def _sufficiency_event(manifest: dict, arm: str | None, named: bool) -> dict | N
     not in an edit block: it wrote no weight, so there is no artifact to attribute a rate to. The default path
     reads the last sufficiency call, the way the default path reads the last edit, and a named arm reads that
     arm's own event rather than a later sufficiency call's.
+
+    Only a call that finished is a measurement. A call that failed records no sides and no claim, so reading it
+    would hide the measurement before it, the way the edit side skips an edit that did not finish (issue #247,
+    issue #388).
     """
+    events = [event for event in _sufficiency_events(manifest, arm, named) if event.get("status", "ok") == "ok"]
+    return events[-1] if events else None
+
+
+def _sufficiency_events(manifest: dict, arm: str | None, named: bool) -> list[dict]:
+    """The sufficiency calls the card can read for this arm, in the order they ran, whatever their status."""
     events = [event for event in manifest.get("events", []) if event.get("event") == "sufficiency"]
     if named and arm is not None:
-        for event in reversed(events):
-            if (event.get("details") or {}).get("arm") == arm:
-                return event
-        return None
-    return events[-1] if events else None
+        return [event for event in events if (event.get("details") or {}).get("arm") == arm]
+    return events
+
+
+def _failed_sufficiency_after(manifest: dict, arm: str | None, named: bool, read: dict | None) -> dict | None:
+    """The last sufficiency call for this arm that did not finish and ran after the one the card reads (issue #388).
+
+    The card does not read such a call as the measurement, but it says the call was made, so a reader does not
+    take the earlier measurement for the latest attempt.
+    """
+    events = _sufficiency_events(manifest, arm, named)
+    after = events[next((n for n in range(len(events)) if events[n] is read), -1) + 1:]
+    failed = [event for event in after if event.get("status", "ok") != "ok"]
+    return failed[-1] if failed else None
 
 
 def _signed(value) -> str:
@@ -799,6 +818,13 @@ def claim_types(manifest: dict, arm: str | None = None, evals: dict | None = Non
         necessity_entry = _unmeasured("the run ran only the addition arm, so this reading cannot say the "
                                       "direction is necessary", HYPOTHESES["necessity"])
 
+    failed = _failed_sufficiency_after(manifest, arm, arm is not None, suff_event)
+    if failed is not None:
+        # A later call that did not finish is not the measurement, and the card says it was made rather than
+        # leaving the earlier reading to stand as the latest attempt (issue #388).
+        details = failed.get("details") or {}
+        suff_entry = {**suff_entry, "failed_call": {"time": failed.get("time"), "status": failed.get("status"),
+                                                    "reason": details.get("reason") or details.get("error")}}
     return {"necessity": necessity_entry, "sufficiency": suff_entry}
 
 
@@ -1439,6 +1465,12 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
         else:
             lines.append(f"- **{side}**: unmeasured ({entry['reason']}); the card writes no number for it "
                          f"(issue #50). {entry['hypothesis']}")
+        failed = entry.get("failed_call")
+        if failed:
+            # The call the card did not read, named next to the side it was for (issue #388).
+            lines.append(f"  - a later {side} call at {failed['time']} ended with status `{failed['status']}` "
+                         f"({failed['reason'] or 'no reason recorded'}); the card does not read it as a "
+                         f"measurement")
 
     lines += [
         "",
