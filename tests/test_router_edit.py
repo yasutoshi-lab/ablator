@@ -415,7 +415,8 @@ def test_the_arm_writes_the_module_the_router_contains_when_the_rows_match_the_e
     assert record["modules_read"][0]["parameter_written"] == "layers.0.router.proj.weight"
     # The statistics put the largest value on expert 1, so that is the row the arm wrote; the row it did not pick
     # stays as the model put it.
-    assert record["layers"]["layers.0.router"]["targets"] == [1]
+    key = "layers.0.router.proj"
+    assert record["layers"][key]["targets"] == [1]
     assert torch.allclose(model.layers[0].router.proj.weight[1], torch.zeros(HIDDEN))
     assert torch.equal(model.layers[0].router.proj.weight[0], before[0])
 
@@ -523,7 +524,8 @@ def test_the_hook_is_attached_on_the_module_that_carries_the_rows():
     assert list(arm["rows_written"]) == [1] and arm["rows_left_alone"] == 3
     rows_matrix = torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
     bias_matrix = torch.tensor([0.0, 1.0, 1.0, 1.0])
-    handles, _ = router_hook(model, {LAYER: arm}, record["hook_modules"], {LAYER: rows_matrix}, {LAYER: bias_matrix})
+    handles, _ = router_hook(model, record["layers"], record["hook_modules"], record["hook_rows"],
+                             record["hook_bias"])
     x_in = torch.tensor([[1.0, 2.0, 3.0]])
     out = router.proj(x_in)
     for handle in handles:
@@ -560,7 +562,7 @@ def test_the_arm_writes_the_module_that_owns_the_parameter_and_the_hook_keeps_th
     record = apply_router_arm(model, "suppress", 1, -10.0, scale_record=scale_record([]), write_weights=False)
     assert record["modules_read"][0]["wrote_on"] == "layers.0.router.deep.proj"
     assert record["modules_read"][0]["parameter_written"] == "layers.0.router.deep.proj.weight"
-    assert record["layers"]["layers.0.router"]["storage_dtype"] == "bfloat16"
+    assert record["layers"]["layers.0.router.deep.proj"]["storage_dtype"] == "bfloat16"
 
     handles, _ = router_hook(model, record["layers"], record["hook_modules"], record["hook_rows"],
                           record["hook_bias"])
@@ -603,7 +605,7 @@ def test_the_hook_reads_nothing_on_a_router_that_answers_with_a_tuple():
     out = router(x_in)
     for handle in handles:
         handle.remove()
-    assert not_read and "the answer is left as the module put it" in not_read[0]["named_as"]
+    assert not_read and "cannot reproduce what it applies after the logit" in not_read[0]["named_as"]
     expected = x_in @ rows.T
     assert torch.allclose(out[1], torch.topk(torch.softmax(expected, dim=-1), 2, dim=-1).values, atol=1e-6)
 
@@ -642,7 +644,7 @@ def test_the_hook_reads_nothing_on_a_tuple_router_that_named_no_function():
     out = router(x_in)
     for handle in handles:
         handle.remove()
-    assert not_read and "the answer is left as the module put it" in not_read[0]["named_as"]
+    assert not_read and "cannot reproduce what it applies after the logit" in not_read[0]["named_as"]
     # The module's own answer: the row it carries, not the row the arm named.
     expected = x_in @ rows.T
     assert torch.allclose(out[1], torch.topk(expected, 2, dim=-1).values, atol=1e-6)
