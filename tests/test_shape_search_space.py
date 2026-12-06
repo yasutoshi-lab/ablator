@@ -40,7 +40,9 @@ def test_the_shapes_read_their_parameters_differently():
 
     # A cosine reaches the floor only at the edge, so a smooth centre is not the same as a flat top.
     cosine = kernel_weights(10, {"position": 0.6, "half_width": 0.4}, kernel="cosine")
-    assert math.isclose(cosine[6], 1.0, rel_tol=1e-9)
+    # The centre is not a layer number, so the peak sits on the layer nearest it and the fall is smooth.
+    assert cosine.argmax() == 5 and cosine[5] < 1.0
+    assert math.isclose(cosine[5], 0.5 * (1.0 + math.cos(math.pi * 0.4 / 4.0)), rel_tol=1e-9)
     assert math.isclose(cosine[0], 0.0, rel_tol=1e-9)
 
     for kernel in KERNELS:
@@ -127,9 +129,17 @@ def test_the_shape_sampler_names_which_side_put_each_value():
                          "kernel": "trapezoid", "feasible": True, "score": 1.0 - i, "point_id": 10 + i})
     draw = sampler.propose(rng)
     assert "the good density proposed it" in draw["named_by"]["position"]
-    assert draw["point"]["kernel"] == "trapezoid"
+    # Three cosine points and one trapezoid in the good part: the shape the good part put most often wins, and
+    # the record names the frequencies the rest put.
+    counted = ShapeTPE(key_fn=key, feasible_fn=feasible, restriction=0.5)
+    for i in range(6):
+        counted.observe({"position": 0.4 + i * 0.05, "half_width": 0.3, "min_weight": 0.0,
+                         "kernel": "cosine" if i < 3 else "trapezoid", "feasible": True,
+                         "score": 1.0 - i, "point_id": 20 + i})
+    draw = counted.propose(random.Random(2))
+    assert draw["point"]["kernel"] == "cosine"
     assert "the good part put most often" in draw["named_by"]["kernel"]
-    assert draw["good_part"]["part"] == "the best 0.25 fraction of the feasible sample"
+    assert draw["good_part"]["part"] == "the best 0.5 fraction of the feasible sample"
 
     # A point that violated a gate is not a good point of the shape space.
     blocked = ShapeTPE(key_fn=key, feasible_fn=lambda p: not p.get("blocked", False))

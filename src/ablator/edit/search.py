@@ -1270,7 +1270,9 @@ class StrengthSearch:
                 point, point_named_by = dict(draw["point"]), dict(draw["named_by"])
                 good_part = draw["good_part"]
             else:
-                point, point_named_by = {}, {}
+                # The values the caller fixed are carried into the point, so a run that fixed the width still
+                # reads the shape at that width (issue #140).
+                point, point_named_by = dict(fixed_values), {}
                 for dim in dims:
                     lo, hi = SHAPE_RANGES[dim]
                     point[dim] = rng.uniform(lo, hi)
