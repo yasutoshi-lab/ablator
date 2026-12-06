@@ -669,13 +669,13 @@ def cmd_routing(args: argparse.Namespace) -> int:
             targets: dict[int, list[int]] = {}
             for arm in arm_record["layers"].values():
                 targets.setdefault(arm.get("layer"), []).extend(int(e) for e in arm.get("targets") or [])
-            # A layer whose router the hook did not reach (not attached, or a tuple answer left as the module put
-            # it) is the unedited model on the after side, so its shift is named as not applied (issue #405).
-            not_applied = {}
-            if arm_path == "hook":
-                for entry in hook_not_read:
-                    if entry.get("layer") is not None:
-                        not_applied.setdefault(entry["layer"], entry.get("named_as") or "the hook did not read it")
+            # A layer none of whose routers the hook reached (not attached, or a tuple answer left as the module
+            # put it) carries no edit of its own. The record keys the routers by module, and a layer can hold more
+            # than one, so a layer is named only when every router on it went unread, and whether an earlier layer
+            # was edited is passed along: its edit still reaches this layer's input (issue #405, PR #444 review
+            # round 1).
+            not_applied = (router_arm.layers_the_hook_did_not_reach(arm_record["layers"], hook_not_read)
+                           if arm_path == "hook" else {})
             side_effect_record = {"side": side_effect, "arm": arm_record,
                                   "before": logs[side_effect].table(), "after": after_log.table(),
                                   "targets": {str(layer): value for layer, value in targets.items()},

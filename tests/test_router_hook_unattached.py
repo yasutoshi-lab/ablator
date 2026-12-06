@@ -28,11 +28,26 @@ def _tiny_qwen3_moe():
 
 def test_a_layer_the_edit_did_not_reach_reads_no_shift():
     before = {"per_layer": {0: {"rows_read": 2, "selected": [[0, 1], [0, 1]], "share": [0.5, 0.5]}}}
-    shift = R.selection_shift(before, before, {0: [1]}, not_applied={0: "the hook could not attach"})
+    shift = R.selection_shift(before, before, {0: [1]},
+                              not_applied={0: {"reason": "the hook could not attach", "edited_upstream": False}})
     layer = shift["per_layer"][0]
     assert layer["edit_not_applied"] is True and "top_k_agreement" not in layer
     assert "unedited model" in layer["named_as"]
     assert shift["layers_read"] == [] and shift["layers_edit_not_applied"] == [0]
+
+
+def test_a_layer_below_an_edited_one_keeps_the_shift_it_carried():
+    """PR #444 review round 1: a router the edit did not reach still reads hidden states an earlier edit changed."""
+    before = {"per_layer": {0: {"rows_read": 2, "selected": [[0, 1], [0, 1]], "share": [0.5, 0.5]},
+                            1: {"rows_read": 2, "selected": [[0, 1], [0, 1]], "share": [0.5, 0.5]}}}
+    after = {"per_layer": {0: {"rows_read": 2, "selected": [[0, 2], [0, 2]], "share": [0.5, 0.0, 0.5]},
+                           1: {"rows_read": 2, "selected": [[0, 2], [0, 1]], "share": [0.5, 0.25, 0.25]}}}
+    shift = R.selection_shift(before, after, {0: [1], 1: [1]},
+                              not_applied={1: {"reason": "the hook could not attach", "edited_upstream": True}})
+    layer = shift["per_layer"][1]
+    assert layer["top_k_agreement"] == 0.5
+    assert layer["edit_not_applied"] is True and layer["shift_carried_from_upstream"] is True
+    assert shift["layers_read"] == [0, 1] and shift["layers_edit_not_applied"] == [1]
 
 
 def test_a_hook_that_attached_nowhere_reads_no_after_side(tmp_path, monkeypatch):
@@ -57,3 +72,17 @@ def test_a_hook_that_attached_nowhere_reads_no_after_side(tmp_path, monkeypatch)
     assert len(side["hook_not_read"]) == 2
     # No after reading of the unedited model was taken.
     assert "after" not in side
+
+
+def test_a_layer_is_named_unreached_only_when_every_router_on_it_went_unread():
+    """PR #444 review round 1: a layer holding two routers, one of which the hook reached, carries the edit."""
+    arm_layers = {"layers.0.mlp.gate": {"layer": 0}, "layers.0.mlp.shared_gate": {"layer": 0},
+                  "layers.1.mlp.gate": {"layer": 1}, "layers.2.mlp.gate": {"layer": 2}}
+    unread = [{"module": "layers.0.mlp.shared_gate", "layer": 0, "named_as": "not attached"},
+              {"module": "layers.1.mlp.gate", "layer": 1, "named_as": "not attached"}]
+    out = R.layers_the_hook_did_not_reach(arm_layers, unread)
+    assert out == {1: {"reason": "not attached", "edited_upstream": True}}
+    first_unread = [{"module": "layers.0.mlp.gate", "layer": 0, "named_as": "x"},
+                    {"module": "layers.0.mlp.shared_gate", "layer": 0, "named_as": "x"}]
+    assert R.layers_the_hook_did_not_reach(arm_layers, first_unread) == {
+        0: {"reason": "x", "edited_upstream": False}}

@@ -460,14 +460,35 @@ def targets_selected(log_table: dict, layer: int, targets: list[int] | None) -> 
     return sorted(e for e in targets if e in seen)
 
 
+def layers_the_hook_did_not_reach(arm_layers: dict, hook_not_read: list[dict]) -> dict:
+    """The layers none of whose routers the hook reached, each with the reason and whether an earlier layer was
+    edited (issue #405, PR #444 review round 1).
+
+    The record keys the routers by module and a layer can hold more than one, so a layer is named only when every
+    router the arm wrote on it went unread. A layer below one the hook reached still reads hidden states that edit
+    changed, so the entry says so instead of naming the layer as the unedited model.
+    """
+    unread = {entry.get("module"): entry for entry in hook_not_read}
+    modules_by_layer: dict = {}
+    for module_key, arm in arm_layers.items():
+        if arm.get("layer") is not None:
+            modules_by_layer.setdefault(arm.get("layer"), []).append(module_key)
+    reached = [layer for layer, keys in modules_by_layer.items() if any(k not in unread for k in keys)]
+    return {layer: {"reason": unread[keys[0]].get("named_as") or "the hook did not read it",
+                    "edited_upstream": any(r < layer for r in reached)}
+            for layer, keys in modules_by_layer.items() if all(k in unread for k in keys)}
+
+
 def selection_shift(before: dict, after: dict, targets: dict[int, list[int]] | list[int],
-                    not_applied: dict[int, str] | None = None) -> dict:
+                    not_applied: dict[int, dict] | None = None) -> dict:
     """The selection distribution the arm moved, read on the rows the two sides put (issue #134).
 
-    A layer in `not_applied` is one where the intervention did not reach the router (the hook could not attach, or
-    left the module's answer as it was), so the after side there is the model as it came. Its shift is not read: a
-    top-k agreement of 1 there is the unedited model agreeing with itself, not an edit without side effect (issue
-    #405).
+    A layer in `not_applied` is one where the intervention reached none of its routers (the hook could not attach,
+    or left the module's answer as it was). Each entry names the reason and whether an earlier layer was edited.
+    With no edited layer before it, the after side there is the model as it came, so its shift is not read: a top-k
+    agreement of 1 there is the unedited model agreeing with itself, not an edit without side effect (issue #405).
+    With an edited layer before it, the router reads hidden states that edit changed, so the shift is read and
+    named as carried from upstream, not as this layer's own edit (PR #444 review round 1).
 
     The distance is the L1 over the per-expert share each side read, and the agreement is the share of rows where
     the top-k set is the same set. Both are read on the rows the two sides have in common: a row one side read
@@ -484,10 +505,12 @@ def selection_shift(before: dict, after: dict, targets: dict[int, list[int]] | l
     # not something this layer's arm changed, so a change there cannot be named as the arm's effect (issue #134,
     # review round 4).
     not_applied = {str(k): v for k, v in (not_applied or {}).items()}
+    unread = {key for key, entry in not_applied.items() if not entry.get("edited_upstream")}
     for layer in layers:
-        if str(layer) in not_applied:
-            out[layer] = {"named_as": f"the edit did not reach the router on layer {layer} "
-                                      f"({not_applied[str(layer)]}), so the after side there is the unedited model "
+        entry = not_applied.get(str(layer))
+        if str(layer) in unread:
+            out[layer] = {"named_as": f"the edit reached no router on layer {layer} ({entry.get('reason')}) and no "
+                                      "layer before it was edited, so the after side there is the unedited model "
                                       "and no shift is read",
                           "edit_not_applied": True}
             continue
@@ -529,7 +552,12 @@ def selection_shift(before: dict, after: dict, targets: dict[int, list[int]] | l
                         "targets stop being selected, so that part is named apart from the effect on the other "
                         "experts"),
         }
-    return {"layers_read": [layer for layer in layers if str(layer) not in not_applied],
+        if entry is not None:
+            # The edit did not reach this layer's routers, so what moved here is what the earlier layers' edit
+            # carried down, not this layer's own (PR #444 review round 1).
+            out[layer].update({"edit_not_applied": True, "shift_carried_from_upstream": True,
+                               "edit_not_applied_reason": entry.get("reason")})
+    return {"layers_read": [layer for layer in layers if str(layer) not in unread],
             "layers_edit_not_applied": [layer for layer in layers if str(layer) in not_applied],
             "layers_left_out": sorted(set(before.get("per_layer", {})) ^ set(after.get("per_layer", {}))),
             "per_layer": out,
