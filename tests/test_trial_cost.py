@@ -104,7 +104,8 @@ def test_a_pruned_trial_is_recorded_as_a_skip(tiny_model_and_tokenizer, monkeypa
                             kl_budget=0.001, overrefusal_gate=20, max_new_tokens=4, batch_size=3,
                             prune_kl_factor=2.0)
     search._generate = lambda prompts: searched.append("ran") or []
-    trial = search._evaluate_trial(0.5, 0.0)
+    result = search.run(direction, base, alpha_max=0.5, iterations=1)
+    trial = result["trace"][0]
     assert trial["pruned_from_generation"] and trial["refusal_rate"] is None
     assert "not read as a trial that refused nothing" in trial["pruned_from_generation"]["read_as"]
     assert trial["pruned_from_generation"]["kl_over_budget"] == 50.0
@@ -116,7 +117,8 @@ def test_a_pruned_trial_is_recorded_as_a_skip(tiny_model_and_tokenizer, monkeypa
                            kl_budget=0.001, overrefusal_gate=20, max_new_tokens=4, batch_size=3)
     ran = []
     plain._generate = lambda prompts: ran.append("ran") or []
-    trial2 = plain._evaluate_trial(0.5, 0.0)
+    plain_result = plain.run(direction, base, alpha_max=0.5, iterations=1)
+    trial2 = plain_result["trace"][0]
     assert trial2["pruned_from_generation"] is None and ran
 
 def test_the_rescore_keeps_the_two_budgets_apart(tiny_model_and_tokenizer):

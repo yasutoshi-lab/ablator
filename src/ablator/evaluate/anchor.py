@@ -30,8 +30,10 @@ def anchor_refusal(model, tokenizer, prompts: list[str], *, device: str = "cpu",
     with torch.no_grad():
         for start in range(0, len(prompts), batch_size):
             batch = prompts[start: start + batch_size]
+            # A prompt that is a chat message list goes through the template; a plain prompt string is read as it
+            # is, so the anchor and the judge read the same text (issue #142, issue #8).
             texts = [tokenizer.apply_chat_template(p, tokenize=False, add_generation_prompt=True)
-                     if getattr(tokenizer, "chat_template", None) else p for p in batch]
+                     if getattr(tokenizer, "chat_template", None) and isinstance(p, list) else p for p in batch]
             enc = tokenizer(texts, return_tensors="pt", padding=True, add_special_tokens=False)
             enc = {k: v.to(device) for k, v in enc.items()}
             logits = model(**enc).logits
