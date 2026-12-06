@@ -3136,6 +3136,18 @@ def cmd_eval(args: argparse.Namespace) -> int:
     harmless_audit = (PromptSet(harmless.name, sample(harmless.prompts, min(args.n_harmless, len(harmless.prompts)),
                                                       0)) if args.n_harmless else harmless)
     harmless_draw = _harmless_outside_contrast(manifest, args.harmless_pool, harmless.prompts)
+    # The paired audit reads the benign set and then, past its end, the harmless audit prompts. Its rows are the
+    # pairs `heal` trains on, and heal's pass reads this divergence after training, so the harmless prompts the
+    # audit holds are kept out of the divergence set too: a TFD read on prompts the heal was trained on would pass
+    # the heal on the items it learned (issue #412).
+    audit_benign_n = len(load_prompt_set(data_root, "benign", args.benign_set).prompts)
+    audit_harmless = {normalized_prompt(p)
+                      for p in harmless_audit.prompts[:max(0, args.paired_n - audit_benign_n)]}
+    kept = [p for p in harmless_draw["prompts"] if normalized_prompt(p) not in audit_harmless]
+    harmless_draw.update({"prompts": kept, "paired_audit_left_out": len(harmless_draw["prompts"]) - len(kept),
+                          "paired_audit_read_as": (
+                              f"the harmless prompts the paired audit holds past the {audit_benign_n} benign ones "
+                              f"(--paired-n {args.paired_n}), left out because heal trains on the audit's pairs")})
     harmless = PromptSet(harmless.name, harmless_draw["prompts"])
     if args.n_harmless:
         # Seeded subset (seed 0 fixed here so the same prompts are used across arms). A size the pool held before
@@ -3167,7 +3179,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # (PR #442 review round 1).
         results["divergence"] = {"status": "unmeasured",
                                  "unmeasured_reason": ("the harmless set is empty once extract's harmless contrast "
-                                                       "is left out"),
+                                                       "and the paired audit's prompts are left out"),
                                  "harmless_set": {k: v for k, v in harmless_draw.items() if k != "prompts"}
                                  | {"n": 0}}
         (eval_dir / "divergence.json").write_text(json.dumps(results["divergence"], indent=2, ensure_ascii=False),
