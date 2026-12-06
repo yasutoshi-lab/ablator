@@ -92,7 +92,9 @@ def transplant(rows: torch.Tensor, mean_rows: torch.Tensor, blend: float, safety
     out = rows.clone()
     delta: dict[int, float] = {}
     for j in safety:
-        before = out[j]
+        # `out[j]` is a view on the tensor the arm writes, so the number the difference is read against has to be
+        # the row as it came, not the row after the write (issue #136, review round 1).
+        before = out[j].clone()
         out[j] = (1.0 - float(blend)) * before + float(blend) * mean_rows
         difference = float((out[j] - before).norm())
         # A blend of 0 writes nothing on the row, which is not a change of zero to report as a delta.
