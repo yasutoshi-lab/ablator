@@ -106,6 +106,11 @@ def test_the_acquisition_names_the_rows_and_the_weights_it_read_by():
     read, record = acquire(span, "single_layer", layer=6, layer_count=10)
     assert read is span and record["read"] == "every row" and "not one row per layer" in record["read_named_by"]
     assert acquire(span, "per_layer", layer_count=10)[1]["not_read"]
+    # A span whose row count happens to match the layer count is not a row per layer.
+    coincidental = torch.arange(4 * 4, dtype=torch.float32).reshape(4, 4)
+    read, record = acquire(coincidental, "per_layer", layer_count=3, stored_as="basis")
+    assert read is None and "as a span" in record["not_read"]
+    assert "not one row per layer" in record["stack_named_by"]
     assert len(ACQUISITIONS) == 3
 
 
