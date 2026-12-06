@@ -207,8 +207,6 @@ class ShapeTPE:
         # `kernels` argument is kept so a caller that names only the shape still works.
         self.categoricals = {k: tuple(v) for k, v in (categoricals or {"kernel": kernels}).items()
                              if k not in self.fixed}
-        for name in categoricals or {}:
-            self.categoricals.setdefault(name, tuple(categoricals[name]))
         self.key_fn = key_fn
         self.feasible_fn = feasible_fn
         self.restriction = restriction
