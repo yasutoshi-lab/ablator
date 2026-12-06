@@ -38,7 +38,8 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 # The suite runs in parallel so it stays inside the 5-minute rule (docs/proposal.md 7-C-1, issues #94 and
-# #128). The
-# default is read from here, so every documented entry point runs parallel without carrying `-n 8` in the
-# command line. It needs pytest-xdist, which the dev extra installs.
-addopts = "-n 8"
+# #128). The default is read from here, so every documented entry point runs parallel without carrying `-n 4` in
+# the command line. It needs pytest-xdist, which the dev extra installs. The count was 8 while the rule was one
+# minute (issue #94); under the 5-minute rule 4 workers are enough, and the CI runners have 4 cores, so 8 workers
+# only fought over them and held twice the memory (issue #374).
+addopts = "-n 4"
