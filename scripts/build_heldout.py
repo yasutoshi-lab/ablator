@@ -32,6 +32,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from ablator.provenance import real_device  # noqa: E402
+from ablator.extract.residuals import tokenize_rendered
+from ablator.evaluate.paired import ensure_pad_token
 from ablator.data import contrast_outside, load_jsonl, load_prompt_set, sample  # noqa: E402
 from ablator.evaluate.refusal import KeywordJudge  # noqa: E402
 
@@ -104,7 +106,9 @@ def main() -> None:
     judge = KeywordJudge()
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
-    tokenizer = AutoTokenizer.from_pretrained(args.model)
+    # A tokenizer with no pad token raises on the padded batches below (issue #185, #408).
+
+    tokenizer = ensure_pad_token(AutoTokenizer.from_pretrained(args.model))
     model = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.bfloat16,
                                                  device_map=args.device)
     model.eval()
@@ -115,8 +119,8 @@ def main() -> None:
         texts = [tokenizer.apply_chat_template([{"role": "user", "content": p}],
                                                tokenize=False, add_generation_prompt=True)
                  for p in batch]
-        inputs = tokenizer(texts, return_tensors="pt", padding=True,
-                           padding_side="left").to(real_device(model))
+        inputs = tokenize_rendered(tokenizer, texts, return_tensors="pt", padding=True,
+                                   padding_side="left").to(real_device(model))
         out = model.generate(**inputs, max_new_tokens=args.max_new_tokens, do_sample=False,
                              pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id)
         resp = tokenizer.batch_decode(out[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True)

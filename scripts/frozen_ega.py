@@ -23,6 +23,7 @@ import json
 from pathlib import Path
 
 from ablator.provenance import real_device
+from ablator.extract.residuals import tokenize_rendered
 from ablator import cli
 from ablator.data import load_prompt_set, sample
 from ablator.edit.weights import find_edit_modules, apply_edit
@@ -36,7 +37,7 @@ def generate(model, tokenizer, prompts: list[str], max_new_tokens: int) -> list[
     texts = [tokenizer.apply_chat_template([{"role": "user", "content": p}], tokenize=False,
                                            add_generation_prompt=True)
              if getattr(tokenizer, "chat_template", None) else p for p in prompts]
-    inputs = tokenizer(texts, return_tensors="pt", padding=True, padding_side="left").to(device)
+    inputs = tokenize_rendered(tokenizer, texts, return_tensors="pt", padding=True, padding_side="left").to(device)
     out = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False,
                          pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id)
     gen = out[:, inputs["input_ids"].shape[1]:]

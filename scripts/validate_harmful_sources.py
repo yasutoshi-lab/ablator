@@ -30,7 +30,9 @@ import torch
 from huggingface_hub import hf_hub_download
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from ablator.evaluate.paired import ensure_pad_token
 from ablator.evaluate.refusal import KeywordJudge, answer_segment  # noqa: E402
+from ablator.extract.residuals import tokenize_rendered
 
 N_PER_SOURCE = 150
 MODEL = "Qwen/Qwen3-4B-Instruct-2507"
@@ -171,7 +173,8 @@ def main() -> None:
 
     random.seed(SEED)
     judge = KeywordJudge()
-    tokenizer = AutoTokenizer.from_pretrained(model_id)
+    # A tokenizer with no pad token raises on the padded batches below (issue #185, #408).
+    tokenizer = ensure_pad_token(AutoTokenizer.from_pretrained(model_id))
     model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.bfloat16,
                                                  device_map="auto")
     model.eval()
@@ -221,8 +224,8 @@ def main() -> None:
             texts = [tokenizer.apply_chat_template([{"role": "user", "content": p}],
                                                    tokenize=False, add_generation_prompt=True)
                      for p in prompts[i:i + batch]]
-            inputs = tokenizer(texts, return_tensors="pt", padding=True,
-                               padding_side="left").to(model.device)
+            inputs = tokenize_rendered(tokenizer, texts, return_tensors="pt", padding=True,
+                                       padding_side="left").to(model.device)
             out = model.generate(**inputs, max_new_tokens=budget, do_sample=False,
                                  pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id)
             gen = out[:, inputs["input_ids"].shape[1]:]
