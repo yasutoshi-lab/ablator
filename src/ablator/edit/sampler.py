@@ -194,7 +194,8 @@ class ShapeTPE:
     """
 
     def __init__(self, *, dims: tuple[str, ...] = SHAPE_DIMS, ranges: dict[str, tuple[float, float]] | None = None,
-                 kernels: tuple[str, ...] = SHAPE_KERNELS, key_fn: Callable[[dict], Any],
+                 kernels: tuple[str, ...] = SHAPE_KERNELS, categoricals: dict[str, tuple] | None = None,
+                 key_fn: Callable[[dict], Any],
                  feasible_fn: Callable[[dict], bool], restriction: float = RESTRICTION,
                  bandwidth: float = BANDWIDTH_SCALE, min_bandwidth: float = MIN_BANDWIDTH,
                  min_sample: int = MIN_SAMPLE, front_fn: Callable[[list[dict]], set] | None = None,
@@ -202,7 +203,12 @@ class ShapeTPE:
         self.fixed = dict(fixed or {})
         self.dims = tuple(d for d in dims if d not in self.fixed)
         self.ranges = {d: (lo, hi) for d, (lo, hi) in (ranges or SHAPE_RANGES).items() if d in self.dims}
-        self.kernels = tuple(k for k in kernels if "kernel" not in self.fixed)
+        # Each categorical is read on the frequencies the two parts put, not on a density (issue #140). The
+        # `kernels` argument is kept so a caller that names only the shape still works.
+        self.categoricals = {k: tuple(v) for k, v in (categoricals or {"kernel": kernels}).items()
+                             if k not in self.fixed}
+        for name in categoricals or {}:
+            self.categoricals.setdefault(name, tuple(categoricals[name]))
         self.key_fn = key_fn
         self.feasible_fn = feasible_fn
         self.restriction = restriction
@@ -260,10 +266,12 @@ class ShapeTPE:
                 point[dim] = rng.uniform(lo, hi)
                 named[dim] = ("the sample held no point to fit density on, so this value is a draw from the range "
                               f"the run was given ({lo} to {hi})")
-            if self.kernels:
-                point["kernel"] = rng.choice(self.kernels)
-                named["kernel"] = ("the sample held no point, so the shape is a draw from the shapes the run was "
-                                   "given, not a choice the density could make")
+            for name, choices in self.categoricals.items():
+                if not choices:
+                    continue
+                point[name] = rng.choice(choices)
+                named[name] = (f"the sample held no point, so the {name} is a draw from the values the run was "
+                               "given, not a choice the density could make")
             return {"point": point, "named_by": named, "good_part": dict(self.good_part)}
 
         good, rest = self._split()
@@ -288,14 +296,16 @@ class ShapeTPE:
             named[dim] = ("the good density proposed it, read against the rest of the sample"
                           if best_x is not None else "no candidate scored on the density, so the draw is the value")
 
-        if self.kernels:
-            good_counts = {k: sum(1 for p in good if p.get("kernel") == k) for k in self.kernels}
-            rest_counts = {k: sum(1 for p in rest if p.get("kernel") == k) for k in self.kernels}
-            scores = {k: math.log(max(good_counts[k], 1e-12)) - math.log(max(rest_counts[k], 1e-12))
-                      for k in self.kernels}
-            best_k = max(scores, key=lambda k: scores[k])
-            point["kernel"] = best_k
-            named["kernel"] = ("the shape the good part put most often, read against the frequencies the rest put"
-                               if sum(good_counts.values()) else "the sample held no feasible point, so the shape "
-                               "is a draw")
+        for name, choices in self.categoricals.items():
+            if not choices:
+                continue
+            good_counts = {c: sum(1 for p in good if p.get(name) == c) for c in choices}
+            rest_counts = {c: sum(1 for p in rest if p.get(name) == c) for c in choices}
+            scores = {c: math.log(max(good_counts[c], 1e-12)) - math.log(max(rest_counts[c], 1e-12))
+                      for c in choices}
+            best_c = max(scores, key=lambda c: scores[c])
+            point[name] = best_c
+            named[name] = (f"the {name} the good part put most often, read against the frequencies the rest put"
+                           if sum(good_counts.values()) else
+                           f"the sample held no feasible point, so the {name} is a draw")
         return {"point": point, "named_by": named, "good_part": dict(self.good_part)}

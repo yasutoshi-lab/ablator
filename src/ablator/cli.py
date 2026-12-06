@@ -2096,9 +2096,13 @@ def cmd_edit(args: argparse.Namespace) -> int:
         if not result.get("edit_applied", True):
             return _no_choice(result)
     if not use_split:
+        # The direction the winning trial acquired, not the one the call started from: a run that searched the
+        # acquisition has to save the intervention the gates were measured on (issue #140, review round 1).
         edit_stats = apply_final_edit(
-            model, edit_direction, result["alpha_attn"], result["alpha_mlp"], kernel,
+            model, result.get("direction_acquired") or edit_direction,
+            result["alpha_attn"], result["alpha_mlp"], kernel,
             find_edit_modules(model, args.moe_experts), norm_mode=args.norm_mode,
+            excluded=search.excluded["excluded"], rows_by_layer=search.rows_by_layer,
         )
 
     # The router arm is read apart from the projection. The edit path writes no row on the module the name puts on

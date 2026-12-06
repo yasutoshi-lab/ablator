@@ -87,10 +87,11 @@ def test_the_acquisition_names_the_rows_and_the_weights_it_read_by():
     per_layer, record = acquire(stack, "per_layer", layer_count=10)
     assert record["read"] == "every row" and "row of the layer its name puts" in record["read_named_by"]
 
+    # A position just past row 7 mixes mostly row 7, not row 8 (issue #140, review round 1).
     mixed, record = acquire(stack, "interpolated", index=7.4, layer_count=10)
     assert record["read"] == [7, 8]
-    assert math.isclose(record["weights"][7], 0.4) and math.isclose(record["weights"][8], 0.6)
-    assert torch.allclose(mixed, 0.4 * stack[7] + 0.6 * stack[8])
+    assert math.isclose(record["weights"][7], 0.6) and math.isclose(record["weights"][8], 0.4)
+    assert torch.allclose(mixed, 0.6 * stack[7] + 0.4 * stack[8])
     assert "not a row the model put" in record["reading_named_by"]
 
     # A position that lands on one row is not a mix of two.

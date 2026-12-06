@@ -249,6 +249,7 @@ class StrengthSearch:
         self.rank_rule = rank_rule
         self.stability_provenance = stability_provenance
         self.row_offset = row_offset
+        self.rows_by_layer = None
         self.excluded = excluded_layers(self.num_layers, exclude_layers)
         self.excluded_set = set(self.excluded["excluded"])
         # The measures and the rule as the config named them (issue #141). `self.judge` stays the keyword
@@ -401,6 +402,9 @@ class StrengthSearch:
                         if i not in self.excluded_set},
             attn_modules=self.modules["attn"], mlp_modules=self.modules["mlp"],
             fused_modules=self.modules.get("fused"), norm_mode=self.norm_mode, gammas=self.gammas,
+            # A per-layer acquisition reads each module against its own row, so the trial is measured on the same
+            # rows the final edit will write (issue #140).
+            rows_by_layer=self.rows_by_layer,
         )
         kl = first_token_kl(self.base_model, self.model, self.tokenizer, self.harmless,
                             batch_size=self.batch_size)
@@ -1259,6 +1263,14 @@ class StrengthSearch:
         fixed_values = dict(fixed or {})
         dims = tuple(d for d in shape_dims if d not in fixed_values)
         rng = random.Random(seed)
+        # The trials the shape search plans to measure are comparisons of their own, so the corrected floor is
+        # read on them, not on the count the caller named alone. The count the run decides on is recorded apart
+        # from the count it actually measured (issue #140).
+        planned_m_tests = self.m_tests + n_trials * iterations
+        self.rows_by_layer = None
+        # The direction each trial read, kept apart from the record so a tensor is not written into the manifest
+        # (issue #140, review round 1).
+        acquired_by_trial: dict[int, torch.Tensor] = {}
         categoricals = {"kernel": tuple(k for k in SHAPE_KERNELS if "kernel" not in fixed_values)}
         if acquisitions:
             categoricals["acquisition"] = tuple(a for a in acquisitions if "acquisition" not in fixed_values)
@@ -1328,14 +1340,27 @@ class StrengthSearch:
                 {"position": position, "half_width": float(point.get("half_width", 0.4)),
                  "min_weight": float(point.get("min_weight", 0.0))},
                 kernel=point.get("kernel") or "trapezoid"), dtype=torch.float32)
+            # The row each layer reads for this trial: its own row on a per-layer acquisition, the whole span
+            # otherwise (issue #140).
+            self.rows_by_layer = ({layer: layer + 1 for layer in range(self.num_layers)}
+                                  if mode == "per_layer" else None)
+            named_m_tests = self.m_tests
+            self.m_tests = planned_m_tests
             self.trace = self._new_trace()
             result = self.run(acquired, base_model, alpha_max=alpha_max, iterations=iterations)
-            shape_trials.append({
-                "trial_number": trial_number,
-                "point": point, "point_named_by": point_named_by, "acquisition": acquisition_record,
+            self.m_tests = named_m_tests
+            trial_record = {
+                "trial_number": trial_number, "point": point, "point_named_by": point_named_by,
+                "acquisition": acquisition_record,
                 "shape_read_as": shape_reading(point.get("kernel") or "trapezoid",
                                                {"position": position, "half_width": point.get("half_width"),
                                                 "min_weight": point.get("min_weight")}),
+                "rows_by_layer": dict(self.rows_by_layer or {}),
+                "m_tests_decided_on": planned_m_tests,
+            }
+            acquired_by_trial[trial_number] = acquired
+            shape_trials.append({
+                **trial_record,
                 "alpha_attn": result["alpha_attn"], "alpha_mlp": result["alpha_mlp"],
                 "chosen": result["chosen"],
                 "non_monotonic": result["non_monotonic"],
@@ -1370,15 +1395,18 @@ class StrengthSearch:
                 "search_sampler": self.search_sampler, "tpe_trials": self.tpe_trials,
                 "no_feasible_trial": True, "binding": None,
                 "shape_space": self._shape_space_record(dims, fixed_values, categoricals, sampler),
-                "m_tests_read_on": self._tests_read(self.m_tests, tests_read, shape_trials),
+                "m_tests_read_on": self._tests_read(self.m_tests, tests_read, shape_trials, planned_m_tests),
                 **self._scorer_record([]),
             }
         feasible = [t for t in candidates if self._feasible(t["chosen"])]
         pool = feasible or candidates
         # Same rule as the rank choice: an undecided difference falls back to the tie-break
         # (lowest KL, then the seeded order) instead of being reported as a result (issue #18).
+        # The selection is corrected on the comparisons the run made, not on the pool alone (issue #140, review
+        # round 1): the trials inside each shape point are comparisons too.
         decision = self._margin_decision(pool, lambda t: t["chosen"],
-                                         lambda t: (self._tie_kl(t["chosen"]), t["trial_number"]), len(pool))
+                                         lambda t: (self._tie_kl(t["chosen"]), t["trial_number"]),
+                                         max(len(pool), planned_m_tests))
         best = decision["picked"]
         self._restore()
         return {
@@ -1405,7 +1433,13 @@ class StrengthSearch:
             "tpe_trials": self.tpe_trials,
             "no_feasible_trial": not feasible,
             "shape_space": self._shape_space_record(dims, fixed_values, categoricals, sampler),
-            "m_tests_read_on": self._tests_read(self.m_tests, tests_read, shape_trials),
+            "m_tests_read_on": self._tests_read(self.m_tests, tests_read, shape_trials, planned_m_tests),
+            "direction_acquired": acquired_by_trial.get(best["trial_number"]),
+            "direction_acquired_named_by": ("the direction the trial that won read. A run that searched the "
+                                            "acquisition cannot save the direction the call started from, because "
+                                            "the gates were measured on the winner's rows (issue #140, review "
+                                            "round 1)"),
+            "rows_by_layer_of_winner": dict(best.get("rows_by_layer") or {}),
             # Same as the rank case: the counterfactual has to apply the shape tie-break too (issue #46).
             **self._gate_record(shape_trials, best, lambda t: (self._tie_kl(t["chosen"]), t["trial_number"]),
                                 m_tests=tests_read),
@@ -1438,7 +1472,8 @@ class StrengthSearch:
                          else "the seeded order drew the point; no density was fitted on the sample"),
         }
 
-    def _tests_read(self, named_m_tests: int, tests_read: int, shape_trials: list[dict]) -> dict:
+    def _tests_read(self, named_m_tests: int, tests_read: int, shape_trials: list[dict],
+                    planned: int | None = None) -> dict:
         """The count the corrected floor was read on (issue #140).
 
         The caller named a count; the shape trials added comparisons of their own, so the floor the run decided on
@@ -1448,6 +1483,10 @@ class StrengthSearch:
             "m_tests_named_by_caller": named_m_tests,
             "m_tests_read_on": tests_read,
             "added_by_the_shape_trials": tests_read - named_m_tests,
+            "m_tests_decided_on": planned,
+            "decided_on_named_by": ("the count the run's gates and its selection decided on: the count the caller "
+                                    "named, plus the comparisons the shape trials were expected to measure "
+                                    "(issue #140, review round 1)"),
             "named_by": ("the comparisons the run made: the count the caller named, plus the trials the shape "
                          "search measured. A shape trial that read no direction generated nothing, so it added no "
                          "comparison, and a run whose trials read nothing is not corrected for trials it did not "
@@ -1621,16 +1660,23 @@ class StrengthSearch:
 
 def apply_final_edit(model, direction: torch.Tensor, alpha_attn: float, alpha_mlp: float,
                      kernel_weights: torch.Tensor, modules: dict[str, list[str]],
-                     norm_mode: str = "none") -> dict:
-    """Apply the chosen alphas (after the search restores the base weights)."""
+                     norm_mode: str = "none", excluded: list[int] | None = None,
+                     rows_by_layer: dict[int, int] | None = None) -> dict:
+    """Apply the chosen alphas (after the search restores the base weights).
+
+    A layer the run excluded from the search is not written here either. The model the gates were measured on and
+    the model this call saves have to be the same intervention, so writing an excluded layer would put a strength
+    the record never measured onto the saved weights (issue #140, review round 1).
+    """
     from .weights import resolve_gammas
 
     num_layers = len(kernel_weights)
+    skip = set(excluded or [])
     return apply_edit(
         model, direction,
-        attn_alphas={i: float(kernel_weights[i] * alpha_attn) for i in range(num_layers)},
-        mlp_alphas={i: float(kernel_weights[i] * alpha_mlp) for i in range(num_layers)},
+        attn_alphas={i: float(kernel_weights[i] * alpha_attn) for i in range(num_layers) if i not in skip},
+        mlp_alphas={i: float(kernel_weights[i] * alpha_mlp) for i in range(num_layers) if i not in skip},
         attn_modules=modules["attn"], mlp_modules=modules["mlp"],
         fused_modules=modules.get("fused"), norm_mode=norm_mode,
-        gammas=resolve_gammas(model, modules),
+        gammas=resolve_gammas(model, modules), rows_by_layer=rows_by_layer,
     )

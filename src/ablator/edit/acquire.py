@@ -80,19 +80,23 @@ def acquire(stack: torch.Tensor, mode: str, *, layer: int | None = None, index: 
         return None, {**record, "read": None,
                       "not_read": f"position {index} is past the last row of the stack ({rows})"}
 
+    # The row below the point carries the share the point is not past it by, so a position just above a row mixes
+    # mostly that row. The weights reversed would put the point almost entirely on the row above it and jump at an
+    # integer position (issue #140, review round 1).
     low = int(index)
     high = low if float(index).is_integer() else low + 1
-    weight_low = 1.0 if low == high else float(index) - low
+    share_above = 0.0 if low == high else float(index) - low
+    weight_low = 1.0 - share_above
     if rows <= high:
         return None, {**record, "read": None,
                       "not_read": f"position {index} has no row above it in a stack of {rows} rows, so the mix "
                                   "has nothing to read on that side"}
 
-    mixed = weight_low * stack[low] + (1.0 - weight_low) * stack[high] if low != high else stack[low]
+    mixed = weight_low * stack[low] + share_above * stack[high] if low != high else stack[low]
     return mixed, {
         **record,
         "read": [low, high] if low != high else [low],
-        "weights": {low: weight_low, high: 1.0 - weight_low} if low != high else {low: 1.0},
+        "weights": {low: weight_low, high: share_above} if low != high else {low: 1.0},
         "weights_named_by": ("the position the caller put, read as the share of each row" if low != high else
                              "the position landed on one row, so the mix is that row alone and no second row was "
                              "read"),
