@@ -4549,11 +4549,6 @@ def cmd_heal(args: argparse.Namespace) -> int:
           "(issue #14)")
 
     pairs_path = Path(args.pairs) if args.pairs else run_dir / "eval" / "paired" / "pairs.jsonl"
-    # The training set an earlier call wrote is read before this call rewrites it from the current audit, since
-    # a post-training eval was trained on that set, not on the one written here (issue #412, PR #452 review
-    # round 3).
-    prior_training_set = run_dir / "heal" / "pairs.jsonl"
-    prior_training_prompts = heal_mod._prompts_in(prior_training_set) if prior_training_set.is_file() else None
     # The trigger decides what this call writes. A run that did not trigger writes no training set, and a call
     # that only decides trains nothing, so the check is read against the writes this call plans and a decision
     # that writes nothing is not refused for a record it does not touch (issue #49). An audit that is on disk
@@ -4664,10 +4659,11 @@ def cmd_heal(args: argparse.Namespace) -> int:
         after_run = after_path if after_path.is_dir() else after_path.parent.parent
         after_manifest = manifest_mod.load(after_run) if (after_run / manifest_mod.MANIFEST_NAME).exists() else None
         after = heal_mod.load_eval(after_path, after_manifest)
-        # The overlap is counted on the prompts the evaluated model was trained on: the adapter's own copy, or
-        # the training set an earlier call wrote, read before this call rewrote it. With neither, the pass is not
-        # decided (issue #412, PR #452 review rounds 1 to 3).
-        evidence = heal_mod.training_evidence(run_dir, prior_training_prompts)
+        # The overlap is counted on the prompts the evaluated model was trained on: the adapter's own copy, and the
+        # set the caller names for a model trained elsewhere. `heal/pairs.jsonl` is this command's decision output and
+        # is rewritten from the current audit, so it is not read as that evidence. With none, the pass is not decided
+        # (issue #412, PR #452 review rounds 1 to 4).
+        evidence = heal_mod.training_evidence(run_dir, Path(args.trained_on) if args.trained_on else None)
         if evidence["prompts"] is None:
             overlap = {"checked": False, "blocks": True, "reason": evidence["reason"]}
         else:
@@ -6002,6 +5998,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the post-training evaluation to read the pass condition against: a run directory "
                         "(its eval sections and the conditions its own eval event recorded), or a single "
                         "saved result. Without it the pass condition is not decided, only the trigger is")
+    p.add_argument("--trained-on", default=None,
+                   help="the training pairs (JSONL with a `prompt` field) a model trained outside this run learned. "
+                        "The pass counts the post-training divergence set against them and against the copy an "
+                        "adapter this run trained keeps beside it; with neither, the pass is not decided")
     p.add_argument("--m-tests", type=int, default=1,
                    help="the number of comparisons the heal makes, which sets the corrected floor the "
                         "before/after difference is read against (issue #12)")

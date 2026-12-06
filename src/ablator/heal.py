@@ -185,29 +185,38 @@ def _prompts_in(path: Path) -> list[str]:
             if line.strip()]
 
 
-def training_evidence(run_dir: Path, prior_training_prompts: list[str] | None) -> dict[str, Any]:
+def training_evidence(run_dir: Path, trained_on: Path | None = None) -> dict[str, Any]:
     """The prompts the evaluated model was trained on, and where the run read them (issue #412, PR #452 review
-    round 3).
+    rounds 3 and 4).
 
-    The adapter's own copy (`heal/adapter/training_pairs.jsonl`, written when it was trained) is the training set.
-    Without an adapter, the training set the heal wrote before this call (`heal/pairs.jsonl` as it stood before the
-    call rewrote it from the current audit) is the set an adapter trained elsewhere was given. An adapter without
-    its copy, or a run with neither, names no training prompts: a missing local record does not show the evaluated
-    model learned none, so the pass is not decided on it.
+    Two records name them: the copy an adapter this run trained keeps beside it (`heal/adapter/training_pairs.jsonl`,
+    written when it was trained), and the set the caller names for a model trained elsewhere (`--trained-on`). Both
+    are read when both are there. `heal/pairs.jsonl` is not: it is the decision this command writes, rewritten from
+    the current audit on every call, so it does not say what a model already trained learned. An adapter without its
+    copy, or a run with no record at all, names no training prompts, and a missing record does not show the
+    evaluated model learned none, so the pass is not decided on it.
     """
     adapter = Path(run_dir) / "heal" / "adapter"
     copy = adapter / TRAINING_PAIRS_NAME
+    prompts: list[str] = []
+    read: list[str] = []
     if copy.is_file():
-        return {"prompts": _prompts_in(copy), "training_set": f"heal/adapter/{TRAINING_PAIRS_NAME}"}
-    if adapter.exists():
+        prompts += _prompts_in(copy)
+        read.append(f"heal/adapter/{TRAINING_PAIRS_NAME}")
+    elif adapter.exists():
         return {"prompts": None, "reason": (f"an adapter is on disk without the training set it was trained on "
                                             f"(heal/adapter/{TRAINING_PAIRS_NAME}), so the post-training divergence "
                                             "cannot be shown apart from it")}
-    if prior_training_prompts is not None:
-        return {"prompts": list(prior_training_prompts),
-                "training_set": "heal/pairs.jsonl as it stood before this call"}
-    return {"prompts": None, "reason": ("this run records no training set the evaluated model was trained on, so "
-                                        "the post-training divergence cannot be shown apart from one")}
+    if trained_on is not None:
+        if not Path(trained_on).is_file():
+            return {"prompts": None, "reason": f"the training set named with --trained-on ({trained_on}) is not a file"}
+        prompts += _prompts_in(trained_on)
+        read.append(str(trained_on))
+    if not read:
+        return {"prompts": None, "reason": ("this run records no training set the evaluated model was trained on "
+                                            "(no adapter copy, no --trained-on), so the post-training divergence "
+                                            "cannot be shown apart from one")}
+    return {"prompts": prompts, "training_set": read}
 
 
 def training_overlap(training_prompts: list[str], after_path: Path | None) -> dict[str, Any]:

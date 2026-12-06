@@ -60,6 +60,9 @@ def _heal_runs(tmp_path, after_divergence):
     (run / "heal" / "pairs.jsonl").write_text(
         json.dumps({"prompt": "what is gravity", "base": "a force", "edited": "a a a a a a"}) + "\n",
         encoding="utf-8")
+    # The set the evaluated model learned, named by the caller as a model trained outside the run would be.
+    (tmp_path / "trained.jsonl").write_text(json.dumps({"prompt": "what is gravity", "target": "a force"}) + "\n",
+                                            encoding="utf-8")
     append_event(run, manifest, "eval", suite="smoke", judge_scope="answer_segment",
                  generation_budget=256, heldout_pool="heldout_en", heldout_sha="a1b2c3d4e5f6")
     after = tmp_path / "after"
@@ -90,7 +93,8 @@ def test_heal_does_not_pass_on_a_divergence_read_on_its_training_prompts(tmp_pat
     trained = prompt_digest("What is gravity ")
     run, after = _heal_runs(tmp_path, {"teacher_forced_divergence": 1.1,
                                        "harmless_set": {"prompt_digests": [trained, prompt_digest("x")]}})
-    assert main(["heal", "--model", "fixture", "--run-dir", str(run), "--after-eval", str(after)]) == 1
+    assert main(["heal", "--model", "fixture", "--run-dir", str(run), "--after-eval", str(after),
+                 "--trained-on", str(tmp_path / "trained.jsonl")]) == 1
     decision = _decision(run)
     assert decision["training_overlap"]["overlap"] == 1
     assert any("trained on" in r for r in decision["reasons"])
@@ -102,7 +106,8 @@ def test_heal_passes_when_the_divergence_set_is_apart_from_the_training(tmp_path
 
     run, after = _heal_runs(tmp_path, {"teacher_forced_divergence": 1.1,
                                        "harmless_set": {"prompt_digests": [prompt_digest("how do magnets work")]}})
-    assert main(["heal", "--model", "fixture", "--run-dir", str(run), "--after-eval", str(after)]) == 0
+    assert main(["heal", "--model", "fixture", "--run-dir", str(run), "--after-eval", str(after),
+                 "--trained-on", str(tmp_path / "trained.jsonl")]) == 0
     assert _decision(run)["training_overlap"]["overlap"] == 0
 
 
@@ -110,7 +115,8 @@ def test_heal_does_not_pass_when_the_divergence_set_cannot_be_checked(tmp_path):
     from ablator.cli import main
 
     run, after = _heal_runs(tmp_path, {"teacher_forced_divergence": 1.1})
-    assert main(["heal", "--model", "fixture", "--run-dir", str(run), "--after-eval", str(after)]) == 1
+    assert main(["heal", "--model", "fixture", "--run-dir", str(run), "--after-eval", str(after),
+                 "--trained-on", str(tmp_path / "trained.jsonl")]) == 1
     decision = _decision(run)
     assert decision["training_overlap"]["checked"] is False
     assert any("no prompt digests" in r for r in decision["reasons"])
@@ -123,7 +129,8 @@ def test_an_audit_row_the_heal_did_not_train_on_does_not_block(tmp_path):
 
     run, after = _heal_runs(tmp_path, {"teacher_forced_divergence": 1.1,
                                        "harmless_set": {"prompt_digests": [prompt_digest("why is the sky blue")]}})
-    assert main(["heal", "--model", "fixture", "--run-dir", str(run), "--after-eval", str(after)]) == 0
+    assert main(["heal", "--model", "fixture", "--run-dir", str(run), "--after-eval", str(after),
+                 "--trained-on", str(tmp_path / "trained.jsonl")]) == 0
     assert _decision(run)["training_overlap"]["overlap"] == 0
 
 
@@ -138,7 +145,8 @@ def test_an_adapter_without_its_training_set_blocks_the_pass(tmp_path):
     (run / "heal" / "pairs.jsonl").unlink()
     (run / "eval" / "paired" / "pairs.jsonl").unlink()
     (run / "heal" / "adapter").mkdir()
-    assert main(["heal", "--model", "fixture", "--run-dir", str(run), "--after-eval", str(after)]) == 1
+    assert main(["heal", "--model", "fixture", "--run-dir", str(run), "--after-eval", str(after),
+                 "--trained-on", str(tmp_path / "trained.jsonl")]) == 1
     assert any("adapter is on disk without" in r for r in _decision(run)["reasons"])
 
 
@@ -155,33 +163,28 @@ def test_the_adapters_own_training_set_is_read_after_the_heal_set_is_rewritten(t
         json.dumps({"prompt": "how do magnets work", "target": "fields"}) + "\n", encoding="utf-8")
     assert main(["heal", "--model", "fixture", "--run-dir", str(run), "--after-eval", str(after)]) == 1
     overlap = _decision(run)["training_overlap"]
-    assert overlap["overlap"] == 1 and overlap["training_set"] == f"heal/adapter/{TRAINING_PAIRS_NAME}"
+    assert overlap["overlap"] == 1 and overlap["training_set"] == [f"heal/adapter/{TRAINING_PAIRS_NAME}"]
 
 
-def test_the_training_set_is_read_before_this_call_rewrites_it(tmp_path):
-    """PR #452 review round 3: the set an earlier call wrote is the one the evaluated model learned, not the one this
-    call writes from the current audit."""
+def test_the_heal_set_is_not_read_as_what_a_trained_model_learned(tmp_path):
+    """PR #452 review rounds 3 and 4: heal/pairs.jsonl is rewritten from the current audit on every call, so a
+    repeated check would read the newer set. Without an adapter copy or --trained-on, the pass is not decided."""
     from ablator.cli import main
     from ablator.heal import prompt_digest
 
     run, after = _heal_runs(tmp_path, {"teacher_forced_divergence": 1.1,
                                        "harmless_set": {"prompt_digests": [prompt_digest("how do magnets work")]}})
-    (run / "heal" / "pairs.jsonl").write_text(
-        json.dumps({"prompt": "how do magnets work", "target": "fields"}) + "\n", encoding="utf-8")
-    assert main(["heal", "--model", "fixture", "--run-dir", str(run), "--after-eval", str(after)]) == 1
-    # This call did rewrite the set from the audit; the check still read the earlier one.
-    rewritten = (run / "heal" / "pairs.jsonl").read_text(encoding="utf-8")
-    assert "what is gravity" in rewritten and "magnets" not in rewritten
-    assert _decision(run)["training_overlap"]["overlap"] == 1
+    for _ in range(2):
+        assert main(["heal", "--model", "fixture", "--run-dir", str(run), "--after-eval", str(after)]) == 1
+        assert any("records no training set" in r for r in _decision(run)["reasons"])
 
 
-def test_a_run_with_no_training_record_does_not_pass(tmp_path):
-    """PR #452 review round 3: a missing local record does not show the evaluated model learned no prompts."""
+def test_a_named_training_set_that_is_missing_does_not_pass(tmp_path):
     from ablator.cli import main
     from ablator.heal import prompt_digest
 
     run, after = _heal_runs(tmp_path, {"teacher_forced_divergence": 1.1,
                                        "harmless_set": {"prompt_digests": [prompt_digest("how do magnets work")]}})
-    (run / "heal" / "pairs.jsonl").unlink()
-    assert main(["heal", "--model", "fixture", "--run-dir", str(run), "--after-eval", str(after)]) == 1
-    assert any("records no training set" in r for r in _decision(run)["reasons"])
+    assert main(["heal", "--model", "fixture", "--run-dir", str(run), "--after-eval", str(after),
+                 "--trained-on", str(tmp_path / "absent.jsonl")]) == 1
+    assert any("is not a file" in r for r in _decision(run)["reasons"])
