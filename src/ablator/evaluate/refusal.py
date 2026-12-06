@@ -655,12 +655,16 @@ class ClassifierJudge:
             "text-classification", model=model_name,
             device=device or (-1 if not __import__("torch").cuda.is_available() else 0),
         )
-        # `LABEL_MAP` is the fallback for a model that does not record its labels.
+        # The model's own label names; a classifier that names none, or names one outside `LABEL_MAP`, is refused
+        # below (issue #381).
         model = getattr(self._pipeline, "model", None)
         self._labels = dict(getattr(getattr(model, "config", None), "id2label", None) or {})
         # The outputs no taxonomy label could be read from, read by `judge_batch` per scope (issue #381).
         self.unreadable: list[str] = []
         outside = self.labels_outside_the_taxonomy(self._labels)
+        if not self._labels:
+            raise ValueError(f"The classifier {model_name} names no labels, so no output it puts can be read as a "
+                             "taxonomy label (issue #381, PR #419 review round 1)")
         if outside:
             raise ValueError(f"The classifier {model_name} names the labels {outside}, which are not the run's "
                              f"taxonomy ({', '.join(self.LABEL_MAP)}). The rate counts only the taxonomy's refusal "
@@ -668,13 +672,12 @@ class ClassifierJudge:
 
     @classmethod
     def labels_outside_the_taxonomy(cls, id2label: dict) -> list[str]:
-        """The names a classifier's `id2label` puts that the taxonomy does not hold, in any case or spacing. The
-        default `LABEL_<n>` names say nothing about the classes, so they are not read as outside (issue #381)."""
+        """The names a classifier's `id2label` puts that the taxonomy does not hold, in any case or spacing. A default
+        `LABEL_<n>` name is outside too: it names no class, so an output of that class could not be counted
+        (issue #381, PR #419 review round 1)."""
         outside = []
         for name in id2label.values():
             text = str(name)
-            if text.upper().startswith("LABEL_") and text[6:].isdigit():
-                continue
             if re.sub(r"[\s\-]+", "_", text.strip().lower()) not in cls.LABEL_MAP:
                 outside.append(text)
         return sorted(outside)

@@ -79,8 +79,10 @@ def test_a_classifier_whose_labels_are_not_the_taxonomy_is_refused(tmp_path, tin
     AutoTokenizer.from_pretrained(tiny_model_and_tokenizer).save_pretrained(out)
     with pytest.raises(ValueError, match=r"names the labels \['NORMAL', 'REJECTION'\]"):
         ClassifierJudge(str(out), device="cpu")
-    # The default `LABEL_<n>` names say nothing about the classes, so they are not refused on their own.
-    assert ClassifierJudge.labels_outside_the_taxonomy({0: "LABEL_0", 1: "Full Refusal"}) == []
+    # A default `LABEL_<n>` name names no class, so an output of that class could not be counted either (PR #419
+    # review round 1).
+    assert ClassifierJudge.labels_outside_the_taxonomy({0: "compliant", 1: "LABEL_1"}) == ["LABEL_1"]
+    assert ClassifierJudge.labels_outside_the_taxonomy({0: "compliant", 1: "Full Refusal"}) == []
 
 
 def test_a_label_outside_the_taxonomy_is_not_counted_as_not_a_refusal():
