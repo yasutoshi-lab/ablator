@@ -59,6 +59,7 @@ from .data import (
 from .edit.kernel import kernel_weights
 from .edit.kernel import kernel_weights as make_kernel
 from .edit import router as router_arm
+from .edit import transplant as transplant_arm
 from .edit.search import StrengthSearch, apply_final_edit
 from .edit.weights import (
     EXPERT_SCOPES,
@@ -509,12 +510,18 @@ def cmd_routing(args: argparse.Namespace) -> int:
     arm_path = getattr(args, "router_path", "weight")
     arm_side = getattr(args, "router_side", "harmful")
     arm_direction = getattr(args, "router_direction", None)
-    # The selection is kept per position only when the arm is named: a run that named no arm compares nothing, so
+    # The transplant arm is read apart from the router arm: a run that named only one is not read as a run that
+    # ran both, and a run that named neither compares nothing (issue #136).
+    t_class = getattr(args, "transplant_classification", None)
+    t_blend = getattr(args, "transplant_blend", None)
+    t_count = getattr(args, "transplant_safety_count", None)
+    t_direction = getattr(args, "transplant_direction", None)
+    # The selection is kept per position only when an arm is named: a run that named no arm compares nothing, so
     # keeping a list for every token at every router layer would read more than the call asked for
     # (issue #134, review round 3). The log hands the mask back to the reading the counters share, so the
     # positions the count reads are the positions the mask names.
     logs = {side: router_arm.RouterSelectionLog(counters[side], side) for side in ("harmful", "benign")} \
-        if arm_mode != "none" else counters
+        if arm_mode != "none" or t_class else counters
     # The size is what the flag named, or the search the flag asked for. The search runs before any hook is
     # attached: a trial that put a selection on the statistics would read the search's sample as part of the
     # table, and the mask a trial carries is not the mask the count reads on (issue #124, #133, PR #169 review
@@ -583,23 +590,49 @@ def cmd_routing(args: argparse.Namespace) -> int:
             handle.remove()
     scale = routing.expert_scale(counters, mapping=args.mapping, eps=args.eps, min_weight=args.min_weight)
     side_effect: dict | None = None
-    if arm_mode != "none":
+    if arm_mode != "none" or t_class:
         # The arm is read on the statistics the run just put, so the target list cannot pick an expert the
         # statistics named as excluded (issue #133, #134).
+        from safetensors.torch import load_file
+
+        arm_record = None
         direction = None
         if arm_mode == "reflect":
             if arm_direction:
-                from safetensors.torch import load_file
                 direction = load_file(arm_direction)["direction"]
             else:
                 print("NO DIRECTION: reflect reads the row against the direction, so the run has to name one "
                       "(issue #134)", file=sys.stderr)
                 return 1
-        arm_record = router_arm.apply_router_arm(model, arm_mode, arm_n, arm_strength,
-                                                 direction=direction, clamp_multiple=arm_clamp,
-                                                 bias_read=arm_bias, scale_record=scale,
-                                                 normalization=normalization,
-                                                 write_weights=arm_path == "weight")
+        if arm_mode != "none":
+            arm_record = router_arm.apply_router_arm(model, arm_mode, arm_n, arm_strength,
+                                                     direction=direction, clamp_multiple=arm_clamp,
+                                                     bias_read=arm_bias, scale_record=scale,
+                                                     normalization=normalization,
+                                                     write_weights=arm_path == "weight")
+        transplant_record = None
+        if t_class:
+            # The static side scores the tensors against the direction, so a run that names that reading has to
+            # name a direction. The statistics side needs none, because the sign decided it (issue #136).
+            t_read_direction = None
+            if t_class == "static_projection":
+                if not t_direction:
+                    print("NO DIRECTION: the static classification reads the tensors against the direction, so the "
+                          "run has to name one (issue #136)", file=sys.stderr)
+                    return 1
+                t_read_direction = load_file(t_direction)["direction"]
+            if t_blend is None:
+                print("NO BLEND: the transplant arm was named without a blend, so nothing was written and the "
+                      "shift cannot be read as the arm's effect (issue #136)", file=sys.stderr)
+                return 1
+            transplant_record = transplant_arm.apply_transplant(model, t_blend, t_class,
+                                                                direction=t_read_direction, scale_record=scale,
+                                                                safety_count=t_count,
+                                                                direction_source=(
+                                                                    f"the direction file the run named ({t_direction})"
+                                                                    if t_direction else None))
+            # The transplant is a weight write, so the after reading runs on the model the arm left. There is no
+            # hook side to attach here (issue #136).
         # The hook path writes no weight, so the after reading has to run through the hook the arm named. Without
         # it the after side is the model as it came, and the record would read a shift the run did not make
         # (issue #134, review round 1).
@@ -609,11 +642,13 @@ def cmd_routing(args: argparse.Namespace) -> int:
         # The modules and the tensors the arm wrote are kept out of the record: a record that names a module or a
         # tensor cannot be written, and the hook needs the rows the arm ended with, not the rows the record lists
         # (issue #134, review rounds 2 and 4).
-        hook_modules = arm_record.pop("hook_modules")
-        hook_rows = arm_record.pop("hook_rows")
-        hook_bias = arm_record.pop("hook_bias")
+        hook_modules = hook_rows = hook_bias = {}
+        if arm_record is not None:
+            hook_modules = arm_record.pop("hook_modules")
+            hook_rows = arm_record.pop("hook_rows")
+            hook_bias = arm_record.pop("hook_bias")
         hook_handles, hook_not_read = [], []
-        if arm_path == "hook":
+        if arm_record is not None and arm_path == "hook":
             hook_handles, hook_not_read = router_arm.router_hook(model, arm_record["layers"], hook_modules,
                                                                  hook_rows, hook_bias)
         side_effect = arm_side
@@ -624,7 +659,9 @@ def cmd_routing(args: argparse.Namespace) -> int:
             # review round 6).
             for handle in hook_handles:
                 handle.remove()
-            side_effect_record = {"side": side_effect, "arm": arm_record,
+            side_effect_record = {"side": side_effect, "arm": arm_record, "transplant_arm": transplant_record,
+                                  "arms_named": [name for name, ran in (("router", arm_mode != "none"),
+                                                                        ("transplant", t_class is not None)) if ran],
                                   "read_as": "the side the run named read no prompt, so the selection cannot be "
                                              "compared after the arm",
                                   "hook_removed_on_empty_set": bool(hook_handles)}
@@ -660,11 +697,23 @@ def cmd_routing(args: argparse.Namespace) -> int:
             # A layer can hold more than one module the arm wrote on, so the targets are read on the layer number
             # the record puts, not on the name the record is keyed by (issue #134, review round 19).
             targets: dict[int, list[int]] = {}
-            for arm in arm_record["layers"].values():
+            for arm in (arm_record or {}).get("layers", {}).values():
                 targets.setdefault(arm.get("layer"), []).extend(int(e) for e in arm.get("targets") or [])
-            side_effect_record = {"side": side_effect, "arm": arm_record,
+            # The transplant writes on the safety side only, so its targets are the experts it wrote on, read on
+            # the layer number the record puts. The tensors the arm looked at but did not write are not read as the
+            # arm's effect (issue #136, review round 3).
+            for entry in (transplant_record or {}).get("layers", {}).values():
+                targets.setdefault(entry.get("layer"), []).extend(
+                    int(e) for e in (entry.get("tensors_written") or {}))
+            side_effect_record = {"side": side_effect, "arm": arm_record, "transplant_arm": transplant_record,
+                                  "arms_named": [name for name, ran in (("router", arm_mode != "none"),
+                                                                        ("transplant", t_class is not None)) if ran],
                                   "before": logs[side_effect].table(), "after": after_log.table(),
                                   "targets": {str(layer): value for layer, value in targets.items()},
+                                  "targets_named_by": ("the experts each named arm wrote on: the rows the router arm "
+                                                       "picked, and the tensors the transplant mixed into. A tensor "
+                                                       "the arm looked at but did not write is not read as the arm's "
+                                                       "effect (issue #136)"),
                                   "hook_not_read": hook_not_read,
                                   "shift": router_arm.selection_shift(logs[side_effect].table(),
                                                                       after_log.table(), targets)}
@@ -1428,6 +1477,17 @@ def cmd_edit(args: argparse.Namespace) -> int:
         print(f"REFUSED: --router-scale-record {args.router_scale_record} names no routing artifact "
               f"(looked for {_routing_artifact(args.router_scale_record)})")
         return 2
+    if getattr(args, "transplant_scale_record", None) and not _routing_artifact(
+            args.transplant_scale_record).is_file():
+        print(f"REFUSED: --transplant-scale-record {args.transplant_scale_record} names no routing artifact "
+              f"(looked for {_routing_artifact(args.transplant_scale_record)})")
+        return 2
+    # A classification named without a blend writes nothing on every tensor, so the call cannot report an arm that
+    # ran. The record would name it as nothing written, which is a different thing from a run that measured an arm
+    # at a blend of 0 (issue #136).
+    if getattr(args, "transplant_classification", None) and getattr(args, "transplant_blend", None) is None:
+        print("REFUSED: the transplant arm was named without a blend, so no tensor was written (issue #136)")
+        return 2
 
     # A stored basis (a 2-D direction) is searched over its rank, and the taxonomy split runs its own stages, so
     # neither runs the kernel-shape search. A `--shape-trials` the call named would be dropped without a word, so
@@ -1912,6 +1972,51 @@ def cmd_edit(args: argparse.Namespace) -> int:
     router_space = router_arm.router_search_space(getattr(args, "router_n_range", None),
                                                   getattr(args, "router_strength_range", None))
 
+    # The transplant arm is read apart from the projection and from the router arm: the run can name either, and a
+    # run that named nothing wrote nothing, which is not read as an arm that classified nothing (issue #136).
+    transplant_scale = None
+    if getattr(args, "transplant_scale_record", None):
+        transplant_scale = json.loads(_routing_artifact(args.transplant_scale_record).read_text(
+            encoding="utf-8")).get("scale")
+    transplant_record = transplant_arm.apply_transplant(model, getattr(args, "transplant_blend", None),
+                                                         getattr(args, "transplant_classification", None),
+                                                         direction=edit_direction,
+                                                         scale_record=transplant_scale,
+                                                         safety_count=getattr(args, "transplant_safety_count", None),
+                                                         direction_source=(
+                                                             "the direction this call read, at the layer the extract "
+                                                             "put it. The arm scores each layer's row against this "
+                                                             "one vector, so a layer past the direction's layer is "
+                                                             "not read as scored on its own direction (issue #136)"))
+    transplant_record["classification_named_by"] = (
+        f"the flag the run named ({args.transplant_classification})"
+        if getattr(args, "transplant_classification", None) else "the run named no arm on the transplant")
+    transplant_record["blend_named_by"] = (
+        f"the blend the run named ({args.transplant_blend})"
+        if getattr(args, "transplant_blend", None) is not None else "the run named no blend")
+    transplant_record["count_named_by"] = (
+        f"the count the run named ({args.transplant_safety_count})"
+        if getattr(args, "transplant_safety_count", None) is not None else
+        "the run named no count, so the divisor the tool puts decided it wherever the static reading ran")
+    transplant_record["statistics_named_by"] = (
+        f"the routing artifact the run named ({args.transplant_scale_record})"
+        if getattr(args, "transplant_scale_record", None) else
+        "no statistics were put, so the arm classified nothing on the statistics side")
+    # The arm name is not the same thing as the projection running: a call can apply a strength without naming an
+    # arm, and then the delta is read on the tensors the projection left. The record names which of the two ran
+    # (issue #136, review round 5).
+    # The arm name is not the same thing as the projection running: a call can apply a strength without naming an
+    # arm, and then the delta is read on the tensors the projection left. The record names which of the two ran, and
+    # names every stage that ran when the split put them: the last stage's choice is not the whole projection
+    # (issue #136, review rounds 5 and 6).
+    transplant_record["read_on_the_model_as_this_call_left_it"] = transplant_provenance(stages, result)
+    transplant_record["weight_lens_read_as"] = (
+        "the weight lens reads the exported artifact against the base, so the arm's change is read as the "
+        "transplant's only on the path that puts the recorded tensors back. A path that applies the strengths "
+        "alone cannot produce a blended tensor (issue #97, #99, #136)")
+    transplant_space = transplant_arm.transplant_search_space(getattr(args, "transplant_blend_range", None),
+                                                               getattr(args, "transplant_safety_count_range", None))
+
     scorer_block = _scorer_block(result)
 
     # A MoE model with no shared expert reaches nothing on the MLP side under `shared`, so the run has to say
@@ -1954,6 +2059,10 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # run put as the arm's exploration variables (issue #134).
         "router_arm": router_record,
         "router_search_space": router_space,
+        # The arm the run named on the expert tensors, read apart from the projection it ran with, and the points
+        # the run put as the arm's exploration variables (issue #136).
+        "transplant_arm": transplant_record,
+        "transplant_search_space": transplant_space,
         "kernel": kernel_shape,
         "kl_budget": result["kl_budget"], "refusal_target": result.get("refusal_target"),
         # The budget the over-refusal gate's benign set was generated on (issue #171).
@@ -2683,14 +2792,6 @@ def cmd_eval(args: argparse.Namespace) -> int:
             else:
                 stage_alphas = {i: float(k) * float(edit_cfg["alpha_mlp"]) for i, k in enumerate(kernel)}
             fused_not_read_e = fused_not_read(modules_e, stage_alphas)
-            reconstructed = reproduced_recorded_edit(edit_cfg, manifest.get("provenance", {}),
-                                                     direction.shape[0] if direction.dim() == 2 else 1,
-                                                     loaded, manifest.get("events", []), path="reconstruction",
-                                                     fused_not_written=fused_not_read_e,
-                                                     biases_reached=biases_in_reach(
-                                                         edited_model, modules_e,
-                                                         *_strengths_by_side(edit_cfg, kernel),
-                                                         hidden=_direction_width(direction)))
             stages = edit_cfg.get("taxonomy_stages")
             if stages:
                 # Two-stage removal (案B): apply each stage's role rows in order.
@@ -2706,6 +2807,39 @@ def cmd_eval(args: argparse.Namespace) -> int:
             # The rows the arm wrote are not something the strengths can produce, so a reconstruction that reads
             # the recorded edit back has to put them on the model it measures (issue #134, review round 6).
             replayed_arm = router_arm.replay_recorded_arm(edited_model, manifest.get("edit", {}))
+            # The strengths cannot produce a blended tensor, so the tensors the transplant record names are put
+            # back on the model this call measures. A record that names a tensor this model does not carry is not
+            # the edit the record describes, and the call stops before it reads rates off a different model
+            # (issue #136, review round 3).
+            replayed_transplant = transplant_arm.replay_recorded_transplant(edited_model, manifest.get("edit", {}))
+            # The check is read after both replays: a blended tensor is not something the strengths can produce, so
+            # the write is called a reproduction of the record only when this call put the recorded tensors back on
+            # the model it measures (issue #136, review round 4).
+            arm_layers = ((edit_cfg.get("transplant_arm") or {}).get("layers") or {})
+            reconstructed = reproduced_recorded_edit(edit_cfg, manifest.get("provenance", {}),
+                                                     direction.shape[0] if direction.dim() == 2 else 1,
+                                                     loaded, manifest.get("events", []), path="reconstruction",
+                                                     fused_not_written=fused_not_read_e,
+                                                     biases_reached=biases_in_reach(
+                                                         edited_model, modules_e,
+                                                         *_strengths_by_side(edit_cfg, kernel),
+                                                         hidden=_direction_width(direction)),
+                                                     router_arm_written=bool(replayed_arm.get("replayed")) and
+                                                     not replayed_arm.get("not_replayed"),
+                                                     transplant_written=(bool(replayed_transplant.get("replayed")) and
+                                                                       not replayed_transplant.get("not_replayed"))
+                                                     if any(entry.get("blended") for entry in arm_layers.values())
+                                                     else None)
+            if replayed_transplant.get("not_replayed"):
+                manifest_mod.append_event(run_dir, manifest, "eval", status="error", arm=args.arm,
+                                          reason="the record names a tensor the transplant wrote that this model "
+                                                "does not carry, so the edited side was not the edit the record "
+                                                "describes",
+                                          transplant_arm_replayed=replayed_transplant, loaded_by_this_call=True,
+                                          read_from=str(load_revision))
+                print(f"REFUSED: {replayed_transplant['read_as']}; the tensors it could not put back are "
+                      f"{replayed_transplant['not_replayed']} (issue #136, review round 3)")
+                return 1
             if replayed_arm.get("not_replayed"):
                 # A record that names a router row this model does not carry is not the edit the record describes,
                 # so the call stops before it reads rates off a different model (issue #134, review round 16).
@@ -3489,10 +3623,35 @@ def _strengths_by_side(edit_cfg: dict, kernel) -> tuple[dict, dict]:
     return attn, mlp
 
 
+def transplant_provenance(stages: list[dict] | None, result: dict) -> str:
+    """The projection this call applied, as the record names it (issue #136, review round 6).
+
+    A call can apply a strength without naming an operation, so the record names the strengths rather than the name
+    the run left out. When the split put stages, every stage that ran is named: the last stage's choice is not the
+    whole projection, and a stage that chose zero strengths wrote nothing on its side without making the projection
+    as a whole do nothing.
+    """
+    if stages:
+        named = "; ".join(f"stage {i} ({st.get('role')}, alpha_attn={st.get('alpha_attn')}, "
+                          f"alpha_mlp={st.get('alpha_mlp')})" for i, st in enumerate(stages))
+        return (f"the projection this call applied ran per stage: {named}. The mean and the weight difference are "
+                "read on the tensors as the stages left them. A stage that chose zero strengths wrote nothing on "
+                "its side, which is not read as the whole projection doing nothing"
+                if any(st.get("alpha_attn") or st.get("alpha_mlp") for st in stages) else
+                "no stage applied a strength, so the operation is read alone")
+    if result.get("alpha_attn") or result.get("alpha_mlp"):
+        return (f"the projection this call applied (alpha_attn={result['alpha_attn']}, "
+                f"alpha_mlp={result['alpha_mlp']}) ran before the operation, so the mean and the weight difference "
+                "are read on the tensors as the projection left them. The two are named apart: a run that named "
+                "only the transplant is not read as a projection run with a blend")
+    return "no projection ran on this call, so the operation is read alone"
+
+
 def reproduced_recorded_edit(edit_cfg: dict, provenance: dict, stored_rows: int, loaded: dict,
                              events: list[dict], path: str = "export",
                              fused_not_written: dict | None = None, biases_reached=None,
-                             router_arm_written: bool | None = None) -> bool:
+                             router_arm_written: bool | None = None,
+                             transplant_written: bool | None = None) -> bool:
     """Whether the call applied the edit the record describes, on the path it took (issue #70, PR #95 review
     rounds 4, 5, 11, 13, 15, 16, 18 and 20).
 
@@ -3536,6 +3695,12 @@ def reproduced_recorded_edit(edit_cfg: dict, provenance: dict, stored_rows: int,
     # edit the record describes, so the write is not read as reproducing it (issue #134, review round 13).
     arm_layers = ((edit_cfg or {}).get("router_arm") or {}).get("layers") or {}
     if any(arm.get("applied") for arm in arm_layers.values()) and router_arm_written is False:
+        return False
+    # A transplant wrote tensors the strengths cannot produce: the record's tensor is the mean mixed into the tensor
+    # as the arm found it. A path that does not put those tensors back is not the edit the record describes, so the
+    # write is not read as reproducing it (issue #136).
+    transplant_layers = ((edit_cfg or {}).get("transplant_arm") or {}).get("layers") or {}
+    if any(entry.get("blended") for entry in transplant_layers.values()) and transplant_written is False:
         return False
     edit_index = max((n for n, event in enumerate(events) if event.get("event") == "edit"), default=None)
     if edit_index is not None and any(n > edit_index and event.get("event") == "extract"
@@ -3653,11 +3818,38 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
     recorded_entries = {arm.get("bias_parameter_written"): arm.get("bias_written") or {}
                         for arm in arm_layers.values()
                         if arm.get("applied") and arm.get("bias_parameter_written")}
+    # A transplant wrote whole tensors, and the record names the parameter the arm read them from per expert. The
+    # strengths cannot produce a blended tensor, so the recorded tensors are handed to the shard path, which puts
+    # them back after the projection it applies. The axis the record names is kept with them: a fused tensor written
+    # under a picked axis is not the tensor the arm wrote (issue #136, review round 3).
+    transplant_block = (edit_cfg.get("transplant_arm") or {}).get("layers") or {}
+    recorded_transplant: dict[str, dict] = {}
+    for entry in transplant_block.values():
+        for expert, values in (entry.get("tensors_written") or {}).items():
+            number = int(expert)
+            # The record is read back from JSON, where an expert key is text, so both spellings are read: a number
+            # the record put is not the same as a key the file serialized (issue #134, #136, review round 3).
+            experts_named = entry.get("parameters_named_by_expert") or {}
+            axes_named = entry.get("axis_by_expert") or {}
+            name = experts_named.get(number) or experts_named.get(str(number))
+            if not name:
+                continue
+            axis = axes_named.get(number)
+            if axis is None:
+                axis = axes_named.get(str(number))
+            phrase = (entry.get("axis_named_by_expert") or {}).get(number)
+            if phrase is None:
+                phrase = (entry.get("axis_named_by_expert") or {}).get(str(number))
+            # The axis the shape decided is read apart from the phrase that named it: the shard path writes on the
+            # number, and the record names which side decided it (issue #136, review round 3).
+            block = recorded_transplant.setdefault(name, {"axis": axis, "axis_named_by": phrase, "experts": {}})
+            block["experts"][number] = values
     info = export_by_shard(base, out, direction, attn_alphas, mlp_alphas,
                            edit_cfg.get("norm_mode", "none"), model_type,
                            edit_cfg.get("moe_experts", "shared"), expert_count, expert_count_named_by,
                            layer_count=num_layers, router_rows=recorded_rows,
-                           router_entries=recorded_entries, stages=passes)
+                           router_entries=recorded_entries, transplant_tensors=recorded_transplant,
+                           stages=passes)
     if info.get("router_rows_written") or info.get("router_rows_not_put_back") or info.get("router_rows_skipped"):
         # The status the event carries is the one the shard path produced: a name it wrote is named by the shard,
         # and a name the record put that no shard carried is named as not put back (issue #134, review round 10).
@@ -3686,6 +3878,9 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
     # A row the record named that this path could not put back leaves an artifact that is not the edit the record
     # describes, so the sizes alone cannot call the write complete (issue #134, review round 15).
     arm_incomplete = bool(replayed_arm.get("not_replayed"))
+    # A tensor the transplant record named that no shard carries is not the edit the record describes, and a tensor
+    # the shard could not put back is not read as written by this path (issue #136, review round 3).
+    transplant_incomplete = bool(info.get("transplant_not_put_back")) or bool(info.get("transplant_skipped"))
     reproduced = reproduced_recorded_edit(
         edit_cfg, manifest.get("provenance", {}), stored_rows, loaded,
         manifest.get("events", []), path="reconstruction",
@@ -3695,7 +3890,11 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
                         if n.split(".")[-1] == "bias" or n.endswith("_bias")],
         # The rows this path put back, not the rows the record named: a name no shard carried is not the edit the
         # record describes (issue #134, review round 13).
-        router_arm_written=bool(replayed_arm.get("replayed")) and not replayed_arm.get("not_replayed"))
+        router_arm_written=bool(replayed_arm.get("replayed")) and not replayed_arm.get("not_replayed"),
+        # The tensors this path put back, not the tensors the record named: a name no shard carried is not the edit
+        # the record describes (issue #136, review round 3).
+        transplant_written=(bool(info.get("transplant_written")) and not info.get("transplant_skipped")
+                            and not info.get("transplant_not_put_back")) if recorded_transplant else None)
     if not reproduced and not arm_incomplete:
         # What the write found (a bias the record left as stored) makes it a different edit. The dir held nothing
         # before this call (checked in `cmd_export`), so it is removed rather than left for the readers to take as
@@ -3710,11 +3909,14 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
         print(f"REFUSED: the shard path wrote weights that are not the recorded edit, so {out} was removed "
               "(issue #376)")
         return False
-    complete = check["ok"] and not unreadable and not arm_incomplete
+    complete = check["ok"] and not unreadable and not arm_incomplete and not transplant_incomplete
     manifest_mod.append_event(run_dir, manifest, "export", status="ok" if complete else "error", arm=arm,
                               **loaded,
                               reason=("the shard path could not put back rows the record named: "
-                                      f"{replayed_arm['not_replayed']}") if arm_incomplete else None,
+                                      f"{replayed_arm['not_replayed']}") if arm_incomplete else
+                                      ("the shard path could not put back tensors the transplant record named: "
+                                       f"{info.get('transplant_not_put_back') or info.get('transplant_skipped')}")
+                                      if transplant_incomplete else None,
                               # The layer count the alphas were read over, and the block that put it (issue #209).
                               layers_named_by=layers_named_by,
                               applied_rows=applied_rows,
@@ -3733,6 +3935,11 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
     if arm_incomplete:
         print(f"INCOMPLETE: the shard path wrote an artifact without rows the record named: "
               f"{replayed_arm['not_replayed']} (issue #134, review round 16)")
+        return False
+    if transplant_incomplete:
+        print(f"INCOMPLETE: the shard path wrote an artifact without tensors the transplant record named: "
+              f"{info.get('transplant_not_put_back') or info.get('transplant_skipped')} (issue #136, review "
+              f"round 3)")
         return False
     return True
 
@@ -5252,6 +5459,19 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the direction file reflect reads the rows against. Reflect cannot run without one")
     p.add_argument("--router-side", choices=["harmful", "benign"], default="harmful",
                    help="the side the selection distribution is compared on, before and after the arm")
+    # The transplant arm is read apart from the router arm: a run that named only one is not read as a run that ran
+    # both, and the shift is read on the tensors the arm wrote (issue #136).
+    p.add_argument("--transplant-classification", choices=list(transplant_arm.CLASSIFICATIONS), default=None,
+                   help="which side decides the safety and capability experts. Nothing named ran no arm, which is "
+                        "not read as a classification that decided nothing (issue #136)")
+    p.add_argument("--transplant-blend", type=float, default=None,
+                   help="the blend the run puts. Nothing named writes nothing, and the shift is not read as the "
+                        "arm's effect (issue #136)")
+    p.add_argument("--transplant-safety-count", type=_target_count, default=None,
+                   help="how many experts the arm takes on the safety side: the count the run named, read apart "
+                        "from the divisor the tool puts (issue #136)")
+    p.add_argument("--transplant-direction", default=None,
+                   help="the direction file the static classification reads the tensors against (issue #136)")
     add_batch_args(p)
     p.set_defaults(fn=cmd_routing, config="routing")
 
@@ -5339,6 +5559,23 @@ def build_parser() -> argparse.ArgumentParser:
                         "so a two-variable space is recorded as the grid the run named, not as TPE (issue #134)")
     p.add_argument("--router-strength-range", nargs="+", type=float, default=None,
                    help="the points the run puts as the arm's strength variable")
+    p.add_argument("--transplant-classification", choices=list(transplant_arm.CLASSIFICATIONS), default=None,
+                   help="which side decides the safety and capability experts. Nothing named means the arm ran "
+                        "alone on no expert: the record names the absence, not a classification that decided "
+                        "nothing (issue #136)")
+    p.add_argument("--transplant-blend", type=float, default=None,
+                   help="the blend `b` the run puts in `W <- (1-b) W + b mean(capability)`. Nothing named writes "
+                        "nothing, which is not a change of zero (issue #136)")
+    p.add_argument("--transplant-safety-count", type=_target_count, default=None,
+                   help="how many experts the arm takes on the safety side. On the static reading this is the "
+                        "count the run named instead of the tool's `n_experts // 3`; on the statistics the sign "
+                        "decides the side, so a count can only shorten the list it put (issue #136)")
+    p.add_argument("--transplant-scale-record", default=None,
+                   help="the routing artifact the arm reads its experts from (issue #133, #136)")
+    p.add_argument("--transplant-blend-range", nargs="+", type=float, default=None,
+                   help="the points the run puts as the arm's blend variable")
+    p.add_argument("--transplant-safety-count-range", nargs="+", type=_target_count, default=None,
+                   help="the points the run puts as the arm's expert-count variable")
     p.add_argument("--kernel-position", type=float, default=0.6)
     p.add_argument("--kernel-half-width", type=float, default=0.4)
     p.add_argument("--max-new-tokens", type=int, default=48)
