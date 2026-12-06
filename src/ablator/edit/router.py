@@ -509,6 +509,7 @@ def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch
     hook_rows_by_layer: dict[int, torch.Tensor] = {}
     hook_bias_by_layer: dict[int, torch.Tensor | None] = {}
     looked_at, skipped = [], []
+    written_params: set[int] = set()
     count, count_named_by = expert_count_from(getattr(model, "config", None))
     # A run that named no arm wrote no row, so it does not look at the routers at all. A model that puts its
     # chooser outside a `layers.<index>` path cannot be read for a layer number, and an ordinary edit that asked
@@ -583,6 +584,17 @@ def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch
                                         f"{count_named_by} put, so the arm cannot say which row belongs to which "
                                         "expert")})
             continue
+        # A router can hold a child the name also puts on the router side (`router.gate` inside `router`). The
+        # parent's walk already wrote the child's parameter, so the child's own turn would apply the arm a second
+        # time on the weight path while the hook path applies it once. A parameter is written once (issue #134,
+        # review round 22).
+        owner_param = getattr(target, param_name_on_target)
+        if id(owner_param) in written_params:
+            skipped.append({"module": name, "parameters_named": seen,
+                            "read_as": (f"the parameter {wrote_param} was already written on the walk of an "
+                                        "enclosing module, so the arm is not applied to it a second time")})
+            continue
+        written_params.add(id(owner_param))
         arm = edit_router(rows, getattr(target, "bias", None), mode, n, strength,
                           direction=direction, layer=layer, clamp_multiple=clamp_multiple,
                           bias_read=bias_read, scale_record=scale_record, normalization=normalization)

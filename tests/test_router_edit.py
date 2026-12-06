@@ -693,3 +693,21 @@ def test_the_routing_artifact_is_read_from_the_directory_routing_writes(tmp_path
     assert _routing_artifact(str(tmp_path)) == tmp_path / "routing.json"
     other = tmp_path / "stats.json"
     assert _routing_artifact(str(other)) == other
+
+
+def test_a_router_nested_in_a_router_is_written_once():
+    """`router.gate` inside `router` is reached on the parent's walk and on its own, so the weight path would apply
+    the arm twice while the hook path applies it once (issue #134, review round 22)."""
+    model = fake_model()
+    model.config = {"num_experts": 4}
+    router = nn.Module()
+    router.gate = nn.Linear(HIDDEN, EXPERTS)
+    model.layers[0].router = router
+    before = router.gate.weight.detach().clone()
+    record = apply_router_arm(model, "suppress", 1, -5.0, scale_record=scale_record([]), write_weights=True)
+    picked = record["layers"]["layers.0.router.gate"]["targets"]
+    factor = max(0.0, 1.0 + (-5.0) / 10.0)
+    for j in range(EXPERTS):
+        want = before[j] * factor if j in picked else before[j]
+        assert torch.allclose(router.gate.weight.detach()[j], want, atol=1e-6)
+    assert any("already written" in s["read_as"] for s in record["modules_skipped"])
