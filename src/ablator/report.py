@@ -464,6 +464,17 @@ def _sufficiency_event(manifest: dict, arm: str | None, named: bool) -> dict | N
     return events[-1] if events else None
 
 
+def _signed(value) -> str:
+    """A movement printed with its sign, so a fall is not read as a rise (issue #379)."""
+    return f"{value:+}" if isinstance(value, (int, float)) and not isinstance(value, bool) else str(value)
+
+
+def _moved(value) -> str:
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or value == 0:
+        return "unchanged"
+    return "up" if value > 0 else "down"
+
+
 def _sufficiency_reading(event: dict, arm_name: str | None) -> tuple[dict | None, str]:
     """The arms the sufficiency event recorded, as the card reads them (issue #206).
 
@@ -482,12 +493,24 @@ def _sufficiency_reading(event: dict, arm_name: str | None) -> tuple[dict | None
     if entry.get("movement_pp") is None or arm_side.get("rate") is None or base_side.get("rate") is None:
         return None, entry.get("reason") or ("the sufficiency event recorded no comparison the card could read, "
                                              "so the hypothesis stays unanswered")
+    # The movement the claim was decided on is the one on the items every side shares; the pair's own reading can
+    # cover other items and even move the other way, so the note prints the shared one when the claim read it
+    # (issue #379, PR #417 review round 1).
+    common = ((claim.get("on_common") or {}).get("against_base") or {}).get("arm") or {}
+    # Each comparison names the population it was read on, so the note takes that name rather than assuming one
+    # (PR #417 review round 2).
+    shown = common if common.get("movement_pp") is not None else entry
+    shown_on = f"on {shown.get('basis') or 'a population the record did not name'}"
     return ({"arm": details.get("arm") or arm_name or "the arm", "rate": arm_side["rate"],
             "judged_n": arm_side.get("judged_n"), "base_rate": base_side["rate"],
             "base_judged_n": base_side.get("judged_n"),
             "read_on": "the arms the sufficiency event recorded",
-            "note": (f"the claim read {claim.get('claim') or 'undecided'}; the arm's movement against the base is "
-                     f"{entry.get('movement_pp')} pp against the floor {entry.get('floor_pp')}")},
+            # The sign is printed with the movement, so a claim read against the hypothesis is not taken for one
+            # read with it (issue #379). A False claim is printed as False, not as undecided.
+            "note": (f"the claim read {claim.get('claim') if claim.get('claim') is not None else 'undecided'}; "
+                     f"the arm's movement against the base {shown_on} is {_signed(shown.get('movement_pp'))} pp "
+                     f"(refusal {_moved(shown.get('movement_pp'))}) against the floor {shown.get('floor_pp')}"
+                     + (f"; {claim['reason']}" if claim.get("claim") is False and claim.get("reason") else ""))},
             "the sufficiency event this run wrote")
 
 

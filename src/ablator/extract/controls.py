@@ -773,8 +773,14 @@ def on_shared_items(side: dict[str, Any], shared: list[int]) -> dict[str, Any]:
 
 def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float = 0.05,
                   equivalence_pp: float = EQUIVALENCE_MARGIN_PP,
-                  noise: dict[str, Any] | None = None, run: dict[str, Any] | None = None) -> dict[str, Any]:
+                  noise: dict[str, Any] | None = None, run: dict[str, Any] | None = None,
+                  expected_sign: int | None = None) -> dict[str, Any]:
     """What the run can claim about the direction, given the controls it measured (issue #66).
+
+    `expected_sign` is the way the hypothesis says the refusal rate moves against the base: -1 for a removal (the
+    direction taken out lowers refusal), +1 for an addition (the direction put in raises it). An arm that clears
+    the floor the other way is an effect against the hypothesis, so it is not read as support for it (issue
+    #379). None reads the movement on either side, as before.
 
     `sides` is `base` plus the arm and the two controls, each carrying the rate, the denominator, the scope,
     the budget, the set it was read on, the representation the run injects and the per-item labels. The claim
@@ -796,7 +802,7 @@ def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float =
     noise = noise or {"status": "unmeasured", "noise_floor_pp": None}
     out = {"m_tests": m_tests, "alpha": alpha, "equivalence_pp": equivalence_pp, "common_items": None,
            "against_base": {}, "against_arm": {}, "on_common": {}, "claim": None, "reason": "",
-           "noise": noise, "run": run or {}}
+           "noise": noise, "run": run or {}, "expected_sign": expected_sign, "arm_sign": None}
     base = sides.get(BASE_SIDE) or {}
     if not _usable(base):
         out["reason"] = "the base side produced no rate, so the claim cannot be decided"
@@ -898,6 +904,16 @@ def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float =
         return out
 
     arm_sign = 1 if (arm_common.get("movement_pp") or 0) > 0 else -1
+    out["arm_sign"] = arm_sign
+    if expected_sign is not None and arm_sign != expected_sign:
+        # The arm clears the floor, but the refusal rate moves the way the hypothesis says it does not: the
+        # direction has an effect, and it is against the hypothesis the claim answers (issue #379).
+        out["claim"] = False
+        out["reason"] = ("the arm clears the corrected floor on the items every side shares, but the refusal rate "
+                         f"moves {'up' if arm_sign > 0 else 'down'} by {arm_common.get('movement_pp')} pp against "
+                         f"the base where the hypothesis says it moves {'up' if expected_sign > 0 else 'down'}, so "
+                         "the effect is against the hypothesis and is not read as support for it")
+        return out
     # A control that clears the corrected floor against the base is not a no-effect control, whatever its sign
     # is: the size the run holds constant, or the place it injects at, moves the behaviour on its own. The sign
     # says only whether that movement is the same effect as the arm's or an opposite one (issue #66, PR #76
