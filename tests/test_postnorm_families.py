@@ -112,14 +112,19 @@ def test_a_gemma4_moe_layer_is_refused_on_its_mlp_side_only():
     gammas = resolve_gammas(model, modules)
     assert set(gammas["mlp_not_exact"]) == {0, 1} and gammas["attn"][0] is not None
     r = torch.randn(32)
+    before = {n: p.detach().clone() for n, p in model.named_parameters()}
     with pytest.raises(ValueError, match="outputs summed"):
         apply_edit(model, r, attn_alphas={0: 1.0}, mlp_alphas={0: 1.0}, attn_modules=modules["attn"],
                    mlp_modules=modules["mlp"], gammas=gammas)
+    # The refusal comes before any write, so the attention side is not left edited (PR #418 review round 2).
+    assert all(torch.equal(p, before[n]) for n, p in model.named_parameters())
     apply_edit(model, r, attn_alphas={0: 1.0}, mlp_alphas={0: 0.0}, attn_modules=modules["attn"],
                mlp_modules=modules["mlp"], gammas=gammas)
     # The hook runs one strength on both sides of a layer, so a hooked layer reaches the MLP side.
     with pytest.raises(ValueError, match="outputs summed"):
         AblationHook(model, [0], r, {0: 1.0}, gammas=gammas).attach()
+    # No hook is left registered by the refused attach.
+    assert not any(m._forward_hooks for m in model.modules())
 
 
 def test_the_shard_path_refuses_the_same_checkpoints(tmp_path):

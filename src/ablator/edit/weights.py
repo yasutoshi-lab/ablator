@@ -1053,6 +1053,13 @@ def apply_edit(
                    "by_row": {"attn": [0.0] * rows.shape[0], "mlp": [0.0] * rows.shape[0]},
                    "fused": {}}
     gammas = gammas or {}
+    # Every side the strengths reach is checked before any weight is written, so a refusal leaves the model as it
+    # was rather than with its attention side already edited (issue #380, PR #418 review round 2).
+    for name in mlp_modules:
+        refuse_not_exact(gammas, "mlp", _layer_index(name), mlp_alphas.get(_layer_index(name), 0.0))
+    for entry in (fused_modules or []):
+        layer = _layer_index(entry["parameter"])
+        refuse_not_exact(gammas, "mlp", layer, mlp_alphas.get(layer, 0.0))
 
     fused_read = stats["fused"]
     for entry in (fused_modules or []):
@@ -1080,7 +1087,6 @@ def apply_edit(
             fused_read[name] = {"applied": False, "axis": axis, "experts": int(param.shape[axis]),
                                 "reason": "the alphas do not reach the layer the parameter sits on"}
             continue
-        refuse_not_exact(gammas, "mlp", layer, alpha)
         # The output side of each slice is named by the family, not by the shape: a family that computes `x @ W`
         # holds the hidden side last, and projecting the first axis there edits the input side (issue #261).
         side = entry.get("output_side", "first")
@@ -1159,7 +1165,6 @@ def apply_edit(
             alpha = alphas.get(_layer_index(name), 0.0)
             if alpha == 0.0:
                 continue
-            refuse_not_exact(gammas, kind, _layer_index(name), alpha)
             W = edit_tensor(model, name)
             if W is None or W.device.type == "meta":
                 continue
