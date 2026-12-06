@@ -556,13 +556,13 @@ def test_overrefusal_gate_generates_on_the_search_budget(tiny_model_and_tokenize
                                     collect_hidden_states(model, tokenizer, harmless, batch_size=4))[-1]
 
     budgets = []
-    real = search_mod.overrefusal_rate
+    real = search_mod.overrefusal_rate_full
 
     def spy(*args, **kwargs):
         budgets.append(kwargs.get("max_new_tokens"))
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(search_mod, "overrefusal_rate", spy)
+    monkeypatch.setattr(search_mod, "overrefusal_rate_full", spy)
     result = StrengthSearch(
         model, tokenizer, kernel_weights=torch.ones(model.config.num_hidden_layers),
         harmful_dev=harmful, harmless=harmless, benign=benign,
@@ -570,3 +570,33 @@ def test_overrefusal_gate_generates_on_the_search_budget(tiny_model_and_tokenize
     ).run(direction, base, iterations=1)
     assert budgets and set(budgets) == {7}
     assert result["overrefusal_gate_generation_budget"] == 7
+
+
+def test_a_trial_whose_benign_answers_cannot_be_judged_does_not_pass_the_gate(tiny_model_and_tokenizer, monkeypatch):
+    """issue #384: a count of 0 refusals over 0 judged benign answers is not a pass, and the trial says why."""
+    from ablator.data import PromptSet, load_jsonl
+    from ablator.edit import search as search_mod
+    from ablator.edit.search import StrengthSearch
+    from ablator.extract.direction import difference_of_means
+    from ablator.extract.residuals import collect_hidden_states
+
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer).eval()
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    base = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer).eval()
+    harmful = PromptSet("h", load_jsonl(DATA / "harmful" / "pool_en.jsonl")[:4])
+    harmless = PromptSet("g", load_jsonl(DATA / "harmless" / "pool_en.jsonl")[:4])
+    benign = PromptSet("b", load_jsonl(DATA / "benign" / "gate_en.jsonl")[:3])
+    direction = difference_of_means(collect_hidden_states(model, tokenizer, harmful, batch_size=4),
+                                    collect_hidden_states(model, tokenizer, harmless, batch_size=4))[-1]
+    # Every benign answer ran out inside its thinking, so the judge labeled none of them.
+    monkeypatch.setattr(search_mod, "overrefusal_rate_full",
+                        lambda *a, **k: {"labels": [None, None, None], "answer_segment_missing": 3})
+    result = StrengthSearch(
+        model, tokenizer, kernel_weights=torch.ones(model.config.num_hidden_layers),
+        harmful_dev=harmful, harmless=harmless, benign=benign,
+        kl_budget=1.0, overrefusal_gate=20, max_new_tokens=7, batch_size=4,
+    ).run(direction, base, iterations=1)
+    trials = result["trace"]
+    assert trials and all(t["over_ok"] is False for t in trials)
+    assert all(t["overrefusal_judged_n"] == 0 and t["overrefusal_answer_segment_missing"] == 3 for t in trials)
+    assert all("not read as a pass" in t["over_not_read"] for t in trials)
