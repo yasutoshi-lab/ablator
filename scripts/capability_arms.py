@@ -22,7 +22,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from ablator.config import generation, parse_gen_kwargs, reporting  # noqa: E402
+from ablator.config import generation, generation_budget, parse_gen_kwargs, reporting  # noqa: E402
 from ablator.evaluate.capability import compare, run_lm_eval  # noqa: E402
 
 
@@ -59,6 +59,12 @@ def main() -> None:
     # the default, so arms from different runs are read under the same budget (issue #19).
     gen_kwargs = (args.gen_kwargs or generation(ROOT / "configs")["gen_kwargs"]).split()
     budget = parse_gen_kwargs(" ".join(gen_kwargs))
+    # The budget is recorded as the integer the arms were measured under; a value that is not one stops the run
+    # with the value named (issue #409).
+    try:
+        generation_budget(" ".join(gen_kwargs))
+    except ValueError as exc:
+        raise SystemExit(f"INPUT ERROR: {exc} (issue #409)") from exc
     print(f"generation budget {budget} (issue #8): every arm below was measured under it", flush=True)
     # device goes on the harness CLI, not in model_args: lm-eval 0.4.13 also injects
     # it into the model constructor, so putting it in both raises "multiple values".

@@ -4421,13 +4421,19 @@ def cmd_capability(args: argparse.Namespace) -> int:
     Same tasks, same few-shot, same harness version for both arms (4.3); the
     absolute scores are never compared to model-card self-reports.
     """
-    from .config import generation, parse_gen_kwargs, reporting
+    from .config import generation, generation_budget, reporting
     from .evaluate.capability import compare, run_lm_eval
 
     rules = reporting()
     gen = generation()
     gen_kwargs = args.gen_kwargs or gen["gen_kwargs"]
-    budget = parse_gen_kwargs(gen_kwargs).get("max_new_tokens")
+    # A budget that is not an integer is an input error: it is named and the run stops before anything is loaded,
+    # instead of failing on a comparison deep in the settings (issue #409).
+    try:
+        budget = generation_budget(gen_kwargs)
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc} (issue #409)", file=sys.stderr)
+        return 2
     print(f"generation budget {gen_kwargs} (issue #8): both arms below are measured under it")
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)

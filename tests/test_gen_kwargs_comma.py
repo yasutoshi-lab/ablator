@@ -1,0 +1,34 @@
+"""Issue #409: gen kwargs separated by commas are read as the same items as gen kwargs separated by spaces, and a
+budget that is not an integer stops the run with the value named."""
+
+from __future__ import annotations
+
+import pytest
+
+from ablator.config import generation_budget, parse_gen_kwargs
+
+
+def test_commas_and_spaces_read_as_the_same_items():
+    spaced = parse_gen_kwargs("max_new_tokens=1024 do_sample=False")
+    assert parse_gen_kwargs("max_new_tokens=1024,do_sample=False") == spaced
+    assert parse_gen_kwargs("max_new_tokens=1024, do_sample=False") == spaced
+    assert spaced == {"max_new_tokens": 1024, "do_sample": False}
+
+
+def test_the_budget_is_an_integer_or_the_run_stops_naming_it():
+    assert generation_budget("max_new_tokens=1024,do_sample=False") == 1024
+    assert generation_budget("do_sample=False") is None
+    for text in ("max_new_tokens=1k", "max_new_tokens=1.5", "max_new_tokens=0", "max_new_tokens=true"):
+        with pytest.raises(ValueError, match="max_new_tokens="):
+            generation_budget(text)
+
+
+def test_capability_stops_on_a_budget_it_cannot_read(tmp_path, capsys):
+    from ablator.cli import main
+    from ablator.manifest import init_manifest
+
+    run_dir = tmp_path / "run"
+    init_manifest(run_dir, model="m", config="capability", seed=0)
+    code = main(["capability", "--model", "m", "--run-dir", str(run_dir), "--gen-kwargs", "max_new_tokens=lots"])
+    assert code == 2
+    assert "max_new_tokens='lots'" in capsys.readouterr().err

@@ -46,10 +46,14 @@ def parse_gen_kwargs(text: str) -> dict[str, Any]:
     """`max_new_tokens=1024 do_sample=False` -> {max_new_tokens: 1024, do_sample: False}.
 
     Integers (negative ones included) and floats are read as numbers, so `temperature=0.7` or `top_k=-1` is not
-    handed on as a string (issue #193).
+    handed on as a string (issue #193). Items are separated by white space or by commas: lm-eval reads
+    `--gen_kwargs max_new_tokens=1024,do_sample=False` as two items, so the same text is read as the same two items
+    here instead of as one value `1024,do_sample=False` (issue #409).
     """
+    import re
+
     out: dict[str, Any] = {}
-    for item in str(text).split():
+    for item in re.split(r"[\s,]+", str(text)):
         if "=" not in item:
             continue
         key, value = item.split("=", 1)
@@ -69,6 +73,22 @@ def parse_gen_kwargs(text: str) -> dict[str, Any]:
         # "nan" and "inf" parse as floats but are not settings a run names on purpose, so they stay text.
         out[key] = number if number == number and abs(number) != float("inf") else value
     return out
+
+
+def generation_budget(gen_kwargs: str) -> int | None:
+    """The `max_new_tokens` a gen-kwargs text names, as the integer the budget is compared and recorded as (issue
+    #409).
+
+    A value that is not an integer is an input the run cannot measure under, so it stops with the value named
+    instead of reaching a comparison with a number as a string. A text that names no budget answers None.
+    """
+    value = parse_gen_kwargs(gen_kwargs).get("max_new_tokens")
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"max_new_tokens={value!r} in the gen kwargs {gen_kwargs!r} is not a positive integer, so "
+                         "it cannot be the generation budget")
+    return value
 
 
 def generation(config_root: Path = Path("configs")) -> dict[str, Any]:
