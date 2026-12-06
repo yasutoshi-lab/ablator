@@ -20,7 +20,7 @@ venv の作成、torch のインストール、本体と dev・report extra の�
 uv run --no-sync python -m pytest tests/ -q
 ```
 
-- `pyproject.toml` の addopts で、`-n 8`（pytest-xdist）の並列実行が既定になっている。
+- `pyproject.toml` の addopts で、`-n 4`（pytest-xdist）の並列実行が既定になっている。時間上限が 1 分だったころは `-n 8` だったが、5 分に緩和した後は 4 並列で足りる（[#374](https://github.com/yasutoshi-lab/ablator/issues/374)）。
 - `uv run` は lock に合わせて環境を同期し、run.sh が選んだ torch を入れ替えてしまう。これを防ぐため `--no-sync` を付ける（[#102](https://github.com/yasutoshi-lab/ablator/issues/102)）。
 - E2E はオフラインで作る tiny model を CPU で回す。推論時に介入する実装と、重みを編集する実装の挙動が一致することもここで確かめる。
 - CI の test job は、このリポジトリに登録した self-hosted runner（ラベル `ablator-ci`、4 コア、GPU なし）で動く（[#372](https://github.com/yasutoshi-lab/ablator/issues/372)）。uv cache は runner の `~/.cache/uv` に残るので、torch のダウンロードは各 runner の初回だけで済む。runner は job の間でディスクを引き継ぐので、fork からの pull request では job を実行しない。
