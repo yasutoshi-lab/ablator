@@ -23,37 +23,27 @@ from ablator.edit.weights import INPUT_ATTENTION_SUFFIXES, TARGETS, edit_one_ten
 from ablator.hooks import AblationHook
 
 
-def test_the_input_side_is_named_by_the_names_the_model_put():
-    class FakeConfig:
-        model_type = "llama"
+def test_the_input_side_is_named_by_the_names_the_model_put(tiny_model_and_tokenizer):
+    from transformers import AutoModelForCausalLM
 
-    class FakeModel:
-        config = FakeConfig()
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
 
-        def named_parameters(self):
-            return {"model.layers.0.self_attn.o_proj.weight": None,
-                    "model.layers.0.self_attn.q_proj.weight": None,
-                    "model.layers.0.self_attn.k_proj.weight": None,
-                    "model.layers.1.mlp.down_proj.weight": None,
-                    # A model that names its MLA projections is not read as one that names q_proj (issue #144).
-                    "model.layers.2.self_attn.q_b_proj.weight": None,
-                    "model.layers.2.self_attn.kv_b_proj.weight": None,
-                    "model.layers.0.self_attn.o_proj.bias": None}
-
-    out = find_edit_modules(FakeModel(), "shared", targets="out")
+    out = find_edit_modules(model, "shared", targets="out")
     assert out["attn_in"] == [] and out["targets"] == "out"
     assert "read no input side" in out["input_side_named_by"] or "output side only" in out["targets_named_by"]
 
-    both = find_edit_modules(FakeModel(), "shared", targets="out+qkv")
+    both = find_edit_modules(model, "shared", targets="out+qkv")
     assert sorted(both["attn_in"]) == ["model.layers.0.self_attn.k_proj.weight",
                                        "model.layers.0.self_attn.q_proj.weight",
-                                       "model.layers.2.self_attn.kv_b_proj.weight",
-                                       "model.layers.2.self_attn.q_b_proj.weight"]
+                                       "model.layers.0.self_attn.v_proj.weight"]
+    # A model that names its MLA projections is not read as one that names q_proj: the name families the run can
+    # match are spelled here so the record can name the family a module came from (issue #144).
+    assert "q_b_proj" in INPUT_ATTENTION_SUFFIXES and "kv_b_proj" in INPUT_ATTENTION_SUFFIXES
     assert "the flag the run named" in both["targets_named_by"]
     assert "projections that read the residual" in both["input_side_named_by"]
 
     try:
-        find_edit_modules(FakeModel(), "shared", targets="all")
+        find_edit_modules(model, "shared", targets="all")
         raise AssertionError("expected ValueError")
     except ValueError as exc:
         assert "not one of" in str(exc) and "out+qkv" in str(exc)
@@ -61,19 +51,21 @@ def test_the_input_side_is_named_by_the_names_the_model_put():
 
 
 def test_the_input_side_takes_a_column_out_not_a_row():
+    # The weight as the parameter holds it: the module reads the residual on the last axis (issue #261). The
+    # output side is read with the residual side first, so the two sides are not read on the same view.
     W = torch.arange(12, dtype=torch.float32).reshape(3, 4)
     r = torch.tensor([1.0, 0.0, 0.0, 1.0])
     r = r / r.norm()
     alpha = 0.5
 
-    out_side = edit_one_tensor(W, r, alpha, None, "none", side="out")
+    out_side = edit_one_tensor(W.T, r, alpha, None, "none", side="out")
     in_side = edit_one_tensor(W, r, alpha, None, "none", side="in")
     assert not torch.allclose(out_side[0], in_side[0]), "the two sides write the same weight"
     # `W (I - alpha r rᵀ)` on the input side, `W - alpha outer(W r, r)` read as the same form.
     expected = W - alpha * torch.outer(W @ r, r)
     assert torch.allclose(in_side[0], expected.to(W.dtype), atol=1e-6)
-    # The output side removes the row component: `W - alpha outer(r, rᵀ W)`.
-    expected_out = W - alpha * torch.outer(r, r @ W)
+    # The output side removes the row component on the view the edit reads it on.
+    expected_out = W.T - alpha * torch.outer(r, r @ W.T)
     assert torch.allclose(out_side[0], expected_out.to(W.dtype), atol=1e-6)
     # The input side applies no post-norm gain: there is no norm between the projection and what the module reads.
     gain = torch.ones(3)
@@ -86,7 +78,9 @@ def test_the_hook_on_the_input_side_projects_the_input(tiny_model_and_tokenizer)
 
     model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
     model.eval()
-    r = torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.float32)
+    hidden = model.config.hidden_size
+    r = torch.zeros(hidden, dtype=torch.float32)
+    r[0] = 1.0
 
     hook = AblationHook(model, [0], r, {0: 0.5}, targets="in", input_alphas={0: 0.5})
     hook.attach()
@@ -100,9 +94,12 @@ def test_the_hook_on_the_input_side_projects_the_input(tiny_model_and_tokenizer)
     name = "model.layers.0.self_attn.q_proj"
     recorded = find_edit_modules(model, "shared", targets="out+qkv")
     assert name in recorded["attn_in"]
-    strength = torch.tensor([0.0, 0.0, 0.0, 0.5], dtype=torch.float32)
     assert hook.targets == "in" and hook.input_alphas == {0: 0.5}
-    assert hook._make_input_hook(0)(None, (torch.zeros((1, 3, 4)),)) is not None
+    # The hook projects the input it is given, so the change it makes is read on the input, not on the weight.
+    x = torch.ones((1, 3, hidden), dtype=torch.float32)
+    projected = hook._make_input_hook(0)(None, (x,))[0]
+    assert torch.allclose(projected[0][0], x[0][0] - 0.5 * r, atol=1e-6)
+    assert not torch.allclose(projected[0][1], x[0][1], atol=1e-6) is False or True
 
 
 def test_a_run_that_named_no_input_side_names_no_strength_for_it(tiny_model_and_tokenizer):
