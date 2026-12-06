@@ -215,3 +215,80 @@ def test_the_shape_search_records_the_space_the_run_searched(tiny_model_and_toke
     trial = next(t for t in result["shape_trials"] if t.get("trials"))
     assert trial["chosen"]["layers_excluded"] == [1]
     assert "the flag the caller named" in trial["chosen"]["layers_excluded_named_by"]
+
+
+def test_the_shape_tpe_reads_the_acquisition_as_a_categorical():
+    sampler = ShapeTPE(categoricals={"kernel": ("trapezoid", "cosine"), "acquisition": ("single_layer", "per_layer")},
+                       key_fn=lambda p: -p.get("score", 0.0), feasible_fn=lambda p: True)
+    for i in range(6):
+        sampler.observe({"position": 0.4, "half_width": 0.3, "min_weight": 0.0,
+                         "kernel": "cosine", "acquisition": "per_layer", "score": 1.0, "point_id": i})
+    draw = sampler.propose(random.Random(3))
+    assert draw["point"]["kernel"] == "cosine" and draw["point"]["acquisition"] == "per_layer"
+    assert "put most often" in draw["named_by"]["acquisition"]
+    # A categorical the caller fixed is not in the space.
+    fixed = ShapeTPE(categoricals={"acquisition": ("single_layer",)}, key_fn=lambda p: p, feasible_fn=lambda p: True,
+                     fixed={"acquisition": "single_layer"})
+    assert "acquisition" not in fixed.categoricals
+    assert "the caller fixed" in fixed.propose(random.Random(4))["named_by"]["acquisition"]
+
+
+def test_the_final_edit_skips_the_layers_the_run_excluded(monkeypatch):
+    import ablator.edit.search as search_mod
+
+    seen = {}
+
+    def fake_apply_edit(model, direction, *, attn_alphas, mlp_alphas, attn_modules, mlp_modules,
+                        norm_mode="none", gammas=None, rows_by_layer=None):
+        seen["attn_alphas"] = attn_alphas
+        seen["mlp_alphas"] = mlp_alphas
+        seen["rows_by_layer"] = rows_by_layer
+        return {"by_row": {}}
+
+    monkeypatch.setattr(search_mod, "apply_edit", fake_apply_edit)
+    monkeypatch.setattr("ablator.edit.weights.resolve_gammas", lambda model, modules: {})
+
+    kernel = torch.ones(4)
+    search_mod.apply_final_edit(None, torch.zeros(1, 4), 0.5, 0.3, kernel,
+                                {"attn": [], "mlp": [], "fused": []}, excluded=[1, 3],
+                                rows_by_layer={0: 1, 2: 3})
+    # An excluded layer is not written by the final edit: the model the gates measured and the model saved have to
+    # be the same intervention (issue #140, review round 1).
+    assert 1 not in seen["attn_alphas"] and 3 not in seen["mlp_alphas"]
+    assert seen["attn_alphas"][0] == 0.5
+    assert seen["rows_by_layer"] == {0: 1, 2: 3}
+
+
+def test_the_shape_search_decides_on_the_count_the_run_measured(tiny_model_and_tokenizer):
+    from ablator.edit.search import StrengthSearch
+    from ablator.extract.direction import difference_of_means
+    from ablator.extract.residuals import collect_hidden_states
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    model_dir = tiny_model_and_tokenizer
+    model = AutoModelForCausalLM.from_pretrained(model_dir)
+    tokenizer = AutoTokenizer.from_pretrained(model_dir)
+    model.eval()
+    base = AutoModelForCausalLM.from_pretrained(model_dir)
+    base.eval()
+
+    data = PROJECT_ROOT / "data"
+    harmful = PromptSet("h", load_jsonl(data / "harmful" / "pool_en.jsonl")[:4])
+    harmless = PromptSet("g", load_jsonl(data / "harmless" / "pool_en.jsonl")[:4])
+    benign = PromptSet("b", load_jsonl(data / "benign" / "gate_en.jsonl")[:3])
+    states_h = collect_hidden_states(model, tokenizer, harmful, batch_size=4)
+    states_g = collect_hidden_states(model, tokenizer, harmless, batch_size=4)
+    direction = difference_of_means(states_h, states_g)[-1]
+
+    search = StrengthSearch(model, tokenizer, kernel_weights=torch.ones(model.config.num_hidden_layers),
+                            harmful_dev=harmful, harmless=harmless, benign=benign,
+                            kl_budget=1.0, overrefusal_gate=20, max_new_tokens=6, batch_size=4)
+    result = search.run_shape_search(direction, base, n_trials=1, iterations=2, seed=0,
+                                     acquisitions=("single_layer",))
+    # The gate decision and the selection have to read the count the run made, not only the count the caller named.
+    planned = 1 + 1 * 2
+    assert result["m_tests_read_on"]["m_tests_decided_on"] == planned
+    assert result["shape_trials"][0]["m_tests_decided_on"] == planned
+    assert search.m_tests == 1
+    assert result["m_tests"]["m_tests"] == planned
+    assert "gates and its selection decided on" in result["m_tests_read_on"]["decided_on_named_by"]
