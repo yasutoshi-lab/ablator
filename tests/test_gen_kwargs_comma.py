@@ -15,31 +15,55 @@ def test_commas_and_spaces_read_as_the_same_items():
     assert spaced == {"max_new_tokens": 1024, "do_sample": False}
 
 
-def _harness_items(text: str) -> dict[str, str]:
-    """lm-eval's `simple_parse_args_string` (lm_eval/utils.py), applied to each white-space item the run hands on:
-    every comma splits, and a quote or a bracket does not hold a comma back."""
+def _harness_split_top_level(args: str) -> list[str]:
+    """lm-eval's `split_top_level` (lm_eval/_cli/utils.py, v0.4.13 and main), copied as the harness has it."""
+    parts, buf, depth, quote = [], [], 0, None
+    for char in args:
+        if quote is not None:
+            if char == quote:
+                quote = None
+        elif char in "\"'":
+            quote = char
+        elif char in "[({":
+            depth += 1
+        elif char in "])}":
+            depth = max(depth - 1, 0)
+        elif char == "," and depth == 0:
+            parts.append("".join(buf))
+            buf = []
+            continue
+        buf.append(char)
+    parts.append("".join(buf))
+    return [part for part in parts if part]
+
+
+def _harness_items(text: str) -> dict[str, str] | None:
+    """What the harness CLI reads from `--gen_kwargs *text.split()`: each token through `key_val_to_dict`. An item
+    with no `=` makes the harness raise, answered here as None."""
     out = {}
-    for item in text.split():
-        for arg in [a for a in item.split(",") if a]:
-            kv = arg.split("=")
-            out[kv[0]] = "=".join(kv[1:])
+    for token in text.split():
+        for item in _harness_split_top_level(token):
+            if "=" not in item:
+                return None
+            k, v = item.split("=", 1)
+            out[k] = v
     return out
 
 
 @pytest.mark.parametrize("text", ["max_new_tokens=1024,do_sample=False", "until=['a','b'],max_new_tokens=8",
                                   "max_new_tokens=128,until='stop,max_new_tokens=8'",
-                                  "until=don't,max_new_tokens=128", "until=foo,bar max_new_tokens=16",
-                                  "max_new_tokens=128,max_new_tokens"])
-def test_the_budget_is_the_one_the_harness_reads(text):
-    """PR #449 review round 5: the budget the run plans and records is the one the harness received."""
-    harness = _harness_items(text).get("max_new_tokens")
-    ours = parse_gen_kwargs(text).get("max_new_tokens")
-    assert (None if ours is None else str(ours)) == harness
-    # A value the harness reads as text (`8'`) is not a budget, so the run stops on it instead of planning one.
-    if harness is not None and not harness.isdigit():
-        # An empty value the harness read is a budget it did not get either (round 6).
-        with pytest.raises(ValueError, match="max_new_tokens="):
+                                  "until=foo,bar max_new_tokens=16", "until=['a', 'b'] max_new_tokens=8",
+                                  "max_new_tokens=128,max_new_tokens", "until=don't,max_new_tokens=128"])
+def test_the_budget_is_the_one_the_harness_cli_reads(text):
+    """PR #449 review round 7: the budget the run plans and records is the one the harness CLI received, and a
+    text the harness refuses is refused here first."""
+    harness = _harness_items(text)
+    if harness is None:
+        with pytest.raises(ValueError, match="not `key=value`"):
             generation_budget(text)
+        return
+    expected = harness.get("max_new_tokens")
+    assert generation_budget(text) == (int(expected) if expected is not None else None)
 
 
 def test_the_budget_is_an_integer_or_the_run_stops_naming_it():

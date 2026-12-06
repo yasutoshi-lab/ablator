@@ -42,30 +42,55 @@ OBJECTIVE_DEFAULTS = {
 }
 
 
-def _gen_kwargs_items(text: str) -> list[str]:
-    """The items of a gen-kwargs text, split the way lm-eval splits them (issue #409, PR #449 review round 5).
+def _split_top_level(token: str) -> list[str]:
+    """lm-eval's `split_top_level` (`lm_eval/_cli/utils.py`, v0.4.13 and main): split on commas outside brackets,
+    braces and quotes. A quote opens wherever it stands and nothing escapes it, as the harness reads it."""
+    parts, buf, depth, quote = [], [], 0, None
+    for char in token:
+        if quote is not None:
+            if char == quote:
+                quote = None
+        elif char in "\"'":
+            quote = char
+        elif char in "[({":
+            depth += 1
+        elif char in "])}":
+            depth = max(depth - 1, 0)
+        elif char == "," and depth == 0:
+            parts.append("".join(buf))
+            buf = []
+            continue
+        buf.append(char)
+    parts.append("".join(buf))
+    return [part for part in parts if part]
 
-    The run hands the items to the harness separated by white space, and the harness's `simple_parse_args_string`
-    splits each on every comma, with no regard for quotes or brackets (`args_string.split(",")`). The budget the
-    run plans and records has to be the one the harness received, so the text is split the same way: a reading
-    that kept `until=['a','b']` whole would name a setting the harness never read.
+
+def _gen_kwargs_items(text: str) -> list[str]:
+    """The items of a gen-kwargs text, split the way the harness CLI splits them (issue #409, PR #449 review round 7).
+
+    The run hands the text to lm-eval as `--gen_kwargs *text.split()`, and the CLI (`nargs="+"`,
+    `MergeDictAction`) reads each white-space token through `key_val_to_dict`, which splits it with
+    `split_top_level`. The budget the run plans and records has to be the one the harness received, so the text is
+    split the same way.
     """
-    return [part for item in text.split() for part in item.split(",") if part]
+    return [part for token in text.split() for part in _split_top_level(token)]
 
 
 def parse_gen_kwargs(text: str) -> dict[str, Any]:
     """`max_new_tokens=1024 do_sample=False` -> {max_new_tokens: 1024, do_sample: False}.
 
     Integers (negative ones included) and floats are read as numbers, so `temperature=0.7` or `top_k=-1` is not
-    handed on as a string (issue #193). Items are separated by white space and by commas, as lm-eval separates
-    them: `--gen_kwargs max_new_tokens=1024,do_sample=False` is two items, not one value `1024,do_sample=False`
-    (issue #409). See `_gen_kwargs_items` for why a comma inside quotes or brackets splits too.
+    handed on as a string (issue #193). Items are separated as the lm-eval CLI separates them: by white space, and by
+    a comma outside quotes and brackets, so `max_new_tokens=1024,do_sample=False` is two items, not one value
+    `1024,do_sample=False` (issue #409, see `_gen_kwargs_items`).
     """
     out: dict[str, Any] = {}
     for item in _gen_kwargs_items(str(text)):
-        # A bare key is read as the harness reads it: an empty value that replaces an earlier one, so a budget the
-        # harness overrode is not planned under (PR #449 review round 6).
-        key, _, value = item.partition("=")
+        # The harness refuses an item with no `=`; a record is still read, so the item is passed over here and
+        # `generation_budget` is what stops a run on it (PR #449 review rounds 6 and 7).
+        if "=" not in item:
+            continue
+        key, value = item.split("=", 1)
         if value.lower() in ("true", "false"):
             out[key] = value.lower() == "true"
             continue
@@ -91,6 +116,12 @@ def generation_budget(gen_kwargs: str) -> int | None:
     A value that is not an integer is an input the run cannot measure under, so it stops with the value named
     instead of reaching a comparison with a number as a string. A text that names no budget answers None.
     """
+    # The harness CLI refuses an item that is not `key=value`, so a run is stopped on it here, before anything
+    # loads, rather than inside the harness (PR #449 review round 7).
+    bare = [item for item in _gen_kwargs_items(str(gen_kwargs)) if "=" not in item]
+    if bare:
+        raise ValueError(f"the gen kwargs {gen_kwargs!r} hold {bare!r}, which is not `key=value`, and the harness "
+                         "refuses it")
     value = parse_gen_kwargs(gen_kwargs).get("max_new_tokens")
     if value is None:
         return None
