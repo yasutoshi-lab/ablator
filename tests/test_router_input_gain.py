@@ -1,8 +1,8 @@
 """Issue #394: `reflect` reads the router's rows against the direction times the gain the router's input carries."""
 
+import pytest
 import torch
 from torch import nn
-from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
 
 from ablator.edit.router import apply_router_arm, edit_router
 
@@ -32,6 +32,11 @@ def test_factor_zero_takes_out_the_component_the_router_reads():
 
 
 def test_a_qwen3_moe_router_reads_the_gain_of_the_mlp_input_norm():
+    # The transformers range the project allows reaches versions without Qwen3-MoE (PR #433 review round 1).
+    transformers = pytest.importorskip("transformers")
+    if not hasattr(transformers, "Qwen3MoeForCausalLM"):
+        pytest.skip("this transformers has no Qwen3-MoE")
+    Qwen3MoeConfig, Qwen3MoeForCausalLM = transformers.Qwen3MoeConfig, transformers.Qwen3MoeForCausalLM
     torch.manual_seed(0)
     config = Qwen3MoeConfig(hidden_size=32, intermediate_size=64, moe_intermediate_size=16, num_hidden_layers=2,
                             num_attention_heads=4, num_key_value_heads=2, num_experts=4, num_experts_per_tok=2,
