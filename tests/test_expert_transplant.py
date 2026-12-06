@@ -108,7 +108,7 @@ def test_the_statistics_classify_the_sides_the_run_named_and_leave_excluded_expe
     # On the statistics the sign decides the side, so a count the run named can only shorten the list the sign put.
     wide = {"mapping": "difference", "per_layer": {0: {"scale": [0.4, -0.2, 0.9, 0.1, -0.5, 0.3], "excluded": []}}}
     capped = classify_experts(wide, EXPERTS, None, "routing_statistics", tensors=TENSORS, safety_count=2)
-    assert capped["safety"] == [2, 0] and capped["dropped_from_the_arm"] == [3, 5]
+    assert capped["safety"] == [0, 2] and capped["dropped_from_the_arm"] == [3, 5]
     assert "read as a cap on the safety side the sign put" in capped["safety_count_named_by"]
     whole = classify_experts(wide, EXPERTS, None, "routing_statistics", tensors=TENSORS)
     assert whole["safety"] == [0, 2, 3, 5] and not whole.get("dropped_from_the_arm")
@@ -230,20 +230,30 @@ def test_the_arm_writes_on_the_down_side_and_names_the_projections_it_did_not():
 
 
 def test_the_static_classification_on_the_model_scores_the_router_rows():
-    model = model_with_experts(3, 3)
-    direction = torch.tensor([1.0, 0.0, 0.0])
+    # The router is read as one row per expert only when its shape names the axis against the expert count, so the
+    # hidden side has to be a different length than the count.
+    model = model_with_experts(3, 4)
+    direction = torch.tensor([1.0, 0.0, 0.0, 0.0])
     with torch.no_grad():
         for e in range(3):
-            model.layers[0].mlp.router.weight[e] = torch.tensor([float(e + 1), 0.0, 0.0])
+            model.layers[0].mlp.router.weight[e] = torch.tensor([float(e + 1), 0.0, 0.0, 0.0])
     record = apply_transplant(model, 0.5, "static_projection", direction=direction, write_weights=False)
     entry = record["layers"]["0"]
     # `3 // 3` is one expert: the router row for expert 2 carries the largest inner product.
     assert entry["classified_by"]["safety"] == [2]
     assert entry["classified_by"]["capability"] == [0, 1]
     assert "read as 3 // 3" in entry["classified_by"]["safety_count_named_by"]
+    assert entry["classified_by"]["scored_on"].startswith("the router row")
     # The arm scores the router row and writes nothing on it: the chooser is not a projection the edit writes.
     assert not any("router" in e["parameter"] for e in record["parameters_not_read"])
     assert entry["parameters_named_by_expert"][2].endswith("down_proj.weight")
+
+    # A router whose shape matches the expert count on more than one dim answers no axis, so the arm names it as
+    # not read and the static reading scores nothing there.
+    square = model_with_experts(3, 3)
+    read = apply_transplant(square, 0.5, "static_projection", direction=torch.ones(3), write_weights=False)
+    assert read["layers"]["0"]["classified_by"]["safety"] == [] and "read no row" in \
+        read["layers"]["0"]["classified_by"]["read_as"]
 
 
 def test_a_fused_shape_that_cannot_name_the_axis_is_not_read_by_the_arm():
