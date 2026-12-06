@@ -587,19 +587,16 @@ def upload(run_dir: Path, repo: str, *, public: bool, manifest: dict,
         # the reason, instead of a FileNotFoundError traceback after it (issue #193).
         return {"refused": True, "reason": f"the run has no artifacts dir at {run_dir / 'artifacts'}, so there is "
                                            "nothing to publish"}
-    clashing = sorted(p.name for p in (run_dir / "artifacts").iterdir()
-                      if p.is_file() and p.name in (CARD_NAME, REPO_CARD_NAME))
-    if clashing:
-        # A card the artifacts carry (a base's README.md a copy brought along) would go up under the name the
-        # card this call writes takes, and the repo page would show it instead (issue #391).
-        return {"refused": True,
-                "reason": f"the artifacts dir holds {', '.join(clashing)}, which would go up under the name of the "
-                          "card this call writes, so nothing was uploaded",
-                "clashing_files": clashing}
     card, license = build_card(run_dir, manifest, arm, agreement_floor)
     out = run_dir / CARD_NAME
     out.write_text(card, encoding="utf-8")
-    files = sorted(p for p in (run_dir / "artifacts").iterdir() if p.is_file())
+    # A card the artifacts carry (a base's README.md an earlier export copied along) would go up under the name
+    # the card this call writes takes, and the repo page would show it instead. The artifact gate has already
+    # read it against the record, so it stays on disk and is left out of the upload rather than refusing a run
+    # whose recorded files are what they should be (issue #391, PR #430 review round 2).
+    clashing = sorted(p.name for p in (run_dir / "artifacts").iterdir()
+                      if p.is_file() and p.name in (CARD_NAME, REPO_CARD_NAME))
+    files = sorted(p for p in (run_dir / "artifacts").iterdir() if p.is_file() and p.name not in clashing)
     handed = [out, *files]
     result = hub(repo, handed, public=public)
     # Keyed by the path each file takes in the repo, so the card is named as the README.md the hub shows.
@@ -607,6 +604,7 @@ def upload(run_dir: Path, repo: str, *, public: bool, manifest: dict,
     out_record = {"repo": repo, "listing_read": (existing is not None),
                   "files_written_by_this_call": sorted(repo_path(p) for p in handed),
                   "sha256": hashes, "card_written_to": str(out), "card_put_in_the_repo_as": REPO_CARD_NAME,
+                  "artifact_cards_left_out_of_the_upload": clashing,
                   "license": license}
     if result.get("refused"):
         # The card was written on disk, but the hub's repo is not the repo this call asked for, so the record

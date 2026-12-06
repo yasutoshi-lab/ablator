@@ -23,16 +23,21 @@ def test_the_card_goes_up_as_the_repo_card(tmp_path):
     assert (tmp_path / publish.CARD_NAME).exists()
 
 
-def test_a_card_in_the_artifacts_is_refused_before_anything_is_written(tmp_path):
+def test_a_card_in_the_artifacts_is_left_out_of_the_upload(tmp_path):
+    """PR #430 review round 2: an earlier export's base card stays on disk and does not replace the card."""
     write_manifest(tmp_path, manifest())
     (tmp_path / "artifacts").mkdir()
-    (tmp_path / "artifacts" / "README.md").write_text("# base model", encoding="utf-8")
+    (tmp_path / "artifacts" / "config.json").write_text("{}", encoding="utf-8")
+    base_card = tmp_path / "artifacts" / "README.md"
+    base_card.write_text("# base model", encoding="utf-8")
     api = FakeApi()
     result = publish.upload(tmp_path, "org/derived", public=False, manifest=manifest(),
                             hub=hub_for(api, False), existing=[])
-    assert result["refused"] is True and result["clashing_files"] == ["README.md"]
-    assert api.took == []
-    assert not (tmp_path / publish.CARD_NAME).exists()
+    assert result["refused"] is False
+    assert result["artifact_cards_left_out_of_the_upload"] == ["README.md"]
+    assert sorted(api.took) == ["README.md", "config.json"]
+    assert result["sha256"]["README.md"] == publish.hash_file(tmp_path / publish.CARD_NAME)
+    assert base_card.exists()
 
 
 def test_the_shard_export_does_not_copy_the_base_card(tmp_path):
