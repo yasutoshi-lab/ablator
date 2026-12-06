@@ -47,12 +47,16 @@ def shape_reading(kernel: str, config: dict) -> dict:
     }
 
 
-def kernel_weights(num_layers: int, config: dict, kernel: str = "trapezoid") -> np.ndarray:
+def kernel_weights(num_layers: int, config: dict, kernel: str | None = None) -> np.ndarray:
     """Per-layer kernel weights in [0, 1]; the global alpha multiplies these.
 
-    Trapezoid: full strength (1.0) at `position` * L, linearly decaying to 0 at
-    `min_distance` / 2 * L on each side, 0 outside the window.
+    The shape is read from the record when the caller does not name it, so a reconstruction of a recorded run
+    rebuilds the shape that run chose, not the default shape (issue #140).
+
+    Trapezoid: full strength (1.0) at `position` * L, linearly decaying to the floor `min_weight` at
+    `half_width` / 2 * L on each side, 0 outside the window.
     """
+    kernel = kernel or config.get("kernel") or "trapezoid"
     if kernel not in KERNELS:
         raise ValueError(f"Unknown kernel: {kernel} (the shapes this run reads are {', '.join(KERNELS)})")
 
