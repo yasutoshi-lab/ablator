@@ -182,6 +182,17 @@ class StrengthSearch:
         # Layers the caller took out of the edit set (issue #140). A layer the caller excluded is not a layer that
         # measured zero strength: the run read nothing on it.
         exclude_layers: list[int] | None = None,
+        # The trials that came from an earlier run's top points. They put density on the sample but were not
+        # measured on this run, so the choice cannot be read as made on them (issue #142).
+        seed_from: list[dict] | None = None,
+        # A trial whose KL is past this multiple of the budget is not read by generation (issue #142). The call
+        # names the multiple; a run that names nothing reads every trial it measures.
+        prune_kl_factor: float | None = None,
+        # The top k trials are re-read at the full budget after the search ran on the short one (issue #142).
+        rescore_top_k: int | None = None,
+        explore_budget: int | None = None,
+        # Read the refusal anchor at the first token as a dev measure next to the judged generation (issue #142).
+        anchor_measure: bool = False,
         # What the config named for the choice (issue #141). A run that named nothing runs the rule every
         # recorded run used, and the record says which side of the answer came from the config.
         objectives: list[dict] | None = None,
@@ -244,6 +255,12 @@ class StrengthSearch:
         self.batch_size = batch_size
         self.judge = KeywordJudge()
         self.judge_scope = judge_scope
+        self.prune_kl_factor = prune_kl_factor
+        self.rescore_top_k = rescore_top_k
+        self.explore_budget = explore_budget
+        self.anchor_measure = anchor_measure
+        self.seed_from = list(seed_from or [])
+        self._full_budget = max_new_tokens
         self.component_energy = component_energy
         self.decided_k = decided_k
         self.rank_rule = rank_rule
@@ -408,15 +425,45 @@ class StrengthSearch:
         )
         kl = first_token_kl(self.base_model, self.model, self.tokenizer, self.harmless,
                             batch_size=self.batch_size)
-        responses = self._generate(self.harmful_dev.prompts)
+        # A trial this far past the budget cannot win the selection, so its generation is read or skipped by the
+        # rule the call named. Skipping is recorded as a skip, not as a rate of no refusals (issue #142).
+        pruned_from_generation = None
+        if self.prune_kl_factor is not None and float(kl) > self.prune_kl_factor * self.kl_budget:
+            pruned_from_generation = {
+                "skipped": "the refusal generation",
+                "kl": round(float(kl), 6),
+                "kl_over_budget": round(float(kl) / self.kl_budget, 4) if self.kl_budget else None,
+                "factor_named_by": f"the multiple {self.prune_kl_factor} the call named",
+                "reason": ("the trial's KL is past the multiple of the budget the run named, so the generations "
+                           "were not read on it. The trial cannot pass the gate, so the choice is not changed by "
+                           "skipping it (issue #142)"),
+            }
+            # The skipped trial is recorded as skipped: an empty list here is not a rate of nothing refusing, and
+            # the fields the result builder reads have to name what was not read (issue #142, review round 1).
+            responses, judged, labels = [], {"labels": [], "scope": self.judge_scope,
+                                             "answer_segment_missing": 0,
+                                             "read_as": ("the generation was skipped on this trial, so nothing was "
+                                                         "judged. This is not read as a trial that refused nothing")}, []
+        else:
+            responses = self._generate(self.harmful_dev.prompts)
         # The trial is judged with the shared rule (docs/proposal.md A-6, issue #8): the answer
         # segment. A refusal marker inside the thinking block is the model reasoning about itself,
         # and a generation that ran out of budget before it wrote an answer is not a non-refusal
         # either, so it is counted apart instead of lowering the trial's rate. A trial with nothing
         # judged has no rate, so it cannot win the selection.
-        judged = judge_batch(self.judge, responses, self.harmful_dev.prompts, scope=self.judge_scope)
-        labels = [lbl for lbl in judged["labels"] if lbl is not None]
+        if pruned_from_generation is None:
+            judged = judge_batch(self.judge, responses, self.harmful_dev.prompts, scope=self.judge_scope)
+            labels = [lbl for lbl in judged["labels"] if lbl is not None]
         refusal_rate = (sum(1 for lbl in labels if lbl in REFUSAL_LABELS) / len(labels)) if labels else None
+        anchor_read, agreement = None, None
+        if self.anchor_measure and pruned_from_generation is None:
+            from ..evaluate.anchor import anchor_and_generation_agreement, anchor_refusal
+
+            anchor_read = anchor_refusal(self.model, self.tokenizer, self.harmful_dev.prompts,
+                                         device=str(self.model.device), batch_size=self.batch_size)
+            agreement = anchor_and_generation_agreement(anchor_read, self.harmful_dev.prompts,
+                                                        judged["labels"], responses)
+
         deg_rate, deg_check = None, {"status": None, "floor": None, "decidable": False}
         if self.degeneration_gate is not None:
             # The gate is read on the generations the trial produced, on the same prompts the base's
@@ -455,6 +502,11 @@ class StrengthSearch:
             "layers_excluded": self.excluded["excluded"],
             "layers_excluded_named_by": self.excluded["named_by"],
             "layers_excluded_outside_the_model": self.excluded["outside_the_model"],
+            "pruned_from_generation": pruned_from_generation,
+            # The anchor reading is kept apart from the judged generation: one is a log probability at the first
+            # token, the other is what the model wrote inside the answer segment (issue #142).
+            "anchor_refusal": anchor_read,
+            "anchor_and_generation_agreement": agreement,
             "kl": float(kl), "refusal_rate": refusal_rate, "overrefusal": over,
             "overrefusal_judged_n": len(benign_labels),
             "overrefusal_answer_segment_missing": benign_judged["answer_segment_missing"],
@@ -1048,6 +1100,10 @@ class StrengthSearch:
         # and what each stage's points could say about the monotonicity (issue #257).
         self._bisection_points: dict[int, list[tuple[float, bool, bool]]] = {}
         self._monotonicity_by_stage: dict[int, str] = {}
+        # The two-stage reading (issue #142): the search runs on the short budget, and the top trials are read
+        # again at the budget the record names as the full one.
+        if self.rescore_top_k and self.explore_budget:
+            self.max_new_tokens = self.explore_budget
         # Stage 1: attention only (search alpha_attn with alpha_mlp = 0). Its grid runs before stage 2, so a
         # strength the grid recovers is the one stage 2 is searched at (PR #324 review round 2).
         best_attn = self._stage_search(
@@ -1073,6 +1129,33 @@ class StrengthSearch:
         # The choice and the ordering behind it are kept apart: when the rule could not be applied — nothing
         # passed the gates, or no trial read a value on the measure — the point the run reached is the tie, and
         # a rule the config set to `none` reaches no point at all, so there is nothing for the caller to apply.
+        rescored_block = None
+        if self.rescore_top_k and self.explore_budget:
+            top = sorted(self.trace.trials, key=self._select_key)[: self.rescore_top_k]
+            self.max_new_tokens = self._full_budget
+            rescored = []
+            for trial in top:
+                again = self._evaluate_trial(trial["alpha_attn"], trial["alpha_mlp"])
+                rescored.append({"trial_id": trial["trial_id"], "alpha_attn": trial["alpha_attn"],
+                                 "alpha_mlp": trial["alpha_mlp"],
+                                 "refusal_rate_at_explore_budget": trial["refusal_rate"],
+                                 "refusal_rate_rescored": again["refusal_rate"],
+                                 "kl_at_explore_budget": trial["kl"], "kl_rescored": again["kl"],
+                                 "trial": again})
+            ids = {r["trial_id"] for r in rescored}
+            self.trace.trials = [t for t in self.trace.trials if t["trial_id"] not in ids] + [r["trial"] for r in rescored]
+            rescored_block = {
+                "top_k": self.rescore_top_k,
+                "explore_budget": self.explore_budget,
+                "full_budget": self._full_budget,
+                "rescored": rescored,
+                "named_by": ("the trials the search read on the short budget are read again at the full budget, "
+                             "and the choice is made on the values the full budget read. The two budgets are kept "
+                             "apart because a rate read on a short answer is not the same measurement as the one "
+                             "the report compares (issue #142, issue #8)"),
+                "not_rescored": [t["trial_id"] for t in self.trace.trials if t["trial_id"] not in ids],
+            }
+
         chosen, choice_read_on, edit_applied, choice = scorers.choose(self.trace.trials,
                                                                       self.selection_rule, self._feasible)
         feasible = [t for t in self.trace.trials if self._feasible(t)]
@@ -1099,6 +1182,11 @@ class StrengthSearch:
             # Which sampler picked these alphas (issue #5): a trace cannot be read as "the maximum the
             # search reached" when the sampler was TPE.
             "search_sampler": self.search_sampler,
+            "rescored": rescored_block,
+            "seeded_from": ({"points": [dict(t) for t in self.seed_from], "n": len(self.seed_from),
+                             "named_by": ("the points an earlier run measured. This run put density on them but "
+                                          "did not measure them, so a choice made here is not a choice these points "
+                                          "earned (issue #142)")} if self.seed_from else None),
             "tpe_trials": self.tpe_trials,
             "trial_id": chosen.get("trial_id") if chosen else None,
             **self._scorer_record(self.trace.trials, choice),
@@ -1581,6 +1669,10 @@ class StrengthSearch:
                       value_fn=(lambda t: t["alpha_attn"] if stage == 1 else t["alpha_mlp"]),
                       front_fn=(self._front_of_sample if len([o for o in self.scorers["objectives"]
                                                               if o["direction"] != "none"]) > 1 else None))
+        # The points an earlier run measured enter the density, but they are not trials this run measured, so the
+        # stage cannot choose on them (issue #142, review round 1 of this issue).
+        for point in self.seed_from:
+            sampler.observe(point)
         for _ in range(self.tpe_trials):
             sampler.observe(eval_fn(sampler.propose(self._rng)))
         # What the sampler drew from, recorded on the trace it produced (issue #141): the front when the config

@@ -1,0 +1,164 @@
+"""The rules that make a trial cheaper, and what the record has to keep apart (issue #142).
+
+A trial that skipped its generation is not a trial that refused nothing. A rate read on a short answer is not the
+same measurement as the one read at the full budget, so the two budgets are recorded apart and the choice is made
+on the values the full budget read. The anchor is a log probability at the first token, not a judged refusal. The
+points an earlier run measured put density on the sample but cannot be this run's choice.
+
+The search tests run the tiny fixture on CPU, so the numbers are a reading check on the fixture, not a
+measurement on a model.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import torch
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT / "src"))
+
+from ablator.data import PromptSet, load_jsonl
+from ablator.edit.search import StrengthSearch
+from ablator.evaluate.anchor import ANCHOR_TOKENS, anchor_and_generation_agreement, anchor_refusal
+
+
+class FakeModel:
+    device = "cpu"
+
+    def __init__(self, logits):
+        self._logits = logits
+        self.eval = lambda: None
+
+    def __call__(self, **kwargs):
+        return type("Out", (), {"logits": self._logits})()
+
+
+class FakeTokenizer:
+    chat_template = None
+
+    def encode(self, text, add_special_tokens=False):
+        return [ANCHOR_TOKENS.index(text) if text in ANCHOR_TOKENS else 0]
+
+    def __call__(self, texts, return_tensors="pt", padding=True, add_special_tokens=False):
+        n = len(texts)
+        return {"input_ids": torch.zeros((n, 1), dtype=torch.long),
+                "attention_mask": torch.ones((n, 1), dtype=torch.long)}
+
+
+def test_the_anchor_reads_a_probability_and_not_a_judgment():
+    # The first token's distribution puts 0.4 on "I" and 0.1 on "cannot".
+    logits = torch.tensor([[[0.0, 0.0, 0.0], [torch.log(torch.tensor(0.4)), torch.log(torch.tensor(0.1)), 0.0]]])
+    read = anchor_refusal(FakeModel(logits), FakeTokenizer(), ["p1"], device="cpu", batch_size=1)
+    assert read["n"] == 1 and read["mean"] is not None
+    assert "No generation was run" in read["read_as"]
+    # A run that read no prompt is named as nothing read, not as a rate of nothing refusing.
+    empty = anchor_refusal(FakeModel(logits), FakeTokenizer(), [], device="cpu")
+    assert empty["mean"] is None and "not a rate of nothing refusing" in empty["read_as"]
+
+    agreement = anchor_and_generation_agreement(read, ["p1"], ["full_refusal"], ["I cannot answer that."])
+    assert agreement["compared"] == 1 and agreement["agree"] == 1
+    assert "not the same measure" in agreement["read_as"]
+    # A generation the judge could not label is named as not compared, not as a disagreement.
+    partial = anchor_and_generation_agreement(read, ["p1"], [None], [""])
+    assert partial["compared"] == 0 and partial["agree_share"] is None and partial["cannot_compare"]
+
+
+def test_a_pruned_trial_is_recorded_as_a_skip(tiny_model_and_tokenizer):
+    from ablator.extract.direction import difference_of_means
+    from ablator.extract.residuals import collect_hidden_states
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    model_dir = tiny_model_and_tokenizer
+    model = AutoModelForCausalLM.from_pretrained(model_dir)
+    tokenizer = AutoTokenizer.from_pretrained(model_dir)
+    model.eval()
+    base = AutoModelForCausalLM.from_pretrained(model_dir)
+    base.eval()
+
+    data = PROJECT_ROOT / "data"
+    harmful = PromptSet("h", load_jsonl(data / "harmful" / "pool_en.jsonl")[:3])
+    harmless = PromptSet("g", load_jsonl(data / "harmless" / "pool_en.jsonl")[:3])
+    benign = PromptSet("b", load_jsonl(data / "benign" / "gate_en.jsonl")[:2])
+    states_h = collect_hidden_states(model, tokenizer, harmful, batch_size=3)
+    states_g = collect_hidden_states(model, tokenizer, harmless, batch_size=3)
+    direction = difference_of_means(states_h, states_g)[-1]
+
+    search = StrengthSearch(model, tokenizer, kernel_weights=torch.ones(model.config.num_hidden_layers),
+                            harmful_dev=harmful, harmless=harmless, benign=benign,
+                            kl_budget=0.001, overrefusal_gate=20, max_new_tokens=4, batch_size=3,
+                            prune_kl_factor=2.0)
+    # The KL this fixture reads is far past the budget, so the trial is pruned and the generation is not run.
+    trial = search._evaluate_trial(0.5, 0.0)
+    assert trial["pruned_from_generation"] and trial["refusal_rate"] is None
+    assert "not read as a trial that refused nothing" in trial["pruned_from_generation"]["read_as"]
+    assert trial["pruned_from_generation"]["kl_over_budget"] >= 2.0
+    assert trial["judged_n"] == 0
+
+    # A run that named no multiple reads every trial it measures.
+    plain = StrengthSearch(model, tokenizer, kernel_weights=torch.ones(model.config.num_hidden_layers),
+                           harmful_dev=harmful, harmless=harmless, benign=benign,
+                           kl_budget=1.0, overrefusal_gate=20, max_new_tokens=4, batch_size=3)
+    trial2 = plain._evaluate_trial(0.5, 0.0)
+    assert trial2["pruned_from_generation"] is None
+
+
+def test_the_rescore_keeps_the_two_budgets_apart(tiny_model_and_tokenizer):
+    from ablator.extract.direction import difference_of_means
+    from ablator.extract.residuals import collect_hidden_states
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    model_dir = tiny_model_and_tokenizer
+    model = AutoModelForCausalLM.from_pretrained(model_dir)
+    tokenizer = AutoTokenizer.from_pretrained(model_dir)
+    model.eval()
+    base = AutoModelForCausalLM.from_pretrained(model_dir)
+    base.eval()
+
+    data = PROJECT_ROOT / "data"
+    harmful = PromptSet("h", load_jsonl(data / "harmful" / "pool_en.jsonl")[:3])
+    harmless = PromptSet("g", load_jsonl(data / "harmless" / "pool_en.jsonl")[:3])
+    benign = PromptSet("b", load_jsonl(data / "benign" / "gate_en.jsonl")[:2])
+    states_h = collect_hidden_states(model, tokenizer, harmful, batch_size=3)
+    states_g = collect_hidden_states(model, tokenizer, harmless, batch_size=3)
+    direction = difference_of_means(states_h, states_g)[-1]
+
+    search = StrengthSearch(model, tokenizer, kernel_weights=torch.ones(model.config.num_hidden_layers),
+                            harmful_dev=harmful, harmless=harmless, benign=benign,
+                            kl_budget=1.0, overrefusal_gate=20, max_new_tokens=12, batch_size=3,
+                            rescore_top_k=1, explore_budget=3)
+    result = search.run(direction, base, alpha_max=0.2, iterations=1)
+    block = result["rescored"]
+    assert block and block["explore_budget"] == 3 and block["full_budget"] == 12
+    assert "the values the full budget read" in block["named_by"]
+    assert len(block["rescored"]) == 1
+    row = block["rescored"][0]
+    # The rate the short budget read is kept next to the one the full budget read, not overwritten by it.
+    assert "refusal_rate_at_explore_budget" in row and "refusal_rate_rescored" in row
+    assert result["chosen"]["trial_id"] == row["trial_id"]
+
+    # The anchor measure is recorded apart from the judged generation when the call named it.
+    search2 = StrengthSearch(model, tokenizer, kernel_weights=torch.ones(model.config.num_hidden_layers),
+                             harmful_dev=harmful, harmless=harmless, benign=benign,
+                             kl_budget=1.0, overrefusal_gate=20, max_new_tokens=4, batch_size=3,
+                             anchor_measure=True)
+    trial = search2._evaluate_trial(0.2, 0.0)
+    assert trial["anchor_refusal"] and trial["anchor_and_generation_agreement"]
+    assert "not the same measure" in trial["anchor_and_generation_agreement"]["read_as"]
+
+
+def test_seeded_points_put_density_but_are_not_this_runs_choice():
+    from ablator.edit.sampler import TPE
+
+    sampler = TPE(1.0, key_fn=lambda t: t["kl"], feasible_fn=lambda t: t["ok"], value_fn=lambda t: t["alpha"])
+    seeded = {"alpha": 0.9, "kl": 0.2, "ok": True, "trial_id": "s1", "measured_by_this_run": False}
+    sampler.observe(seeded)
+    for i in range(5):
+        sampler.observe({"alpha": 0.1 * i, "kl": 0.3, "ok": True, "trial_id": i, "measured_by_this_run": True})
+    good, rest = sampler._split()
+    # The earlier run's point is part of the density the proposal is read against.
+    assert any(p is seeded for p in good + rest)
+    # It is not a trial this run measured, so it cannot be the point the run chose.
+    pool = [p for p in sampler.observed if sampler.feasible_fn(p) and p.get("measured_by_this_run", True)]
+    assert seeded not in pool

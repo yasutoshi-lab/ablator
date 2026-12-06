@@ -1724,6 +1724,18 @@ def cmd_edit(args: argparse.Namespace) -> int:
     # The layers the call took out of the edit set (issue #140). A name the call put is not a layer the shape
     # reached at zero, and a layer the model does not have is not an exclusion.
     excluded = [int(part) for part in (args.exclude_layers or "").split(",") if part.strip()] or None
+    # The points an earlier run measured, put on the sampler before this run draws (issue #142).
+    seeded: list[dict] = []
+    if args.seed_from_study:
+        source = Path(args.seed_from_study)
+        events = manifest_mod.load(source).get("events") or []
+        trials = [t for e in events if e.get("event") == "edit" for t in (e.get("details") or {}).get("search_trace") or []]
+        seeded = [dict(t) for t in sorted(trials, key=lambda t: (t.get("refusal_rate") is None,
+                                                                 t.get("refusal_rate") or 0.0))[:3]]
+        for t in seeded:
+            t["seeded_from_run"] = str(source)
+            t["measured_by_this_run"] = False
+
     # Kernel center follows the selected direction layer when one was chosen.
     direction_layer = manifest.get("direction_layer")
     half_width = args.kernel_half_width if args.kernel_half_width is not None else 0.4
@@ -1947,6 +1959,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
             objectives_named_by_config=obj_cfg["objective_named_by_the_config"],
             # The layers the call took out of the edit set (issue #140).
             exclude_layers=excluded,
+            # The cost rules the call named (issue #142). A run that named nothing reads every trial it measures.
+            prune_kl_factor=args.prune_kl_factor, rescore_top_k=args.rescore_top_k,
+            explore_budget=args.explore_budget, anchor_measure=args.anchor_measure, seed_from=seeded,
         )
 
     edit_direction = direction
@@ -2334,6 +2349,13 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "capability_choice_without_gate": result.get("capability_choice_without_gate"),
         "search_trace": result.get("trace", [result.get("chosen", {})]),
         "shape_trials": result.get("shape_trials"),
+        # The cost rules the call named, and the trials it skipped or re-read (issue #142).
+        "prune_kl_factor_named_by": ("the multiple the call named" if args.prune_kl_factor is not None
+                                     else "the call named no multiple, so no trial was pruned"),
+        "rescored": result.get("rescored"),
+        "seeded_from": result.get("seeded_from"),
+        "anchor_measure_named_by": ("the flag the call named" if args.anchor_measure else
+                                    "the run did not read the anchor"),
         "non_monotonic": result.get("non_monotonic", False),
         # Whether the run's points could have shown a violation: a bisection without the grid cannot, so its
         # `non_monotonic: false` is not a reading that the assumption held (issue #257, PR #324 review round 2).
@@ -5969,6 +5991,23 @@ def build_parser() -> argparse.ArgumentParser:
                    help=">0: extended search over kernel shape with this many trials (phase 5). A single "
                         "direction only: a stored basis is searched over its rank, so the flag is refused on "
                         "one (issue #292)")
+    p.add_argument("--prune-kl-factor", type=float, default=None,
+                   help="a trial whose KL is past this multiple of the budget skips the refusal generation. The "
+                        "skip is recorded with the KL, and a pruned trial is not read as a trial that refused "
+                        "nothing (issue #142)")
+    p.add_argument("--rescore-top-k", type=int, default=None,
+                   help="re-read this many top trials at the full budget after the search ran on --explore-budget. "
+                        "The choice is made on the values the full budget read, and the two budgets are recorded "
+                        "apart (issue #142)")
+    p.add_argument("--explore-budget", type=int, default=None,
+                   help="the generation budget the search reads on. With --rescore-top-k the trials are read again "
+                        "at --max-new-tokens, and the choice is made on those values (issue #142)")
+    p.add_argument("--anchor-measure", action="store_true",
+                   help="read the refusal anchor's log probability at the first token next to the judged "
+                        "generation, and record the agreement between the two (issue #142)")
+    p.add_argument("--seed-from-study", default=None,
+                   help="a run dir whose top trials seed the sampler's initial points. They are named as "
+                        "measurements of the earlier run, not of this one (issue #142)")
     p.add_argument("--iterations", type=int, default=6,
                    help="binary search iterations per stage. Each iteration evaluates one trial "
                         "(KL + refusal + over-refusal), so this is the cost knob: a small value "
