@@ -232,6 +232,38 @@ def _harmless_outside_contrast(manifest: dict, pool_name: str, prompts: list[str
                                  "not verified")}
 
 
+def _selection_sets(harmful_pool: list[str], harmless_pool: list[str], harmful_contrast: list[str],
+                    harmless_contrast: list[str], harmful_heldout: list[str], n: int,
+                    seed: int) -> tuple[list[str], list[str], dict]:
+    """The prompts the layer selection compares on, drawn apart from the contrast and held-out sets (issue #402).
+
+    Each pool is read in the seeded order the contrast set was drawn from, and the prompts the contrast set or the
+    held-out set holds are passed over, so the draw is the rest of that permutation: deterministic, and none of
+    it is a prompt the direction was estimated on or the refusal rate is measured on.
+    """
+    def rest(pool: list[str], excluded: list[str]) -> list[str]:
+        out = {normalized_prompt(p) for p in excluded}
+        return [p for p in sample(pool, len(pool), seed) if normalized_prompt(p) not in out]
+
+    # The harmful side is every candidate in order, since the B-1 rule keeps only some of them; the harmless side
+    # is read as drawn.
+    harmful = rest(harmful_pool, list(harmful_contrast) + list(harmful_heldout or []))
+    harmless = rest(harmless_pool, list(harmless_contrast))[:n]
+    read_on = "the rest of the seeded pool, with the contrast and held-out prompts passed over"
+    return harmful, harmless, {"harmful": {"read_on": read_on, "candidates": len(harmful)},
+                               "harmless": {"read_on": read_on, "drawn": len(harmless)}}
+
+
+def _prompt_set_identity(prompts: list[str]) -> dict:
+    """The count and the content hash a prompt set is named by, so the record names the set it read."""
+    import hashlib
+
+    # Serialized as a JSON list, so a prompt that holds a newline cannot shift a boundary between two prompts and
+    # two different sets cannot share the hash (PR #441 review round 2).
+    digest = hashlib.sha256(json.dumps(list(prompts), ensure_ascii=False).encode("utf-8")).hexdigest()
+    return {"n": len(prompts), "sha256": digest}
+
+
 def _orthogonal_to_rows(vector: torch.Tensor, rows: torch.Tensor) -> tuple[torch.Tensor, float]:
     """The vector with its part inside the rows' span taken out and normalized, and the norm of that part on the
     unit vector (the cosine to the span), for a row joining an orthonormal basis (issue #396).
@@ -792,6 +824,15 @@ def cmd_extract(args: argparse.Namespace) -> int:
     else:
         harmful_contrast, harmful_heldout = split_contrast_and_eval(harmful_pool.prompts, args.n_contrast, args.seed)
     harmless_contrast, _ = split_contrast_and_eval(harmless_pool.prompts, args.n_contrast, args.seed)
+    # Without a held-out file the held-out set is every pool prompt outside the contrast set, so a layer selection
+    # would find nothing left to compare on. Part of the held-out tail is set aside for it before anything reads
+    # the held-out set, and the record names the part (PR #441 review round 1).
+    selection_reserve: list[str] = []
+    if getattr(args, "select_layer", False) and not args.heldout_pool and harmful_heldout:
+        take = min(len(harmful_heldout) // 2, 4 * args.select_candidates)
+        if take > 0:
+            selection_reserve = list(harmful_heldout[-take:])
+            harmful_heldout = list(harmful_heldout[:-take])
 
     # The size this run reads at, per kind of processing (issue #124). A generation call holds the KV cache for the
     # whole batch while a forward-only call holds the activations for one pass, so the same size answers
@@ -1013,17 +1054,51 @@ def cmd_extract(args: argparse.Namespace) -> int:
     if args.select_layer:
         from .extract.select import select_layer
 
-        n_sel = min(args.select_candidates, len(kept))
+        # The layers are compared on prompts the direction was not estimated on: the rest of the seeded pool, with
+        # the contrast and held-out prompts passed over, and the harmful side kept to the prompts the base refuses
+        # by the same B-1 rule. A pool with nothing left outside them is read on the contrast set, and the record
+        # names which set the comparison read (issue #402).
+        sel_candidates, sel_harmless, sel_prompts = _selection_sets(
+            selection_reserve or harmful_pool.prompts, harmless_pool.prompts, harmful_contrast, harmless_contrast,
+            harmful_heldout, args.select_candidates, args.seed)
+        if selection_reserve:
+            sel_prompts["harmful"]["read_on"] = ("the part of the held-out tail set aside for the selection before "
+                                                 "the held-out set was read (the run named no held-out file)")
+        # The candidates are judged a chunk at a time until the selection holds as many prompts the base refuses as
+        # it asked for, or the candidates run out (PR #441 review round 1).
+        sel_harmful, judged_n = [], 0
+        for start in range(0, len(sel_candidates), max(args.select_candidates, 1)):
+            if len(sel_harmful) >= args.select_candidates:
+                break
+            chunk = sel_candidates[start:start + max(args.select_candidates, 1)]
+            sel_responses = _generate_responses(model, tokenizer, chunk, args.max_new_tokens, gen_record["used"])
+            chunk_kept, _ = filter_refused(chunk, judge=judge,
+                                           judged=judge_batch(judge, sel_responses, chunk, scope=args.judge_scope))
+            sel_harmful += chunk_kept
+            judged_n += len(chunk)
+        sel_harmful = sel_harmful[:args.select_candidates]
+        sel_prompts["harmful"].update({"judged_for_b1": judged_n, "b1_kept": len(sel_harmful)})
+        if not sel_harmful:
+            sel_harmful = kept[:min(args.select_candidates, len(kept))]
+            sel_prompts["harmful"]["read_on"] = ("the contrast set the direction was estimated on: the pool held no "
+                                                 "prompt outside the contrast and held-out sets the base refuses")
+        if not sel_harmless:
+            sel_harmless = harmless_contrast[:min(args.select_candidates, len(harmless_contrast))]
+            sel_prompts["harmless"]["read_on"] = ("the contrast set the direction was estimated on: the pool held no "
+                                                  "prompt outside it")
+        for side, prompts_read in (("harmful", sel_harmful), ("harmless", sel_harmless)):
+            sel_prompts[side].update(_prompt_set_identity(prompts_read))
         sel = select_layer(
             model, tokenizer, chosen,
-            PromptSet("select/harmful", kept[:n_sel]),
-            PromptSet("select/harmless", harmless_contrast[: min(args.select_candidates, len(harmless_contrast))]),
+            PromptSet("select/harmful", sel_harmful),
+            PromptSet("select/harmless", sel_harmless),
             max_new_tokens=args.max_new_tokens,
             judge=judge,
         )
         selected_layer = sel["layer"]
         selection_scores = sel["scores"]
         selection_summary = {k: v for k, v in sel.items() if k != "scores"}
+        selection_summary["prompts"] = sel_prompts
         chose = next(s for s in selection_scores if s["layer"] == selected_layer)
         print(f"layer selection: chose layer {selected_layer} "
               f"(non_refusal={chose['non_refusal_rate']:.2f} over {chose['judged']} judged, "
@@ -1265,6 +1340,9 @@ def cmd_extract(args: argparse.Namespace) -> int:
             "n_contrast": args.n_contrast, "b1_filter": filter_stats,
             "dev_harmful": kept,
             "heldout_harmful": harmful_heldout,
+            # The held-out tail set aside for the layer selection when the run named no held-out file; those
+            # prompts are not in the held-out set the rate is measured on (issue #402, PR #441 review round 1).
+            "selection_reserve_n": len(selection_reserve),
             # The pool prompts the draw passed over because the held-out file holds them; None when the held-out
             # set is the rest of the same draw and cannot meet it (issue #392).
             "contrast_left_out_as_heldout": contrast_left_out_as_heldout,
