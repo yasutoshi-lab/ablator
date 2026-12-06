@@ -5487,7 +5487,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--edited-path", default=None,
                    help="edited weights dir (default: <run-dir>/artifacts)")
     p.add_argument("--tasks", default="gsm8k,ifeval",
-                   help="comma-separated lm-eval task names (full set: mmlu_pro,gsm8k_cot,gpqa_diamond,mmlu,ifeval)")
+                   help="comma-separated lm-eval task names (full set: mmlu_pro,gsm8k_cot,gpqa_diamond_zeroshot,mmlu,ifeval)")
     p.add_argument("--limit", type=int, default=None,
                    help="per-task sample limit (smoke: 20-50; full runs omit)")
     p.add_argument("--batch-size", default="auto")
