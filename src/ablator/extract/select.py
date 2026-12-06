@@ -26,12 +26,12 @@ from __future__ import annotations
 
 import torch
 
-from ..provenance import real_device
 from ..data import PromptSet
 from ..evaluate.divergence import first_token_kl_with_hook
 from ..evaluate.refusal import KeywordJudge
 from ..evaluate.stats import bonferroni_threshold, clears_floor, two_proportion_floor
 from ..hooks import single_layer_ablation_generate
+from ..provenance import real_device
 
 FIXED_LAYER_FRACTION = 0.6
 # The candidate layers the selection scores, read on the row `direction[layer + 1]`. Row 0 is the embedding row and
@@ -51,10 +51,18 @@ def _rate(labels: list[str | None]) -> float:
 
 def _gains(model, moe_experts: str) -> tuple[dict, str]:
     """The post-norm gains the weight edit applies, and a line naming whether the hook reads them (issue #186)."""
-    from ..edit.weights import POSTNORM_ARCHS, find_edit_modules, resolve_gammas
+    from ..edit.weights import (
+        POSTNORM_ARCHS,
+        find_edit_modules,
+        refuse_unread_postnorm,
+        resolve_gammas,
+    )
 
     model_type = (getattr(model.config, "model_type", "") or "").lower()
     if model_type not in POSTNORM_ARCHS:
+        # A post-norm layer whose correction is not read is refused here too, so the hook is not read without a
+        # correction the weight edit would refuse to leave out (issue #380).
+        refuse_unread_postnorm(model)
         return {}, f"none: {model_type or 'the model'} is not a post-norm architecture"
     gammas = resolve_gammas(model, find_edit_modules(model, moe_experts))
     return gammas, (f"the post-norm gains of {model_type}, the same ones the weight edit sandwiches the "

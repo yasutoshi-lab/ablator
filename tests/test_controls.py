@@ -1353,13 +1353,17 @@ def test_the_control_hook_carries_the_post_norm_gains():
             self.weight = gain  # a real tensor, so the meta check reads its device (PR #236 review round 1)
 
     class FakeLayer:
-        def __init__(self, gain):
+        def __init__(self, gain, post_norm):
+            # A Llama layer's `post_attention_layernorm` is its pre-MLP norm. A Gemma 2 or OLMo 2 layer also holds
+            # the norm on the MLP output, which the MLP side reads (issue #380).
             self.post_attention_layernorm = FakeNorm(gain)
+            if post_norm:
+                self.post_feedforward_layernorm = FakeNorm(gain)
 
     class FakeModelWithLayers:
         def __init__(self, model_type, gain):
             self.config = SimpleNamespace(model_type=model_type)
-            self.model = SimpleNamespace(layers=[FakeLayer(gain)])
+            self.model = SimpleNamespace(layers=[FakeLayer(gain, post_norm=model_type != "llama")])
 
     gain = torch.tensor([2.0, 1.0, 1.0, 1.0])
     resolved = gains_for(FakeModelWithLayers("gemma2", gain), [0])

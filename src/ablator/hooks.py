@@ -235,11 +235,22 @@ class AblationHook:
                                           for name in sorted(self.summed_modules)]}
 
     def attach(self) -> "AblationHook":
+        from .edit.weights import ATTENTION_SUFFIXES, refuse_not_exact
+
         self._modules = self._resolve_submodules()
-        for name, module in self._modules.items():
+
+        def side(name: str) -> tuple[int, str]:
             layer = int(name.split("layers.")[1].split(".")[0])
-            from .edit.weights import ATTENTION_SUFFIXES
-            kind = "attn" if name.split(".")[-1] in ATTENTION_SUFFIXES else "mlp"
+            return layer, "attn" if name.split(".")[-1] in ATTENTION_SUFFIXES else "mlp"
+
+        # A side whose post-norm correction cannot be exact is not hooked at a strength. Every module is checked
+        # before the first hook is registered, so a refusal leaves no hook on the model (issue #380, PR #418 review
+        # round 2).
+        for name in self._modules:
+            layer, kind = side(name)
+            refuse_not_exact(self.gammas, kind, layer, self.alphas.get(layer, 0.0))
+        for name, module in self._modules.items():
+            layer, kind = side(name)
             gamma = (self.gammas.get(kind, {}) or {}).get(layer)
             handle = module.register_forward_hook(self._make_hook(layer, gamma))
             self._handles.append(handle)
