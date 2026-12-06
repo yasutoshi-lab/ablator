@@ -33,3 +33,78 @@ def test_the_audits_harmless_prompts_are_not_in_the_divergence_set(tiny_model_an
     assert len(audit_harmless) == 2
     # The divergence set is what is left of the seeded subset once the audit's prompts are out.
     assert audit_harmless == set(sample(pool, 6, 0)[:2])
+    # The record lists the digests heal compares its training prompts against (PR #452 review round 1).
+    from ablator.heal import prompt_digest
+
+    digests = set(div["harmless_set"]["prompt_digests"])
+    assert len(digests) == 4 and not digests & {prompt_digest(p) for p in pairs}
+
+
+def _heal_runs(tmp_path, after_divergence):
+    from ablator.manifest import append_event, init_manifest
+
+    run = tmp_path / "run"
+    manifest = init_manifest(run, model="fixture", config="heal")
+    (run / "eval" / "paired").mkdir(parents=True)
+    (run / "eval" / "refusal.json").write_text(json.dumps({"judged_n": 40, "refusal_rate": 0.55,
+                                                           "degeneration": {"rate": 0.20},
+                                                           "scope": "answer_segment",
+                                                           "prompt_set_id": "a1b2c3d4e5f6"}), encoding="utf-8")
+    (run / "eval" / "divergence.json").write_text(json.dumps({"teacher_forced_divergence": 2.4}), encoding="utf-8")
+    (run / "eval" / "paired" / "pairs.jsonl").write_text(
+        json.dumps({"prompt": "what is gravity", "base": "a force", "edited": "a a a a a a"}) + "\n",
+        encoding="utf-8")
+    append_event(run, manifest, "eval", suite="smoke", judge_scope="answer_segment",
+                 generation_budget=256, heldout_pool="heldout_en", heldout_sha="a1b2c3d4e5f6")
+    after = tmp_path / "after"
+    (after / "eval").mkdir(parents=True)
+    after_manifest = init_manifest(after, model="fixture", config="heal-after")
+    (after / "eval" / "refusal.json").write_text(json.dumps({"judged_n": 40, "refusal_rate": 0.20,
+                                                             "degeneration": {"rate": 0.0},
+                                                             "scope": "answer_segment", "generation_budget": 256,
+                                                             "prompt_set_id": "a1b2c3d4e5f6"}), encoding="utf-8")
+    (after / "eval" / "divergence.json").write_text(json.dumps(after_divergence), encoding="utf-8")
+    append_event(after, after_manifest, "eval", suite="smoke", judge_scope="answer_segment",
+                 generation_budget=256, heldout_pool="heldout_en", heldout_sha="a1b2c3d4e5f6")
+    return run, after
+
+
+def _decision(run):
+    import yaml
+
+    return [e for e in yaml.safe_load((run / "manifest.yaml").read_text(encoding="utf-8"))["events"]
+            if e["event"] == "heal"][-1]["details"]["decision"]
+
+
+def test_heal_does_not_pass_on_a_divergence_read_on_its_training_prompts(tmp_path):
+    """PR #452 review round 1: the overlap is counted on the actual training file, not on a rebuilt audit."""
+    from ablator.cli import main
+    from ablator.heal import prompt_digest
+
+    trained = prompt_digest("What is gravity ")
+    run, after = _heal_runs(tmp_path, {"teacher_forced_divergence": 1.1,
+                                       "harmless_set": {"prompt_digests": [trained, prompt_digest("x")]}})
+    assert main(["heal", "--model", "fixture", "--run-dir", str(run), "--after-eval", str(after)]) == 1
+    decision = _decision(run)
+    assert decision["training_overlap"]["overlap"] == 1
+    assert any("trained on" in r for r in decision["reasons"])
+
+
+def test_heal_passes_when_the_divergence_set_is_apart_from_the_training(tmp_path):
+    from ablator.cli import main
+    from ablator.heal import prompt_digest
+
+    run, after = _heal_runs(tmp_path, {"teacher_forced_divergence": 1.1,
+                                       "harmless_set": {"prompt_digests": [prompt_digest("how do magnets work")]}})
+    assert main(["heal", "--model", "fixture", "--run-dir", str(run), "--after-eval", str(after)]) == 0
+    assert _decision(run)["training_overlap"]["overlap"] == 0
+
+
+def test_heal_does_not_pass_when_the_divergence_set_cannot_be_checked(tmp_path):
+    from ablator.cli import main
+
+    run, after = _heal_runs(tmp_path, {"teacher_forced_divergence": 1.1})
+    assert main(["heal", "--model", "fixture", "--run-dir", str(run), "--after-eval", str(after)]) == 1
+    decision = _decision(run)
+    assert decision["training_overlap"]["checked"] is False
+    assert any("no prompt digests" in r for r in decision["reasons"])

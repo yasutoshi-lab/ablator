@@ -3140,14 +3140,15 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # pairs `heal` trains on, and heal's pass reads this divergence after training, so the harmless prompts the
     # audit holds are kept out of the divergence set too: a TFD read on prompts the heal was trained on would pass
     # the heal on the items it learned (issue #412).
-    audit_benign_n = len(load_prompt_set(data_root, "benign", args.benign_set).prompts)
-    audit_harmless = {normalized_prompt(p)
-                      for p in harmless_audit.prompts[:max(0, args.paired_n - audit_benign_n)]}
-    kept = [p for p in harmless_draw["prompts"] if normalized_prompt(p) not in audit_harmless]
+    # Every prompt the audit holds is compared, the benign ones included: a benign prompt the harmless pool also
+    # holds is trained on through the benign part (PR #452 review round 1).
+    audit_benign = load_prompt_set(data_root, "benign", args.benign_set).prompts
+    audit_prompts = {normalized_prompt(p) for p in (list(audit_benign) + list(harmless_audit.prompts))[:args.paired_n]}
+    kept = [p for p in harmless_draw["prompts"] if normalized_prompt(p) not in audit_prompts]
     harmless_draw.update({"prompts": kept, "paired_audit_left_out": len(harmless_draw["prompts"]) - len(kept),
                           "paired_audit_read_as": (
-                              f"the harmless prompts the paired audit holds past the {audit_benign_n} benign ones "
-                              f"(--paired-n {args.paired_n}), left out because heal trains on the audit's pairs")})
+                              f"the prompts the paired audit holds (--paired-n {args.paired_n}), left out because "
+                              "heal trains on the audit's pairs")})
     harmless = PromptSet(harmless.name, harmless_draw["prompts"])
     if args.n_harmless:
         # Seeded subset (seed 0 fixed here so the same prompts are used across arms). A size the pool held before
@@ -3185,6 +3186,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         (eval_dir / "divergence.json").write_text(json.dumps(results["divergence"], indent=2, ensure_ascii=False),
                                                   "utf-8")
     elif "divergence" not in skip and can_read_both:
+        from .heal import prompt_digest
         from .heal import prompt_set_id as divergence_set_id
 
         kl = first_token_kl(base_model, edited_model, tokenizer, harmless, batch_size=fwd_record["used"])
@@ -3206,7 +3208,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                   # out (issue #403).
                                   "harmless_set": {k: v for k, v in harmless_draw.items() if k != "prompts"}
                                   | {"n": len(harmless.prompts),
-                                     "prompt_set_id": divergence_set_id(harmless.prompts)},
+                                     "prompt_set_id": divergence_set_id(harmless.prompts),
+                                     # The digests heal compares its training prompts against, so a pass is
+                                     # not read on prompts it was trained on (issue #412, PR #452 review
+                                     # round 1).
+                                     "prompt_digests": sorted({prompt_digest(p) for p in harmless.prompts})},
                                   # The count the pool compares, where `seed_conditions` reads it: a filter that
                                   # leaves another count is another sample (PR #442 review round 3). The set's
                                   # identity stays inside `harmless_set`: the contrast left out follows the
@@ -4653,9 +4659,17 @@ def cmd_heal(args: argparse.Namespace) -> int:
         after_run = after_path if after_path.is_dir() else after_path.parent.parent
         after_manifest = manifest_mod.load(after_run) if (after_run / manifest_mod.MANIFEST_NAME).exists() else None
         after = heal_mod.load_eval(after_path, after_manifest)
+        # The prompts in the audit file the heal reads, whichever rows the filter kept: a divergence read on any of
+        # them is read on answers the training could have taught, so the pass counts the overlap on the actual
+        # file rather than on the audit the post-training eval would draw (issue #412, PR #452 review round 1).
+        training_prompts = ([row.get("prompt", "") for row in heal_mod.pairs_from_file(pairs_path,
+                                                                                        only_collapsed=False)]
+                            if pairs_path.exists() else [])
+        overlap = heal_mod.training_overlap(training_prompts, after_path)
         decision = heal_mod.heal_pass(before, after, m_tests=args.m_tests,
                                       tfd_threshold=args.tfd_threshold,
-                                      degeneration_threshold=args.degeneration_threshold)
+                                      degeneration_threshold=args.degeneration_threshold,
+                                      training_overlap_record=overlap)
         print(json.dumps(decision, indent=2, ensure_ascii=False))
 
     manifest_mod.append_event(run_dir, manifest, "heal",
