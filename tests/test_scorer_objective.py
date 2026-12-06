@@ -601,3 +601,17 @@ def test_only_a_config_whose_every_measure_is_none_chooses_nothing():
     assert r["measures_passed_over_as_none"] == ["response_length"]
     trials = [{"trial_id": 0, "refusal_rate": 0.5, "kl": 0.01, "mean_response_length": 10}]
     assert scorers.choose(trials, r, lambda t: True)[0] is None
+
+
+def test_the_outer_tie_breaks_leave_out_a_kl_set_to_none():
+    """PR #443 review round 2: the rank and kernel tie-breaks do not read KL the config set to `none`."""
+    off = make_search([{"name": "first_token_kl", "direction": "none"}, {"name": "keyword_refusal"}],
+                      named_by_config=True)
+    on = make_search([{"name": "keyword_refusal"}], named_by_config=True)
+    low, high = {"kl": 0.01}, {"kl": 0.5}
+    assert off._tie_kl(low) == off._tie_kl(high) == 0.0
+    assert on._tie_kl(low) < on._tie_kl(high)
+    # With KL left out, the kernel tie falls to the seeded order instead of the lower KL.
+    pool = [{"chosen": high, "position": 0}, {"chosen": low, "position": 1}]
+    assert min(pool, key=lambda t: (off._tie_kl(t["chosen"]), t["position"]))["position"] == 0
+    assert min(pool, key=lambda t: (on._tie_kl(t["chosen"]), t["position"]))["position"] == 1
