@@ -135,6 +135,25 @@ def test_a_layer_another_arm_wrote_on_is_not_named_unreached():
     assert out[2]["edited_upstream"] is True and out[2]["reach_unknown"] is True
 
 
+def test_a_transplant_write_leaves_every_layers_reach_unknown():
+    """PR #444 review round 7: a transplanted expert parameter shared across layers carries the write to a layer the
+    transplant's record does not name, so a layer below it is not read as the unedited model."""
+    arm_layers = {"layers.0.mlp.gate": {"layer": 0}, "layers.1.mlp.gate": {"layer": 1}}
+    unread = [{"module": "layers.0.mlp.gate", "layer": 0, "named_as": "x"},
+              {"module": "layers.1.mlp.gate", "layer": 1, "named_as": "x"}]
+    out = R.layers_the_edit_did_not_reach(arm_layers, unread, counted_layers=[0, 1], reached_elsewhere=[1],
+                                          weights_written_elsewhere=True)
+    assert 1 not in out
+    assert out[0]["reach_unknown"] is True and out[0]["edited_upstream"] is False
+    assert "another arm wrote weights" in out[0]["reason"]
+    # The shift on that layer is read and annotated, not suppressed.
+    table = {"per_layer": {0: {"rows_read": 2, "selected": [[0, 1], [0, 1]], "share": [0.5, 0.5]}}}
+    after = {"per_layer": {0: {"rows_read": 2, "selected": [[0, 2], [0, 1]], "share": [0.5, 0.25, 0.25]}}}
+    shift = R.selection_shift(table, after, {}, not_applied=out)
+    assert shift["per_layer"][0].get("edit_not_applied") is None
+    assert shift["layers_edit_not_applied"] == []
+
+
 def test_a_layer_whose_reach_is_unknown_keeps_its_shift():
     """PR #444 review round 6: a layer the record names no router on may share a hooked module, so its shift is
     read and named as of unknown reach, not suppressed."""

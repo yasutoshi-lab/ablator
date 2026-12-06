@@ -461,7 +461,7 @@ def targets_selected(log_table: dict, layer: int, targets: list[int] | None) -> 
 
 
 def layers_the_edit_did_not_reach(arm_layers: dict, hook_not_read: list[dict], counted_layers=(),
-                                  reached_elsewhere=()) -> dict:
+                                  reached_elsewhere=(), weights_written_elsewhere: bool = False) -> dict:
     """The layers none of whose routers the edit reached, each with the reason and whether an earlier layer was
     edited (issue #405, PR #444 review rounds 1 and 3).
 
@@ -471,7 +471,11 @@ def layers_the_edit_did_not_reach(arm_layers: dict, hook_not_read: list[dict], c
     reads hidden states that edit changed, so the entry says so instead of naming the layer as the unedited model.
 
     This reads the hook path only: a weight edit acts on a parameter that routers on other layers can share, so
-    a layer the record does not name may still carry it (PR #444 review round 4).
+    a layer the record does not name may still carry it (PR #444 review round 4). For the same reason, when another
+    arm wrote weights in the same run (`weights_written_elsewhere`, the transplant), the layers its record names are
+    not every layer the write reached: an expert parameter shared across layers carries it to a layer the record
+    does not name. Each layer is then named with its reach unknown, so its shift is read and annotated rather than
+    suppressed (PR #444 review round 7).
     """
     unread = {entry.get("module"): entry for entry in hook_not_read}
     modules_by_layer: dict = {}
@@ -496,6 +500,12 @@ def layers_the_edit_did_not_reach(arm_layers: dict, hook_not_read: list[dict], c
             out[layer] = {"reason": "the arm's record names no router on this layer, so whether the hook ran there "
                                     "is not known (a module two layers share is named once)",
                           "edited_upstream": any(int(r) < int(layer) for r in reached), "reach_unknown": True}
+    if weights_written_elsewhere:
+        for entry in out.values():
+            if not entry.get("reach_unknown"):
+                entry["reach_unknown"] = True
+                entry["reason"] = (f"{entry['reason']}; another arm wrote weights in this run, and a parameter "
+                                   "layers share carries that write to layers its record does not name")
     return out
 
 
