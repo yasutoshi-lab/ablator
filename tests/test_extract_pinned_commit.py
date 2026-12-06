@@ -89,8 +89,11 @@ def test_edit_refuses_a_commit_other_than_the_directions(tiny_model_and_tokenize
     assert cli.main(["edit", *common, "--data-root", str(mini_data), "--iterations", "1"]) == 1
     assert "at sha1" in capsys.readouterr().err
     saved = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
-    edit = [e for e in saved["events"] if e["event"] == "edit"][-1]
-    assert edit["status"] == "refused" and edit["details"]["extract_base"]["resolved_revision"] == "sha1"
+    # No edit event is written for an edit that did not run (PR #454 review round 4).
+    assert not [e for e in saved["events"] if e["event"] == "edit"]
+    check = [e for e in saved["events"] if e["event"] == "base_check"][-1]
+    assert check["status"] == "refused" and check["details"]["refuses"] == "edit"
+    assert check["details"]["extract_base"]["resolved_revision"] == "sha1"
 
 
 def test_edit_with_no_revision_reads_the_directions_commit(tmp_path, monkeypatch):

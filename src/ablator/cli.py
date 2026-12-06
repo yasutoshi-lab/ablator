@@ -1585,8 +1585,10 @@ def cmd_edit(args: argparse.Namespace) -> int:
                   f"would read {args.model} at {edit_commit}; run extract again on this base, or name "
                   f"--revision {extract_commit}")
         print(f"edit: {reason} (issue #413)", file=sys.stderr)
-        manifest_mod.append_event(run_dir, manifest, "edit", status="refused", error=reason, base=base_record,
-                                  extract_base=extract_base)
+        # The refusal is recorded under its own event, as a retention refusal is: an `edit` event is read as an edit
+        # that ran by the report's attribution, and this one changed no weight (PR #454 review round 4).
+        manifest_mod.append_event(run_dir, manifest, "base_check", status="refused", refuses="edit", error=reason,
+                                  base=base_record, extract_base=extract_base)
         return 1
 
     base_model, tokenizer = load_model_and_tokenizer(args.model, load_revision, device=args.device)
