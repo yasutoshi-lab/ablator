@@ -314,3 +314,140 @@ def single_layer_ablation_generate(
         return decode_generations(tokenizer, generated, texts)
     finally:
         hook.remove()
+
+
+class ResidualStreamHook:
+    """Project the direction out of the residual a decoder layer put, at inference time (issue #137).
+
+    The sublayer hook projects one module's output update, which is the same intervention as the weight edit on
+    that module. The residual hook reads the residual the layer returned, so it reaches what the sublayer hook
+    cannot: on a MoE layer the routed experts enter the residual as the sum the layer put, and the hook writes no
+    weight at all. The record names which of the two ran, and names the reading as inference time only.
+
+    AbliteratedOutTheBox takes out only the part past a baseline on the direction. A run that names a floor reads
+    `max((h . r) - floor, 0)`; a run that names nothing takes the whole component out, and the record says which
+    side decided it.
+
+    A hook that never ran is not a no-op the record can read as an intervention: the model that puts no layer
+    container, the layer that returns something other than the residual first, and a run that read no prompt are
+    each named, and the run refuses a reading that fired nowhere.
+    """
+
+    def __init__(self, model, layer_indices: list[int], direction: torch.Tensor, alphas: dict[int, float],
+                 floor: float | None = None, operation: str = "removal"):
+        if operation not in OPERATIONS:
+            raise ValueError(f"the hook names {operation!r} as an operation, which is neither of the two the "
+                             f"engine names ({', '.join(OPERATIONS)}), so the run cannot say which side of the "
+                             "intervention it ran (issue #206)")
+        missing = [layer for layer in layer_indices if layer not in alphas]
+        if missing:
+            raise ValueError(f"the hook is asked to reach layers {missing} with no strength named for them, so the "
+                             "strength there is not one the run named (issue #193)")
+        self.model = model
+        self.layer_indices = [int(l) for l in layer_indices]
+        self.direction = direction
+        self.alphas = {int(l): float(a) for l, a in alphas.items()}
+        self.floor = float(floor) if floor is not None else None
+        self.operation = operation
+        self.fired: dict[int, int] = {}
+        self.rows_read: dict[int, list[int]] = {}
+        self.not_read: list[dict] = []
+        self._handles: list[torch.nn.modules.module.RemovableHandle] = []
+        self._layers: dict[int, torch.nn.Module] = {}
+
+    def _resolve_layers(self) -> dict[int, torch.nn.Module]:
+        """The layer modules the model puts, named by the container that put them (issue #137).
+
+        A wrapper model puts its layers on the text block, so a lookup that only reads `model.layers` finds nothing
+        on the shape the model actually carries. A model that puts no layer container answers no residual to read:
+        the hook cannot run there, and that is named rather than left as a silent no-op.
+        """
+        for where, container in (("the model", getattr(self.model, "layers", None)),
+                                 ("the text block the model puts",
+                                  getattr(getattr(self.model, "language_model", None), "layers", None))):
+            if container is None:
+                continue
+            for layer in self.layer_indices:
+                if int(layer) >= int(len(container)):
+                    self.not_read.append({"layer": int(layer), "read_as": f"{where} puts {len(container)} layers, so "
+                                          f"layer {int(layer)} is not a module the hook can read"})
+                    continue
+                self._layers[int(layer)] = container[int(layer)]
+            return self._layers
+        raise ValueError(f"the model puts no layer container the hook can read ({type(self.model).__name__}), so "
+                         "there is no residual to read. This is named as nothing read rather than run as a silent "
+                         "no-op (issue #137)")
+
+    def _make_hook(self, layer: int):
+        d = self.direction
+        if d.dim() == 1:
+            d = d / d.norm().clamp_min(1e-12)
+        r = d.to(torch.float32)
+
+        def hook(_module, _inputs, output):
+            first = output[0] if isinstance(output, tuple) else output
+            if int(first.shape[-1]) != int(r.numel()):
+                # The residual is read on the axis the direction was read on. A layer that returns a tensor of
+                # another length answers no component, so the row is named as not read instead of padded.
+                self.not_read.append({"layer": layer, "read_as": f"the output this layer put has last dim "
+                                      f"{int(first.shape[-1])}, not the direction's length {int(r.numel())}, so no "
+                                      "component on the direction was read here"})
+                return output
+            self.fired[layer] = self.fired.get(layer, 0) + 1
+            self.rows_read.setdefault(layer, []).append(int(first.shape[-2]))
+            r_local = r.to(first.device)
+            component = first.float() @ r_local
+            if self.floor is not None:
+                # The part past the floor is what AbliteratedOutTheBox takes out. A row under the floor is not read
+                # as a negative removal: it wrote nothing on that row.
+                taken = (component - self.floor).clamp_min(0.0)
+            else:
+                taken = component
+            delta = self.alphas[layer] * taken.unsqueeze(-1) * r_local
+            out = first.float() - delta if self.operation == "removal" else first.float() + delta
+            if isinstance(output, tuple):
+                return (out.to(output[0].dtype), *output[1:])
+            return out.to(output.dtype)
+
+        return hook
+
+    def attach(self) -> "ResidualStreamHook":
+        self._resolve_layers()
+        for layer, module in self._layers.items():
+            self._handles.append(module.register_forward_hook(self._make_hook(layer)))
+        return self
+
+    def silent_noop_reason(self) -> str | None:
+        """Why the run cannot be read as an intervention when the hook fired nowhere (issue #137)."""
+        if any(self.fired.values()):
+            return None
+        return ("the hook was attached but no forward ran through it, so nothing was read on the residual. A model "
+                "that returns something other than the residual first, a layer the hook could not reach, and a run "
+                "that read no prompt are each named in `not_read`; a reading that fired nowhere is not an "
+                "intervention the record can report")
+
+    def record(self) -> dict:
+        """The side the hook ran on, as the record names it (issue #137)."""
+        return {"read_at": "the residual the decoder layer put, at inference time only",
+                "weights_written": False,
+                "read_on": ("the first element of the layer module's output, which is the residual the layer put. "
+                            "A module that puts something else first is named as not read"),
+                "operation": self.operation,
+                "floor": self.floor,
+                "floor_named_by": ("the floor the run named, so only the part past it was taken out"
+                                   if self.floor is not None else
+                                   "the run named no floor, so the whole component on the direction was taken out"),
+                "layers_reached": sorted(self.fired) or sorted(self.layer_indices),
+                "fired_per_layer": {str(l): int(self.fired.get(l, 0)) for l in sorted(self.layer_indices)},
+                "rows_read_per_layer": {str(l): self.rows_read.get(l, []) for l in sorted(self.layer_indices)},
+                "never_fired": [str(l) for l in sorted(self.layer_indices) if not self.fired.get(l)],
+                "not_read": self.not_read,
+                "compared_with": ("the sublayer hook projects one module's output update, which is the weight edit "
+                                  "on that module; this reads the residual the layer put, so a MoE layer's routed "
+                                  "experts enter as the sum the layer returned. The two are different "
+                                  "interventions and the record names which one ran (issue #132, #137)")}
+
+    def remove(self) -> None:
+        for handle in self._handles:
+            handle.remove()
+        self._handles.clear()

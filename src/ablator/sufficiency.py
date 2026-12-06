@@ -32,7 +32,7 @@ from .evaluate.refusal import KeywordJudge, judge_batch
 from .extract.controls import (EQUIVALENCE_MARGIN_PP, _pair, applied_scale, check_control_layer, control_claim,
                                effective_rank, effective_shape, energy_tolerance, matched_dense,
                                norm_matched_random, side_energy, stored_shape)
-from .hooks import AblationHook
+from .hooks import AblationHook, ResidualStreamHook
 
 VECTORS = {"base": "nothing injected", "arm": "the direction row at the chosen layer",
            "random": "a norm-matched random vector at the same layer",
@@ -559,6 +559,9 @@ def measure_sides(model, tokenizer, judge: KeywordJudge, prompts: list[str], arm
     makes, so they are counted before either set is read (issue #98, PR #108 review round 1).
     """
     sides = {}
+    # The hook records are kept next to the sides they produced, so the reading that fired is named per arm
+    # (issue #137).
+    hook_records: list[dict] = []
     for arm in arms:
         name = arm["name"]
         if name != "base" and arm.get("vector") is None:
@@ -569,7 +572,8 @@ def measure_sides(model, tokenizer, judge: KeywordJudge, prompts: list[str], arm
             responses = (generate(reading_prompts, arm.get("vector"), arm.get("layer"), arm["alpha"])
                          if generate is not None
                          else _generate_side(model, tokenizer, reading_prompts, arm, operation, gammas,
-                                             batch_size, budget))
+                                             batch_size, budget, residual_hook=residual_hook,
+                                             residual_floor=residual_floor, hook_records=hook_records))
             return side_record(name, arm.get("layer"), arm["alpha"], judge, reading_prompts, responses,
                                scope=scope, budget=budget, prompt_set=reading_set, seed=seed, normalize=False,
                                vector=arm.get("vector"), vector_kind=arm.get("vector_kind"),
@@ -592,15 +596,51 @@ def measure_sides(model, tokenizer, judge: KeywordJudge, prompts: list[str], arm
             # The hypothesis names the way refusal moves: putting the direction in raises it, taking it out lowers
             # it. A movement the other way is not read as support (issue #379).
             "claim": control_claim(sides, tests, equivalence_pp=equivalence_pp, noise=noise, run=run,
-                                   expected_sign=1 if operation == "addition" else -1)}
+                                   expected_sign=1 if operation == "addition" else -1),
+            # The reading the arms ran through is part of the conditions the claim was read on, so the record keeps
+            # it with the claim: a residual reading and a sublayer reading on the same items are not the same
+            # intervention (issue #137).
+            "residual_hook": ({"named_by": "the run named the residual reading",
+                               "floor_named_by": ("the floor the run named, so only the part past it was taken out"
+                                                   if residual_floor is not None else
+                                                   "the run named no floor, so the whole component was taken out"),
+                               "hooks": hook_records,
+                               "read_as": ("the hook writes no weight, so this run has no artifact to attribute a "
+                                           "rate to. The rate is read on the residual the layer put, at inference "
+                                           "time only (issue #137, #70)")}
+                              if residual_hook else
+                              {"named_by": "the run named no residual reading, so the arms ran through the sublayer "
+                                           "hook",
+                               "read_as": "the sublayer hook projects one module's output update (issue #137)"})}
 
 
 def _generate_side(model, tokenizer, prompts: list[str], arm: dict, operation: str, gammas: dict | None,
-                   batch_size: int, budget: int) -> list[str]:
+                   batch_size: int, budget: int, residual_hook: bool = False,
+                   residual_floor: float | None = None, hook_records: list | None = None) -> list[str]:
     """One side through the engine hook, in the batches the record names (issue #66, PR #76 review round 46,
-    issue #206)."""
+    issue #206, #137).
+
+    The sublayer hook projects one module's output update. The residual hook reads the residual the decoder layer
+    put, which is the reading AbliteratedOutTheBox puts: it reaches what the sublayer hook cannot, and it writes no
+    weight. The two are different interventions, so the record names which one ran, and a hook that fired nowhere
+    is refused instead of left as a silent no-op (issue #137).
+    """
     if arm.get("vector") is None:
         return plain_generate(model, tokenizer, prompts, budget, batch_size)
+    if residual_hook:
+        hook = ResidualStreamHook(model, [arm["layer"]], arm["vector"], {arm["layer"]: arm["alpha"]},
+                                  floor=residual_floor, operation=operation).attach()
+        try:
+            responses = plain_generate(model, tokenizer, prompts, budget, batch_size)
+            if hook_records is not None:
+                hook_records.append({"arm": arm.get("label") or arm.get("name"), "layer": int(arm["layer"]),
+                                     "record": hook.record()})
+            reason = hook.silent_noop_reason()
+            if reason:
+                raise ValueError(reason)
+            return responses
+        finally:
+            hook.remove()
     hook = AblationHook(model, [arm["layer"]], arm["vector"], {arm["layer"]: arm["alpha"]},
                         gammas=gammas, normalize=False, operation=operation).attach()
     try:
@@ -617,8 +657,13 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
                      equivalence_pp: float = EQUIVALENCE_MARGIN_PP,
                      noise: dict | None = None, run: dict | None = None,
                      benign_prompts: list[str] | None = None, benign_set: str | None = None,
-                     extra_comparisons: int = 0, operation: str = "removal") -> dict:
+                     extra_comparisons: int = 0, operation: str = "removal", residual_hook: bool = False,
+    residual_floor: float | None = None) -> dict:
     """The arms the claim needs, read on the same items under the same conditions (issue #66).
+
+    `residual_hook` names the reading the arms run through: the residual the decoder layer put, not one module's
+    output update. A run that named it is not read as the sublayer reading, and the record names the hook's own
+    firing so the card can see which side ran (issue #137).
 
     The arms come from `build_arms`, so the shape checks the CLI and the script read are one rule, not two.
     `operation` names the side the arms run on: `removal` is the projection taken out, `addition` is the

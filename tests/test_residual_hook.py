@@ -1,0 +1,192 @@
+"""The residual-stream hook, read as the intervention AbliteratedOutTheBox puts (issue #137).
+
+The sublayer hook projects one module's output update, which is the weight edit on that module. The residual hook
+reads the residual the decoder layer put, so it reaches the summed side a MoE layer returns, and it writes no
+weight. What has to hold is that the record names which reading ran, that a hook that fired nowhere is refused
+rather than left as a silent no-op, that a floor the run named is read as the side that decided it, and that the
+two readings give different numbers on the same model.
+
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+import torch
+from torch import nn
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT / "src"))
+
+from ablator.hooks import AblationHook, ResidualStreamHook
+
+HIDDEN = 4
+
+
+class TinyLayer(nn.Module):
+    """A decoder layer that puts the residual as the first element of its output (issue #137)."""
+
+    def __init__(self, hidden: int):
+        super().__init__()
+        self.down_proj = nn.Linear(hidden, hidden)
+        self.o_proj = nn.Linear(hidden, hidden)
+
+    def forward(self, x):
+        return (x + self.o_proj(self.down_proj(x)),)
+
+
+class TinyModel(nn.Module):
+    def __init__(self, hidden: int, layers: int):
+        super().__init__()
+        self.config = {"hidden_size": hidden, "num_hidden_layers": layers}
+        self.layers = nn.ModuleList([TinyLayer(hidden) for _ in range(layers)])
+
+
+def test_the_residual_hook_reads_the_residual_the_layer_put_and_writes_no_weight():
+    model = TinyModel(HIDDEN, 2)
+    with torch.no_grad():
+        for p in model.parameters():
+            p.fill_(0.0)
+        model.layers[0].o_proj.weight.fill_(0.0)
+        model.layers[0].o_proj.bias.fill_(0.0)
+        direction = torch.tensor([1.0, 0.0, 0.0, 0.0])
+        x = torch.tensor([[1.0, 2.0, 3.0, 4.0]])
+        hook = ResidualStreamHook(model, [0], direction, {0: 1.0}).attach()
+        out = model(x)
+        hook.remove()
+    # The module's own output is zeroed, so the residual is the input: the hook took the direction component out
+    # of it, and the record names the reading as inference time only.
+    assert float(out[0][0][0]) == pytest.approx(0.0)
+    record = hook.record()
+    assert record["weights_written"] is False and "inference time" in record["read_at"]
+    assert record["fired_per_layer"]["0"] == 1 and record["never_fired"] == []
+    assert "the run named no floor" in record["floor_named_by"]
+    assert record["operation"] == "removal"
+    assert "sum the layer returned" in record["compared_with"]
+
+
+def test_the_floor_the_run_named_decides_what_is_taken_out():
+    model = TinyModel(HIDDEN, 1)
+    with torch.no_grad():
+        for p in model.parameters():
+            p.zero_()
+        direction = torch.tensor([1.0, 0.0, 0.0, 0.0])
+        hook = ResidualStreamHook(model, [0], direction, {0: 1.0}, floor=0.5).attach()
+        above = hook(model(torch.tensor([[1.0, 0.0, 0.0, 0.0]])))[0]
+        below = hook(model(torch.tensor([[0.4, 0.0, 0.0, 0.0]])))[0]
+        hook.remove()
+    # The part past the floor is taken out; a row under the floor keeps its component, so it is not read as a
+    # negative removal.
+    assert float(above[0][0]) == pytest.approx(0.5)
+    assert float(below[0][0]) == pytest.approx(0.4)
+    record = hook.record()
+    assert record["floor"] == 0.5 and "the floor the run named" in record["floor_named_by"]
+    assert record["fired_per_layer"]["0"] == 2
+
+
+def test_the_residual_reading_and_the_sublayer_reading_are_different_numbers():
+    """The sublayer hook projects one module's output update; the residual hook reads the sum the layer put.
+
+    On a layer whose input carries a component on the direction, the two cannot give the same number: the residual
+    reading takes the input's component out too, and the record names the two readings apart (issue #137, #132).
+    """
+    model = TinyModel(HIDDEN, 1)
+    with torch.no_grad():
+        for p in model.parameters():
+            p.zero_()
+        model.layers[0].o_proj.weight[0, 0] = 1.0
+        direction = torch.tensor([1.0, 0.0, 0.0, 0.0])
+        x = torch.tensor([[1.0, 0.0, 0.0, 0.0]])
+
+        sublayer = AblationHook(model, [0], direction, {0: 1.0}, normalize=False).attach()
+        through_sublayer = sublayer(model(x))[0]
+        sublayer.remove()
+
+        residual = ResidualStreamHook(model, [0], direction, {0: 1.0}).attach()
+        through_residual = residual(model(x))[0]
+        residual.remove()
+
+    # The module put nothing on the direction after the sublayer reading, but the residual it returned still
+    # carries the input's component, so the two readings differ.
+    assert float(through_sublayer[0][0]) == pytest.approx(1.0)
+    assert float(through_residual[0][0]) == pytest.approx(0.0)
+    assert "one module's output update" in residual.record()["compared_with"]
+
+
+def test_a_layer_that_puts_something_other_than_the_residual_first_is_named_as_not_read():
+    class LogitsFirst(nn.Module):
+        def __init__(self, hidden: int):
+            super().__init__()
+            self.down_proj = nn.Linear(hidden, hidden)
+
+        def forward(self, x):
+            return (self.down_proj(x).T, x + self.down_proj(x))
+
+    model = nn.Module()
+    model.config = {"hidden_size": HIDDEN, "num_hidden_layers": 1}
+    model.layers = nn.ModuleList([LogitsFirst(HIDDEN)])
+    hook = ResidualStreamHook(model, [0], torch.tensor([1.0, 0.0, 0.0, 0.0]), {0: 1.0}).attach()
+    with torch.no_grad():
+        hook(model(torch.ones(1, HIDDEN)))
+    hook.remove()
+    assert hook.fired.get(0) is None and "last dim" in hook.record()["not_read"][0]["read_as"]
+    assert "fired nowhere" in hook.silent_noop_reason()
+
+
+def test_a_model_that_puts_no_layer_container_answers_no_residual():
+    model = nn.Module()
+    model.config = {"hidden_size": HIDDEN}
+    with pytest.raises(ValueError) as exc:
+        ResidualStreamHook(model, [0], torch.ones(HIDDEN), {0: 1.0}).attach()
+    assert "no layer container" in str(exc.value) and "silent no-op" in str(exc.value)
+
+    # A wrapper model puts its layers on the text block, so the hook reads the container the model carries and
+    # names which one answered.
+    class Wrapper(nn.Module):
+        def __init__(self, hidden: int, layers: int):
+            super().__init__()
+            self.config = {"hidden_size": hidden, "num_hidden_layers": layers}
+            self.language_model = nn.Module()
+            self.language_model.layers = nn.ModuleList([TinyLayer(hidden) for _ in range(layers)])
+
+    wrapper = Wrapper(HIDDEN, 1)
+    hook = ResidualStreamHook(wrapper, [0], torch.ones(HIDDEN), {0: 1.0}).attach()
+    assert len(hook.record()["layers_reached"]) == 1
+    hook.remove()
+
+
+def test_a_layer_past_the_model_is_not_read_as_a_layer_the_hook_reached():
+    model = TinyModel(HIDDEN, 2)
+    hook = ResidualStreamHook(model, [0, 5], torch.ones(HIDDEN), {0: 1.0, 5: 1.0}).attach()
+    with torch.no_grad():
+        hook(model(torch.ones(1, HIDDEN)))
+    hook.remove()
+    record = hook.record()
+    assert record["fired_per_layer"]["0"] == 1 and record["never_fired"] == ["5"]
+    assert any("puts 2 layers" in e["read_as"] for e in record["not_read"])
+
+
+def test_the_run_refuses_a_residual_reading_that_fired_nowhere(monkeypatch):
+    import ablator.sufficiency as sufficiency
+
+    model = TinyModel(HIDDEN, 1)
+    monkeypatch.setattr(sufficiency, "plain_generate", lambda m, t, p, b, s: ["answer"])
+    arm = {"name": "arm", "label": "arm", "layer": 0, "alpha": 1.0, "vector": torch.ones(HIDDEN)}
+    with pytest.raises(ValueError) as exc:
+        sufficiency._generate_side(model, None, ["p"], arm, "addition", None, 1, 1, residual_hook=True)
+    assert "fired nowhere" in str(exc.value)
+
+    # A reading that fired names the arm it ran on, so the card can see which side the rate was read on.
+    def read_with_forward(m, t, p, b, s):
+        with torch.no_grad():
+            m(torch.ones(1, HIDDEN))
+        return ["answer"]
+
+    monkeypatch.setattr(sufficiency, "plain_generate", read_with_forward)
+    records: list[dict] = []
+    sufficiency._generate_side(model, None, ["p"], arm, "addition", None, 1, 1, residual_hook=True,
+                               hook_records=records)
+    assert records[0]["arm"] == "arm" and records[0]["record"]["fired_per_layer"]["0"] == 1
+    assert "inference time only" in records[0]["record"]["read_at"]
