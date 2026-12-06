@@ -156,3 +156,28 @@ def test_an_offset_is_the_sources_negative_index():
     # and a row of exactly two positions still carries index -2.
     assert read["offset:-2"]["tokens"] == ["friend", "hi"]
     assert read["offset:-2"]["shorter_than_the_offset"] == []
+
+
+def test_an_offset_recorded_under_the_earlier_count_is_not_reproduced_or_pooled():
+    """PR #432 review round 1: an offset record made before issue #393 names another token under the same name."""
+    from ablator import reproduce
+    from ablator.extract.probe import OFFSET_RULE, offset_rule_for
+    from ablator.report import _pool_differs
+
+    assert offset_rule_for("offset:-5") == OFFSET_RULE
+    assert offset_rule_for("final_token") is None and offset_rule_for(None) is None
+
+    def manifest(details):
+        return {"events": [{"event": "extract", "status": "ok", "details": details}]}
+
+    legacy = {"direction_position": "offset:-5", "estimator": "dom"}
+    current = {**legacy, "offset_rule": OFFSET_RULE}
+    reason = reproduce.rule_this_code_cannot_read(manifest(legacy), "extract")
+    assert reason and "before issue #393" in reason
+    assert reproduce.rule_this_code_cannot_read(manifest(current), "extract") is None
+    assert reproduce.rule_this_code_cannot_read(
+        manifest({"direction_position": "final_token", "estimator": "dom"}), "extract") is None
+
+    own = {"model": "m", "seed": 0, "direction_position": "offset:-5", "offset_rule": OFFSET_RULE}
+    assert "offset_rule" in _pool_differs(own, {k: v for k, v in own.items() if k != "offset_rule"})
+    assert "offset_rule" not in _pool_differs(own, dict(own))

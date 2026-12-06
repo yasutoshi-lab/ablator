@@ -122,6 +122,14 @@ def rule_this_code_cannot_read(manifest: dict[str, Any], step: str) -> str | Non
     if step != "extract":
         return None
     details = last_event(manifest, step)
+    from .extract.probe import OFFSET_RULE, offset_rule_for
+    if offset_rule_for(details.get("direction_position")) and details.get("offset_rule") != OFFSET_RULE:
+        # An offset recorded before issue #393 was read one position earlier than this code reads it, so the same
+        # name restored here is another token and another direction (PR #432 review round 1).
+        named = details.get("offset_rule")
+        return (f"the record's position {details.get('direction_position')!r} was read under "
+                + (f"the rule {named!r}" if named else "the count used before issue #393 (one position earlier)")
+                + f", and this code reads it under {OFFSET_RULE!r}, so the same name is another token")
     if details.get("estimator") != "whitened_dom":
         return None
     from .extract.estimators import WHITENING_RULE

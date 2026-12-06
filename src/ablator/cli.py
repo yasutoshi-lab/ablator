@@ -96,6 +96,7 @@ from .extract.probe import (
     DIRECTION_POSITIONS,
     POSITION_DEFINITIONS,
     collect_position_states,
+    offset_rule_for,
     offset_value,
     position_definition,
     read_record,
@@ -1221,6 +1222,8 @@ def cmd_extract(args: argparse.Namespace) -> int:
         covariance_ridge=args.covariance_ridge,
         # Only the whitened reading has a rule to name, so the other methods pool as before (issue #250).
         whitening_rule=estimators.WHITENING_RULE if args.estimator == "whitened_dom" else None,
+        # Only an offset has a rule to name; the record says which way it counted (issue #393).
+        offset_rule=offset_rule_for(position),
     )
     print(f"direction extracted (layer {selected_layer}, B-1 kept {filter_stats['kept']}/{filter_stats['total']}, "
           f"method {args.estimator}, position {position}, winsorize "

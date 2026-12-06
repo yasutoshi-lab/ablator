@@ -46,6 +46,9 @@ POOL_FIELDS = ("model", "config", "resolved_revision", "generation_budget", "jud
               # it relative to the mean variance and solves, the earlier one added it absolutely and pseudo-
               # inverted, so a whitened run that names no rule is not pooled with one that names it.
               "whitening_rule",
+              # An offset position names another token under the rule issue #393 put, so a run that names no rule
+              # is not pooled with one that names it.
+              "offset_rule",
               # The same norm mode writes other weights under the per-column rule issue #258 put, so a run that
               # names no rule is not pooled with one that names it.
               "norm_rule",
@@ -148,6 +151,7 @@ def seed_conditions(manifest: dict, data: dict, side: dict | None = None) -> dic
         # intervention the pool compares (issue #143, PR #170 review round 1).
         "covariance_ridge": extracted.get("covariance_ridge"),
         "whitening_rule": extracted.get("whitening_rule"),
+        "offset_rule": extracted.get("offset_rule"),
         "alpha_max": edit.get("alpha_max"), "objective": edit.get("objective"),
         # The measure the choice was read on is part of the intervention: two runs that picked on different
         # measures picked differently even when the gates and the rank match (issue #141).

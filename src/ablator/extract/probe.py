@@ -52,6 +52,16 @@ DIRECTION_POSITIONS = ("final_token", "last_user_token", "just_before_generation
 # the three definitions force (issue #205). An offset is read on the row the batch call produced, on the same
 # mapping the three definitions use: the positions the mask keeps, not the text's own list.
 OFFSET_PREFIX = "offset:"
+# The rule an offset is read under: the source's negative index, `offset:-1` the row's last position (issue #393).
+# A record made before the rule was named read `offset:-N` one position earlier, so a run that names no rule is not
+# the same position as one that names it.
+OFFSET_RULE = "negative index, -1 the last position (issue #393)"
+
+
+def offset_rule_for(position: str | None) -> str | None:
+    """The offset rule a run that read at this position names, or None for a position that is not an offset."""
+    value = offset_value(position) if isinstance(position, str) else None
+    return OFFSET_RULE if value is not None and value < 0 else None
 
 
 def offset_value(position: str) -> int | None:
