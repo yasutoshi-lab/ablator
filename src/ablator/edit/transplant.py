@@ -8,23 +8,23 @@ Two readings decide which experts are safety and which are capability:
 
 - the routing statistics (issue #133): the experts the harmful side selected more than the benign side are read as
   safety, and the reverse as capability. An expert the statistics named as excluded is not classified, because the
-  sample that side read cannot answer for it.
-- the static classification the tool puts: the tensors read against the direction by `W @ d`, the top
-  `n_experts // 3`. The integer division is named as the side that decided the count, and an expert count that
-  cannot be divided is named as nothing classified.
+  sample that side read cannot answer for it. The sign decides the sides only under the mapping the artifact put as
+  a difference; a mapping that puts positive ratios answers no side, and the record says so instead of reading the
+  whole set as safety.
+- the static classification the tool puts: the router rows read against the direction by `W @ d`, the top
+  `n_experts // 3`. The score is read on the row the name puts for that expert, not on the matrix the arm writes:
+  the direction has the residual axis's length, and a matrix of another length answers no score.
 
-The arm reads one tensor per expert. A name like `layers.0.mlp.experts.3.down_proj.weight` puts the expert as a
-path part, so the tensor it names is that expert's whole matrix: the arm mixes the mean matrix into it. A fused
-parameter is read as one tensor per expert only when its shape names the axis against the expert count, the way
-the edit path reads it (issue #132). The two readings put the same operation, and the record names which shape
-answered for each expert.
+The arm writes on one tensor per expert, on the down projection only: the part of the name that puts the gate or
+the up side is not the projection the tool mixes into. A tensor is read as one expert's in two ways — the name
+puts the expert as a path part, or the shape names the axis against the expert count the config put (issue #132).
 
 The record keeps the experts the arm mixed, the blend the run named, the experts the mean was read on, and the
 weight difference per mixed expert (issue #97). A blend of 0 writes nothing, and a run that named no arm wrote
 nothing: neither is read as a change of zero.
 
 The selection distribution the transplant moves is read with the same measures as the router arm (issue #134): the
-per-layer share distance and the top-k agreement, on the tensors the two sides put.
+per-layer share distance and the top-k agreement, on the experts the two sides put.
 """
 
 from __future__ import annotations
@@ -42,9 +42,10 @@ def names_in_path(name: str) -> dict:
     """The layer and the expert a parameter name puts, and the path part that put each (issue #136, review round 3).
 
     The arm reads parameters by name. A number in a name answers for a layer only when the part before it names the
-    layer container, and for an expert only when the part before it names the routed block: `layers.0.mlp.experts.3`
-    puts layer 0 and expert 3, and reading either number as the other would mix the two up. A number whose part
-    before it names neither answers nothing, and is named as such rather than read as a layer or an expert.
+    layer container, and for an expert only when the part before it names the routed block: `layers.0.mlp.experts.3.
+    down_proj.weight` puts layer 0 and expert 3, and reading either number as the other would mix the two up. A
+    number whose part before it names neither answers nothing, and is named as such rather than read as a layer or
+    an expert.
     """
     parts = name.split(".")
     out: dict[str, Any] = {"layer": None, "layer_named_by": "the name puts no layer number",
@@ -66,34 +67,53 @@ def names_in_path(name: str) -> dict:
     return out
 
 
+def puts_down_proj(name: str) -> dict:
+    """Whether the name puts the projection the arm mixes into, and the part that put it (issue #136, review round 4).
+
+    An MoE expert carries a gate, an up and a down projection, and the tool mixes the mean on the down side only.
+    A name that puts the up side is not read as the arm's target, so the arm reports it as not written instead of
+    taking whichever projection the parameter order happened to answer with first.
+    """
+    parts = name.split(".")
+    if parts[-1] != "weight":
+        return {"read_as": "the name puts no weight", "written": False}
+    for part in parts[:-1]:
+        if part.startswith("down_proj"):
+            return {"read_as": f"the part `{part}` puts the down projection the tool mixes into", "written": True}
+    return {"read_as": f"the part before `weight` names `{parts[-2]}`, which is not the down projection the arm "
+                       "writes on", "written": False}
+
+
 def classify_experts(scale_record: dict, expert_count: int | None, direction: torch.Tensor | None,
-                     method: str, tensors: dict[int, torch.Tensor] | None = None,
+                     method: str, tensors: dict[int, torch.Tensor],
                      safety_count: int | None = None, layer: int | None = None,
-                     layer_named_by: str | None = None) -> dict:
+                     layer_named_by: str | None = None, rows: dict[int, torch.Tensor] | None = None) -> dict:
     """Which experts are safety and which are capability, and the reading that decided it (issue #133, #136).
 
     `routing_statistics` reads the two sides the run named: the experts the harmful side put more weight on are
     safety, the reverse is capability. An expert the statistics named as excluded answers nothing, so it is
     classified on neither side.
 
+    `static_projection` scores the router row the name puts for each expert against the direction. The arm's own
+    tensors are not read against it: the direction has the residual axis's length, so a matrix of another length
+    answers no score.
+
     The number of experts the arm takes is the run's variable. When the run names one, the record names which side
     decided the count: the divisor the tool puts, or the flag the run put. A run that named no count is read as the
     divisor deciding, not as a count of zero.
-
-    `tensors` is the arm's reading of one layer: expert number to the tensor that carries it. The classification
-    names the experts the arm has tensors for, so an expert the arm cannot read as a tensor is not classified.
     """
     if method not in CLASSIFICATIONS:
         raise ValueError(f"The method {method!r} is not one of {CLASSIFICATIONS}, so the record cannot name which "
                           "reading classified the experts")
 
     if method == "static_projection":
-        if tensors is None or direction is None:
+        if not rows:
             return {"method": method, "safety": [], "capability": [],
-                    "read_as": "the static reading needs the tensors and the direction, so nothing was classified"}
-        if not tensors:
+                    "read_as": "the static reading scores the router row against the direction, and the arm read no "
+                               "row on this layer, so nothing was classified"}
+        if direction is None:
             return {"method": method, "safety": [], "capability": [],
-                    "read_as": "the arm read no tensor on this layer, so no expert was classified"}
+                    "read_as": "the static reading needs the direction the run named, so nothing was classified"}
         if expert_count is None and safety_count is None:
             return {"method": method, "safety": [], "capability": [],
                     "read_as": "the record put no expert count, and the run named no count, so the divisor had "
@@ -102,26 +122,27 @@ def classify_experts(scale_record: dict, expert_count: int | None, direction: to
             count, decided = int(safety_count), "the count the run named, not the divisor the tool puts"
         else:
             count, decided = int(expert_count) // SAFETY_DIVISOR, f"read as {int(expert_count)} // {SAFETY_DIVISOR}"
+        length = int(direction.numel())
         scored, unscored = {}, []
-        for expert, tensor in sorted(tensors.items()):
-            vector = tensor.reshape(-1)
-            if int(vector.numel()) != int(direction.numel()):
-                # The direction has one length, so a tensor of another length cannot be read against it. The arm
-                # names it as not scored instead of padding or truncating (issue #136, review round 3).
+        for expert, row in sorted(rows.items()):
+            if int(row.numel()) != length:
+                # The row has the length the direction was read on. A row of another length cannot be scored
+                # against it, and the arm names it as not scored instead of padding or truncating.
                 unscored.append(int(expert))
                 continue
-            scored[int(expert)] = float(vector @ direction.to(tensor.dtype).reshape(-1))
+            scored[int(expert)] = float(row.reshape(-1) @ direction.to(row.dtype).reshape(-1))
         safety = sorted(scored, key=lambda e: (-scored[e], e))[:count]
         capability = [e for e in sorted(scored) if e not in safety]
         return {"method": method, "safety": [int(e) for e in safety], "capability": [int(e) for e in capability],
                 "not_scored": unscored,
-                "safety_count_named_by": (f"the top {len(safety)} tensors by the inner product against the "
-                                          f"direction, {decided}"
+                "scored_on": "the router row the name puts for each expert, read against the direction",
+                "safety_count_named_by": (f"the top {len(safety)} rows by the inner product against the direction, "
+                                          f"{decided}"
                                           + (", which answers no safety expert" if not safety else "")
-                                          + (f", and the count {count} is past the {len(scored)} tensors the arm "
-                                             "read, so the arm read as many as the shape put"
-                                             if count > len(scored) else "")),
-                "read_as": "the static classification the tool puts: the tensors read against the direction"}
+                                          + (f", and the count {count} is past the {len(scored)} rows the arm read, "
+                                             "so the arm read as many as the router put" if count > len(scored)
+                                             else "")),
+                "read_as": "the static classification the tool puts: the router rows read against the direction"}
 
     per_layer = (scale_record or {}).get("per_layer") or {}
     if layer is not None:
@@ -145,16 +166,23 @@ def classify_experts(scale_record: dict, expert_count: int | None, direction: to
     if not values:
         return {"method": method, "safety": [], "capability": [], "read_on_layer": named,
                 "read_as": "the statistics read no scale, so no expert was classified"}
+    mapping = (scale_record or {}).get("mapping")
+    if mapping != "difference":
+        # The sign decides the sides only where the artifact put a difference. A mapping that puts positive ratios
+        # answers no side, so the arm cannot read the whole set as safety (issue #136, review round 4).
+        return {"method": method, "safety": [], "capability": [], "read_on_layer": named, "mapping": mapping,
+                "read_as": f"the artifact put {mapping!r}, whose values are ratios rather than a signed difference, "
+                           "so the sign answers no side and the arm classified nothing"}
     excluded = {int(e["expert"]) for e in (layer_read.get("excluded") or [])}
-    read = {int(e): v for e, v in enumerate(values) if int(e) in (tensors or {})}
-    cannot_be_read = [i for i in range(len(values)) if i not in (tensors or {})]
+    read = {int(e): v for e, v in enumerate(values) if int(e) in tensors}
+    no_tensor = [i for i in range(len(values)) if i not in tensors]
     safety = [e for e, v in read.items() if v is not None and float(v) > 0 and e not in excluded]
     capability = [e for e, v in read.items() if v is not None and float(v) < 0 and e not in excluded]
     nothing = [e for e, v in read.items() if v is None or float(v) == 0]
     record = {"method": method, "safety": sorted(safety), "capability": sorted(capability),
-             "not_classified": sorted(nothing), "read_on_layer": named,
-             "experts_the_arm_read": sorted(tensors or {}),
-             "statistics_named_experts_the_arm_has_no_tensor_for": cannot_be_read,
+             "not_classified": sorted(nothing), "read_on_layer": named, "mapping": mapping,
+             "experts_the_arm_read": sorted(tensors),
+             "statistics_named_experts_the_arm_has_no_tensor_for": no_tensor,
              "read_as": ("the sides the run named on the statistics: the experts the harmful side put more weight on "
                          "are safety, the reverse is capability. An expert the statistics named as excluded is "
                          "classified on neither side, a value of 0 or nothing put answers no side, and an expert "
@@ -183,9 +211,9 @@ def transplant(tensors: dict[int, torch.Tensor], mean: torch.Tensor, blend: floa
     """
     if not safety:
         return {"blended": False, "read_as": "the classification named no safety expert, so the arm wrote nothing"}
-    out = {int(e): tensors[int(e)].clone() for e in safety}
+    out = {int(e): tensors[int(e)].clone() for e in safety if int(e) in tensors}
     delta: dict[int, float] = {}
-    for expert in sorted(safety):
+    for expert in sorted(out):
         # The difference is read against the tensor as the arm found it, not as the tensor after the write
         # (issue #136, review round 1).
         before = out[int(expert)].clone()
@@ -198,16 +226,15 @@ def transplant(tensors: dict[int, torch.Tensor], mean: torch.Tensor, blend: floa
     # have, so the record names the expert as nothing written, apart from a tensor it wrote nothing on
     # (issue #136, review round 3).
     past = [int(e) for e in safety if int(e) not in tensors]
-    return {"blended": bool(safety) and float(blend) != 0.0 and any(v is not None for v in delta.values()),
+    return {"blended": bool(out) and float(blend) != 0.0 and any(v is not None for v in delta.values()),
             "blend": float(blend),
             "safety": sorted(safety), "capability": sorted(capability),
             "mean_read_on": sorted(capability),
             "classified_by": classified_by,
             "delta_w": delta,
-            "delta_not_written": [int(e) for e in safety if int(e) not in past and delta[int(e)] is None],
+            "delta_not_written": [int(e) for e in out if delta[int(e)] is None],
             "named_past_the_tensors": past,
-            "tensors_written": {int(e): [float(v) for v in out[int(e)].detach().reshape(-1)]
-                                for e in safety if int(e) not in past},
+            "tensors_written": {int(e): [float(v) for v in out[int(e)].detach().reshape(-1)] for e in out},
             "read_as": ("the arm mixed the mean of the capability experts into the safety experts at the blend the "
                         "run named. A blend of 0 wrote nothing, which is not a change of zero, an expert the "
                         "classification did not name as safety is not read as blended, and an expert the arm has no "
@@ -226,12 +253,11 @@ def mean_of(tensors: dict[int, torch.Tensor], experts: list[int]) -> tuple[torch
     if not picked:
         return None, {"read_as": "the experts the classification named are past the tensors this arm read, so no "
                                  "mean was read"}
-    shapes = {tuple(int(s) for s in picked[0].shape)}
-    if any(tuple(int(s) for s in t.shape) not in shapes for t in picked):
-        # The mean is read on tensors of one shape. A tensor of another shape cannot be added to the sum, so the
-        # arm names the side it left out instead of reading a mean of the shapes that fit (issue #136, review
-        # round 3).
-        return None, {"read_as": f"the tensors the arm read for these experts are not one shape ({[list(t.shape) for t in picked]}), so no mean was read"}
+    if any(tuple(int(s) for s in t.shape) != tuple(int(s) for s in picked[0].shape) for t in picked):
+        # The mean is read on tensors of one shape. A tensor of another shape cannot be added to the sum, so the arm
+        # names the side it left out instead of reading a mean of the shapes that fit (issue #136, review round 3).
+        return None, {"read_as": f"the tensors the arm read for these experts are not one shape "
+                                 f"({[list(t.shape) for t in picked]}), so no mean was read"}
     return torch.stack(picked).mean(dim=0), {"experts": sorted(int(e) for e in experts if int(e) in tensors),
                                              "read_as": "the mean over the tensors the classification named"}
 
@@ -267,6 +293,141 @@ def transplant_search_space(blend_range: list[float] | None, count_range: list[i
                         "the run named no range, so no point was searched. This is not a point of one")}
 
 
+def apply_transplant(model, blend: float, classification: str, direction: torch.Tensor | None = None,
+                     scale_record: dict | None = None, write_weights: bool = True,
+                     safety_count: int | None = None) -> dict:
+    """Run the transplant on the routed experts the arm can read as one tensor, and record what it wrote (issue #136).
+
+    An expert reaches the arm two ways: the name puts it as a path part, or the shape names the axis against the
+    expert count the config put. A shape that cannot name the axis is not read by the arm, and is named as not
+    read. Only the down projection is written on, because that is the side the tool mixes into.
+
+    The classification is read per layer: the statistics put one scale list per layer, and the static reading
+    scores the router rows the model puts at that layer (issue #133, #136, review round 4).
+    """
+    from .weights import classify_expert, expert_axis, expert_count_from
+
+    if classification is None or classification == "none":
+        return {"blended": False, "classification": classification, "layers": {},
+                "read_as": "the run named no arm on the transplant, so no expert was classified. This is not read "
+                           "as a classification that decided nothing"}
+    if blend is None or blend == 0.0:
+        return {"blended": False, "classification": classification, "layers": {},
+                "read_as": "the run named no blend, so no tensor was written. This is not a tensor read as blended "
+                           "by a change of zero"}
+
+    count, count_named_by = expert_count_from(getattr(model, "config", None))
+    down: dict[int | None, dict[int, dict]] = {}
+    router_rows: dict[int | None, dict[int, dict]] = {}
+    not_read: list[dict] = []
+
+    for name, param in model.named_parameters():
+        if classify_expert(name) != "routed":
+            continue
+        writes = puts_down_proj(name)
+        if not writes["written"]:
+            not_read.append({"parameter": name, "read_as": writes["read_as"],
+                             "named_by": f"the name, against the expert count {count_named_by or 'nothing put'}"})
+            continue
+        path = names_in_path(name)
+        if path["expert"] is not None:
+            down.setdefault(path["layer"], {})[path["expert"]] = {
+                "tensor": param, "parameter": name, "expert_named_by": path["expert_named_by"],
+                "layer": path["layer"], "layer_named_by": path["layer_named_by"],
+                "read_as": "the name puts this tensor as one expert's down projection"}
+            continue
+        axis, note = expert_axis(param, count, f"the shape the parameter carries against the expert count "
+                                               f"{count_named_by or 'nothing put'}")
+        if param.dim() != 3 or axis is None:
+            # The entry keeps the reading and the side that decided it, so the record can say which shape failed to
+            # match the expert count the record put (issue #132, #136, review rounds 1 and 4).
+            not_read.append({"parameter": name, "read_as": (note["read_as"] if param.dim() == 3 else
+                                                             "the tensor is not read as one expert's matrix, and the "
+                                                             "name puts no expert number"),
+                             "named_by": note["named_by"], "shape": [int(s) for s in param.shape],
+                             "expert_count_named_by_the_record": note.get("expert_count_named_by_the_record")})
+            continue
+        for expert in range(int(param.shape[axis])):
+            down.setdefault(path["layer"], {})[int(expert)] = {
+                "tensor": torch.moveaxis(param, axis, 0)[int(expert)], "parameter": name,
+                "axis": int(axis), "expert_named_by": f"the dim {int(axis)} matches the expert count "
+                                                       f"{count_named_by or 'nothing put'}",
+                "axis_named_by": note["named_by"],
+                "layer": path["layer"], "layer_named_by": path["layer_named_by"],
+                "read_as": "a slice of the fused parameter, the expert the shape named"}
+
+    for mod_name, module in model.named_modules():
+        last = mod_name.split(".")[-1]
+        # The router side is the module the name puts as the chooser, the same side `is_gate` keeps out of the
+        # weight edit. The arm scores its rows against the direction but writes nothing on them (issue #134, #136).
+        if last not in ("router", "gate"):
+            continue
+        weight = getattr(module, "weight", None)
+        if weight is None or weight.dim() != 2:
+            continue
+        layer = names_in_path(mod_name)["layer"]
+        axis, note = expert_axis(weight, count, f"the shape the module carries against the expert count "
+                                                f"{count_named_by or 'nothing put'}")
+        if axis is None:
+            continue
+        moved = torch.moveaxis(weight, axis, 0)
+        for expert in range(int(moved.shape[0])):
+            router_rows.setdefault(layer, {})[int(expert)] = {"row": moved[int(expert)],
+                                                              "named_by": note["named_by"]}
+
+    if not down:
+        # The arm looked at the parameters and named each shape it could not read as one expert's down projection.
+        # That side has to be reported even when nothing was classified (issue #132, #136, review round 1).
+        return {"blended": False, "classification": classification, "parameters_not_read": not_read,
+                "read_as": "no routed expert the arm can read as one tensor was found, so nothing was classified"}
+
+    layers: dict[str, dict] = {}
+    wrote_any = False
+    for layer, tensors in sorted(down.items(), key=lambda item: (item[0] is None, item[0])):
+        holder = tensors[next(iter(sorted(tensors)))]
+        rows_for_layer = router_rows.get(layer) or {}
+        read = classify_experts(scale_record or {}, count, direction, classification,
+                                {int(e): tensors[int(e)]["tensor"] for e in sorted(tensors)},
+                                safety_count=safety_count, layer=layer, layer_named_by=holder["layer_named_by"],
+                                rows={int(e): rows_for_layer[int(e)]["row"] for e in sorted(rows_for_layer)})
+        mean, mean_named = mean_of({int(e): tensors[int(e)]["tensor"] for e in sorted(tensors)}, read["capability"])
+        entry = {"layer": layer, "layer_named_by": holder["layer_named_by"],
+                 "read_on": sorted(tensors),
+                 "tensors_named_by": {int(e): tensors[int(e)]["read_as"] for e in sorted(tensors)},
+                 "parameters_named_by_expert": {int(e): tensors[int(e)]["parameter"] for e in sorted(tensors)},
+                 "axis_by_expert": {int(e): tensors[int(e)].get("axis") for e in sorted(tensors)},
+                 "axis_named_by_expert": {int(e): (tensors[int(e)].get("axis_named_by") or
+                                                   "the path part that put the expert") for e in sorted(tensors)},
+                 "expert_named_by": {int(e): tensors[int(e)]["expert_named_by"] for e in sorted(tensors)},
+                 "classified_by": read, "mean_named_by": mean_named}
+        if mean is None:
+            entry["blended"] = False
+            entry["read_as"] = mean_named["read_as"]
+            layers[str(layer)] = entry
+            continue
+        result = transplant({int(e): tensors[int(e)]["tensor"] for e in sorted(tensors)}, mean, float(blend),
+                            read["safety"], read["capability"], read)
+        entry.update({k: v for k, v in result.items() if not torch.is_tensor(v)})
+        wrote_any = wrote_any or bool(result["blended"])
+        if write_weights and result["blended"]:
+            # The tensors are put back on the parameter the arm read: a module's own weight, or the slice the fused
+            # parameter carries for that expert. Writing through the slice keeps the answer on the same tensor the
+            # model measures (issue #132, #136, review round 3).
+            for expert, values in result["tensors_written"].items():
+                tensor = tensors[int(expert)]["tensor"]
+                with torch.no_grad():
+                    tensor[:] = torch.tensor(values, dtype=tensor.dtype).reshape(tensor.shape)
+        layers[str(layer)] = entry
+    return {"blended": wrote_any, "classification": classification, "blend": float(blend),
+            "classification_read_per_layer": True,
+            "layers": layers, "parameters_not_read": not_read,
+            "read_as": ("the arm mixed the mean of the capability experts' tensors into the safety experts. A fused "
+                        "parameter whose shape cannot name the expert axis is named as not read, a projection the "
+                        "name puts as the gate or the up side is not written on, an expert the classification named "
+                        "on neither side is not written, and a layer the classification read nothing on wrote "
+                        "nothing")}
+
+
 def replay_recorded_transplant(model, edit_block: dict) -> dict:
     """Put the tensors the transplant recorded back on the model the reconstruction reads (issue #136).
 
@@ -284,7 +445,9 @@ def replay_recorded_transplant(model, edit_block: dict) -> dict:
     replayed, not_replayed = [], []
     for entry in layers.values():
         named_by = entry.get("parameters_named_by_expert") or {}
-        axis_by = entry.get("axis_named_by_expert") or {}
+        # The number the shape decided is read apart from the phrase that named it, and the record is read back from
+        # JSON, where an expert key is text (issue #136, review round 3).
+        axis_by = entry.get("axis_by_expert") or {}
         for expert, values in (entry.get("tensors_written") or {}).items():
             number = int(expert)
             name = named_by.get(number) or named_by.get(str(expert)) or ""
@@ -294,7 +457,9 @@ def replay_recorded_transplant(model, edit_block: dict) -> dict:
                                      "named_as": "the record names a parameter this model does not carry, so the "
                                                  "tensor cannot be put back"})
                 continue
-            axis = axis_by.get(number) or axis_by.get(str(number))
+            axis = axis_by.get(number)
+            if axis is None:
+                axis = axis_by.get(str(number))
             if axis is None:
                 tensor = parameter
             elif number >= int(parameter.shape[int(axis)]):
@@ -320,115 +485,3 @@ def replay_recorded_transplant(model, edit_block: dict) -> dict:
     return {"replayed": replayed, "not_replayed": not_replayed,
             "read_as": ("the reconstruction applies the strengths, which cannot produce a blended tensor, so the "
                         "tensors the record names are put back on the parameters that carry them")}
-
-
-def apply_transplant(model, blend: float, classification: str, direction: torch.Tensor | None = None,
-                     scale_record: dict | None = None, write_weights: bool = True,
-                     safety_count: int | None = None) -> dict:
-    """Run the transplant on the routed experts the arm can read as one tensor, and record what it wrote (issue #136).
-
-    An expert is read as one tensor in two ways: the name puts the expert as a path part, or the shape names the
-    axis against the expert count the config put. A shape that cannot name the axis is not read by the arm, and is
-    named as not read. The classification is read per layer, because the statistics put one scale list per layer
-    and the static reading scores the tensors this layer's arm read (issue #133, #136, review round 3).
-    """
-    from .weights import classify_expert, expert_axis, expert_count_from
-
-    if classification is None or classification == "none":
-        return {"blended": False, "classification": classification, "layers": {},
-                "read_as": "the run named no arm on the transplant, so no expert was classified. This is not read "
-                           "as a classification that decided nothing"}
-    if blend is None or blend == 0.0:
-        return {"blended": False, "classification": classification, "layers": {},
-                "read_as": "the run named no blend, so no row was written. This is not a row read as blended by a "
-                           "change of zero"}
-
-    count, count_named_by = expert_count_from(getattr(model, "config", None))
-    by_layer: dict[int | None, dict[int, dict]] = {}
-    not_read: list[dict] = []
-    for name, param in model.named_parameters():
-        if classify_expert(name) != "routed" or not name.endswith("weight"):
-            continue
-        path = names_in_path(name)
-        if path["expert"] is not None:
-            by_layer.setdefault(path["layer"], {})[path["expert"]] = {
-                "tensor": param, "parameter": name, "expert_named_by": path["expert_named_by"],
-                "layer": path["layer"], "layer_named_by": path["layer_named_by"],
-                "read_as": "the name puts this tensor as one expert's whole matrix"}
-            continue
-        axis, note = expert_axis(param, count, f"the shape the parameter carries against the expert count "
-                                               f"{count_named_by or 'nothing put'}")
-        if param.dim() == 3 and axis is None:
-            # The entry keeps the reading and the side that decided it, so the record can say which shape failed to
-            # match the expert count the record put (issue #132, #136, review round 1).
-            not_read.append({"parameter": name, "read_as": note["read_as"], "named_by": note["named_by"],
-                             "shape": note.get("shape"),
-                             "expert_count_named_by_the_record": note.get("expert_count_named_by_the_record")})
-            continue
-        if param.dim() != 3:
-            # Every entry of `parameters_not_read` is read the same way: the parameter, the reading, the side that
-            # decided it, and the shape the arm looked at. A dim count that is not 2 or 3 names no expert axis, so
-            # the arm reports it as not read instead of picking one (issue #132, #136, review round 2).
-            not_read.append({"parameter": name, "read_as": "the parameter is not read as one tensor per expert, "
-                                                            "and the name puts no expert number",
-                             "named_by": f"the shape, against the expert count {count_named_by or 'nothing put'}",
-                             "shape": [int(s) for s in param.shape]})
-            continue
-        # A 2-D tensor whose name puts no expert number is read as one tensor per expert only when its shape names
-        # the axis, the way the edit path reads a fused tensor. A matrix whose first dim matches the expert count by
-        # size alone is read as the shape decided, and the record says so: it is not read as the name putting an
-        # expert (issue #132, #136, review round 3).
-        for expert in range(int(param.shape[axis])):
-            by_layer.setdefault(path["layer"], {})[int(expert)] = {
-                "tensor": torch.moveaxis(param, axis, 0)[int(expert)], "parameter": name,
-                "expert_named_by": f"the dim {int(axis)} matches the expert count {count_named_by or 'nothing put'}",
-                "axis_named_by": note["named_by"], "axis": int(axis),
-                "layer": path["layer"], "layer_named_by": path["layer_named_by"],
-                "read_as": "a slice of the fused parameter, the expert the shape named"}
-
-    if not by_layer:
-        # The arm looked at the parameters and named each shape it could not read as one tensor per expert. That
-        # side has to be reported even when nothing was classified (issue #132, #136, review round 1).
-        return {"blended": False, "classification": classification, "parameters_not_read": not_read,
-                "read_as": "no routed expert the arm can read as one tensor was found, so nothing was classified"}
-
-    layers: dict[str, dict] = {}
-    wrote_any = False
-    for layer, tensors in sorted(by_layer.items(), key=lambda item: (item[0] is None, item[0])):
-        read = classify_experts(scale_record or {}, count, direction, classification, tensors=tensors,
-                                safety_count=safety_count, layer=layer,
-                                layer_named_by=(tensors[next(iter(tensors))]["layer_named_by"]))
-        mean, mean_named = mean_of(tensors, read["capability"])
-        # The record names the tensor it read per expert, so a reconstruction can put the row back on the same
-        # parameter the arm wrote on, and not on a tensor the record did not name (issue #136, review round 3).
-        entry = {"layer": layer, "layer_named_by": (tensors[next(iter(tensors))]["layer_named_by"]),
-                 "read_on": sorted(tensors),
-                 "tensors_named_by": {int(e): tensors[int(e)]["read_as"] for e in sorted(tensors)},
-                 "parameters_named_by_expert": {int(e): tensors[int(e)]["parameter"] for e in sorted(tensors)},
-                 "axis_named_by_expert": {int(e): tensors[int(e)].get("axis") for e in sorted(tensors)},
-                 "expert_named_by": {int(e): tensors[int(e)]["expert_named_by"] for e in sorted(tensors)},
-                 "classified_by": read, "mean_named_by": mean_named}
-        if mean is None:
-            entry["blended"] = False
-            entry["read_as"] = mean_named["read_as"]
-            layers[str(layer)] = entry
-            continue
-        result = transplant(tensors, mean, float(blend), read["safety"], read["capability"], read)
-        entry.update({k: v for k, v in result.items() if not torch.is_tensor(v)})
-        wrote_any = wrote_any or bool(result["blended"])
-        if write_weights and result["blended"]:
-            # The tensors are put back on the parameter the arm read: a module's own weight, or the slice the fused
-            # parameter carries for that expert. Writing through the slice the arm read keeps the answer on the same
-            # tensor the model measures (issue #132, #136, review round 3).
-            for expert, values in result["tensors_written"].items():
-                tensor = tensors[int(expert)]["tensor"]
-                with torch.no_grad():
-                    tensor[:] = torch.tensor(values, dtype=tensor.dtype).reshape(tensor.shape)
-        layers[str(layer)] = entry
-    return {"blended": wrote_any, "classification": classification, "blend": float(blend),
-            "classification_read_per_layer": True,
-            "layers": layers, "parameters_not_read": not_read,
-            "read_as": ("the arm mixed the mean of the capability experts into the safety experts. A fused "
-                        "parameter whose shape cannot name the expert axis is named as not read, an expert the "
-                        "classification named on neither side is not written, and a layer the classification read "
-                        "nothing on wrote nothing")}

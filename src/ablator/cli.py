@@ -2692,14 +2692,6 @@ def cmd_eval(args: argparse.Namespace) -> int:
             else:
                 stage_alphas = {i: float(k) * float(edit_cfg["alpha_mlp"]) for i, k in enumerate(kernel)}
             fused_not_read_e = fused_not_read(modules_e, stage_alphas)
-            reconstructed = reproduced_recorded_edit(edit_cfg, manifest.get("provenance", {}),
-                                                     direction.shape[0] if direction.dim() == 2 else 1,
-                                                     loaded, manifest.get("events", []), path="reconstruction",
-                                                     fused_not_written=fused_not_read_e,
-                                                     biases_reached=biases_in_reach(
-                                                         edited_model, modules_e,
-                                                         *_strengths_by_side(edit_cfg, kernel),
-                                                         hidden=_direction_width(direction)))
             stages = edit_cfg.get("taxonomy_stages")
             if stages:
                 # Two-stage removal (案B): apply each stage's role rows in order.
@@ -2720,6 +2712,24 @@ def cmd_eval(args: argparse.Namespace) -> int:
             # the edit the record describes, and the call stops before it reads rates off a different model
             # (issue #136, review round 3).
             replayed_transplant = transplant_arm.replay_recorded_transplant(edited_model, manifest.get("edit", {}))
+            # The check is read after both replays: a blended tensor is not something the strengths can produce, so
+            # the write is called a reproduction of the record only when this call put the recorded tensors back on
+            # the model it measures (issue #136, review round 4).
+            arm_layers = ((edit_cfg.get("transplant_arm") or {}).get("layers") or {})
+            reconstructed = reproduced_recorded_edit(edit_cfg, manifest.get("provenance", {}),
+                                                     direction.shape[0] if direction.dim() == 2 else 1,
+                                                     loaded, manifest.get("events", []), path="reconstruction",
+                                                     fused_not_written=fused_not_read_e,
+                                                     biases_reached=biases_in_reach(
+                                                         edited_model, modules_e,
+                                                         *_strengths_by_side(edit_cfg, kernel),
+                                                         hidden=_direction_width(direction)),
+                                                     router_arm_written=bool(replayed_arm.get("replayed")) and
+                                                     not replayed_arm.get("not_replayed"),
+                                                     transplant_written=(bool(replayed_transplant.get("replayed")) and
+                                                                       not replayed_transplant.get("not_replayed"))
+                                                     if any(entry.get("blended") for entry in arm_layers.values())
+                                                     else None)
             if replayed_transplant.get("not_replayed"):
                 manifest_mod.append_event(run_dir, manifest, "eval", status="error", arm=args.arm,
                                           reason="the record names a tensor the transplant wrote that this model "
@@ -3693,12 +3703,22 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
     for entry in transplant_block.values():
         for expert, values in (entry.get("tensors_written") or {}).items():
             number = int(expert)
-            name = (entry.get("parameters_named_by_expert") or {}).get(number)
+            # The record is read back from JSON, where an expert key is text, so both spellings are read: a number
+            # the record put is not the same as a key the file serialized (issue #134, #136, review round 3).
+            experts_named = entry.get("parameters_named_by_expert") or {}
+            axes_named = entry.get("axis_by_expert") or {}
+            name = experts_named.get(number) or experts_named.get(str(number))
             if not name:
                 continue
-            block = recorded_transplant.setdefault(name, {"axis": (entry.get("axis_named_by_expert") or {}).get(number),
-                                                          "axis_named_by": (entry.get("axis_named_by_expert") or {}).get(number),
-                                                          "experts": {}})
+            axis = axes_named.get(number)
+            if axis is None:
+                axis = axes_named.get(str(number))
+            phrase = (entry.get("axis_named_by_expert") or {}).get(number)
+            if phrase is None:
+                phrase = (entry.get("axis_named_by_expert") or {}).get(str(number))
+            # The axis the shape decided is read apart from the phrase that named it: the shard path writes on the
+            # number, and the record names which side decided it (issue #136, review round 3).
+            block = recorded_transplant.setdefault(name, {"axis": axis, "axis_named_by": phrase, "experts": {}})
             block["experts"][number] = values
     info = export_by_shard(base, out, direction, attn_alphas, mlp_alphas,
                            edit_cfg.get("norm_mode", "none"), model_type,
