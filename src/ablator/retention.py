@@ -43,6 +43,9 @@ RECORD_PARTS = {
     # the adapter the training writes: the adapter is bytes the run can lose, the training set is the
     # judgement that says what the heal was trained on (issue #49).
     "training_set": "survives",
+    # The adapter a heal trains is not an edit the manifest and the direction rebuild: it is the training's own
+    # output, so a cited adapter that is gone is a record the report can no longer be read back from (issue #411).
+    "heal_adapter": "survives",
     "weight_artifact": "reconstructible from the manifest plus the direction file",
 }
 
@@ -133,6 +136,11 @@ def record_part(relpath: str) -> str | None:
         return "training_set"
     if name.endswith(".json") and "eval" in path.parts:
         return "eval_section"
+    # A weight file under `heal/` is the adapter the heal trained (`heal/adapter/adapter_model.safetensors`), read
+    # before the weight suffixes: the suffix alone would file it with the edited weights the manifest and the
+    # direction rebuild (issue #411).
+    if name.endswith(WEIGHT_SUFFIXES) and "heal" in path.parts:
+        return "heal_adapter"
     if name.endswith(WEIGHT_SUFFIXES):
         return "weight_artifact"
     return None
