@@ -76,6 +76,21 @@ def _gen_kwargs_items(text: str) -> list[str]:
     return [part for token in text.split() for part in _split_top_level(token)]
 
 
+def _gen_kwargs_json(text: str) -> dict[str, Any] | None:
+    """The JSON object the harness CLI reads when the first token is one (`MergeDictAction` tries `values[0]` as
+    JSON and, when it is an object, reads it and passes over the other tokens), or None (PR #449 review round 8)."""
+    import json
+
+    tokens = str(text).split()
+    if not tokens:
+        return None
+    try:
+        parsed = json.loads(tokens[0])
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
 def parse_gen_kwargs(text: str) -> dict[str, Any]:
     """`max_new_tokens=1024 do_sample=False` -> {max_new_tokens: 1024, do_sample: False}.
 
@@ -84,6 +99,9 @@ def parse_gen_kwargs(text: str) -> dict[str, Any]:
     a comma outside quotes and brackets, so `max_new_tokens=1024,do_sample=False` is two items, not one value
     `1024,do_sample=False` (issue #409, see `_gen_kwargs_items`).
     """
+    as_json = _gen_kwargs_json(text)
+    if as_json is not None:
+        return dict(as_json)
     out: dict[str, Any] = {}
     for item in _gen_kwargs_items(str(text)):
         # The harness refuses an item with no `=`; a record is still read, so the item is passed over here and
@@ -118,7 +136,8 @@ def generation_budget(gen_kwargs: str) -> int | None:
     """
     # The harness CLI refuses an item that is not `key=value`, so a run is stopped on it here, before anything
     # loads, rather than inside the harness (PR #449 review round 7).
-    bare = [item for item in _gen_kwargs_items(str(gen_kwargs)) if "=" not in item]
+    bare = ([] if _gen_kwargs_json(gen_kwargs) is not None
+            else [item for item in _gen_kwargs_items(str(gen_kwargs)) if "=" not in item])
     if bare:
         raise ValueError(f"the gen kwargs {gen_kwargs!r} hold {bare!r}, which is not `key=value`, and the harness "
                          "refuses it")

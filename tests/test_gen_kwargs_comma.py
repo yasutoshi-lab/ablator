@@ -83,3 +83,11 @@ def test_capability_stops_on_a_budget_it_cannot_read(tmp_path, capsys):
     code = main(["capability", "--model", "m", "--run-dir", str(run_dir), "--gen-kwargs", "max_new_tokens=lots"])
     assert code == 2
     assert "max_new_tokens='lots'" in capsys.readouterr().err
+
+
+def test_a_json_object_is_read_as_the_harness_cli_reads_it():
+    """PR #449 review round 8: `MergeDictAction` reads a first token that is a JSON object and passes over the rest."""
+    assert generation_budget('{"max_new_tokens":1024}') == 1024
+    assert parse_gen_kwargs('{"max_new_tokens":1024,"do_sample":false}') == {"max_new_tokens": 1024,
+                                                                             "do_sample": False}
+    assert generation_budget('{"max_new_tokens":1024} max_new_tokens=8') == 1024
