@@ -24,6 +24,7 @@ import torch
 from safetensors.torch import load_file, save_file
 
 from .artifacts import artifact_hashes
+from .provenance import CHECKPOINT_ORDER
 from .edit.weights import (
     ATTENTION_SUFFIXES,
     MLP_SUFFIXES,
@@ -60,20 +61,45 @@ def shard_map(artifact: Path) -> tuple[dict[str, str], str | None, list[str]]:
     weights = sorted(p.name for p in artifact.iterdir() if p.is_file() and p.name.endswith(WEIGHT_SUFFIXES))
     if not weights:
         return {}, None, []
+    # A dir can hold more than one checkpoint: both formats a hub repo put, or a single file beside the shards an
+    # index names. The file the edit reads is the one the loader reads, in the order `provenance.CHECKPOINT_ORDER`
+    # names (the single file before its index, safetensors before PyTorch), so the edit does not land on shards
+    # the load never reads while the file it does read is copied unedited (issue #390).
+    for index_name, single in CHECKPOINT_ORDER:
+        if (artifact / single).is_file():
+            if single.endswith(".bin"):
+                return {}, None, [single]
+            return {name: single for name in load_file(artifact / single)}, None, []
+        if (artifact / index_name).is_file():
+            return _index_map(artifact, index_name)
     if len(weights) == 1:
         single = weights[0]
         if single.endswith(".bin"):
             return {}, None, [single]
         return {name: single for name in load_file(artifact / single)}, None, []
-    index = next((n for n in INDEX_NAMES if (artifact / n).exists()), None)
-    if index is None:
-        return {}, None, [w for w in weights if w.endswith(".bin")]
+    return {}, None, [w for w in weights if w.endswith(".bin")]
+
+
+def _index_map(artifact: Path, index: str) -> tuple[dict[str, str], str | None, list[str]]:
+    """The tensors an index names, the index, and the pickled shards among them."""
     with open(artifact / index, encoding="utf-8") as f:
         try:
             mapping = json.loads(f.read()).get("weight_map") or {}
         except json.JSONDecodeError:
             return {}, index, []
     return mapping, index, sorted({s for s in mapping.values() if s.endswith(".bin")})
+
+
+def checkpoint_files_left_out(artifact: Path, mapping: dict[str, str], index: str | None) -> list[str]:
+    """The weight files and indexes in the dir that are not the checkpoint the edit read (issue #390).
+
+    They are not copied: a pickled shard set or a single file the edit did not write would carry the base's
+    weights into the output, hashed as if they were the edit's and uploaded with it, and a loader that reads
+    that form would read the base model.
+    """
+    read = set(mapping.values())
+    return sorted(p.name for p in Path(artifact).iterdir() if p.is_file() and p.name not in read
+                  and (p.name.endswith(WEIGHT_SUFFIXES) or (p.name in INDEX_NAMES and p.name != index)))
 
 
 def kind_of(tensor_name: str, moe_experts: str = "shared") -> str | None:
@@ -468,7 +494,9 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
         dtype_named = None
     else:
         dtype_named = "bfloat16"
-    copied_files = sorted(n for n in (p.name for p in artifact.iterdir() if p.is_file()) if n not in weights)
+    left_out = checkpoint_files_left_out(artifact, mapping, index_name)
+    copied_files = sorted(n for n in (p.name for p in artifact.iterdir() if p.is_file())
+                          if n not in weights and n not in left_out)
     for name in copied_files:
         shutil.copy2(artifact / name, out / name)
 
@@ -521,6 +549,9 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
             "post_norm_correction": post_norm,
             "source_dtypes_mixed_on_write": mixed,
             "files_copied": copied_files,
+            # The other checkpoint the dir held, which the edit did not read and the output does not carry
+            # (issue #390).
+            "checkpoint_files_left_out": left_out,
             "sizes": {p.name: p.stat().st_size for p in sorted(out.iterdir()) if p.is_file()},
             # Every file the export left, the copied config and tokenizer with the shards (issue #288).
             "hashes": artifact_hashes(out)}
