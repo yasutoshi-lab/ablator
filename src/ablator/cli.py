@@ -1625,13 +1625,14 @@ def cmd_edit(args: argparse.Namespace) -> int:
     # the combination is refused before any model is loaded (issue #292).
     if getattr(args, "shape_trials", 0) > 0 and (run_dir / "direction" / "direction.safetensors").exists():
         stored = _load_direction(run_dir)
-        if stored.dim() == 2 and args.direction_mode != "search":
+        if stored.dim() == 2:
             print(f"REFUSED: --shape-trials {args.shape_trials} names the kernel-shape search, but the stored "
                   f"direction is a basis of {stored.shape[0]} row(s), which edit searches over its rank (or splits "
                   "into taxonomy stages) and never over the kernel shape. Run without --shape-trials, or extract a "
-                  "single direction (issue #292). A run that names --direction-mode search does read the shape over "
-                  "the basis, and the modes that cannot be read on a span are named per trial as reading nothing "
-                  "(issue #140).")
+                  "single direction (issue #292). The direction acquisition is a search variable only on a stack "
+                  "that holds one row per layer: on a span, `per_layer` has no row a layer puts and "
+                  "`interpolated` has no row above the point, so a run that named the mode as a variable would "
+                  "record trials that read nothing (issue #140).")
             return 2
         del stored
 
