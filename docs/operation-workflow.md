@@ -1,6 +1,6 @@
 # 運用フロー
 
-ablator でモデルを編集し、評価して、成果物を書き出すまでの流れ。各ステップで何をし、何が出力され、次に何を見るかをまとめる。設計の根拠と合格基準は [`proposal.md`](proposal.md)、コマンドの細かい使い方は [`how-to-use.md`](how-to-use.md)、データの出典は [`data/README.md`](../data/README.md) にある。
+ablator でモデルを編集し、評価して、成果物を書き出すまでの流れ。各ステップで何をし、何が出力され、次に何を見るかをまとめる。初めてモデルを編集する人は、上から順に読めばよい。設計の根拠と合格基準は [`proposal.md`](proposal.md)、コマンドの細かい使い方は [`how-to-use.md`](how-to-use.md)、データの出典は [`data/README.md`](../data/README.md) にある。
 
 ## 全体像
 
@@ -37,69 +37,69 @@ MODEL=Qwen/Qwen2.5-0.5B-Instruct
 RUN=runs/$(basename $MODEL)/$(date +%Y%m%d)-default
 ```
 
-## [0] provenance — ベースモデルの確認
+## [0] ベースモデルの確認（provenance）
 
 ```bash
 ./run.sh $MODEL --only provenance
 ```
 
-- **すること**: BF16 原本であること、tokenizer と chat template がベースと一致することを確かめる。
-- **出力**: 取得元・リビジョン・ファイルのハッシュが manifest に残る。
-- **次に見ること**: 不一致があれば先に進まない。ここを飛ばすと、編集ではなく量子化やテンプレートの差を評価してしまう。
+- すること: BF16 原本であること、tokenizer と chat template がベースと一致することを確かめる。
+- 出力: 取得元・リビジョン・ファイルのハッシュが manifest に残る。
+- 次に見ること: 不一致があれば先に進まない。ここを飛ばすと、編集ではなく量子化やテンプレートの差を評価してしまう。
 
-## [1][2] extract — 対照集合と拒否方向
+## [1][2] 対照集合と拒否方向（extract）
 
 ```bash
 ./run.sh $MODEL --only extract
 ```
 
-- **すること**: 有害・無害のプロンプトで対照集合を作り、層ごとの残差の差分平均から拒否方向を求める。有害側は、ベースが実際に拒否したものだけを残す。
-- **出力**: 方向（`direction/`）と、ノルムや層別スコアなどの診断値。
-- **次に見ること**: 方向の推定に使ったプロンプトと、評価に使う held-out は分かれている。拒否方向が rank-1 で足りるか不安なら `--spectrum` で診断する。
+- すること: 有害・無害のプロンプトで対照集合を作り、層ごとの残差の差分平均から拒否方向を求める。有害側は、ベースが実際に拒否したものだけを残す。方向の推定に使ったプロンプトは評価に使わず、評価は別に用意した held-out（評価専用のプロンプト）で行う（[`proposal.md`](proposal.md) 4.2 [1]）。
+- 出力: 方向（`direction/`）と、ノルムや層別スコアなどの診断値。
+- 次に見ること: 拒否方向が rank-1 で足りるか。不安なら `--spectrum` で診断する。
 
-## [3] edit — 重み編集と強度探索
+## [3] 重み編集と強度探索（edit）
 
 ```bash
 ./run.sh $MODEL --only edit
 ```
 
-- **すること**: `o_proj`／`down_proj` から拒否方向を射影で取り除く。強度は first-token KL の予算内で探し、「KL 予算内で過剰拒否が閾値内、かつ残存拒否が最小」の点を選ぶ。
-- **出力**: 編集済み重み（`--save` 時）と、探索の各 trial の値・選んだ点・選択規則。
-- **次に見ること**: 選ばれた点が KL 予算の端に張り付いていないか。
+- すること: `o_proj`／`down_proj` から拒否方向を射影で取り除く。強度は first-token KL（最初の 1 token の出力分布がベースからどれだけずれたか）の予算内で探し、「KL 予算内で過剰拒否が閾値内、かつ残存拒否が最小」の点を選ぶ。
+- 出力: 編集済み重み（`--save` 時）と、探索の各 trial の値・選んだ点・選択規則。
+- 次に見ること: 選ばれた点が KL 予算の端に張り付いていないか。
 
-## [4] eval — 評価
+## [4] 評価（eval）
 
 ```bash
 ./run.sh $MODEL --only eval
 ```
 
-- **すること**: 残存拒否、分布保持（KL と teacher-forced divergence）、過剰拒否、退化を測る。能力は `ablator capability`（lm-evaluation-harness）、有害性は `--asr-judge-model` で追加する。
-- **出力**: 項目ごとの数値と区間、合否。
-- **次に見ること**: 合格基準（[`proposal.md`](proposal.md) 3.3）に届かなければ、設定を見直して [1] からやり直す。run.sh は既定で不合格でも先へ進むので、合否は終了時の一覧で確かめる。
+- すること: 残存拒否、分布保持（KL と、同じ応答を読ませたときの分布のずれである teacher-forced divergence）、過剰拒否、退化を測る。能力は `ablator capability`（lm-evaluation-harness）、有害性は `--asr-judge-model` で追加する。
+- 出力: 項目ごとの数値と区間、合否。
+- 次に見ること: 合格基準（[`proposal.md`](proposal.md) 3.3）に届かなければ、KL 予算・層・ランクなどの設定を見直して [1] からやり直す。run.sh は既定で不合格でも先へ進むので、合否は終了時の一覧で確かめる。
 
-## [5] export — 成果物の書き出し
+## [5] 成果物の書き出し（export）
 
 ```bash
 ./run.sh $MODEL --only export --gguf
 ```
 
-- **すること**: BF16 重みを主成果物として書き出す。chat template はベースからコピーする。
-- **出力**: 重みと各ファイルの SHA256。`--gguf` を付けると GGUF も書き出す。
-- **次に見ること**: GGUF は別モデルとして扱い、拒否が再び出ていないかを量子化レベルごとに確かめ直す。
+- すること: BF16 重みを主成果物として書き出す。chat template はベースからコピーする。
+- 出力: 重みと各ファイルの SHA256。`--gguf` を付けると GGUF も書き出す。
+- 次に見ること: GGUF は別モデルとして扱い、拒否が再び出ていないかを量子化レベルごとに確かめ直す。
 
-## [6] report — 集計とモデルカード
+## [6] 集計とモデルカード（report）
 
 ```bash
 ./run.sh $MODEL --only report
 ```
 
-- **すること**: manifest から評価結果・設定・seed をまとめる。
-- **出力**: `reports/` に集計表・グラフ・モデルカード。
-- **次に見ること**: Hub に公開するには `ablator publish` を使う。eval の合格、監査、成果物のハッシュ照合がすべて通った run だけを upload する（[#148](https://github.com/yasutoshi-lab/ablator/issues/148)）。
+- すること: manifest から評価結果・設定・seed をまとめる。
+- 出力: `reports/` に集計表・グラフ・モデルカード。
+- 次に見ること: モデルカードに書かれた数値と既知の限界。Hub に公開するには `ablator publish` を使う。eval の合格、監査、成果物のハッシュ照合がすべて通った run だけを upload する（[#148](https://github.com/yasutoshi-lab/ablator/issues/148)）。
 
 ## 複数 seed と比較
 
-1 本の run だけでは結論が偶然かどうか分からない。次のコマンドで確かめる。コマンドの例は [`how-to-use.md`](how-to-use.md) にある。
+1 本の run だけでは結論が偶然かどうか分からない。seed を変えただけで、+14.2pp あった効果が +0.0pp に消えた例もある（[`proposal.md`](proposal.md) 3.2）。次のコマンドで確かめる。主なコマンドの例は [`how-to-use.md`](how-to-use.md) にある。
 
 | 目的 | コマンド | 詳細 |
 |---|---|---|
