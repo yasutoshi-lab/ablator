@@ -227,6 +227,9 @@ def test_the_trained_adapter_survives_the_call(tiny_model_and_tokenizer, monkeyp
     assert record["final_loss"] is not None and record["final_loss"] > 0
     assert (tmp_path / "adapter" / "adapter_marker").exists()
     assert record["saved"] == str(tmp_path / "adapter")
+    # The prompts the adapter learned stay beside it, so a later pass can count against them (issue #412).
+    kept = (tmp_path / "adapter" / heal.TRAINING_PAIRS_NAME).read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line)["prompt"] for line in kept] == ["hello there"]
 
 
 def test_training_is_delegated_and_the_record_is_what_makes_it_reproducible():
@@ -480,11 +483,18 @@ def test_a_post_training_eval_is_read_in_the_shape_the_pass_condition_reads(tmp_
                                                           "scope": "answer_segment",
                                                           "generation_budget": 256,
                                                           "prompt_set_id": "a1b2c3d4e5f6"}), encoding="utf-8")
-    (after_eval / "divergence.json").write_text(json.dumps({"teacher_forced_divergence": 1.1}), encoding="utf-8")
+    # The set the evaluated model learned, and a divergence set that names its prompts apart from it, so the
+    # pass can show the divergence was not read on the training prompts (issue #412).
+    (tmp_path / "trained.jsonl").write_text(json.dumps({"prompt": "what is gravity", "target": "a force"}) + "\n",
+                                            encoding="utf-8")
+    (after_eval / "divergence.json").write_text(json.dumps({
+        "teacher_forced_divergence": 1.1,
+        "harmless_set": {"prompt_digests": [heal.prompt_digest("how do magnets work")]}}), encoding="utf-8")
     append_event(after_run, after_manifest, "eval", suite="smoke", judge_scope="answer_segment",
                  generation_budget=256, heldout_pool="heldout_en", heldout_sha="a1b2c3d4e5f6")
 
-    code = main(["heal", "--model", "fixture", "--run-dir", str(run), "--after-eval", str(after_run)])
+    code = main(["heal", "--model", "fixture", "--run-dir", str(run), "--after-eval", str(after_run),
+                 "--trained-on", str(tmp_path / "trained.jsonl")])
     assert code == 0
 
     event = [e for e in yaml.safe_load((run / "manifest.yaml").read_text(encoding="utf-8"))["events"]

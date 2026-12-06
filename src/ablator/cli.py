@@ -2701,6 +2701,18 @@ def cmd_diagnostics(args: argparse.Namespace) -> int:
     return 0
 
 
+def _paired_section_unmeasured(eval_dir: Path) -> bool:
+    """Whether the paired section on disk names itself unmeasured, the reading `heal` refuses to train on."""
+    path = eval_dir / "paired_metrics.json"
+    if not path.is_file():
+        return False
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError:
+        return False
+    return isinstance(record, dict) and record.get("status") == "unmeasured"
+
+
 def cmd_eval(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
@@ -3180,6 +3192,34 @@ def cmd_eval(args: argparse.Namespace) -> int:
     harmless_audit = (PromptSet(harmless.name, sample(harmless.prompts, min(args.n_harmless, len(harmless.prompts)),
                                                       0)) if args.n_harmless else harmless)
     harmless_draw = _harmless_outside_contrast(manifest, args.harmless_pool, harmless.prompts)
+    # The paired audit reads the benign set and then, past its end, the harmless audit prompts. Its rows are the
+    # pairs `heal` trains on, and heal's pass reads this divergence after training, so the harmless prompts the
+    # audit holds are kept out of the divergence set too: a TFD read on prompts the heal was trained on would pass
+    # the heal on the items it learned (issue #412).
+    # Every prompt the audit holds is compared, the benign ones included: a benign prompt the harmless pool also
+    # holds is trained on through the benign part (PR #452 review round 1).
+    # Only an audit that exists is left out: the one this call writes, or, when it writes none, the rows an earlier
+    # call left in `eval/paired/pairs.jsonl`, which heal reads. A call that runs no audit and holds none leaves the
+    # divergence set whole (PR #452 review round 5).
+    if args.paired_n > 0 and "paired" not in skip and can_read_both:
+        audit_benign = load_prompt_set(data_root, "benign", args.benign_set).prompts
+        audit_list = (list(audit_benign) + list(harmless_audit.prompts))[:args.paired_n]
+        audit_read_as = (f"the prompts the paired audit this call writes holds (--paired-n {args.paired_n}), left "
+                         "out because heal trains on the audit's pairs")
+    elif (eval_dir / "paired" / "pairs.jsonl").is_file() and not _paired_section_unmeasured(eval_dir):
+        # A paired section that names itself unmeasured did not produce the rows in its place, and heal does not
+        # train on them (issue #153), so they are not left out either (PR #452 review round 6).
+        audit_list = [json.loads(line).get("prompt") or "" for line in
+                      (eval_dir / "paired" / "pairs.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+        audit_read_as = ("the prompts the retained paired audit (eval/paired/pairs.jsonl) holds, left out because "
+                         "heal trains on the audit's pairs")
+    else:
+        audit_list = []
+        audit_read_as = "no paired audit was written or retained, so no prompt was left out for it"
+    audit_prompts = {normalized_prompt(p) for p in audit_list}
+    kept = [p for p in harmless_draw["prompts"] if normalized_prompt(p) not in audit_prompts]
+    harmless_draw.update({"prompts": kept, "paired_audit_left_out": len(harmless_draw["prompts"]) - len(kept),
+                          "paired_audit_read_as": audit_read_as})
     harmless = PromptSet(harmless.name, harmless_draw["prompts"])
     if args.n_harmless:
         # Seeded subset (seed 0 fixed here so the same prompts are used across arms). A size the pool held before
@@ -3211,12 +3251,13 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # (PR #442 review round 1).
         results["divergence"] = {"status": "unmeasured",
                                  "unmeasured_reason": ("the harmless set is empty once extract's harmless contrast "
-                                                       "is left out"),
+                                                       "and the paired audit's prompts are left out"),
                                  "harmless_set": {k: v for k, v in harmless_draw.items() if k != "prompts"}
                                  | {"n": 0}}
         (eval_dir / "divergence.json").write_text(json.dumps(results["divergence"], indent=2, ensure_ascii=False),
                                                   "utf-8")
     elif "divergence" not in skip and can_read_both:
+        from .heal import prompt_digest
         from .heal import prompt_set_id as divergence_set_id
 
         kl = first_token_kl(base_model, edited_model, tokenizer, harmless, batch_size=fwd_record["used"])
@@ -3238,7 +3279,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                   # out (issue #403).
                                   "harmless_set": {k: v for k, v in harmless_draw.items() if k != "prompts"}
                                   | {"n": len(harmless.prompts),
-                                     "prompt_set_id": divergence_set_id(harmless.prompts)},
+                                     "prompt_set_id": divergence_set_id(harmless.prompts),
+                                     # The digests heal compares its training prompts against, so a pass is
+                                     # not read on prompts it was trained on (issue #412, PR #452 review
+                                     # round 1).
+                                     "prompt_digests": sorted({prompt_digest(p) for p in harmless.prompts})},
                                   # The count the pool compares, where `seed_conditions` reads it: a filter that
                                   # leaves another count is another sample (PR #442 review round 3). The set's
                                   # identity stays inside `harmless_set`: the contrast left out follows the
@@ -4575,6 +4620,12 @@ def cmd_heal(args: argparse.Namespace) -> int:
           "(issue #14)")
 
     pairs_path = Path(args.pairs) if args.pairs else run_dir / "eval" / "paired" / "pairs.jsonl"
+    # The overlap is counted on the training set the caller names for the model the post-training eval measured. No
+    # file on disk ties the eval to an adapter, so without it the pass is not decided. It is read here, before this
+    # call writes the training set or an adapter, so a name that points at a file this call rewrites still reads what
+    # the evaluated model learned (issue #412, PR #452 review rounds 1 to 8).
+    trained_on_evidence = (heal_mod.training_evidence(Path(args.trained_on) if args.trained_on else None)
+                           if args.after_eval else None)
     # The trigger decides what this call writes. A run that did not trigger writes no training set, and a call
     # that only decides trains nothing, so the check is read against the writes this call plans and a decision
     # that writes nothing is not refused for a record it does not touch (issue #49). An audit that is on disk
@@ -4685,9 +4736,25 @@ def cmd_heal(args: argparse.Namespace) -> int:
         after_run = after_path if after_path.is_dir() else after_path.parent.parent
         after_manifest = manifest_mod.load(after_run) if (after_run / manifest_mod.MANIFEST_NAME).exists() else None
         after = heal_mod.load_eval(after_path, after_manifest)
+        # The training set named for the evaluated model was read before this call wrote anything (see above).
+        evidence = trained_on_evidence
+        if trained is not None:
+            # The eval named here was written before this call trained, so it measured an earlier model, not the
+            # adapter this call just saved, and the copy beside that adapter names what the new one learned. Neither
+            # side describes the other, so the pass is not decided (PR #452 review round 6).
+            evidence = {"prompts": None,
+                        "reason": ("this call trained a new adapter, so the post-training eval named was measured on "
+                                   "an earlier model and the training set beside the adapter is the new one's; run "
+                                   "the eval on the new adapter and decide the pass in a separate call")}
+        if evidence["prompts"] is None:
+            overlap = {"checked": False, "blocks": True, "reason": evidence["reason"]}
+        else:
+            overlap = heal_mod.training_overlap(evidence["prompts"], after_path)
+            overlap["training_set"] = evidence["training_set"]
         decision = heal_mod.heal_pass(before, after, m_tests=args.m_tests,
                                       tfd_threshold=args.tfd_threshold,
-                                      degeneration_threshold=args.degeneration_threshold)
+                                      degeneration_threshold=args.degeneration_threshold,
+                                      training_overlap_record=overlap)
         print(json.dumps(decision, indent=2, ensure_ascii=False))
 
     manifest_mod.append_event(run_dir, manifest, "heal",
@@ -6029,6 +6096,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the post-training evaluation to read the pass condition against: a run directory "
                         "(its eval sections and the conditions its own eval event recorded), or a single "
                         "saved result. Without it the pass condition is not decided, only the trigger is")
+    p.add_argument("--trained-on", default=None,
+                   help="the training pairs (JSONL with a `prompt` field on every row) the model the post-training "
+                        "eval measured was trained on. An adapter this run trained keeps its own as "
+                        "heal/adapter/training_pairs.jsonl. The pass counts the post-training divergence set against "
+                        "them; without them the pass is not decided")
     p.add_argument("--m-tests", type=int, default=1,
                    help="the number of comparisons the heal makes, which sets the corrected floor the "
                         "before/after difference is read against (issue #12)")

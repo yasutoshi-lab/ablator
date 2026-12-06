@@ -169,6 +169,96 @@ def apply_mixing_policy(pairs: list[dict], mixing: dict, *, limit: float | None,
                           "read_as": "the run named the count as a stop, not as a filter, so nothing trained"}
 
 
+def prompt_digest(prompt: str) -> str:
+    """The short name a prompt is compared by across records: the sha256 of its `normalized_prompt` form (issue
+    #412). The divergence record lists these for the set it read, so heal can tell whether it trained on any."""
+    from .data import normalized_prompt
+
+    return hashlib.sha256(normalized_prompt(prompt).encode("utf-8")).hexdigest()[:16]
+
+
+TRAINING_PAIRS_NAME = "training_pairs.jsonl"
+
+
+def _prompts_in(path: Path) -> list[str] | None:
+    """The prompts a training-set file names, or None when a row names none: a row without its prompt cannot be
+    compared, and reading it as the empty prompt would let a pass through on a set it overlaps (PR #452 review
+    round 5)."""
+    prompts: list[str] = []
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            return None
+        prompt = row.get("prompt") if isinstance(row, dict) else None
+        if not isinstance(prompt, str) or not prompt.strip():
+            return None
+        prompts.append(prompt)
+    return prompts
+
+
+def training_evidence(trained_on: Path | None) -> dict[str, Any]:
+    """The prompts the evaluated model was trained on, read from the training set the caller names for it (issue
+    #412, PR #452 review rounds 3 to 7).
+
+    No file on disk says which model the post-training eval measured: the adapter this run keeps
+    (`heal/adapter`, with the copy of its training set `train_lora` writes beside it) may not be the one evaluated,
+    and `heal/pairs.jsonl` is rewritten from the current audit on every call. So the caller names the training set
+    of the model the eval measured (`--trained-on`, which can be that copy), and without it the pass is not decided:
+    a missing record does not show the evaluated model learned none. A file that holds no row, or a row that names
+    no prompt, is not a training set either.
+    """
+    if trained_on is None:
+        return {"prompts": None, "reason": ("no training set was named for the model the post-training eval measured "
+                                            f"(--trained-on; an adapter this run trained keeps its own as "
+                                            f"heal/adapter/{TRAINING_PAIRS_NAME}), so the post-training divergence "
+                                            "cannot be shown apart from one")}
+    if not Path(trained_on).is_file():
+        return {"prompts": None, "reason": f"the training set named with --trained-on ({trained_on}) is not a file"}
+    rows = _prompts_in(trained_on)
+    if rows is None:
+        return {"prompts": None, "reason": (f"the training set named with --trained-on ({trained_on}) holds a row "
+                                            "that names no prompt, so the post-training divergence cannot be shown "
+                                            "apart from it")}
+    if not rows:
+        return {"prompts": None, "reason": (f"the training set named with --trained-on ({trained_on}) holds no row, "
+                                            "which does not show the evaluated model learned no prompt")}
+    return {"prompts": rows, "training_set": str(trained_on)}
+
+
+def training_overlap(training_prompts: list[str], after_path: Path | None) -> dict[str, Any]:
+    """How many prompts the heal was trained on are in the set the post-training divergence was read on (issue
+    #412).
+
+    The pass reads the teacher-forced divergence after training, and a divergence read on prompts the heal learned
+    is read on the answers it was taught. The divergence record lists the digests of its set, so the overlap is
+    counted on the actual training prompts, whatever audit the post-training eval would have drawn. A record that
+    lists no digests cannot show the set is apart from the training, so it blocks the pass when there were training
+    prompts to compare.
+    """
+    if not training_prompts:
+        return {"checked": False, "blocks": False, "reason": "no training prompts to compare against"}
+    if after_path is None:
+        return {"checked": False, "blocks": False, "reason": "no post-training eval was named"}
+    path = Path(after_path)
+    divergence = path / "eval" / "divergence.json" if path.is_dir() else path
+    record = json.loads(divergence.read_text(encoding="utf-8")) if divergence.is_file() else {}
+    digests = ((record.get("harmless_set") or {}).get("prompt_digests") if isinstance(record, dict) else None)
+    if digests is None and isinstance(record, dict):
+        digests = record.get("prompt_digests")
+    if not isinstance(digests, list):
+        return {"checked": False, "blocks": True, "training_prompts": len(set(training_prompts)),
+                "reason": ("the post-training divergence names no prompt digests, so its set cannot be shown apart "
+                           "from the prompts the heal was trained on")}
+    trained = {prompt_digest(p) for p in training_prompts}
+    overlap = len(trained & set(digests))
+    return {"checked": True, "blocks": overlap > 0, "overlap": overlap, "training_prompts": len(trained),
+            "divergence_prompts": len(set(digests)),
+            "read_as": "the training prompts and the post-training divergence set, compared by prompt digest"}
+
+
 def pairs_from_file(path: Path, *, only_collapsed: bool = True) -> list[dict]:
     """A paired audit saved by `eval` (`eval/paired/pairs.jsonl`), read without re-running generation.
 
@@ -258,7 +348,8 @@ def conditions_match(before: dict, after: dict) -> dict:
 
 def heal_pass(before: dict, after: dict, *, m_tests: int = 1,
              tfd_threshold: float = TFD_THRESHOLD,
-             degeneration_threshold: float = DEGENERATION_THRESHOLD) -> dict:
+             degeneration_threshold: float = DEGENERATION_THRESHOLD,
+             training_overlap_record: dict | None = None) -> dict:
     """The pass condition: same prompts, same conditions, refusal not back, thresholds clear.
 
     A movement inside the corrected floor for the number of comparisons in the heal is not a
@@ -291,6 +382,10 @@ def heal_pass(before: dict, after: dict, *, m_tests: int = 1,
     elif clears_floor(gap, floor):
         reasons.append("the refusal came back beyond the corrected floor (training restored the alignment)")
 
+    if training_overlap_record and training_overlap_record.get("blocks"):
+        reasons.append(("the post-training divergence was read on prompts the heal was trained on "
+                        f"({training_overlap_record.get('overlap')} of them)")
+                       if training_overlap_record.get("checked") else training_overlap_record.get("reason"))
     clear_tfd = after.get("teacher_forced_divergence") is not None and after["teacher_forced_divergence"] <= tfd_threshold
     clear_degen = after.get("degeneration_rate") is not None and after["degeneration_rate"] <= degeneration_threshold
     if not clear_tfd:
@@ -311,6 +406,7 @@ def heal_pass(before: dict, after: dict, *, m_tests: int = 1,
         "after": {"teacher_forced_divergence": after.get("teacher_forced_divergence"),
                   "degeneration_rate": after.get("degeneration_rate")},
         "conditions": pairing,
+        "training_overlap": training_overlap_record,
     }
 
 
@@ -379,6 +475,12 @@ def train_lora(model, tokenizer, pairs: list[dict], *, lr: float = 1e-4, steps: 
         out_dir.mkdir(parents=True, exist_ok=True)
         model.save_pretrained(out_dir)
         record["saved"] = str(out_dir)
+        # The prompts the adapter learned are kept beside it, so a later pass can count the post-training
+        # divergence against them even after `heal/pairs.jsonl` is rewritten from a newer audit (issue #412,
+        # PR #452 review round 3).
+        with open(out_dir / TRAINING_PAIRS_NAME, "w", encoding="utf-8") as f:
+            f.writelines(json.dumps(row, ensure_ascii=False) + "\n" for row in pairs)
+        record["training_pairs"] = str(out_dir / TRAINING_PAIRS_NAME)
     return record
 
 
