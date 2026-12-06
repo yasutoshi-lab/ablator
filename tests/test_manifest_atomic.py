@@ -33,3 +33,14 @@ def test_a_write_killed_before_the_rename_leaves_the_earlier_record(tmp_path, mo
         m.append_event(tmp_path, man, "a", v=1)
     assert (tmp_path / m.MANIFEST_NAME).read_text(encoding="utf-8") == before
     assert sorted(p.name for p in tmp_path.iterdir()) == [m.MANIFEST_NAME]
+
+
+def test_the_record_keeps_the_mode_it_had(tmp_path):
+    """PR #439 review round 1: replacing the record does not widen a mode someone narrowed."""
+    import os
+    import stat
+
+    man = m.init_manifest(tmp_path, model="x", config="c")
+    os.chmod(tmp_path / m.MANIFEST_NAME, 0o600)
+    m.append_event(tmp_path, man, "a", v=1)
+    assert stat.S_IMODE((tmp_path / m.MANIFEST_NAME).stat().st_mode) == 0o600

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import datetime
 import os
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -83,6 +84,10 @@ def write(run_dir: Path, manifest: dict[str, Any]) -> None:
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
+        # The record keeps the mode it had: a file created under the umask would widen a record someone narrowed
+        # (PR #439 review round 1).
+        if target.exists():
+            os.chmod(staged, stat.S_IMODE(target.stat().st_mode))
         os.replace(staged, target)
     except BaseException:
         staged.unlink(missing_ok=True)
