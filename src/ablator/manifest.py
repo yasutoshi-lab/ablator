@@ -7,6 +7,7 @@ Every CLI command appends to the manifest regardless of success/failure
 from __future__ import annotations
 
 import datetime
+import os
 from pathlib import Path
 from typing import Any
 
@@ -67,18 +68,44 @@ def load(run_dir: Path) -> dict[str, Any]:
 
 
 def write(run_dir: Path, manifest: dict[str, Any]) -> None:
+    """Persist the manifest so a failed write leaves the one before it (issue #400).
+
+    The document is rendered to text before any file is opened, so a value YAML cannot represent raises before the
+    record on disk is touched. The text goes to a file beside it and replaces the record in one rename, so a
+    process killed mid-write leaves the earlier record rather than a truncated one.
+    """
     run_dir.mkdir(parents=True, exist_ok=True)
-    with open(run_dir / MANIFEST_NAME, "w", encoding="utf-8") as f:
-        yaml.safe_dump(manifest, f, allow_unicode=True, sort_keys=False)
+    text = yaml.safe_dump(manifest, allow_unicode=True, sort_keys=False)
+    target = run_dir / MANIFEST_NAME
+    staged = run_dir / f".{MANIFEST_NAME}.{os.getpid()}.tmp"
+    try:
+        with open(staged, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(staged, target)
+    except BaseException:
+        staged.unlink(missing_ok=True)
+        raise
 
 
 def append_event(run_dir: Path, manifest: dict[str, Any], event: str, *, status: str = "ok", **details: Any) -> None:
-    """Append a timestamped event (a CLI step result) to the manifest and persist."""
+    """Append a timestamped event (a CLI step result) to the manifest and persist.
+
+    An event the write could not persist is taken back out of the manifest in memory, so a value YAML cannot
+    represent does not stay behind and fail every later append of the same process (issue #400).
+    """
     entry: dict[str, Any] = {"time": _now(), "event": event, "status": status}
     if details:
         entry["details"] = details
-    manifest.setdefault("events", []).append(entry)
-    write(run_dir, manifest)
+    events = manifest.setdefault("events", [])
+    events.append(entry)
+    try:
+        write(run_dir, manifest)
+    except BaseException:
+        if events and events[-1] is entry:
+            events.pop()
+        raise
 
 
 def update(manifest: dict[str, Any], **fields: Any) -> None:
