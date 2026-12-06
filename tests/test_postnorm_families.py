@@ -141,6 +141,16 @@ def test_the_shard_path_refuses_the_same_checkpoints(tmp_path):
         save_file(tensors, dir / "model.safetensors")
         return dir
 
+    # A tower outside the text decoder is not edited, so its norms do not refuse a pre-norm decoder (PR #418
+    # review round 3).
+    tower = checkpoint(tmp_path / "tower", [])
+    from safetensors.torch import load_file
+    held = load_file(tower / "model.safetensors")
+    held["model.vision_tower.layers.0.post_feedforward_layernorm.weight"] = torch.ones(4)
+    save_file(held, tower / "model.safetensors")
+    info = export_by_shard(tower, tmp_path / "out-tower", torch.ones(4), {0: 1.0}, {0: 1.0}, "none", "llama")
+    assert info["streamed"] is True, info.get("reason")
+
     unlisted = checkpoint(tmp_path / "unlisted", ["post_feedforward_layernorm"])
     info = export_by_shard(unlisted, tmp_path / "out-unlisted", torch.ones(4), {0: 1.0}, {0: 1.0}, "none",
                            "olmo_unlisted")

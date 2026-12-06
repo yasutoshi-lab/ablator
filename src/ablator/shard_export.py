@@ -223,7 +223,10 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
     post_norm = model_type in POSTNORM_ARCHS
     # The same refusals as the whole-model path: a post-norm the family table does not name, or a Gemma 4 MoE layer
     # whose MLP side passes a norm of a sum, would be written without the correction (issue #380).
-    held = sorted({marker for name in mapping for marker in POSTNORM_MARKERS if f".{marker}." in name})
+    # Only the text decoder is edited, so a vision or audio tower's norms do not decide the refusal (PR #418 review
+    # round 3).
+    held = sorted({marker for name in mapping for marker in POSTNORM_MARKERS
+                   if f".{marker}." in name and in_decoder(name)})
     if not post_norm and held:
         return {"path": str(out), "streamed": False,
                 "reason": f"the checkpoint holds {', '.join(held)}, a norm on the sublayer output, but the post-norm "
