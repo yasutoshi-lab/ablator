@@ -1130,6 +1130,7 @@ class StrengthSearch:
         # passed the gates, or no trial read a value on the measure — the point the run reached is the tie, and
         # a rule the config set to `none` reaches no point at all, so there is nothing for the caller to apply.
         rescored_block = None
+        choice_over = self.trace.trials
         if self.rescore_top_k and self.explore_budget:
             top = sorted(self.trace.trials, key=self._select_key)[: self.rescore_top_k]
             self.max_new_tokens = self._full_budget
