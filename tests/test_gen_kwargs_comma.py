@@ -31,6 +31,9 @@ def test_a_comma_inside_a_value_stays_in_the_value():
     assert parse_gen_kwargs("until=foo,bar") != parse_gen_kwargs("until=foo,baz")
     assert parse_gen_kwargs("until=foo,bar,max_new_tokens=8") == {"until": "foo,bar", "max_new_tokens": 8}
     assert generation_budget("until='don\\'t',max_new_tokens=128") == 128
+    # An apostrophe inside an unquoted word is a letter, and a quote that never closes hides nothing (round 4).
+    assert parse_gen_kwargs("until=don't max_new_tokens=128") == {"until": "don't", "max_new_tokens": 128}
+    assert generation_budget("until='open max_new_tokens=128") == 128
 
 
 def test_the_budget_is_an_integer_or_the_run_stops_naming_it():

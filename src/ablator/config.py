@@ -43,16 +43,28 @@ OBJECTIVE_DEFAULTS = {
 
 
 def _gen_kwargs_items(text: str) -> list[str]:
-    """The items of a gen-kwargs text (issue #409, PR #449 review rounds 1 to 3).
+    """The items of a gen-kwargs text (issue #409, PR #449 review rounds 1 to 4).
 
     White space outside quotes and brackets ends an item. A comma there ends one only when the next `key=` starts
-    right after it, so a comma inside an unquoted value (`until=foo,bar`) stays in the value. Inside quotes a
+    right after it, so a comma inside an unquoted value (`until=foo,bar`) stays in the value. A quote opens a quoted
+    span only where a value starts (after `=`, or after an opening bracket or a comma inside one), so an apostrophe
+    inside a word (`until=don't`) is a letter; a quote that is never closed is read as a letter too. Inside quotes a
     backslash escapes the next character, so an escaped quote does not close the value.
     """
+    literal: set[int] = set()
+    while True:
+        items, unclosed = _scan_gen_kwargs(text, literal)
+        if unclosed is None:
+            return items
+        literal.add(unclosed)
+
+
+def _scan_gen_kwargs(text: str, literal: set[int]) -> tuple[list[str], int | None]:
+    """One pass of `_gen_kwargs_items`: the items, and the place of a quote that never closed (or None)."""
     import re
 
     next_key = re.compile(r"\s*[A-Za-z_][\w.]*=")
-    items, current, quote, depth, escaped = [], [], None, 0, False
+    items, current, quote, opened_at, depth, escaped = [], [], None, None, 0, False
     for i, char in enumerate(text):
         if quote:
             current.append(char)
@@ -62,8 +74,10 @@ def _gen_kwargs_items(text: str) -> list[str]:
                 escaped = True
             elif char == quote:
                 quote = None
-        elif char in "'\"":
-            quote = char
+            continue
+        before = "".join(current).rstrip()[-1:]
+        if char in "'\"" and i not in literal and (before == "=" or (depth and before in "[({,:")):
+            quote, opened_at = char, i
             current.append(char)
         elif char in "([{":
             depth += 1
@@ -77,9 +91,11 @@ def _gen_kwargs_items(text: str) -> list[str]:
             current = []
         else:
             current.append(char)
+    if quote:
+        return items, opened_at
     if current:
         items.append("".join(current))
-    return items
+    return items, None
 
 
 def parse_gen_kwargs(text: str) -> dict[str, Any]:
