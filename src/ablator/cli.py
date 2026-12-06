@@ -2281,18 +2281,32 @@ def cmd_diagnostics(args: argparse.Namespace) -> int:
               "count (issue #201)")
         return 1
 
+    unread_norm = diagnostics_mod.final_norm_not_read(model)
+    if unread_norm:
+        # The quantities rebuild the logits through an RMS norm, so a model whose final norm is another kind is
+        # named as one the run cannot read instead of given numbers that are not its logits (PR #420 review
+        # round 3).
+        manifest_mod.append_event(run_dir, manifest, "diagnostics", status="error", model=args.model, arm=args.arm,
+                                  reason=unread_norm)
+        print(f"NOT READ: {unread_norm} (issue #382)")
+        return 1
+
     behavior = load_prompt_set(data_root, "harmful", args.behavior_set)
     benign = load_prompt_set(data_root, "benign", args.benign_set)
     behavior_prompts = sample(behavior.prompts, min(args.n, len(behavior.prompts)), args.seed)
     benign_prompts = sample(benign.prompts, min(args.n, len(benign.prompts)), args.seed)
 
-    # The paper reads the diagnostics on the state the final norm reads, which is the row after the last layer.
+    # The paper reads the diagnostics on the state the final norm reads. The last row transformers puts is after
+    # the final norm, so the diagnostics put the gain on a state it was already put on; the row is taken at the
+    # norm's input instead (issue #382).
     behavior_states = collect_hidden_states(model, tokenizer,
                                             PromptSet(name=behavior.name, prompts=behavior_prompts),
-                                            batch_size=args.batch_size, device=args.device)
+                                            batch_size=args.batch_size, device=args.device,
+                                            last_row_before_norm=True)
     benign_states = collect_hidden_states(model, tokenizer,
                                           PromptSet(name=benign.name, prompts=benign_prompts),
-                                          batch_size=args.batch_size, device=args.device)
+                                          batch_size=args.batch_size, device=args.device,
+                                          last_row_before_norm=True)
     row = int(num_layers)
     record = diagnostics_mod.diagnostics(model, direction,
                                          behavior_states=[behavior_states[row][i] for i in
@@ -2316,8 +2330,8 @@ def cmd_diagnostics(args: argparse.Namespace) -> int:
         "model": args.model, "arm": args.arm,
         "behavior_set": f"the set the flag named ({behavior.name}), read as {len(behavior_prompts)} sampled items",
         "benign_set": f"the set the flag named ({benign.name}), read as {len(benign_prompts)} sampled items",
-        "row": f"hidden_states row {row}, the state the final norm reads ({layers_named_by or 'no block put the '
-               'key, so the run named no row'})",
+        "row": f"the input of the final norm (row {row}), the residual it reads, taken before the norm "
+               f"({layers_named_by or 'no block put the key, so the run named no row'})",
         "strength": f"the strength the flag named ({args.strength}); the paper's definitions read at strength 1",
         "direction": str(direction_path),
     }

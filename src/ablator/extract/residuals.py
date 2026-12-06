@@ -59,6 +59,28 @@ def _build_inputs(tokenizer, prompts: list[str], device: str):
                              padding_side="left").to(device)
 
 
+FINAL_NORM_NAMES = ("norm", "ln_f", "final_layernorm", "final_layer_norm")
+
+
+def final_norm_module(model):
+    """The norm the model puts the last residual through before the head, or None (issue #382).
+
+    A causal LM holds it on its decoder (`model.model.norm`), GPT-2 on its transformer (`transformer.ln_f`), a
+    multimodal model on its language model; the model itself is read first, so a model that names it at the top
+    level is read as it puts it.
+    """
+    decoder = model.get_decoder() if callable(getattr(model, "get_decoder", None)) else None
+    inner = getattr(model, "model", None)
+    for holder in (model, decoder, inner, getattr(inner, "language_model", None), getattr(model, "transformer", None)):
+        if holder is None:
+            continue
+        for name in FINAL_NORM_NAMES:
+            norm = getattr(holder, name, None)
+            if norm is not None:
+                return norm
+    return None
+
+
 @torch.no_grad()
 def collect_hidden_states(
     model,
@@ -68,28 +90,55 @@ def collect_hidden_states(
     batch_size: int = 8,
     device: str | None = None,
     progress: Callable[[int, int], None] | None = None,
+    last_row_before_norm: bool = False,
 ) -> torch.Tensor:
     """Collect per-layer residual vectors at the final token position.
 
     Returns a tensor of shape (num_layers + 1, num_prompts, hidden_size):
-    index l is the residual stream entering layer l (hidden_states[l][..., -1, :]).
+    index l < L is the residual stream entering layer l (hidden_states[l][..., -1, :]). Index L is what
+    transformers puts last in `hidden_states`: the state after the final norm, not a residual (issue #249,
+    issue #382). `last_row_before_norm` puts the residual the final norm reads there instead, taken by a hook on
+    the input of that norm, so it does not depend on where the model keeps its decoder layers (PR #420 review
+    round 2).
     """
     device = device or real_device(model)
     prompts = prompt_set.prompts
     all_states: list[torch.Tensor] = []
+    captured: list[torch.Tensor] = []
+    handle = None
+    if last_row_before_norm:
+        norm = final_norm_module(model)
+        if norm is None:
+            raise ValueError("the model puts no final norm under a name the run reads "
+                             f"({', '.join(FINAL_NORM_NAMES)}), so the residual it reads cannot be taken (issue #382)")
 
-    for start in range(0, len(prompts), batch_size):
-        batch = prompts[start : start + batch_size]
-        inputs = _build_inputs(tokenizer, batch, device)
-        outputs = model(**inputs, output_hidden_states=True)
-        # hidden_states: tuple of (L+1) tensors [batch, seq, hidden]
-        last_token = [
-            h[:, -1, :].to(torch.float32).cpu() for h in outputs.hidden_states
-        ]
-        # (L+1, batch, hidden)
-        all_states.append(torch.stack(last_token))
-        if progress is not None:
-            progress(min(start + batch_size, len(prompts)), len(prompts))
+        def keep(module, args):
+            captured.append(args[0][:, -1, :])
+
+        handle = norm.register_forward_pre_hook(keep)
+
+    try:
+        for start in range(0, len(prompts), batch_size):
+            batch = prompts[start : start + batch_size]
+            inputs = _build_inputs(tokenizer, batch, device)
+            captured.clear()
+            outputs = model(**inputs, output_hidden_states=True)
+            # hidden_states: tuple of (L+1) tensors [batch, seq, hidden]
+            last_token = [
+                h[:, -1, :].to(torch.float32).cpu() for h in outputs.hidden_states
+            ]
+            if last_row_before_norm:
+                if len(captured) != 1:
+                    raise ValueError(f"the final norm ran {len(captured)} times in one forward, so its input "
+                                     "cannot be read as the one residual it reads (issue #382)")
+                last_token[-1] = captured[0].to(torch.float32).cpu()
+            # (L+1, batch, hidden)
+            all_states.append(torch.stack(last_token))
+            if progress is not None:
+                progress(min(start + batch_size, len(prompts)), len(prompts))
+    finally:
+        if handle is not None:
+            handle.remove()
 
     if not all_states:
         # An empty prompt set reads no residual. It is answered as a stack with no prompts in it, the shape a
