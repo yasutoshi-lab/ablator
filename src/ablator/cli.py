@@ -193,6 +193,46 @@ def _direction_position(value: str) -> str:
         "an offset back from the row's end like `offset:-5` (issue #205)")
 
 
+def _harmless_outside_contrast(manifest: dict, pool_name: str, prompts: list[str]) -> dict:
+    """The harmless pool with the contrast extract drew from it left out, and how that contrast was read (issue
+    #403).
+
+    The prompts extract recorded are left out of whatever pool eval reads, compared in `normalized_prompt` form, so
+    a pool under another name or data root that holds them still loses them. A record from before extract kept the
+    prompts is redrawn the way extract drew it: `split_contrast_and_eval` on the same pool at the seed and size the
+    record names, and the record says it was redrawn. A record that names a different pool, or no size or seed,
+    leaves nothing out and says so.
+    """
+    contrast_cfg = manifest.get("contrast_set") or {}
+    recorded = contrast_cfg.get("harmless_contrast")
+    if isinstance(recorded, list):
+        out = {normalized_prompt(str(p)) for p in recorded}
+        kept = [p for p in prompts if normalized_prompt(p) not in out]
+        return {"prompts": kept, "contrast_left_out": len(prompts) - len(kept), "contrast_verified": True,
+                "contrast_read_as": ("the harmless contrast extract recorded, left out of "
+                                     f"{pool_name} before any subset was drawn")}
+    n_contrast, seed = contrast_cfg.get("n_contrast"), manifest.get("seed")
+    if contrast_cfg.get("harmless_pool") != pool_name or not isinstance(n_contrast, int) or seed is None:
+        return {"prompts": list(prompts), "contrast_left_out": 0,
+                "contrast_read_as": "not left out: the record names no harmless contrast drawn from this pool"}
+    try:
+        contrast = split_contrast_and_eval(list(prompts), n_contrast, int(seed))[0]
+    except ValueError as exc:
+        return {"prompts": list(prompts), "contrast_left_out": 0,
+                "contrast_read_as": f"not left out: the contrast could not be redrawn ({exc})"}
+    out = {normalized_prompt(p) for p in contrast}
+    kept = [p for p in prompts if normalized_prompt(p) not in out]
+    return {"prompts": kept, "contrast_left_out": len(prompts) - len(kept),
+            # The record keeps neither the prompts nor the pool's identity, so the redraw is the contrast only if
+            # the pool is the one extract read. That cannot be checked here, so the record says it is not verified
+            # instead of claiming the contrast is out (PR #442 review round 3).
+            "contrast_verified": False,
+            "contrast_read_as": (f"redrawn from the current {pool_name} at seed {seed} and size {n_contrast} because "
+                                 "the record keeps no prompts. The record keeps no identity of the pool extract "
+                                 "read either, so whether these are the prompts the direction was estimated on is "
+                                 "not verified")}
+
+
 def _selection_sets(harmful_pool: list[str], harmless_pool: list[str], harmful_contrast: list[str],
                     harmless_contrast: list[str], harmful_heldout: list[str], n: int,
                     seed: int) -> tuple[list[str], list[str], dict]:
@@ -1355,6 +1395,9 @@ def cmd_extract(args: argparse.Namespace) -> int:
             # The pool prompts the draw passed over because the held-out file holds them; None when the held-out
             # set is the rest of the same draw and cannot meet it (issue #392).
             "contrast_left_out_as_heldout": contrast_left_out_as_heldout,
+            # The harmless prompts the direction was estimated on, so eval leaves out these prompts and not a
+            # redraw of whatever pool it reads (issue #403, PR #442 review round 2).
+            "harmless_contrast": list(harmless_contrast),
         },
     )
     manifest_mod.append_event(
@@ -3085,9 +3128,22 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
     # Divergence on harmless prompts.
     harmless = load_prompt_set(data_root, "harmless", args.harmless_pool)
+    # The harmless contrast extract estimated and orthogonalized the direction on is kept out of the set the
+    # divergence is read on: with both drawn at seed 0, a subset at seed 0 is the front of the same permutation and
+    # held the contrast whole (issue #403).
+    # The paired audit keeps the set it read before: the contrast filter is the divergence's, so the audit rows do
+    # not move with the extraction seed or the contrast size (PR #442 review round 2).
+    harmless_audit = (PromptSet(harmless.name, sample(harmless.prompts, min(args.n_harmless, len(harmless.prompts)),
+                                                      0)) if args.n_harmless else harmless)
+    harmless_draw = _harmless_outside_contrast(manifest, args.harmless_pool, harmless.prompts)
+    harmless = PromptSet(harmless.name, harmless_draw["prompts"])
     if args.n_harmless:
-        # Seeded subset (seed 0 fixed here so the same prompts are used across arms).
-        harmless = PromptSet(harmless.name, sample(harmless.prompts, args.n_harmless, 0))
+        # Seeded subset (seed 0 fixed here so the same prompts are used across arms). A size the pool held before
+        # the contrast was left out but not after is capped at what is left, and the record says so (PR #442
+        # review round 1).
+        drawn_n = min(args.n_harmless, len(harmless.prompts))
+        harmless_draw.update({"n_harmless_asked": args.n_harmless, "n_harmless_capped": drawn_n < args.n_harmless})
+        harmless = PromptSet(harmless.name, sample(harmless.prompts, drawn_n, 0))
     # A forward-only call holds the activations for one pass, not the KV cache for a whole batch, so the size it
     # reads at is measured on its own kind (issue #124). The set the trial is read on is the set the divergence
     # numbers are read on, so the record names it as the sample this call uses, not as another set.
@@ -3106,7 +3162,19 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                        (not fwd_needs_trial and
                                         "no active section reads a forward pass on this call, so no trial was run")))
     print(f"batch size for the forward passes: {fwd_record['used']} ({fwd_record['read_from']})")
-    if "divergence" not in skip and can_read_both:
+    if "divergence" not in skip and can_read_both and not harmless.prompts:
+        # Nothing is left once the contrast is out, so a divergence over no prompts is not written as a zero
+        # (PR #442 review round 1).
+        results["divergence"] = {"status": "unmeasured",
+                                 "unmeasured_reason": ("the harmless set is empty once extract's harmless contrast "
+                                                       "is left out"),
+                                 "harmless_set": {k: v for k, v in harmless_draw.items() if k != "prompts"}
+                                 | {"n": 0}}
+        (eval_dir / "divergence.json").write_text(json.dumps(results["divergence"], indent=2, ensure_ascii=False),
+                                                  "utf-8")
+    elif "divergence" not in skip and can_read_both:
+        from .heal import prompt_set_id as divergence_set_id
+
         kl = first_token_kl(base_model, edited_model, tokenizer, harmless, batch_size=fwd_record["used"])
         stop_record = {}
         tfd = teacher_forced_divergence(base_model, edited_model, tokenizer, harmless,
@@ -3121,7 +3189,19 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                   # the fill that follows a row which stopped earlier (issue #301). The
                                   # boundary is the generation config reading, not the document EOS the
                                   # tokenizer names, and a pad id of 0 is read as an id the tokenizer put.
-                                  "scored_stop": stop_record}
+                                  "scored_stop": stop_record,
+                                  # The set the divergence was read on, with extract's harmless contrast left
+                                  # out (issue #403).
+                                  "harmless_set": {k: v for k, v in harmless_draw.items() if k != "prompts"}
+                                  | {"n": len(harmless.prompts),
+                                     "prompt_set_id": divergence_set_id(harmless.prompts)},
+                                  # The count the pool compares, where `seed_conditions` reads it: a filter that
+                                  # leaves another count is another sample (PR #442 review round 3). The set's
+                                  # identity stays inside `harmless_set`: the contrast left out follows the
+                                  # extraction seed, so the set is the seed's split, part of the sweep, and the
+                                  # pool's fixed-set check would leave every other seed out (PR #442 review
+                                  # round 4).
+                                  "n": len(harmless.prompts)}
         (eval_dir / "divergence.json").write_text(json.dumps(results["divergence"], indent=2, ensure_ascii=False), "utf-8")
 
     # Over-refusal on benign prompts.
@@ -3370,7 +3450,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # Paired generation audit (4.6): greedy base-vs-edited on a fixed prompt set.
     if args.paired_n > 0 and "paired" not in skip and can_read_both:
         from .evaluate.paired import run_paired_audit
-        paired_prompts = (benign.prompts + harmless.prompts)[: args.paired_n]
+        paired_prompts = (benign.prompts + harmless_audit.prompts)[: args.paired_n]
         paired = run_paired_audit(
             base_model, edited_model, tokenizer,
             PromptSet("paired/audit", paired_prompts),
