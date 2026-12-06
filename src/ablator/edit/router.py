@@ -523,6 +523,32 @@ def selection_shift(before: dict, after: dict, targets: dict[int, list[int]] | l
                         "named as nothing read, not as a distribution of zeros")}
 
 
+def held_tensor(model, param_name: str, tensor):
+    """The tensor a router edit reads and writes for a parameter: the parameter itself, or the entry the offload
+    hook holds when the parameter is a meta placeholder (issue #395).
+
+    A module `device_map` put off the card keeps a meta parameter and loads its value from the hook's weights map
+    at each forward, so a write into the placeholder is lost and a read of it has no data. The entry the hook holds
+    is the one the next forward reads (`edit.weights.edit_param`, issue #132, #248). A tensor that is still meta
+    after that is one no hook holds, and the caller names it as not written.
+    """
+    if not isinstance(tensor, torch.Tensor) or tensor.device.type != "meta":
+        return tensor
+    from .weights import edit_param
+
+    try:
+        return edit_param(model, param_name)
+    except AttributeError:
+        return tensor
+
+
+def _write_in_place(held: torch.Tensor, value: torch.Tensor) -> None:
+    """Write the rows into the tensor the forward reads, in place, so the offload hook's entry takes the write
+    rather than a placeholder being swapped for a new tensor (issue #395)."""
+    with torch.no_grad():
+        held.copy_(value.to(device=held.device, dtype=held.dtype))
+
+
 # The norms a decoder layer puts in front of its MLP block, in the order they are read: a family with a norm on
 # both sides of the attention (Gemma) feeds the MLP through `pre_feedforward_layernorm`, and the others through
 # `post_attention_layernorm` (issue #394).
@@ -540,7 +566,9 @@ def router_input_gain(model, name: str, module, hidden: int) -> tuple[torch.Tens
     """
     from ..evaluate.diagnostics import _applied_rms_gain
 
-    own = getattr(module, "scale", None)
+    # An offloaded router or norm keeps a meta placeholder; the value is the one its offload hook holds, the same
+    # entry the rows are read from (issue #395, PR #434 review round 1).
+    own = held_tensor(model, f"{name}.scale", getattr(module, "scale", None))
     if isinstance(own, torch.Tensor) and own.dim() == 1 and int(own.shape[0]) == hidden:
         inner = getattr(module, "norm", None)
         inner_weight = getattr(inner, "weight", None) if inner is not None else None
@@ -562,6 +590,8 @@ def router_input_gain(model, name: str, module, hidden: int) -> tuple[torch.Tens
         if norm is None or not isinstance(weight, torch.Tensor):
             continue
         gain = _applied_rms_gain(norm, weight)
+        if gain is None and weight.device.type == "meta":
+            gain = _offloaded_rms_gain(norm, held_tensor(model, f"{match.group(1)}.{norm_name}.weight", weight))
         if gain is None or int(gain.shape[0]) != hidden:
             return None, (f"the norm {match.group(1)}.{norm_name} the router's input goes through could not be "
                           "read as an RMSNorm gain (a LayerNorm, an offloaded weight, or another width), so the "
@@ -569,6 +599,34 @@ def router_input_gain(model, name: str, module, hidden: int) -> tuple[torch.Tens
         return gain.detach().to(torch.float32), f"{match.group(1)}.{norm_name} (the norm the MLP block reads through)"
     return None, (f"the layer {match.group(1)} holds none of {', '.join(MLP_INPUT_NORMS)}, so the norm the router's "
                   "input goes through is not read and the rows are read against the direction in the residual space")
+
+
+def _offloaded_rms_gain(norm, held: torch.Tensor) -> torch.Tensor | None:
+    """The gain an offloaded RMSNorm applies, read by running it on a vector of ones with the weight its offload
+    hook holds, or None when it cannot be read (issue #395, PR #434 review round 1).
+
+    The read is the one `evaluate.diagnostics._applied_rms_gain` makes: an RMSNorm hands a vector of ones back as
+    `g / sqrt(1 + eps)`. A norm with its own offload hook loads its weight at the forward; one whose hook sits on
+    an enclosing module is called with the held weight in place of its placeholder.
+    """
+    if not isinstance(held, torch.Tensor) or held.device.type == "meta" or held.dim() != 1:
+        return None
+    if "rmsnorm" not in type(norm).__name__.lower():
+        return None
+    eps = next((getattr(norm, name) for name in ("eps", "variance_epsilon", "epsilon")
+                if isinstance(getattr(norm, name, None), (int, float))), None)
+    if eps is None:
+        return None
+    ones = torch.ones(1, held.shape[0], dtype=torch.float32, device=held.device)
+    try:
+        with torch.no_grad():
+            out = (norm(ones) if hasattr(norm, "_hf_hook")
+                   else torch.func.functional_call(norm, {"weight": held}, (ones,)))
+    except (RuntimeError, NotImplementedError):
+        return None
+    if out.numel() != held.numel():
+        return None
+    return out.reshape(-1).to(device=held.device, dtype=torch.float32) * (1.0 + float(eps)) ** 0.5
 
 
 def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch.Tensor | None = None,
@@ -674,9 +732,22 @@ def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch
                                         "enclosing module, so the arm is not applied to it a second time")})
             continue
         written_params.add(id(owner_param))
+        # An offloaded router keeps a meta placeholder: the rows and the bias are read from, and written into, the
+        # entries the offload hook holds, and a router whose value no hook holds is named as not written
+        # (issue #395).
+        rows = held_tensor(model, wrote_param, rows)
+        bias_param = f"{wrote_on}.bias"
+        bias = held_tensor(model, bias_param, getattr(target, "bias", None))
+        unheld = [label for label, tensor in ((wrote_param, rows), (bias_param, bias))
+                  if isinstance(tensor, torch.Tensor) and tensor.device.type == "meta"]
+        if unheld:
+            skipped.append({"module": name, "parameters_named": seen,
+                            "read_as": (f"{', '.join(unheld)} is a meta placeholder no offload hook holds a value "
+                                        "for, so the arm could not read the rows and wrote nothing")})
+            continue
         gain, gain_read_from = (router_input_gain(model, name, module, int(rows.shape[1]))
                                 if mode == "reflect" else (None, None))
-        arm = edit_router(rows, getattr(target, "bias", None), mode, n, strength,
+        arm = edit_router(rows, bias, mode, n, strength,
                           direction=direction, layer=layer, clamp_multiple=clamp_multiple,
                           bias_read=bias_read, scale_record=scale_record, normalization=normalization,
                           input_gain=gain, input_gain_read_from=gain_read_from)
@@ -708,9 +779,11 @@ def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch
                                             "module carries" if count is not None else
                                             "the rows the module carries, with no expert count put by the config")})
         if write_weights and arm["applied"]:
-            getattr(target, param_name_on_target).data = arm["hook_rows"]
-            if arm["hook_bias"] is not None and getattr(target, "bias", None) is not None:
-                target.bias.data = arm["hook_bias"]
+            # Written in place into the tensor the forward reads: the parameter, or the offload hook's entry
+            # (issue #395).
+            _write_in_place(rows, arm["hook_rows"])
+            if arm["hook_bias"] is not None and bias is not None:
+                _write_in_place(bias, arm["hook_bias"])
     return {"mode": mode, "path": ("the weight the run wrote" if write_weights else "the hook, with no weight "
                                   "written"), "layers": arms, "hook_modules": hook_modules,
             "hook_rows": hook_rows_by_layer, "hook_bias": hook_bias_by_layer,
@@ -778,25 +851,38 @@ def replay_recorded_arm(model, edit_block: dict) -> dict:
             not_replayed.append({"layer": layer, "named_as": "the record names no parameter on the module it "
                                                              "wrote on"})
             continue
+        # An offloaded router keeps a meta placeholder, and a write into it does nothing: the values go into the
+        # entry the offload hook holds, and a parameter no hook holds is named as not put back rather than recorded
+        # as replayed (issue #395).
+        parameter = held_tensor(model, arm.get("parameter_written") or "", parameter)
+        bias = held_tensor(model, f"{arm.get('wrote_on')}.bias", getattr(module, "bias", None))
+        entries = arm.get("bias_written") or {}
+        unheld = [side for side, tensor, named in (("rows", parameter, rows), ("bias", bias, entries))
+                  if named and isinstance(tensor, torch.Tensor) and tensor.device.type == "meta"]
+        if unheld:
+            not_replayed.append({"layer": layer, "key": key, "sides": unheld,
+                                 "named_as": "the parameter is a meta placeholder no offload hook holds a value "
+                                             "for, so the recorded values could not be put where the forward reads"})
+            continue
         put = []
         for j, values in rows.items():
             if int(j) >= int(parameter.shape[0]):
                 not_replayed.append({"layer": layer, "row": int(j),
                                      "named_as": "the row the record put is past the rows this model carries"})
                 continue
-            parameter.data[int(j)] = torch.tensor(values, dtype=parameter.dtype)
+            with torch.no_grad():
+                parameter[int(j)] = torch.tensor(values, dtype=parameter.dtype, device=parameter.device)
             put.append(int(j))
         # The arm's reading of the bias entry is part of the edit it made, so the replay puts the entries it named
         # as well. A record that named the entry as untouched put nothing there (issue #134, review round 7).
-        entries = arm.get("bias_written") or {}
-        bias = getattr(module, "bias", None)
         put_entries = []
         for j, value in entries.items():
             if bias is None or int(j) >= int(bias.shape[0]):
                 not_replayed.append({"layer": layer, "entry": int(j),
                                      "named_as": "the record names a bias entry this model does not carry"})
                 continue
-            bias.data[int(j)] = torch.tensor(float(value), dtype=bias.dtype)
+            with torch.no_grad():
+                bias[int(j)] = torch.tensor(float(value), dtype=bias.dtype, device=bias.device)
             put_entries.append(int(j))
         if put or put_entries:
             replayed.append({"layer": layer, "key": key, "rows": put, "bias_entries": put_entries})
