@@ -145,3 +145,24 @@ def test_a_record_whose_access_cannot_be_carried_is_written_in_place(tmp_path, m
     assert (tmp_path / m.MANIFEST_NAME).stat().st_ino == inode
     assert m.load(tmp_path)["events"][-1]["event"] == "a"
     assert sorted(p.name for p in tmp_path.iterdir()) == [m.MANIFEST_NAME]
+
+
+def test_the_record_carries_this_writes_time_and_a_closed_dir_is_written_in_place(tmp_path):
+    """PR #439 review round 6."""
+    import os
+
+    man = m.init_manifest(tmp_path / "run", model="x", config="c")
+    target = tmp_path / "run" / m.MANIFEST_NAME
+    os.utime(target, (1_000_000, 1_000_000))
+    m.append_event(tmp_path / "run", man, "a", v=1)
+    assert target.stat().st_mtime > 1_000_000 + 10
+
+    inode = target.stat().st_ino
+    os.chmod(tmp_path / "run", 0o555)
+    try:
+        if os.access(tmp_path / "run", os.W_OK):
+            pytest.skip("this user can write a read-only dir (root)")
+        m.append_event(tmp_path / "run", man, "b", v=1)
+    finally:
+        os.chmod(tmp_path / "run", 0o755)
+    assert target.stat().st_ino == inode and m.load(tmp_path / "run")["events"][-1]["event"] == "b"

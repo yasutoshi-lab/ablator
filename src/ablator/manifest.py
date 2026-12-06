@@ -91,6 +91,12 @@ def write(run_dir: Path, manifest: dict[str, Any]) -> None:
     existing = target.exists()
     if existing and not os.access(target, os.W_OK):
         raise PermissionError(f"{target} is not writable, so the record is not replaced")
+    if existing and not os.access(target.parent, os.W_OK | os.X_OK):
+        # A dir that lets this user write the record but not put a file beside it is written in place, as it was
+        # before the staged write (PR #439 review round 6).
+        with open(target, "w", encoding="utf-8") as f:
+            f.write(text)
+        return
     # One staged file per write, created exclusively, so two writers in the same process do not write into the same
     # file. Replacing a record, it is created readable by its owner alone until it takes the record's access; a new
     # record is created as `open(..., "w")` creates one, with the umask the system applies.
@@ -113,12 +119,16 @@ def write(run_dir: Path, manifest: dict[str, Any]) -> None:
 
 
 def _take_access(staged: Path, target: Path) -> bool:
-    """Carry the record's mode, extended attributes and group onto the staged file; False when it cannot take them."""
+    """Carry the record's mode, extended attributes and group onto the staged file, with this write's times; False
+    when it cannot take them."""
     record = target.stat()
     if os.stat(staged).st_uid != record.st_uid:
         return False
     try:
         shutil.copystat(target, staged)
+        # copystat carries the old times too; the new content is this write's, so its times are now (PR #439
+        # review round 6).
+        os.utime(staged, None)
         if os.stat(staged).st_gid != record.st_gid:
             os.chown(staged, -1, record.st_gid)
     except OSError:
