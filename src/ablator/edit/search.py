@@ -1448,9 +1448,10 @@ class StrengthSearch:
             "m_tests_named_by_caller": named_m_tests,
             "m_tests_read_on": tests_read,
             "added_by_the_shape_trials": tests_read - named_m_tests,
-            "named_by": ("the comparisons the run made: the count the caller named, plus one per trial the shape "
-                         "search measured. A trial that generated nothing added no comparison, so a run whose "
-                         "trials read no direction is not corrected for trials it did not measure"),
+            "named_by": ("the comparisons the run made: the count the caller named, plus the trials the shape "
+                         "search measured. A shape trial that read no direction generated nothing, so it added no "
+                         "comparison, and a run whose trials read nothing is not corrected for trials it did not "
+                         "measure (issue #140)"),
             "trials_measured": sum(1 for t in shape_trials if t.get("trials")),
         }
 
