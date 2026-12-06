@@ -78,6 +78,8 @@ class AblationHook:
                              f"engine names ({', '.join(OPERATIONS)}), so the run cannot say which side of the "
                              "intervention it ran (issue #206)")
         self.operation = operation
+        # The side the run named. A residual reading is read on the layer's returned residual, so naming an input
+        # side there names the projections the module reads, not the projection the hook writes (issue #144).
         self.targets = targets
         self.input_alphas = input_alphas or {}
         # A layer the hook is asked to reach with no alpha named for it, or a scalar control asked to be renormalized,
