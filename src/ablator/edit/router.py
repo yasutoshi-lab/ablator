@@ -301,41 +301,18 @@ def router_hook(model, arms: dict[int, dict], modules: dict[int, Any] | None = N
             # the recomputed row on the same parts the module put them on: the element that carries one number per
             # expert is the row, the element narrower than that is the weight on the selection, and the integer
             # element is the selection itself (issue #133, #192, #134, review round 4).
+            # A router that answers with a tuple puts the selection and the weights on it. The weights are read on
+            # the function the module applies after the logit — renormalized over the selection, or scaled per
+            # expert — and the hook cannot know which function the module used from the answer alone. So the hook
+            # reads nothing on a tuple router and names the side it did not read: putting the probabilities the run
+            # named for the whole expert set would report a mixture the module does not produce (issue #192, #134,
+            # review rounds 15 and 17).
             if isinstance(output, (tuple, list)):
-                # A router that puts its selection and its weights in a tuple has to be read together: replacing
-                # the selection while leaving the weights the module put on the old selection mixes a new expert
-                # set with old weights, which is not the same intervention the weight path made. Without the
-                # function the module applies, the hook reads nothing on this layer and names it as not read
-                # (issue #192, #134, review round 16).
-                if normalization is None:
-                    not_read.append({"layer": layer, "named_as": "the router answered with a selection and the "
-                                                                 "weights on it; no function was named, so the hook "
-                                                                 "cannot read both sides and left the answer as the "
-                                                                 "module put it"})
-                    return output
-                outs = list(output)
-                for i, element in enumerate(outs):
-                    if not isinstance(element, torch.Tensor) or element.dim() < 2:
-                        continue
-                    width = int(element.shape[-1])
-                    if not element.is_floating_point():
-                        # The element that carries the selection is the set the router put, so the hook reads the
-                        # top-k on the row it recomputed rather than reshaping the row into the selection.
-                        outs[i] = torch.topk(logits, k=width, dim=-1).indices.reshape(element.shape)
-                    elif width == int(rows.shape[0]):
-                        outs[i] = logits.reshape(element.shape)
-                    else:
-                        # The element that is narrower than the expert set carries the weight on the selection. It
-                        # is read on the function the run named for the probability: a hook that puts raw logits
-                        # there reports a different mixture, and can put a negative weight where the model put a
-                        # probability. Without a function the hook cannot read that side, so it leaves the element
-                        # as the module put it and names that (issue #192, #134, review round 5).
-                        if normalization is None:
-                            continue
-                        values = torch.softmax(logits, dim=-1) if normalization == "softmax" else \
-                            torch.sigmoid(logits)
-                        outs[i] = torch.topk(values, k=width, dim=-1).values.reshape(element.shape)
-                return type(output)(outs) if isinstance(output, tuple) else outs
+                not_read.append({"layer": layer, "named_as": "the router answered with a selection and the weights "
+                                                               "on it. The hook cannot know which function the module "
+                                                               "applies after the logit, so the answer is left as the "
+                                                               "module put it"})
+                return output
             if isinstance(output, torch.Tensor):
                 return logits.reshape(output.shape)
             return output

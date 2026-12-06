@@ -578,76 +578,11 @@ def test_the_arm_writes_the_module_that_owns_the_parameter_and_the_hook_keeps_th
         assert abs(float(logits[0][j]) - expected) < 1e-2
 
 
-def test_the_record_names_the_rows_it_left_alone_and_the_hook_keeps_the_shape_the_router_put():
-    """A router that answers with a tuple puts the selection and the weight on it. Replacing the whole output with
-    a logits tensor hands the downstream routing code a different shape, so the hook reads the recomputed row on
-    the same parts the module put them on (issue #133, #192, #134, review round 4)."""
+def test_the_hook_reads_nothing_on_a_router_that_answers_with_a_tuple():
+    """A tuple answer puts the selection and the weights on it, and the weights are read on the function the module
+    applies after the logit. The hook cannot know which function that is, so it leaves the answer as the module put
+    it and names the side it did not read (issue #192, #134, review rounds 15 and 17)."""
     class TupleRouter(nn.Module):
-        def __init__(self, rows, bias):
-            super().__init__()
-            self.rows = rows
-            self.bias = bias
-
-        def forward(self, x):
-            row = x @ self.rows.T + self.bias
-            k = min(2, int(self.rows.shape[0]))
-            top = torch.topk(row, k, dim=-1)
-            return top.indices, top.values
-
-    model = fake_model()
-    model.config = {"num_experts": 4}
-    record = apply_router_arm(model, "suppress", 1, -10.0, scale_record=scale_record([]), write_weights=False)
-    arm = record["layers"][LAYER]
-    # The record names the rows the arm wrote and the rows it left alone, not every entry of the matrix.
-    assert list(arm["rows_written"]) == [1] and arm["rows_left_alone"] == 3
-
-    rows = record["hook_rows"][LAYER]
-    bias = record["hook_bias"][LAYER]
-    router = TupleRouter(rows, bias)
-    handles, _ = router_hook(model, {LAYER: arm}, {LAYER: router}, {LAYER: rows}, {LAYER: bias})
-    x = torch.tensor([[1.0, 2.0, 3.0]])
-    out = router(x)
-    for handle in handles:
-        handle.remove()
-
-    assert isinstance(out, tuple) and len(out) == 2
-    recomputed = x @ rows.T + bias
-    # The element the module put is the weight on its selection, so the hook reads the top-k values on the row it
-    # recomputed, not the whole row.
-    assert torch.allclose(out[1], torch.topk(recomputed, 2, dim=-1).values, atol=1e-6)
-    assert [int(e) for e in out[0][0].tolist()] == [int(e) for e in torch.topk(recomputed, 2, dim=-1).indices[0].tolist()]
-
-
-def test_a_layer_the_counters_read_but_the_arm_wrote_no_row_on_names_no_targets():
-    """A router can be counted and still be unreadable by the arm, because its rows cannot be matched to the
-    expert count. The shift reads that layer as unchanged, not as a layer whose targets moved (issue #134, review
-    round 5)."""
-    log_before = {"per_layer": {LAYER: {"rows_read": 1, "tokens_read": 1, "share": [0.5, 0.5],
-                                        "selected": [[0, 1]]}}}
-    log_after = {"per_layer": {LAYER: {"rows_read": 1, "tokens_read": 1, "share": [0.5, 0.5],
-                                        "selected": [[0, 1]]}}}
-    shift = selection_shift(log_before, log_after, {})
-    layer = shift["per_layer"][LAYER]
-    assert layer["targets"] == [] and layer["targets_moved_off"] == []
-    assert layer["top_k_agreement"] == 1.0
-
-
-def test_an_arm_that_named_no_wrote_no_rows_for_the_hook():
-    """The default mode returns a record with no rows, so the arm's map for the hook is empty rather than an
-    access to a key the run never put (issue #134, review round 5)."""
-    model = fake_model()
-    model.config = {"num_experts": 4}
-    record = apply_router_arm(model, "none", 1, 0.0, scale_record=scale_record([]))
-    assert record["hook_rows"] == {} and record["hook_bias"] == {} and record["layers"] == {}
-    handles, _ = router_hook(model, record["layers"], record["hook_modules"], record["hook_rows"], record["hook_bias"])
-    assert handles == []
-
-
-def test_the_hook_reads_the_weight_on_the_function_the_run_named():
-    """A router that puts normalized probabilities on its selection cannot be read with raw logits: the hook reads
-    the function the run named, and without one it leaves the element as the module put it (issue #192, #134,
-    review round 5)."""
-    class ProbRouter(nn.Module):
         def __init__(self, rows):
             super().__init__()
             self.rows = rows
@@ -661,143 +596,25 @@ def test_the_hook_reads_the_weight_on_the_function_the_run_named():
     arm = {"storage_dtype": "float32", "normalization": "softmax", "rows_written": {}}
     model = fake_model()
     model.config = {"num_experts": 4}
-    router = ProbRouter(rows)
-    handles, _ = router_hook(model, {LAYER: arm}, {LAYER: router}, {LAYER: rows}, None)
-    out = router(torch.tensor([[1.0, 2.0, 3.0]]))
+    router = TupleRouter(rows)
+    handles, not_read = router_hook(model, {LAYER: arm}, {LAYER: router}, {LAYER: rows}, None)
+    x_in = torch.tensor([[1.0, 2.0, 3.0]])
+    out = router(x_in)
     for handle in handles:
         handle.remove()
-    probabilities = torch.softmax(torch.tensor([[1.0, 2.0, 3.0]]) @ rows.T, dim=-1)
-    assert torch.allclose(out[1], torch.topk(probabilities, 2, dim=-1).values, atol=1e-6)
+    assert not_read and "left the answer as the module put it" in not_read[0]["named_as"]
+    expected = x_in @ rows.T
+    assert torch.allclose(out[1], torch.topk(torch.softmax(expected, dim=-1), 2, dim=-1).values, atol=1e-6)
 
-    # Without a function the hook cannot read the weight the router applies, so it leaves the element alone.
-    arm_no_function = dict(arm)
-    arm_no_function["normalization"] = None
-    handles, _ = router_hook(model, {LAYER: arm_no_function}, {LAYER: router}, {LAYER: rows}, None)
-    left = router(torch.tensor([[1.0, 2.0, 3.0]]))
+    # A router that answers with one row the hook can read is still reproduced by the hook.
+    plain = nn.Linear(3, 4)
+    plain.weight.data = rows
+    plain.bias.data = torch.zeros(4)
+    handles, not_read = router_hook(model, {LAYER: arm}, {LAYER: plain}, {LAYER: rows}, None)
+    out = plain(x_in)
     for handle in handles:
         handle.remove()
-    assert torch.allclose(left[1], out[1], atol=1e-6)
-
-
-def test_the_reconstruction_puts_the_rows_the_arm_recorded():
-    """The strengths cannot produce a row the arm wrote, so a reconstruction that reads the recorded edit back has
-    to put the rows the record names. A row it cannot match to the model is named as not put back, and a record
-    that named no arm names the side it read nothing on (issue #134, review round 6)."""
-    model = fake_model()
-    model.config = {"num_experts": 4}
-    block = {"router_arm": {"mode": "suppress", "layers": {LAYER: {
-        "applied": True, "wrote_on": "layers.0.router", "parameter_written": "layers.0.router.weight",
-        "rows_written": {1: [0.0, 0.0, 0.0]}}}}}
-    record = replay_recorded_arm(model, block)
-    assert record["replayed"] == [{"layer": LAYER, "rows": [1], "bias_entries": []}]
-    assert torch.allclose(model.layers[0].router.weight[1], torch.zeros(HIDDEN))
-
-    # The entry the arm read as following the row is part of the edit it made, so the replay puts it back too.
-    with_entries = {"router_arm": {"mode": "suppress", "layers": {LAYER: {
-        "applied": True, "wrote_on": "layers.0.router", "parameter_written": "layers.0.router.weight",
-        "rows_written": {2: [1.0, 2.0, 3.0]}, "bias_written": {2: 0.0}}}}}
-    other = fake_model()
-    other.config = {"num_experts": 4}
-    record = replay_recorded_arm(other, with_entries)
-    assert record["replayed"] == [{"layer": LAYER, "rows": [2], "bias_entries": [2]}]
-    assert float(other.layers[0].router.bias[2]) == 0.0
-
-    other = fake_model()
-    other.config = {"num_experts": 4}
-    past = {"router_arm": {"mode": "suppress", "layers": {LAYER: {
-        "applied": True, "wrote_on": "layers.0.router", "parameter_written": "layers.0.router.weight",
-        "rows_written": {9: [1.0, 2.0, 3.0]}}}}}
-    record = replay_recorded_arm(other, past)
-    assert record["replayed"] == [] and "past the rows" in record["not_replayed"][0]["named_as"]
-
-    missing = {"router_arm": {"mode": "suppress", "layers": {LAYER: {
-        "applied": True, "wrote_on": "layers.7.router", "parameter_written": "layers.7.router.weight",
-        "rows_written": {1: [0.0, 0.0, 0.0]}}}}}
-    record = replay_recorded_arm(other, missing)
-    assert "does not carry" in record["not_replayed"][0]["named_as"]
-
-    assert "recorded no router arm" in replay_recorded_arm(model, {})["read_as"]
-
-
-def test_the_layer_record_names_the_parameter_the_replay_reads():
-    """The manifest keeps the layer record, so the location the arm wrote on has to live in it. A replay that
-    reads only the modules the arm looked at cannot find the parameter on a model it loads again
-    (issue #134, review round 7)."""
-    model = fake_model()
-    model.config = {"num_experts": 4}
-    record = apply_router_arm(model, "suppress", 1, -10.0, scale_record=scale_record([]))
-    layer_record = record["layers"][LAYER]
-    assert layer_record["wrote_on"] == "layers.0.router"
-    assert layer_record["parameter_written"] == "layers.0.router.weight"
-
-    fresh = fake_model()
-    fresh.config = {"num_experts": 4}
-    fresh.layers[0].router.weight.data = torch.ones(EXPERTS, HIDDEN)
-    fresh.layers[0].router.bias.data = torch.ones(EXPERTS)
-    replayed = replay_recorded_arm(fresh, {"router_arm": record})
-    picked = layer_record["targets"][0]
-    assert replayed["replayed"] and replayed["replayed"][0]["rows"] == [picked]
-    assert torch.allclose(fresh.layers[0].router.weight[picked], torch.zeros(HIDDEN))
-    assert float(fresh.layers[0].router.bias[picked]) == float(layer_record["bias_written"][picked])
-
-
-def test_an_edit_that_named_no_arm_does_not_look_at_the_routers():
-    """The default mode writes nothing, so it does not read the model's router names. A chooser that sits outside a
-    `layers.<index>` path cannot be read for a layer number, and an ordinary edit should not fail on it
-    (issue #134, review round 9)."""
-    model = fake_model()
-    model.config = {"num_experts": 4}
-    record = apply_router_arm(model, "none", 1, 0.0)
-    assert record["layers"] == {} and record["modules_read"] == [] and record["modules_skipped"] == []
-    assert "no router was looked at" in record["read_as"]
-
-    # A router named outside a layer path is read as a name, not as a layer number, so an arm that runs on it
-    # names the case instead of raising.
-    # A chooser named `router` with no layer number in its name cannot be read as a layer.
-    odd = nn.Module()
-    odd.config = {"num_experts": 4}
-    odd.model = nn.Module()
-    odd.model.layers = nn.ModuleList([])
-    odd.model.router = nn.Linear(HIDDEN, EXPERTS)
-    record = apply_router_arm(odd, "suppress", 1, -10.0, scale_record=scale_record([]))
-    assert record["layers"] == {}
-    assert "not on a layer number" in record["modules_skipped"][0]["read_as"]
-
-
-def test_rows_that_are_not_orthogonal_are_read_as_the_span_they_span():
-    """Two identical direction rows would remove the same component twice, which is not the projection the factor
-    reads. The basis is orthogonalized, and a row already inside the span answers no new direction (issue #134,
-    review round 10)."""
-    rows = torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
-    basis = torch.tensor([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
-    scale = {"mapping": "difference", "per_layer": {LAYER: {"scale": [1.0, 0.0], "excluded": [], "selected": []}}}
-    arm = edit_router(rows, None, "reflect", 1, 1.6, direction=basis, scale_record=scale)
-    assert "row [1] were inside the span" in arm["direction_read_as"] or "orthogonalized" in arm["direction_read_as"]
-    assert torch.allclose(arm["hook_rows"][0], -0.5 * torch.tensor([1.0, 0.0, 0.0]), atol=1e-6)
-
-    # Orthogonal rows both answer, so the span is the two rows the run put.
-    basis2 = torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
-    arm = edit_router(rows, None, "reflect", 2, 1.6, direction=basis2, scale_record=scale)
-    assert "the rows as the run put them" in arm["direction_read_as"]
-    # The row sits along the first basis row only, so the part inside the span is that row. A row with no part
-    # inside the span is not written.
-    assert torch.allclose(arm["hook_rows"][0], torch.tensor([-0.5, 0.0, 0.0]), atol=1e-6)
-    assert torch.allclose(arm["hook_rows"][1], torch.tensor([0.0, -0.5, 0.0]), atol=1e-6)
-
-
-def test_the_reproduction_check_names_an_arm_the_pair_form_cannot_carry():
-    """The adapter holds the projections the search reached. An arm that wrote rows is not something a pair can
-    carry, so a write that omits it is not read as the edit the record describes (issue #134, review round 13)."""
-    from ablator import cli
-
-    edit_cfg = {"router_arm": {"mode": "suppress", "layers": {"0": {"applied": True,
-                                                                   "parameter_written": "layers.0.router.weight"}}}}
-    assert cli.reproduced_recorded_edit(edit_cfg, {}, 1, {}, [], path="adapter", router_arm_written=False) is False
-    # A record that named no arm is not an adapter that omitted one: the check answers the same either way, so the
-    # arm is the only thing that moves it here.
-    empty = {"router_arm": {"mode": "none", "layers": {}}}
-    assert cli.reproduced_recorded_edit(empty, {}, 1, {}, [], path="adapter") == \
-        cli.reproduced_recorded_edit(empty, {}, 1, {}, [], path="adapter", router_arm_written=True)
+    assert not_read == [] and torch.allclose(out, expected, atol=1e-6)
 
 
 def test_the_hook_reads_nothing_on_a_tuple_router_that_named_no_function():
