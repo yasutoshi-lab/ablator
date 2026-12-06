@@ -80,6 +80,35 @@ def test_a_hook_that_attached_nowhere_reads_no_after_side(tmp_path, monkeypatch)
     assert "after" not in side
 
 
+def test_a_transplant_that_wrote_nothing_is_no_edit(tmp_path, monkeypatch):
+    """PR #444 review round 8: a transplant record is kept when the transplant wrote no tensor, so the run still reads
+    no after side when the hook attached nowhere."""
+    from ablator.edit import transplant as transplant_arm
+
+    model = _tiny_qwen3_moe()
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", lambda *a, **k: (model, object()))
+    monkeypatch.setattr(batch, "resolve", lambda *a, **k: {"used": 2, "adopted": 2})
+    monkeypatch.setattr(cli, "real_device", lambda m: "cpu")
+    monkeypatch.setattr(cli, "_build_inputs",
+                        lambda tokenizer, texts, device: {"input_ids": torch.ones(len(texts), 3, dtype=torch.long),
+                                                          "attention_mask": torch.ones(len(texts), 3,
+                                                                                       dtype=torch.long)})
+    monkeypatch.setattr(transplant_arm, "apply_transplant",
+                        lambda *a, **k: {"layers": {"layers.0.mlp.experts": {"layer": 0, "tensors_written": {}}}})
+    run_dir = tmp_path / "run"
+    manifest_mod.init_manifest(run_dir, model="test/fixture-base", config="routing", seed=0)
+    out = tmp_path / "out"
+    argv = ["routing", "--run-dir", str(run_dir), "--model", "test/fixture-base", "--out", str(out),
+            "--data-root", str(DATA), "--batch-size", "64", "--router-mode", "suppress", "--router-n", "1",
+            "--router-strength", "-10", "--router-path", "hook",
+            "--transplant-classification", "routing_statistics", "--transplant-blend", "0.5"]
+    assert cli.main(argv) == 0
+    record = json.loads((out / "routing.json").read_text(encoding="utf-8"))
+    side = record["named_by_the_run"]["side_effect"] if "named_by_the_run" in record else record["side_effect"]
+    assert side["shift"] is None and "no other arm wrote a weight" in side["read_as"]
+    assert "after" not in side
+
+
 def test_a_layer_is_named_unreached_only_when_every_router_on_it_went_unread():
     """PR #444 review round 1: a layer holding two routers, one of which the hook reached, carries the edit."""
     arm_layers = {"layers.0.mlp.gate": {"layer": 0}, "layers.0.mlp.shared_gate": {"layer": 0},

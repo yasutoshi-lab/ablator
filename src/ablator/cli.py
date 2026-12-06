@@ -693,15 +693,22 @@ def cmd_routing(args: argparse.Namespace) -> int:
                                                                  hook_rows, hook_bias)
         side_effect = arm_side
         prompts = prompt_sets[side_effect].prompts
-        if arm_record is not None and arm_path == "hook" and not hook_handles and transplant_record is None:
+        # A transplant record is kept even when the transplant wrote no tensor (its classification found no expert
+        # to mix into), so whether another arm edited the model is read on what it wrote, not on whether its record
+        # exists (PR #444 review round 8).
+        transplant_wrote = any((entry or {}).get("tensors_written")
+                               for entry in ((transplant_record or {}).get("layers") or {}).values())
+        if arm_record is not None and arm_path == "hook" and not hook_handles and not transplant_wrote:
             # No hook attached on any router and no other arm wrote, so an after reading would read the model as it
             # came and its shift would name the unedited model agreeing with itself as an edit without side effect
             # (issue #405).
             side_effect_record = {"side": side_effect, "arm": arm_record, "transplant_arm": transplant_record,
-                                  "arms_named": ["router"], "hook_not_read": hook_not_read,
+                                  "arms_named": [name for name, ran in (("router", arm_mode != "none"),
+                                                                        ("transplant", t_class is not None)) if ran],
+                                  "hook_not_read": hook_not_read,
                                   "shift": None,
-                                  "read_as": "the hook attached on no router, so the after side would be the "
-                                             "unedited model and no shift is read"}
+                                  "read_as": ("the hook attached on no router and no other arm wrote a weight, so "
+                                              "the after side would be the unedited model and no shift is read")}
         elif not prompts:
             # The hook was attached before the reading, so a side that read no prompt still has to come off. A
             # model that keeps the intervention after the call is not the model the record read (issue #296, #134,
