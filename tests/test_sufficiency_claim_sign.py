@@ -67,3 +67,12 @@ def test_the_note_prints_the_movement_the_claim_was_decided_on():
     reading, _ = _sufficiency_reading({"details": {"claim": claim, "sides": rec["sides"]}}, "arm")
     assert "on the items every side shares" in reading["note"] and "(refusal down)" in reading["note"]
     assert "+12.0" not in reading["note"]
+
+
+def test_the_note_names_the_population_the_comparison_recorded():
+    """PR #417 review round 2: a pair read without labels is read on each side's own judged set."""
+    rec = _measure(arm_refuses=True)
+    claim = dict(rec["claim"], on_common={})
+    claim["against_base"]["arm"] = dict(claim["against_base"]["arm"], basis="each side's own judged set")
+    reading, _ = _sufficiency_reading({"details": {"claim": claim, "sides": rec["sides"]}}, "arm")
+    assert "on each side's own judged set" in reading["note"]

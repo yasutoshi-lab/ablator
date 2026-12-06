@@ -497,8 +497,10 @@ def _sufficiency_reading(event: dict, arm_name: str | None) -> tuple[dict | None
     # cover other items and even move the other way, so the note prints the shared one when the claim read it
     # (issue #379, PR #417 review round 1).
     common = ((claim.get("on_common") or {}).get("against_base") or {}).get("arm") or {}
-    shown, shown_on = ((common, "on the items every side shares") if common.get("movement_pp") is not None
-                       else (entry, "on the items the arm and the base both labeled"))
+    # Each comparison names the population it was read on, so the note takes that name rather than assuming one
+    # (PR #417 review round 2).
+    shown = common if common.get("movement_pp") is not None else entry
+    shown_on = f"on {shown.get('basis') or 'a population the record did not name'}"
     return ({"arm": details.get("arm") or arm_name or "the arm", "rate": arm_side["rate"],
             "judged_n": arm_side.get("judged_n"), "base_rate": base_side["rate"],
             "base_judged_n": base_side.get("judged_n"),
