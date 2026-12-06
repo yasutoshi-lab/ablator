@@ -72,7 +72,10 @@ def test_the_blend_and_the_mean_are_read_on_the_experts_the_classification_named
     # The record names only the rows the arm wrote, so the capability rows are named as not written.
     assert set(record["rows_written"]) == set(read["safety"])
     assert torch.allclose(ROWS[1], (ROWS[1] + ROWS[3]) / 2 * 0 + ROWS[1])
-    assert record["delta_w"][0] > 0.0 and record["delta_w"][2] > 0.0
+    # Row 2 already sits at the mean the arm mixes, so the blend writes nothing on it and the record names it as a
+    # row it wrote nothing on, not as a change of zero to report as a delta.
+    assert record["delta_w"][0] > 0.0 and record["delta_w"][2] is None
+    assert record["delta_not_written"] == [2]
 
     # A blend of 0 writes nothing, and the arm names the rows it wrote nothing on as not blended.
     zero = transplant(ROWS, mean, 0.0, read["safety"], read["capability"], read)
