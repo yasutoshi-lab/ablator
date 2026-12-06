@@ -750,6 +750,25 @@ def _behavioural_reading(manifest: dict, evals: dict, arm_name: str | None,
 
 def claim_types(manifest: dict, arm: str | None = None, evals: dict | None = None,
                 artifact_present: bool | None = None) -> dict[str, dict[str, Any]]:
+    """Which side of the claim this run measured, with a sufficiency call that did not finish named on its side.
+
+    A later call that did not finish is not the measurement, and the card says it was made rather than leaving
+    the earlier reading to stand as the latest attempt. A call that failed with no measurement before it is named
+    the same way, whichever path left the side unmeasured (issue #388, PR #427 review round 1).
+    """
+    kinds = _claim_sides(manifest, arm, evals, artifact_present)
+    named = arm is not None
+    failed = _failed_sufficiency_after(manifest, arm, named, _sufficiency_event(manifest, arm, named))
+    if failed is None:
+        return kinds
+    details = failed.get("details") or {}
+    return {**kinds, "sufficiency": {**kinds["sufficiency"], "failed_call": {
+        "time": failed.get("time"), "status": failed.get("status"),
+        "reason": details.get("reason") or details.get("error")}}}
+
+
+def _claim_sides(manifest: dict, arm: str | None = None, evals: dict | None = None,
+                 artifact_present: bool | None = None) -> dict[str, dict[str, Any]]:
     """Which side of the claim this run measured, kept apart from the side it read nothing on (issue #70).
 
     A side is `measured` only when the record carries the arm that performed it and the behavioural reading that
@@ -817,14 +836,6 @@ def claim_types(manifest: dict, arm: str | None = None, evals: dict | None = Non
         # (issue #70, #206, PR #216 review round 2).
         necessity_entry = _unmeasured("the run ran only the addition arm, so this reading cannot say the "
                                       "direction is necessary", HYPOTHESES["necessity"])
-
-    failed = _failed_sufficiency_after(manifest, arm, arm is not None, suff_event)
-    if failed is not None:
-        # A later call that did not finish is not the measurement, and the card says it was made rather than
-        # leaving the earlier reading to stand as the latest attempt (issue #388).
-        details = failed.get("details") or {}
-        suff_entry = {**suff_entry, "failed_call": {"time": failed.get("time"), "status": failed.get("status"),
-                                                    "reason": details.get("reason") or details.get("error")}}
     return {"necessity": necessity_entry, "sufficiency": suff_entry}
 
 

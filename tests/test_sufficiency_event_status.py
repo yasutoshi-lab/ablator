@@ -33,3 +33,11 @@ def test_a_failure_of_another_arm_is_not_read_for_the_named_arm():
     other = {**ERR, "details": {"arm": "b", "reason": "no layer count"}}
     entry = claim_types({"events": [OK, other]}, "a")["sufficiency"]
     assert entry["status"] == "measured" and "failed_call" not in entry
+
+
+def test_a_failure_with_no_measurement_is_named_on_every_path():
+    """PR #427 review round 1: a first call that failed left the side unmeasured through an earlier return."""
+    for arm in ("a", None):
+        entry = claim_types({"events": [ERR]}, arm)["sufficiency"]
+        assert entry["status"] == "unmeasured"
+        assert entry["failed_call"]["reason"] == "no direction file"
