@@ -98,7 +98,8 @@ def test_a_counted_layer_the_arm_skipped_is_named_unreached():
     """PR #444 review round 3: a router the arm skipped carries no edit even when the hook attached elsewhere."""
     arm_layers = {"layers.0.mlp.gate": {"layer": 0}}
     out = R.layers_the_edit_did_not_reach(arm_layers, [], counted_layers=[0, 1])
-    assert out == {1: {"reason": "the arm wrote no router on this layer", "edited_upstream": True}}
+    # The record cannot say the hook did not run there: a module two layers share is named once (round 6).
+    assert out[1]["reach_unknown"] is True and out[1]["edited_upstream"] is True
 
 
 def test_the_weight_path_names_no_layer_unreached(tmp_path, monkeypatch):
@@ -131,4 +132,17 @@ def test_a_layer_another_arm_wrote_on_is_not_named_unreached():
     out = R.layers_the_edit_did_not_reach(arm_layers, unread, counted_layers=[0, 1, 2], reached_elsewhere=[0])
     assert 0 not in out
     assert out[1] == {"reason": "x", "edited_upstream": True}
-    assert out[2]["edited_upstream"] is True
+    assert out[2]["edited_upstream"] is True and out[2]["reach_unknown"] is True
+
+
+def test_a_layer_whose_reach_is_unknown_keeps_its_shift():
+    """PR #444 review round 6: a layer the record names no router on may share a hooked module, so its shift is
+    read and named as of unknown reach, not suppressed."""
+    table = {"per_layer": {1: {"rows_read": 2, "selected": [[0, 1], [0, 1]], "share": [0.5, 0.5]}}}
+    after = {"per_layer": {1: {"rows_read": 2, "selected": [[0, 2], [0, 1]], "share": [0.5, 0.25, 0.25]}}}
+    shift = R.selection_shift(table, after, {}, not_applied={1: {"reason": "r", "edited_upstream": False,
+                                                                 "reach_unknown": True}})
+    layer = shift["per_layer"][1]
+    assert layer["top_k_agreement"] == 0.5 and layer["edit_reach_unknown"] is True
+    assert shift["layers_read"] == [1] and shift["layers_edit_reach_unknown"] == [1]
+    assert shift["layers_edit_not_applied"] == []
