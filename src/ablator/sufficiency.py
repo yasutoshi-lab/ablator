@@ -545,9 +545,14 @@ def measure_sides(model, tokenizer, judge: KeywordJudge, prompts: list[str], arm
                   gammas: dict | None = None, generate=None, operation: str = "removal",
                   benign_prompts: list[str] | None = None, benign_set: str | None = None,
                   equivalence_pp: float = EQUIVALENCE_MARGIN_PP, noise: dict | None = None,
-                  run: dict | None = None, extra_comparisons: int = 0) -> dict:
+                  run: dict | None = None, extra_comparisons: int = 0, residual_hook: bool = False,
+                  residual_floor: float | None = None) -> dict:
     """The arms the run reads, on the same items under the same conditions, through the engine hook
-    (issue #66, issue #206).
+    (issue #66, issue #206, #137).
+
+    `residual_hook` names the reading the arms ran through: the residual the decoder layer put, not one module's
+    output update. The two are different interventions, so the record keeps the hook's own firing with the sides it
+    produced (issue #137).
 
     `generate` is the generation path, called as `generate(prompts, vector, layer, alpha)`. A test passes a fake
     one so the record shape can be read without a model; the run passes the engine path, which attaches the hook
@@ -690,7 +695,8 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
                            batch_size=batch_size, seed=seed, prompt_set=prompt_set, gammas=gammas,
                            generate=generate, operation=operation, benign_prompts=benign_prompts,
                            benign_set=benign_set, equivalence_pp=equivalence_pp, noise=noise, run=run,
-                           extra_comparisons=extra_comparisons)
+                           extra_comparisons=extra_comparisons, residual_hook=residual_hook,
+                           residual_floor=residual_floor)
     # The rank the run measured is the rank the edit applied, not the rank the basis was stored at, so the
     # record names the narrower of the two (issue #66, PR #76 review round 85).
     record["edit_rank"] = arm_record.get("selected_rank")
