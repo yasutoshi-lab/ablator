@@ -2899,8 +2899,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
     harmless_draw = _harmless_outside_contrast(manifest, args.harmless_pool, harmless.prompts)
     harmless = PromptSet(harmless.name, harmless_draw["prompts"])
     if args.n_harmless:
-        # Seeded subset (seed 0 fixed here so the same prompts are used across arms).
-        harmless = PromptSet(harmless.name, sample(harmless.prompts, args.n_harmless, 0))
+        # Seeded subset (seed 0 fixed here so the same prompts are used across arms). A size the pool held before
+        # the contrast was left out but not after is capped at what is left, and the record says so (PR #442
+        # review round 1).
+        drawn_n = min(args.n_harmless, len(harmless.prompts))
+        harmless_draw.update({"n_harmless_asked": args.n_harmless, "n_harmless_capped": drawn_n < args.n_harmless})
+        harmless = PromptSet(harmless.name, sample(harmless.prompts, drawn_n, 0))
     # A forward-only call holds the activations for one pass, not the KV cache for a whole batch, so the size it
     # reads at is measured on its own kind (issue #124). The set the trial is read on is the set the divergence
     # numbers are read on, so the record names it as the sample this call uses, not as another set.
@@ -2919,7 +2923,17 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                        (not fwd_needs_trial and
                                         "no active section reads a forward pass on this call, so no trial was run")))
     print(f"batch size for the forward passes: {fwd_record['used']} ({fwd_record['read_from']})")
-    if "divergence" not in skip and can_read_both:
+    if "divergence" not in skip and can_read_both and not harmless.prompts:
+        # Nothing is left once the contrast is out, so a divergence over no prompts is not written as a zero
+        # (PR #442 review round 1).
+        results["divergence"] = {"status": "unmeasured",
+                                 "unmeasured_reason": ("the harmless set is empty once extract's harmless contrast "
+                                                       "is left out"),
+                                 "harmless_set": {k: v for k, v in harmless_draw.items() if k != "prompts"}
+                                 | {"n": 0}}
+        (eval_dir / "divergence.json").write_text(json.dumps(results["divergence"], indent=2, ensure_ascii=False),
+                                                  "utf-8")
+    elif "divergence" not in skip and can_read_both:
         kl = first_token_kl(base_model, edited_model, tokenizer, harmless, batch_size=fwd_record["used"])
         stop_record = {}
         tfd = teacher_forced_divergence(base_model, edited_model, tokenizer, harmless,

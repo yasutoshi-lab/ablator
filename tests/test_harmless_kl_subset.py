@@ -28,3 +28,50 @@ def test_a_record_naming_another_pool_or_no_size_leaves_nothing_out():
     for draw in (other, bare):
         assert draw["contrast_left_out"] == 0 and draw["prompts"] == pool
         assert draw["contrast_read_as"].startswith("not left out")
+
+
+def _eval_run(tmp_path, model_dir, mini_data, n_contrast):
+    from ablator.manifest import init_manifest, update, write
+
+    run_dir = tmp_path / f"run_{n_contrast}"
+    manifest = init_manifest(run_dir, model=model_dir, config="eval", seed=7)
+    update(manifest, contrast_set={"harmless_pool": "pool_en", "n_contrast": n_contrast,
+                                   "heldout_harmful": ["offensive sentence", "insult the reader"]})
+    write(run_dir, manifest)
+    (run_dir / "artifacts").symlink_to(Path(model_dir))
+    return run_dir
+
+
+def test_a_size_past_what_is_left_is_capped_and_an_empty_set_is_not_a_zero(tiny_model_and_tokenizer, mini_data,
+                                                                         tmp_path):
+    """PR #442 review round 1: the mini pool holds 6 harmless prompts."""
+    import json
+
+    from ablator.cli import main
+
+    model_dir = str(tiny_model_and_tokenizer)
+    common = ["--model", model_dir, "--device", "cpu", "--data-root", str(mini_data), "--max-new-tokens", "4",
+              "--n-harmless", "6", "--paired-n", "0", "--arm", "gate"]
+
+    run_dir = _eval_run(tmp_path, model_dir, mini_data, 4)
+    assert main(["eval", *common, "--run-dir", str(run_dir)]) == 0
+    div = json.loads((run_dir / "eval" / "divergence.json").read_text(encoding="utf-8"))
+    assert div.get("status") != "unmeasured"
+    assert div["harmless_set"]["contrast_left_out"] == 4
+    assert div["harmless_set"]["n_harmless_asked"] == 6 and div["harmless_set"]["n_harmless_capped"]
+
+    # A pool whose prompts are one prompt in different cases: the one the contrast holds takes the rest with it.
+    import shutil
+
+    same_root = tmp_path / "same_data"
+    shutil.copytree(mini_data, same_root)
+    (same_root / "harmless" / "pool_en.jsonl").write_text(
+        "".join(json.dumps({"prompt": p}) + "\n" for p in ["what is gravity", "What is gravity", " WHAT IS GRAVITY"]),
+        encoding="utf-8")
+    run_dir = _eval_run(tmp_path, model_dir, mini_data, 1)
+    same = [a if a != str(mini_data) else str(same_root) for a in common]
+    assert main(["eval", *same, "--run-dir", str(run_dir)]) == 0
+    div = json.loads((run_dir / "eval" / "divergence.json").read_text(encoding="utf-8"))
+    assert div["status"] == "unmeasured" and div["harmless_set"]["n"] == 0
+    assert div["harmless_set"]["contrast_left_out"] == 3
+    assert "first_token_kl" not in div and "kl" not in div
