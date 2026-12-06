@@ -131,11 +131,11 @@ def test_the_shape_sampler_names_which_side_put_each_value():
     assert "the good density proposed it" in draw["named_by"]["position"]
     # Three cosine points and one trapezoid in the good part: the shape the good part put most often wins, and
     # the record names the frequencies the rest put.
-    counted = ShapeTPE(key_fn=key, feasible_fn=feasible, restriction=0.5)
+    counted = ShapeTPE(key_fn=lambda p: -p.get("score", 0.0), feasible_fn=feasible, restriction=0.5)
     for i in range(6):
         counted.observe({"position": 0.4 + i * 0.05, "half_width": 0.3, "min_weight": 0.0,
                          "kernel": "cosine" if i < 3 else "trapezoid", "feasible": True,
-                         "score": 1.0 - i, "point_id": 20 + i})
+                         "score": 3.0 - i if i < 3 else 0.9 - i, "point_id": 20 + i})
     draw = counted.propose(random.Random(2))
     assert draw["point"]["kernel"] == "cosine"
     assert "the good part put most often" in draw["named_by"]["kernel"]
