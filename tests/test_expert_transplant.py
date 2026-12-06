@@ -136,7 +136,8 @@ def test_the_layer_and_the_expert_are_two_different_parts_of_the_name():
     assert puts_down_proj("layers.0.mlp.experts.3.down_proj.weight")["written"]
     for side in ("gate_proj", "up_proj"):
         refused = puts_down_proj(f"layers.0.mlp.experts.3.{side}.weight")
-        assert refused["written"] is False and f"names `{side}`" in refused["read_as"]
+        assert refused["written"] is False and f"`{side}` names a projection that is not the down side" in \
+            refused["read_as"]
     assert not puts_down_proj("layers.0.mlp.experts.3.down_proj.bias")["written"]
 
 
@@ -211,7 +212,8 @@ def test_the_arm_writes_on_the_down_side_and_names_the_projections_it_did_not():
     # not mix into (issue #136, review round 4).
     refused = {e["parameter"]: e for e in record["parameters_not_read"]}
     assert "layers.0.mlp.experts.0.gate_proj.weight" in refused
-    assert "names `gate_proj`" in refused["layers.0.mlp.experts.0.gate_proj.weight"]["read_as"]
+    assert "`gate_proj` names a projection that is not the down side" in \
+        refused["layers.0.mlp.experts.0.gate_proj.weight"]["read_as"]
     assert all("shape" in e and "named_by" in e for e in refused.values())
     # The bias on the down side is not the tensor the tool mixes into, and is named as no weight to write on.
     assert "no weight" in refused["layers.0.mlp.experts.0.down_proj.bias"]["read_as"]
