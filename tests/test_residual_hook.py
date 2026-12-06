@@ -279,6 +279,6 @@ def test_a_basis_is_projected_on_its_rows_not_as_one_long_vector():
 
     # The projection is the sum the basis spans: the dims the basis covers are taken out, the rest is left as it
     # came. Only the part past the floor is taken out, read per row of the basis (issue #137, #143).
-    assert [round(float(v), 6) for v in out[0][0]] == [0.0, 0.0, 3.0, 4.0]
-    assert [round(float(v), 6) for v in past[0][0]] == [0.5, 1.5, 3.0, 4.0]
+    assert [round(float(v), 6) for v in out[0]] == [0.0, 0.0, 3.0, 4.0]
+    assert [round(float(v), 6) for v in past[0]] == [0.5, 1.5, 3.0, 4.0]
     assert "on each row of the basis" in hook.record()["read_kind_per_layer"]["0"]
