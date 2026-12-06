@@ -10,18 +10,28 @@ import transformers as T
 from ablator.edit.weights import apply_edit, find_edit_modules, resolve_gammas
 from ablator.shard_export import gain_name
 
+
+def model_class(name: str):
+    """The transformers class, or a skip: the package allows releases older than these families (PR #418 review
+    round 1)."""
+    found = getattr(T, name, None)
+    if found is None:
+        pytest.skip(f"this transformers ({T.__version__}) has no {name}")
+    return found
+
+
 COMMON = {"vocab_size": 64, "hidden_size": 32, "intermediate_size": 64, "num_hidden_layers": 2,
           "num_attention_heads": 4, "num_key_value_heads": 4, "head_dim": 8, "pad_token_id": 0, "eos_token_id": 1,
           "bos_token_id": 2}
 # Each family's model, and the norms its decoder layer puts each side's output through before the residual.
 FAMILIES = {
-    "olmo3": (lambda: T.Olmo3ForCausalLM(T.Olmo3Config(**COMMON)),
+    "olmo3": (lambda: model_class("Olmo3ForCausalLM")(model_class("Olmo3Config")(**COMMON)),
               "post_attention_layernorm", "post_feedforward_layernorm"),
-    "exaone4": (lambda: T.Exaone4ForCausalLM(T.Exaone4Config(**COMMON)),
+    "exaone4": (lambda: model_class("Exaone4ForCausalLM")(model_class("Exaone4Config")(**COMMON)),
                 "post_attention_layernorm", "post_feedforward_layernorm"),
-    "glm4": (lambda: T.Glm4ForCausalLM(T.Glm4Config(**COMMON)),
+    "glm4": (lambda: model_class("Glm4ForCausalLM")(model_class("Glm4Config")(**COMMON)),
              "post_self_attn_layernorm", "post_mlp_layernorm"),
-    "gemma4_text": (lambda: T.Gemma4ForCausalLM(T.Gemma4TextConfig(
+    "gemma4_text": (lambda: model_class("Gemma4ForCausalLM")(model_class("Gemma4TextConfig")(
         **COMMON, hidden_size_per_layer_input=0, num_global_key_value_heads=4, global_head_dim=8)),
         "post_attention_layernorm", "post_feedforward_layernorm"),
 }
@@ -60,7 +70,7 @@ def test_the_direction_is_gone_from_each_update_after_its_post_norm(family):
 def test_glm4_reads_its_own_norms_and_not_the_one_before_its_mlp():
     """GLM-4's `post_attention_layernorm` is the norm before the MLP, so the MLP side reads `post_mlp_layernorm`."""
     torch.manual_seed(0)
-    model = T.Glm4ForCausalLM(T.Glm4Config(**COMMON)).eval()
+    model = model_class("Glm4ForCausalLM")(model_class("Glm4Config")(**COMMON)).eval()
     layer = model.model.layers[0]
     layer.post_mlp_layernorm.weight.data = torch.full((32,), 3.0)
     layer.post_attention_layernorm.weight.data = torch.full((32,), 5.0)
@@ -76,7 +86,7 @@ def test_glm4_reads_its_own_norms_and_not_the_one_before_its_mlp():
 
 def test_a_post_norm_family_the_table_does_not_name_is_refused():
     torch.manual_seed(0)
-    model = T.Olmo3ForCausalLM(T.Olmo3Config(**COMMON)).eval()
+    model = model_class("Olmo3ForCausalLM")(model_class("Olmo3Config")(**COMMON)).eval()
     model.config.model_type = "olmo_unlisted"
     with pytest.raises(ValueError, match="post-norm correction is not read for this family"):
         resolve_gammas(model, find_edit_modules(model))
@@ -88,15 +98,28 @@ def test_a_pre_norm_family_reads_no_gain():
     assert resolve_gammas(model, find_edit_modules(model)) == {}
 
 
-def test_a_gemma4_moe_layer_is_refused_on_its_mlp_side():
-    """The MLP side of a Gemma 4 MoE layer passes a norm of a sum, so no single gain makes the projection exact."""
+def test_a_gemma4_moe_layer_is_refused_on_its_mlp_side_only():
+    """The MLP side of a Gemma 4 MoE layer passes a norm of a sum, so no single gain makes the projection exact.
+    Its attention side is exact, so an attention-only edit is read (PR #418 review round 1)."""
+    from ablator.hooks import AblationHook
+
     torch.manual_seed(0)
-    model = T.Gemma4ForCausalLM(T.Gemma4TextConfig(
+    model = model_class("Gemma4ForCausalLM")(model_class("Gemma4TextConfig")(
         **COMMON, hidden_size_per_layer_input=0, num_global_key_value_heads=4, global_head_dim=8,
-        enable_moe_block=True, num_experts=4, top_k_experts=2, moe_intermediate_size=16)).eval()
+        enable_moe_block=True, num_experts=4, top_k_experts=2, moe_intermediate_size=16)).float().eval()
     assert getattr(model.model.layers[0], "post_feedforward_layernorm_2", None) is not None
-    with pytest.raises(ValueError, match="norm of the dense MLP's and the experts' outputs summed"):
-        resolve_gammas(model, find_edit_modules(model))
+    modules = find_edit_modules(model)
+    gammas = resolve_gammas(model, modules)
+    assert set(gammas["mlp_not_exact"]) == {0, 1} and gammas["attn"][0] is not None
+    r = torch.randn(32)
+    with pytest.raises(ValueError, match="outputs summed"):
+        apply_edit(model, r, attn_alphas={0: 1.0}, mlp_alphas={0: 1.0}, attn_modules=modules["attn"],
+                   mlp_modules=modules["mlp"], gammas=gammas)
+    apply_edit(model, r, attn_alphas={0: 1.0}, mlp_alphas={0: 0.0}, attn_modules=modules["attn"],
+               mlp_modules=modules["mlp"], gammas=gammas)
+    # The hook runs one strength on both sides of a layer, so a hooked layer reaches the MLP side.
+    with pytest.raises(ValueError, match="outputs summed"):
+        AblationHook(model, [0], r, {0: 1.0}, gammas=gammas).attach()
 
 
 def test_the_shard_path_refuses_the_same_checkpoints(tmp_path):
@@ -124,3 +147,6 @@ def test_the_shard_path_refuses_the_same_checkpoints(tmp_path):
     info = export_by_shard(moe, tmp_path / "out-moe", torch.ones(4), {0: 1.0}, {0: 1.0}, "none", "gemma4_text")
     assert info["streamed"] is False and "outputs summed" in info["reason"]
     assert not (tmp_path / "out-moe").exists()
+    # The attention side alone is exact, so a run that edits no MLP is written (PR #418 review round 1).
+    info = export_by_shard(moe, tmp_path / "out-attn", torch.ones(4), {0: 1.0}, {0: 0.0}, "none", "gemma4_text")
+    assert info["streamed"] is True

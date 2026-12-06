@@ -240,6 +240,9 @@ class AblationHook:
             layer = int(name.split("layers.")[1].split(".")[0])
             from .edit.weights import ATTENTION_SUFFIXES
             kind = "attn" if name.split(".")[-1] in ATTENTION_SUFFIXES else "mlp"
+            # A side whose post-norm correction cannot be exact is not hooked at a strength (issue #380).
+            from .edit.weights import refuse_not_exact
+            refuse_not_exact(self.gammas, kind, layer, self.alphas.get(layer, 0.0))
             gamma = (self.gammas.get(kind, {}) or {}).get(layer)
             handle = module.register_forward_hook(self._make_hook(layer, gamma))
             self._handles.append(handle)

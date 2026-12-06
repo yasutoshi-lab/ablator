@@ -229,14 +229,8 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                 "reason": f"the checkpoint holds {', '.join(held)}, a norm on the sublayer output, but the post-norm "
                           f"correction is not read for {model_type or 'this family'}, so the edit would leave the "
                           "direction in the update (issue #380)"}
-    summed = sorted({name for name in mapping for marker in POSTNORM_SUM_MARKERS if f".{marker}." in name
-                     and in_decoder(name)})
-    if summed and any(kind == "mlp" for kind in targets.values()):
-        return {"path": str(out), "streamed": False,
-                "reason": "the MLP side of a layer passes a norm of the dense MLP's and the experts' outputs summed "
-                          f"({summed[0]} and others), so no single gain makes the projection exact (issue #380)"}
-    # Nothing is written before the checks that can refuse the checkpoint, so a refusal leaves no directory.
-    out.mkdir(parents=True, exist_ok=True)
+    summed_layers = {decoder_layer_of(name, prefix) for name in mapping for marker in POSTNORM_SUM_MARKERS
+                     if f".{marker}." in name and in_decoder(name)}
     # The family names which axis of a fused slice is its output side, as on the whole-model path (issue #261).
     side, side_named_by = fused_output_side([model_type])
     gains = ({name: gain_name(name, set(mapping), targets[name], model_type) for name in targets}
@@ -253,6 +247,18 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
     def passes_on(name: str) -> list[tuple[torch.Tensor, float]]:
         """The rows and the strength of each pass that reaches the tensor, in the order they are applied."""
         return [(r, alpha_of(name, a, m)) for r, a, m in passes if alpha_of(name, a, m) != 0.0]
+
+    # The MLP side of a Gemma 4 MoE layer passes a norm of the dense MLP's and the experts' outputs summed, so an
+    # edit that reaches it is refused; the attention side of the same layer is exact (issue #380, PR #418 review
+    # round 1).
+    reached = sorted(name for name, kind in targets.items()
+                     if kind == "mlp" and decoder_layer_of(name, prefix) in summed_layers and passes_on(name))
+    if reached:
+        return {"path": str(out), "streamed": False,
+                "reason": "the MLP side of a layer passes a norm of the dense MLP's and the experts' outputs summed "
+                          f"({reached[0]} and others), so no single gain makes the projection exact (issue #380)"}
+    # Nothing is written before the checks that can refuse the checkpoint, so a refusal leaves no directory.
+    out.mkdir(parents=True, exist_ok=True)
 
     def fused_weight_not_edited(weight: str) -> str | None:
         """Why the fused weight a `*_bias` belongs to is not edited, read from the header's shape, or None."""

@@ -733,20 +733,43 @@ def resolve_gammas(model, modules: dict[str, list[str]]) -> dict[str, dict[int, 
         refuse_unread_postnorm(model)
         return {}
     layers = _decoder_layer_list(model)
-    summed = sorted(i for i, layer in enumerate(layers)
-                    if any(getattr(layer, attr, None) is not None for attr in POSTNORM_SUM_MARKERS))
-    if summed and any(_layer_index(name) in summed for name in modules["mlp"]):
-        raise ValueError(f"The MLP side of layers {summed} of {model_type} passes a norm of the dense MLP's and the "
-                         "experts' outputs summed, so no single gain makes the projection exact and the edit would "
-                         "leave the direction in the update (issue #380)")
-    out: dict[str, dict[int, torch.Tensor | None]] = {"attn": {}, "mlp": {}}
+    summed = {i for i, layer in enumerate(layers)
+              if any(getattr(layer, attr, None) is not None for attr in POSTNORM_SUM_MARKERS)}
+    out: dict[str, dict] = {"attn": {}, "mlp": {}}
     for kind in ("attn", "mlp"):
         for name in modules[kind]:
             idx = _layer_index(name)
+            if kind == "mlp" and idx in summed:
+                # No gain is handed for this side; an edit that reaches it is refused by `refuse_not_exact`, and
+                # the attention side of the same layer is still read exactly (PR #418 review round 1).
+                out.setdefault("mlp_not_exact", {})[idx] = (
+                    f"the MLP side of layer {idx} of {model_type} passes a norm of the dense MLP's and the experts' "
+                    "outputs summed, so no single gain makes the projection exact")
+                continue
             ln = getattr(layers[idx], norms[kind], None)
             # A norm built without a scale applies no gain, so the plain projection is the exact one.
             out[kind][idx] = _gain(model, ln) if getattr(ln, "weight", None) is not None else None
+    if summed and modules.get("fused"):
+        # The experts of a summed layer pass the same norm of the sum, so a fused parameter there is not exact either.
+        for entry in modules["fused"]:
+            idx = _layer_index(entry["parameter"])
+            if idx in summed:
+                out.setdefault("mlp_not_exact", {}).setdefault(idx, (
+                    f"the experts of layer {idx} of {model_type} pass a norm of the dense MLP's and the experts' "
+                    "outputs summed, so no single gain makes the projection exact"))
     return out
+
+
+def refuse_not_exact(gammas: dict | None, kind: str, layer: int, alpha: float) -> None:
+    """Raise when an edit reaches a side whose post-norm correction cannot be exact (issue #380).
+
+    A side with no strength is not edited, so it is not refused: an attention-only edit on a Gemma 4 MoE layer
+    reads its attention gain exactly (PR #418 review round 1).
+    """
+    reason = ((gammas or {}).get("mlp_not_exact") or {}).get(layer) if kind == "mlp" else None
+    if reason and float(alpha) != 0.0:
+        raise ValueError(f"{reason}, and the edit runs it at strength {alpha}: it would leave the direction in the "
+                         "update the residual takes (issue #380)")
 
 
 def norm_gain(weight: torch.Tensor, model_type: str | None) -> torch.Tensor:
@@ -1057,6 +1080,7 @@ def apply_edit(
             fused_read[name] = {"applied": False, "axis": axis, "experts": int(param.shape[axis]),
                                 "reason": "the alphas do not reach the layer the parameter sits on"}
             continue
+        refuse_not_exact(gammas, "mlp", layer, alpha)
         # The output side of each slice is named by the family, not by the shape: a family that computes `x @ W`
         # holds the hidden side last, and projecting the first axis there edits the input side (issue #261).
         side = entry.get("output_side", "first")
@@ -1135,6 +1159,7 @@ def apply_edit(
             alpha = alphas.get(_layer_index(name), 0.0)
             if alpha == 0.0:
                 continue
+            refuse_not_exact(gammas, kind, _layer_index(name), alpha)
             W = edit_tensor(model, name)
             if W is None or W.device.type == "meta":
                 continue

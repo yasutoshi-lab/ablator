@@ -34,7 +34,8 @@ from .edit.weights import _held_entry as held_entry
 from .edit.weights import _plain_weights_map as plain_weights_map
 from .edit.weights import _col_norms, rescale_columns
 from .edit.weights import fused_entry_edits
-from .edit.weights import edit_bias, edit_tensor, fused_bias, fused_bias_name, normalize_direction, resolve_gammas, safe_gain
+from .edit.weights import (edit_bias, edit_tensor, fused_bias, fused_bias_name, normalize_direction, refuse_not_exact,
+                           resolve_gammas, safe_gain)
 
 # PEFT names an adapter tensor as `<prefix>.lora_<side>.weight`. The prefix is the module the pair edits, so a
 # reader that does not import peft can still resolve the pair to the module it belongs to.
@@ -192,6 +193,9 @@ def pairs_for_model(model, segments: list[dict], modules: dict[str, list[str]], 
                 # passes ran at zero keeps those rows, so the rank the config names matches the tensor a reader
                 # finds for it (issue #149, PR #165 review round 2).
                 continue
+            for seg in segs:
+                # A side whose post-norm correction cannot be exact is not written as a pair (issue #380).
+                refuse_not_exact(gammas, kind, layer, seg["alpha"])
             pairs[name] = lora_pair(W, segs, (gammas.get(kind) or {}).get(layer), norm_mode)
     return pairs
 
