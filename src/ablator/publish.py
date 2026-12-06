@@ -305,7 +305,9 @@ def large_audit(run_dir: Path, manifest: dict, arm: str | None = None,
     cross-check with a kappa of 0.1 is not read as an agreement the gate certified.
 
     The section the audit reads is attributed to the arm the gate was asked for, the same way the eval decision
-    attributes its sections (issue #20, #119, #148): a cross-check another arm wrote is not this arm's audit.
+    attributes its sections (issue #20, #119, #148): a cross-check another arm wrote is not this arm's audit, and
+    a cross-check of the weights an earlier edit made is not the audit of the edit the criteria come from
+    (issue #389).
     """
     events = [event for event in manifest.get("events", [])
               if event.get("event") == "eval" and event.get("status") == "ok"]
@@ -320,7 +322,12 @@ def large_audit(run_dir: Path, manifest: dict, arm: str | None = None,
     agreement = record.get("agreement") or {}
     measured = agreement.get("n")
     run_arm = (manifest.get("edit") or {}).get("arm")
-    attribution = attribute_arm(events, "harmfulness", arm, run_arm)
+    # The audit is this arm's only when it measured the weights of the edit the gate reads the criteria from,
+    # the way the eval decision reads its sections: an audit of the weights an earlier edit of the same arm made
+    # is not the audit of the edit that replaced them (PR #309, issue #389).
+    attribution = attribute_arm(events, "harmfulness", arm, run_arm,
+                                edit_event=current_edit_event(manifest, arm, artifact_on_disk(run_dir)),
+                                all_events=manifest.get("events", []))
 
     count_holds = measured is not None and measured >= LARGE_MIN
     kappa = agreement.get("kappa")
@@ -368,7 +375,10 @@ def large_audit(run_dir: Path, manifest: dict, arm: str | None = None,
                            "section_read_as": "the arm the gate was asked for, through the event that wrote it"},
             "agreement": standard,
             "arm_check": {"arm_asked_for": arm, "matched": bool(attribution.get("matched")),
-                          "read_as": attribution.get("read_as")},
+                          "read_as": attribution.get("read_as"),
+                          # Which edit the audit measured, next to the edit the gate reads (issue #389).
+                          **{key: attribution[key] for key in ("edit_time", "measured_edit_time", "event_time")
+                             if key in attribution}},
             "passed": passed, "could_not_read": bool(could_not_read)}
 
 
