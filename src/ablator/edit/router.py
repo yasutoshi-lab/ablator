@@ -294,7 +294,10 @@ def router_hook(model, arms: dict[int, dict], modules: dict[int, Any] | None = N
             bias = arm.get("hook_bias")
 
         def hook(_module, _inputs, output, rows=rows, bias=bias, storage_dtype=arm.get("storage_dtype"),
-                 normalization=arm.get("normalization")):
+                 normalization=arm.get("normalization"), key=key, layer=arm.get("layer")):
+            # The module and the layer are bound when the hook is made: the closure has no `layer` of its own, so a
+            # tuple answer raised NameError instead of being left as the module put it (issue #134, review round
+            # 23).
             x = _inputs[0]
             # The hook reads the rows on the device the forward runs on and in the dtype the module carries
             # (issue #134, review rounds 2 and 3).
@@ -317,7 +320,7 @@ def router_hook(model, arms: dict[int, dict], modules: dict[int, Any] | None = N
             # named for the whole expert set would report a mixture the module does not produce (issue #192, #134,
             # review rounds 15 and 17).
             if isinstance(output, (tuple, list)):
-                not_read.append({"layer": layer, "named_as": "the router answered with a selection and the weights "
+                not_read.append({"module": key, "layer": layer, "named_as": "the router answered with a selection and the weights "
                                                                "on it. The hook cannot know which function the module "
                                                                "applies after the logit, so the answer is left as the "
                                                                "module put it"})

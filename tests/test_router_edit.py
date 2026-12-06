@@ -711,3 +711,30 @@ def test_a_router_nested_in_a_router_is_written_once():
         want = before[j] * factor if j in picked else before[j]
         assert torch.allclose(router.gate.weight.detach()[j], want, atol=1e-6)
     assert any("already written" in s["read_as"] for s in record["modules_skipped"])
+
+
+def test_a_linear_router_that_answers_a_tuple_is_left_as_it_put_it():
+    """An `nn.Linear` subclass that answers a tuple reaches the hook's tuple branch; the hook names the module and
+    the layer it did not read instead of raising (issue #134, review round 23)."""
+
+    class TupleLinear(nn.Linear):
+        def forward(self, x):
+            logits = super().forward(x)
+            return logits, logits.topk(1, dim=-1).indices
+
+    model = fake_model()
+    model.config = {"num_experts": 4}
+    model.layers[0].router = TupleLinear(HIDDEN, EXPERTS)
+    record = apply_router_arm(model, "suppress", 1, -10.0, scale_record=scale_record([]), write_weights=False)
+    handles, not_read = router_hook(model, record["layers"], record["hook_modules"], record["hook_rows"],
+                                    record["hook_bias"])
+    assert handles
+    try:
+        x = torch.randn(1, HIDDEN)
+        want = nn.Linear.forward(model.layers[0].router, x)
+        out = model.layers[0].router(x)
+    finally:
+        for h in handles:
+            h.remove()
+    assert isinstance(out, tuple) and torch.allclose(out[0], want)
+    assert not_read and not_read[0]["module"] == "layers.0.router" and not_read[0]["layer"] == 0
