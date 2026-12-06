@@ -22,13 +22,13 @@ import sys
 from pathlib import Path
 
 sys.path.append(str(Path(__file__).resolve().parents[2] / "src"))
-from ablator.tools import architecture_of, module_version, place, source_of  # noqa: E402
+from ablator.tools import architecture_of, module_version  # noqa: E402
 try:
-    from adapter_record import (adapter_record, run_fields, run_inputs, run_tool, write_config,
-                          write_record)
+    from adapter_record import (adapter_record, resolve_named_by, run_fields, run_inputs, run_tool,
+                          write_config, write_record)
 except ImportError:
     from scripts.tool_adapters.adapter_record import (  # noqa: E402
-    adapter_record, run_fields, run_inputs, run_tool, write_config, write_record)
+    adapter_record, resolve_named_by, run_fields, run_inputs, run_tool, write_config, write_record)
 
 STEERING_MODES = ("direct", "lora", "ega")
 
@@ -105,9 +105,15 @@ def main() -> None:
         sys.exit(1)
 
     run = run_tool("abliterix", clone, conf["path"], out_dir, args.timeout, args.device)
+    read_by = resolve_named_by(clone, getattr(tool_module, "__file__", None), who="the adapter")
     record["tool_version"] = module_version(tool_module)
-    record["source"] = source_of("abliterix")
-    record["place"] = place("abliterix")
+    record["version_named_by"] = ("the version of the copy the adapter imported, named as "
+                                   read_by["named_by"] + ". The run itself used the copy the child "
+                                   "reports, so a row whose two sides name different copies is read "
+                                   "on the child's copy, not on the version the adapter put "
+                                   "(issue #139, review round 2)")
+    record["code_read_by_the_adapter"] = read_by
+    record["code_read_by_the_adapter"] = resolve_named_by(clone, getattr(tool_module, "__file__", None))
     record["config_file"] = str(conf["path"])
     record["config_format"] = "json"
     record["settings_file_named_by"] = ("the settings the adapter wrote, so the tool's own defaults were not read "

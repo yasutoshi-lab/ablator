@@ -218,6 +218,12 @@ def adapter_rejection(tool: str, tool_config: dict[str, Any]) -> str | None:
     code = tool_config.get("code_ran_on") or {}
     if "not the clone" in (code.get("named_by") or ""):
         return f"{tool} ran on code the record cannot read as the clone's: {code['named_by']} (issue #139)"
+    # A run that wrote some shards into a dir an earlier run had written into leaves a mixed set: the eval step
+    # loads the dir as one model, so weights from two runs are read under the settings this record names.
+    left = tool_config.get("artifacts_left_by_an_earlier_run") or []
+    if left:
+        return (f"{tool} ran into a dir an earlier run wrote into: {', '.join(left)} are still there and are read "
+                "as that earlier run's weights, not as this run's edit (issue #139, review round 2)")
     return None
 
 

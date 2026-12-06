@@ -121,26 +121,27 @@ def launcher_code(tool: str, clone: Path) -> str:
             f"runpy.run_module({tool!r}, run_name='__main__')")
 
 
-def resolve_named_by(clone: Path, resolved: str | None) -> dict[str, Any]:
-    """Which copy of the tool the child ran, as the record names it (issue #139, review round 2).
+def resolve_named_by(clone: Path, resolved: str | None, who: str = "the child") -> dict[str, Any]:
+    """Which copy of the tool answered, as the record names it (issue #139, review round 2).
 
     A row whose commit is the clone's but whose code came from an installed copy is not the same row: the version
-    the record put is not the version that ran.
+    the record put is not the version that ran. The clone is appended after the interpreter's own paths, so an
+    installed copy is read before it, which is why both sides have to say which copy they got.
     """
     clone_root = Path(clone).resolve()
     if resolved is None:
-        return {"resolved": None, "named_by": ("the child answered no resolved module path, so the row cannot be "
-                                               "read as running on the code the clone holds")}
+        return {"resolved": None, "named_by": (f"{who} answered no resolved module path, so the row cannot be read "
+                                               "as running on the code the clone holds")}
     try:
         inside = Path(resolved).resolve().is_relative_to(clone_root)
     except (ValueError, OSError):
         inside = str(Path(resolved)).startswith(str(clone_root))
     if inside:
-        return {"resolved": resolved, "named_by": ("the child resolved the tool inside the clone, so the commit the "
-                                                   "record put is the version the code that ran is read as")}
-    return {"resolved": resolved, "named_by": (f"the child resolved the tool at {resolved}, which is not the clone "
-                                               f"at {clone_root}: the record's commit is the clone's, but the row "
-                                               "ran on the installed copy")}
+        return {"resolved": resolved, "named_by": (f"{who} resolved the tool inside the clone, so the commit the "
+                                                   f"record put is the version the code that ran is read as")}
+    return {"resolved": resolved, "named_by": (f"{who} resolved the tool at {resolved}, which is not the clone at "
+                                               f"{clone_root}: the record's commit is the clone's, but the row ran on "
+                                               "the installed copy")}
 
 
 def snapshot(out: Path) -> dict[str, int]:

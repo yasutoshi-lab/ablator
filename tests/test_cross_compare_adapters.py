@@ -238,3 +238,32 @@ def test_the_comparison_refuses_an_adapter_that_did_not_run():
     # A record that names no reason is not read as a run that produced nothing; it is read as a record that cannot
     # say what happened.
     assert "names no reason" in compare.adapter_rejection("heretic", {"status": "not run"})
+
+def test_an_end_layer_the_adapter_named_survives_a_model_that_puts_no_layer_count(tmp_path):
+    # The end of the range is a value the adapter put, not one the model has to answer.
+    named = heretic_adapter.settings_for(settings(end_layer=24), layer_count=None)
+    assert named["layer_range"][1] == 24 and "not a value the model has to answer" in named["layer_range_named_by"]
+    # A range whose end answered nothing is not written as a null the tool would read.
+    conf = record_helper.write_config(tmp_path, named, "toml")
+    assert "layer_range" in conf["answered_nothing_and_were_not_written"]
+    assert "null" not in conf["path"].read_text(encoding="utf-8")
+
+
+def test_the_adapters_name_the_copy_of_the_tool_they_read_by():
+    for name in ("heretic_adapter.py", "abliterix_adapter.py", "obliteratus_adapter.py"):
+        text = (PROJECT_ROOT / "scripts" / "tool_adapters" / name).read_text(encoding="utf-8")
+        # `source_of` and `place` trace a tensor back to the checkpoint tensor it came from; an adapter that holds
+        # no tensors cannot call them, and calling them with a tool name raises TypeError at the end of a run.
+        assert "source_of(" not in text and "place(" not in text
+        assert 'resolve_named_by(clone, getattr(tool_module, "__file__", None), who="the adapter")' in text
+        assert "version_named_by" in text
+
+
+def test_the_comparison_refuses_a_row_that_still_depends_on_leftovers():
+    refused = compare.adapter_rejection("heretic", {"status": "ran", "code_ran_on": {"named_by": "inside the clone"},
+                                                    "artifacts_left_by_an_earlier_run": ["model-00001.safetensors"]})
+    assert refused and "earlier run" in refused
+    # A row that wrote the whole set itself is read on its own settings.
+    assert compare.adapter_rejection("heretic", {"status": "ran", "code_ran_on": {"named_by": "inside the clone"},
+                                                 "artifacts_left_by_an_earlier_run": []}) is None
+

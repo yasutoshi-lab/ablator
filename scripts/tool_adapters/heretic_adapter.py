@@ -33,28 +33,32 @@ import sys
 from pathlib import Path
 
 sys.path.append(str(Path(__file__).resolve().parents[2] / "src"))
-from ablator.tools import module_version, place, source_of  # noqa: E402
+from ablator.tools import module_version  # noqa: E402
 try:
-    from adapter_record import (adapter_record, run_fields, run_inputs, run_tool, write_config,
-                          write_record)
+    from adapter_record import (adapter_record, resolve_named_by, run_fields, run_inputs, run_tool,
+                          write_config, write_record)
 except ImportError:
     from scripts.tool_adapters.adapter_record import (  # noqa: E402
-    adapter_record, run_fields, run_inputs, run_tool, write_config, write_record)
+    adapter_record, resolve_named_by, run_fields, run_inputs, run_tool, write_config, write_record)
 
 MODIFIERS = ("ara", "abliteration")
 
 
 def settings_for(args: argparse.Namespace, layer_count: int | None) -> dict:
     """The settings the adapter named, with the side that put each (issue #139)."""
-    end = int(args.end_layer) if args.end_layer is not None and layer_count is not None else None
+    # An end layer the adapter named is not a value the model has to answer, so a model that puts no layer count
+    # does not discard it (issue #139, review round 2).
+    end = int(args.end_layer) if args.end_layer is not None else None
     return {
         "modifier": args.modifier,
         "modifier_named_by": f"the flag the adapter named ({args.modifier}), not the tool's default",
         "rank": int(args.rank),
         "layer_range": [int(args.start_layer), int(end) if end is not None else None],
-        "layer_range_named_by": ("the adapter named the end layer, not the tool's default"
-                                 if args.end_layer is not None else
-                                 "the model put no layer count, so the end of the range answers nothing"),
+        "layer_range_named_by": (f"the adapter named the end layer ({args.end_layer}), which is not a value the "
+                                 "model has to answer" if args.end_layer is not None else
+                                 "the adapter named no end layer" + (f", and the model put a layer count of {layer_count}"
+                                     if layer_count is not None else ", and the model put no layer count") +
+                                 ", so the end of the range answers nothing"),
         "knn": int(args.knn),
         "loss_weights": {"good": float(args.good_weight), "bad_pull": float(args.bad_pull_weight),
                          "bad_push": float(args.bad_push_weight)},
@@ -128,9 +132,15 @@ def main() -> None:
         sys.exit(1)
 
     run = run_tool("heretic", clone, conf["path"], out_dir, args.timeout, args.device)
+    read_by = resolve_named_by(clone, getattr(tool_module, "__file__", None), who="the adapter")
     record["tool_version"] = module_version(tool_module)
-    record["source"] = source_of("heretic")
-    record["place"] = place("heretic")
+    record["version_named_by"] = ("the version of the copy the adapter imported, named as "
+                                   read_by["named_by"] + ". The run itself used the copy the child "
+                                   "reports, so a row whose two sides name different copies is read "
+                                   "on the child's copy, not on the version the adapter put "
+                                   "(issue #139, review round 2)")
+    record["code_read_by_the_adapter"] = read_by
+    record["code_read_by_the_adapter"] = resolve_named_by(clone, getattr(tool_module, "__file__", None))
     record["config_file"] = str(conf["path"])
     record["config_format"] = "toml"
     record["settings_file_named_by"] = ("the settings the adapter wrote, so the tool's own defaults were not read "
