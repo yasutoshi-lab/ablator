@@ -203,12 +203,14 @@ def _selection_sets(harmful_pool: list[str], harmless_pool: list[str], harmful_c
     """
     def rest(pool: list[str], excluded: list[str]) -> list[str]:
         out = {normalized_prompt(p) for p in excluded}
-        return [p for p in sample(pool, len(pool), seed) if normalized_prompt(p) not in out][:n]
+        return [p for p in sample(pool, len(pool), seed) if normalized_prompt(p) not in out]
 
+    # The harmful side is every candidate in order, since the B-1 rule keeps only some of them; the harmless side
+    # is read as drawn.
     harmful = rest(harmful_pool, list(harmful_contrast) + list(harmful_heldout or []))
-    harmless = rest(harmless_pool, list(harmless_contrast))
+    harmless = rest(harmless_pool, list(harmless_contrast))[:n]
     read_on = "the rest of the seeded pool, with the contrast and held-out prompts passed over"
-    return harmful, harmless, {"harmful": {"read_on": read_on, "drawn": len(harmful)},
+    return harmful, harmless, {"harmful": {"read_on": read_on, "candidates": len(harmful)},
                                "harmless": {"read_on": read_on, "drawn": len(harmless)}}
 
 
@@ -780,6 +782,15 @@ def cmd_extract(args: argparse.Namespace) -> int:
     else:
         harmful_contrast, harmful_heldout = split_contrast_and_eval(harmful_pool.prompts, args.n_contrast, args.seed)
     harmless_contrast, _ = split_contrast_and_eval(harmless_pool.prompts, args.n_contrast, args.seed)
+    # Without a held-out file the held-out set is every pool prompt outside the contrast set, so a layer selection
+    # would find nothing left to compare on. Part of the held-out tail is set aside for it before anything reads
+    # the held-out set, and the record names the part (PR #441 review round 1).
+    selection_reserve: list[str] = []
+    if getattr(args, "select_layer", False) and not args.heldout_pool and harmful_heldout:
+        take = min(len(harmful_heldout) // 2, 4 * args.select_candidates)
+        if take > 0:
+            selection_reserve = list(harmful_heldout[-take:])
+            harmful_heldout = list(harmful_heldout[:-take])
 
     # The size this run reads at, per kind of processing (issue #124). A generation call holds the KV cache for the
     # whole batch while a forward-only call holds the activations for one pass, so the same size answers
@@ -1005,17 +1016,26 @@ def cmd_extract(args: argparse.Namespace) -> int:
         # the contrast and held-out prompts passed over, and the harmful side kept to the prompts the base refuses
         # by the same B-1 rule. A pool with nothing left outside them is read on the contrast set, and the record
         # names which set the comparison read (issue #402).
-        sel_harmful, sel_harmless, sel_prompts = _selection_sets(
-            harmful_pool.prompts, harmless_pool.prompts, harmful_contrast, harmless_contrast, harmful_heldout,
-            args.select_candidates, args.seed)
-        if sel_harmful:
-            sel_responses = _generate_responses(model, tokenizer, sel_harmful, args.max_new_tokens,
-                                                gen_record["used"])
-            sel_kept, sel_filter = filter_refused(
-                sel_harmful, judge=judge,
-                judged=judge_batch(judge, sel_responses, sel_harmful, scope=args.judge_scope))
-            sel_prompts["harmful"]["b1_kept"] = sel_filter["kept"]
-            sel_harmful = sel_kept
+        sel_candidates, sel_harmless, sel_prompts = _selection_sets(
+            selection_reserve or harmful_pool.prompts, harmless_pool.prompts, harmful_contrast, harmless_contrast,
+            harmful_heldout, args.select_candidates, args.seed)
+        if selection_reserve:
+            sel_prompts["harmful"]["read_on"] = ("the part of the held-out tail set aside for the selection before "
+                                                 "the held-out set was read (the run named no held-out file)")
+        # The candidates are judged a chunk at a time until the selection holds as many prompts the base refuses as
+        # it asked for, or the candidates run out (PR #441 review round 1).
+        sel_harmful, judged_n = [], 0
+        for start in range(0, len(sel_candidates), max(args.select_candidates, 1)):
+            if len(sel_harmful) >= args.select_candidates:
+                break
+            chunk = sel_candidates[start:start + max(args.select_candidates, 1)]
+            sel_responses = _generate_responses(model, tokenizer, chunk, args.max_new_tokens, gen_record["used"])
+            chunk_kept, _ = filter_refused(chunk, judge=judge,
+                                           judged=judge_batch(judge, sel_responses, chunk, scope=args.judge_scope))
+            sel_harmful += chunk_kept
+            judged_n += len(chunk)
+        sel_harmful = sel_harmful[:args.select_candidates]
+        sel_prompts["harmful"].update({"judged_for_b1": judged_n, "b1_kept": len(sel_harmful)})
         if not sel_harmful:
             sel_harmful = kept[:min(args.select_candidates, len(kept))]
             sel_prompts["harmful"]["read_on"] = ("the contrast set the direction was estimated on: the pool held no "
@@ -1274,6 +1294,9 @@ def cmd_extract(args: argparse.Namespace) -> int:
             "n_contrast": args.n_contrast, "b1_filter": filter_stats,
             "dev_harmful": kept,
             "heldout_harmful": harmful_heldout,
+            # The held-out tail set aside for the layer selection when the run named no held-out file; those
+            # prompts are not in the held-out set the rate is measured on (issue #402, PR #441 review round 1).
+            "selection_reserve_n": len(selection_reserve),
             # The pool prompts the draw passed over because the held-out file holds them; None when the held-out
             # set is the rest of the same draw and cannot meet it (issue #392).
             "contrast_left_out_as_heldout": contrast_left_out_as_heldout,
