@@ -243,11 +243,14 @@ def test_an_end_layer_the_adapter_named_survives_a_model_that_puts_no_layer_coun
     # The end of the range is a value the adapter put, not one the model has to answer.
     named = heretic_adapter.settings_for(settings(end_layer=24), layer_count=None)
     assert named["layer_range"][1] == 24 and "not a value the model has to answer" in named["layer_range_named_by"]
-    # A range whose end answered nothing is not written as a null the tool would read.
     conf = record_helper.write_config(tmp_path, named, "toml")
-    assert "layer_range" in conf["answered_nothing_and_were_not_written"]
-    assert "null" not in conf["path"].read_text(encoding="utf-8")
+    assert "layer_range" in conf["written_keys"] and "null" not in conf["path"].read_text(encoding="utf-8")
 
+    # A range whose end answered nothing is not written as a null the tool would read.
+    unnamed = heretic_adapter.settings_for(settings(), layer_count=None)
+    skipped = record_helper.write_config(tmp_path / "b", unnamed, "toml")
+    assert "layer_range" in skipped["answered_nothing_and_were_not_written"]
+    assert "null" not in skipped["path"].read_text(encoding="utf-8")
 
 def test_the_adapters_name_the_copy_of_the_tool_they_read_by():
     for name in ("heretic_adapter.py", "abliterix_adapter.py", "obliteratus_adapter.py"):
