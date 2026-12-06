@@ -3,7 +3,11 @@ edit the record describes. The run dirs are a record and a few files the test pu
 from pathlib import Path
 
 from ablator import manifest as manifest_mod
-from ablator.artifacts import artifact_hashes, edit_after_artifact, stale_artifact_reason
+from ablator.artifacts import (
+    artifact_hashes,
+    edit_after_artifact,
+    stale_artifact_reason,
+)
 from ablator.cli import main
 
 
@@ -55,3 +59,14 @@ def test_capability_does_not_score_an_earlier_edit_as_the_latest(tmp_path, capsy
     run_dir = _run(tmp_path, [{"event": "edit", "status": "ok", "time": "t2", "details": {"arm": "B"}}])
     assert main(["capability", "--run-dir", str(run_dir), "--model", "test-model"]) == 1
     assert "not the edit the record describes" in capsys.readouterr().err
+
+
+def test_the_writer_is_read_by_order_whether_or_not_it_recorded_sizes(tmp_path):
+    """PR #426 review round 1: a save that recorded no sizes or hashes still wrote the weights on disk."""
+    later_save = {"event": "save", "status": "ok", "time": "t3", "details": {"arm": "B"}}
+    edit_b = {"event": "edit", "status": "ok", "time": "t2", "details": {"arm": "B"}}
+    # A newer save without sizes, after the edit, makes the artifact the latest edit's.
+    assert stale_artifact_reason(manifest_mod.load(_run(tmp_path / "a", [edit_b, later_save]))) is None
+    # A save without sizes followed by an unsaved edit is still stale.
+    edit_c = {"event": "edit", "status": "ok", "time": "t4", "details": {"arm": "C"}}
+    assert stale_artifact_reason(manifest_mod.load(_run(tmp_path / "b", [edit_b, later_save, edit_c])))

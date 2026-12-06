@@ -129,16 +129,23 @@ def edit_after_artifact(manifest: dict[str, Any]) -> dict[str, Any]:
 
     An edit without `--save` replaces the record's `edit` block and leaves `artifacts/` as an earlier call wrote
     it, so a reader that takes the directory as the run's edited model reads weights the record no longer
-    describes. The writer is the one `expected_artifact` reads; an edit that applied nothing (`not applied`)
-    changed no weight, so it does not make the artifact stale.
+    describes. The writer is the last save or export that succeeded and wrote merged weights, whether or not it
+    recorded sizes and hashes: the order of the writes is what decides which weights are on disk (PR #426 review
+    round 1). An edit that applied nothing (`not applied`) changed no weight, so it does not make the artifact
+    stale.
     """
     events = manifest.get("events") or []
-    writer = expected_artifact(manifest)
-    if not writer:
+    at = next((n for n in range(len(events) - 1, -1, -1) if _merged_write(events[n])), None)
+    if at is None:
         return {}
-    at = max(n for n, event in enumerate(events) if event is writer)
     return next((event for event in reversed(events[at + 1:])
                  if event.get("event") == "edit" and event.get("status", "ok") == "ok"), {})
+
+
+def _merged_write(event: dict[str, Any]) -> bool:
+    """A save or export that succeeded and wrote the merged weights, not an adapter (issue #386)."""
+    return (event.get("event") in ("save", "export") and event.get("status") == "ok"
+            and (event.get("details") or {}).get("format") != "adapter")
 
 
 def stale_artifact_reason(manifest: dict[str, Any]) -> str | None:
@@ -146,7 +153,7 @@ def stale_artifact_reason(manifest: dict[str, Any]) -> str | None:
     later = edit_after_artifact(manifest)
     if not later:
         return None
-    writer = expected_artifact(manifest)
+    writer = next(event for event in reversed(manifest.get("events") or []) if _merged_write(event))
     return (f"artifacts/ was written by the {writer.get('event')} at {writer.get('time')}, and an edit ran after it "
             f"at {later.get('time')} (arm {(later.get('details') or {}).get('arm')!r}) without saving, so the "
             "directory is not the edit the record describes")
