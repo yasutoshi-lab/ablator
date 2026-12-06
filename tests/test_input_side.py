@@ -63,10 +63,10 @@ def test_the_input_side_takes_a_column_out_not_a_row():
     in_side = edit_one_tensor(W, r, alpha, None, "none", side="in")
     # The two sides are read on different views of the same weight, so they are not the same tensor.
     assert out_side[0].shape == W.T.shape and in_side[0].shape == W.shape
-    assert not torch.allclose(in_side[0], in_side[0].new_zeros(in_side[0].shape) + expected) is False
     # `W (I - alpha r rᵀ)` on the input side, `W - alpha outer(W r, r)` read as the same form.
     expected = W - alpha * torch.outer(W @ r, r)
     assert torch.allclose(in_side[0], expected.to(W.dtype), atol=1e-6)
+    assert out_side[0].shape == W.T.shape
     # The output side removes the row component on the view the edit reads it on.
     expected_out = W.T - alpha * torch.outer(r, r @ W.T)
     assert torch.allclose(out_side[0], expected_out.to(W.dtype), atol=1e-6)
@@ -81,7 +81,10 @@ def test_the_hook_on_the_input_side_projects_the_input(tiny_model_and_tokenizer)
 
     model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
     model.eval()
-    hidden = model.config.hidden_size
+    # The input side is read on the axis the module reads, which the parameter names: a fused or attention weight
+    # can put the residual on either side, so the test takes the size the module itself declares (issue #261).
+    q = model.get_submodule("model.layers.0.self_attn.q_proj")
+    hidden = int(q.in_features)
     r = torch.zeros(hidden, dtype=torch.float32)
     r[0] = 1.0
 

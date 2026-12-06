@@ -1319,7 +1319,7 @@ def apply_edit(
             taken = (left_all ** 2).sum(dim=1) * (proj32 ** 2).sum(dim=1)
             values = (float(alpha) ** 2 * taken).tolist()
             for j, v in enumerate(values):
-                stats["by_row"][kind][row_numbers[j]] += v
+                stats["by_row"].setdefault(kind, [0.0] * rows.shape[0])[row_numbers[j]] += v
             # The rescale under `full` moves the weight and belongs to no basis row, so it is recorded apart and
             # the row list is not read as the whole change this call made to the weight. It is read from the
             # column norms alone, so the diagnostic allocates one value per column rather than a float32 copy of
