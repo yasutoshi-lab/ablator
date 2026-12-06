@@ -1249,6 +1249,9 @@ class StrengthSearch:
         from .weights import normalize_direction
 
         stack = direction if direction.dim() == 2 else direction.reshape(1, -1)
+        # Whether the extraction stored one row per layer, or a span of rank k. The shape the run reads is named
+        # here so a basis is not read as a stack just because the counts match (issue #140).
+        self._stored_as = "per_layer_stack" if stack.dim() == 2 and stack.shape[0] >= self.num_layers + 1 else "basis"
         # Row-wise, the way every other entry point normalizes: a (rank, hidden) basis divided by its Frobenius
         # norm reads as a scaled basis to whoever reads this line (issue #193). Each trial normalizes the rows it
         # actually acquired.
@@ -1301,7 +1304,7 @@ class StrengthSearch:
             row_at_position = position * (self.num_layers - 1) + 1
             mode = point.get("acquisition") or "single_layer"
             acquired, acquisition_record = acquire(stack, mode, index=row_at_position, layer=layer_at_position,
-                                                   layer_count=self.num_layers,
+                                                   layer_count=self.num_layers, stored_as=self._stored_as,
                                                    named_by=point_named_by.get("acquisition",
                                                                               "the caller named the mode"))
             acquisition_record["position_read_as"] = ("the position the point put is read twice: as the centre of "

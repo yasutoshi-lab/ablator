@@ -21,7 +21,7 @@ ACQUISITIONS = ("single_layer", "per_layer", "interpolated")
 
 
 def acquire(stack: torch.Tensor, mode: str, *, layer: int | None = None, index: float | None = None,
-           layer_count: int | None = None,
+           layer_count: int | None = None, stored_as: str = "per_layer_stack",
            named_by: str = "the flag the caller named") -> tuple[torch.Tensor | None, dict]:
     """The direction the edit reads, and the record that says how it was taken (issue #140)."""
     if mode not in ACQUISITIONS:
@@ -29,9 +29,13 @@ def acquire(stack: torch.Tensor, mode: str, *, layer: int | None = None, index: 
 
     rows = int(stack.shape[0]) if stack.dim() >= 2 else 1
     record: dict = {"mode": mode, "named_by": named_by, "rows_in_the_stack": rows,
-                    "stack_named_by": "the rows the extraction stored, read as they came"}
+                    "stack_named_by": ("the rows the extraction stored as one row per layer" if stored_as == "per_layer_stack"
+                                       else f"the rows the run stored as a span ({stored_as}), not one row per layer, "
+                                            "so no row of it is a layer's own direction (issue #140)")}
 
-    per_layer_stack = layer_count is not None and rows >= layer_count + 1
+    # A basis of rank k can hold as many rows as the model has layers by coincidence; what makes a row a layer's
+    # own direction is that the extraction stored it as a row per layer, not that the counts match (issue #140).
+    per_layer_stack = stored_as == "per_layer_stack" and layer_count is not None and rows >= layer_count + 1
 
     if mode == "single_layer":
         if not per_layer_stack:
@@ -56,11 +60,11 @@ def acquire(stack: torch.Tensor, mode: str, *, layer: int | None = None, index: 
         if stack.dim() != 2:
             return None, {**record, "read": None,
                           "not_read": "the stored direction is one row, so there is no row per layer to read"}
-        if layer_count is not None and rows < layer_count + 1:
+        if not per_layer_stack:
             return None, {**record, "read": None,
-                          "not_read": (f"the stored direction holds {rows} rows, which is a span the run stored, "
-                                       f"not one row per layer ({layer_count} layers), so no row is a layer's own "
-                                       "direction (issue #140)")}
+                          "not_read": (f"the stored direction holds {rows} rows as a span, not one row per layer "
+                                       f"({layer_count} layers), so no row is a layer's own direction "
+                                       "(issue #140)")}
         return stack, {**record, "read": "every row",
                        "read_named_by": ("each edited tensor is read against the row of the layer its name puts "
                                          "(issue #191); row 0 is the embedding's and no tensor names it")}
