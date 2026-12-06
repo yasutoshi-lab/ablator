@@ -181,9 +181,31 @@ echo "== phases: ${SELECTED[*]} =="
 # (issue #102, PR #104 review round 1).
 declare -A REQUIRES=([provenance]="" [extract]=provenance [edit]=contrast_set [eval]=edit [export]=edit [report]=eval)
 declare -A PRODUCES=([provenance]=provenance [extract]=contrast_set [edit]=edit [eval]=eval [export]="" [report]="")
+# A record is the top-level block the phase writes, or an event of that name whose status is ok. An event that
+# failed or applied nothing (`status: error`, `status: not applied`) wrote no block, so it is not the record the next
+# phase reads, and it does not stop a rerun from the top either (issue #407). The manifest is read with awk rather
+# than with the project's Python, so the check also runs on a dry run before the venv exists. The manifest is
+# written with `yaml.safe_dump(sort_keys=False)`: the events are the items of the top-level `events:` list, each
+# starting at `- ` in the first column, with `  event:` and `  status:` lines under it.
 record_present() {
   local f="$RUN_DIR/$MANIFEST_NAME"
-  [ -f "$f" ] && { grep -q "^$1:" "$f" || grep -qE "^  event: $1$" "$f"; }
+  [ -f "$f" ] || return 1
+  awk -v name="$1" '
+    function unquote(v) { gsub(/^["\047]|["\047]$/, "", v); return v }
+    function close_item() { if (in_item && ev == name && st == "ok") found = 1; in_item = 0 }
+    /^[^ #-][^:]*:/ {
+      close_item()
+      key = $0; sub(/:.*/, "", key)
+      rest = $0; sub(/^[^:]*:[ ]*/, "", rest)
+      if (key == name && rest != "null" && rest != "~") found = 1
+      section = key
+      next
+    }
+    section == "events" && /^- / { close_item(); in_item = 1; ev = ""; st = "ok"; line = $0; sub(/^- /, "  ", line); $0 = line }
+    in_item && /^  event:/ { v = $0; sub(/^  event:[ ]*/, "", v); ev = unquote(v) }
+    in_item && /^  status:/ { v = $0; sub(/^  status:[ ]*/, "", v); st = unquote(v) }
+    END { close_item(); exit found ? 0 : 1 }
+  ' "$f"
 }
 
 [ -f "$REPO_DIR/pyproject.toml" ] || die "run.sh has to be run from the repository root (pyproject.toml is not there)"

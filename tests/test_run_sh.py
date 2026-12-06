@@ -240,3 +240,29 @@ def test_run_sh_help_names_the_phase_numbers_it_accepts(tmp_path):
     for word in ("[0] provenance", "[1][2] extract", "[3] edit", "[4] eval", "[5] export", "[6] report"):
         assert word in proc.stdout
     assert "--only" in proc.stdout and "--torch-backend" in proc.stdout and "--stop-on-eval-fail" in proc.stdout
+
+
+def test_run_sh_reads_only_a_record_that_succeeded(tmp_path):
+    """Issue #407: an event that failed or applied nothing wrote no block, so it is not the record the next phase
+    reads, and a failed provenance does not stop a rerun from the top."""
+    from ablator.manifest import append_event, init_manifest, update, write
+
+    run_dir = tmp_path / "r"
+    manifest = init_manifest(run_dir, model=MODEL, config="run", seed=0)
+    append_event(run_dir, manifest, "provenance", status="error", reason="the hub could not be reached")
+    update(manifest, contrast_set={"n_contrast": 3})
+    append_event(run_dir, manifest, "edit", status="not applied", reason="nothing: the rule chooses no point")
+    write(run_dir, manifest)
+
+    # The edit event applied nothing and wrote no `edit:` block, so a run that starts at eval is stopped.
+    proc = run_sh("--dry-run", MODEL, "--from", "eval", "--run-dir", str(run_dir))
+    assert proc.returncode == 2 and "needs the record of edit" in proc.stderr
+    # The failed provenance is not a record that a rerun from the top would write over.
+    proc = run_sh("--dry-run", MODEL, "--run-dir", str(run_dir))
+    assert "already has the provenance record" not in proc.stderr
+    assert phase_names(proc)[0] == "provenance"
+
+    # An event whose status is ok is still a record, as before.
+    append_event(run_dir, manifest, "edit", status="ok")
+    assert phase_names(run_sh("--dry-run", MODEL, "--from", "eval", "--until", "eval",
+                              "--run-dir", str(run_dir))) == ["eval"]
