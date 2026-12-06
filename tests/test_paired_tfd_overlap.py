@@ -40,7 +40,7 @@ def test_the_audits_harmless_prompts_are_not_in_the_divergence_set(tiny_model_an
     assert len(digests) == 4 and not digests & {prompt_digest(p) for p in pairs}
 
 
-def _eval_without_audit(tiny_model_and_tokenizer, mini_data, tmp_path, retained=None):
+def _eval_without_audit(tiny_model_and_tokenizer, mini_data, tmp_path, retained=None, unmeasured=False):
     from ablator.cli import main
     from ablator.manifest import init_manifest, update, write
 
@@ -54,6 +54,9 @@ def _eval_without_audit(tiny_model_and_tokenizer, mini_data, tmp_path, retained=
         (run_dir / "eval" / "paired").mkdir(parents=True)
         (run_dir / "eval" / "paired" / "pairs.jsonl").write_text(
             "".join(json.dumps({"prompt": p, "base": "b", "edited": "e"}) + "\n" for p in retained), encoding="utf-8")
+        if unmeasured:
+            (run_dir / "eval" / "paired_metrics.json").write_text(json.dumps({"status": "unmeasured"}),
+                                                                   encoding="utf-8")
     assert main(["eval", "--model", model_dir, "--device", "cpu", "--data-root", str(mini_data),
                  "--max-new-tokens", "4", "--n-harmless", "6", "--paired-n", "0", "--arm", "gate",
                  "--run-dir", str(run_dir)]) == 0
@@ -74,6 +77,15 @@ def test_a_retained_audit_is_left_out_by_its_own_rows(tiny_model_and_tokenizer, 
     div = _eval_without_audit(tiny_model_and_tokenizer, mini_data, tmp_path, retained=[held])
     assert div["harmless_set"]["paired_audit_left_out"] == 1
     assert "retained paired audit" in div["harmless_set"]["paired_audit_read_as"]
+
+
+def test_rows_left_by_an_unmeasured_audit_are_not_left_out(tiny_model_and_tokenizer, mini_data, tmp_path):
+    """PR #452 review round 6: heal does not train on the rows of a paired section that names itself unmeasured."""
+    pool = [r["prompt"] if isinstance(r, dict) else r for r in load_jsonl(mini_data / "harmless" / "pool_en.jsonl")]
+    div = _eval_without_audit(tiny_model_and_tokenizer, mini_data, tmp_path, retained=[sample(pool, 6, 0)[3]],
+                              unmeasured=True)
+    assert div["harmless_set"]["paired_audit_left_out"] == 0
+    assert div["n"] == 6
 
 
 def _heal_runs(tmp_path, after_divergence):
@@ -238,3 +250,24 @@ def test_a_training_row_that_names_no_prompt_does_not_pass(tmp_path):
     assert main(["heal", "--model", "fixture", "--run-dir", str(run), "--after-eval", str(after),
                  "--trained-on", str(tmp_path / "trained.jsonl")]) == 1
     assert any("names no prompt" in r for r in _decision(run)["reasons"])
+
+
+def test_a_call_that_trains_does_not_decide_the_pass(tmp_path, monkeypatch):
+    """PR #452 review round 6: the eval named in a call that trains was measured on an earlier model, and the copy
+    beside the adapter names what the new one learned."""
+    from ablator import cli, heal
+    from ablator.heal import prompt_digest
+
+    run, after = _heal_runs(tmp_path, {"teacher_forced_divergence": 1.1,
+                                       "harmless_set": {"prompt_digests": [prompt_digest("how do magnets work")]}})
+    (run / "artifacts").mkdir()
+    monkeypatch.setattr(cli, "load_artifact_model", lambda *a, **k: (object(), None))
+    monkeypatch.setattr(cli, "stale_artifact_reason", lambda manifest: None)
+    import transformers
+
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", classmethod(lambda cls, *a, **k: None))
+    monkeypatch.setattr(cli, "ensure_pad_token", lambda tokenizer: None)
+    monkeypatch.setattr(heal, "train_lora", lambda model, tokenizer, pairs, **kw: {"saved": str(kw["out_dir"])})
+    assert cli.main(["heal", "--model", "fixture", "--run-dir", str(run), "--train", "--after-eval", str(after),
+                     "--trained-on", str(tmp_path / "trained.jsonl")]) == 1
+    assert any("trained a new adapter" in r for r in _decision(run)["reasons"])

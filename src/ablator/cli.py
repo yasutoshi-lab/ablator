@@ -2657,6 +2657,18 @@ def cmd_diagnostics(args: argparse.Namespace) -> int:
     return 0
 
 
+def _paired_section_unmeasured(eval_dir: Path) -> bool:
+    """Whether the paired section on disk names itself unmeasured, the reading `heal` refuses to train on."""
+    path = eval_dir / "paired_metrics.json"
+    if not path.is_file():
+        return False
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError:
+        return False
+    return isinstance(record, dict) and record.get("status") == "unmeasured"
+
+
 def cmd_eval(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
@@ -3150,7 +3162,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
         audit_list = (list(audit_benign) + list(harmless_audit.prompts))[:args.paired_n]
         audit_read_as = (f"the prompts the paired audit this call writes holds (--paired-n {args.paired_n}), left "
                          "out because heal trains on the audit's pairs")
-    elif (eval_dir / "paired" / "pairs.jsonl").is_file():
+    elif (eval_dir / "paired" / "pairs.jsonl").is_file() and not _paired_section_unmeasured(eval_dir):
+        # A paired section that names itself unmeasured did not produce the rows in its place, and heal does not
+        # train on them (issue #153), so they are not left out either (PR #452 review round 6).
         audit_list = [json.loads(line).get("prompt") or "" for line in
                       (eval_dir / "paired" / "pairs.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
         audit_read_as = ("the prompts the retained paired audit (eval/paired/pairs.jsonl) holds, left out because "
@@ -4677,6 +4691,14 @@ def cmd_heal(args: argparse.Namespace) -> int:
         # is rewritten from the current audit, so it is not read as that evidence. With none, the pass is not decided
         # (issue #412, PR #452 review rounds 1 to 4).
         evidence = heal_mod.training_evidence(run_dir, Path(args.trained_on) if args.trained_on else None)
+        if trained is not None:
+            # The eval named here was written before this call trained, so it measured an earlier model, not the
+            # adapter this call just saved, and the copy beside that adapter names what the new one learned. Neither
+            # side describes the other, so the pass is not decided (PR #452 review round 6).
+            evidence = {"prompts": None,
+                        "reason": ("this call trained a new adapter, so the post-training eval named was measured on "
+                                   "an earlier model and the training set beside the adapter is the new one's; run "
+                                   "the eval on the new adapter and decide the pass in a separate call")}
         if evidence["prompts"] is None:
             overlap = {"checked": False, "blocks": True, "reason": evidence["reason"]}
         else:
