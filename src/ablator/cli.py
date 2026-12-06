@@ -5931,6 +5931,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the points the run puts as the arm's blend variable")
     p.add_argument("--transplant-safety-count-range", nargs="+", type=_target_count, default=None,
                    help="the points the run puts as the arm's expert-count variable")
+    p.add_argument("--edit-targets", choices=("out", "out+qkv"), default=None,
+                   help="which projections the edit reaches. `out` is the output side the recorded runs used; "
+                        "`out+qkv` adds the projections that read the residual. A run that names nothing is read "
+                        "on the output side, not as a target that matched nothing (issue #144)")
+    p.add_argument("--alpha-in", type=float, default=None,
+                   help="the strength the run names for the input side, kept apart from --alpha-attn and "
+                        "--alpha-mlp so the two sides can be read apart (issue #144)")
     p.add_argument("--kernel-position", type=float, default=None,
                    help="the centre of the per-layer strengths, as a fraction of the layer count. Left unset, "
                         "the run follows the layer the extraction selected, and the record names which side put "
