@@ -93,12 +93,15 @@ def test_a_pruned_trial_is_recorded_as_a_skip(tiny_model_and_tokenizer):
 
     search = StrengthSearch(model, tokenizer, kernel_weights=torch.ones(model.config.num_hidden_layers),
                             harmful_dev=harmful, harmless=harmless, benign=benign,
-                            kl_budget=0.001, overrefusal_gate=20, max_new_tokens=4, batch_size=3,
+                            kl_budget=1e-6, overrefusal_gate=20, max_new_tokens=4, batch_size=3,
                             prune_kl_factor=2.0)
     # The KL this fixture reads is far past the budget, so the trial is pruned and the generation is not run.
     result = search.run(direction, base, alpha_max=0.2, iterations=1)
     trial = result["trace"][0]
-    assert trial["pruned_from_generation"] and trial["refusal_rate"] is None
+    pruned = [t for t in result["trace"] if t.get("pruned_from_generation")]
+    assert pruned, "the fixture did not read a KL past the multiple the test named"
+    trial = pruned[0]
+    assert trial["refusal_rate"] is None
     assert "not read as a trial that refused nothing" in trial["pruned_from_generation"]["read_as"]
     assert trial["pruned_from_generation"]["kl_over_budget"] >= 2.0
     assert trial["judged_n"] == 0
@@ -144,7 +147,9 @@ def test_the_rescore_keeps_the_two_budgets_apart(tiny_model_and_tokenizer):
     row = block["rescored"][0]
     # The rate the short budget read is kept next to the one the full budget read, not overwritten by it.
     assert "refusal_rate_at_explore_budget" in row and "refusal_rate_rescored" in row
-    assert result["chosen"]["trial_id"] == row["trial_id"]
+    # The choice is made on the value the full budget read, so it is the rescored trial, not the one the short
+    # budget read (issue #142).
+    assert result["chosen"]["trial_id"] == row["trial"]["trial_id"] != row["trial_id"]
 
     # The anchor measure is recorded apart from the judged generation when the call named it.
     search2 = StrengthSearch(model, tokenizer, kernel_weights=torch.ones(model.config.num_hidden_layers),
