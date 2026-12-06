@@ -35,7 +35,7 @@ def test_the_record_names_the_side_that_put_the_trial_count_and_the_choice(tmp_p
     assert record["trials_run"] is None and "not a count of one" in record["trials_named_as"]
     assert record["trial_chosen"] is None and "not read as trial 0" in record["trial_named_by"]
 
-    ran = adapter_record("heretic", tmp_path, "test/fixture-model", 0, {"rank": 50},
+    ran = record_helper.adapter_record("heretic", tmp_path, "test/fixture-model", 0, {"rank": 50},
                          trials_run=3, trial_chosen=1, dtype="bfloat16", quantization=None)
     assert ran["trials_run"] == 3 and ran["trial_chosen"] == 1
     assert "the count the adapter ran" in ran["trials_named_as"]
@@ -156,7 +156,7 @@ def test_a_tool_that_wrote_nothing_is_not_read_as_a_run(monkeypatch, tmp_path):
     out.mkdir()
     (out / "model.safetensors").write_text("artifact", encoding="utf-8")
     ran = adapter_record.run_tool("heretic", tmp_path, tmp_path / "config.toml", out, 60, "cpu")
-    assert ran["ran"] and ran["trials_run"] is None and "not a trial of one" in ran["trials_named_by"]
+    assert ran["ran"] and ran["trials_run"] is None and "not a count of one" in ran["trials_named_by"]
 
 
 def test_the_comparison_refuses_an_adapter_that_did_not_run():
