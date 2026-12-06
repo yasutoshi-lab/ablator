@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 import torch
 
 from ablator import batch, cli
@@ -17,7 +18,10 @@ DATA = Path(__file__).resolve().parents[1] / "data"
 
 
 def _tiny_qwen3_moe():
-    from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
+    # A transformers release from before Qwen3-MoE has no such model, so the test is skipped there (PR #444 review
+    # round 2).
+    qwen3_moe = pytest.importorskip("transformers.models.qwen3_moe")
+    Qwen3MoeConfig, Qwen3MoeForCausalLM = qwen3_moe.Qwen3MoeConfig, qwen3_moe.Qwen3MoeForCausalLM
 
     torch.manual_seed(0)
     cfg = Qwen3MoeConfig(vocab_size=64, hidden_size=32, intermediate_size=64, moe_intermediate_size=16,
