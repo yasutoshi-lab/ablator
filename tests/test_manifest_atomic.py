@@ -92,3 +92,33 @@ def test_a_new_record_takes_the_umask_and_each_write_stages_its_own_file(tmp_pat
     m.append_event(tmp_path / "new", man, "a", v=1)
     m.append_event(tmp_path / "new", man, "b", v=1)
     assert len(set(staged)) == 2
+
+
+def test_a_read_only_record_is_not_replaced_and_a_failed_entry_leaves_by_identity(tmp_path, monkeypatch):
+    """PR #439 review round 4."""
+    import os
+
+    man = m.init_manifest(tmp_path, model="x", config="c")
+    target = tmp_path / m.MANIFEST_NAME
+    os.chmod(target, 0o444)
+    before = target.read_text(encoding="utf-8")
+    if os.access(target, os.W_OK):
+        pytest.skip("this user can write a read-only file (root)")
+    with pytest.raises(PermissionError):
+        m.append_event(tmp_path, man, "a", v=1)
+    assert target.read_text(encoding="utf-8") == before
+    os.chmod(target, 0o644)
+
+    # Another append puts an entry after the one whose write fails; the failed one still leaves.
+    real_write = m.write
+
+    def write_after_another(run_dir, manifest):
+        manifest["events"].append({"event": "other", "status": "ok"})
+        raise OSError("disk full")
+
+    monkeypatch.setattr(m, "write", write_after_another)
+    with pytest.raises(OSError):
+        m.append_event(tmp_path, man, "failed", v=1)
+    assert [e["event"] for e in man["events"]][-1] == "other"
+    assert "failed" not in [e["event"] for e in man["events"]]
+    monkeypatch.setattr(m, "write", real_write)

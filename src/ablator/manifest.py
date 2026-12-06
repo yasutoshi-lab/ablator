@@ -83,6 +83,10 @@ def write(run_dir: Path, manifest: dict[str, Any]) -> None:
     # same file and rename it while the other is still writing (PR #439 review round 3).
     staged = run_dir / f".{MANIFEST_NAME}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
     existing_mode = stat.S_IMODE(target.stat().st_mode) if target.exists() else None
+    if existing_mode is not None and not os.access(target, os.W_OK):
+        # A rename replaces a file whatever its own mode, so a record made read-only to keep it is refused here as
+        # opening it for writing refused it (PR #439 review round 4).
+        raise PermissionError(f"{target} is not writable, so the record is not replaced")
     try:
         # The staged file holds the whole record. Replacing a record, it is created readable by its owner alone and
         # given the record's mode only before the rename, so a record someone narrowed is not shown to other users
@@ -115,8 +119,12 @@ def append_event(run_dir: Path, manifest: dict[str, Any], event: str, *, status:
     try:
         write(run_dir, manifest)
     except BaseException:
-        if events and events[-1] is entry:
-            events.pop()
+        # Taken out by identity, wherever it sits: another append can have put an entry after it (PR #439 review
+        # round 4).
+        for index in range(len(events) - 1, -1, -1):
+            if events[index] is entry:
+                del events[index]
+                break
         raise
 
 
