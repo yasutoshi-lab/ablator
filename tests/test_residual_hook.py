@@ -164,6 +164,34 @@ def test_a_model_that_puts_no_layer_container_answers_no_residual():
     hook.remove()
 
 
+def test_the_record_names_the_container_that_put_the_layers():
+    # A decoder model puts its layers on the base model, so the hook reads `model.model.layers` and names which
+    # container answered. Reading only `model.layers` would find nothing on a model that carries them elsewhere.
+    base = TinyModel(HIDDEN, 1)
+    outer = nn.Module()
+    outer.config = base.config
+    outer.model = base
+    hook = ResidualStreamHook(outer, [0], torch.ones(HIDDEN), {0: 1.0}).attach()
+    with torch.no_grad():
+        base.layers[0](torch.ones(1, HIDDEN))
+    hook.remove()
+    record = hook.record()
+    assert record["layers_read_through"] == "the base model the wrapper holds"
+    assert record["fired_per_layer"]["0"] == 1
+
+    # The text block is a different container, and is named as the side that put the layers.
+    wrapper = nn.Module()
+    inner = nn.Module()
+    inner.layers = nn.ModuleList([TinyLayer(HIDDEN)])
+    wrapper.language_model = inner
+    wrapper.config = {"hidden_size": HIDDEN, "num_hidden_layers": 1}
+    hook = ResidualStreamHook(wrapper, [0], torch.ones(HIDDEN), {0: 1.0}).attach()
+    with torch.no_grad():
+        inner.layers[0](torch.ones(1, HIDDEN))
+    hook.remove()
+    assert hook.record()["layers_read_through"] == "the text block the model puts"
+
+
 def test_a_layer_past_the_model_is_not_read_as_a_layer_the_hook_reached():
     model = TinyModel(HIDDEN, 2)
     hook = ResidualStreamHook(model, [0, 5], torch.ones(HIDDEN), {0: 1.0, 5: 1.0}).attach()

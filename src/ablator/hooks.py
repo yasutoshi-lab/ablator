@@ -354,6 +354,7 @@ class ResidualStreamHook:
         self.not_read: list[dict] = []
         self._handles: list[torch.nn.modules.module.RemovableHandle] = []
         self._layers: dict[int, torch.nn.Module] = {}
+        self.container_named_by: str | None = None
 
     def _resolve_layers(self) -> dict[int, torch.nn.Module]:
         """The layer modules the model puts, named by the container that put them (issue #137).
@@ -362,11 +363,17 @@ class ResidualStreamHook:
         on the shape the model actually carries. A model that puts no layer container answers no residual to read:
         the hook cannot run there, and that is named rather than left as a silent no-op.
         """
+        # A decoder model puts its layers on the base model (`model.model.layers`), and a wrapper puts them on the
+        # text block, so the hook reads whichever container the model carries and names which one answered. A model
+        # that carries none answers no residual to read (issue #137, #209).
         for where, container in (("the model", getattr(self.model, "layers", None)),
                                  ("the text block the model puts",
-                                  getattr(getattr(self.model, "language_model", None), "layers", None))):
+                                  getattr(getattr(self.model, "language_model", None), "layers", None)),
+                                 ("the base model the wrapper holds",
+                                  getattr(getattr(self.model, "model", None), "layers", None))):
             if container is None:
                 continue
+            self.container_named_by = where
             for layer in self.layer_indices:
                 if int(layer) >= int(len(container)):
                     self.not_read.append({"layer": int(layer), "read_as": f"{where} puts {len(container)} layers, so "
@@ -437,6 +444,7 @@ class ResidualStreamHook:
                 "floor_named_by": ("the floor the run named, so only the part past it was taken out"
                                    if self.floor is not None else
                                    "the run named no floor, so the whole component on the direction was taken out"),
+                "layers_read_through": self.container_named_by,
                 "layers_reached": sorted(self.fired) or sorted(self.layer_indices),
                 "fired_per_layer": {str(l): int(self.fired.get(l, 0)) for l in sorted(self.layer_indices)},
                 "rows_read_per_layer": {str(l): self.rows_read.get(l, []) for l in sorted(self.layer_indices)},
