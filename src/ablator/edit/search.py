@@ -205,12 +205,18 @@ class StrengthSearch:
         # Which experts the edit reaches. The search has to trial the same set of tensors the final edit and the
         # record name, so the scope is read from the run's args, not picked per call (issue #132).
         moe_experts: str = "shared",
+        # Which projections the run reaches (issue #144). The input side is a separate strength so the record can
+        # say how much of the change came from reading the residual and how much from writing it back.
+        targets: str = "out",
+        alpha_in: float | None = None,
     ):
         self.model = model
         self.tokenizer = tokenizer
         self.kernel = kernel_weights
         self.moe_experts = moe_experts
-        self.modules = find_edit_modules(model, moe_experts)
+        self.targets = targets
+        self.alpha_in = alpha_in
+        self.modules = find_edit_modules(model, moe_experts, targets=targets)
         self.gammas = resolve_gammas(model, self.modules)
         self.harmful_dev = harmful_dev
         self.harmless = harmless
@@ -391,7 +397,8 @@ class StrengthSearch:
 
     # -- trial ---------------------------------------------------------------------
 
-    def _evaluate_trial(self, alpha_attn: float, alpha_mlp: float, from_grid: bool = False) -> dict:
+    def _evaluate_trial(self, alpha_attn: float, alpha_mlp: float, from_grid: bool = False,
+                        alpha_in: float | None = None) -> dict:
         self._restore()
         self._save()
         stats = apply_edit(
@@ -405,6 +412,11 @@ class StrengthSearch:
             # A per-layer acquisition reads each module against its own row, so the trial is measured on the same
             # rows the final edit will write (issue #140).
             rows_by_layer=self.rows_by_layer,
+            # The input side is reached only when the run named it, and its strength is named apart from the two
+            # output sides (issue #144).
+            input_modules=(self.modules.get("attn_in") or []),
+            input_alphas=({i: float(self.kernel[i] * (alpha_in or 0.0)) for i in range(self.num_layers)
+                           if i not in self.excluded_set} if self.targets == "out+qkv" else None),
         )
         kl = first_token_kl(self.base_model, self.model, self.tokenizer, self.harmless,
                             batch_size=self.batch_size)
@@ -486,6 +498,9 @@ class StrengthSearch:
             # The numbers these rows have in the stored basis, so a run given a slice of it is not read as
             # having acted on the first rows of the basis (issue #44).
             "energy_removed_by_component_rows": energy.get("rows_by_number"),
+            # The side each module group acted on, kept apart from the strength the run named for it (issue #144).
+            "energy_removed_by_side": stats.get("by_row"),
+            "side_read_by_the_edit": stats.get("side_read"),
             # The parts of the removal the breakdown cannot place on a row, so a partial list is not read as
             # a full attribution (issue #44).
             "energy_removed_by_component_unmeasurable_kinds": energy.get("by_component_unmeasurable_kinds"),
@@ -1068,6 +1083,18 @@ class StrengthSearch:
                                         lambda m: self._evaluate_trial(best_attn, m, from_grid=True))
             best = self._evaluate_trial(best_attn, best_mlp)
 
+        # Stage 3 is the input side (issue #144): the projections that read the residual are searched at their own
+        # strength, so the record can say how much of the change came from reading the residual and how much from
+        # writing it back. A run that read the output side only has no third stage, and no strength is named for a
+        # side it did not reach.
+        best_in = 0.0
+        if self.targets == "out+qkv":
+            best_in = self._stage_search(lambda a: self._evaluate_trial(best_attn, best_mlp, alpha_in=a),
+                                         alpha_max, iterations, stage=3)
+            best_in = self._grid_check(3, alpha_max, best_in,
+                                       lambda a: self._evaluate_trial(best_attn, best_mlp, from_grid=True, alpha_in=a))
+            best = self._evaluate_trial(best_attn, best_mlp, alpha_in=best_in)
+
         # Selection rule over recorded feasible trials: min refusal, then min KL, or the removal
         # energy itself when an energy budget was set (issue #10), or the measure the config named (#141).
         # The choice and the ordering behind it are kept apart: when the rule could not be applied — nothing
@@ -1081,6 +1108,11 @@ class StrengthSearch:
         return {
             "alpha_attn": chosen["alpha_attn"] if chosen else None,
             "alpha_mlp": chosen["alpha_mlp"] if chosen else None,
+            "alpha_in": chosen.get("alpha_in") if chosen else None,
+            "targets": self.targets,
+            "targets_named_by": ("the flag the run named" if self.targets != "out" else
+                                 "the run read the output side only, the way every recorded run did (issue #144)"),
+            "input_side_modules_named_by": self.modules.get("input_side_named_by"),
             "chosen": chosen,
             "edit_applied": edit_applied,
             "choice_read_on": choice_read_on,

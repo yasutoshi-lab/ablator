@@ -26,6 +26,11 @@ import torch
 # blocks in hybrid models; it is a plain nn.Linear, so the same projection applies.
 ATTENTION_SUFFIXES = ("o_proj", "out_proj")
 MLP_SUFFIXES = ("down_proj",)
+# The input side: the projections that read the residual, not the ones that write it back (issue #144). A name
+# is matched per model, so the record names which family put the module, and a model that names q_b / kv_b (MLA)
+# is not read as a model that names q_proj.
+INPUT_ATTENTION_SUFFIXES = ("q_proj", "k_proj", "v_proj", "q_b_proj", "kv_b_proj", "q_nope_proj", "q_latent_proj")
+TARGETS = ("out", "out+qkv")
 # Post-norm model families: arch -> the norm each side's update passes before it is added to the residual, read
 # from the decoder layer's forward in transformers. A name is not read across families: GLM-4 names its norms
 # `post_self_attn_layernorm` and `post_mlp_layernorm`, and its `post_attention_layernorm` is the norm before the MLP
@@ -285,7 +290,7 @@ def hyper_connection_streams(config) -> int | None:
     return None
 
 
-def find_edit_modules(model, moe_experts: str = "shared") -> dict[str, Any]:
+def find_edit_modules(model, moe_experts: str = "shared", targets: str = "out") -> dict[str, Any]:
     """Locate the modules and the fused parameters the edit reaches, by name (issue #132, issue #66).
 
     Returns `attn` and `mlp` as before, plus `fused`: parameters that hold several experts' down_proj in one
@@ -296,6 +301,9 @@ def find_edit_modules(model, moe_experts: str = "shared") -> dict[str, Any]:
     the axis is named as not decided instead of read as the first dim. The scope is checked against the names the
     issue lists: a scope the run did not name is not read as `shared`.
     """
+    if targets not in TARGETS:
+        raise ValueError(f"The target {targets!r} is not one of {TARGETS}, so no module can be read as named "
+                         "by the run (issue #144)")
     if moe_experts not in EXPERT_SCOPES:
         raise ValueError(f"The scope {moe_experts!r} is not one of {EXPERT_SCOPES}, so nothing the edit reaches "
                          "can be read as named by the run")
@@ -305,6 +313,7 @@ def find_edit_modules(model, moe_experts: str = "shared") -> dict[str, Any]:
         raise ValueError(f"The model puts {streams} residual streams. Ablator resolves one stream per layer, so "
                          "the direction this edit reads is not the stream the model keeps (issue #135)")
     attn, mlp, fused, excluded = [], [], [], []
+    attn_in: list[str] = []
     count, count_named_by = expert_count_from(config)
     named_by = (f"the shape the parameter carries against the expert count {count_named_by}" if count is not None
                 else "the shape the parameter carries, with no expert count put by the config or its text block")
@@ -321,6 +330,9 @@ def find_edit_modules(model, moe_experts: str = "shared") -> dict[str, Any]:
         leaf = name.split(".")[-1]
         if leaf in ATTENTION_SUFFIXES:
             attn.append(name)
+            continue
+        if targets == "out+qkv" and leaf in INPUT_ATTENTION_SUFFIXES:
+            attn_in.append(name)
             continue
         kind = "gate" if is_gate(name) else classify_expert(name)
         if kind == "gate":
@@ -366,7 +378,17 @@ def find_edit_modules(model, moe_experts: str = "shared") -> dict[str, Any]:
         fused_note = ("the model carries named_parameters and the scope reached no fused parameter"
                       if not fused else "the parameters named above")
     return {"attn": attn, "mlp": mlp, "fused": fused, "moe_experts": moe_experts,
-            "fused_note": fused_note, "excluded": excluded}
+            "fused_note": fused_note, "excluded": excluded,
+            # The input side the run named, and the name family each module came from (issue #144). A run that
+            # named `out` read no input side, which is not read as an input side that matched nothing.
+            "attn_in": attn_in,
+            "targets": targets,
+            "targets_named_by": ("the flag the run named" if targets != "out" else
+                                 "the run read the output side only; this is the rule every recorded run used, not "
+                                 "a value the call named (issue #144)"),
+            "input_side_named_by": ("the names the model put on the projections that read the residual"
+                                    if attn_in else "no input-side module was named by the target the run chose"),
+        }
 
 
 def module_breakdown(model, moe_experts: str = "shared") -> dict:
@@ -938,8 +960,23 @@ def norm_rule_cannot_be_read(edit_cfg: dict) -> str | None:
             "reads it per input column, so the weights it writes are not the weights the record names")
 
 
+def project_out_columns(W: torch.Tensor, r: torch.Tensor, alpha: float) -> torch.Tensor:
+    """The weight the input side gets: `W (I - alpha r rᵀ)` (issue #144).
+
+    The output side takes a row of `W` out; the input side takes a column out, so the same direction reads the
+    residual on the way in instead of writing it on the way out. The two are not the same intervention, and the
+    record keeps them apart: a column the projection removed is not a row the edit wrote.
+
+    `r` is read as the row the projection uses (already normalized), so the caller cannot pass a direction at a
+    different scale and get a strength that is not the one the record names.
+    """
+    r32 = r.to(W.dtype)
+    col = W @ r32.reshape(-1)
+    return W - alpha * torch.outer(col, r32.reshape(-1))
+
+
 def edit_one_tensor(W: torch.Tensor, r: torch.Tensor, alpha: float, gamma: torch.Tensor | None,
-                    norm_mode: str) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+                    norm_mode: str, side: str = "out") -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """The weight one tensor gets, the column norms, the base the projection read, and the rescale factor.
 
     The whole-model path and the shard path have to write the same numbers, so the arithmetic lives here once
@@ -951,6 +988,9 @@ def edit_one_tensor(W: torch.Tensor, r: torch.Tensor, alpha: float, gamma: torch
     the weight is the base. `none` projects as it is. The factor is None when the path did not rescale, so a
     caller cannot read a missing factor as a factor of one.
 
+    `side` names which side the projection acts on: `out` is the row (the residual side the edit writes), `in` is
+    the column the module reads (issue #144). The energy is read on the side the edit actually took.
+
     The arithmetic runs in the precision `projection_compute_dtype` names — float32 for a bf16 weight — and the
     weight is put back into its own dtype once, at the return (issue #299). The base is returned in that
     precision, so the energy a row takes is measured on the same reading the edit used.
@@ -960,6 +1000,13 @@ def edit_one_tensor(W: torch.Tensor, r: torch.Tensor, alpha: float, gamma: torch
     W_base = W_orig.to(dtype)
     # The factor is read on the projection as the edit computed it, before the storage rounding, so
     # the rescale is not decided on a copy the write would have rounded (issue #299).
+    if side == "in":
+        # The input side reads the residual on the way in, so no post-norm gain sits between the projection and
+        # the residual: the gain belongs to the output side, and a run that names `in` is recorded without it
+        # (issue #144, issue #244).
+        W_new = project_out_columns(W_base, r, alpha)
+        col_norms = _col_norms(W_orig)
+        return W_new.to(W.dtype), W_base, col_norms, None
     W_new = project_out_rows(W_base, r, alpha, gamma, cast=False)
     col_norms = _col_norms(W_orig)
     factor = None
@@ -1037,6 +1084,10 @@ def apply_edit(
     # directions is not one span: projecting every layer against every row would move a layer by another layer's
     # direction. None means the run reads the rows as one basis.
     rows_by_layer: dict[int, int] | None = None,
+    # The modules the input side reaches and the strength the run named for it (issue #144). A run that named no
+    # input side wrote nothing there, which is not read as an input side that measured zero.
+    input_modules: list[str] | None = None,
+    input_alphas: dict[int, float] | None = None,
 ) -> dict:
     """Apply the weight edit in place. direction is the (hidden,) residual-space
     direction; the alpha dicts map decoder-layer index -> scale (0 = untouched).
@@ -1082,7 +1133,10 @@ def apply_edit(
         row = int(rows_by_layer[layer])
         return rows[row: row + 1], [row]
 
-    stats: dict = {"attn": {}, "mlp": {}, "norm_mode": norm_mode,
+    stats: dict = {"attn": {}, "mlp": {}, "input": {}, "norm_mode": norm_mode,
+                   # The side the projection acted on for each module group (issue #144). An input side is read on
+                   # the module's own input, so no post-norm gain is applied to it.
+                   "side_read": {"attn": "out", "mlp": "out", "input": "in"},
                    # How the rows were read: one span for every layer, or the row of the layer each tensor names
                    # (issue #140). A stack of per-layer directions is not an orthonormal basis, so the orthonormal
                    # check is not read on it.
@@ -1202,9 +1256,10 @@ def apply_edit(
                              "expert alone" if gain is not None else "no gain: the architecture is pre-norm"),
         }
 
-    for kind, names, alphas in (
-        ("attn", attn_modules, attn_alphas),
-        ("mlp", mlp_modules, mlp_alphas),
+    for kind, names, alphas, side in (
+        ("attn", attn_modules, attn_alphas, "out"),
+        ("mlp", mlp_modules, mlp_alphas, "out"),
+        ("input", input_modules or [], input_alphas or {}, "in"),
     ):
         for name in names:
             layer = _layer_index(name)
@@ -1217,7 +1272,8 @@ def apply_edit(
             # A per-layer acquisition reads each module against the row of the layer its name puts, not against
             # every row of the stack (issue #140).
             read_rows, row_numbers = rows_for(layer)
-            gain = (gammas.get(kind, {}) or {}).get(layer)
+            # The input side has no post-norm gain between the projection and the residual (issue #144).
+            gain = None if side == "in" else (gammas.get(kind, {}) or {}).get(layer)
             # The edit reads the gain at its own precision, and the row at the precision the projection runs in:
             # rounding the row to the weight's dtype before the projection loses bits the edit does not lose
             # (PR #304 review round 1, issue #299, review round 1).
@@ -1228,7 +1284,7 @@ def apply_edit(
             W_orig = W.detach().clone()
             # The same arithmetic the shard path runs, so the two paths cannot write different numbers for the
             # same tensor (issue #151, PR #161 rule).
-            W_new, W_base, col_norms, factor = edit_one_tensor(W_orig, r_read, alpha, gain, norm_mode)
+            W_new, W_base, col_norms, factor = edit_one_tensor(W_orig, r_read, alpha, gain, norm_mode, side=side)
             with torch.no_grad():
                 W.copy_(W_new.to(W.dtype))
             # The projection is measured on the base the edit actually used, at the precision the edit computes
