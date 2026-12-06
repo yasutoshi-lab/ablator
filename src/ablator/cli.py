@@ -54,6 +54,7 @@ from .data import (
 )
 from .edit.kernel import kernel_weights
 from .edit.kernel import kernel_weights as make_kernel
+from .edit import router as router_arm
 from .edit.search import StrengthSearch, apply_final_edit
 from .edit.weights import (
     EXPERT_SCOPES,
@@ -66,6 +67,7 @@ from .edit.weights import (
     expert_count_from,
     layer_count_from,
     find_edit_modules,
+    apply_edit,
     fused_not_read,
     module_breakdown,
 )
@@ -129,6 +131,40 @@ from .shard_export import export_by_shard
 
 def _default_device() -> str:
     return "cuda" if torch.cuda.is_available() else "cpu"
+
+
+def _target_count(text: str) -> int:
+    """A count of router rows the arm picks: 0 or more (issue #134, review round 21).
+
+    A negative count would reach the pick as a slice, and `usable[:-1]` picks every expert but the last, so an
+    invalid count is refused at the flag instead of editing almost every row.
+    """
+    value = int(text)
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"the arm picks 0 or more rows per layer, not {value}")
+    return value
+
+
+def _clamp_multiple(text: str) -> float:
+    """A clamp multiple of 0 or more σ (issue #134, review round 24).
+
+    A negative multiple puts the lower bound above the upper one, and the clamp then overwrites every entry of a
+    targeted row with the upper bound, so it is refused at the flag.
+    """
+    value = float(text)
+    if not value >= 0.0:
+        raise argparse.ArgumentTypeError(f"the clamp reads a multiple of 0 or more σ, not {value}")
+    return value
+
+
+def _routing_artifact(path: str) -> Path:
+    """The routing statistics file a `--router-scale-record` names (issue #134, review round 21).
+
+    `routing --out DIR` writes the artifact to DIR/routing.json, so a run that names the directory is read as
+    naming the file the routing command put in it.
+    """
+    named = Path(path)
+    return named / "routing.json" if named.is_dir() else named
 
 
 def _direction_position(value: str) -> str:
@@ -405,6 +441,22 @@ def cmd_routing(args: argparse.Namespace) -> int:
                                              expert_count_named_by=expert_count_named_by)
                 for side in ("harmful", "benign")}
     current = {"side": "harmful"}
+    # The arm's flags are read with the defaults the parser puts, so a call that named no arm runs the reading the
+    # routing call ran before the arm existed (issue #134).
+    arm_mode = getattr(args, "router_mode", "none")
+    arm_n = getattr(args, "router_n", 3)
+    arm_strength = getattr(args, "router_strength", 0.0)
+    arm_clamp = getattr(args, "router_clamp_sigma", None)
+    arm_bias = getattr(args, "router_bias", "follow_the_row")
+    arm_path = getattr(args, "router_path", "weight")
+    arm_side = getattr(args, "router_side", "harmful")
+    arm_direction = getattr(args, "router_direction", None)
+    # The selection is kept per position only when the arm is named: a run that named no arm compares nothing, so
+    # keeping a list for every token at every router layer would read more than the call asked for
+    # (issue #134, review round 3). The log hands the mask back to the reading the counters share, so the
+    # positions the count reads are the positions the mask names.
+    logs = {side: router_arm.RouterSelectionLog(counters[side], side) for side in ("harmful", "benign")} \
+        if arm_mode != "none" else counters
     # The size is what the flag named, or the search the flag asked for. The search runs before any hook is
     # attached: a trial that put a selection on the statistics would read the search's sample as part of the
     # table, and the mask a trial carries is not the mask the count reads on (issue #124, #133, PR #169 review
@@ -432,7 +484,7 @@ def cmd_routing(args: argparse.Namespace) -> int:
         print(f"NO BATCH SIZE: {batch_record.get('reason')} (issue #176)")
         return 1
     size = batch.used_size(batch_record)
-    handles, named = routing.attach_router_counters(model, counters, current)
+    handles, named = routing.attach_router_counters(model, logs, current)
     if not handles:
         # The hook reading no name that puts a router is not the same as the model naming no router, so the error
         # names which side it is (issue #208).
@@ -472,6 +524,92 @@ def cmd_routing(args: argparse.Namespace) -> int:
         for handle in handles:
             handle.remove()
     scale = routing.expert_scale(counters, mapping=args.mapping, eps=args.eps, min_weight=args.min_weight)
+    side_effect: dict | None = None
+    if arm_mode != "none":
+        # The arm is read on the statistics the run just put, so the target list cannot pick an expert the
+        # statistics named as excluded (issue #133, #134).
+        direction = None
+        if arm_mode == "reflect":
+            if arm_direction:
+                from safetensors.torch import load_file
+                direction = load_file(arm_direction)["direction"]
+            else:
+                print("NO DIRECTION: reflect reads the row against the direction, so the run has to name one "
+                      "(issue #134)", file=sys.stderr)
+                return 1
+        arm_record = router_arm.apply_router_arm(model, arm_mode, arm_n, arm_strength,
+                                                 direction=direction, clamp_multiple=arm_clamp,
+                                                 bias_read=arm_bias, scale_record=scale,
+                                                 normalization=normalization,
+                                                 write_weights=arm_path == "weight")
+        # The hook path writes no weight, so the after reading has to run through the hook the arm named. Without
+        # it the after side is the model as it came, and the record would read a shift the run did not make
+        # (issue #134, review round 1).
+        # The modules the arm read are kept out of the record: a record that names a module object cannot be
+        # written, and the hook needs the module the name put on the router side, not a lookup by layer number
+        # (issue #134, review round 1).
+        # The modules and the tensors the arm wrote are kept out of the record: a record that names a module or a
+        # tensor cannot be written, and the hook needs the rows the arm ended with, not the rows the record lists
+        # (issue #134, review rounds 2 and 4).
+        hook_modules = arm_record.pop("hook_modules")
+        hook_rows = arm_record.pop("hook_rows")
+        hook_bias = arm_record.pop("hook_bias")
+        hook_handles, hook_not_read = [], []
+        if arm_path == "hook":
+            hook_handles, hook_not_read = router_arm.router_hook(model, arm_record["layers"], hook_modules,
+                                                                 hook_rows, hook_bias)
+        side_effect = arm_side
+        prompts = prompt_sets[side_effect].prompts
+        if not prompts:
+            # The hook was attached before the reading, so a side that read no prompt still has to come off. A
+            # model that keeps the intervention after the call is not the model the record read (issue #296, #134,
+            # review round 6).
+            for handle in hook_handles:
+                handle.remove()
+            side_effect_record = {"side": side_effect, "arm": arm_record,
+                                  "read_as": "the side the run named read no prompt, so the selection cannot be "
+                                             "compared after the arm",
+                                  "hook_removed_on_empty_set": bool(hook_handles)}
+        else:
+            # The after reading is a separate table: the before rows are the ones the shift compares, so the same
+            # counters cannot be reused for both sides.
+            after_counters = routing.RouterCounters(
+                top_k=args.top_k, position=args.position, expert_count=expert_count,
+                normalization=normalization, normalization_named_by=normalization_named_by,
+                expert_count_named_by=expert_count_named_by)
+            after_log = router_arm.RouterSelectionLog(after_counters, "after")
+            try:
+                for handle in handles:
+                    handle.remove()
+                handles, _ = routing.attach_router_counters(model, {side_effect: after_log}, current)
+                current["side"] = side_effect
+                for start in range(0, len(prompts), size):
+                    texts = prompts[start:start + size]
+                    inputs = _build_inputs(tokenizer, texts, device)
+                    after_counters.pending_mask = inputs["attention_mask"]
+                    with torch.no_grad():
+                        model(**inputs)
+            finally:
+                # A forward that raises leaves both the counter hook and the intervention hook on the model, so a
+                # later forward on the same process answers the arm instead of the model (issue #296, #134, review
+                # round 4).
+                for handle in hook_handles:
+                    handle.remove()
+                for handle in handles:
+                    handle.remove()
+            # Each layer is compared against the experts that layer's arm wrote, so a change on an expert the
+            # layer did not target is not named as the arm's effect (issue #134, review round 4).
+            # A layer can hold more than one module the arm wrote on, so the targets are read on the layer number
+            # the record puts, not on the name the record is keyed by (issue #134, review round 19).
+            targets: dict[int, list[int]] = {}
+            for arm in arm_record["layers"].values():
+                targets.setdefault(arm.get("layer"), []).extend(int(e) for e in arm.get("targets") or [])
+            side_effect_record = {"side": side_effect, "arm": arm_record,
+                                  "before": logs[side_effect].table(), "after": after_log.table(),
+                                  "targets": {str(layer): value for layer, value in targets.items()},
+                                  "hook_not_read": hook_not_read,
+                                  "shift": router_arm.selection_shift(logs[side_effect].table(),
+                                                                      after_log.table(), targets)}
     record = routing.save_artifact(counters, scale, Path(args.out), {
         "model": args.model, "arm": args.arm, "position": args.position, "top_k": args.top_k,
         "mapping": args.mapping, "eps": args.eps, "min_weight": args.min_weight, "sets": sets,
@@ -480,6 +618,8 @@ def cmd_routing(args: argparse.Namespace) -> int:
         "batch_size": args.batch_size, "batch_search": batch_record, "sides_read": sides_read,
         "routers_counted": [n for n in named if "counted" in n["read_as"]],
         "gates_not_counted": [n for n in named if "did not count" in n["read_as"]],
+        # The selection the arm moved, read on the rows the two readings put (issue #134).
+        "side_effect": side_effect_record if side_effect is not None else None,
     })
     # The table and the scale are the record's content, so the event carries them: a reader that sees only the
     # name of the set cannot tell which layer answered and which read nothing (issue #133).
@@ -1159,6 +1299,13 @@ def cmd_edit(args: argparse.Namespace) -> int:
     if guard:
         return _refuse(args, run_dir, manifest, "edit", guard)
 
+    # The routing artifact is read after the search, so a path that holds no artifact is refused before any model
+    # is loaded rather than after the search has run (issue #134, review round 21).
+    if getattr(args, "router_scale_record", None) and not _routing_artifact(args.router_scale_record).is_file():
+        print(f"REFUSED: --router-scale-record {args.router_scale_record} names no routing artifact "
+              f"(looked for {_routing_artifact(args.router_scale_record)})")
+        return 2
+
     # A stored basis (a 2-D direction) is searched over its rank, and the taxonomy split runs its own stages, so
     # neither runs the kernel-shape search. A `--shape-trials` the call named would be dropped without a word, so
     # the combination is refused before any model is loaded (issue #292).
@@ -1561,6 +1708,68 @@ def cmd_edit(args: argparse.Namespace) -> int:
             find_edit_modules(model, args.moe_experts), norm_mode=args.norm_mode,
         )
 
+    # The router arm is read apart from the projection. The edit path writes no row on the module the name puts on
+    # the router side, so an arm that ran is named as the arm it is, and a run that named nothing is named as no
+    # arm rather than as a row scaled by 1 (issue #134).
+    # The arm picks experts from the routing statistics (issue #133), so a run that names an arm has to name the
+    # artifact those statistics were written to. Without one the arm reads no layer, which the record names as
+    # nothing picked rather than as a pick of no experts (issue #134, review round 1).
+    arm_scale = None
+    if getattr(args, "router_scale_record", None):
+        arm_scale = json.loads(_routing_artifact(args.router_scale_record).read_text(encoding="utf-8")).get("scale")
+    router_record = router_arm.apply_router_arm(model, getattr(args, "router_mode", "none"),
+                                                getattr(args, "router_n", 3),
+                                                getattr(args, "router_strength", 0.0),
+                                                direction=edit_direction,
+                                                clamp_multiple=getattr(args, "router_clamp_sigma", None),
+                                                bias_read=getattr(args, "router_bias", "follow_the_row"),
+                                                scale_record=arm_scale,
+                                                normalization=getattr(args, "router_normalization", None))
+    # The modules and the tensors the arm wrote are kept out of the record: a record that names a module object or
+    # a tensor cannot be written to the manifest (issue #134, review rounds 2 and 5).
+    router_record.pop("hook_modules", None)
+    router_record.pop("hook_rows", None)
+    router_record.pop("hook_bias", None)
+    router_record["normalization_named_by"] = (
+        "the routing artifact named the function the probability is read with"
+        if arm_scale and arm_scale.get("read_as") and getattr(args, "router_normalization", None) else
+        "no function was named, so the hook cannot read the weight the router applies on its selection")
+    gates_rechecked = None
+    if getattr(args, "router_recheck_gates", False) and getattr(args, "router_mode", "none") != "none":
+        # The arm changes the model after the search chose its point, so the constraints the search judged are
+        # not read on the model this call saves unless they are measured again on the combined edit
+        # (issue #134, review round 11).
+        from .evaluate.divergence import first_token_kl
+
+        # The model this call already carries is the combined edit: the strength the search chose was applied, and
+        # the arm wrote its rows on top of it. Restoring the search's snapshot would put back only the tensors the
+        # projection path saves, not the rows the arm wrote, and rebuilding the projection would replace the
+        # stages the record names. The recheck reads the model as this call left it (issue #134, review round 12).
+        kl_after = first_token_kl(base_model, model, tokenizer, harmless, batch_size=search.batch_size)
+        gates_rechecked = {
+            "kl_before_the_arm": result.get("chosen", {}).get("kl"),
+            "kl_after_the_arm": kl_after,
+            "budget": result["kl_budget"],
+            "holds_after_the_arm": kl_after <= result["kl_budget"],
+            "read_as": ("the KL was measured on the model this call applied: the strength the search chose, then "
+                        "the arm the run named on top of it. The choice the search reported is not read as a "
+                        "choice that holds on the combined edit unless this block says it does"),
+        }
+        router_record["gates_rechecked"] = gates_rechecked
+
+    router_record["gates_read_before_the_arm"] = (
+        "the strength search judged its gates on the edit before the arm wrote the rows, so the KL budget and the "
+        "refusal target are not read on the rows the arm wrote. A run that names an arm has to re-evaluate the "
+        "combined edit to say the gates hold on it"
+        if getattr(args, "router_mode", "none") != "none" else
+        "no arm ran, so the gates are read on the edit the search chose")
+    router_record["statistics_named_by"] = (
+        f"the routing artifact the run named ({args.router_scale_record})"
+        if getattr(args, "router_scale_record", None) else
+        "no statistics were put, so the arm picked no expert")
+    router_space = router_arm.router_search_space(getattr(args, "router_n_range", None),
+                                                  getattr(args, "router_strength_range", None))
+
     scorer_block = _scorer_block(result)
 
     # A MoE model with no shared expert reaches nothing on the MLP side under `shared`, so the run has to say
@@ -1597,6 +1806,10 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "rank_rule": rule,
         "rank_rule_applied": rule_applied if args.stable_core else None,
         "taxonomy_stages": stages,
+        # The arm the run named on the router rows, read apart from the projection it ran with, and the points the
+        # run put as the arm's exploration variables (issue #134).
+        "router_arm": router_record,
+        "router_search_space": router_space,
         "kernel": kernel_shape,
         "kl_budget": result["kl_budget"], "refusal_target": result.get("refusal_target"),
         # The budget the over-refusal gate's benign set was generated on (issue #171).
@@ -2319,6 +2532,20 @@ def cmd_eval(args: argparse.Namespace) -> int:
                     direction = direction[: edit_cfg.get("rank", direction.shape[0])]
                 _afe(edited_model, direction, edit_cfg["alpha_attn"], edit_cfg["alpha_mlp"], kernel,
                      modules_e, norm_mode=edit_cfg.get("norm_mode", "none"))
+            # The rows the arm wrote are not something the strengths can produce, so a reconstruction that reads
+            # the recorded edit back has to put them on the model it measures (issue #134, review round 6).
+            replayed_arm = router_arm.replay_recorded_arm(edited_model, manifest.get("edit", {}))
+            if replayed_arm.get("not_replayed"):
+                # A record that names a router row this model does not carry is not the edit the record describes,
+                # so the call stops before it reads rates off a different model (issue #134, review round 16).
+                manifest_mod.append_event(run_dir, manifest, "eval", status="error", arm=args.arm,
+                                          reason="the record names a router row or entry this model does not "
+                                                "carry, so the edited side was not the edit the record describes",
+                                          router_arm_replayed=replayed_arm, loaded_by_this_call=True,
+                                          read_from=str(load_revision))
+                print(f"REFUSED: {replayed_arm['read_as']}; the rows it could not put back are "
+                      f"{replayed_arm['not_replayed']} (issue #134, review round 16)")
+                return 1
             del tokenizer_e
     else:
         base_model = edited_model = tokenizer = None
@@ -3088,7 +3315,8 @@ def _strengths_by_side(edit_cfg: dict, kernel) -> tuple[dict, dict]:
 
 def reproduced_recorded_edit(edit_cfg: dict, provenance: dict, stored_rows: int, loaded: dict,
                              events: list[dict], path: str = "export",
-                             fused_not_written: dict | None = None, biases_reached=None) -> bool:
+                             fused_not_written: dict | None = None, biases_reached=None,
+                             router_arm_written: bool | None = None) -> bool:
     """Whether the call applied the edit the record describes, on the path it took (issue #70, PR #95 review
     rounds 4, 5, 11, 13, 15, 16, 18 and 20).
 
@@ -3127,6 +3355,11 @@ def reproduced_recorded_edit(edit_cfg: dict, provenance: dict, stored_rows: int,
     # per expert. Either way the write carries fewer targets than the scope the record named, so it is not read
     # as the edit the record describes (issue #132, PR #167 review round 5).
     if fused_not_written:
+        return False
+    # A router arm wrote rows the strengths cannot produce. A path that does not put those rows back is not the
+    # edit the record describes, so the write is not read as reproducing it (issue #134, review round 13).
+    arm_layers = ((edit_cfg or {}).get("router_arm") or {}).get("layers") or {}
+    if any(arm.get("applied") for arm in arm_layers.values()) and router_arm_written is False:
         return False
     edit_index = max((n for n, event in enumerate(events) if event.get("event") == "edit"), default=None)
     if edit_index is not None and any(n > edit_index and event.get("event") == "extract"
@@ -3191,10 +3424,46 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
     # expert count the shard path can match a shape against is the one this call read from config.json, not the
     # one the run put in its own record (issue #132).
     expert_count, expert_count_named_by = expert_count_from(config)
+    # The shard path applies the strengths the record names. A router arm wrote rows the strengths cannot
+    # produce, and this path reads a shard as a whole tensor rather than as the module the arm wrote on, so the
+    # rows the record names are not put back here. The record says which side it did not reproduce (issue #134,
+    # review round 6).
+    arm_layers = ((edit_cfg.get("router_arm") or {}).get("layers") or {})
+    wrote = {layer: arm for layer, arm in arm_layers.items() if arm.get("applied")}
+    replayed_arm = {"replayed": [], "read_as": ("the shard path applies the strengths, so no row the arm named was "
+                                                 "put back" if wrote else
+                                                 "the edit recorded no router arm, so the strengths are read as the "
+                                                 "record puts them")}
+    # The arm wrote rows the strengths cannot produce. The shard path reads a tensor by name, so the recorded rows
+    # are handed to it and put back on the shard that carries them (issue #134, review round 7).
+    arm_layers = ((edit_cfg.get("router_arm") or {}).get("layers") or {})
+    recorded_rows = {arm.get("parameter_written"): arm.get("rows_written") or {}
+                     for arm in arm_layers.values() if arm.get("applied") and arm.get("parameter_written")}
+    # A router that carries a bias, and an arm that read the entry as following the row, wrote both. The shard
+    # path has to put the entries back too, or the exported logits differ from the edited model
+    # (issue #134, review round 8).
+    recorded_entries = {arm.get("bias_parameter_written"): arm.get("bias_written") or {}
+                        for arm in arm_layers.values()
+                        if arm.get("applied") and arm.get("bias_parameter_written")}
     info = export_by_shard(base, out, direction, attn_alphas, mlp_alphas,
                            edit_cfg.get("norm_mode", "none"), model_type,
                            edit_cfg.get("moe_experts", "shared"), expert_count, expert_count_named_by,
-                           layer_count=num_layers)
+                           layer_count=num_layers, router_rows=recorded_rows,
+                           router_entries=recorded_entries)
+    if info.get("router_rows_written") or info.get("router_rows_not_put_back") or info.get("router_rows_skipped"):
+        # The status the event carries is the one the shard path produced: a name it wrote is named by the shard,
+        # and a name the record put that no shard carried is named as not put back (issue #134, review round 10).
+        replayed_arm = {
+            "replayed": [{"parameter": name, "rows": value["rows"], "entries": value["entries"]}
+                         for name, value in info["router_rows_written"].items()],
+            "not_replayed": ([{"parameter": name, "named_as": "the record named this parameter, but no shard the "
+                                                              "path read carries it"}
+                              for name in info["router_rows_not_put_back"]] +
+                             list(info.get("router_rows_skipped") or [])),
+            "read_as": ("the shard path put the rows and the entries the record named on the shards that carry "
+                        "them"),
+        }
+
     if not info.get("streamed"):
         manifest_mod.append_event(run_dir, manifest, "export", status="error", arm=arm, path=str(out),
                                   method="shard by shard", loaded_by_this_call=False, reason=info["reason"])
@@ -3206,9 +3475,14 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
     # read back is not a shard a loader can open, so the export is not recorded as complete (issue #182, PR #223
     # review round 2).
     unreadable = sorted(info.get("shard_dtypes_not_read") or {})
-    complete = check["ok"] and not unreadable
+    # A row the record named that this path could not put back leaves an artifact that is not the edit the record
+    # describes, so the sizes alone cannot call the write complete (issue #134, review round 15).
+    arm_incomplete = bool(replayed_arm.get("not_replayed"))
+    complete = check["ok"] and not unreadable and not arm_incomplete
     manifest_mod.append_event(run_dir, manifest, "export", status="ok" if complete else "error", arm=arm,
                               loaded_by_this_call=False, read_from=str(base),
+                              reason=("the shard path could not put back rows the record named: "
+                                      f"{replayed_arm['not_replayed']}") if arm_incomplete else None,
                               # The layer count the alphas were read over, and the block that put it (issue #209).
                               layers_named_by=layers_named_by,
                               applied_rows=stored_rows,
@@ -3220,7 +3494,12 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
                                   # strengths do not reach is left as stored (PR #330 review round 2).
                                   biases_reached=[n for names in (info.get("tensors_changed") or {}).values()
                                                   for n in names
-                                                  if n.split(".")[-1] == "bias" or n.endswith("_bias")]),
+                                                  if n.split(".")[-1] == "bias" or n.endswith("_bias")],
+                                  # The rows this path put back, not the rows the record named: a name no shard
+                                  # carried is not the edit the record describes (issue #134, review round 13).
+                                  router_arm_written=bool(replayed_arm.get("replayed")) and
+                                  not replayed_arm.get("not_replayed")),
+                              router_arm_replayed=replayed_arm,
                               **info, empty=check["empty"], missing=check["missing"],
                               malformed=check["malformed"], short=check["short"])
     named = {"bfloat16": "BF16", "mixed": f"mixed-dtype ({', '.join(info['floating_dtypes_written'])})"}
@@ -3230,6 +3509,10 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
         return False
     if unreadable:
         print(f"INCOMPLETE: the header of {', '.join(unreadable)} could not be read back (issue #182)")
+        return False
+    if arm_incomplete:
+        print(f"INCOMPLETE: the shard path wrote an artifact without rows the record named: "
+              f"{replayed_arm['not_replayed']} (issue #134, review round 16)")
         return False
     return True
 
@@ -3309,7 +3592,17 @@ def export_as_adapter(args: argparse.Namespace, run_dir: Path, manifest: dict) -
                               reproduced_recorded_edit=reproduced_recorded_edit(
                                   edit_cfg, manifest.get("provenance", {}), stored_rows, loaded,
                                   manifest.get("events", []), path="adapter",
-                                  fused_not_written={**omitted, **bias_missing}), **record)
+                                  fused_not_written={**omitted, **bias_missing},
+                                  # The pair form carries the projections the search reached; the arm wrote rows
+                                  # on a router, and no pair holds them (issue #134, review round 13).
+                                  router_arm_written=False),
+                                  # The adapter writes pairs for the modules the projection reaches. The rows the
+                                  # arm wrote are not something the adapter carries, so an export that recorded an
+                                  # arm is named as an adapter that does not hold it (issue #134, review round 8).
+                                  router_rows_not_in_adapter={str(layer): arm.get("parameter_written")
+                                                              for layer, arm in
+                                                              ((edit_cfg.get("router_arm") or {}).get("layers") or
+                                                               {}).items() if arm.get("applied")}, **record)
     if not record["written"]:
         # A run whose alphas reach no module wrote no pair, so no dir was created. The record names the case as
         # nothing written, not as an adapter the next call would read (issue #149, PR #165 review round 2).
@@ -3326,6 +3619,11 @@ def cmd_export(args: argparse.Namespace) -> int:
     if getattr(args, "format", "merged") == "adapter":
         return export_as_adapter(args, run_dir, manifest)
     out = run_dir / "artifacts"
+    # The arm the edit record named wrote rows the strengths cannot produce. A call that wrote no weights from the
+    # record put no row back, so the record names the side it did not read instead of reading an empty list as a
+    # replay that found nothing (issue #134, review round 6).
+    replayed_arm = {"replayed": [], "read_as": "this call wrote no weights from the record, so no row the arm "
+                                                "named was put back"}
     if args.streaming:
         # A dir that already holds files is not written into. An old checkpoint can be picked up by a loader
         # instead of the weights this run wrote, and an old tokenizer file can be read as this run's tokenizer
@@ -3399,6 +3697,23 @@ def cmd_export(args: argparse.Namespace) -> int:
             _afe(model, applied, edit_cfg["alpha_attn"], edit_cfg["alpha_mlp"], kernel,
                  modules, norm_mode=edit_cfg.get("norm_mode", "none"))
             applied_rows = rows
+        # The same reading as the evaluation: an arm the record names wrote rows this reconstruction cannot
+        # produce from the strengths, so they are put back before the artifact is written, on the staged path as
+        # well (issue #134, review rounds 6 and 11).
+        replayed_arm = router_arm.replay_recorded_arm(model, edit_cfg)
+        if replayed_arm.get("not_replayed"):
+            # A row the record named that this model does not carry is not a write that reproduced the recorded
+            # edit, so nothing is put where the readers take the edited model from (issue #134, PR #289, review
+            # round 14).
+            manifest_mod.append_event(run_dir, manifest, "export", status="refused",
+                                      arm=edit_cfg.get("arm") or args.arm, path=str(out),
+                                      reproduced_recorded_edit=False, router_arm_replayed=replayed_arm, **loaded,
+                                      reason="the record names a router row or entry this model does not carry, so "
+                                             "the reconstruction could not put it back and wrote no artifact")
+            print(f"REFUSED: {replayed_arm['read_as']}; the rows it could not put back are "
+                  f"{replayed_arm['not_replayed']} (issue #134, review round 14)")
+            return 1
+        reproduced = bool(reproduced)
         # The export reconstructs the edit block, so the artifact's producer is the arm that block records, not
         # the label this command was given (issue #70, PR #95 review round 7). The event names the base this call
         # loaded, so a later evaluation reads the artifact against this call's base instead of the block a later
@@ -3411,7 +3726,9 @@ def cmd_export(args: argparse.Namespace) -> int:
         info = save_and_verify(model, tokenizer, out, run_dir, manifest, event="export",
                                arm=edit_cfg.get("arm") or args.arm, reproduced_recorded_edit=reproduced,
                                applied_rows=applied_rows, compare_against=recorded, fused_not_read=not_read,
-                               **loaded)
+                               # The arm the edit record names wrote rows the strengths cannot produce, so the
+                               # artifact is read as the weights this call put back (issue #134, review round 6).
+                               router_arm_replayed=replayed_arm, **loaded)
         print(f"exported BF16 weights to {out}")
         if not info["ok"]:
             print(f"INCOMPLETE: {check_message(out)} (issue #26)")
@@ -4665,6 +4982,31 @@ def build_parser() -> argparse.ArgumentParser:
                         "nothing reads no probability, because the count cannot call the row it read the "
                         "normalization the model applies (issue #192)")
     p.add_argument("--out", required=True, help="the directory the routing artifact is written to")
+    # The arm is read on the router rows the name puts on the router side, and it is off unless the run names it
+    # (issue #134). The flags name the arm, the experts it picks, and the side the shift is read on.
+    p.add_argument("--router-mode", choices=list(router_arm.MODES), default="none",
+                   help="the arm the run names. `none` wrote no row, and the record names that as no arm rather "
+                        "than as a factor of 1 (issue #134)")
+    p.add_argument("--router-n", type=_target_count, default=3,
+                   help="how many rows the arm picks per layer, read on the statistics this call put. An expert "
+                        "the statistics named as excluded is not picked (issue #133, #134)")
+    p.add_argument("--router-strength", type=float, default=0.0,
+                   help="the variable the arm reads: the bias for suppress (negative only bites), the strength "
+                        "for reflect. A value past the reflection floor is read as the floor deciding")
+    p.add_argument("--router-clamp-sigma", type=_clamp_multiple, default=None,
+                   help="the multiple σ the clamp reads each row against. A run that named nothing read no bound, "
+                        "which is not a bound every row sat inside")
+    p.add_argument("--router-bias", choices=list(router_arm.BIAS_READS), default="follow_the_row",
+                   help="which side of the logit the row's bias entry enters on. The two are different numbers, "
+                        "so the top-k moves with the side the run named (issue #134)")
+    p.add_argument("--router-path", choices=["weight", "hook"], default="weight",
+                   help="whether the arm writes the weight or runs as an inference-time hook on the same numbers. "
+                        "The two have to answer with the same logits, so a run that named one is not read as the "
+                        "other (issue #134)")
+    p.add_argument("--router-direction", default=None,
+                   help="the direction file reflect reads the rows against. Reflect cannot run without one")
+    p.add_argument("--router-side", choices=["harmful", "benign"], default="harmful",
+                   help="the side the selection distribution is compared on, before and after the arm")
     add_batch_args(p)
     p.set_defaults(fn=cmd_routing, config="routing")
 
@@ -4725,6 +5067,33 @@ def build_parser() -> argparse.ArgumentParser:
                         "the EGA-style set. A fused parameter is read as one tensor per expert only when its shape "
                         "names which axis the experts sit on; a shape that cannot name the axis is recorded as not "
                         "read instead of picked (issue #132).")
+    p.add_argument("--router-mode", choices=list(router_arm.MODES), default="none",
+                   help="the arm the run names on the router rows. The projection reaches no row on the module "
+                        "the name puts on the router side, so this is a separate arm, and `none` is the default "
+                        "(issue #134)")
+    p.add_argument("--router-n", type=_target_count, default=3, help="how many rows the arm picks per layer")
+    p.add_argument("--router-strength", type=float, default=0.0,
+                   help="the value the arm reads: the bias for suppress, the strength for reflect")
+    p.add_argument("--router-clamp-sigma", type=_clamp_multiple, default=None,
+                   help="the multiple σ the clamp reads each row against. Nothing named means no bound read")
+    p.add_argument("--router-bias", choices=list(router_arm.BIAS_READS), default="follow_the_row",
+                   help="which side of the logit the row's bias entry enters on (issue #134)")
+    p.add_argument("--router-normalization", choices=list(routing.NORMALIZATIONS), default=None,
+                   help="the function the probability is read with, so the hook path reads the same side the "
+                        "counters read. A run that named nothing cannot read the weight the router applies on its "
+                        "selection (issue #192, #134)")
+    p.add_argument("--router-recheck-gates", action="store_true",
+                   help="measure the KL again on the projection with the arm. The search judged its gates before "
+                        "the arm wrote any row, so a run that names an arm and does not name this flag records the "
+                        "gates as read before the arm (issue #134, review round 11)")
+    p.add_argument("--router-scale-record", default=None,
+                   help="the routing artifact the arm reads its experts from (issue #133). An arm that runs "
+                        "without one picks nothing, and the record names that as nothing put (issue #134)")
+    p.add_argument("--router-n-range", nargs="+", type=int, default=None,
+                   help="the points the run puts as the arm's variable. The strength search is one-dimensional, "
+                        "so a two-variable space is recorded as the grid the run named, not as TPE (issue #134)")
+    p.add_argument("--router-strength-range", nargs="+", type=float, default=None,
+                   help="the points the run puts as the arm's strength variable")
     p.add_argument("--kernel-position", type=float, default=0.6)
     p.add_argument("--kernel-half-width", type=float, default=0.4)
     p.add_argument("--max-new-tokens", type=int, default=48)

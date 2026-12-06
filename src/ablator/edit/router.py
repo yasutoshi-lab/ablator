@@ -1,0 +1,770 @@
+"""Router-weight editing (issue #134): the two modes the tools put on the router, read as an arm.
+
+The edit path leaves the router alone: `is_gate` names the chooser as a module no weight is written on. Issue
+#134 asks for the router as an editable target, with both modes default off.
+
+The two modes are the two the tools put:
+
+- `suppress` scales the rows of the top `n` safety experts by `max(0, 1 + router_bias / 10)`, the reading
+  abliterix's `_apply_moe_steering` puts. `router_bias` is the run's exploration variable on [-10, 0], so a run
+  that named 0 scales nothing: the factor is 1 and the record names the row as unchanged, not as a row the arm
+  scaled.
+- `reflect` runs the projection on the refusal direction with `factor = max(1 - strength, -0.5)`, the reading
+  OBLITERATUS puts. A factor under 0 is not a weaker removal: it puts the component back on the other side of the
+  plane, so the record names which side decided the sign. A strength past the floor is read as the floor deciding.
+
+The experts the arm picks are read from the routing statistics (issue #133), so an expert the statistics named as
+excluded cannot be picked. The arm's list can be shorter than `n`, and the record names the side that shortened
+it. A clamp is the stabilization OBLITERATUS puts after the projection: it is read only when the run names it, and
+the record names the rows that hit the bound and the bound each one hit.
+
+The bias is named apart from the row. A row's bias entry can follow the row's operation or stay untouched, and the
+two are different numbers: under `suppress` the logit is `factor * (row . x) + bias` when the bias stays, and
+`factor * (row . x + bias)` when it follows. The top-k selection is read on the logit, so the choice moves with the
+side the run named.
+
+The hook path reproduces the same numbers for the same per-expert factors (issue #134). A weight edit and a hook
+that read different sides of the bias are not the same arm, so the parity test is on the logit the router put.
+
+The side effect is the selection distribution the arm moves. It is read on the rows the routers answered with
+before and after, and a side that read no row is named as nothing read, not as a distribution of zeros.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import torch
+
+from .weights import normalize_direction
+
+MODES = ("none", "suppress", "reflect")
+BIAS_READS = ("follow_the_row", "untouched")
+# abliterix's reading: the factor is read on the bias the run named, on the scale the tool divides by.
+ROUTER_BIAS_SCALE = 10.0
+# OBLITERATUS's floor for the reflection factor. Below it the factor is read as the floor, not as the strength.
+REFLECT_FLOOR = -0.5
+
+
+def suppress_factor(router_bias: float) -> float:
+    """The scale abliterix puts on a targeted row (issue #134).
+
+    `max(0, 1 + router_bias / 10)`, so it only bites when the bias is negative. A run that named 0 puts a factor
+    of 1: the row is read as unchanged, which is not the same as a row the arm scaled.
+    """
+    return max(0.0, 1.0 + float(router_bias) / ROUTER_BIAS_SCALE)
+
+
+def reflect_factor(strength: float) -> tuple[float, str]:
+    """The factor OBLITERATUS puts on a targeted row, and the side that decided it (issue #134).
+
+    `max(1 - strength, -0.5)`. A strength under 1 is a removal; a strength past the floor gives a negative factor,
+    which puts the component back on the other side of the plane, and the floor is what decided the number there.
+    """
+    raw = 1.0 - float(strength)
+    if raw < REFLECT_FLOOR:
+        return REFLECT_FLOOR, f"the floor {REFLECT_FLOOR}; the strength {strength} the run named is past it"
+    return raw, f"the strength {strength} the run named"
+
+
+def target_experts(scale_record: dict, layer: int, n: int) -> dict:
+    """The experts the arm targets on one layer, read on the statistics the run put (issue #133, #134).
+
+    The order is the statistics' own reading: the largest values first. An expert the statistics named as excluded
+    cannot be picked, so the arm's list can be shorter than `n` and the record names the side that shortened it.
+    A layer the statistics read nothing on cannot be picked at all, which is not a pick of no experts.
+    """
+    # The artifact is read back from JSON, where a layer key is text. The record accepts the key as it was put
+    # in memory and as the file serialized it, so an arm that named a layer is not read as a layer that answered
+    # nothing (issue #133, #134, review round 2).
+    # A negative count reaches the slice below as "all but the last", which edits almost every row; it is refused
+    # here as well as at the flag (issue #134, review round 21).
+    if n < 0:
+        raise ValueError(f"the arm picks 0 or more rows per layer, not {n}")
+    layer_read = (scale_record.get("per_layer") or {}).get(layer) or (scale_record.get("per_layer") or {}).get(str(layer))
+    if layer_read is None:
+        return {"layer": layer, "experts": [],
+                "read_as": f"the statistics read no layer {layer!r}, so the arm picked nothing there"}
+    excluded = [int(e["expert"]) for e in layer_read.get("excluded") or []]
+    values = layer_read.get("scale") or []
+    usable = [(float(v), int(e)) for e, v in enumerate(values) if v is not None and int(e) not in excluded]
+    usable.sort(key=lambda pair: (-pair[0], pair[1]))
+    picked = [e for _, e in usable[:n]]
+    return {"layer": layer, "experts": picked,
+            "read_on": (f"the top {n} values the statistics put on layer {layer!r} under {scale_record.get('mapping')!r}"
+                        + (f", with excluded experts {excluded} left out" if excluded else "")),
+            "shorter_than_n": (len(picked) < n and
+                                f"the statistics put no value for the rest, so the arm read {len(picked)} of {n}")
+            or None,
+            "values": {e: round(val, 6) for val, e in usable[:n]}}
+
+
+def clamp_rows(rows: torch.Tensor, multiple: float, targeted: list[int] | None = None) -> dict:
+    """The stabilization the run named: each row read against its own mean ± multiple σ (issue #134).
+
+    The bound is read per row, not over the whole tensor, because the tool clamps each expert's row on its own
+    spread. Only the rows the arm wrote are read against it: a row the arm did not pick is named as left alone,
+    because clamping it would report a change the arm did not make. A row inside the bound is not read as a row
+    the clamp touched, so the record names the rows that hit it and the bound each one hit. A row that carries no
+    spread answers no bound, which is not a bound of zero.
+
+    A row shorter than multiple² + 1 entries cannot run past its own bound: an extreme entry sits at most
+    sqrt(n - 1) σ from the mean, so on a row of 10 entries a 3σ bound is reached only exactly. The record names a
+    row that touched the bound by nothing more than that as untouched.
+    """
+    bound = float(multiple)
+    # A negative multiple puts the lower bound above the upper one, and torch's clamp then sets every entry of the
+    # row to the upper bound: the row is overwritten, not stabilized (issue #134, review round 24).
+    if not bound >= 0.0:
+        raise ValueError(f"the clamp reads a multiple of 0 or more σ, not {multiple}")
+    hit_rows, no_bound, left_alone = [], [], []
+    for j in range(int(rows.shape[0])):
+        if targeted is not None and j not in targeted:
+            left_alone.append(j)
+            continue
+        row = rows[j].detach().to(torch.float64)
+        mean = float(row.mean())
+        spread = float(row.std(unbiased=False))
+        if spread == 0.0:
+            no_bound.append({"row": j, "named_as": "the row carries no spread, so the bound cannot be read on it"})
+            continue
+        low, high = mean - bound * spread, mean + bound * spread
+        hits = [k for k, value in enumerate(row.tolist()) if value < low or value > high]
+        if hits:
+            hit_rows.append({"row": j, "hits": hits, "mean": round(mean, 6), "sigma": round(spread, 6),
+                             "bound": [round(low, 6), round(high, 6)]})
+        rows[j] = rows[j].clamp(min=low, max=high)
+    return {"multiple": bound, "rows_hit": hit_rows, "rows_read": len(hit_rows) + len(no_bound),
+            "rows_left_alone": left_alone, "no_bound_read": no_bound,
+            "read_as": ("each row the arm wrote is read against its own mean ± the multiple σ the run named; a "
+                        "row inside the bound is not named as touched, and a row the arm did not pick is named as "
+                        "left alone")}
+
+
+def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int, strength: float,
+               direction: torch.Tensor | None = None, layer: int = 0, clamp_multiple: float | None = None,
+               bias_read: str = "follow_the_row", scale_record: dict | None = None,
+               normalization: str | None = None) -> dict:
+    """Apply the router arm to one layer's rows and record what the arm wrote (issue #134).
+
+    `mode` is the arm the run named; `none` writes nothing and names the arm as not applied, which is not a row
+    read as scaled by 1 or as projected with a strength of 0. The numbers the arm wrote are kept on the record so
+    the hook path can read the same ones without touching the model.
+    """
+    if mode not in MODES:
+        raise ValueError(f"The mode {mode!r} is not one of {MODES}, so the arm cannot name what it applied")
+    if mode == "none":
+        return {"mode": "none", "layer": layer, "applied": False,
+                "read_as": "the run named no router arm, so no row was written. This is not a row read as scaled "
+                           "by 1 or as projected with a strength of 0"}
+    if bias_read not in BIAS_READS:
+        raise ValueError(f"The bias read {bias_read!r} is not one of {BIAS_READS}, so the record cannot say which "
+                         "side of the logit the run wrote")
+
+    pick = target_experts(scale_record or {}, layer, n)
+    picked = pick["experts"]
+    out = rows.clone()
+    wrote_bias = bias.clone() if bias is not None else None
+    entry: dict[str, Any] = {"mode": mode, "layer": layer, "applied": True, "targets": list(picked),
+                             "picked_by": pick, "bias_read": bias_read}
+
+    if mode == "suppress":
+        factor = suppress_factor(strength)
+        decided_by = (f"the factor is 1, so the arm wrote nothing on the rows it picked; the bias {strength} the "
+                      "run named is the side that put 1" if factor == 1.0 else
+                      f"the bias {strength} the run named, through the {mode} reading")
+        for j in picked:
+            if j >= int(out.shape[0]):
+                entry.setdefault("out_of_range", []).append(j)
+                continue
+            out[j] = out[j].detach() * factor
+            if wrote_bias is not None and bias_read == "follow_the_row":
+                wrote_bias[j] = wrote_bias[j] * factor
+    else:
+        if direction is None:
+            raise ValueError("reflect reads the row against the direction, so the run has to put one (issue #134)")
+        r = normalize_direction(direction.to(torch.float32)).to(out.device)
+        # A rank-based edit puts its basis as rows, so the component the factor reads is the part inside the span
+        # the basis puts, not one row. Reading `float(r @ row)` on a two-dimensional basis would fail (issue #134,
+        # review round 2).
+        # Rows that are not orthogonal to each other cannot be read as a span: a component they share would be
+        # counted once for each row. The basis is orthogonalized before the factor is applied, and the record says
+        # which side decided the shape it read (issue #134, review round 10).
+        raw = r if r.dim() == 2 else r.unsqueeze(0)
+        # The basis is read as a list of rows, so a run that put rows inside a span the earlier rows already
+        # spanned answers no direction. Checking a tensor's truth would test the whole tensor (issue #134, review
+        # round 14).
+        basis_rows, basis_named_by = _orthogonalized(raw)
+        if not basis_rows:
+            # A direction that answers no direction writes nothing, so the arm is named as not applied rather than
+            # as a row read with a factor the run named. The hook still reads the rows as the model put them
+            # (issue #134, review round 15).
+            entry["applied"] = False
+            entry["direction_read_as"] = (f"the basis rows the run put answered no direction ({basis_named_by}), "
+                                          "so the factor wrote nothing on the rows it picked")
+            entry["factor"] = reflect_factor(strength)[0]
+            entry["rows_written"] = {}
+            entry["rows_left_alone"] = int(out.shape[0])
+            entry["hook_rows"] = out
+            entry["hook_bias"] = wrote_bias
+            return entry
+        basis = torch.stack(basis_rows)
+        entry["direction_read_as"] = ((f"the basis rows the run put, orthogonalized on the span they span "
+                                       f"({basis_named_by})") if raw.shape[0] > 1 else "the one row the run put")
+        factor, decided_by = reflect_factor(strength)
+        for j in picked:
+            if j >= int(out.shape[0]):
+                entry.setdefault("out_of_range", []).append(j)
+                continue
+            row = out[j].detach().to(torch.float32)
+            inside = sum(float(b @ row) * b for b in basis)
+            # The factor is the multiplier the run named for the component inside the span, so the row keeps its
+            # part outside it and takes the factor on the part inside. A negative factor is the sign the
+            # reflection puts on that part, not a weaker removal.
+            out[j] = row - inside + factor * inside
+
+    entry["factor"] = factor
+    # The rows are stored in the dtype the module carries. The hook reads the numbers as lists, so it has to put
+    # them back in the dtype the router answers with; a hook that returns float32 logits from a bf16 model is a
+    # different reading from the weight path (issue #134, review round 3).
+    entry["storage_dtype"] = str(rows.dtype).split(".")[-1]
+    entry["normalization"] = normalization
+    entry["factor_decided_by"] = decided_by
+    entry["bias_read_as"] = ("the row's bias entry takes the same operation as the row, so the logit is read on the "
+                             "scaled side of both"
+                             if bias_read == "follow_the_row" and mode == "suppress" else
+                             ("the row's bias entry is one number, so the direction cannot be read against it: the "
+                              "arm writes the entry as the same operation on the scalar, which for a direction "
+                              "reading is nothing. The logit is read on the row the arm wrote plus the entry the "
+                              "arm did not change"
+                              if bias_read == "follow_the_row" else
+                              "the bias entry is read as untouched, so the logit is read on the row the arm wrote "
+                              "plus the bias the arm did not write"))
+    entry["clamp"] = (clamp_rows(out, clamp_multiple, picked) if clamp_multiple is not None else
+                      {"named_as": "the run named no clamp, so no row was read against a bound"})
+    # The numbers the record keeps are the ones the arm ended with, after the clamp the run named, so the hook
+    # path reads the same rows the weight path wrote (issue #134, review round 1).
+    entry["hook_rows"] = out
+    entry["hook_bias"] = wrote_bias
+    # The record names the rows the arm wrote, not every row of the router: a 128-row matrix read as Python
+    # floats per entry puts millions of numbers in the manifest, and the rows the arm left alone are named as a
+    # count instead of as rows the test cannot tell apart (issue #134, review round 4).
+    valid = [int(j) for j in picked if int(j) < int(out.shape[0])]
+    # The rows go to the host in one transfer: a float() per entry synchronizes a CUDA model once per number, which
+    # is hundreds of thousands of separate reads across the layers (issue #134, review round 20).
+    host_rows = out.detach()[valid].to("cpu").tolist() if valid else []
+    entry["rows_written"] = {j: row for j, row in zip(valid, host_rows)}
+    # An artifact that names more experts than this router carries cannot be put back as rows: the arm skipped
+    # those targets, and the record names the side it left out (issue #134, review round 6).
+    entry["targets_recorded"] = valid
+    entry["targets_out_of_range"] = [int(j) for j in picked if int(j) >= int(out.shape[0])]
+    entry["bias_written"] = ({j: v for j, v in enumerate(wrote_bias.detach().to("cpu").tolist()) if j in {int(e) for e in picked}}
+                             if wrote_bias is not None else None)
+    entry["rows_left_alone"] = int(out.shape[0]) - len(valid)
+    entry["read_as"] = ("the arm wrote the rows it picked on the mode the run named; the selection is read on the "
+                        "logit the router puts, so the side the bias read names decides which way the top-k moves")
+    return entry
+
+
+def router_hook(model, arms: dict[int, dict], modules: dict[int, Any] | None = None,
+                rows_by_layer: dict[int, torch.Tensor] | None = None,
+                bias_by_layer: dict[int, torch.Tensor | None] | None = None):
+    """The inference-time reading of the same arm: the logit the router puts is computed from the rows the arm
+    wrote, with no weight touched (issue #134).
+
+    The hook is attached on the module the arm read, which is the module the name puts on the router side. Reading
+    the layer by name here would look for a container the model does not have (`model.language_model.layers` is not
+    `model.layers`), so the arm hands the module it read to the hook. A layer the arm put no row on is named as not
+    read rather than hooked with the model's own weights, because that hook would answer a different intervention.
+
+    The hook reads the logit as the rows the arm wrote plus the entry the arm named. A router that scales its
+    output per expert after the logit is not read by the hook, so the selection the hook answers is the top-k on
+    the logit, not the weight the model applies on its selection (issue #133, #192, #134).
+    """
+    handles, not_read = [], []
+    for key, arm in arms.items():
+        # The hook reads the rows the arm wrote. When the caller has the tensor the arm held it uses that; a hook
+        # that reads the record rebuilds the rows it named, which are the rows the arm wrote, so the rows the arm
+        # left alone are read as the module put them (issue #134, review round 4).
+        # The record and the hook state are keyed by the module the arm wrote on, because a layer can hold more
+        # than one module the name puts on the router side (issue #134, review round 18).
+        rows = (rows_by_layer or {}).get(key)
+        if rows is None:
+            rows = arm.get("hook_rows")
+        if rows is None:
+            continue
+        bias = (bias_by_layer or {}).get(key)
+        if bias is None:
+            bias = arm.get("hook_bias")
+
+        def hook(_module, _inputs, output, rows=rows, bias=bias, storage_dtype=arm.get("storage_dtype"),
+                 normalization=arm.get("normalization"), key=key, layer=arm.get("layer")):
+            # The module and the layer are bound when the hook is made: the closure has no `layer` of its own, so a
+            # tuple answer raised NameError instead of being left as the module put it (issue #134, review round
+            # 23).
+            x = _inputs[0]
+            # The hook reads the rows on the device the forward runs on and in the dtype the module carries
+            # (issue #134, review rounds 2 and 3).
+            rows = rows.to(device=x.device)
+            if storage_dtype and str(rows.dtype).split(".")[-1] != storage_dtype:
+                rows = rows.to(getattr(torch, storage_dtype))
+            x = x.to(rows.dtype)
+            logits = x @ rows.T
+            if bias is not None:
+                logits = logits + bias.to(device=rows.device).to(rows.dtype)
+            # A router that answers with a tuple puts the selection and the weight on it. Replacing the whole
+            # output with a logits tensor hands the downstream routing code a different shape, so the hook reads
+            # the recomputed row on the same parts the module put them on: the element that carries one number per
+            # expert is the row, the element narrower than that is the weight on the selection, and the integer
+            # element is the selection itself (issue #133, #192, #134, review round 4).
+            # A router that answers with a tuple puts the selection and the weights on it. The weights are read on
+            # the function the module applies after the logit — renormalized over the selection, or scaled per
+            # expert — and the hook cannot know which function the module used from the answer alone. So the hook
+            # reads nothing on a tuple router and names the side it did not read: putting the probabilities the run
+            # named for the whole expert set would report a mixture the module does not produce (issue #192, #134,
+            # review rounds 15 and 17).
+            if isinstance(output, (tuple, list)):
+                not_read.append({"module": key, "layer": layer, "named_as": "the router answered with a selection and the weights "
+                                                               "on it. The hook cannot know which function the module "
+                                                               "applies after the logit, so the answer is left as the "
+                                                               "module put it"})
+                return output
+            if isinstance(output, torch.Tensor):
+                return logits.reshape(output.shape)
+            return output
+
+        module = (modules or {}).get(key)
+        if module is None:
+            layers = getattr(model, "layers", None) or getattr(getattr(model, "language_model", None), "layers", None)
+            if layers is None:
+                raise ValueError(f"the record names `{key}`, and the model puts no layer container the hook can "
+                                 "read, so the hook has nothing to attach to (issue #134)")
+            module = getattr(layers[int(arm.get("layer", 0))], "router", None) or \
+                getattr(layers[int(arm.get("layer", 0))], "gate", None)
+        if module is None:
+            raise ValueError(f"the record names `{key}`, but the model has no module the hook can attach to "
+                             "(issue #134)")
+        # A subclass of nn.Linear can still compute more than the row times the input in its own forward (a scale,
+        # an activation), so the hook is attached only on a module whose forward is the plain linear one (issue
+        # #134, review round 24).
+        if not isinstance(module, torch.nn.Linear) or type(module).forward is not torch.nn.Linear.forward:
+            # A router that applies a function after the logit — renormalizing over its selection, or scaling each
+            # expert — answers a value the rows alone cannot produce. The hook reads the row times the input, so the
+            # module is named as not read rather than hooked with a different answer (issue #192, #134, review
+            # round 18).
+            not_read.append({"module": key, "layer": arm.get("layer"),
+                             "named_as": "the module the arm read computes more than the row times the input, so "
+                                         "the hook cannot reproduce what it applies after the logit"})
+            continue
+        handles.append(module.register_forward_hook(hook))
+    return handles, not_read
+
+
+class RouterSelectionLog:
+    """The rows the router answered with, kept per row so the shift reads the same rows on both sides (issue
+    #134).
+
+    The counters keep the counts; the shift needs the selection itself, position by position, so this keeps the
+    top-k set the router put on each row and the share the probability produced. The reading is the counters', so
+    the mask decides which positions the row carries and a row that read nothing adds nothing.
+    """
+
+    def __init__(self, counters, side: str):
+        self.counters = counters
+        self.side = side
+        self.selected: dict[int, list[list[int]]] = {}
+
+    @property
+    def pending_mask(self):
+        """The mask the counters read, so the hook can be attached on the log instead of on the table (issue #134).
+
+        The hook writes the mask before the forward, so the log has to hand the same mask to the reading it
+        shares with the counters.
+        """
+        return self.counters.pending_mask
+
+    @pending_mask.setter
+    def pending_mask(self, mask):
+        # The caller sets the mask the next forward carries, so the log has to hand it to the reading it shares
+        # with the counters rather than keep its own copy (issue #134).
+        self.counters.pending_mask = mask
+
+    def record(self, layer: int, output, mask) -> dict:
+        read = self.counters.record(layer, output, mask)
+        if not read.get("counted"):
+            return read
+        # The selection is the one the counters read: a router that answered with indices put the selection
+        # itself, and reading a top-k on the widest tensor could name a different expert set than the one the
+        # router chose (issue #133, #134, review round 1).
+        selection = self.counters.selection(output, mask)
+        if not selection.get("counted"):
+            return read
+        picked = selection["picked"]
+        k = min(self.counters.top_k, int(picked.shape[-1]))
+        for row in range(int(picked.shape[0])):
+            for pos in self.counters.positions_read(row, mask):
+                self.selected.setdefault(layer, []).append(
+                    sorted(int(e) for e in picked[row][pos].tolist()[:k]))
+        return read
+
+    def table(self) -> dict:
+        out = {}
+        for layer in sorted(self.selected):
+            sums = self.counters.probability_sum.get(layer) or []
+            total = sum(sums)
+            out[layer] = {"rows_read": self.counters.rows_read.get(layer, 0),
+                          "tokens_read": self.counters.tokens_read.get(layer, 0),
+                          "share": ([round(v / total, 6) for v in sums] if total else None),
+                          "share_named_by": ("the probability mass the counters put, read on the function they named"
+                                             if self.counters.normalization else
+                                             "no function named the probability, so the share is read on the row as "
+                                             "the counters put it"),
+                          "probability_read_as": (self.counters.probability_not_read.get(layer)
+                                                  or self.counters.probability_read_from.get(layer)),
+                          "selected": self.selected[layer]}
+        return {"side": self.side, "top_k": self.counters.top_k, "per_layer": out,
+                "read_as": "the selection is the set the router put on each row it read"}
+
+
+def targets_selected(log_table: dict, layer: int, targets: list[int] | None) -> list[int]:
+    """The targets this side saw selected, read on the rows it put (issue #134).
+
+    A layer the counters read but the arm wrote no row on has no targets. That is named as nothing put, not as a
+    layer whose selection changed (issue #134, review round 5).
+    """
+    targets = targets or []
+    seen: set[int] = set()
+    for row in (log_table.get("per_layer", {}).get(layer) or {}).get("selected", []):
+        seen |= set(row)
+    return sorted(e for e in targets if e in seen)
+
+
+def selection_shift(before: dict, after: dict, targets: dict[int, list[int]] | list[int]) -> dict:
+    """The selection distribution the arm moved, read on the rows the two sides put (issue #134).
+
+    The distance is the L1 over the per-expert share each side read, and the agreement is the share of rows where
+    the top-k set is the same set. Both are read on the rows the two sides have in common: a row one side read
+    alone cannot be compared, and a side that read no row answers nothing, not a share of zero.
+
+    The targets are named apart, because the arm's own effect is that they stop being selected: a target that was
+    selected before and not after is the arm working, not a side effect on another expert.
+    """
+    # A side that put no table for a layer read nothing there, so the layer is still named: it is not dropped
+    # from the record as if both sides had answered.
+    layers = sorted(set(before.get("per_layer", {})) | set(after.get("per_layer", {})))
+    out: dict[int, dict] = {}
+    # Each layer is compared against the experts that layer's arm wrote. An expert targeted on another layer is
+    # not something this layer's arm changed, so a change there cannot be named as the arm's effect (issue #134,
+    # review round 4).
+    for layer in layers:
+        b, a = before.get("per_layer", {}).get(layer), after.get("per_layer", {}).get(layer)
+        if b is None or a is None:
+            missing = "before" if b is None else "after"
+            out[layer] = {"named_as": f"the {missing} side put no table for layer {layer}, so the distribution "
+                                      "cannot be compared there"}
+            continue
+        if not b.get("rows_read") or not a.get("rows_read"):
+            missing = "before" if not b.get("rows_read") else "after"
+            out[layer] = {"named_as": f"the {missing} side read no row on layer {layer}, so the distribution "
+                                      "cannot be compared there"}
+            continue
+        share_missing = [side for side, table in (("before", b), ("after", a)) if table.get("share") is None]
+        rows = min(len(b["selected"]), len(a["selected"]))
+        agree = sum(1 for i in range(rows) if set(b["selected"][i]) == set(a["selected"][i])) / rows if rows else None
+        seen_before = targets_selected(before, layer, targets.get(layer) if isinstance(targets, dict) else targets)
+        seen_after = targets_selected(after, layer, targets.get(layer) if isinstance(targets, dict) else targets)
+        out[layer] = {
+            "rows_compared": rows,
+            "rows_read_by": {"before": b.get("rows_read"), "after": a.get("rows_read")},
+            "rows_named_by": ("the positions both sides put a selection on, in the order they were put"
+                              if rows == len(b.get("selected") or []) == len(a.get("selected") or []) else
+                              "the shorter of the two sides' selection lists, because a position one side put "
+                              "alone cannot be compared"),
+            "l1_share_distance": (None if share_missing else round(sum(
+                abs((b["share"] + [0.0] * max(len(b["share"]), len(a["share"])))[e] -
+                    (a["share"] + [0.0] * max(len(b["share"]), len(a["share"])))[e])
+                for e in range(max(len(b["share"]), len(a["share"])))), 6)),
+            "share_not_read": share_missing,
+            "top_k_agreement": (None if agree is None else round(agree, 6)),
+            "targets": [int(t) for t in (targets.get(str(layer)) or targets.get(layer) if isinstance(targets, dict) else targets) or []],
+            "targets_selected_before": seen_before,
+            "targets_selected_after": seen_after,
+            "targets_moved_off": [e for e in seen_before if e not in seen_after],
+            "read_as": ("the distance is the L1 over the per-expert share each side read, and the agreement is the "
+                        "share of rows where the top-k set is the same set. The arm's own effect is that its "
+                        "targets stop being selected, so that part is named apart from the effect on the other "
+                        "experts"),
+        }
+    return {"layers_read": layers,
+            "layers_left_out": sorted(set(before.get("per_layer", {})) ^ set(after.get("per_layer", {}))),
+            "per_layer": out,
+            "read_as": ("the shift is read on the rows the two sides have in common. A side that read no row is "
+                        "named as nothing read, not as a distribution of zeros")}
+
+
+def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch.Tensor | None = None,
+                     clamp_multiple: float | None = None, bias_read: str = "follow_the_row",
+                     scale_record: dict | None = None, write_weights: bool = True,
+                     normalization: str | None = None) -> dict:
+    """Run the arm on the modules the name puts on the router side, and record what it read (issue #134).
+
+    The module is picked by name, the same reading the counters use: a `shared_expert_gate` scales an expert and
+    is not a chooser, so the arm does not write on it. The arm writes the rows it picked, or keeps the numbers for
+    the hook path when `write_weights` is False; the record names which path the run ran.
+    """
+    from .weights import classify_expert, expert_count_from, router_side_word, _layer_index
+
+    arms: dict[int, dict] = {}
+    hook_modules: dict[int, Any] = {}
+    hook_rows_by_layer: dict[int, torch.Tensor] = {}
+    hook_bias_by_layer: dict[int, torch.Tensor | None] = {}
+    looked_at, skipped = [], []
+    written_params: set[int] = set()
+    count, count_named_by = expert_count_from(getattr(model, "config", None))
+    # A run that named no arm wrote no row, so it does not look at the routers at all. A model that puts its
+    # chooser outside a `layers.<index>` path cannot be read for a layer number, and an ordinary edit that asked
+    # for no intervention should not fail on that (issue #134, review round 9).
+    if mode == "none":
+        return {"mode": "none", "path": ("the weight the run wrote" if write_weights else
+                                         "the hook, with no weight written"), "layers": {},
+                "hook_modules": {}, "hook_rows": {}, "hook_bias": {},
+                "modules_read": [], "modules_skipped": [],
+                "read_as": "the run named no router arm, so no row was written and no router was looked at. This "
+                           "is not a row read as scaled by 1 or as projected with a strength of 0"}
+    for name, module in model.named_modules():
+        if router_side_word(name) is None:
+            continue
+        if classify_expert(name) == "shared":
+            skipped.append({"module": name, "read_as": "the name puts this on the shared side, so it scales an "
+                                                       "expert instead of choosing one. The arm did not write on it"})
+            continue
+        try:
+            layer = _layer_index(name)
+        except ValueError as exc:
+            # A chooser the name puts on the router side but outside a `layers.<index>` path cannot be read for a
+            # layer number, so the arm names the name it looked at instead of failing on it (issue #134, #208,
+            # review round 9).
+            skipped.append({"module": name, "read_as": f"the name puts this on the router side but not on a layer "
+                                                       f"number the arm can read: {exc}"})
+            continue
+        rows = getattr(module, "weight", None)
+        target = module
+        seen: list[dict] = []
+        if rows is not None:
+            wrote_on, wrote_param, param_name_on_target = name, f"{name}.weight", "weight"
+            seen.append({"parameter": wrote_param, "read_as": "the weight the module itself carries"})
+        else:
+            # A router that carries its rows on a module it contains is still read by the name the router put. The
+            # arm writes the contained module whose first axis is the expert count; a one-number-per-expert
+            # parameter is the scale the router keeps, not a row, and a parameter whose expert count sits on the
+            # other axis is not one row per expert. Each side is named apart (issue #134, #261).
+            picked = None
+            for sub, param in module.named_parameters(recurse=True):
+                label = f"{name}.{sub}"
+                if param.dim() == 1 and count is not None and int(param.shape[0]) == int(count):
+                    seen.append({"parameter": label, "read_as": "one number per expert, which the arm does not "
+                                                                 "write as a row"})
+                    continue
+                if count is None or param.dim() < 2:
+                    continue
+                if int(param.shape[0]) == int(count):
+                    picked = (label, ".".join(sub.split(".")[:-1]), sub.split(".")[-1], param)
+                    break
+                if int(param.shape[-1]) == int(count):
+                    seen.append({"parameter": label, "read_as": "the expert count sits on its last axis, so a row "
+                                                                 "is not one expert. The arm did not write it"})
+            if picked is None:
+                skipped.append({"module": name, "parameters_named": seen,
+                                "read_as": (f"the module the name puts on the router side carries no rows that can "
+                                            f"be matched to the expert count {count_named_by or 'nothing put'}")})
+                continue
+            wrote_param, holder, param_name, rows = picked
+            # The parameter's owner is the module that holds it, not the first ancestor of the name. A parameter
+            # directly on the router is read on the router itself (issue #134, review round 3).
+            target = module.get_submodule(holder) if holder else module
+            wrote_on = f"{name}.{holder}" if holder else name
+            param_name_on_target = param_name
+            seen.append({"parameter": wrote_param, "read_as": "the first axis is the expert count the config put, "
+                                                               "so the arm read this as one row per expert"})
+        if count is not None and int(rows.shape[0]) != int(count):
+            # The arm picks rows by expert number, so the rows have to be one per expert. A router whose rows are
+            # not the expert set cannot be written by name: the record says which side failed to match.
+            skipped.append({"module": name, "parameters_named": seen,
+                            "read_as": (f"the module carries {int(rows.shape[0])} rows, not the expert count "
+                                        f"{count_named_by} put, so the arm cannot say which row belongs to which "
+                                        "expert")})
+            continue
+        # A router can hold a child the name also puts on the router side (`router.gate` inside `router`). The
+        # parent's walk already wrote the child's parameter, so the child's own turn would apply the arm a second
+        # time on the weight path while the hook path applies it once. A parameter is written once (issue #134,
+        # review round 22).
+        owner_param = getattr(target, param_name_on_target)
+        if id(owner_param) in written_params:
+            skipped.append({"module": name, "parameters_named": seen,
+                            "read_as": (f"the parameter {wrote_param} was already written on the walk of an "
+                                        "enclosing module, so the arm is not applied to it a second time")})
+            continue
+        written_params.add(id(owner_param))
+        arm = edit_router(rows, getattr(target, "bias", None), mode, n, strength,
+                          direction=direction, layer=layer, clamp_multiple=clamp_multiple,
+                          bias_read=bias_read, scale_record=scale_record, normalization=normalization)
+        # The replay reads the location from the record, so the layer entry names the module and the parameter the
+        # arm wrote on, not only the module the arm looked at (issue #134, review round 7).
+        entry = {k: v for k, v in arm.items() if not torch.is_tensor(v)}
+        entry["wrote_on"], entry["parameter_written"] = wrote_on, wrote_param
+        # A layer can hold more than one module the name puts on the router side, so the record and the hook state
+        # are keyed by the module the arm wrote on, not by the layer number alone. Keying by layer would keep only
+        # the last router the walk reached, and the replay and the hook would read one model while the weight path
+        # edited another (issue #134, review round 18).
+        arms[wrote_on] = entry
+        # The entries the arm named live on the module's bias parameter, not on the parameter that carries the
+        # rows. A name that is not `weight` still has its own bias on the module that owns it, so the record names
+        # both sides apart (issue #134, review rounds 9 and 13).
+        entry["bias_parameter_written"] = f"{wrote_on}.bias" if arm.get("bias_written") else None
+        # A run that named no arm wrote no rows, so there is nothing for the hook to read. Reading the key as if
+        # it were put would fail on an ordinary `edit` call that asked for no intervention (issue #134, review
+        # round 5).
+        hook_rows_by_layer[wrote_on] = arm.get("hook_rows")
+        hook_bias_by_layer[wrote_on] = arm.get("hook_bias")
+        # The hook reads the rows, so it is attached on the module that carries them. A router that keeps its
+        # projection inside itself is not the module the arm wrote on, and hooking the enclosing module would
+        # replace the router's whole output rather than the projection's (issue #134, review round 2).
+        hook_modules[wrote_on] = target
+        looked_at.append({"module": name, "wrote_on": wrote_on, "parameter_written": wrote_param,
+                          "layer": layer, "row_written": arm["applied"], "parameters_named": seen,
+                          "rows_named_by": (f"the expert count {count_named_by} put, matched against the rows the "
+                                            "module carries" if count is not None else
+                                            "the rows the module carries, with no expert count put by the config")})
+        if write_weights and arm["applied"]:
+            getattr(target, param_name_on_target).data = arm["hook_rows"]
+            if arm["hook_bias"] is not None and getattr(target, "bias", None) is not None:
+                target.bias.data = arm["hook_bias"]
+    return {"mode": mode, "path": ("the weight the run wrote" if write_weights else "the hook, with no weight "
+                                  "written"), "layers": arms, "hook_modules": hook_modules,
+            "hook_rows": hook_rows_by_layer, "hook_bias": hook_bias_by_layer,
+            "modules_read": looked_at, "modules_skipped": skipped,
+            "read_as": ("the arm wrote the rows the name puts on the router side, when the rows are one per "
+                        "expert. A module the name puts on the shared side scales an expert and is not a chooser, "
+                        "so it is named as skipped, not as a row with no change. A chooser with no weight, or with "
+                        "rows that cannot be matched to the expert count, is named as not written")}
+
+
+def router_search_space(n_range: list[int] | None, strength_range: list[float] | None) -> dict:
+    """The points the run named as exploration variables for the arm (issue #134).
+
+    The strength search is one-dimensional, so a space with two variables is read as the grid the run named, not
+    as the density TPE puts on a sample. A run that named no range searched no point, which is not a point of one.
+    """
+    points = []
+    for count in (n_range or [None]):
+        for value in (strength_range or [None]):
+            if count is not None and value is not None:
+                points.append({"n": int(count), "strength": float(value)})
+    return {"variables": [name for name, given in (("n", n_range), ("strength", strength_range)) if given],
+            "points": points,
+            "read_as": ("the grid the run put as points the search could evaluate. This call ran the arm at the "
+                        "point the flags named, so the grid is recorded as the points the run put, not as points "
+                        "the search evaluated. The sampler puts density on one variable, so a two-variable space "
+                        "is named as a grid, not as TPE"
+                        if n_range and strength_range else
+                        "the run named a range for one variable only, so the other is read as the value the flag "
+                        "put, not as a searched point" if n_range or strength_range else
+                        "the run named no range, so no point was searched. This is not a point of one")}
+
+
+def replay_recorded_arm(model, edit_block: dict) -> dict:
+    """Put the rows and the bias entries the arm recorded back on the model the reconstruction reads (issue #134,
+    review rounds 6 and 7).
+
+    The reconstruction applies the strengths the record names, which cannot produce a row the arm wrote or an entry
+    the arm read as following the row. A record that names a module this model does not carry, or a row past the
+    rows it carries, is named as not put back rather than read as the same weights.
+    """
+    arm_block = (edit_block or {}).get("router_arm") or {}
+    layers = arm_block.get("layers") or {}
+    if not layers or arm_block.get("mode") == "none":
+        return {"replayed": [], "read_as": "the edit recorded no router arm, so the reconstruction reads the "
+                                           "strengths as the record puts them"}
+    modules = dict(model.named_modules())
+    replayed, not_replayed = [], []
+    # The record is keyed by the module the arm wrote on, because a layer can hold more than one. The layer number
+    # the arm recorded is read from the entry, so a key like `layers.0.router` is not turned into a number
+    # (issue #134, review round 19).
+    for key, arm in layers.items():
+        if not arm.get("applied"):
+            continue
+        layer = arm.get("layer")
+        rows = arm.get("rows_written") or {}
+        module = modules.get(arm.get("wrote_on") or "")
+        if module is None:
+            not_replayed.append({"layer": layer, "named_as": "the record names a module this model does not "
+                                                             "carry, so the row cannot be put back"})
+            continue
+        parameter_name = (arm.get("parameter_written") or "").split(".")[-1]
+        parameter = getattr(module, parameter_name, None)
+        if parameter is None:
+            not_replayed.append({"layer": layer, "named_as": "the record names no parameter on the module it "
+                                                             "wrote on"})
+            continue
+        put = []
+        for j, values in rows.items():
+            if int(j) >= int(parameter.shape[0]):
+                not_replayed.append({"layer": layer, "row": int(j),
+                                     "named_as": "the row the record put is past the rows this model carries"})
+                continue
+            parameter.data[int(j)] = torch.tensor(values, dtype=parameter.dtype)
+            put.append(int(j))
+        # The arm's reading of the bias entry is part of the edit it made, so the replay puts the entries it named
+        # as well. A record that named the entry as untouched put nothing there (issue #134, review round 7).
+        entries = arm.get("bias_written") or {}
+        bias = getattr(module, "bias", None)
+        put_entries = []
+        for j, value in entries.items():
+            if bias is None or int(j) >= int(bias.shape[0]):
+                not_replayed.append({"layer": layer, "entry": int(j),
+                                     "named_as": "the record names a bias entry this model does not carry"})
+                continue
+            bias.data[int(j)] = torch.tensor(float(value), dtype=bias.dtype)
+            put_entries.append(int(j))
+        if put or put_entries:
+            replayed.append({"layer": layer, "key": key, "rows": put, "bias_entries": put_entries})
+    return {"replayed": replayed, "not_replayed": not_replayed,
+            "read_as": ("the rows the arm wrote are put back on the model this call reads; a row the record cannot "
+                        "put back is named, so the weights this call measures are not read as the weights the edit "
+                        "command produced")}
+
+
+def _orthogonalized(rows: torch.Tensor) -> tuple[torch.Tensor, str]:
+    """The rows read as a span, with the side that decided the shape (issue #134, review round 10).
+
+    Gram-Schmidt on the rows the run put: a row that is already inside the span the earlier rows span answers no
+    new direction, so it is named as dropped rather than read as another row that removes the same component
+    again.
+    """
+    # A row that is dependent on the earlier rows answers no new direction. The residual a floating-point read
+    # leaves is not exactly zero, so the side that says "no new direction" is read on a tolerance: normalizing a
+    # residual would add a direction the run did not put, and the reflection would change a component outside the
+    # span the basis names (issue #134, review round 14).
+    # The tolerance is read against the row's own scale and the float32 precision the read runs in: a fixed 1e-9 is
+    # far below what float32 Gram-Schmidt leaves on a duplicate row, so the noise was normalized into a direction
+    # the run did not put. The projection runs twice, because one pass leaves a residual of the same order as the
+    # tolerance on rows that are nearly dependent (issue #134, review round 20).
+    eps = torch.finfo(torch.float32).eps
+    out, dropped = [], []
+    for i, row in enumerate(rows):
+        current = row.to(torch.float32)
+        scale = float(current.norm())
+        for _ in range(2):
+            for kept in out:
+                current = current - float(kept @ current) * kept
+        norm = float(current.norm())
+        if norm <= max(scale, 1.0) * eps * max(current.numel(), 1):
+            dropped.append(i)
+            continue
+        out.append(current / norm)
+    if not out:
+        return out, ("the rows the run put answered no direction: every row was inside the span the earlier rows "
+                     "already span, so the basis is empty")
+    return out, ("the rows as the run put them" if not dropped and len(out) == rows.shape[0]
+                              else f"the rows the run put, orthogonalized; rows {dropped} were inside the span the "
+                                   "earlier rows already span, so they answered no new direction")
