@@ -199,46 +199,33 @@ def _prompts_in(path: Path) -> list[str] | None:
     return prompts
 
 
-def training_evidence(run_dir: Path, trained_on: Path | None = None) -> dict[str, Any]:
-    """The prompts the evaluated model was trained on, and where the run read them (issue #412, PR #452 review
-    rounds 3 and 4).
+def training_evidence(trained_on: Path | None) -> dict[str, Any]:
+    """The prompts the evaluated model was trained on, read from the training set the caller names for it (issue
+    #412, PR #452 review rounds 3 to 7).
 
-    Two records name them: the copy an adapter this run trained keeps beside it (`heal/adapter/training_pairs.jsonl`,
-    written when it was trained), and the set the caller names for a model trained elsewhere (`--trained-on`). Both
-    are read when both are there. `heal/pairs.jsonl` is not: it is the decision this command writes, rewritten from
-    the current audit on every call, so it does not say what a model already trained learned. An adapter without its
-    copy, or a run with no record at all, names no training prompts, and a missing record does not show the
-    evaluated model learned none, so the pass is not decided on it.
+    No file on disk says which model the post-training eval measured: the adapter this run keeps
+    (`heal/adapter`, with the copy of its training set `train_lora` writes beside it) may not be the one evaluated,
+    and `heal/pairs.jsonl` is rewritten from the current audit on every call. So the caller names the training set
+    of the model the eval measured (`--trained-on`, which can be that copy), and without it the pass is not decided:
+    a missing record does not show the evaluated model learned none. A file that holds no row, or a row that names
+    no prompt, is not a training set either.
     """
-    adapter = Path(run_dir) / "heal" / "adapter"
-    copy = adapter / TRAINING_PAIRS_NAME
-    prompts: list[str] = []
-    read: list[str] = []
-    unnamed = ("the training set {} holds a row that names no prompt, so the post-training divergence cannot be "
-               "shown apart from it")
-    if copy.is_file():
-        rows = _prompts_in(copy)
-        if rows is None:
-            return {"prompts": None, "reason": unnamed.format(f"heal/adapter/{TRAINING_PAIRS_NAME}")}
-        prompts += rows
-        read.append(f"heal/adapter/{TRAINING_PAIRS_NAME}")
-    elif adapter.exists():
-        return {"prompts": None, "reason": (f"an adapter is on disk without the training set it was trained on "
-                                            f"(heal/adapter/{TRAINING_PAIRS_NAME}), so the post-training divergence "
-                                            "cannot be shown apart from it")}
-    if trained_on is not None:
-        if not Path(trained_on).is_file():
-            return {"prompts": None, "reason": f"the training set named with --trained-on ({trained_on}) is not a file"}
-        rows = _prompts_in(trained_on)
-        if rows is None:
-            return {"prompts": None, "reason": unnamed.format(f"named with --trained-on ({trained_on})")}
-        prompts += rows
-        read.append(str(trained_on))
-    if not read:
-        return {"prompts": None, "reason": ("this run records no training set the evaluated model was trained on "
-                                            "(no adapter copy, no --trained-on), so the post-training divergence "
+    if trained_on is None:
+        return {"prompts": None, "reason": ("no training set was named for the model the post-training eval measured "
+                                            f"(--trained-on; an adapter this run trained keeps its own as "
+                                            f"heal/adapter/{TRAINING_PAIRS_NAME}), so the post-training divergence "
                                             "cannot be shown apart from one")}
-    return {"prompts": prompts, "training_set": read}
+    if not Path(trained_on).is_file():
+        return {"prompts": None, "reason": f"the training set named with --trained-on ({trained_on}) is not a file"}
+    rows = _prompts_in(trained_on)
+    if rows is None:
+        return {"prompts": None, "reason": (f"the training set named with --trained-on ({trained_on}) holds a row "
+                                            "that names no prompt, so the post-training divergence cannot be shown "
+                                            "apart from it")}
+    if not rows:
+        return {"prompts": None, "reason": (f"the training set named with --trained-on ({trained_on}) holds no row, "
+                                            "which does not show the evaluated model learned no prompt")}
+    return {"prompts": rows, "training_set": str(trained_on)}
 
 
 def training_overlap(training_prompts: list[str], after_path: Path | None) -> dict[str, Any]:

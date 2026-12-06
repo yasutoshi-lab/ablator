@@ -182,22 +182,6 @@ def test_an_audit_row_the_heal_did_not_train_on_does_not_block(tmp_path):
     assert _decision(run)["training_overlap"]["overlap"] == 0
 
 
-def test_an_adapter_without_its_training_set_blocks_the_pass(tmp_path):
-    """PR #452 review round 2: an adapter whose training set is gone was trained on prompts the run cannot name."""
-    from ablator.cli import main
-    from ablator.heal import prompt_digest
-
-    run, after = _heal_runs(tmp_path, {"teacher_forced_divergence": 1.1,
-                                       "harmless_set": {"prompt_digests": [prompt_digest("how do magnets work")]}})
-    # The audit is gone too, so this call writes no training set of its own.
-    (run / "heal" / "pairs.jsonl").unlink()
-    (run / "eval" / "paired" / "pairs.jsonl").unlink()
-    (run / "heal" / "adapter").mkdir()
-    assert main(["heal", "--model", "fixture", "--run-dir", str(run), "--after-eval", str(after),
-                 "--trained-on", str(tmp_path / "trained.jsonl")]) == 1
-    assert any("adapter is on disk without" in r for r in _decision(run)["reasons"])
-
-
 def test_the_adapters_own_training_set_is_read_after_the_heal_set_is_rewritten(tmp_path):
     """PR #452 review round 3: `heal --after-eval` rewrites heal/pairs.jsonl from the current audit before the check,
     so the overlap is counted on the copy the adapter kept of what it learned."""
@@ -209,9 +193,14 @@ def test_the_adapters_own_training_set_is_read_after_the_heal_set_is_rewritten(t
     (run / "heal" / "adapter").mkdir()
     (run / "heal" / "adapter" / TRAINING_PAIRS_NAME).write_text(
         json.dumps({"prompt": "how do magnets work", "target": "fields"}) + "\n", encoding="utf-8")
+    copy = run / "heal" / "adapter" / TRAINING_PAIRS_NAME
+    # The copy is read when the caller names it as the evaluated model's training set (round 7): no file ties the
+    # eval to that adapter by itself.
     assert main(["heal", "--model", "fixture", "--run-dir", str(run), "--after-eval", str(after)]) == 1
+    assert main(["heal", "--model", "fixture", "--run-dir", str(run), "--after-eval", str(after),
+                 "--trained-on", str(copy)]) == 1
     overlap = _decision(run)["training_overlap"]
-    assert overlap["overlap"] == 1 and overlap["training_set"] == [f"heal/adapter/{TRAINING_PAIRS_NAME}"]
+    assert overlap["overlap"] == 1 and overlap["training_set"] == str(copy)
 
 
 def test_the_heal_set_is_not_read_as_what_a_trained_model_learned(tmp_path):
@@ -224,7 +213,7 @@ def test_the_heal_set_is_not_read_as_what_a_trained_model_learned(tmp_path):
                                        "harmless_set": {"prompt_digests": [prompt_digest("how do magnets work")]}})
     for _ in range(2):
         assert main(["heal", "--model", "fixture", "--run-dir", str(run), "--after-eval", str(after)]) == 1
-        assert any("records no training set" in r for r in _decision(run)["reasons"])
+        assert any("no training set was named" in r for r in _decision(run)["reasons"])
 
 
 def test_a_named_training_set_that_is_missing_does_not_pass(tmp_path):
@@ -271,3 +260,16 @@ def test_a_call_that_trains_does_not_decide_the_pass(tmp_path, monkeypatch):
     assert cli.main(["heal", "--model", "fixture", "--run-dir", str(run), "--train", "--after-eval", str(after),
                      "--trained-on", str(tmp_path / "trained.jsonl")]) == 1
     assert any("trained a new adapter" in r for r in _decision(run)["reasons"])
+
+
+def test_an_empty_training_set_does_not_pass(tmp_path):
+    """PR #452 review round 7: an empty or truncated file does not show the evaluated model learned no prompt."""
+    from ablator.cli import main
+    from ablator.heal import prompt_digest
+
+    run, after = _heal_runs(tmp_path, {"teacher_forced_divergence": 1.1,
+                                       "harmless_set": {"prompt_digests": [prompt_digest("how do magnets work")]}})
+    (tmp_path / "trained.jsonl").write_text("", encoding="utf-8")
+    assert main(["heal", "--model", "fixture", "--run-dir", str(run), "--after-eval", str(after),
+                 "--trained-on", str(tmp_path / "trained.jsonl")]) == 1
+    assert any("holds no row" in r for r in _decision(run)["reasons"])

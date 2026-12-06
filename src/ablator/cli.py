@@ -4686,11 +4686,10 @@ def cmd_heal(args: argparse.Namespace) -> int:
         after_run = after_path if after_path.is_dir() else after_path.parent.parent
         after_manifest = manifest_mod.load(after_run) if (after_run / manifest_mod.MANIFEST_NAME).exists() else None
         after = heal_mod.load_eval(after_path, after_manifest)
-        # The overlap is counted on the prompts the evaluated model was trained on: the adapter's own copy, and the
-        # set the caller names for a model trained elsewhere. `heal/pairs.jsonl` is this command's decision output and
-        # is rewritten from the current audit, so it is not read as that evidence. With none, the pass is not decided
-        # (issue #412, PR #452 review rounds 1 to 4).
-        evidence = heal_mod.training_evidence(run_dir, Path(args.trained_on) if args.trained_on else None)
+        # The overlap is counted on the training set the caller names for the model the eval measured. No file on
+        # disk ties the eval to an adapter, so without it the pass is not decided (issue #412, PR #452 review rounds
+        # 1 to 7).
+        evidence = heal_mod.training_evidence(Path(args.trained_on) if args.trained_on else None)
         if trained is not None:
             # The eval named here was written before this call trained, so it measured an earlier model, not the
             # adapter this call just saved, and the copy beside that adapter names what the new one learned. Neither
@@ -6034,9 +6033,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "(its eval sections and the conditions its own eval event recorded), or a single "
                         "saved result. Without it the pass condition is not decided, only the trigger is")
     p.add_argument("--trained-on", default=None,
-                   help="the training pairs (JSONL with a `prompt` field) a model trained outside this run learned. "
-                        "The pass counts the post-training divergence set against them and against the copy an "
-                        "adapter this run trained keeps beside it; with neither, the pass is not decided")
+                   help="the training pairs (JSONL with a `prompt` field on every row) the model the post-training "
+                        "eval measured was trained on. An adapter this run trained keeps its own as "
+                        "heal/adapter/training_pairs.jsonl. The pass counts the post-training divergence set against "
+                        "them; without them the pass is not decided")
     p.add_argument("--m-tests", type=int, default=1,
                    help="the number of comparisons the heal makes, which sets the corrected floor the "
                         "before/after difference is read against (issue #12)")
