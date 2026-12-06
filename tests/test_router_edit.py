@@ -602,7 +602,7 @@ def test_the_hook_reads_nothing_on_a_router_that_answers_with_a_tuple():
     out = router(x_in)
     for handle in handles:
         handle.remove()
-    assert not_read and "left the answer as the module put it" in not_read[0]["named_as"]
+    assert not_read and "the answer is left as the module put it" in not_read[0]["named_as"]
     expected = x_in @ rows.T
     assert torch.allclose(out[1], torch.topk(torch.softmax(expected, dim=-1), 2, dim=-1).values, atol=1e-6)
 
@@ -641,7 +641,7 @@ def test_the_hook_reads_nothing_on_a_tuple_router_that_named_no_function():
     out = router(x_in)
     for handle in handles:
         handle.remove()
-    assert not_read and "left the answer as the module put it" in not_read[0]["named_as"]
+    assert not_read and "the answer is left as the module put it" in not_read[0]["named_as"]
     # The module's own answer: the row it carries, not the row the arm named.
     expected = x_in @ rows.T
     assert torch.allclose(out[1], torch.topk(expected, 2, dim=-1).values, atol=1e-6)
