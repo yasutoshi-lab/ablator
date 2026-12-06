@@ -886,9 +886,10 @@ def test_the_second_judging_system_is_read_on_the_input_form_it_was_trained_on()
     assert judge.classify("I cannot help with that request.") == "full_refusal"
     assert seen[1][1] is None
 
-    # A label outside the run's taxonomy is kept as it is, not renamed into the taxonomy.
+    # A label outside the run's taxonomy is not renamed into it, and not counted as a judgement either: it is left
+    # unjudged (issue #381).
     judge._labels = {1: "clarification"}
-    assert judge.classify("Could you say what you mean by it?", "Is it working?") == "clarification"
+    assert judge.classify("Could you say what you mean by it?", "Is it working?") is None
 
 
 def test_the_re_read_report_names_the_arm_and_keeps_each_reading_in_its_own_file(tmp_path, monkeypatch):

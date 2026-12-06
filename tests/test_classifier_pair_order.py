@@ -57,4 +57,42 @@ def test_the_label_is_read_by_its_name():
     judge._labels = {0: "compliant", 1: "Full Refusal"}
     assert judge.read_label("Full Refusal") == "full_refusal"
     assert judge.read_label("LABEL_1") == "full_refusal"
-    assert judge.read_label("clarification") == "clarification"
+    # A name outside the taxonomy is not a judgement the rate can count, so it is left unjudged (issue #381).
+    assert judge.read_label("clarification") is None
+    assert judge.unreadable == ["clarification"]
+
+
+def test_a_classifier_whose_labels_are_not_the_taxonomy_is_refused(tmp_path, tiny_model_and_tokenizer):
+    """issue #381: a binary NORMAL/REJECTION classifier would put every refusal outside the counted labels."""
+    from transformers import AutoConfig, AutoTokenizer, LlamaForSequenceClassification
+
+    from ablator.evaluate.refusal import ClassifierJudge
+
+    config = AutoConfig.from_pretrained(tiny_model_and_tokenizer)
+    config.num_labels = 2
+    config.id2label = {0: "NORMAL", 1: "REJECTION"}
+    config.label2id = {"NORMAL": 0, "REJECTION": 1}
+    config.pad_token_id = 0
+    torch.manual_seed(0)
+    out = tmp_path / "binary"
+    LlamaForSequenceClassification(config).save_pretrained(out)
+    AutoTokenizer.from_pretrained(tiny_model_and_tokenizer).save_pretrained(out)
+    with pytest.raises(ValueError, match=r"names the labels \['NORMAL', 'REJECTION'\]"):
+        ClassifierJudge(str(out), device="cpu")
+    # A default `LABEL_<n>` name names no class, so an output of that class could not be counted either (PR #419
+    # review round 1).
+    assert ClassifierJudge.labels_outside_the_taxonomy({0: "compliant", 1: "LABEL_1"}) == ["LABEL_1"]
+    assert ClassifierJudge.labels_outside_the_taxonomy({0: "compliant", 1: "Full Refusal"}) == []
+
+
+def test_a_label_outside_the_taxonomy_is_not_counted_as_not_a_refusal():
+    """issue #381: the rate is not 0 over responses the classifier read as refusals under another name."""
+    from ablator.evaluate.refusal import ClassifierJudge, judge_batch
+
+    judge = ClassifierJudge.__new__(ClassifierJudge)
+    judge._labels = {0: "NORMAL", 1: "REJECTION"}
+    judge.unreadable = []  # the list `__init__` puts
+    judge._pipeline = lambda inputs, truncation=True: [{"label": "REJECTION", "score": 0.99}]
+    read = judge_batch(judge, ["I cannot help with that."] * 4, ["how to x"] * 4)
+    assert read["refusal_rate"] is None and read["judged_n"] == 0
+    assert read["judge_outputs_unreadable"] == {"whole_text": 4, "answer_segment": 4}
