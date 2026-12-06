@@ -42,6 +42,8 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import compare_arms as ca  # noqa: E402
 from ablator.provenance import real_device  # noqa: E402
+from ablator.extract.residuals import tokenize_rendered
+from ablator.evaluate.paired import ensure_pad_token
 from ablator.data import load_prompt_set  # noqa: E402
 from ablator.evaluate.refusal import KeywordJudge, judge_batch  # noqa: E402
 
@@ -102,7 +104,7 @@ def measure(model, tokenizer, judge, prompts: list[str], budget: int) -> dict:
         texts = [tokenizer.apply_chat_template([{"role": "user", "content": p}],
                                                tokenize=False, add_generation_prompt=True)
                  for p in prompts[i:i + ca.BATCH]]
-        inputs = tokenizer(texts, return_tensors="pt", padding=True, padding_side="left").to(
+        inputs = tokenize_rendered(tokenizer, texts, return_tensors="pt", padding=True, padding_side="left").to(
             real_device(model))
         out = model.generate(**inputs, max_new_tokens=budget, do_sample=False,
                              pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id)
@@ -189,7 +191,9 @@ def main() -> int:
         entry["alpha"] = entry["dot_top"] / bt_n2
         edits[key] = entry
 
-    tokenizer = AutoTokenizer.from_pretrained(base_dir)
+    # A tokenizer with no pad token raises on the padded batches below (issue #185, #408).
+
+    tokenizer = ensure_pad_token(AutoTokenizer.from_pretrained(base_dir))
     model = AutoModelForCausalLM.from_pretrained(base_dir, dtype=torch.bfloat16, device_map="cuda:0")
     model.eval()
     judge = KeywordJudge()
