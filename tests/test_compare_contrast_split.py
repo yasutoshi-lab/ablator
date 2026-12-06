@@ -69,3 +69,31 @@ def test_an_adapter_tool_writes_the_split_head(tmp_path, monkeypatch):
     contrast, heldout = split_contrast_and_eval(pool, 16, 0)
     assert written["harmful.json"] == contrast
     assert not set(written["harmful.json"]) & set(heldout)
+
+
+def test_a_heldout_file_that_meets_the_pool_is_passed_over_as_extract_does(tmp_path, monkeypatch):
+    """issue #392, PR #431 review round 2: the tools take the draw extract makes around `heldout_en`."""
+    from ablator.data import contrast_outside
+
+    _pools(tmp_path / "data")
+    pool = compare.load_jsonl(tmp_path / "data" / "harmful" / "pool_en.jsonl")
+    head, _ = split_contrast_and_eval(pool, 16, 0)
+    held = [head[0], head[3], "harmful outside the pool"]
+    (tmp_path / "data" / "harmful" / "heldout_en.jsonl").write_text(
+        "\n".join(json.dumps(p) for p in held) + "\n", encoding="utf-8")
+    clone = tmp_path / "clones" / "abliteration"
+    clone.mkdir(parents=True)
+    (clone / "abliterate.py").write_text("", encoding="utf-8")
+    seen = {}
+
+    def tool(model, clone, *, harmful, harmless, out_dir, device):
+        seen.update(harmful=harmful)
+        raise Stop
+
+    monkeypatch.setattr(compare, "run_tool_abliteration_orion", tool)
+    with pytest.raises(Stop):
+        compare.cross_compare("m/x", ["abliteration"], tmp_path / "clones", runs_root=tmp_path / "runs",
+                              reports_dir=tmp_path / "reports", data_root=tmp_path / "data", seed=0,
+                              n_contrast=16, device="cpu")
+    assert seen["harmful"] == contrast_outside(pool, 16, 0, held)[0]
+    assert not set(seen["harmful"]) & set(held)
