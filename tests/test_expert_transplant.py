@@ -272,16 +272,18 @@ def test_the_static_classification_on_the_model_scores_the_router_rows():
 
     # A chooser that keeps its rows on a projection it owns is read through that module, and the record names which
     # one answered. The arm writes nothing on the chooser: it is not a projection the edit reaches.
-    proj_model = model_with_experts(2, 4)
+    proj_model = model_with_experts(6, 4)
     proj_model.layers[0].mlp.router = nn.Module()
-    proj_model.layers[0].mlp.router.proj = nn.Linear(4, 2)
+    proj_model.layers[0].mlp.router.proj = nn.Linear(4, 6)
     with torch.no_grad():
-        for e in range(2):
+        for e in range(6):
             proj_model.layers[0].mlp.router.proj.weight[e] = torch.tensor([float(e + 1), 0.0, 0.0, 0.0])
     read = apply_transplant(proj_model, 0.5, "static_projection", direction=torch.ones(4), write_weights=False)
     entry = read["layers"]["0"]
-    assert entry["classified_by"]["safety"] == [1] and entry["classified_by"]["capability"] == [0]
+    assert entry["classified_by"]["safety"] == [5, 4] and entry["classified_by"]["capability"] == [0, 1, 2, 3]
     assert "`layers.0.mlp.router.proj`" in entry["classified_by"]["scored_on"]
+    # A count the run named is a different side from the divisor: on 6 experts the divisor reads `6 // 3`.
+    assert "read as 6 // 3" in entry["classified_by"]["safety_count_named_by"]
 
     # A chooser that puts no weight answers no row, and the arm names the module instead of reading the layer as
     # scored on nothing.
