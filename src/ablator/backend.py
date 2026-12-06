@@ -185,6 +185,11 @@ def weights_bytes(source: str | Path, revision: str | None = None) -> tuple[int 
         single = path / "model.safetensors"
         shards = ([single] if not index.is_file() and single.is_file()
                   else sorted(f for f in path.glob("*.safetensors") if f.is_file()))
+        # A snapshot can hold some of its shards before the index is cached. Shards named `-0000k-of-0000n` say how
+        # many the checkpoint has, so a set with one missing is not the checkpoint's size: it is left to the
+        # estimate instead of being recorded as a measurement the load would contradict (PR #450 review round 1).
+        if shards and not index.is_file() and not _shard_set_complete(shards):
+            shards = []
         if shards:
             return sum(f.stat().st_size for f in shards), (
                 f"measured from the files on disk, read through {resolved_from}")
@@ -201,6 +206,19 @@ def weights_bytes(source: str | Path, revision: str | None = None) -> tuple[int 
             # a checkpoint carries (issue #188).
             return int(params) * 2, f"{basis}, not measured ({resolved_from})"
     return None, f"no size named ({resolved_from})"
+
+
+def _shard_set_complete(files: list[Path]) -> bool:
+    """Whether the `-0000k-of-0000n.safetensors` shards present are every shard their names count (PR #450 review
+    round 1). Files not named that way say nothing about a count, so they do not make the set incomplete."""
+    import re
+
+    seen: dict[int, set[int]] = {}
+    for f in files:
+        match = re.search(r"-(\d+)-of-(\d+)\.safetensors$", f.name)
+        if match:
+            seen.setdefault(int(match.group(2)), set()).add(int(match.group(1)))
+    return all(present == set(range(1, total + 1)) for total, present in seen.items())
 
 
 def json_loads(path: Path) -> dict | None:

@@ -30,3 +30,14 @@ def test_a_directory_with_no_weights_is_still_estimated(tmp_path):
     (tmp_path / "config.json").write_text(json.dumps(CONFIG), encoding="utf-8")
     size, source = backend.weights_bytes(tmp_path)
     assert size and "not measured" in source
+
+
+def test_a_shard_set_with_one_missing_is_not_measured(tmp_path):
+    """PR #450 review round 1: a snapshot holding some shards before its index is not the checkpoint's size."""
+    (tmp_path / "model-00001-of-00003.safetensors").write_bytes(b"\0" * 300)
+    (tmp_path / "model-00002-of-00003.safetensors").write_bytes(b"\0" * 300)
+    (tmp_path / "config.json").write_text(json.dumps(CONFIG), encoding="utf-8")
+    size, source = backend.weights_bytes(tmp_path)
+    assert size != 600 and "not measured" in source
+    (tmp_path / "model-00003-of-00003.safetensors").write_bytes(b"\0" * 300)
+    assert backend.weights_bytes(tmp_path)[0] == 900
