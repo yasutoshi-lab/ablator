@@ -1,9 +1,12 @@
-"""Issue #410: a directory holding one `model.safetensors` and no index is measured on disk, not estimated from the
+"""Issue #410: a directory holding the base checkpoint and no index is read on disk, not estimated from the
 config's shape. No card is weighed: the files are written here."""
 
 from __future__ import annotations
 
 import json
+
+import torch
+from safetensors.torch import save_file
 
 from ablator import backend
 
@@ -11,33 +14,48 @@ CONFIG = {"hidden_size": 64, "num_hidden_layers": 2, "num_attention_heads": 4, "
           "vocab_size": 100}
 
 
+def _config(path):
+    (path / "config.json").write_text(json.dumps(CONFIG), encoding="utf-8")
+
+
 def test_a_single_file_with_no_index_is_measured(tmp_path):
-    (tmp_path / "model.safetensors").write_bytes(b"\0" * 1_000_000)
-    (tmp_path / "config.json").write_text(json.dumps(CONFIG), encoding="utf-8")
+    save_file({"w": torch.zeros(500, 1000, dtype=torch.bfloat16)}, str(tmp_path / "model.safetensors"))
+    _config(tmp_path)
     size, source = backend.weights_bytes(tmp_path)
     assert size == 1_000_000
-    assert source.startswith("measured from the files on disk")
+    assert source.startswith("measured from the tensor shapes")
 
 
-def test_shards_with_no_index_are_summed(tmp_path):
-    (tmp_path / "a.safetensors").write_bytes(b"\0" * 300)
-    (tmp_path / "b.safetensors").write_bytes(b"\0" * 700)
-    (tmp_path / "config.json").write_text(json.dumps(CONFIG), encoding="utf-8")
-    assert backend.weights_bytes(tmp_path)[0] == 1000
+def test_an_fp32_file_is_read_at_the_bf16_size_the_load_takes(tmp_path):
+    """PR #450 review round 2: the load is bf16, so an fp32 file's size is twice what the card holds."""
+    save_file({"w": torch.zeros(500, 1000, dtype=torch.float32)}, str(tmp_path / "model.safetensors"))
+    _config(tmp_path)
+    assert (tmp_path / "model.safetensors").stat().st_size > 2_000_000
+    assert backend.weights_bytes(tmp_path)[0] == 1_000_000
 
 
-def test_a_directory_with_no_weights_is_still_estimated(tmp_path):
-    (tmp_path / "config.json").write_text(json.dumps(CONFIG), encoding="utf-8")
+def test_an_adapter_beside_the_base_weights_is_not_the_model(tmp_path):
+    """PR #450 review round 2: an adapter next to a `.bin` checkpoint is not the size the load reads."""
+    (tmp_path / "pytorch_model.bin").write_bytes(b"\0" * 10_000)
+    save_file({"lora": torch.zeros(10, 10, dtype=torch.bfloat16)}, str(tmp_path / "adapter_model.safetensors"))
+    _config(tmp_path)
     size, source = backend.weights_bytes(tmp_path)
-    assert size and "not measured" in source
+    assert size != 200 and "not measured" in source
 
 
 def test_a_shard_set_with_one_missing_is_not_measured(tmp_path):
     """PR #450 review round 1: a snapshot holding some shards before its index is not the checkpoint's size."""
-    (tmp_path / "model-00001-of-00003.safetensors").write_bytes(b"\0" * 300)
-    (tmp_path / "model-00002-of-00003.safetensors").write_bytes(b"\0" * 300)
-    (tmp_path / "config.json").write_text(json.dumps(CONFIG), encoding="utf-8")
+    for k in (1, 2):
+        save_file({f"w{k}": torch.zeros(100, dtype=torch.bfloat16)},
+                  str(tmp_path / f"model-0000{k}-of-00003.safetensors"))
+    _config(tmp_path)
     size, source = backend.weights_bytes(tmp_path)
-    assert size != 600 and "not measured" in source
-    (tmp_path / "model-00003-of-00003.safetensors").write_bytes(b"\0" * 300)
-    assert backend.weights_bytes(tmp_path)[0] == 900
+    assert size != 400 and "not measured" in source
+    save_file({"w3": torch.zeros(100, dtype=torch.bfloat16)}, str(tmp_path / "model-00003-of-00003.safetensors"))
+    assert backend.weights_bytes(tmp_path)[0] == 600
+
+
+def test_a_directory_with_no_weights_is_still_estimated(tmp_path):
+    _config(tmp_path)
+    size, source = backend.weights_bytes(tmp_path)
+    assert size and "not measured" in source
