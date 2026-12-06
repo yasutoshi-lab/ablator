@@ -21,6 +21,11 @@ def test_a_comma_inside_a_value_stays_in_the_value():
     b = parse_gen_kwargs("until=['a','c'],max_new_tokens=8")
     assert a == {"until": "['a','b']", "max_new_tokens": 8}
     assert a != b
+    # Text inside a quoted value is not read as another key (round 2).
+    quoted = parse_gen_kwargs("max_new_tokens=128,until='stop,max_new_tokens=8'")
+    assert quoted == {"max_new_tokens": 128, "until": "'stop,max_new_tokens=8'"}
+    assert generation_budget("max_new_tokens=128,until='stop,max_new_tokens=8'") == 128
+    assert parse_gen_kwargs("until=['a', 'b'] max_new_tokens=8") == {"until": "['a', 'b']", "max_new_tokens": 8}
 
 
 def test_the_budget_is_an_integer_or_the_run_stops_naming_it():

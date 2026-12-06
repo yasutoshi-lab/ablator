@@ -42,21 +42,47 @@ OBJECTIVE_DEFAULTS = {
 }
 
 
+def _gen_kwargs_items(text: str) -> list[str]:
+    """The items of a gen-kwargs text, split at white space and commas outside quotes and brackets (issue #409)."""
+    items, current, quote, depth = [], [], None, 0
+    for char in text:
+        if quote:
+            current.append(char)
+            if char == quote:
+                quote = None
+        elif char in "'\"":
+            quote = char
+            current.append(char)
+        elif char in "([{":
+            depth += 1
+            current.append(char)
+        elif char in ")]}":
+            depth = max(depth - 1, 0)
+            current.append(char)
+        elif depth == 0 and (char == "," or char.isspace()):
+            if current:
+                items.append("".join(current))
+            current = []
+        else:
+            current.append(char)
+    if current:
+        items.append("".join(current))
+    return items
+
+
 def parse_gen_kwargs(text: str) -> dict[str, Any]:
     """`max_new_tokens=1024 do_sample=False` -> {max_new_tokens: 1024, do_sample: False}.
 
     Integers (negative ones included) and floats are read as numbers, so `temperature=0.7` or `top_k=-1` is not
     handed on as a string (issue #193). Items are separated by white space or by a comma that starts the next
     `key=`: lm-eval reads `--gen_kwargs max_new_tokens=1024,do_sample=False` as two items, so the same text is read
-    as the same two items here instead of as one value `1024,do_sample=False` (issue #409). A comma inside a value
-    (`until=['a','b']`) does not start a key, so the value keeps it and two different stop lists stay two settings
-    (PR #449 review round 1).
+    as the same two items here instead of as one value `1024,do_sample=False` (issue #409). A separator inside a
+    quoted or bracketed value (`until=['a','b']`, `until='stop,max_new_tokens=8'`) belongs to the value, so two
+    different stop lists stay two settings and text inside a value is not read as another key (PR #449 review
+    rounds 1 and 2).
     """
-    import re
-
     out: dict[str, Any] = {}
-    for item in re.split(r"\s+|,(?=\s*[A-Za-z_][\w.]*=)", str(text)):
-        item = item.strip()
+    for item in _gen_kwargs_items(str(text)):
         if "=" not in item:
             continue
         key, value = item.split("=", 1)
