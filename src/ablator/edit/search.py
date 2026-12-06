@@ -181,6 +181,7 @@ class StrengthSearch:
         row_offset: int = 0,  # where this run's rows sit in the stored basis (issue #44)
         # Layers the caller took out of the edit set (issue #140). A layer the caller excluded is not a layer that
         # measured zero strength: the run read nothing on it.
+        exclude_layers: list[int] | None = None,
         # What the config named for the choice (issue #141). A run that named nothing runs the rule every
         # recorded run used, and the record says which side of the answer came from the config.
         objectives: list[dict] | None = None,
