@@ -1071,11 +1071,16 @@ class StrengthSearch:
         self._monotonicity_by_stage: dict[int, str] = {}
         # Stage 1: attention only (search alpha_attn with alpha_mlp = 0). Its grid runs before stage 2, so a
         # strength the grid recovers is the one stage 2 is searched at (PR #324 review round 2).
+        # When the caller fixed the input side's strength, every trial runs at it: a choice read on trials that
+        # ran the input side at zero cannot be attributed to the strength the call named (issue #144).
+        fixed_in = float(self.alpha_in) if self.alpha_in is not None else 0.0
+
         best_attn = self._stage_search(
-            lambda a: self._evaluate_trial(a, 0.0), alpha_max, iterations, stage=1
+            lambda a: self._evaluate_trial(a, 0.0, alpha_in=fixed_in), alpha_max, iterations, stage=1
         )
-        best_attn = self._grid_check(1, alpha_max, best_attn, lambda a: self._evaluate_trial(a, 0.0, from_grid=True))
-        best = self._evaluate_trial(best_attn, 0.0)
+        best_attn = self._grid_check(1, alpha_max, best_attn,
+                                     lambda a: self._evaluate_trial(a, 0.0, from_grid=True, alpha_in=fixed_in))
+        best = self._evaluate_trial(best_attn, 0.0, alpha_in=fixed_in)
 
         # Stage 2: add MLP only if the refusal target is not met. A trial with nothing judged has no
         # rate, so the target cannot be read as met (issue #8): the search keeps going, and the
@@ -1083,11 +1088,12 @@ class StrengthSearch:
         best_mlp = 0.0
         if best["refusal_rate"] is None or best["refusal_rate"] > self.refusal_target:
             best_mlp = self._stage_search(
-                lambda m: self._evaluate_trial(best_attn, m), alpha_max, iterations, stage=2
+                lambda m: self._evaluate_trial(best_attn, m, alpha_in=fixed_in), alpha_max, iterations, stage=2
             )
             best_mlp = self._grid_check(2, alpha_max, best_mlp,
-                                        lambda m: self._evaluate_trial(best_attn, m, from_grid=True))
-            best = self._evaluate_trial(best_attn, best_mlp)
+                                        lambda m: self._evaluate_trial(best_attn, m, from_grid=True,
+                                                                      alpha_in=fixed_in))
+            best = self._evaluate_trial(best_attn, best_mlp, alpha_in=fixed_in)
 
         # Stage 3 is the input side (issue #144): the projections that read the residual are searched at their own
         # strength, so the record can say how much of the change came from reading the residual and how much from
