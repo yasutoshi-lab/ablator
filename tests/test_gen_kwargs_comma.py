@@ -91,3 +91,10 @@ def test_a_json_object_is_read_as_the_harness_cli_reads_it():
     assert parse_gen_kwargs('{"max_new_tokens":1024,"do_sample":false}') == {"max_new_tokens": 1024,
                                                                              "do_sample": False}
     assert generation_budget('{"max_new_tokens":1024} max_new_tokens=8') == 1024
+
+
+def test_a_budget_named_as_null_stops_the_run():
+    """PR #449 review round 9: a null budget is not a budget left out."""
+    with pytest.raises(ValueError, match="null"):
+        generation_budget('{"max_new_tokens":null}')
+    assert generation_budget('{"do_sample":false}') is None

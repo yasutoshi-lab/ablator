@@ -141,8 +141,14 @@ def generation_budget(gen_kwargs: str) -> int | None:
     if bare:
         raise ValueError(f"the gen kwargs {gen_kwargs!r} hold {bare!r}, which is not `key=value`, and the harness "
                          "refuses it")
-    value = parse_gen_kwargs(gen_kwargs).get("max_new_tokens")
+    parsed = parse_gen_kwargs(gen_kwargs)
+    value = parsed.get("max_new_tokens")
     if value is None:
+        # A budget named as null is not a budget left out: the harness falls back to its own default, which the run
+        # would not record (PR #449 review round 9).
+        if "max_new_tokens" in parsed:
+            raise ValueError(f"max_new_tokens is named as null in the gen kwargs {gen_kwargs!r}, so the harness "
+                             "would run under its own default, not a budget the run names")
         return None
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ValueError(f"max_new_tokens={value!r} in the gen kwargs {gen_kwargs!r} is not a positive integer, so "
