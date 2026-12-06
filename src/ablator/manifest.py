@@ -122,7 +122,9 @@ def _take_access(staged: Path, target: Path) -> bool:
     """Carry the record's mode, extended attributes and group onto the staged file, with this write's times; False
     when it cannot take them."""
     record = target.stat()
-    if os.stat(staged).st_uid != record.st_uid:
+    # A record with another hard link is shared by that link too, and a rename would leave it on the old content,
+    # so it is written in place (PR #439 review round 7).
+    if record.st_nlink > 1 or os.stat(staged).st_uid != record.st_uid:
         return False
     try:
         shutil.copystat(target, staged)
@@ -133,7 +135,21 @@ def _take_access(staged: Path, target: Path) -> bool:
             os.chown(staged, -1, record.st_gid)
     except OSError:
         return False
-    return stat.S_IMODE(os.stat(staged).st_mode) == stat.S_IMODE(record.st_mode)
+    # copystat adds the record's extended attributes but leaves any the staged file took from the dir (a default
+    # ACL), so the two sets are compared whole: a staged file that would grant more than the record did is not put
+    # in its place (PR #439 review round 7).
+    return (stat.S_IMODE(os.stat(staged).st_mode) == stat.S_IMODE(record.st_mode)
+            and _xattrs(staged) == _xattrs(target) is not None)
+
+
+def _xattrs(path: Path) -> dict[str, bytes] | None:
+    """The file's extended attributes, or None when they cannot be read; an empty dict where the system has none."""
+    if not hasattr(os, "listxattr"):
+        return {}
+    try:
+        return {name: os.getxattr(path, name) for name in os.listxattr(path)}
+    except OSError:
+        return None
 
 
 def append_event(run_dir: Path, manifest: dict[str, Any], event: str, *, status: str = "ok", **details: Any) -> None:

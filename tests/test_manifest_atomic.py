@@ -166,3 +166,25 @@ def test_the_record_carries_this_writes_time_and_a_closed_dir_is_written_in_plac
     finally:
         os.chmod(tmp_path / "run", 0o755)
     assert target.stat().st_ino == inode and m.load(tmp_path / "run")["events"][-1]["event"] == "b"
+
+
+def test_a_hard_linked_record_and_a_staged_file_with_extra_attributes_are_written_in_place(tmp_path, monkeypatch):
+    """PR #439 review round 7."""
+    import os
+
+    man = m.init_manifest(tmp_path / "run", model="x", config="c")
+    target = tmp_path / "run" / m.MANIFEST_NAME
+    os.link(target, tmp_path / "other.yaml")
+    m.append_event(tmp_path / "run", man, "a", v=1)
+    assert m.load(tmp_path / "run")["events"][-1]["event"] == "a"
+    assert (tmp_path / "other.yaml").read_text(encoding="utf-8") == target.read_text(encoding="utf-8")
+    os.unlink(tmp_path / "other.yaml")
+
+    # A staged file that carries an attribute the record does not (a default ACL the dir hands it) is not put in
+    # the record's place.
+    inode = target.stat().st_ino
+    real = m._xattrs
+    monkeypatch.setattr(m, "_xattrs", lambda path: {"system.posix_acl_access": b"x"}
+                        if ".tmp" in str(path) else real(path))
+    m.append_event(tmp_path / "run", man, "b", v=1)
+    assert target.stat().st_ino == inode and m.load(tmp_path / "run")["events"][-1]["event"] == "b"
