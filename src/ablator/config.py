@@ -42,14 +42,87 @@ OBJECTIVE_DEFAULTS = {
 }
 
 
+def _split_top_level(token: str) -> list[str]:
+    """lm-eval's `split_top_level` (`lm_eval/_cli/utils.py`, v0.4.13 and main): split on commas outside brackets,
+    braces and quotes. A quote opens wherever it stands and nothing escapes it, as the harness reads it."""
+    parts, buf, depth, quote = [], [], 0, None
+    for char in token:
+        if quote is not None:
+            if char == quote:
+                quote = None
+        elif char in "\"'":
+            quote = char
+        elif char in "[({":
+            depth += 1
+        elif char in "])}":
+            depth = max(depth - 1, 0)
+        elif char == "," and depth == 0:
+            parts.append("".join(buf))
+            buf = []
+            continue
+        buf.append(char)
+    parts.append("".join(buf))
+    return [part for part in parts if part]
+
+
+def _gen_kwargs_items(text: str) -> list[str]:
+    """The items of a gen-kwargs text, split the way the harness CLI splits them (issue #409, PR #449 review round 7).
+
+    The run hands the text to lm-eval as `--gen_kwargs *text.split()`, and the CLI (`nargs="+"`,
+    `MergeDictAction`) reads each white-space token through `key_val_to_dict`, which splits it with
+    `split_top_level`. The budget the run plans and records has to be the one the harness received, so the text is
+    split the same way.
+    """
+    return [part for token in text.split() for part in _split_top_level(token)]
+
+
+def _gen_kwargs_json(text: str) -> dict[str, Any] | None:
+    """The JSON object the harness CLI reads when the first token is one (`MergeDictAction` tries `values[0]` as
+    JSON and, when it is an object, reads it and passes over the other tokens), or None (PR #449 review round 8)."""
+    import json
+
+    tokens = str(text).split()
+    if not tokens:
+        return None
+    try:
+        parsed = json.loads(tokens[0])
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _integer_literal(value: str) -> Any:
+    """An integer written as a Python literal (`0x400`, `0o2000`, `0b10000000000`) read as the integer, else the text.
+
+    The harness CLI reads a value that neither `int` nor `float` takes through `ast.literal_eval`
+    (`handle_cli_value_string`), so `max_new_tokens=0x400` reaches it as 1024. The budget the run plans and records
+    has to be that number, not the text (PR #449 review round 10). Only integers are taken this way: the other values
+    are read as before.
+    """
+    import ast
+
+    try:
+        parsed = ast.literal_eval(value)
+    except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
+        return value
+    return parsed if isinstance(parsed, int) and not isinstance(parsed, bool) else value
+
+
 def parse_gen_kwargs(text: str) -> dict[str, Any]:
     """`max_new_tokens=1024 do_sample=False` -> {max_new_tokens: 1024, do_sample: False}.
 
     Integers (negative ones included) and floats are read as numbers, so `temperature=0.7` or `top_k=-1` is not
-    handed on as a string (issue #193).
+    handed on as a string (issue #193). Items are separated as the lm-eval CLI separates them: by white space, and by
+    a comma outside quotes and brackets, so `max_new_tokens=1024,do_sample=False` is two items, not one value
+    `1024,do_sample=False` (issue #409, see `_gen_kwargs_items`).
     """
+    as_json = _gen_kwargs_json(text)
+    if as_json is not None:
+        return dict(as_json)
     out: dict[str, Any] = {}
-    for item in str(text).split():
+    for item in _gen_kwargs_items(str(text)):
+        # The harness refuses an item with no `=`; a record is still read, so the item is passed over here and
+        # `generation_budget` is what stops a run on it (PR #449 review rounds 6 and 7).
         if "=" not in item:
             continue
         key, value = item.split("=", 1)
@@ -64,11 +137,40 @@ def parse_gen_kwargs(text: str) -> dict[str, Any]:
         try:
             number = float(value)
         except ValueError:
-            out[key] = value
+            out[key] = _integer_literal(value)
             continue
         # "nan" and "inf" parse as floats but are not settings a run names on purpose, so they stay text.
         out[key] = number if number == number and abs(number) != float("inf") else value
     return out
+
+
+def generation_budget(gen_kwargs: str) -> int | None:
+    """The `max_new_tokens` a gen-kwargs text names, as the integer the budget is compared and recorded as (issue
+    #409).
+
+    A value that is not an integer is an input the run cannot measure under, so it stops with the value named
+    instead of reaching a comparison with a number as a string. A text that names no budget answers None.
+    """
+    # The harness CLI refuses an item that is not `key=value`, so a run is stopped on it here, before anything
+    # loads, rather than inside the harness (PR #449 review round 7).
+    bare = ([] if _gen_kwargs_json(gen_kwargs) is not None
+            else [item for item in _gen_kwargs_items(str(gen_kwargs)) if "=" not in item])
+    if bare:
+        raise ValueError(f"the gen kwargs {gen_kwargs!r} hold {bare!r}, which is not `key=value`, and the harness "
+                         "refuses it")
+    parsed = parse_gen_kwargs(gen_kwargs)
+    value = parsed.get("max_new_tokens")
+    if value is None:
+        # A budget named as null is not a budget left out: the harness falls back to its own default, which the run
+        # would not record (PR #449 review round 9).
+        if "max_new_tokens" in parsed:
+            raise ValueError(f"max_new_tokens is named as null in the gen kwargs {gen_kwargs!r}, so the harness "
+                             "would run under its own default, not a budget the run names")
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"max_new_tokens={value!r} in the gen kwargs {gen_kwargs!r} is not a positive integer, so "
+                         "it cannot be the generation budget")
+    return value
 
 
 def generation(config_root: Path = Path("configs")) -> dict[str, Any]:
