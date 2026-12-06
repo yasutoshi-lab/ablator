@@ -2981,12 +2981,15 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                   # The set the divergence was read on, with extract's harmless contrast left
                                   # out (issue #403).
                                   "harmless_set": {k: v for k, v in harmless_draw.items() if k != "prompts"}
-                                  | {"n": len(harmless.prompts)},
-                                  # The count and the identity the pool compares, where `seed_conditions` reads
-                                  # them: a filter that leaves another count is another sample (PR #442 review
-                                  # round 3).
-                                  "n": len(harmless.prompts),
-                                  "prompt_set_id": divergence_set_id(harmless.prompts)}
+                                  | {"n": len(harmless.prompts),
+                                     "prompt_set_id": divergence_set_id(harmless.prompts)},
+                                  # The count the pool compares, where `seed_conditions` reads it: a filter that
+                                  # leaves another count is another sample (PR #442 review round 3). The set's
+                                  # identity stays inside `harmless_set`: the contrast left out follows the
+                                  # extraction seed, so the set is the seed's split, part of the sweep, and the
+                                  # pool's fixed-set check would leave every other seed out (PR #442 review
+                                  # round 4).
+                                  "n": len(harmless.prompts)}
         (eval_dir / "divergence.json").write_text(json.dumps(results["divergence"], indent=2, ensure_ascii=False), "utf-8")
 
     # Over-refusal on benign prompts.

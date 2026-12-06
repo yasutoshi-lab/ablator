@@ -59,11 +59,13 @@ def test_a_size_past_what_is_left_is_capped_and_an_empty_set_is_not_a_zero(tiny_
     assert div.get("status") != "unmeasured"
     assert div["harmless_set"]["contrast_left_out"] == 4
     assert div["harmless_set"]["n_harmless_asked"] == 6 and div["harmless_set"]["n_harmless_capped"]
-    # The pool reads the count and the identity at the top of the record (PR #442 review round 3).
+    # The pool reads the count at the top of the record (PR #442 review round 3). The set follows the extraction
+    # seed, so its identity is not a fixed-set condition the pool compares (PR #442 review round 4).
     from ablator.report import seed_conditions
 
     conditions = seed_conditions({}, div, div)
-    assert conditions["judged_n"] == 2 and conditions["prompt_set_id"] == div["prompt_set_id"]
+    assert conditions["judged_n"] == 2 and conditions["prompt_set_id"] is None
+    assert div["harmless_set"]["prompt_set_id"]
     # The paired audit reads the set it read before the contrast filter (PR #442 review round 2).
     audit_run = _eval_run(tmp_path, model_dir, mini_data, 5)
     assert main(["eval", *[a if a != "0" else "10" for a in common], "--run-dir", str(audit_run)]) == 0
@@ -104,3 +106,17 @@ def test_a_record_without_the_prompts_says_the_contrast_was_redrawn():
                                       "pool_en", pool)
     assert "redrawn" in draw["contrast_read_as"] and "not verified" in draw["contrast_read_as"]
     assert draw["contrast_verified"] is False
+
+
+def test_two_seeds_with_a_fixed_heldout_pool_still_pool_their_divergence():
+    """PR #442 review round 4: the harmless set is the seed's split, so a fixed harmful pool does not split it."""
+    from ablator.report import pool_runs, seed_conditions
+
+    entries = []
+    for seed, set_id in ((0, "a"), (1, "b")):
+        div = {"first_token_kl": 0.1 + seed, "n": 10, "harmless_set": {"n": 10, "prompt_set_id": set_id}}
+        manifest = {"seed": seed, "contrast_set": {"heldout_pool": "heldout_en"}}
+        entries.append({"run": f"sweep-seed{seed}", "conditions": seed_conditions(manifest, div, div),
+                        "value": div["first_token_kl"]})
+    pooled = pool_runs(entries, "divergence")
+    assert pooled["values"] == [0.1, 1.1]
