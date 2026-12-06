@@ -1881,7 +1881,14 @@ def cmd_edit(args: argparse.Namespace) -> int:
         """
         manifest_mod.append_event(run_dir, manifest, "edit", status="not applied", arm=args.arm,
                                   rank_cap_requested=args.rank, seed=args.seed,
-                                  reason=result.get("choice_read_on"), **_scorer_block(result))
+                                  reason=result.get("choice_read_on"),
+                                  # The space the run searched and the trials that read no direction are kept, so a
+                                  # run that searched and chose nothing is not read as a run that measured zero on
+                                  # every point (issue #140).
+                                  shape_space=result.get("shape_space"),
+                                  m_tests_read_on=result.get("m_tests_read_on"),
+                                  shape_trials=result.get("shape_trials"),
+                                  **_scorer_block(result))
         print(f"NO CHOICE: {result.get('choice_read_on')} (issue #141). No edit was applied.")
         return 1
 
