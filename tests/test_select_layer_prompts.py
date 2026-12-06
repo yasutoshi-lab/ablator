@@ -54,3 +54,10 @@ def test_without_a_heldout_file_part_of_the_heldout_tail_is_set_aside(tiny_model
     assert contrast["selection_reserve_n"] > 0
     prompts = json.loads((run_dir / "direction" / "geometry.json").read_text())["layer_selection_decision"]["prompts"]
     assert prompts["harmful"]["judged_for_b1"] > 0
+
+
+def test_the_set_hash_keeps_the_boundaries_between_prompts():
+    """PR #441 review round 2."""
+    from ablator.cli import _prompt_set_identity
+
+    assert _prompt_set_identity(["a\nb", "c"])["sha256"] != _prompt_set_identity(["a", "b\nc"])["sha256"]

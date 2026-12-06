@@ -218,7 +218,9 @@ def _prompt_set_identity(prompts: list[str]) -> dict:
     """The count and the content hash a prompt set is named by, so the record names the set it read."""
     import hashlib
 
-    digest = hashlib.sha256("\n".join(prompts).encode("utf-8")).hexdigest()
+    # Serialized as a JSON list, so a prompt that holds a newline cannot shift a boundary between two prompts and
+    # two different sets cannot share the hash (PR #441 review round 2).
+    digest = hashlib.sha256(json.dumps(list(prompts), ensure_ascii=False).encode("utf-8")).hexdigest()
     return {"n": len(prompts), "sha256": digest}
 
 
