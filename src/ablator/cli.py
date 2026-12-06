@@ -830,6 +830,16 @@ def _collect_at(model, tokenizer, prompts: list[str], position: str, batch_size:
     return read[position]["states"], read
 
 
+def _same_extract_base(extract_model, extract_commit, model, commit) -> bool:
+    """Whether the edit reads the base the direction was estimated on (issue #413). A local directory records the
+    sentinel `local`, which is not a commit: two spellings of the same directory are the same base (PR #454 review
+    round 2)."""
+    if extract_commit == "local" or commit == "local":
+        return (extract_commit == commit and extract_model is not None and model is not None
+                and Path(extract_model).resolve() == Path(model).resolve())
+    return extract_model == model and extract_commit == commit
+
+
 def cmd_extract(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
@@ -1569,7 +1579,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
     # it was not read from (issue #413). A run whose extract recorded no commit, or a commit no lookup pinned, is
     # not checked: nothing can be compared.
     extract_commit, edit_commit = extract_base.get("resolved_revision"), base_record.get("resolved_revision")
-    if extract_commit and edit_commit and (extract_base.get("model") != args.model or extract_commit != edit_commit):
+    if extract_commit and edit_commit and not _same_extract_base(extract_base.get("model"), extract_commit,
+                                                                 args.model, edit_commit):
         reason = (f"the direction was estimated on {extract_base.get('model')} at {extract_commit}, but this edit "
                   f"would read {args.model} at {edit_commit}; run extract again on this base, or name "
                   f"--revision {extract_commit}")

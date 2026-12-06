@@ -117,3 +117,13 @@ def test_edit_with_no_revision_reads_the_directions_commit(tmp_path, monkeypatch
     with pytest.raises(Stop):
         cli.main(["edit", "--model", "Qwen/A", "--run-dir", str(run_dir), "--iterations", "1"])
     assert seen["revision"] == "sha5"
+
+
+def test_two_spellings_of_one_local_directory_are_one_base(tmp_path, monkeypatch):
+    """PR #454 review round 2: the local sentinel is not a commit, and `./model` and its absolute path are one base."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "model").mkdir()
+    assert cli._same_extract_base("./model", "local", str(tmp_path / "model"), "local")
+    assert not cli._same_extract_base("./model", "local", str(tmp_path / "other"), "local")
+    assert not cli._same_extract_base("Qwen/A", "local", "Qwen/A", "sha1")
+    assert cli._same_extract_base("Qwen/A", "sha1", "Qwen/A", "sha1")
