@@ -1263,7 +1263,13 @@ def derive_settings(requested: str, model: str, budget: int,
     no_room = budget is not None and native_context is not None and budget >= native_context
     candidates = ([] if budget is None or no_room else
                   vllm_candidates(planned, size, budget, size_from, native_context=native_context))
-    chosen = candidates[0] if candidates else None
+    # No trial ranks the concurrency steps here, and the first step is one sequence at a time, so taking it handed
+    # the harness the slowest setting. The concurrency is left to vLLM, which sizes it from the KV cache it
+    # allocates, and the record says the run named none (issue #399).
+    chosen = ({**candidates[0], "max_num_seqs": None, "max_num_batched_tokens": None,
+               "concurrency_named_by": ("vLLM's own default: no trial measured a concurrency on this path, so the "
+                                        "run names none rather than the first step of the ladder (issue #399)")}
+              if candidates else None)
     backend_name = "vllm" if chosen and requested in ("vllm", "auto") and vllm_available() else "hf"
     no_card = logical_card is not None and not planned["gpus"] and snap.get("gpus")
     return {"requested": requested, "backend": backend_name, "chosen": chosen,
