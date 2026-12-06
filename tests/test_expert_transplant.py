@@ -164,8 +164,9 @@ def test_the_count_the_run_named_and_the_divisor_are_two_different_sides():
 
     # A count past the rows the tensor carries cannot name more experts than the shape put, and the record says so
     # instead of reading a classification of zeros for the missing rows.
-    short = classify_experts({}, 6, direction, "static_projection", rows=torch.ones(2, HIDDEN), safety_count=5)
-    assert short["safety"] == [1, 0] and "past the 2 rows this tensor carries" in short["safety_count_named_by"]
+    short = classify_experts({}, 6, direction, "static_projection",
+                             rows=torch.tensor([[2.0, 0.0, 0.0], [1.0, 0.0, 0.0]]), safety_count=5)
+    assert short["safety"] == [0, 1] and "past the 2 rows this tensor carries" in short["safety_count_named_by"]
 
     # On the statistics the sign decides the side, so a count the run named can only shorten the list the sign put.
     scale = {"mapping": "difference", "per_layer": {0: {"scale": [0.4, -0.2, 0.9, 0.1, -0.5, 0.3], "excluded": []}}}

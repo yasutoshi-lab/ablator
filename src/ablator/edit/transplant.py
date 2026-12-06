@@ -259,7 +259,10 @@ def replay_recorded_transplant(model, edit_block: dict) -> dict:
                                      "expert": int(expert),
                                      "named_as": "the record named an expert past the rows this tensor carries"})
                 continue
-            view[int(expert)] = torch.tensor(values, dtype=parameter.dtype)
+            # The rows are put back on the model the reconstruction measures, not on a tensor autograd has to
+            # build a graph for (issue #136, review round 3).
+            with torch.no_grad():
+                view[int(expert)] = torch.tensor(values, dtype=parameter.dtype)
             put.append(int(expert))
         if put:
             replayed.append({"layer": entry.get("layer"), "parameter": entry.get("parameter"), "experts": put,
@@ -373,7 +376,8 @@ def apply_transplant(model, blend: float, classification: str, direction: torch.
             # The rows are put back on the tensor the arm read: a module's own weight, or the slice the fused
             # parameter carries for that expert (issue #132, #136).
             for j, values in result["rows_written"].items():
-                entry["rows"][int(j)] = torch.tensor(values, dtype=entry["rows"].dtype)
+                with torch.no_grad():
+                    entry["rows"][int(j)] = torch.tensor(values, dtype=entry["rows"].dtype)
     return {"blended": wrote_any, "classification": classification, "blend": float(blend),
             "classification_read_per_tensor": True,
             "layers": wrote, "parameters_not_read": not_read,
