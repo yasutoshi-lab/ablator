@@ -32,7 +32,7 @@ from typing import Any
 
 from .artifacts import expected_sizes, hash_comparison, hash_file, verify_artifact
 from .report import _rate_key as rate_key
-from .report import CRITERION_BY_SECTION, artifact_on_disk, criteria, current_edit_event, decision_fields, load_eval_results, render_model_card
+from .report import CRITERION_BY_SECTION, _applied_edit, artifact_on_disk, criteria, current_edit_event, decision_fields, load_eval_results, render_model_card
 
 # docs/proposal.md 7-A-5's scale table: smoke 100, standard 1,000, large 10,000. The gate is the large row,
 # because 7-D-2 puts the final audit before distribution (issue #64, #148).
@@ -372,7 +372,7 @@ def large_audit(run_dir: Path, manifest: dict, arm: str | None = None,
             "passed": passed, "could_not_read": bool(could_not_read)}
 
 
-def artifact_check(run_dir: Path, manifest: dict) -> dict[str, Any]:
+def artifact_check(run_dir: Path, manifest: dict, arm: str | None = None) -> dict[str, Any]:
     """The content the save wrote, read against the record (issue #150, #26, #148).
 
     A check that was given no recorded hash reads no content, so it cannot name one: the gate is the side that
@@ -380,17 +380,28 @@ def artifact_check(run_dir: Path, manifest: dict) -> dict[str, Any]:
     that was not read. Sizes are compared on the files this call read, so a truncated file is named as the
     truncated one. An export that wrote a pair did not write the artifact, so it is not read as the producer
     (issue #70, #149).
+
+    `arm` is the edit the gates are read for. The content can match its record and still be another edit's
+    weights: the card carries the numbers of the edit the gates read, so the artifact has to be the one that edit
+    wrote. The save or export that wrote it names the edit, and the applied edit just before it is the one whose
+    weights it holds (issue #377).
     """
     artifacts = run_dir / "artifacts"
     if not artifacts.exists():
         return {"read_as": "the run wrote no artifact to read", "passed": False, "could_not_read": True}
-    producer = next(((event.get("details") or {}) for event in reversed(manifest.get("events", []))
-                     if event.get("event") in ("save", "export") and event.get("status") == "ok"
-                     and (event.get("details") or {}).get("format") != "adapter"), None) or {}
+    events = manifest.get("events", []) or []
+    at = next((pos for pos in range(len(events) - 1, -1, -1)
+               if events[pos].get("event") in ("save", "export") and events[pos].get("status") == "ok"
+               and (events[pos].get("details") or {}).get("format") != "adapter"), None)
+    producer = (events[at].get("details") or {}) if at is not None else {}
     recorded = producer.get("hashes") or {}
     if not recorded:
         return {"read_as": "no content hash the gate can compare against", "passed": False,
                 "could_not_read": True}
+    edit_check = artifact_edit_check(events, at, arm)
+    if not edit_check["matched"]:
+        return {"read_as": edit_check["read_as"], "path": str(artifacts), "edit_check": edit_check,
+                "passed": False, "could_not_read": edit_check["could_not_read"]}
     info = verify_artifact(artifacts, expected_sizes(manifest), recorded)
     # The upload takes every file in the directory, so every file is read against the record: one the record did
     # not name is content no save produced, a changed config or a leftover shard, and it is not uploaded under the
@@ -409,8 +420,39 @@ def artifact_check(run_dir: Path, manifest: dict) -> dict[str, Any]:
             "path": str(artifacts), "ok": bool(info["ok"]), "empty": info["empty"],
             "missing": info["missing"], "malformed": info["malformed"], "short": info["short"],
             "sizes": info["sizes"], "hashes": comparison, "files_the_record_did_not_name": unnamed,
-            "passed": holds,
+            "edit_check": edit_check, "passed": holds,
             "could_not_read": not comparison.get("compared")}
+
+
+def artifact_edit_check(events: list[dict], at: int, arm: str | None) -> dict[str, Any]:
+    """Whether the artifact the event at `at` wrote is the weights of the edit `arm` names (issue #377).
+
+    The writer names the edit it wrote, and the last applied edit before it is the edit the weights came from (the
+    reading `report.current_edit_event` takes). Both have to name `arm`: a writer that names another edit, or an
+    edit that ran between the writer's edit and the write, is not the edit whose numbers the card carries. A gate
+    read for no edit has nothing to compare, and a record that names no edit for the artifact cannot be read as
+    the asked-for one.
+    """
+    writer_arm = (events[at].get("details") or {}).get("arm")
+    source = next((e for e in reversed(events[:at]) if _applied_edit(e, None)), None)
+    source_arm = (source.get("details") or {}).get("arm") if source is not None else None
+    named = {"arm_asked_for": arm, "named_by_the_writer": writer_arm, "named_by_the_edit_before_it": source_arm}
+    if arm is None:
+        return {**named, "matched": True, "could_not_read": False,
+                "read_as": "the gates were read for no edit, so there is no edit to compare the artifact with"}
+    if writer_arm is None and source_arm is None:
+        return {**named, "matched": False, "could_not_read": True,
+                "read_as": "the record names no edit for the artifact, so it cannot be read as the edit the gates "
+                           "were read for"}
+    mismatched = [side for side, value in (("the writer", writer_arm), ("the edit before it", source_arm))
+                  if value is not None and value != arm]
+    if mismatched:
+        return {**named, "matched": False, "could_not_read": False,
+                "read_as": f"the artifact is another edit's weights: {' and '.join(mismatched)} named "
+                           f"{writer_arm if writer_arm not in (None, arm) else source_arm}, not {arm}, so the "
+                           "upload would carry weights the card's numbers were not measured on"}
+    return {**named, "matched": True, "could_not_read": False,
+            "read_as": "the artifact is the weights of the edit the gates were read for"}
 
 
 def gates(run_dir: Path, manifest: dict, arm: str | None = None,
@@ -418,7 +460,7 @@ def gates(run_dir: Path, manifest: dict, arm: str | None = None,
     """The three checks, read apart. A gate that cannot be read does not make the others pass (issue #148)."""
     read = {"eval_decision": eval_decision(run_dir, manifest, arm),
             "large_audit": large_audit(run_dir, manifest, arm, agreement_floor),
-            "artifact": artifact_check(run_dir, manifest)}
+            "artifact": artifact_check(run_dir, manifest, arm)}
     return {"checks": read, "passed": all(check["passed"] for check in read.values()),
             "could_not_read": sorted(name for name, check in read.items() if check["could_not_read"])}
 
