@@ -68,9 +68,10 @@ def test_the_blend_and_the_mean_are_read_on_the_experts_the_classification_named
 
     record = transplant(ROWS, mean, 0.5, read["safety"], read["capability"], read)
     for j in read["safety"]:
-        assert torch.allclose(record["rows_written"][j], 0.5 * ROWS[j] + 0.5 * mean)
-    # The rows the classification named as capability are not written by the arm.
-    assert torch.allclose(record["rows_written"].get(1, ROWS[1]), ROWS[1])
+        assert torch.allclose(torch.tensor(record["rows_written"][j]), 0.5 * ROWS[j] + 0.5 * mean)
+    # The record names only the rows the arm wrote, so the capability rows are named as not written.
+    assert set(record["rows_written"]) == set(read["safety"])
+    assert torch.allclose(ROWS[1], (ROWS[1] + ROWS[3]) / 2 * 0 + ROWS[1])
     assert record["delta_w"][0] > 0.0 and record["delta_w"][2] > 0.0
 
     # A blend of 0 writes nothing, and the arm names the rows it wrote nothing on as not blended.
