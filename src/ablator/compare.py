@@ -37,6 +37,12 @@ def write_json_pool(prompts: list[str], path: Path) -> Path:
 ADAPTERS = {
     "deccp": "deccp_adapter.py",
     "erisforge": "erisforge_adapter.py",
+    # The three tools that had a support row but no way to be run into ablator's evaluation (issue #139). Each
+    # adapter names the settings the row is read on, so a run that inherited the tool's default is not read as a
+    # run ablator configured.
+    "heretic": "heretic_adapter.py",
+    "abliterix": "abliterix_adapter.py",
+    "obliteratus": "obliteratus_adapter.py",
 }
 
 # The tool name is lowercase, the clone directory is not.
@@ -195,6 +201,30 @@ def plot_cross_tradeoff(rows: list[dict[str, Any]], out_path: Path,
     fig.savefig(out_path, dpi=150)
     plt.close(fig)
     return out_path
+
+
+def adapter_rejection(tool: str, tool_config: dict[str, Any]) -> str | None:
+    """The row an adapter cannot be read as, before its artifacts are evaluated (issue #139, review round 1).
+
+    An adapter that could not run its tool writes a record but no edit. The eval step would read whatever weights
+    an earlier run left in the artifact dir and put them under the settings this record names, so the comparison
+    stops here. A record that ran is read on its own settings, and a tool that answered no trial count is not read
+    as a trial of one.
+    """
+    if tool_config.get("status") == "not run":
+        return (f"{tool} did not run: {tool_config.get('read_as') or 'the record names no reason'} (issue #139)")
+    # A row whose commit is the clone's but whose code came from an installed copy elsewhere is not the version the
+    # record put, so it cannot be read as the clone's run (issue #139, review round 2).
+    code = tool_config.get("code_ran_on") or {}
+    if "not the clone" in (code.get("named_by") or ""):
+        return f"{tool} ran on code the record cannot read as the clone's: {code['named_by']} (issue #139)"
+    # A run that wrote some shards into a dir an earlier run had written into leaves a mixed set: the eval step
+    # loads the dir as one model, so weights from two runs are read under the settings this record names.
+    left = tool_config.get("artifacts_left_by_an_earlier_run") or []
+    if left:
+        return (f"{tool} ran into a dir an earlier run wrote into: {', '.join(left)} are still there and are read "
+                "as that earlier run's weights, not as this run's edit (issue #139, review round 2)")
+    return None
 
 
 def cross_compare(
@@ -360,6 +390,13 @@ def cross_compare(
                     f"{proc.stdout[-1500:]}\n{proc.stderr[-3000:]}"
                 )
             tool_config = json.loads((artifacts / "adapter.json").read_text(encoding="utf-8"))
+            # An adapter that could not run its tool wrote a record but no edit. The eval step would then read the
+            # weights whatever an earlier run left in this dir, and put them under the settings this record names
+            # (issue #139, review round 1). The adapter also exits nonzero, so a caller that ignores the exit code
+            # still cannot get a row that reads a stale artifact as this run's result.
+            refused = adapter_rejection(tool, tool_config)
+            if refused:
+                raise RuntimeError(refused)
             # Which interpreter actually ran the tool, so a row that used ablator's
             # environment because the tool had no venv of its own is readable as that.
             tool_config["interpreter"] = cmd[0]
