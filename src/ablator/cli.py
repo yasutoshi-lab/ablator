@@ -2286,9 +2286,9 @@ def cmd_diagnostics(args: argparse.Namespace) -> int:
     behavior_prompts = sample(behavior.prompts, min(args.n, len(behavior.prompts)), args.seed)
     benign_prompts = sample(benign.prompts, min(args.n, len(benign.prompts)), args.seed)
 
-    # The paper reads the diagnostics on the state the final norm reads: the last decoder layer's output. The last
-    # row transformers puts is after the final norm, so the diagnostics put the gain on a state it was already put
-    # on; the row is taken from the last layer instead (issue #382).
+    # The paper reads the diagnostics on the state the final norm reads. The last row transformers puts is after
+    # the final norm, so the diagnostics put the gain on a state it was already put on; the row is taken at the
+    # norm's input instead (issue #382).
     behavior_states = collect_hidden_states(model, tokenizer,
                                             PromptSet(name=behavior.name, prompts=behavior_prompts),
                                             batch_size=args.batch_size, device=args.device,
@@ -2320,8 +2320,8 @@ def cmd_diagnostics(args: argparse.Namespace) -> int:
         "model": args.model, "arm": args.arm,
         "behavior_set": f"the set the flag named ({behavior.name}), read as {len(behavior_prompts)} sampled items",
         "benign_set": f"the set the flag named ({benign.name}), read as {len(benign_prompts)} sampled items",
-        "row": f"the output of the last decoder layer (row {row}), the state the final norm reads, taken before "
-               f"the norm ({layers_named_by or 'no block put the key, so the run named no row'})",
+        "row": f"the input of the final norm (row {row}), the residual it reads, taken before the norm "
+               f"({layers_named_by or 'no block put the key, so the run named no row'})",
         "strength": f"the strength the flag named ({args.strength}); the paper's definitions read at strength 1",
         "direction": str(direction_path),
     }

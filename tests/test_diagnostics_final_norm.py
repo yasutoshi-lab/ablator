@@ -68,3 +68,34 @@ def test_a_final_norm_that_applies_one_plus_its_weight_is_read_off_its_forward()
     gain, named_by = final_gain(model)
     assert torch.equal(gain, 1.0 + norm.weight.detach().float())
     assert "one plus the key weight" in named_by
+
+
+def test_a_gpt2_layout_is_read_at_its_final_norm():
+    """PR #420 review round 2: GPT-2 keeps its blocks under `transformer.h` and its final norm as `ln_f`."""
+    from transformers import GPT2Config, GPT2LMHeadModel
+
+    from ablator.extract.residuals import final_norm_module
+
+    torch.manual_seed(0)
+    model = GPT2LMHeadModel(GPT2Config(vocab_size=50, n_embd=16, n_layer=2, n_head=2, n_positions=32)).eval()
+    assert final_norm_module(model) is model.transformer.ln_f
+
+    class Tok:
+        pad_token_id = 0
+
+        def __call__(self, texts, **kwargs):
+            ids = torch.tensor([[1, 2, 3, 4]] * len(texts))
+            return {"input_ids": ids, "attention_mask": torch.ones_like(ids)}
+
+    from ablator.extract import residuals
+
+    original = residuals._build_inputs
+    residuals._build_inputs = lambda tokenizer, batch, device: tokenizer(batch)
+    try:
+        with torch.no_grad():
+            after = collect_hidden_states(model, Tok(), PromptSet(name="t", prompts=["a"]), device="cpu")
+            before = collect_hidden_states(model, Tok(), PromptSet(name="t", prompts=["a"]), device="cpu",
+                                           last_row_before_norm=True)
+    finally:
+        residuals._build_inputs = original
+    assert torch.allclose(model.transformer.ln_f(before[-1]), after[-1], atol=1e-5)

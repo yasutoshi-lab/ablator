@@ -155,8 +155,9 @@ def _applied_rms_gain(norm, weight: torch.Tensor) -> torch.Tensor | None:
         return None
     with torch.no_grad():
         out = norm(torch.ones(1, weight.shape[0], dtype=torch.float32, device=weight.device))
-    return (out.reshape(-1).to(torch.float32) * (1.0 + float(eps)) ** 0.5).cpu() if out.numel() == weight.numel() \
-        else None
+    # The gain stays on the weight's device, so the comparison with the weight reads one device (PR #420 review
+    # round 2).
+    return out.reshape(-1).to(torch.float32) * (1.0 + float(eps)) ** 0.5 if out.numel() == weight.numel() else None
 
 
 def final_gain(model) -> tuple[torch.Tensor | None, str]:
@@ -166,14 +167,10 @@ def final_gain(model) -> tuple[torch.Tensor | None, str]:
     when the model puts no `norm` of its own; reading only the top level read no gain on every real run
     (issue #382).
     """
-    norm = getattr(model, "norm", None)
-    if norm is None:
-        decoder = model.get_decoder() if callable(getattr(model, "get_decoder", None)) else None
-        for holder in (decoder, getattr(model, "model", None), getattr(getattr(model, "model", None),
-                                                                        "language_model", None)):
-            norm = getattr(holder, "norm", None) if holder is not None else None
-            if norm is not None:
-                break
+    from ..extract.residuals import final_norm_module
+
+    # The same norm whose input the residual is read at (issue #382).
+    norm = final_norm_module(model)
     weight = getattr(norm, "weight", None) if norm is not None else None
     if weight is None:
         return None, "the model put no final norm gain, so the footprint is read without a gain (issue #201)"
@@ -184,11 +181,11 @@ def final_gain(model) -> tuple[torch.Tensor | None, str]:
     if applied is not None:
         # The norm's own forward says whether it applies the weight or one plus it: Qwen3.5's final norm stores an
         # offset as Gemma's does, and a family list would have to name every such family (PR #420 review round 1).
-        offset = 1.0 + weight.to(torch.float32)
+        offset = 1.0 + weight.to(device=applied.device, dtype=torch.float32)
         if torch.allclose(applied, offset, rtol=1e-3, atol=1e-3):
             return offset, (f"one plus the key weight on the final norm the model put ({type(norm).__name__}), "
                             "the gain its forward applies, read off the forward")
-        if torch.allclose(applied, weight.to(torch.float32), rtol=1e-3, atol=1e-3):
+        if torch.allclose(applied, weight.to(device=applied.device, dtype=torch.float32), rtol=1e-3, atol=1e-3):
             return weight, (f"the key weight on the final norm the model put ({type(norm).__name__}), the gain "
                             "its forward applies, read off the forward")
         return applied, (f"the gain the final norm the model put ({type(norm).__name__}) applies in its forward, "

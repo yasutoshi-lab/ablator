@@ -59,6 +59,28 @@ def _build_inputs(tokenizer, prompts: list[str], device: str):
                              padding_side="left").to(device)
 
 
+FINAL_NORM_NAMES = ("norm", "ln_f", "final_layernorm", "final_layer_norm")
+
+
+def final_norm_module(model):
+    """The norm the model puts the last residual through before the head, or None (issue #382).
+
+    A causal LM holds it on its decoder (`model.model.norm`), GPT-2 on its transformer (`transformer.ln_f`), a
+    multimodal model on its language model; the model itself is read first, so a model that names it at the top
+    level is read as it puts it.
+    """
+    decoder = model.get_decoder() if callable(getattr(model, "get_decoder", None)) else None
+    inner = getattr(model, "model", None)
+    for holder in (model, decoder, inner, getattr(inner, "language_model", None), getattr(model, "transformer", None)):
+        if holder is None:
+            continue
+        for name in FINAL_NORM_NAMES:
+            norm = getattr(holder, name, None)
+            if norm is not None:
+                return norm
+    return None
+
+
 @torch.no_grad()
 def collect_hidden_states(
     model,
@@ -75,8 +97,9 @@ def collect_hidden_states(
     Returns a tensor of shape (num_layers + 1, num_prompts, hidden_size):
     index l < L is the residual stream entering layer l (hidden_states[l][..., -1, :]). Index L is what
     transformers puts last in `hidden_states`: the state after the final norm, not a residual (issue #249,
-    issue #382). `last_row_before_norm` puts the last decoder layer's own output there instead, the residual the
-    final norm reads, taken by a hook on that layer.
+    issue #382). `last_row_before_norm` puts the residual the final norm reads there instead, taken by a hook on
+    the input of that norm, so it does not depend on where the model keeps its decoder layers (PR #420 review
+    round 2).
     """
     device = device or real_device(model)
     prompts = prompt_set.prompts
@@ -84,12 +107,15 @@ def collect_hidden_states(
     captured: list[torch.Tensor] = []
     handle = None
     if last_row_before_norm:
-        from ..edit.weights import _decoder_layer_list
+        norm = final_norm_module(model)
+        if norm is None:
+            raise ValueError("the model puts no final norm under a name the run reads "
+                             f"({', '.join(FINAL_NORM_NAMES)}), so the residual it reads cannot be taken (issue #382)")
 
-        def keep(module, args, output):
-            captured.append((output[0] if isinstance(output, (tuple, list)) else output)[:, -1, :])
+        def keep(module, args):
+            captured.append(args[0][:, -1, :])
 
-        handle = _decoder_layer_list(model)[-1].register_forward_hook(keep)
+        handle = norm.register_forward_pre_hook(keep)
 
     try:
         for start in range(0, len(prompts), batch_size):
@@ -103,8 +129,8 @@ def collect_hidden_states(
             ]
             if last_row_before_norm:
                 if len(captured) != 1:
-                    raise ValueError(f"the last decoder layer ran {len(captured)} times in one forward, so its "
-                                     "output cannot be read as the residual the final norm reads (issue #382)")
+                    raise ValueError(f"the final norm ran {len(captured)} times in one forward, so its input "
+                                     "cannot be read as the one residual it reads (issue #382)")
                 last_token[-1] = captured[0].to(torch.float32).cpu()
             # (L+1, batch, hidden)
             all_states.append(torch.stack(last_token))
