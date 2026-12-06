@@ -315,7 +315,7 @@ def test_the_arm_writes_the_module_the_name_puts_on_the_router_side_and_skips_th
     assert record["path"] == "the weight the run wrote"
     # The statistics put the largest value on expert 0, so that is the row the arm picked, and the factor 0 writes
     # nothing on it. The row the arm did not pick stays as the model put it.
-    assert record["layers"][LAYER]["targets"] == [0]
+    assert record["layers"]["layers.0.router"]["targets"] == [0]
     assert torch.allclose(model.layers[0].router.weight[0], torch.zeros(HIDDEN))
     assert torch.equal(model.layers[0].router.weight[1], before[1])
     assert [s["module"] for s in record["modules_skipped"]] == ["layers.0.shared_expert_gate"]
@@ -342,9 +342,9 @@ def test_the_arm_writes_the_module_the_name_puts_on_the_router_side_and_skips_th
     assert hook_record["path"].startswith("the hook")
     # The record carries the numbers as lists, so the arm's record can be read without the tensor it wrote on.
     # The record names the rows the arm wrote by expert number, not the whole matrix.
-    picked = hook_record["layers"][LAYER]["targets"][0]
-    assert hook_record["layers"][LAYER]["rows_written"][picked] == [0.0, 0.0, 0.0]
-    assert hook_record["layers"][LAYER]["rows_left_alone"] == 3
+    picked = hook_record["layers"]["layers.0.router"]["targets"][0]
+    assert hook_record["layers"]["layers.0.router"]["rows_written"][picked] == [0.0, 0.0, 0.0]
+    assert hook_record["layers"]["layers.0.router"]["rows_left_alone"] == 3
 
 
 def test_the_search_space_names_the_points_the_run_named_and_the_variable_it_did_not():
@@ -415,7 +415,7 @@ def test_the_arm_writes_the_module_the_router_contains_when_the_rows_match_the_e
     assert record["modules_read"][0]["parameter_written"] == "layers.0.router.proj.weight"
     # The statistics put the largest value on expert 1, so that is the row the arm wrote; the row it did not pick
     # stays as the model put it.
-    assert record["layers"][LAYER]["targets"] == [1]
+    assert record["layers"]["layers.0.router"]["targets"] == [1]
     assert torch.allclose(model.layers[0].router.proj.weight[1], torch.zeros(HIDDEN))
     assert torch.equal(model.layers[0].router.proj.weight[0], before[0])
 
@@ -457,9 +457,9 @@ def test_an_arm_that_runs_without_statistics_picks_nothing_and_names_it():
     model = fake_model()
     model.config = {"num_experts": 4}
     record = apply_router_arm(model, "suppress", 2, -5.0, scale_record=None)
-    read = record["layers"][LAYER]["picked_by"]
+    read = record["layers"]["layers.0.router"]["picked_by"]
     assert read["experts"] == [] and "read no layer" in read["read_as"]
-    assert record["layers"][LAYER]["row_written"] if "row_written" in record["layers"][LAYER] else True
+    assert record["layers"]["layers.0.router"]["row_written"] if "row_written" in record["layers"]["layers.0.router"] else True
 
 
 def test_the_hook_is_attached_on_the_module_the_arm_read():
@@ -486,7 +486,7 @@ def test_the_hook_is_attached_on_the_module_the_arm_read():
     # rows as the module put them.
     # The row the arm picked is written as nothing, including its bias entry, which takes the same factor. The
     # other rows keep the entry the model put.
-    picked = record["layers"][LAYER]["targets"]
+    picked = record["layers"]["layers.0.router"]["targets"]
     bias_before = router.bias.detach().clone()
     expected = torch.tensor([0.0 if j in picked else float(before[j] @ x[0] + bias_before[j])
                              for j in range(EXPERTS)])
@@ -512,11 +512,12 @@ def test_the_hook_is_attached_on_the_module_that_carries_the_rows():
     router.proj = nn.Linear(HIDDEN, EXPERTS)
     model.layers[0].router = router
     record = apply_router_arm(model, "suppress", 1, -10.0, scale_record=scale_record([]), write_weights=False)
-    assert record["hook_modules"][LAYER] is router.proj
+    assert record["hook_modules"]["layers.0.router.proj"] is router.proj
 
     # The record keeps the arm's numbers as lists, so a hook that rebuilds them has to put them on the device the
     # forward reads. The test reads the device the input carries, not the device the record came from.
-    arm = record["layers"][LAYER]
+    arm = record["layers"]["layers.0.router"]
+    arm_key = "layers.0.router"
     # The record names the rows the arm wrote, not the whole matrix, so the hook is handed the matrix as the
     # module carries it.
     assert list(arm["rows_written"]) == [1] and arm["rows_left_alone"] == 3
@@ -559,7 +560,7 @@ def test_the_arm_writes_the_module_that_owns_the_parameter_and_the_hook_keeps_th
     record = apply_router_arm(model, "suppress", 1, -10.0, scale_record=scale_record([]), write_weights=False)
     assert record["modules_read"][0]["wrote_on"] == "layers.0.router.deep.proj"
     assert record["modules_read"][0]["parameter_written"] == "layers.0.router.deep.proj.weight"
-    assert record["layers"][LAYER]["storage_dtype"] == "bfloat16"
+    assert record["layers"]["layers.0.router"]["storage_dtype"] == "bfloat16"
 
     handles, _ = router_hook(model, record["layers"], record["hook_modules"], record["hook_rows"],
                           record["hook_bias"])
@@ -569,7 +570,7 @@ def test_the_arm_writes_the_module_that_owns_the_parameter_and_the_hook_keeps_th
     assert logits.dtype == torch.bfloat16
     # Under `follow_the_row` the picked row's bias entry takes the same operation as the row, so a factor of 0
     # writes the logit there as nothing. The other rows keep the entry the module carries.
-    picked = record["layers"][LAYER]["targets"][0]
+    picked = record["layers"]["layers.0.router"]["targets"][0]
     assert float(logits[0][picked]) == 0.0
     others = [j for j in range(EXPERTS) if j != picked]
     row_in = torch.tensor([1.0, 2.0, 3.0])

@@ -280,7 +280,7 @@ def router_hook(model, arms: dict[int, dict], modules: dict[int, Any] | None = N
             rows = arm.get("hook_rows")
         if rows is None:
             continue
-        bias = (bias_by_layer or {}).get(layer)
+        bias = (bias_by_layer or {}).get(key)
         if bias is None:
             bias = arm.get("hook_bias")
 
@@ -325,8 +325,17 @@ def router_hook(model, arms: dict[int, dict], modules: dict[int, Any] | None = N
                                  "hook can read, so the hook has nothing to attach to (issue #134)")
             module = getattr(layers[int(layer)], "router", None) or getattr(layers[int(layer)], "gate", None)
         if module is None:
-            raise ValueError(f"layer {layer} names no router module, so the hook has nothing to attach to "
+            raise ValueError(f"the record names `{key}`, but the model has no module the hook can attach to "
                              "(issue #134)")
+        if not isinstance(module, torch.nn.Linear):
+            # A router that applies a function after the logit — renormalizing over its selection, or scaling each
+            # expert — answers a value the rows alone cannot produce. The hook reads the row times the input, so the
+            # module is named as not read rather than hooked with a different answer (issue #192, #134, review
+            # round 18).
+            not_read.append({"module": key, "named_as": "the module the arm read computes more than the row times "
+                                                        "the input, so the hook cannot reproduce what it applies "
+                                                        "after the logit"})
+            continue
         handles.append(module.register_forward_hook(hook))
     return handles, not_read
 
@@ -457,7 +466,7 @@ def selection_shift(before: dict, after: dict, targets: dict[int, list[int]] | l
                 for e in range(max(len(b["share"]), len(a["share"])))), 6)),
             "share_not_read": share_missing,
             "top_k_agreement": (None if agree is None else round(agree, 6)),
-            "targets": [int(t) for t in (targets.get(layer) if isinstance(targets, dict) else targets) or []],
+            "targets": [int(t) for t in (targets.get(str(layer)) or targets.get(layer) if isinstance(targets, dict) else targets) or []],
             "targets_selected_before": seen_before,
             "targets_selected_after": seen_after,
             "targets_moved_off": [e for e in seen_before if e not in seen_after],
@@ -571,20 +580,24 @@ def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch
         # arm wrote on, not only the module the arm looked at (issue #134, review round 7).
         entry = {k: v for k, v in arm.items() if not torch.is_tensor(v)}
         entry["wrote_on"], entry["parameter_written"] = wrote_on, wrote_param
+        # A layer can hold more than one module the name puts on the router side, so the record and the hook state
+        # are keyed by the module the arm wrote on, not by the layer number alone. Keying by layer would keep only
+        # the last router the walk reached, and the replay and the hook would read one model while the weight path
+        # edited another (issue #134, review round 18).
+        arms[wrote_on] = entry
         # The entries the arm named live on the module's bias parameter, not on the parameter that carries the
         # rows. A name that is not `weight` still has its own bias on the module that owns it, so the record names
         # both sides apart (issue #134, review rounds 9 and 13).
         entry["bias_parameter_written"] = f"{wrote_on}.bias" if arm.get("bias_written") else None
-        arms[layer] = entry
         # A run that named no arm wrote no rows, so there is nothing for the hook to read. Reading the key as if
         # it were put would fail on an ordinary `edit` call that asked for no intervention (issue #134, review
         # round 5).
-        hook_rows_by_layer[layer] = arm.get("hook_rows")
-        hook_bias_by_layer[layer] = arm.get("hook_bias")
+        hook_rows_by_layer[wrote_on] = arm.get("hook_rows")
+        hook_bias_by_layer[wrote_on] = arm.get("hook_bias")
         # The hook reads the rows, so it is attached on the module that carries them. A router that keeps its
         # projection inside itself is not the module the arm wrote on, and hooking the enclosing module would
         # replace the router's whole output rather than the projection's (issue #134, review round 2).
-        hook_modules[layer] = target
+        hook_modules[wrote_on] = target
         looked_at.append({"module": name, "wrote_on": wrote_on, "parameter_written": wrote_param,
                           "layer": layer, "row_written": arm["applied"], "parameters_named": seen,
                           "rows_named_by": (f"the expert count {count_named_by} put, matched against the rows the "
