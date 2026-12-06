@@ -830,6 +830,27 @@ def _collect_at(model, tokenizer, prompts: list[str], position: str, batch_size:
     return read[position]["states"], read
 
 
+def _pin_to_extract_base(args, manifest, run_dir, event: str):
+    """The base a call that applies the run's stored direction reads, pinned to the commit the direction was
+    estimated on (issue #413, PR #454 review round 5). A call that names no revision reads that commit; a call that
+    names another base is refused before the load, and the refusal is recorded under its own event, so it is not
+    read as a run of `event`. Returns the base record and the revision to load by, or None when refused."""
+    extract_base = manifest.get("extract_base") or {}
+    base_record, load_revision = pinned_commit(extract_base, manifest.get("provenance", {}), args.model,
+                                               args.revision)
+    extract_commit, commit = extract_base.get("resolved_revision"), base_record.get("resolved_revision")
+    if extract_commit and commit and not _same_extract_base(extract_base.get("model"), extract_commit,
+                                                            args.model, commit):
+        reason = (f"the direction was estimated on {extract_base.get('model')} at {extract_commit}, but this call "
+                  f"would read {args.model} at {commit}; run extract again on this base, or name "
+                  f"--revision {extract_commit}")
+        print(f"{event}: {reason} (issue #413)", file=sys.stderr)
+        manifest_mod.append_event(run_dir, manifest, "base_check", status="refused", refuses=event, error=reason,
+                                  base=base_record, extract_base=extract_base)
+        return None
+    return base_record, load_revision
+
+
 def _same_extract_base(extract_model, extract_commit, model, commit) -> bool:
     """Whether the edit reads the base the direction was estimated on (issue #413). A local directory records the
     sentinel `local`, which is not a commit: two spellings of the same directory are the same base (PR #454 review
@@ -1570,26 +1591,13 @@ def cmd_edit(args: argparse.Namespace) -> int:
     # move while the model is being read (issue #70, PR #95 review round 20). The save event carries the same
     # fields: an artifact is verified against the call that produced it, not against the edit that ran last
     # (issue #70, PR #95 review round 19).
-    # A call that names no revision reads the commit the direction was estimated on, which extract recorded; a run
-    # with no such record reads the provenance's (issue #413, PR #454 review round 1).
-    extract_base = manifest.get("extract_base") or {}
-    base_record, load_revision = pinned_commit(extract_base, manifest.get("provenance", {}), args.model,
-                                               args.revision)
-    # The direction was estimated on the commit extract recorded, so an edit on another commit applies it to weights
-    # it was not read from (issue #413). A run whose extract recorded no commit, or a commit no lookup pinned, is
-    # not checked: nothing can be compared.
-    extract_commit, edit_commit = extract_base.get("resolved_revision"), base_record.get("resolved_revision")
-    if extract_commit and edit_commit and not _same_extract_base(extract_base.get("model"), extract_commit,
-                                                                 args.model, edit_commit):
-        reason = (f"the direction was estimated on {extract_base.get('model')} at {extract_commit}, but this edit "
-                  f"would read {args.model} at {edit_commit}; run extract again on this base, or name "
-                  f"--revision {extract_commit}")
-        print(f"edit: {reason} (issue #413)", file=sys.stderr)
-        # The refusal is recorded under its own event, as a retention refusal is: an `edit` event is read as an edit
-        # that ran by the report's attribution, and this one changed no weight (PR #454 review round 4).
-        manifest_mod.append_event(run_dir, manifest, "base_check", status="refused", refuses="edit", error=reason,
-                                  base=base_record, extract_base=extract_base)
+    # A call that names no revision reads the commit the direction was estimated on, which extract recorded, and a
+    # call on another commit is refused: the direction would be applied to weights it was not read from (issue #413,
+    # PR #454 review rounds 1 to 5).
+    pinned = _pin_to_extract_base(args, manifest, run_dir, "edit")
+    if pinned is None:
         return 1
+    base_record, load_revision = pinned
 
     base_model, tokenizer = load_model_and_tokenizer(args.model, load_revision, device=args.device)
     model, _ = load_model_and_tokenizer(args.model, load_revision,
@@ -2479,7 +2487,11 @@ def cmd_sufficiency(args: argparse.Namespace) -> int:
         return 1
     direction = load_file(direction_path)["direction"]
 
-    model, tokenizer = load_model_and_tokenizer(args.model, args.revision, device=args.device)
+    pinned = _pin_to_extract_base(args, manifest, run_dir, "sufficiency")
+    if pinned is None:
+        return 1
+    base_record, load_revision = pinned
+    model, tokenizer = load_model_and_tokenizer(args.model, load_revision, device=args.device)
     tokenizer = ensure_pad_token(tokenizer)
     judge = KeywordJudge()
     num_layers, layers_named_by = layer_count_from(model.config)
@@ -2567,6 +2579,7 @@ def cmd_sufficiency(args: argparse.Namespace) -> int:
                "the record keeps the benign reading apart from the harmful one, and it names this run as reading "
                "nothing taken out, so no recovery is claimed here (issue #98, #206).")
     manifest_mod.append_event(run_dir, manifest, "sufficiency", status="ok", model=args.model, arm=args.arm,
+                              base=base_record,
                               op="addition", sides=record["sides"], claim=record["claim"],
                               m_tests=record["m_tests"], layers=record["layers"], run=own_identity,
                               read_as=read_as, named_by_the_run=named_by_the_run)
@@ -2610,7 +2623,11 @@ def cmd_diagnostics(args: argparse.Namespace) -> int:
         return 1
     direction = load_file(direction_path)["direction"]
 
-    model, tokenizer = load_model_and_tokenizer(args.model, args.revision, device=args.device)
+    pinned = _pin_to_extract_base(args, manifest, run_dir, "diagnostics")
+    if pinned is None:
+        return 1
+    base_record, load_revision = pinned
+    model, tokenizer = load_model_and_tokenizer(args.model, load_revision, device=args.device)
     tokenizer = ensure_pad_token(tokenizer)
     num_layers, layers_named_by = layer_count_from(model.config)
     if num_layers is None:
@@ -2680,6 +2697,7 @@ def cmd_diagnostics(args: argparse.Namespace) -> int:
     record["named_by_the_run"] = named_by_the_run
 
     manifest_mod.append_event(run_dir, manifest, "diagnostics", status="ok", model=args.model, arm=args.arm,
+                              base=base_record,
                               **{key: value for key, value in record.items() if key != "named_by_the_run"},
                               named_by_the_run=named_by_the_run)
 

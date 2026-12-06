@@ -147,3 +147,37 @@ def test_a_refused_edit_does_not_hide_a_later_extraction():
     refused = {"event": "edit", "status": "refused", "details": {}}
     assert not reproduced_recorded_edit(edit_cfg, provenance, 4, read, [*events, refused], path="reconstruction")
     assert reproduced_recorded_edit(edit_cfg, provenance, 4, read, [ran], path="reconstruction")
+
+
+@pytest.mark.parametrize("command", ["sufficiency", "diagnostics"])
+def test_a_call_that_applies_the_stored_direction_reads_its_commit(command, tmp_path, monkeypatch):
+    """PR #454 review round 5: sufficiency and diagnostics apply the stored direction, so with no revision named they
+    read the commit it was estimated on, and refuse another one before any load."""
+    import torch
+    from safetensors.torch import save_file
+
+    run_dir = tmp_path / "run"
+    manifest = manifest_mod.init_manifest(run_dir, model="Qwen/A", config=command, seed=0)
+    manifest_mod.update(manifest, provenance={"source": "Qwen/A", "revision": "sha1"},
+                        extract_base={"model": "Qwen/A", "requested_revision": None, "resolved_revision": "sha5"})
+    manifest_mod.write(run_dir, manifest)
+    (run_dir / "direction").mkdir()
+    save_file({"direction": torch.zeros(8)}, str(run_dir / "direction" / "direction.safetensors"))
+    monkeypatch.setattr(provenance_mod, "resolved_commit", lambda model, revision: "sha7")
+    seen = {}
+
+    def load(model, revision, **kwargs):
+        seen["revision"] = revision
+        raise Stop
+
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", load)
+    extra = ["--layer", "1", "--alpha", "1.0"] if command == "sufficiency" else []
+    with pytest.raises(Stop):
+        cli.main([command, "--model", "Qwen/A", "--run-dir", str(run_dir), *extra])
+    assert seen["revision"] == "sha5"
+    seen.clear()
+    assert cli.main([command, "--model", "Qwen/A", "--run-dir", str(run_dir), "--revision", "main", *extra]) == 1
+    assert seen == {}
+    saved = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
+    check = [e for e in saved["events"] if e["event"] == "base_check"][-1]
+    assert check["details"]["refuses"] == command
