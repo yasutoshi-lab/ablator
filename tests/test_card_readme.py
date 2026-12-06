@@ -43,9 +43,11 @@ def test_the_shard_export_does_not_copy_the_base_card(tmp_path):
     save_file(tensors, str(base / "model.safetensors"))
     (base / "config.json").write_text(json.dumps({"model_type": "llama", "num_hidden_layers": 1}))
     (base / "README.md").write_text("# base model", encoding="utf-8")
+    (base / "model_card.md").write_text("# base model", encoding="utf-8")
     info = export_by_shard(base, tmp_path / "out", torch.randn(8), {0: 1.0}, {0: 1.0}, "none", "llama",
                            layer_count=1)
     assert info["streamed"] is True
-    assert info["base_card_left_out"] == ["README.md"]
+    assert info["base_card_left_out"] == ["README.md", "model_card.md"]
+    assert publish.CARD_NAME in info["base_card_left_out"]
     assert "README.md" not in info["files_copied"] and "README.md" not in info["hashes"]
     assert not (tmp_path / "out" / "README.md").exists()

@@ -47,8 +47,10 @@ from .edit.weights import (
 
 WEIGHT_SUFFIXES = (".safetensors", ".bin")
 INDEX_NAMES = ("model.safetensors.index.json", "pytorch_model.bin.index.json")
-# The name the hub reads a repo's card from (huggingface_hub's REPOCARD_NAME).
-BASE_CARD_NAMES = ("README.md",)
+# The names a card takes: the one the hub reads a repo's card from (huggingface_hub's REPOCARD_NAME) and the one
+# publish writes its card to on disk (`publish.CARD_NAME`). publish refuses an artifact that holds either, so the
+# export does not copy one (issue #391, PR #430 review round 1).
+BASE_CARD_NAMES = ("README.md", "model_card.md")
 
 
 def shard_map(artifact: Path) -> tuple[dict[str, str], str | None, list[str]]:
