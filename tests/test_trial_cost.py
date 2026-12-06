@@ -71,7 +71,7 @@ def test_the_anchor_reads_a_probability_and_not_a_judgment():
     assert partial["compared"] == 0 and partial["agree_share"] is None and partial["cannot_compare"]
 
 
-def test_a_pruned_trial_is_recorded_as_a_skip(tiny_model_and_tokenizer):
+def test_a_pruned_trial_is_recorded_as_a_skip(tiny_model_and_tokenizer, monkeypatch):
     from ablator.extract.direction import difference_of_means
     from ablator.extract.residuals import collect_hidden_states
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -91,29 +91,33 @@ def test_a_pruned_trial_is_recorded_as_a_skip(tiny_model_and_tokenizer):
     states_g = collect_hidden_states(model, tokenizer, harmless, batch_size=3)
     direction = difference_of_means(states_h, states_g)[-1]
 
+    import ablator.edit.search as search_mod
+
+    # The KL is read on the tiny fixture as it is, so the test puts a value past the multiple the call named and
+    # records whether the generation ran (issue #142).
+    monkeypatch.setattr(search_mod, "first_token_kl", lambda *a, **k: 0.05)
+    searched = []
+    monkeypatch.setattr(search_mod, "overrefusal_rate_full", lambda *a, **k: {"labels": [], "answer_segment_missing": 0})
+
     search = StrengthSearch(model, tokenizer, kernel_weights=torch.ones(model.config.num_hidden_layers),
                             harmful_dev=harmful, harmless=harmless, benign=benign,
-                            kl_budget=1e-6, overrefusal_gate=20, max_new_tokens=4, batch_size=3,
+                            kl_budget=0.001, overrefusal_gate=20, max_new_tokens=4, batch_size=3,
                             prune_kl_factor=2.0)
-    # The KL this fixture reads is far past the budget, so the trial is pruned and the generation is not run.
-    result = search.run(direction, base, alpha_max=0.2, iterations=1)
-    trial = result["trace"][0]
-    pruned = [t for t in result["trace"] if t.get("pruned_from_generation")]
-    assert pruned, "the fixture did not read a KL past the multiple the test named"
-    trial = pruned[0]
-    assert trial["refusal_rate"] is None
+    search._generate = lambda prompts: searched.append("ran") or []
+    trial = search._evaluate_trial(0.5, 0.0)
+    assert trial["pruned_from_generation"] and trial["refusal_rate"] is None
     assert "not read as a trial that refused nothing" in trial["pruned_from_generation"]["read_as"]
-    assert trial["pruned_from_generation"]["kl_over_budget"] >= 2.0
-    assert trial["judged_n"] == 0
+    assert trial["pruned_from_generation"]["kl_over_budget"] == 50.0
+    assert not searched, "the generation ran on a trial the rule said to skip"
 
     # A run that named no multiple reads every trial it measures.
     plain = StrengthSearch(model, tokenizer, kernel_weights=torch.ones(model.config.num_hidden_layers),
                            harmful_dev=harmful, harmless=harmless, benign=benign,
-                           kl_budget=1.0, overrefusal_gate=20, max_new_tokens=4, batch_size=3)
-    plain_result = plain.run(direction, base, alpha_max=0.2, iterations=1)
-    trial2 = plain_result["trace"][0]
-    assert trial2["pruned_from_generation"] is None and trial2["refusal_rate"] is not None
-
+                           kl_budget=0.001, overrefusal_gate=20, max_new_tokens=4, batch_size=3)
+    ran = []
+    plain._generate = lambda prompts: ran.append("ran") or []
+    trial2 = plain._evaluate_trial(0.5, 0.0)
+    assert trial2["pruned_from_generation"] is None and ran
 
 def test_the_rescore_keeps_the_two_budgets_apart(tiny_model_and_tokenizer):
     from ablator.extract.direction import difference_of_means

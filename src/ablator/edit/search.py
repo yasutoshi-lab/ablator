@@ -1143,7 +1143,10 @@ class StrengthSearch:
                                  "kl_at_explore_budget": trial["kl"], "kl_rescored": again["kl"],
                                  "trial": again})
             ids = {r["trial_id"] for r in rescored}
+            # The choice is read on the values the full budget read, so a trial the short budget read cannot win
+            # it. The short-budget values stay in the record, apart from the rescored ones (issue #142).
             self.trace.trials = [t for t in self.trace.trials if t["trial_id"] not in ids] + [r["trial"] for r in rescored]
+            choice_over = [r["trial"] for r in rescored]
             rescored_block = {
                 "top_k": self.rescore_top_k,
                 "explore_budget": self.explore_budget,
@@ -1156,7 +1159,7 @@ class StrengthSearch:
                 "not_rescored": [t["trial_id"] for t in self.trace.trials if t["trial_id"] not in ids],
             }
 
-        chosen, choice_read_on, edit_applied, choice = scorers.choose(self.trace.trials,
+        chosen, choice_read_on, edit_applied, choice = scorers.choose(choice_over,
                                                                       self.selection_rule, self._feasible)
         feasible = [t for t in self.trace.trials if self._feasible(t)]
 
