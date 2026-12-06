@@ -88,7 +88,7 @@ def run_tool(tool: str, clone: Path, config_path: Path, out: Path, timeout: int,
         exit_code, tail = None, f"the tool could not be launched: {exc}"
 
     wrote = sorted(p.name for p in Path(out).glob("*.safetensors")) if Path(out).exists() else []
-    trials_run, trial_chosen, trials_named_by = None, None, "the tool answered no trial count"
+    trials_run, trial_chosen, trials_named_by = None, None, "the tool answered no trial count, which is not a count of one"
     results = Path(out) / "results.json"
     if results.exists():
         try:
