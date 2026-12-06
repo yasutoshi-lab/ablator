@@ -4549,6 +4549,11 @@ def cmd_heal(args: argparse.Namespace) -> int:
           "(issue #14)")
 
     pairs_path = Path(args.pairs) if args.pairs else run_dir / "eval" / "paired" / "pairs.jsonl"
+    # The training set an earlier call wrote is read before this call rewrites it from the current audit, since
+    # a post-training eval was trained on that set, not on the one written here (issue #412, PR #452 review
+    # round 3).
+    prior_training_set = run_dir / "heal" / "pairs.jsonl"
+    prior_training_prompts = heal_mod._prompts_in(prior_training_set) if prior_training_set.is_file() else None
     # The trigger decides what this call writes. A run that did not trigger writes no training set, and a call
     # that only decides trains nothing, so the check is read against the writes this call plans and a decision
     # that writes nothing is not refused for a record it does not touch (issue #49). An audit that is on disk
@@ -4659,24 +4664,15 @@ def cmd_heal(args: argparse.Namespace) -> int:
         after_run = after_path if after_path.is_dir() else after_path.parent.parent
         after_manifest = manifest_mod.load(after_run) if (after_run / manifest_mod.MANIFEST_NAME).exists() else None
         after = heal_mod.load_eval(after_path, after_manifest)
-        # The training set the heal wrote (`heal/pairs.jsonl`: the rows the collapse filter and the mixing policy
-        # kept) is what the adapter was trained on, so the overlap is counted on it rather than on the audit the
-        # post-training eval would draw, or on audit rows the filter left out (issue #412, PR #452 review rounds 1
-        # and 2). An adapter with no training set beside it was trained on prompts the run cannot name, so the pass
-        # is not decided on it.
-        training_set = run_dir / "heal" / "pairs.jsonl"
-        if training_set.is_file():
-            training_prompts = [json.loads(line).get("prompt", "")
-                                for line in training_set.read_text(encoding="utf-8").splitlines() if line.strip()]
-            overlap = heal_mod.training_overlap(training_prompts, after_path)
-            overlap["training_set"] = "heal/pairs.jsonl"
-        elif (run_dir / "heal" / "adapter").exists():
-            overlap = {"checked": False, "blocks": True,
-                       "reason": ("an adapter is on disk but the training set it was trained on (heal/pairs.jsonl) "
-                                  "is not, so the post-training divergence cannot be shown apart from it")}
+        # The overlap is counted on the prompts the evaluated model was trained on: the adapter's own copy, or
+        # the training set an earlier call wrote, read before this call rewrote it. With neither, the pass is not
+        # decided (issue #412, PR #452 review rounds 1 to 3).
+        evidence = heal_mod.training_evidence(run_dir, prior_training_prompts)
+        if evidence["prompts"] is None:
+            overlap = {"checked": False, "blocks": True, "reason": evidence["reason"]}
         else:
-            overlap = heal_mod.training_overlap([], after_path)
-            overlap["reason"] = "this run recorded no training set (heal/pairs.jsonl) and holds no adapter"
+            overlap = heal_mod.training_overlap(evidence["prompts"], after_path)
+            overlap["training_set"] = evidence["training_set"]
         decision = heal_mod.heal_pass(before, after, m_tests=args.m_tests,
                                       tfd_threshold=args.tfd_threshold,
                                       degeneration_threshold=args.degeneration_threshold,

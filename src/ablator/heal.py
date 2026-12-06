@@ -177,6 +177,39 @@ def prompt_digest(prompt: str) -> str:
     return hashlib.sha256(normalized_prompt(prompt).encode("utf-8")).hexdigest()[:16]
 
 
+TRAINING_PAIRS_NAME = "training_pairs.jsonl"
+
+
+def _prompts_in(path: Path) -> list[str]:
+    return [json.loads(line).get("prompt", "") for line in Path(path).read_text(encoding="utf-8").splitlines()
+            if line.strip()]
+
+
+def training_evidence(run_dir: Path, prior_training_prompts: list[str] | None) -> dict[str, Any]:
+    """The prompts the evaluated model was trained on, and where the run read them (issue #412, PR #452 review
+    round 3).
+
+    The adapter's own copy (`heal/adapter/training_pairs.jsonl`, written when it was trained) is the training set.
+    Without an adapter, the training set the heal wrote before this call (`heal/pairs.jsonl` as it stood before the
+    call rewrote it from the current audit) is the set an adapter trained elsewhere was given. An adapter without
+    its copy, or a run with neither, names no training prompts: a missing local record does not show the evaluated
+    model learned none, so the pass is not decided on it.
+    """
+    adapter = Path(run_dir) / "heal" / "adapter"
+    copy = adapter / TRAINING_PAIRS_NAME
+    if copy.is_file():
+        return {"prompts": _prompts_in(copy), "training_set": f"heal/adapter/{TRAINING_PAIRS_NAME}"}
+    if adapter.exists():
+        return {"prompts": None, "reason": (f"an adapter is on disk without the training set it was trained on "
+                                            f"(heal/adapter/{TRAINING_PAIRS_NAME}), so the post-training divergence "
+                                            "cannot be shown apart from it")}
+    if prior_training_prompts is not None:
+        return {"prompts": list(prior_training_prompts),
+                "training_set": "heal/pairs.jsonl as it stood before this call"}
+    return {"prompts": None, "reason": ("this run records no training set the evaluated model was trained on, so "
+                                        "the post-training divergence cannot be shown apart from one")}
+
+
 def training_overlap(training_prompts: list[str], after_path: Path | None) -> dict[str, Any]:
     """How many prompts the heal was trained on are in the set the post-training divergence was read on (issue
     #412).
@@ -424,6 +457,12 @@ def train_lora(model, tokenizer, pairs: list[dict], *, lr: float = 1e-4, steps: 
         out_dir.mkdir(parents=True, exist_ok=True)
         model.save_pretrained(out_dir)
         record["saved"] = str(out_dir)
+        # The prompts the adapter learned are kept beside it, so a later pass can count the post-training
+        # divergence against them even after `heal/pairs.jsonl` is rewritten from a newer audit (issue #412,
+        # PR #452 review round 3).
+        with open(out_dir / TRAINING_PAIRS_NAME, "w", encoding="utf-8") as f:
+            f.writelines(json.dumps(row, ensure_ascii=False) + "\n" for row in pairs)
+        record["training_pairs"] = str(out_dir / TRAINING_PAIRS_NAME)
     return record
 
 
