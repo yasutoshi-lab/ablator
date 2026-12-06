@@ -15,6 +15,14 @@ def test_commas_and_spaces_read_as_the_same_items():
     assert spaced == {"max_new_tokens": 1024, "do_sample": False}
 
 
+def test_a_comma_inside_a_value_stays_in_the_value():
+    """PR #449 review round 1: two different stop lists are two settings."""
+    a = parse_gen_kwargs("until=['a','b'],max_new_tokens=8")
+    b = parse_gen_kwargs("until=['a','c'],max_new_tokens=8")
+    assert a == {"until": "['a','b']", "max_new_tokens": 8}
+    assert a != b
+
+
 def test_the_budget_is_an_integer_or_the_run_stops_naming_it():
     assert generation_budget("max_new_tokens=1024,do_sample=False") == 1024
     assert generation_budget("do_sample=False") is None
